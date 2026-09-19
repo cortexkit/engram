@@ -35,6 +35,8 @@ fn obj(id: u8) -> ObjRef {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 4096,
+        wire_len: 4096,
+        wire_b3: [0; 32],
     }
 }
 
@@ -250,6 +252,8 @@ fn token_bound_caps_cover_tails_archives_union_blob_and_header() {
             encoding_id: 1,
             key_epoch: 1,
             raw_len: 1,
+            wire_len: 1,
+            wire_b3: [0; 32],
         })
         .collect();
     let archive = index_refs[0].clone();
@@ -265,6 +269,8 @@ fn token_bound_caps_cover_tails_archives_union_blob_and_header() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 1,
+        wire_len: 1,
+        wire_b3: [0; 32],
     });
     let tail_union = TokenCasRequest::protected_union_for(&tail_body, Some(&small_marker)).unwrap();
     assert!(tail_union.contains(&[0xFE; 16]));
@@ -275,6 +281,8 @@ fn token_bound_caps_cover_tails_archives_union_blob_and_header() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 1,
+        wire_len: 1,
+        wire_b3: [0; 32],
     });
     assert_eq!(
         TokenCasRequest::protected_union_for(&over_body, Some(&marker)),

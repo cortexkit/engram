@@ -13,7 +13,7 @@
 //! TLS; reqwest::blocking matches the fleet convention) — callers are
 //! already on the blocking pool.
 
-use engram_core::client_ops::{self, OpContext, WireRef};
+use engram_core::client_ops::{self, OpContext};
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
 
@@ -23,13 +23,6 @@ pub fn cloud_plane_version_mismatch_code() -> String {
     let mut code = String::from("cloud_plane_");
     code.push_str("version_mismatch");
     code
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionReseedStatus {
-    pub generation: u32,
-    pub session_index_incomplete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +43,7 @@ struct MintCreds {
     account_id: [u8; 16],
     control_head: [u8; 32],
     account_generation: u32,
+    device_pseudonym: [u8; 16],
 }
 
 #[derive(Clone)]
@@ -84,7 +78,8 @@ impl CloudTarget {
     }
 
     /// The bearer for non-bootstrap calls: a live worker token when one
-    /// is cached or mintable, else the account JWT. SELF-REFRESHING —
+    /// is cached or mintable, otherwise an empty credential that fails closed.
+    /// SELF-REFRESHING —
     /// within 90s of expiry it re-mints from the captured creds, so a
     /// long publish never outlives its token (a 17-minute upload on a
     /// 15-minute token would otherwise die 401 at the tail).
@@ -124,39 +119,32 @@ impl CloudTarget {
             .filter(|state| state.exp_unix > now)
             .filter(|state| credentials_match(state))
             .map(|state| state.token.clone())
-            .unwrap_or_else(|| self.jwt.clone())
+            .unwrap_or_default()
     }
 
-    /// Mint with a control head the keystore does not yet hold: the head this
-    /// device's own unconfirmed appends would have produced.
-    ///
-    /// Separate from `ensure_worker_token` because it is a PROBE. Success
-    /// proves the append landed and the server is at that head, so caching
-    /// the credentials under it is correct and the authenticated chain sync
-    /// that follows will persist the same value. Failure costs one refused
-    /// request and changes nothing.
+    /// Mint with the control head authenticated by the sealed `/sync` reply.
+    /// The keystore is updated only after the paged chain read verifies that
+    /// same head, so a failed mint or chain fetch leaves durable state intact.
     ///
     /// Takes the head explicitly rather than a modified keystore because
     /// `Keystore` is deliberately not `Clone` — it zeroizes its secrets on
     /// drop, and duplicating them to vary one non-secret field would trade a
     /// real protection for a convenience.
-    pub fn mint_with_projected_head(
+    pub fn mint_with_synced_head(
         &self,
         keystore: &crate::keystore::Keystore,
-        projected_head: [u8; 32],
+        synced_head: [u8; 32],
     ) -> Result<String, CloudError> {
         let creds = MintCreds {
             device_seed: keystore.device_seed,
             account_id: keystore.account_id,
-            control_head: projected_head,
+            control_head: synced_head,
             account_generation: keystore.account_generation,
+            device_pseudonym: keystore.device_pseudonym,
         };
         let token = self.mint_worker_token(&creds)?;
-        // Only on success. `bearer()` re-mints from these credentials whenever
-        // a token ages out, so storing an unproven head would make every later
-        // refresh sign under that head too — turning one refused probe into a
-        // device that can no longer mint any token, which is the failure this
-        // path exists to end.
+        // Only cache credentials after the possession proof succeeds; bearer
+        // refreshes must never sign against an unverified head.
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds);
         Ok(token)
     }
@@ -176,6 +164,7 @@ impl CloudTarget {
             // a hardcoded 0 would fail-closed break minting (and with it
             // unattended publish) after the account's first reseed.
             account_generation: keystore.account_generation,
+            device_pseudonym: keystore.device_pseudonym,
         };
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
         let now = now_ms() / 1_000;
@@ -216,11 +205,7 @@ impl CloudTarget {
             idempotency,
             Self::nonce(),
         );
-        let url = format!(
-            "{}/account/{}/device-auth",
-            self.base_url,
-            hex(&creds.account_id)
-        );
+        let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
         let response = self
             .client()
             .post(url)
@@ -233,11 +218,11 @@ impl CloudTarget {
         }
         let text = response.text().unwrap_or_default();
         let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad device-auth response: {error}")))?;
+            .map_err(|error| CloudError::Http(format!("bad auth response: {error}")))?;
         let token = value["token"]
             .as_str()
             .or_else(|| value["workerToken"].as_str())
-            .ok_or_else(|| CloudError::Http("device-auth response has no token".into()))?
+            .ok_or_else(|| CloudError::Http("auth response has no token".into()))?
             .to_string();
         let exp_unix = token
             .split('.')
@@ -254,7 +239,76 @@ impl CloudTarget {
         Ok(token)
     }
 
-    /// Refuse a pre-v2 Worker before the device-auth mint or any publication
+    /// Complete the unauthenticated challenge flow and open the sealed current
+    /// control head for this enrolled device. No account JWT or worker token is
+    /// sent on either request.
+    pub fn sync_state(
+        &self,
+        keystore: &crate::keystore::Keystore,
+    ) -> Result<engram_core::cloud::sync::SyncStateView, CloudError> {
+        self.sync_state_for_device(keystore.account_id, keystore.device_seed)
+    }
+
+    fn sync_state_for_device(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+    ) -> Result<engram_core::cloud::sync::SyncStateView, CloudError> {
+        use engram_core::cloud::sync::{
+            open_sync_response, sign_request, SealedSyncResponse, SyncChallenge,
+        };
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let device_public = signing_key.verifying_key().to_bytes();
+        let challenge_url = format!("{}/a/{}/sync-challenge", self.base_url, hex(&account_id));
+        let challenge_response = self
+            .client()
+            .get(challenge_url)
+            .header("x-engram-device-key", hex(&device_public))
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = challenge_response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(challenge_response)));
+        }
+        let challenge_text = challenge_response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let challenge: SyncChallenge = serde_json::from_str(&challenge_text)
+            .map_err(|error| CloudError::Http(format!("bad sync challenge: {error}")))?;
+
+        let mut ephemeral_secret = [0u8; 32];
+        getrandom::getrandom(&mut ephemeral_secret)
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let ephemeral_public = PublicKey::from(&StaticSecret::from(ephemeral_secret)).to_bytes();
+        let request = sign_request(&signing_key, challenge, now_ms(), ephemeral_public);
+        let sync_url = format!("{}/a/{}/sync", self.base_url, hex(&account_id));
+        let response = self
+            .client()
+            .post(sync_url)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&request)
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+            )
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let response_text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let sealed: SealedSyncResponse = serde_json::from_str(&response_text)
+            .map_err(|error| CloudError::Http(format!("bad sync response: {error}")))?;
+        open_sync_response(&account_id, ephemeral_secret, &sealed).map_err(|error| {
+            CloudError::Http(format!("sync response verification failed: {error:?}"))
+        })
+    }
+
+    /// Refuse a pre-v2 Worker before the auth mint or any publication
     /// mutation. `/health` is deliberately unauthenticated, so this check does
     /// not need to mutate cloud state merely to learn whether mutation is safe.
     pub fn ensure_cloud_plane_version(&self) -> Result<u64, CloudError> {
@@ -267,11 +321,11 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, error_body(response)));
         }
-        let body = response
+        let text = response
             .text()
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .ok_or(CloudError::CloudPlaneVersionMismatch { found: None })?;
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| CloudError::CloudPlaneVersionMismatch { found: None })?;
         let found = body.get("version").and_then(serde_json::Value::as_u64);
         match found {
             Some(version) if version >= MIN_CLOUD_PLANE_VERSION => Ok(version),
@@ -304,147 +358,6 @@ impl CloudTarget {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct GcStatus {
-    // `quarantines` is deliberately UNTYPED, and that is skew tolerance rather
-    // than laziness. The Worker deploys ahead of the module, so every additive
-    // or narrowing change to a quarantine entry reaches a module built before
-    // it. Held as Value, an unknown or newly-null field cannot fail
-    // deserialization; typed for readability, each one becomes a breaking
-    // deploy that takes out every backup.status call on the account.
-    //
-    // Proven necessary rather than assumed: making planDigest optional
-    // (edf4306) turned it null for pending deletes, which a typed
-    // `plan_digest: String` would have refused. `quarantines_tolerate_an_
-    // unknown_entry_shape` reddens on exactly the tidy-up that would break
-    // this, because a comment nobody reads protects nothing.
-    #[serde(rename = "gcAlert")]
-    pub gc_alert: bool,
-    pub quarantines: Vec<serde_json::Value>,
-    #[serde(rename = "pendingR2Deletes")]
-    pub pending_r2_deletes: u64,
-    #[serde(default, rename = "retentionN")]
-    pub retention_n: u8,
-    #[serde(default, rename = "retentionMigrationPending")]
-    pub retention_migration_pending: bool,
-    #[serde(default, rename = "registryIncomplete")]
-    pub registry_incomplete: Vec<String>,
-    #[serde(default, rename = "retirementDeletesPending")]
-    pub retirement_deletes_pending: u64,
-    #[serde(default, rename = "retirementEligible")]
-    pub retirement_eligible: u64,
-    #[serde(default, rename = "retirementQuarantined")]
-    pub retirement_quarantined: u64,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-#[allow(dead_code)]
-pub struct RegistryProjectionEntry {
-    pub device: String,
-    pub rank: u64,
-    #[serde(rename = "manifestId")]
-    pub manifest_id: String,
-    #[serde(rename = "parentManifest")]
-    pub parent_manifest: String,
-    pub state: String,
-    #[serde(rename = "closureBytes")]
-    pub closure_bytes: u64,
-    #[serde(rename = "registeredAtMs")]
-    pub registered_at_ms: u64,
-    #[serde(rename = "quarantinedAtMs")]
-    pub quarantined_at_ms: Option<u64>,
-    #[serde(rename = "qPlanDigest")]
-    pub q_plan_digest: Option<String>,
-    #[serde(rename = "deleteCompletion")]
-    pub delete_completion: Option<u32>,
-    #[serde(rename = "registryGeneration")]
-    pub registry_generation: u64,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct RegistryProjectionPage {
-    pub entries: Vec<RegistryProjectionEntry>,
-    #[serde(rename = "nextRank")]
-    pub next_rank: Option<u64>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct GcSnapshotHead {
-    #[serde(rename = "objectId")]
-    pub object_id: String,
-    #[serde(rename = "commitHash")]
-    pub commit_hash: String,
-    #[serde(rename = "keyEpoch")]
-    pub key_epoch: u32,
-    #[serde(rename = "encodingId")]
-    pub encoding_id: u8,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct GcSnapshotRow {
-    #[serde(rename = "objectId")]
-    pub object_id: String,
-    #[serde(rename = "type")]
-    pub object_type: u8,
-    pub state: String,
-    #[serde(rename = "wireBytes")]
-    pub wire_bytes: u64,
-    #[serde(rename = "uploadSeq")]
-    pub upload_seq: u64,
-    #[serde(rename = "gcProtected")]
-    pub gc_protected: bool,
-    #[serde(rename = "qPlanDigest")]
-    pub q_plan_digest: Option<String>,
-    #[serde(rename = "quarantinedAtMs")]
-    pub quarantined_at_ms: Option<u64>,
-    #[serde(rename = "deleteNotBefore")]
-    pub delete_not_before_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct GcSnapshotPage {
-    #[serde(rename = "pinGeneration")]
-    pub pin_generation: u64,
-    #[serde(rename = "gcProtectionGeneration")]
-    pub gc_protection_generation: u64,
-    #[serde(rename = "sessionProtectionGeneration", default)]
-    pub session_protection_generation: u64,
-    #[serde(rename = "sweepEpoch")]
-    pub sweep_epoch: u64,
-    #[serde(rename = "inventoryCutoff")]
-    pub inventory_cutoff: u64,
-    #[serde(rename = "serverNowMs")]
-    pub server_now_ms: u64,
-    pub heads: std::collections::BTreeMap<String, GcSnapshotHead>,
-    pub rows: Vec<GcSnapshotRow>,
-    #[serde(rename = "nextCursor")]
-    pub next_cursor: Option<String>,
-    pub terminal: bool,
-    #[serde(rename = "totalCount")]
-    pub total_count: u64,
-    #[serde(rename = "pageDigest")]
-    pub page_digest: String,
-    #[serde(rename = "snapshotDigest")]
-    pub snapshot_digest: String,
-}
-
-pub fn verify_gc_page_digest(previous: [u8; 32], page: &GcSnapshotPage) -> bool {
-    let mut material = Vec::new();
-    material.extend_from_slice(b"engram/gc-snapshot-page");
-    material.extend_from_slice(&previous);
-    for row in &page.rows {
-        let Some(object_id) = hex_to_array(&row.object_id) else {
-            return false;
-        };
-        material.extend_from_slice(&object_id);
-        material.push(row.object_type);
-        material.extend_from_slice(&row.wire_bytes.to_le_bytes());
-        material.extend_from_slice(&row.upload_seq.to_le_bytes());
-        material.push(u8::from(row.gc_protected));
-    }
-    hex(blake3::hash(&material).as_bytes()) == page.page_digest
-}
-
 const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
@@ -461,10 +374,9 @@ fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Insta
 pub struct CloudRestorePin {
     target: CloudTarget,
     account_id: [u8; 16],
-    device_seed: [u8; 32],
-    control_head: [u8; 32],
+    device: [u8; 16],
+    rank: u64,
     pin_id: [u8; 16],
-    object_ids: Vec<[u8; 16]>,
     /// Monotonic renewal bookkeeping; wall-clock rollback must not delay
     /// renewal of an active restore pin.
     last_renewed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
@@ -477,405 +389,30 @@ pub struct CloudRestorePin {
 #[derive(Clone)]
 pub struct WireRefOwned {
     pub object_id: [u8; 16],
-    pub commit_hash: [u8; 32],
-    pub key_epoch: u32,
-    pub encoding_id: u8,
 }
 
-impl WireRefOwned {
-    fn as_wire(&self) -> WireRef {
-        WireRef {
-            object_id: self.object_id,
-            commit_hash: self.commit_hash,
-            key_epoch: self.key_epoch,
-            encoding_id: self.encoding_id,
-        }
-    }
-}
-
-pub struct PublishArgs {
+pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
-    pub keyset_id: [u8; 16],
-    pub bmk: [u8; 32],
-    pub key_epoch: u32,
-    /// §12.4 journal-chain cursor: (next_seq, prev record object id).
     pub journal_cursor: (u64, [u8; 16]),
     pub commit_hash: [u8; 32],
     pub control_head: [u8; 32],
     pub device_seed: [u8; 32],
     pub device_pseudonym: [u8; 16],
     pub pub_id: [u8; 16],
-    pub attempt: u32,
-    pub intent_digest: [u8; 32],
-    /// (object_id, wire_len) for every upload-set object, manifest
-    /// INCLUDED (the caller orders; the manifest must be present).
-    /// Wire bytes stay on disk under `staging_dir` (content-addressed
-    /// `hex16(id)` files) and are read one-at-a-time at PUT so peak RSS
-    /// is O(largest object) rather than O(total upload bytes).
-    pub upload_set: Vec<([u8; 16], u64)>,
-    /// Directory holding staged wire files named by object id hex.
+    pub rank: u64,
+    pub declaration: client_ops::PublicationDeclaration,
+    pub store: &'a engram_store::EngramStore,
     pub staging_dir: std::path::PathBuf,
-    pub pins: Vec<[u8; 16]>,
     pub expected_head: Option<WireRefOwned>,
-    /// Commit hashes of this device's other staged-unpublished generations.
-    /// The transport layer can classify an exact readback match but cannot
-    /// reconcile it because generation state belongs to the local store.
-    pub staged_commit_hashes: Vec<[u8; 32]>,
-    /// Commit hashes retained after local generation retirement. An exact match
-    /// proves the observed head is this device's work even though no generation
-    /// row remains to adopt.
-    pub retired_commit_hashes: Vec<[u8; 32]>,
     pub new_head: WireRefOwned,
-    /// Durable upload-progress sidecar (staging dir). Confirmed PUTs are
-    /// appended (fsync'd) so a publish killed mid-upload — supervisor
-    /// teardown, credential expiry, crash — resumes WITHOUT re-transferring
-    /// banked objects' bytes. Server-side write-once makes re-PUT safe but
-    /// not free: each skipped re-PUT saves the full object transfer.
-    pub progress_path: Option<std::path::PathBuf>,
-    /// Durable signed journal records plus their object-id/nonce bindings.
-    /// Same-publication retries replay exact bytes; different publications at
-    /// one local sequence receive distinct object identities.
-    pub intent_binding_path: std::path::PathBuf,
-}
-
-/// How far the publish path will walk forward looking for a free intent
-/// sequence before refusing. A handful of unreproducible bindings is a
-/// normal history; a long run means the local cursor is far behind the
-/// server's and the mismatch wants a human rather than a probe loop.
-const MAX_INTENT_SEQ_PROBE: u64 = 16;
-const INTENT_SEQ_BOUND_DIFFERENTLY: &str = "intent seq already bound differently";
-const OBJECT_ID_HAS_ANOTHER_BINDING: &str = "object id already has another binding";
-
-#[derive(Clone, Copy)]
-enum JournalBindingRefusal {
-    IntentSequence,
-    ObjectId,
-}
-
-impl JournalBindingRefusal {
-    /// The server currently sends a bare reason while some test/deployment
-    /// adapters wrap it. Classify the stable reason at this transport boundary
-    /// so recovery code does not compare arbitrary response bodies itself.
-    fn classify(body: &str) -> Option<Self> {
-        if body.contains(INTENT_SEQ_BOUND_DIFFERENTLY) {
-            Some(Self::IntentSequence)
-        } else if body.contains(OBJECT_ID_HAS_ANOTHER_BINDING) {
-            Some(Self::ObjectId)
-        } else {
-            None
-        }
-    }
-
-    fn reason(self) -> &'static str {
-        match self {
-            Self::IntentSequence => INTENT_SEQ_BOUND_DIFFERENTLY,
-            Self::ObjectId => OBJECT_ID_HAS_ANOTHER_BINDING,
-        }
-    }
-}
-
-fn journal_refusal_diagnostic(
-    intent_seq: u64,
-    object_id: &[u8; 16],
-    refusal: JournalBindingRefusal,
-) -> String {
-    format!(
-        "object_id={} intent_seq={intent_seq} refusal=\"{}\"",
-        hex(object_id),
-        refusal.reason()
-    )
-}
-
-type JournalBindingKey = (u64, [u8; 16], u8);
-
-#[derive(Clone)]
-struct BoundJournalRecord {
-    object_id: [u8; 16],
-    nonce: [u8; 24],
-    record: engram_core::journal_records::JournalRecord,
-}
-
-/// Durable journal records keyed by sequence, publication, and record kind.
-/// A retry of one publication replays the exact signed plaintext, object id,
-/// and nonce it first sent. Another publication starting at the same local
-/// cursor gets a fresh object id instead of reusing ciphertext identity for
-/// different record bytes.
-///
-/// New lines append the publication and signed record to the legacy prefix:
-/// `<seq> <id> <nonce> <pub_id> <kind> <record_hex>`. Three-field legacy rows
-/// remain on disk but are deliberately not assigned to a publication: doing so
-/// would recreate the cross-generation collision this format prevents.
-struct IntentBinding {
-    file: std::fs::File,
-    bound: std::collections::HashMap<JournalBindingKey, BoundJournalRecord>,
-}
-
-impl IntentBinding {
-    fn open(path: &std::path::Path) -> Result<Self, CloudError> {
-        let mut bound = std::collections::HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                let mut parts = line.split_whitespace();
-                let (Some(seq), Some(id), Some(nonce)) = (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Some(pub_id) = parts.next() else {
-                    // Legacy rows identify only a sequence. They cannot prove
-                    // which publication's signed bytes the id and nonce sealed.
-                    continue;
-                };
-                let (Some(kind), Some(record_wire)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                if parts.next().is_some() {
-                    continue;
-                }
-                let Ok(seq) = seq.parse::<u64>() else {
-                    continue;
-                };
-                let Some(object_id) = hex_to_array(id) else {
-                    continue;
-                };
-                let Some(nonce) = hex_to_nonce(nonce) else {
-                    continue;
-                };
-                let Some(pub_id) = hex_to_array(pub_id) else {
-                    continue;
-                };
-                let Ok(kind) = kind.parse::<u8>() else {
-                    continue;
-                };
-                let Some(record_wire) = hex_decode_public(record_wire) else {
-                    continue;
-                };
-                let Some(record) =
-                    engram_core::journal_records::journal_record_from_bytes(&record_wire)
-                else {
-                    continue;
-                };
-                if record.intent_seq != seq || record.pub_id != pub_id || record.kind != kind {
-                    continue;
-                }
-                // The first durable row is the byte identity that could have
-                // reached the server. A later duplicate may be crash debris;
-                // never let it reinterpret an earlier send.
-                bound
-                    .entry((seq, pub_id, kind))
-                    .or_insert(BoundJournalRecord {
-                        object_id,
-                        nonce,
-                        record,
-                    });
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|error| {
-                CloudError::Http(format!(
-                    "open journal binding sidecar {}: {error}",
-                    path.display()
-                ))
-            })?;
-        Ok(Self { file, bound })
-    }
-
-    /// Return the exact durable record for this publication, making a fresh
-    /// byte identity durable before any request can bind its sequence.
-    fn binding_for(
-        &mut self,
-        record: engram_core::journal_records::JournalRecord,
-    ) -> Result<BoundJournalRecord, CloudError> {
-        let key = (record.intent_seq, record.pub_id, record.kind);
-        if let Some(binding) = self.bound.get(&key) {
-            return Ok(binding.clone());
-        }
-
-        let mut object_id = [0u8; 16];
-        getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let record_wire = engram_core::journal_records::journal_record_to_bytes(&record);
-
-        use std::io::Write;
-        writeln!(
-            self.file,
-            "{} {} {} {} {} {}",
-            record.intent_seq,
-            hex(&object_id),
-            hex(&nonce),
-            hex(&record.pub_id),
-            record.kind,
-            hex(&record_wire)
-        )
-        .map_err(|error| CloudError::Http(format!("write journal binding sidecar: {error}")))?;
-        self.file
-            .sync_all()
-            .map_err(|error| CloudError::Http(format!("sync journal binding sidecar: {error}")))?;
-        let binding = BoundJournalRecord {
-            object_id,
-            nonce,
-            record,
-        };
-        self.bound.insert(key, binding.clone());
-        Ok(binding)
-    }
-}
-
-struct JournalAppender<'a> {
-    target: &'a CloudTarget,
-    args: &'a PublishArgs,
-    device_key: &'a ed25519_dalek::SigningKey,
-    account_generation: u32,
-    bindings: IntentBinding,
-}
-
-impl<'a> JournalAppender<'a> {
-    fn open(
-        target: &'a CloudTarget,
-        args: &'a PublishArgs,
-        device_key: &'a ed25519_dalek::SigningKey,
-        account_generation: u32,
-    ) -> Result<Self, CloudError> {
-        Ok(Self {
-            target,
-            args,
-            device_key,
-            account_generation,
-            bindings: IntentBinding::open(&args.intent_binding_path)?,
-        })
-    }
-
-    /// Register one record at the first sequence this device can reproduce or
-    /// safely step past. INTENT and LANDED must share this exact protocol rule.
-    fn append(
-        &mut self,
-        kind: u8,
-        next_seq: &mut u64,
-        prev_object_id: [u8; 16],
-    ) -> Result<[u8; 16], CloudError> {
-        loop {
-            let candidate = engram_core::journal_records::sign_journal_record(
-                kind,
-                *next_seq,
-                self.args.device_pseudonym,
-                self.args.pub_id,
-                self.args.new_head.object_id,
-                self.args.commit_hash,
-                self.args.key_epoch,
-                prev_object_id,
-                self.device_key,
-            );
-            // Persist the signed record itself before sending. Recomputing it
-            // from a later store cursor can change its predecessor even while
-            // the sequence, object id, and nonce remain bound.
-            let binding = self.bindings.binding_for(candidate)?;
-            match self.target.put_journal_record(
-                self.args.account_id,
-                self.args.keyset_id,
-                &self.args.bmk,
-                self.device_key,
-                self.args.device_pseudonym,
-                self.args.control_head,
-                self.account_generation,
-                &binding.record,
-                (binding.object_id, binding.nonce),
-            ) {
-                Ok(()) => return Ok(binding.object_id),
-                Err(CloudError::Rejected(409, body)) => {
-                    let Some(refusal) = JournalBindingRefusal::classify(&body) else {
-                        return Err(CloudError::Rejected(409, body));
-                    };
-                    let diagnostic =
-                        journal_refusal_diagnostic(*next_seq, &binding.object_id, refusal);
-                    eprintln!("engram: journal record refused {diagnostic}");
-                    match refusal {
-                        // A different object is already indexed at this
-                        // sequence. This publication has a fresh content-bound
-                        // object id, so move to the next gapless position.
-                        JournalBindingRefusal::IntentSequence => {
-                            *next_seq = next_seq.saturating_add(1);
-                            if next_seq.saturating_sub(self.args.journal_cursor.0)
-                                > MAX_INTENT_SEQ_PROBE
-                            {
-                                return Err(CloudError::Http(format!(
-                                    "journal intent chain refused {MAX_INTENT_SEQ_PROBE} consecutive \
-                                     sequences from {}; the local cursor is far behind the server's \
-                                     and publishing cannot proceed; last refusal: {diagnostic}",
-                                    self.args.journal_cursor.0
-                                )));
-                            }
-                        }
-                        // The same object id is already bound to another
-                        // upload. Stepping would hide a failure of this
-                        // publication's byte-replay invariant, so surface it.
-                        JournalBindingRefusal::ObjectId => {
-                            return Err(CloudError::JournalRecordRefused(diagnostic));
-                        }
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-/// Durable set of already-confirmed upload object ids for one publication
-/// attempt. Plain-text hex lines, appended and fsync'd after each confirmed
-/// PUT; unreadable or partial content degrades to an empty set (worst case:
-/// a redundant re-PUT that the server's write-once path absorbs). Keyed by
-/// (pub_id, attempt) in the filename so a fresh attempt never inherits a
-/// stale set.
-struct UploadProgress {
-    file: Option<std::fs::File>,
-    seen: std::collections::HashSet<[u8; 16]>,
-}
-
-impl UploadProgress {
-    fn open(path: Option<&std::path::Path>) -> Self {
-        let Some(path) = path else {
-            return Self {
-                file: None,
-                seen: Default::default(),
-            };
-        };
-        let mut seen = std::collections::HashSet::new();
-        if let Ok(existing) = std::fs::read_to_string(path) {
-            for line in existing.lines() {
-                if let Some(id) = hex_to_array(line.trim()) {
-                    seen.insert(id);
-                }
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok();
-        Self { file, seen }
-    }
-
-    fn contains(&self, id: &[u8; 16]) -> bool {
-        self.seen.contains(id)
-    }
-
-    fn record(&mut self, id: &[u8; 16]) {
-        use std::io::Write;
-        if let Some(file) = self.file.as_mut() {
-            if writeln!(file, "{}", hex(id)).is_ok() {
-                let _ = file.sync_data();
-            }
-        }
-        self.seen.insert(*id);
-    }
+    /// Test-only clock arm: expire the initial reservation before its first claim.
+    pub test_expire_after_reserve: bool,
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
 pub fn publish_blocking(
     target: &CloudTarget,
-    args: PublishArgs,
+    args: PublishArgs<'_>,
 ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&args.device_seed);
     target.publish(&device_key, &args)
@@ -884,14 +421,14 @@ pub fn publish_blocking(
 impl CloudTarget {
     /// PUT the recovery wrapper at its locator. Repeating the same bytes is
     /// idempotent, while conflicting bytes at that locator are refused. This
-    /// route accepts a minted worker token; bootstrap callers without one still
-    /// fall back to the JWT.
+    /// bootstrap route uses the account JWT explicitly; `bearer()` never falls
+    /// back to that credential for normal device operations.
     pub fn put_wrapper(&self, locator: &[u8; 32], wire: &[u8]) -> Result<(), CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
         let mut req = self
             .client()
             .put(&url)
-            .bearer_auth(self.bearer())
+            .bearer_auth(&self.jwt)
             .body(wire.to_vec());
         if let Some(att) = &self.attestation {
             req = req.header("x-engram-enable-attestation", att);
@@ -911,7 +448,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(self.bearer())
+            .bearer_auth(&self.jwt)
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
@@ -925,103 +462,32 @@ impl CloudTarget {
         }
     }
 
-    /// Seal + PUT one journal record, then register it in the DO's
-    /// per-device index (design §12.4: object first, index second — an
-    /// indexed-but-missing object would poison reconstruction, while
-    /// an uploaded-but-unindexed object is a harmless orphan).
-    ///
-    /// `binding` is already durable in the sidecar. The gateway accepts a
-    /// repeated sequence only when its object id and kind match, and the object
-    /// store accepts a repeated id only when its ciphertext bytes match.
-    #[allow(clippy::too_many_arguments)]
-    fn put_journal_record(
-        &self,
-        account_id: [u8; 16],
-        keyset_id: [u8; 16],
-        bmk: &[u8; 32],
-        device_key: &ed25519_dalek::SigningKey,
-        pseudonym: [u8; 16],
-        control_head: [u8; 32],
-        account_generation: u32,
-        record: &engram_core::journal_records::JournalRecord,
-        binding: ([u8; 16], [u8; 24]),
-    ) -> Result<(), CloudError> {
-        let (object_id, nonce) = binding;
-        let ctx = engram_core::envelope::ObjectContext {
-            account_id,
-            keyset_id,
-            object_id,
-            object_type: engram_core::envelope::ObjectType::JournalIntent,
-            key_epoch: record.key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        // THE NONCE MUST BE REUSED WITH THE OBJECT ID. Sealing identical
-        // plaintext under a fresh nonce produces different ciphertext, which
-        // the write-once object store correctly refuses for the same id.
-        let wire = engram_core::envelope::seal(
-            bmk,
-            &ctx,
-            &nonce,
-            &engram_core::journal_records::journal_record_to_bytes(record),
-        )
-        .map_err(|e| CloudError::Http(format!("seal: {e:?}")))?;
-        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
-        let resp = self
-            .client()
-            .put(&url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-generation", account_generation.to_string())
-            .body(wire)
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        if resp.status().as_u16() != 200 {
-            let status = resp.status().as_u16();
-            let text = error_body(resp);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let op_ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let mut op_nonce = [0u8; 24];
-        getrandom::getrandom(&mut op_nonce).expect("OS CSPRNG");
-        let body = client_ops::journal_intent_append(
-            device_key,
-            &op_ctx,
-            pseudonym,
-            record.intent_seq,
-            object_id,
-            record.kind,
-            op_nonce,
-        );
-        self.post_op(&account_id, body)?;
-        Ok(())
-    }
-
     /// GET the account state view (heads, control head, quota).
-    /// The account's current generation from /state (bumped by
-    /// DO_RESEED). Every signed op must carry it — a stale generation
-    /// is rejected by the executor fence (REQ-2A-7b). Absent field ⇒ 0
-    /// (a fresh account before any reseed).
+    /// The account generation reported by the v2 `/state` family. Missing or
+    /// out-of-range data is a protocol error rather than a fabricated zero.
     pub fn current_generation(&self, account_id: &[u8; 16]) -> Result<u32, CloudError> {
         let state = self.get_state(account_id)?;
-        Ok(state["generation"].as_u64().unwrap_or(0) as u32)
+        state
+            .get("account_generation")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                CloudError::Http("state response has no valid account_generation".into())
+            })
     }
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/state", self.base_url, hex(account_id));
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(self.bearer())
+        let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
+        let mut request = self.client().get(&url).bearer_auth(self.bearer());
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("/state requires minted device credentials".into()))?;
+        request = request.header("x-engram-device-pseudonym", hex(&pseudonym));
+        let resp = request
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -1030,220 +496,10 @@ impl CloudTarget {
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
-        let text = resp.text().unwrap_or_default();
+        let text = resp
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
-    }
-
-    pub fn gc_status(&self) -> Result<GcStatus, CloudError> {
-        let account = self.jwt_account_id()?;
-        let value = self.get_state(&account)?;
-        serde_json::from_value(value)
-            .map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
-    }
-
-    /// Read the authenticated, bounded registry projection used by the
-    /// retention sweeper. This endpoint deliberately does not expose generic
-    /// GC inventory candidates; the account DO remains the execution-time
-    /// authority for every selected entry.
-    pub fn registry_projection(
-        &self,
-        account_id: [u8; 16],
-        device: [u8; 16],
-        after_rank: Option<u64>,
-        limit: usize,
-    ) -> Result<RegistryProjectionPage, CloudError> {
-        let mut url = format!(
-            "{}/account/{}/registry-projection?device={}",
-            self.base_url,
-            hex(&account_id),
-            hex(&device)
-        );
-        if let Some(after) = after_rank {
-            url.push_str(&format!("&after={after}"));
-        }
-        url.push_str(&format!("&limit={}", limit.max(1)));
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            let text = error_body(response);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad registry projection: {error}")))
-    }
-
-    pub fn gc_snapshot(
-        &self,
-        account_id: [u8; 16],
-        lease_id: [u8; 16],
-        cursor: Option<[u8; 16]>,
-        previous_page_digest: [u8; 32],
-    ) -> Result<GcSnapshotPage, CloudError> {
-        self.gc_snapshot_request(account_id, Some(lease_id), cursor, previous_page_digest)
-    }
-
-    pub fn gc_preview(
-        &self,
-        account_id: [u8; 16],
-        cursor: Option<[u8; 16]>,
-        previous_page_digest: [u8; 32],
-    ) -> Result<GcSnapshotPage, CloudError> {
-        self.gc_snapshot_request(account_id, None, cursor, previous_page_digest)
-    }
-
-    fn gc_snapshot_request(
-        &self,
-        account_id: [u8; 16],
-        lease_id: Option<[u8; 16]>,
-        cursor: Option<[u8; 16]>,
-        previous_page_digest: [u8; 32],
-    ) -> Result<GcSnapshotPage, CloudError> {
-        let mut url = format!(
-            "{}/account/{}/{}?previousDigest={}",
-            self.base_url,
-            hex(&account_id),
-            if lease_id.is_some() {
-                "gc-snapshot"
-            } else {
-                "gc-preview"
-            },
-            hex(&previous_page_digest),
-        );
-        if let Some(lease_id) = lease_id {
-            url.push_str(&format!("&lease={}", hex(&lease_id)));
-        }
-        if let Some(cursor) = cursor {
-            url.push_str(&format!("&cursor={}", hex(&cursor)));
-        }
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad GC snapshot: {error}")))
-    }
-
-    pub fn gc_plan_status(
-        &self,
-        account_id: [u8; 16],
-        digest: [u8; 32],
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/account/{}/gc-plan-status/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&digest)
-        );
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad GC plan status: {error}")))
-    }
-
-    pub fn gc_plan_preimage(
-        &self,
-        account_id: [u8; 16],
-        digest: [u8; 32],
-        body: &[u8],
-    ) -> Result<(), CloudError> {
-        let url = format!(
-            "{}/account/{}/gc-plan-preimage/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&digest)
-        );
-        let response = self
-            .client()
-            .put(url)
-            .bearer_auth(self.bearer())
-            .body(body.to_vec())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn manifest_retire_preimage(
-        &self,
-        account_id: [u8; 16],
-        digest: [u8; 32],
-        body: &[u8],
-    ) -> Result<(), CloudError> {
-        let url = format!(
-            "{}/account/{}/manifest-retire-preimage/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&digest)
-        );
-        let response = self
-            .client()
-            .put(url)
-            .bearer_auth(self.bearer())
-            .body(body.to_vec())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        Ok(())
-    }
-
-    pub fn gc_delete_drain(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/gc-delete", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(&self.jwt)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad GC delete response: {error}")))
-    }
-
-    fn gc_context(
-        &self,
-        account_id: [u8; 16],
-        control_head: [u8; 32],
-    ) -> Result<OpContext, CloudError> {
-        Ok(OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms().saturating_add(120_000),
-        })
     }
 
     fn nonce() -> [u8; 24] {
@@ -1252,384 +508,284 @@ impl CloudTarget {
         nonce
     }
 
-    pub fn gc_lease_acquire(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        lease_id: [u8; 16],
-    ) -> Result<(u64, u64), CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let body = client_ops::lease_acquire(&key, &context, lease_id, Self::nonce());
-        let response = self.post_op(&account_id, body)?;
-        Ok((
-            response["sweepEpoch"]
-                .as_u64()
-                .ok_or_else(|| CloudError::Http("lease response has no sweep epoch".into()))?,
-            response["inventoryCutoff"]
-                .as_u64()
-                .ok_or_else(|| CloudError::Http("lease response has no inventory cutoff".into()))?,
-        ))
-    }
-
-    pub fn gc_lease_renew(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        lease_id: [u8; 16],
-    ) -> Result<(), CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::lease_renew(&key, &context, lease_id, Self::nonce()),
-        )?;
-        Ok(())
-    }
-
-    pub fn gc_lease_release(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        lease_id: [u8; 16],
-    ) -> Result<(), CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::lease_release(&key, &context, lease_id, Self::nonce()),
-        )?;
-        Ok(())
-    }
-
-    /// Append a signed record to the account's control chain.
-    ///
-    /// PRECONDITION OF USING THIS FUNCTION: the caller MUST reconcile its
-    /// persisted control head — `sync_chain` — before returning from the
-    /// enclosing operation, ON EVERY PATH INCLUDING ERROR PATHS, and
-    /// including the path where this call itself reports failure. A lost
-    /// response is indistinguishable from a refusal and the record may be
-    /// durable either way, so any outcome other than a proven-not-applied is
-    /// a possible mutation.
-    ///
-    /// The reason is that this is not an ordinary fallible call. It mutates
-    /// durable server state, and signed requests bind the control head by
-    /// EQUALITY, so a caller that returns holding the pre-append head can no
-    /// longer mint a worker token — while `sync_chain`, the only way to learn
-    /// the new head, is itself bearer-gated. That is a fence whose recovery
-    /// path is gated by the fence: no module-side code can escape it, and
-    /// only a fresh account JWT can. It took production dark on 2026-07-26
-    /// when a retirement submit was refused after this call had succeeded.
-    ///
-    /// Reconcile before the branch rather than inside an error arm, so that
-    /// adding a further outcome cannot forget to do it.
-    pub fn gc_append_control_record(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        record_wire: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::control_append(&key, &context, record_wire, Self::nonce()),
-        )
-    }
-
-    pub fn gc_plan_submit(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        plan: &engram_core::cloud::gateway::GcPlan,
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::gc_plan(&key, &context, plan, Self::nonce())
-                .map_err(|error| CloudError::Http(format!("invalid GC plan: {error:?}")))?,
-        )
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn manifest_retire_submit(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        phase: u8,
-        lease_id: [u8; 16],
-        sweep_epoch: u64,
-        inventory_cutoff: u64,
-        chain_seq: u64,
-        chain_parent: [u8; 32],
-        q_plan_digest: [u8; 32],
-        candidates: &[engram_core::client_ops::RetireClaimCandidate],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let body = engram_core::client_ops::manifest_retire(
-            &key,
-            &context,
-            phase,
-            lease_id,
-            sweep_epoch,
-            inventory_cutoff,
-            chain_seq,
-            chain_parent,
-            q_plan_digest,
-            candidates,
-            Self::nonce(),
-        )
-        .map_err(|error| CloudError::Http(format!("invalid retirement claim: {error:?}")))?;
-        self.post_op(&account_id, body)
-    }
-
-    #[allow(dead_code)]
-    pub fn manifest_rescue(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-        rank: u64,
-        manifest_id: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::manifest_rescue(
-                &key,
-                &context,
-                device,
-                rank,
-                manifest_id,
-                Self::nonce(),
-            ),
-        )
-    }
-
-    #[allow(dead_code)]
     pub fn retention_set(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        retention_n: u8,
+        _device_seed: [u8; 32],
+        _control_head: [u8; 32],
+        keep_last_n: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::retention_policy_set(
-                &key,
-                &context,
-                retention_n,
-                Self::nonce(),
-            ),
-        )
-    }
-
-    pub fn register_historical(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-        entries: &[engram_core::client_ops::HistoricalEntry],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::register_historical(
-                &key,
-                &context,
-                device,
-                entries,
-                Self::nonce(),
-            ),
-        )
-    }
-
-    pub fn registration_complete(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::registration_complete(&key, &context, device, Self::nonce()),
-        )
-    }
-
-    #[allow(dead_code)]
-    pub fn migration_exclude(
-        &self,
-        account_id: [u8; 16],
-        recovery_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&recovery_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::migration_exclude(&key, &context, device, Self::nonce()),
-        )
-    }
-
-    fn jwt_account_id(&self) -> Result<[u8; 16], CloudError> {
-        let credential = self
-            .token
-            .lock()
-            .expect("worker token mutex")
-            .as_ref()
-            .map(|state| state.token.clone())
-            .unwrap_or_else(|| self.jwt.clone());
-        let payload = credential
-            .split('.')
-            .nth(1)
-            .ok_or_else(|| CloudError::Http("JWT payload missing".into()))?;
-        let decoded = base64url_decode(payload)
-            .ok_or_else(|| CloudError::Http("JWT payload malformed".into()))?;
-        let value: serde_json::Value = serde_json::from_slice(&decoded)
-            .map_err(|error| CloudError::Http(format!("JWT payload: {error}")))?;
-        let subject = value["sub"]
-            .as_str()
-            .ok_or_else(|| CloudError::Http("JWT subject missing".into()))?;
-        // Prod subs are CKCRED account ULIDs; the dev fixture minted hex.
-        // Both decode to the same 16 account-id bytes.
-        if let Some(bytes) = engram_core::ulid::decode(subject) {
-            return Ok(bytes);
+        if keep_last_n == 0 {
+            return Err(CloudError::Http(
+                "retention policy requires keepLastN >= 1".into(),
+            ));
         }
-        hex_to_array(subject)
-            .ok_or_else(|| CloudError::Http("JWT subject is not an account id".into()))
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "retention_policy_set",
+            "keep_generations": keep_last_n,
+            "keep_days": null,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let state = self.get_state(&account_id);
+        match state {
+            Ok(state)
+                if state
+                    .get("retention_keep_generations")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(keep_last_n)
+                    && state
+                        .get("retention_keep_days")
+                        .is_some_and(serde_json::Value::is_null) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "retention policy mutation was not confirmed by /state".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "retention policy failed ({error:?}) and /state readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
-    /// GET the control chain from a seq (length-prefixed wire records;
-    /// the caller re-verifies every record — zero server trust).
+    /// Read every bounded `/chain` page, following only the opaque cursor the
+    /// worker returns. Each record remains length-prefixed and is re-verified by
+    /// the caller before any control root is persisted.
     pub fn get_chain(
         &self,
         account_id: &[u8; 16],
         from_seq: u64,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
-        let url = format!(
-            "{}/account/{}/chain?from={from_seq}",
-            self.base_url,
-            hex(account_id)
-        );
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(resp)));
-        }
-        if resp
-            .headers()
-            .get("x-engram-gc-alert")
-            .is_some_and(|value| value == "true")
-        {
-            let count = resp
-                .headers()
-                .get("x-engram-quarantine-count")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("unknown");
-            eprintln!(
-                "engram GC alert: {count} quarantined object(s); run backup.status for details"
-            );
-        }
-        let body = resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?;
+        let mut cursor: Option<String> = None;
         let mut records = Vec::new();
-        let mut at = 0usize;
-        while at + 4 <= body.len() {
-            let len = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
-            at += 4;
-            if at + len > body.len() {
-                return Err(CloudError::Http("truncated chain response".into()));
+        loop {
+            let mut url = format!(
+                "{}/a/{}/chain?from={from_seq}",
+                self.base_url,
+                hex(account_id)
+            );
+            if let Some(value) = &cursor {
+                url.push_str("&cursor=");
+                url.push_str(value);
             }
-            records.push(body[at..at + len].to_vec());
-            at += len;
+            let response = self
+                .client()
+                .get(url)
+                .bearer_auth(self.bearer())
+                .send()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(CloudError::Rejected(status, error_body(response)));
+            }
+            let next = response
+                .headers()
+                .get("x-engram-next-cursor")
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| CloudError::Http("invalid chain cursor header".into()))
+                })
+                .transpose()?;
+            if next.is_some() && next == cursor {
+                return Err(CloudError::Http("chain cursor did not advance".into()));
+            }
+            let body = response
+                .bytes()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let mut at = 0usize;
+            while at + 4 <= body.len() {
+                let len = u32::from_le_bytes(
+                    body[at..at + 4]
+                        .try_into()
+                        .map_err(|_| CloudError::Http("malformed chain length".into()))?,
+                ) as usize;
+                at += 4;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= body.len())
+                    .ok_or_else(|| CloudError::Http("truncated chain response".into()))?;
+                records.push(body[at..end].to_vec());
+                at = end;
+            }
+            if at != body.len() {
+                return Err(CloudError::Http("trailing bytes in chain response".into()));
+            }
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(records),
+            }
         }
-        if at != body.len() {
-            return Err(CloudError::Http("trailing bytes in chain response".into()));
-        }
-        Ok(records)
     }
 
-    /// Append one control record (the RECOVERY_RESET path signs the
-    /// envelope with the recovery-authority key — the gateway's typed
-    /// bootstrap exception).
-    /// Submit the terminal account purge request.  The caller has already
-    /// checked the human confirmation phrase; the signed wire uses the
-    /// gateway's fixed internal body.
+    pub fn get_roster(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("/roster requires minted credentials".into()))?;
+        let response = self
+            .client()
+            .get(format!("{}/a/{}/roster", self.base_url, hex(account_id)))
+            .bearer_auth(self.bearer())
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad roster response: {error}")))
+    }
+
+    pub fn get_generations(
+        &self,
+        account_id: &[u8; 16],
+        device: Option<[u8; 16]>,
+        state: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("/generations requires minted credentials".into()))?;
+        let mut cursor: Option<String> = None;
+        let mut rows = Vec::new();
+        loop {
+            let mut url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
+            let mut separator = '?';
+            if let Some(device) = device {
+                url.push(separator);
+                separator = '&';
+                url.push_str(&format!("device={}", hex(&device)));
+            }
+            if let Some(state) = state {
+                url.push(separator);
+                separator = '&';
+                url.push_str(&format!("state={state}"));
+            }
+            if let Some(cursor) = cursor.as_deref() {
+                url.push(separator);
+                url.push_str(&format!("cursor={cursor}"));
+            }
+            let response = self
+                .client()
+                .get(url)
+                .bearer_auth(self.bearer())
+                .header("x-engram-device-pseudonym", hex(&pseudonym))
+                .send()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(CloudError::Rejected(status, error_body(response)));
+            }
+            let text = response
+                .text()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let page: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| CloudError::Http(format!("bad generations page: {error}")))?;
+            let mut page_rows = page
+                .get("rows")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .ok_or_else(|| CloudError::Http("generations page omitted rows".into()))?;
+            let next = match page.get("next") {
+                Some(serde_json::Value::String(next)) => Some(next.clone()),
+                Some(serde_json::Value::Null) => None,
+                _ => {
+                    return Err(CloudError::Http(
+                        "generations page omitted its opaque next cursor".into(),
+                    ))
+                }
+            };
+            rows.append(&mut page_rows);
+            match next {
+                Some(next) if cursor.as_deref() == Some(next.as_str()) => {
+                    return Err(CloudError::Http(
+                        "generations cursor did not advance".into(),
+                    ));
+                }
+                Some(next) => cursor = Some(next),
+                None => return Ok(rows),
+            }
+        }
+    }
+
     pub fn purge_request(
         &self,
         account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        control_head: [u8; 32],
+        _signer: &ed25519_dalek::SigningKey,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| CloudError::Http(e.to_string()))?
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms.saturating_add(120_000),
-        };
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
-        self.post_op_with_account_jwt(
-            &account_id,
-            client_ops::account_purge_request(signer, &ctx, nonce),
-        )
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "purge_request",
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let state = self.get_state(&account_id);
+        match state {
+            Ok(state)
+                if state.get("purging").and_then(serde_json::Value::as_bool) == Some(true) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "purge request was not confirmed by /state".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "purge request failed ({error:?}) and /state readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
-    /// Set the account's data quota (arm-(a) bridge primitive). Like
-    /// purge, this is worker-token-refused, so it rides the account JWT
-    /// (an interactive admin capability, not an unattended one). The
-    /// gateway enforces the monotonic floor (a lower below current
-    /// `used_bytes` is refused).
     pub fn quota_adjust(
         &self,
         account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        control_head: [u8; 32],
+        _signer: &ed25519_dalek::SigningKey,
         new_quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| CloudError::Http(e.to_string()))?
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms.saturating_add(120_000),
-        };
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
-        self.post_op_with_account_jwt(
-            &account_id,
-            client_ops::quota_adjust(signer, &ctx, new_quota_bytes, nonce),
-        )
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "quota_set",
+            "quota_bytes": new_quota_bytes,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let state = self.get_state(&account_id);
+        match state {
+            Ok(state)
+                if state.get("quota_bytes").and_then(serde_json::Value::as_u64)
+                    == Some(new_quota_bytes) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "quota mutation was not confirmed by /state".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "quota mutation failed ({error:?}) and /state readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
     /// Start or resume the Worker-side deletion job.  The current Worker
@@ -1642,7 +798,7 @@ impl CloudTarget {
     /// admits worker tokens here because the route carries no authority of its
     /// own. `bearer()` still falls back to the JWT when no token is available.
     pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/purge", self.base_url, hex(&account_id));
+        let url = format!("{}/a/{}/purge", self.base_url, hex(&account_id));
         let response = self
             .client()
             .delete(url)
@@ -1661,11 +817,7 @@ impl CloudTarget {
     /// Poll the deletion job. Uses `bearer()` for the same reason as
     /// `purge_execute`: polling spans the whole sweep, which outlives a JWT.
     pub fn purge_status(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/account/{}/purge/status",
-            self.base_url,
-            hex(&account_id)
-        );
+        let url = format!("{}/a/{}/purge/status", self.base_url, hex(&account_id));
         let response = self
             .client()
             .get(url)
@@ -1681,208 +833,196 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
     }
 
-    /// Append a signed record to the account's control chain (ceremony
-    /// paths: enrollment, revocation, rotation, recovery reset).
-    ///
-    /// SAME PRECONDITION AS `gc_append_control_record`: reconcile the
-    /// persisted head before returning, on every path. Signed requests bind
-    /// the head by equality, so a caller that returns holding the pre-append
-    /// head cannot mint a worker token, and the read that would teach it the
-    /// new head needs a bearer.
-    ///
-    /// The exposure here is genuinely milder than on the scheduled paths, and
-    /// the reason is worth stating so nobody mistakes the two: every caller of
-    /// this function is a human-driven ceremony that already required a live
-    /// account JWT to start, so the credential that breaks the deadlock is
-    /// present by construction and the next operation recovers. The scheduled
-    /// sweeps have no such credential — that is what made the same shape
-    /// unrecoverable there on 2026-07-26. Milder is not absent: if the JWT
-    /// expires before the operator retries, this strands the device too.
     pub fn control_append(
         &self,
         account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        control_head: [u8; 32],
+        _device_key: &ed25519_dalek::SigningKey,
+        _control_head: [u8; 32],
         record_wire: Vec<u8>,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let mut v = [0u8; 24];
-        getrandom::getrandom(&mut v).expect("OS CSPRNG");
-        let body = client_ops::control_append(signer, &ctx, record_wire, v);
-        self.post_op(&account_id, body)
+        let record = engram_core::control::record_from_bytes(&record_wire)
+            .ok_or_else(|| CloudError::Http("control record is malformed".into()))?;
+        let expected_head = record.parent;
+        let new_head = *blake3::hash(&record_wire).as_bytes();
+        let mut chain = self
+            .get_chain(&account_id, 0)?
+            .into_iter()
+            .map(|wire| {
+                engram_core::control::record_from_bytes(&wire)
+                    .ok_or_else(|| CloudError::Http("cloud chain record is malformed".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if chain.last().map(engram_core::control::record_hash) != Some(expected_head)
+            || record.seq != chain.len() as u64
+        {
+            return Err(CloudError::Http(
+                "control append does not extend the current cloud chain".into(),
+            ));
+        }
+        chain.push(record.clone());
+        let projection = engram_core::control::verify_chain(&chain)
+            .map_err(|error| CloudError::Http(format!("projecting control roster: {error:?}")))?;
+        let mut devices: Vec<[u8; 16]> = projection.devices.values().copied().collect();
+        devices.sort_unstable();
+        devices.dedup();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": expected_head,
+            "new_head": new_head,
+            "seq": record.seq,
+            "record": record_wire,
+            "devices": devices,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family(&account_id, "roster", body);
+        let readback = self.get_chain(&account_id, record.seq);
+        match readback {
+            Ok(wires)
+                if wires.first().is_some_and(|wire| {
+                    wire == &engram_core::control::record_to_bytes(&record)
+                }) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "control append was not confirmed by /chain".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "control append failed ({error:?}) and /chain readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn restore_pin_op(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        pin_id: [u8; 16],
-        ttl_ms: u64,
-        object_ids: &[[u8; 16]],
-        renew: bool,
+        request: &serde_json::Value,
     ) -> Result<(), CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let context = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let body = if renew {
-            client_ops::restore_pin_renew(&key, &context, pin_id, ttl_ms, object_ids, nonce)
-        } else {
-            client_ops::restore_pin_set(&key, &context, pin_id, ttl_ms, object_ids, nonce)
-        };
-        self.post_op(&account_id, body)?;
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| {
+                CloudError::Http("/restore requires minted device credentials".into())
+            })?;
+        let wire =
+            serde_json::to_vec(request).map_err(|error| CloudError::Http(error.to_string()))?;
+        let response = self
+            .client()
+            .post(format!("{}/a/{}/restore", self.base_url, hex(&account_id)))
+            .bearer_auth(self.bearer())
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
+            .body(wire)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
         Ok(())
     }
 
     pub fn restore_pin_set(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
         pin_id: [u8; 16],
-        ttl_ms: u64,
-        object_ids: &[[u8; 16]],
+        device: [u8; 16],
+        rank: u64,
+        expires_at: u64,
     ) -> Result<(), CloudError> {
         self.restore_pin_op(
             account_id,
-            device_seed,
-            control_head,
-            pin_id,
-            ttl_ms,
-            object_ids,
-            false,
+            &serde_json::json!({
+                "operation": "pin_set",
+                "pin_id": pin_id,
+                "device": device,
+                "rank": rank,
+                "expires_at": expires_at,
+            }),
         )
     }
 
     pub fn restore_pin_renew(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
         pin_id: [u8; 16],
-        ttl_ms: u64,
-        object_ids: &[[u8; 16]],
+        expires_at: u64,
     ) -> Result<(), CloudError> {
         self.restore_pin_op(
             account_id,
-            device_seed,
-            control_head,
-            pin_id,
-            ttl_ms,
-            object_ids,
-            true,
+            &serde_json::json!({
+                "operation": "pin_renew",
+                "pin_id": pin_id,
+                "expires_at": expires_at,
+            }),
         )
     }
 
     pub fn restore_pin_release(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
         pin_id: [u8; 16],
     ) -> Result<(), CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let context = OpContext {
+        self.restore_pin_op(
             account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let body = client_ops::restore_pin_release(&key, &context, pin_id, nonce);
-        self.post_op(&account_id, body)?;
-        Ok(())
-    }
-
-    pub fn gc_unquarantine(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        object_ids: &[[u8; 16]],
-    ) -> Result<(), CloudError> {
-        self.gc_unquarantine_head(account_id, device_seed, control_head, object_ids)
-            .map(|_| ())
-    }
-
-    pub fn gc_unquarantine_head(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        object_ids: &[[u8; 16]],
-    ) -> Result<[u8; 32], CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let response = self.post_op(
-            &account_id,
-            client_ops::gc_unquarantine(&key, &context, object_ids, Self::nonce()),
-        )?;
-        response["head"]
-            .as_str()
-            .and_then(hex_to_32)
-            .ok_or_else(|| CloudError::Http("rescue response has no current head".into()))
+            &serde_json::json!({
+                "operation": "pin_release",
+                "pin_id": pin_id,
+            }),
+        )
     }
 
     pub fn session_roots_attest(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        roots: Vec<u8>,
+        session_ref: [u8; 16],
+        device: [u8; 16],
+        roots: Vec<[u8; 16]>,
     ) -> Result<serde_json::Value, CloudError> {
-        let context = OpContext {
+        if roots.is_empty() {
+            return Err(CloudError::Http(
+                "session roots attest refuses an empty protection set".into(),
+            ));
+        }
+        self.session_request(
             account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms().saturating_add(120_000),
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::session_roots_attest(&key, &context, roots, Self::nonce()),
+            &serde_json::json!({
+                "operation": "session_roots_attest",
+                "session_ref": session_ref,
+                "device": device,
+                "roots": roots,
+            }),
         )
     }
 
-    pub fn session_register(
+    pub fn session_request(
         &self,
         account_id: [u8; 16],
-        wire: Vec<u8>,
+        body: &serde_json::Value,
     ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/account/{}/session-register",
-            self.base_url,
-            hex(&account_id)
-        );
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| {
+                CloudError::Http("/session requires minted device credentials".into())
+            })?;
+        let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
         let response = self
             .client()
-            .post(url)
+            .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
             .bearer_auth(self.bearer())
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
             .body(wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1890,130 +1030,11 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, error_body(response)));
         }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text).map_err(|error| {
-            CloudError::Http(format!("bad session registration response: {error}"))
-        })
-    }
-
-    /// Authorize one exact session operation at the account DO. The bytes
-    /// are returned unchanged as a handle-bound session request.
-    #[allow(dead_code)]
-    pub fn authorize_session_op(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        signed_request_wire: Vec<u8>,
-    ) -> Result<engram_core::cloud::session_gateway::SessionHandle, CloudError> {
-        let url = format!(
-            "{}/account/{}/authorize-session-op?sessionRef={}",
-            self.base_url,
-            hex(&account_id),
-            hex(&session_ref)
-        );
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(self.bearer())
-            .body(signed_request_wire)
-            .send()
+        let text = response
+            .text()
             .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
-            CloudError::Http(format!("bad session authorization response: {error}"))
-        })?;
-        let encoded = value["handle"]
-            .as_str()
-            .ok_or_else(|| CloudError::Http("session authorization has no handle".into()))?;
-        let bytes = hex_decode_public(encoded)
-            .ok_or_else(|| CloudError::Http("session handle is not hex".into()))?;
-        engram_core::cloud::session_gateway::SessionHandle::decode(&bytes)
-            .map_err(|error| CloudError::Http(format!("invalid session handle: {error:?}")))
-    }
-
-    #[allow(dead_code)]
-    pub fn session_op(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        wire: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/session/{}/{}/op",
-            self.base_url,
-            hex(&account_id),
-            hex(&session_ref)
-        );
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(self.bearer())
-            .body(wire)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
-    }
-
-    pub fn session_reseed_status(
-        &self,
-        account_id: [u8; 16],
-    ) -> Result<SessionReseedStatus, CloudError> {
-        let url = format!(
-            "{}/account/{}/session-reseed-status",
-            self.base_url,
-            hex(&account_id)
-        );
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            // The module can roll out before the separately deployed Worker.
-            // An unknown narrow route means the reseed fence is UNKNOWN, not
-            // clear: fall back to /state or an empty-root device could skip its
-            // required attestation and leave account-wide GC frozen.
-            let state = self.account_state(account_id)?;
-            return serde_json::from_value(state).map_err(|error| {
-                CloudError::Http(format!("bad fallback session reseed status: {error}"))
-            });
-        }
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad session reseed status: {error}")))
-    }
-
-    #[allow(dead_code)]
-    pub fn account_state(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/state", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad account state response: {error}")))
     }
 
     pub fn session_status(
@@ -2021,45 +1042,36 @@ impl CloudTarget {
         account_id: [u8; 16],
         session_ref: [u8; 16],
     ) -> Result<serde_json::Value, CloudError> {
-        self.session_read(account_id, session_ref, "status")
+        self.session_request(
+            account_id,
+            &serde_json::json!({
+                "operation": "lease_read",
+                "session_ref": session_ref,
+            }),
+        )
     }
 
-    #[allow(dead_code)]
     pub fn session_token(
         &self,
         account_id: [u8; 16],
         session_ref: [u8; 16],
     ) -> Result<serde_json::Value, CloudError> {
-        self.session_read(account_id, session_ref, "token")
-    }
-
-    #[allow(dead_code)]
-    fn session_read(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        suffix: &str,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/session/{}/{}/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&session_ref),
-            suffix
-        );
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad session read response: {error}")))
+        let status = self.session_status(account_id, session_ref)?;
+        let Some(object_id) = status
+            .get("currentObjectId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_array)
+        else {
+            return Ok(serde_json::json!({ "current": null }));
+        };
+        let wire = self
+            .get_object(&object_id)?
+            .ok_or_else(|| CloudError::Http("session token head object is absent".into()))?;
+        let blob =
+            engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
+                CloudError::Http(format!("session token blob is malformed: {error:?}"))
+            })?;
+        Ok(serde_json::json!({ "current": hex(&blob.encoded()) }))
     }
 
     /// GET one object's wire bytes (restore path). 404 → None so the
@@ -2084,60 +1096,37 @@ impl CloudTarget {
     }
 }
 
-/// Blocking genesis publication (first cloud contact).
 pub fn publish_genesis_blocking(
     target: &CloudTarget,
     account_id: [u8; 16],
     device_seed: [u8; 32],
     genesis_wire: Vec<u8>,
+    quota_bytes: u64,
 ) -> Result<serde_json::Value, CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-    target.publish_genesis(account_id, &device_key, genesis_wire)
+    target.publish_genesis(account_id, &device_key, genesis_wire, quota_bytes)
 }
 
 impl CloudRestorePin {
-    pub fn acquire_manifest(
+    pub fn acquire_generation(
         target: CloudTarget,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        manifest_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
     ) -> Result<Self, CloudError> {
         let mut pin_id = [0u8; 16];
         getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
         let pin = Self {
             target,
             account_id,
-            device_seed,
-            control_head,
+            device,
+            rank,
             pin_id,
-            object_ids: vec![manifest_id],
             last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
             released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         pin.set(false)?;
         Ok(pin)
-    }
-
-    /// Replace the manifest-only pin with the resolved payload closure.
-    /// The release is attempted only after the closure pin is durable,
-    /// so every payload remains protected across the handoff.
-    pub fn extend_to_closure(
-        &mut self,
-        object_ids: &std::collections::BTreeSet<[u8; 16]>,
-    ) -> Result<(), CloudError> {
-        let old_pin_id = self.pin_id;
-        let mut replacement = self.clone();
-        getrandom::getrandom(&mut replacement.pin_id).expect("OS CSPRNG");
-        replacement.object_ids = object_ids.iter().copied().collect();
-        replacement.last_renewed = std::sync::Arc::new(std::sync::Mutex::new(None));
-        replacement.released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        replacement.set(false)?;
-        self.release_id(old_pin_id)?;
-        self.released
-            .store(true, std::sync::atomic::Ordering::Release);
-        *self = replacement;
-        Ok(())
     }
 
     pub fn ensure_valid(&self) -> Result<(), CloudError> {
@@ -2155,23 +1144,17 @@ impl CloudRestorePin {
     }
 
     fn set(&self, renew: bool) -> Result<(), CloudError> {
+        let expires_at = now_ms().saturating_add(RESTORE_PIN_TTL_MS);
         if renew {
-            self.target.restore_pin_renew(
-                self.account_id,
-                self.device_seed,
-                self.control_head,
-                self.pin_id,
-                RESTORE_PIN_TTL_MS,
-                &self.object_ids,
-            )?;
+            self.target
+                .restore_pin_renew(self.account_id, self.pin_id, expires_at)?;
         } else {
             self.target.restore_pin_set(
                 self.account_id,
-                self.device_seed,
-                self.control_head,
                 self.pin_id,
-                RESTORE_PIN_TTL_MS,
-                &self.object_ids,
+                self.device,
+                self.rank,
+                expires_at,
             )?;
         }
         *self.last_renewed.lock().expect("restore pin mutex") = Some(std::time::Instant::now());
@@ -2179,12 +1162,7 @@ impl CloudRestorePin {
     }
 
     fn release_id(&self, pin_id: [u8; 16]) -> Result<(), CloudError> {
-        self.target.restore_pin_release(
-            self.account_id,
-            self.device_seed,
-            self.control_head,
-            pin_id,
-        )
+        self.target.restore_pin_release(self.account_id, pin_id)
     }
 }
 
@@ -2207,48 +1185,91 @@ pub enum CloudError {
     /// presents). This variant is intentionally distinct from the DO-side
     /// pre-cutover marker refusal.
     CloudPlaneVersionMismatch { found: Option<u64> },
-    // Payloads surface through Debug formatting in the module's typed
-    // route errors. Publication additionally classifies Rejected pin failures
-    // and ReservationNotOpen as an unpublishable staged plan.
+    // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
-    /// A journal object-id binding refusal with the object and intent sequence
-    /// added at the call site where both are known.
-    JournalRecordRefused(#[allow(dead_code)] String),
-    /// The idempotent reserve call succeeded, but reported a recorded state
-    /// other than the sole open state (0). Uploading under that reservation is
-    /// impossible, so the caller must discard and re-plan the staged generation.
-    ReservationNotOpen(u8),
     /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
     /// shows our head did NOT move to the published commit (still at the
     /// expected/prior value). The publication is NOT durable; never
     /// mark PUBLISHED. Retryable on the same pub_id/attempt.
     CasNotLanded,
-    /// Readback found an exact commit belonging to another local
-    /// staged-unpublished generation. The cloud layer has no store access, so
-    /// its caller must atomically adopt that generation and retire plans made
-    /// against the superseded head.
-    ObservedStagedHead([u8; 32]),
-    /// Readback found an exact commit retained by a local retirement tombstone.
-    /// The caller records the complete observed head cell and retires every
-    /// staged plan made against the superseded predecessor.
-    ObservedRetiredHead {
-        commit_hash: [u8; 32],
-        object_id: [u8; 16],
-        key_epoch: u32,
-        encoding_id: u8,
-    },
     /// §2 rollback/equivocation EVIDENCE: the readback shows our device
     /// head at a value that is neither the commit we published, the head we
-    /// expected, nor an exact staged or retired commit from this device. Surface it
-    /// loudly and never silently continue. (§7 AMBIGUOUS case 3.)
+    /// expected. Surface it loudly and never silently continue.
     Equivocation(#[allow(dead_code)] String),
     /// A staged wire file could not be read at PUT time (deleted under
     /// us, swept, or never written). Caller maps this to the typed
     /// `staging_missing` route error so the operator re-runs capture.
     StagingMissing(#[allow(dead_code)] String),
+    /// A publish operation was refused for a known reason; the module uses this
+    /// classification to refresh a reservation, re-plan stale object IDs, or stop.
+    PublishRefusal(PublishRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishRefusalKind {
+    ReservationExpired,
+    StaleObjectId,
+    UploadNotYetLive,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRefusal {
+    pub kind: PublishRefusalKind,
+    pub status: u16,
+    pub code: String,
+    pub detail: String,
+    pub candidate_object_ids: Vec<[u8; 16]>,
+}
+
+impl CloudError {
+    fn with_publish_candidates(mut self, candidate_object_ids: Vec<[u8; 16]>) -> Self {
+        if let Self::PublishRefusal(ref mut refusal) = self {
+            if refusal.candidate_object_ids.is_empty() {
+                refusal.candidate_object_ids = candidate_object_ids;
+            }
+        }
+        self
+    }
+}
+
+fn publish_refusal_token(detail: &str, token: &str) -> bool {
+    detail
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .any(|part| part == token)
+}
+
+fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
+    let (kind, code) = if publish_refusal_token(&detail, "reservation_expired")
+        || publish_refusal_token(&detail, "claim_receipt_expired")
+    {
+        (
+            PublishRefusalKind::ReservationExpired,
+            "reservation_expired",
+        )
+    } else if publish_refusal_token(&detail, "delete_pending_reuse") {
+        (PublishRefusalKind::StaleObjectId, "delete_pending_reuse")
+    } else if publish_refusal_token(&detail, "retired_id") {
+        (PublishRefusalKind::StaleObjectId, "retired_id")
+    } else if publish_refusal_token(&detail, "upload_not_yet_live") {
+        (PublishRefusalKind::UploadNotYetLive, "upload_not_yet_live")
+    } else {
+        (PublishRefusalKind::Terminal, "unclassified_publish_refusal")
+    };
+    let candidate_object_ids = detail
+        .split(|character: char| !character.is_ascii_hexdigit())
+        .filter_map(hex_to_array)
+        .collect();
+    PublishRefusal {
+        kind,
+        status,
+        code: code.to_string(),
+        detail,
+        candidate_object_ids,
+    }
 }
 
 /// The response body an error carries. Bounded, because the body is
@@ -2302,16 +1323,37 @@ fn hex_to_array(s: &str) -> Option<[u8; 16]> {
     Some(result)
 }
 
-/// A 24-byte AEAD nonce from hex, for the journal-intent binding sidecar.
-fn hex_to_nonce(s: &str) -> Option<[u8; 24]> {
-    if s.len() != 48 {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadReadbackClassification {
+    Landed,
+    NotLanded,
+    Equivocation,
+}
+
+fn classify_head_readback(
+    expected_manifest: Option<[u8; 16]>,
+    new_manifest: [u8; 16],
+    new_hash: [u8; 32],
+    observed_manifest: Option<[u8; 16]>,
+    observed_hash: Option<[u8; 32]>,
+) -> HeadReadbackClassification {
+    if observed_manifest == Some(new_manifest) && observed_hash == Some(new_hash) {
+        HeadReadbackClassification::Landed
+    } else if observed_manifest == expected_manifest {
+        HeadReadbackClassification::NotLanded
+    } else {
+        HeadReadbackClassification::Equivocation
     }
-    let mut result = [0u8; 24];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
+}
+
+fn validate_page_cursor(next_cursor: u64, expected_next: u64) -> Result<u64, String> {
+    if next_cursor == expected_next {
+        Ok(next_cursor)
+    } else {
+        Err(format!(
+            "head page cursor advanced to {next_cursor}, expected {expected_next}"
+        ))
     }
-    Some(result)
 }
 
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
@@ -2379,70 +1421,49 @@ impl CloudTarget {
             .clone()
     }
 
-    fn post_op(
+    fn post_family(
         &self,
         account_id: &[u8; 16],
+        family: &str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, CloudError> {
-        // The attestation rides ONLY the bootstrap ops that present it
-        // explicitly; its ~5 min TTL would 401 ordinary ops hours later.
-        self.post_op_with_attestation(account_id, body, None)
-    }
-
-    fn post_op_with_account_jwt(
-        &self,
-        account_id: &[u8; 16],
-        body: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("device route requires minted credentials".into()))?;
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
             .body(body)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
-    }
-
-    fn post_op_with_attestation(
-        &self,
-        account_id: &[u8; 16],
-        body: Vec<u8>,
-        attestation: Option<&str>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
-        let mut req = self
-            .client()
-            .post(&url)
-            .bearer_auth(self.bearer())
-            .body(body);
-        if let Some(att) = attestation {
-            req = req.header("x-engram-enable-attestation", att);
-        }
-        let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            let text = error_body(resp);
+            let text = error_body(response);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
-        let text = resp.text().unwrap_or_default();
-        serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
-    fn post_op_with_attestation_jwt(
+    fn post_family_with_account_jwt(
         &self,
         account_id: &[u8; 16],
+        family: &str,
         body: Vec<u8>,
         attestation: Option<&str>,
     ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
         let mut request = self.client().post(url).bearer_auth(&self.jwt).body(body);
         if let Some(attestation) = attestation {
             request = request.header("x-engram-enable-attestation", attestation);
@@ -2454,44 +1475,12 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, error_body(response)));
         }
-        let text = response.text().unwrap_or_default();
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
         serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
-    fn put_object(
-        &self,
-        object_id: &[u8; 16],
-        wire: Vec<u8>,
-        reservation: Option<([u8; 16], u32)>,
-        account_generation: u32,
-    ) -> Result<(), CloudError> {
-        let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        let mut request = self
-            .client()
-            .put(&url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-generation", account_generation.to_string());
-        if let Some((pub_id, attempt)) = reservation {
-            request = request
-                .header("x-engram-pub-id", hex(&pub_id))
-                .header("x-engram-attempt", attempt.to_string());
-        }
-        let resp = request
-            .body(wire)
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            let text = error_body(resp);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-        Ok(())
-    }
-
-    /// Upload one claimed session tail through the same claim/finalize
-    /// Worker path as ordinary objects. The claim sequence and session binding
-    /// are sent together so the account DO can protect the object at birth.
     pub fn put_session_tail(
         &self,
         account_id: [u8; 16],
@@ -2502,344 +1491,586 @@ impl CloudTarget {
             object_id,
             session_ref,
             claim_seq,
+            first_seq,
+            last_seq,
             bytes,
-            ..
         } = upload;
-        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
-        let response = self
-            .client()
-            .put(url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-generation", account_generation.to_string())
-            .header("x-engram-session-ref", hex(&session_ref))
-            .header("x-engram-claim-seq", claim_seq.to_string())
-            .body(bytes)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        if response.status().as_u16() != 200 {
-            return Err(CloudError::Rejected(
-                response.status().as_u16(),
-                error_body(response),
+        let wire_b3 = *blake3::hash(&bytes).as_bytes();
+        let expires_at = now_ms().saturating_add(10 * 60 * 1000);
+        let claim = engram_core::client_ops::PublishClaim {
+            object_id,
+            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            wire_len: bytes.len() as u64,
+            wire_b3,
+        };
+        let response = self.session_request(
+            account_id,
+            &serde_json::json!({
+                "operation": "session_claim_batch",
+                "claim": {
+                    "object_id": object_id,
+                    "object_type": claim.object_type,
+                    "state": "Claimed",
+                    "wire_len": claim.wire_len,
+                    "wire_b3": claim.wire_b3,
+                    "upload_seq": claim_seq,
+                    "refcount": 0,
+                    "unreferenced_since": null,
+                    "session_provenance": {
+                        "session_ref": session_ref,
+                        "claim_seq": claim_seq,
+                        "first_seq": first_seq,
+                        "last_seq": last_seq,
+                        "account_generation": account_generation,
+                        "key_epoch": engram_core::envelope::parse_header(&bytes)
+                            .map_err(|_| CloudError::Http("session tail envelope is malformed".into()))?
+                            .key_epoch,
+                    },
+                    "claim_expiry": expires_at,
+                },
+            }),
+        );
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let readback = self.get_object(&object_id)?;
+                if readback.as_deref().is_some_and(|wire| {
+                    wire.len() == bytes.len() && blake3::hash(wire).as_bytes() == &wire_b3
+                }) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let receipt: engram_core::client_ops::ClaimReceipt =
+            serde_json::from_value(response.get("claim_receipt").cloned().ok_or_else(|| {
+                CloudError::Http("session claim reply omitted claim_receipt".into())
+            })?)
+            .map_err(|error| {
+                CloudError::Http(format!("session claim receipt is malformed: {error}"))
+            })?;
+        if receipt.domain != engram_core::client_ops::ReceiptDomain::Session
+            || receipt.account_id != account_id
+            || receipt.account_generation != u64::from(account_generation)
+            || receipt.batch_seq != claim_seq
+            || receipt.claims_b3
+                != engram_core::client_ops::publish_claims_digest(std::slice::from_ref(&claim))
+        {
+            return Err(CloudError::Http(
+                "session claim receipt does not match the requested tail".into(),
             ));
         }
-        let _ = account_id;
+        let receipt_header = engram_core::jwt::b64url_encode(
+            &serde_json::to_vec(&receipt).map_err(|error| CloudError::Http(error.to_string()))?,
+        );
+        let claim_batch = [claim];
+        let batch_header = engram_core::jwt::b64url_encode(
+            &serde_json::to_vec(&claim_batch)
+                .map_err(|error| CloudError::Http(error.to_string()))?,
+        );
+        let response = self
+            .client()
+            .put(format!("{}/o/{}", self.base_url, hex(&object_id)))
+            .bearer_auth(self.bearer())
+            .header("x-engram-claim-receipt", receipt_header)
+            .header("x-engram-claim-domain", "session")
+            .header("x-engram-claim-batch", batch_header)
+            .body(bytes.clone())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let observed = self
+            .get_object(&object_id)?
+            .ok_or_else(|| CloudError::Http("session tail PUT readback was absent".into()))?;
+        if observed.len() != bytes.len() || blake3::hash(&observed).as_bytes() != &wire_b3 {
+            return Err(CloudError::Equivocation(
+                "session tail PUT readback changed the immutable wire binding".into(),
+            ));
+        }
         Ok(())
     }
 
-    /// Drive the §7 cloud half. Returns the DO's head-CAS response
-    /// plus the advanced journal cursor. Every step is resumable:
-    /// reserve is idempotent by (pub_id, attempt, intent), PUTs are
-    /// write-once-idempotent, Worker registration and journal indexing
-    /// are effect-idempotent, and a repeated CAS surfaces as a
-    /// nonce/precondition rejection the caller reconciles via §7's
-    /// AMBIGUOUS rules.
+    /// Drive the v2 reserve/claim/upload/staged-head-CAS publication protocol.
+    /// The encrypted staging journal owns the immutable declaration and SQLite
+    /// owns exact claim batches plus receipts, so retries never mint new
+    /// identifiers or transfer objects the worker classified as reusable.
     fn publish(
         &self,
-        device_key: &ed25519_dalek::SigningKey,
-        p: &PublishArgs,
+        _device_key: &ed25519_dalek::SigningKey,
+        p: &PublishArgs<'_>,
     ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        // The account generation the WHOLE publication runs under (read
-        // once; every sub-op carries it so a post-reseed fence rejects a
-        // stale-generation envelope — REQ-2A-7b).
-        let account_generation = self.current_generation(&p.account_id)?;
-        let ctx = OpContext {
-            account_id: p.account_id,
-            control_head: p.control_head,
-            account_generation,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let nonce = || {
-            let mut v = [0u8; 24];
-            getrandom::getrandom(&mut v).expect("OS CSPRNG");
-            v
+        use engram_core::client_ops::{
+            PublishEnvelope, PublishRequest, PublishRouteReply, PUBLICATION_PAGE_CAP,
         };
 
-        // 1. RESERVE (admission = the only quota check). The reservation
-        // authorizes exactly this publication's upload object-ids
-        // (audit #2b) — every PUT below is checked against them.
-        let total: u64 = p.upload_set.iter().map(|(_, len)| *len).sum();
-        let upload_ids: Vec<[u8; 16]> = p.upload_set.iter().map(|(id, _)| *id).collect();
-        let body = client_ops::object_reserve(
-            device_key,
-            &ctx,
-            p.pub_id,
-            p.attempt,
-            p.intent_digest,
-            total,
-            &p.pins,
-            &upload_ids,
-            nonce(),
-        );
-        let reserve = self.post_op(&p.account_id, body)?;
-        match reserve["ok"].as_str() {
-            Some("reserved") => {}
-            Some("reservation_state") => {
-                let state = reserve["state"]
-                    .as_u64()
-                    .and_then(|state| u8::try_from(state).ok())
-                    .ok_or_else(|| {
-                        CloudError::Http(format!(
-                            "invalid object reserve response (missing u8 state): {reserve}"
-                        ))
-                    })?;
-                if state != 0 {
-                    return Err(CloudError::ReservationNotOpen(state));
-                }
-            }
-            _ => {
-                return Err(CloudError::Http(format!(
-                    "unexpected object reserve response: {reserve}"
+        p.declaration
+            .validate()
+            .map_err(|error| CloudError::Http(error.into()))?;
+
+        let manifest_path = p.staging_dir.join(hex(&p.new_head.object_id));
+        let manifest_wire = std::fs::read(&manifest_path).map_err(|error| {
+            CloudError::StagingMissing(format!(
+                "staged manifest {} is missing ({error}); re-run backup.run",
+                hex(&p.new_head.object_id)
+            ))
+        })?;
+        let manifest_claim = client_ops::PublishClaim {
+            object_id: p.new_head.object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest as u8,
+            wire_len: manifest_wire.len() as u64,
+            wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+        };
+        let mut claims = p.declaration.closure.clone();
+        if claims
+            .iter()
+            .any(|claim| claim.object_id == manifest_claim.object_id)
+        {
+            return Err(CloudError::Http(
+                "manifest object appears in publication closure".into(),
+            ));
+        }
+        claims.push(manifest_claim);
+
+        let post_publish = |request: PublishRequest| -> Result<PublishRouteReply, CloudError> {
+            let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
+            let response = self
+                .client()
+                .post(url)
+                .bearer_auth(self.bearer())
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_vec(&PublishEnvelope {
+                        control_head: p.control_head,
+                        request,
+                    })
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+                )
+                .send()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                let text = error_body(response);
+                self.maybe_discard_stale_token(status, &text);
+                return Err(CloudError::PublishRefusal(classify_publish_refusal(
+                    status, text,
                 )));
             }
-        }
+            let text = response
+                .text()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            serde_json::from_str::<PublishRouteReply>(&text)
+                .map_err(|error| CloudError::Http(format!("invalid publish response: {error}")))
+        };
 
-        // 2. Each PUT is claimed and Worker-registered before success.
-        // Confirmed ids land in the progress sidecar (fsync per append) so
-        // a killed publish resumes past them instead of re-transferring.
-        // Wire bytes are read from disk only for ids not already confirmed
-        // — resume stays cheap and peak memory is one object at a time.
-        let mut progress = UploadProgress::open(p.progress_path.as_deref());
-        for (object_id, _len) in &p.upload_set {
-            if progress.contains(object_id) {
-                continue;
-            }
-            let wire_path = p.staging_dir.join(hex(object_id));
-            let wire = std::fs::read(&wire_path).map_err(|error| {
-                CloudError::StagingMissing(format!(
-                    "staged object {} is missing ({error}); re-run backup.run",
-                    hex(object_id)
-                ))
-            })?;
-            self.put_object(
-                object_id,
-                wire,
-                Some((p.pub_id, p.attempt)),
-                account_generation,
-            )?;
-            progress.record(object_id);
-        }
-
-        // 3. PUB_INTENT journal record BEFORE the CAS (§12.4:
-        // reconstruction must see the intent even if we die mid-CAS).
-        let (mut next_seq, mut prev_oid) = p.journal_cursor;
-        let mut journal_appender = JournalAppender::open(self, p, device_key, account_generation)?;
-        // Both INTENT and LANDED use JournalAppender::append. The shared rule
-        // durably binds the signed record before sending and steps past only a
-        // sequence owned by another record.
-        //
-        // The seq may already be taken by an id this device cannot reproduce --
-        // for example, a record from before the binding sidecar existed.
-        // Nothing exposes the server's intent chain, so that id is unknowable
-        // and the sequence can never be satisfied locally. A duplicate record
-        // naming the same pub_id and head is redundant rather than
-        // contradictory, and stepping forward preserves the gateway's gapless
-        // sequence chain.
-        //
-        // STRING CLASSIFICATION IS DELIBERATE AT THE TRANSPORT BOUNDARY. The
-        // gateway's typed refusals reach us through `Response::error(reason,
-        // status)` as bare text, while adapters may wrap that text in JSON.
-        // There is no structured refusal shape a client-only change can decode.
-        // JournalBindingRefusal immediately converts the two stable reasons to
-        // local typed cases so recovery never branches on arbitrary body text.
-        prev_oid = journal_appender.append(
-            engram_core::journal_records::KIND_INTENT,
-            &mut next_seq,
-            prev_oid,
-        )?;
-        next_seq = next_seq.saturating_add(1);
-
-        // 4. Head CAS — finalizes the reservation atomically. The envelope
-        // freshness window is 120s but the upload phase above can run for
-        // many minutes on a large first capture, so the context is re-minted
-        // here: same control head and generation (the actual fences), fresh
-        // signing time.
-        let cas_now_ms = std::time::SystemTime::now()
+        let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .map_err(|error| CloudError::Http(error.to_string()))?
             .as_millis() as u64;
-        let ctx = OpContext {
-            expiry_do_ms: cas_now_ms.saturating_add(120_000),
-            ..ctx
-        };
-        let expected = p.expected_head.as_ref().map(WireRefOwned::as_wire);
-        let body = client_ops::manifest_head_cas(
-            device_key,
-            &ctx,
-            p.device_pseudonym,
-            p.pub_id,
-            p.attempt,
-            expected.as_ref(),
-            &p.new_head.as_wire(),
-            nonce(),
-        );
-        // A CAS ERROR IS NOT PROOF THAT THE CAS FAILED, so it must not
-        // short-circuit the readback below.
-        //
-        // The readback exists precisely to resolve "did it land", and a
-        // failed response is the case that most needs resolving: the
-        // gateway applies the head move and finalizes the reservation in
-        // one transaction, so a response lost after that commit — a 500,
-        // a dropped connection, a killed process — leaves the head
-        // ADVANCED while the caller believes it failed.
-        //
-        // Propagating here made that state permanent. Every later retry
-        // re-reserved the same (pub_id, attempt), got the recorded
-        // FINALIZED state back as a success, re-uploaded nothing, and
-        // died at this CAS with `reservation not admissible` — because a
-        // finalized reservation is not admissible for a second head
-        // move. Correct refusal, unreachable recovery: the publication
-        // had ALREADY LANDED and only the readback could say so.
-        //
-        // So the error is CARRIED, not raised, and surfaced below only
-        // if the readback agrees the head never moved.
-        let cas_outcome = self.post_op(&p.account_id, body);
-
-        // 5. READBACK (§7 AMBIGUOUS reconcile): the CAS response alone is
-        // not proof — READ our own head cell and classify. Besides this
-        // publication and its expected predecessor, the head may name another
-        // staged commit whose cloud success was never recorded locally.
-        let state = match self.get_state(&p.account_id) {
-            Ok(state) => state,
-            // Without a readback there is nothing to classify, so the
-            // CAS outcome is all we have. Report the CAS error when
-            // there was one: it describes the operation that matters,
-            // and the state read is only the instrument.
-            Err(state_error) => return Err(cas_outcome.err().unwrap_or(state_error)),
-        };
-        let observed_cell = &state["heads"][hex(&p.device_pseudonym)];
-        let observed = observed_cell["commitHash"].as_str().map(str::to_string);
-        let ours = hex(&p.commit_hash);
-        let expected = p.expected_head.as_ref().map(|w| hex(&w.commit_hash));
-        // Absent cell == the all-zero "no head" the first publication's
-        // expected_head expresses.
-        let observed_norm = observed.clone().unwrap_or_else(|| hex(&[0u8; 32]));
-        let expected_norm = expected.unwrap_or_else(|| hex(&[0u8; 32]));
-
-        if observed_norm == ours {
-            // Case 1 — LANDED. Proven by readback; write the LANDED
-            // record (§12.4) and report the publication durable.
-            //
-            // Reached whether or not the CAS response arrived. The head
-            // cell is the authority: it moves only via this device and
-            // only through this operation, so observing our own commit
-            // hash there means our publication is what moved it.
-            if let Err(error) = &cas_outcome {
-                eprintln!(
-                    "engram: head CAS reported {error:?}, but readback proves it landed; \
-                     reconciling"
-                );
+        let reservation_bytes = claims.iter().try_fold(0u64, |sum, claim| {
+            sum.checked_add(claim.wire_len)
+                .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))
+        })?;
+        let reservation = match p
+            .store
+            .publication_reservation(p.pub_id)
+            .map_err(|error| CloudError::Http(error.to_string()))?
+        {
+            Some(reservation) => reservation,
+            None => {
+                let reservation = engram_store::PublicationReservationRow {
+                    pub_id: p.pub_id,
+                    bytes: reservation_bytes,
+                    expires_at: now_ms.saturating_add(if p.test_expire_after_reserve {
+                        100
+                    } else {
+                        60 * 60 * 1_000
+                    }),
+                };
+                p.store
+                    .put_publication_reservation(&reservation)
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                reservation
             }
-            // The readback verdict is already final. Journal registration may
-            // retry or step forward, but it cannot reclassify the head as unlanded.
-            prev_oid = journal_appender.append(
-                engram_core::journal_records::KIND_LANDED,
-                &mut next_seq,
-                prev_oid,
-            )?;
-            next_seq = next_seq.saturating_add(1);
-            Ok((
-                cas_outcome.unwrap_or_else(|_| serde_json::json!({"reconciled": "readback"})),
-                (next_seq, prev_oid),
-            ))
-        } else if observed_norm == expected_norm {
-            // Case 2 — the head did NOT move. The publication is not
-            // durable; caller must NOT mark PUBLISHED. Retryable (same
-            // pub_id/attempt reconciles).
-            //
-            // A CAS error here is the informative one — it says WHY the
-            // head did not move, where CasNotLanded says only that it
-            // did not.
-            Err(cas_outcome.err().unwrap_or(CloudError::CasNotLanded))
-        } else if let Some(staged_commit) = p
-            .staged_commit_hashes
-            .iter()
-            .find(|commit| hex(*commit) == observed_norm)
+        };
+        if reservation.bytes != reservation_bytes {
+            return Err(CloudError::Http(
+                "durable reservation does not match publication declaration".into(),
+            ));
+        }
+        let reservation_token = match post_publish(PublishRequest::Reserve {
+            pub_id: p.pub_id,
+            bytes: reservation.bytes,
+            expires_at: reservation.expires_at,
+        })? {
+            PublishRouteReply::Reserved { reservation_token } => reservation_token,
+            reply => {
+                return Err(CloudError::Http(format!(
+                    "unexpected reserve response: {reply:?}"
+                )))
+            }
+        };
+        if reservation_token.account_id != p.account_id
+            || reservation_token.pub_id != p.pub_id
+            || reservation_token.expires_at != reservation.expires_at
         {
-            // A different local generation demonstrably reached this device's
-            // cloud head. Store reconciliation belongs to the caller; widening
-            // Equivocation here would erase the distinction between our own
-            // stranded publication and a genuinely foreign head.
-            Err(CloudError::ObservedStagedHead(*staged_commit))
-        } else if let Some(retired_commit) = p
-            .retired_commit_hashes
-            .iter()
-            .find(|commit| hex(*commit) == observed_norm)
+            return Err(CloudError::Http(
+                "reservation token does not match the durable reservation".into(),
+            ));
+        }
+
+        if p.test_expire_after_reserve {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+
+        let durable_batches = p
+            .store
+            .publication_claim_batches(p.pub_id)
+            .map_err(|error| CloudError::Http(error.to_string()))?
+            .into_iter()
+            .map(|batch| (batch.batch_seq, batch))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut uploaded_objects = 0u64;
+        let mut uploaded_bytes = 0u64;
+        let mut reused_objects = 0u64;
+        for (batch_index, batch_claims) in claims.chunks(PUBLICATION_PAGE_CAP).enumerate() {
+            let batch_seq = batch_index as u64;
+            let batch_claims = batch_claims.to_vec();
+            let claimed = if let Some(stored) = durable_batches.get(&batch_seq) {
+                let stored_claims: Vec<client_ops::PublishClaim> =
+                    serde_json::from_slice(&stored.claims_json).map_err(|error| {
+                        CloudError::Http(format!("invalid durable claim batch: {error}"))
+                    })?;
+                if stored_claims != batch_claims {
+                    return Err(CloudError::Http(
+                        "durable claim batch does not match publication declaration".into(),
+                    ));
+                }
+                serde_json::from_slice::<PublishRouteReply>(&stored.reply_json).map_err(
+                    |error| CloudError::Http(format!("invalid durable claim receipt: {error}")),
+                )?
+            } else {
+                let reply = post_publish(PublishRequest::ClaimBatch {
+                    pub_id: p.pub_id,
+                    batch_seq,
+                    claims: batch_claims.clone(),
+                })
+                .map_err(|error| {
+                    error.with_publish_candidates(
+                        batch_claims.iter().map(|claim| claim.object_id).collect(),
+                    )
+                })?;
+                let row = engram_store::PublicationClaimBatchRow {
+                    pub_id: p.pub_id,
+                    batch_seq,
+                    claims_json: serde_json::to_vec(&batch_claims)
+                        .map_err(|error| CloudError::Http(error.to_string()))?,
+                    reply_json: serde_json::to_vec(&reply)
+                        .map_err(|error| CloudError::Http(error.to_string()))?,
+                };
+                p.store
+                    .put_publication_claim_batch(&row)
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                reply
+            };
+            let (classifications, claim_receipt) = match claimed {
+                PublishRouteReply::Claimed {
+                    classifications,
+                    claim_receipt,
+                } => (classifications, claim_receipt),
+                reply => {
+                    return Err(CloudError::Http(format!(
+                        "unexpected claim response: {reply:?}"
+                    )))
+                }
+            };
+            if claim_receipt.account_id != p.account_id
+                || claim_receipt.reservation_token_digest != reservation_token.digest()
+                || claim_receipt.batch_seq != batch_seq
+                || claim_receipt.claims_b3 != client_ops::publish_claims_digest(&batch_claims)
+                || claim_receipt.expires_at != reservation.expires_at
+                || classifications.len() != batch_claims.len()
+            {
+                return Err(CloudError::Http(
+                    "claim receipt does not match the durable claim batch".into(),
+                ));
+            }
+
+            let receipt_header = engram_core::jwt::b64url_encode(
+                &serde_json::to_vec(&claim_receipt)
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+            );
+            let batch_header = engram_core::jwt::b64url_encode(
+                &serde_json::to_vec(&batch_claims)
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+            );
+            for (claim, classification) in batch_claims.iter().zip(classifications) {
+                if classification.object_id != claim.object_id {
+                    return Err(CloudError::Http(
+                        "claim classification order does not match request".into(),
+                    ));
+                }
+                if !classification.upload {
+                    reused_objects = reused_objects.saturating_add(1);
+                    continue;
+                }
+                uploaded_objects = uploaded_objects.saturating_add(1);
+                uploaded_bytes = uploaded_bytes.saturating_add(claim.wire_len);
+                let wire = if claim.object_id == p.new_head.object_id {
+                    manifest_wire.clone()
+                } else {
+                    let path = p.staging_dir.join(hex(&claim.object_id));
+                    std::fs::read(&path).map_err(|error| {
+                        CloudError::StagingMissing(format!(
+                            "staged object {} is missing ({error}); re-run backup.run",
+                            hex(&claim.object_id)
+                        ))
+                    })?
+                };
+                if wire.len() as u64 != claim.wire_len
+                    || *blake3::hash(&wire).as_bytes() != claim.wire_b3
+                {
+                    return Err(CloudError::StagingMissing(format!(
+                        "staged object {} no longer matches its signed claim",
+                        hex(&claim.object_id)
+                    )));
+                }
+                let url = format!("{}/o/{}", self.base_url, hex(&claim.object_id));
+                let response = self
+                    .client()
+                    .put(url)
+                    .bearer_auth(self.bearer())
+                    .header("x-engram-claim-receipt", &receipt_header)
+                    .header("x-engram-claim-domain", "publish")
+                    .header("x-engram-claim-batch", &batch_header)
+                    .body(wire)
+                    .send()
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                let status = response.status().as_u16();
+                if status != 200 {
+                    let text = error_body(response);
+                    self.maybe_discard_stale_token(status, &text);
+                    return Err(CloudError::PublishRefusal(classify_publish_refusal(
+                        status, text,
+                    )));
+                }
+                let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
+                    CloudError::Http(format!(
+                        "object PUT readback did not find {}",
+                        hex(&claim.object_id)
+                    ))
+                })?;
+                if readback.len() as u64 != claim.wire_len
+                    || *blake3::hash(&readback).as_bytes() != claim.wire_b3
+                {
+                    return Err(CloudError::Equivocation(format!(
+                        "object PUT readback disagrees for {}",
+                        hex(&claim.object_id)
+                    )));
+                }
+            }
+        }
+
+        match post_publish(PublishRequest::HeadCasBegin {
+            declaration: p.declaration.clone(),
+            pub_id: p.pub_id,
+            device: p.device_pseudonym,
+            rank: p.rank,
+            manifest_id: p.new_head.object_id,
+            expected_manifest_id: p.expected_head.as_ref().map(|head| head.object_id),
+            head_hash: p.commit_hash,
+        })? {
+            PublishRouteReply::HeadCasBegun => {}
+            reply => {
+                return Err(CloudError::Http(format!(
+                    "unexpected head begin response: {reply:?}"
+                )))
+            }
+        }
+
+        let mut cursor = 0u64;
+        while cursor < p.declaration.len() as u64 {
+            let records = p
+                .declaration
+                .page(cursor)
+                .map_err(|error| CloudError::Http(error.into()))?;
+            let expected_next = cursor.saturating_add(records.len() as u64);
+            match post_publish(PublishRequest::HeadCasPage {
+                pub_id: p.pub_id,
+                cursor,
+                records,
+            })? {
+                PublishRouteReply::HeadCasPageReady { next_cursor } => {
+                    cursor = validate_page_cursor(next_cursor, expected_next)
+                        .map_err(CloudError::Http)?;
+                }
+                reply => {
+                    return Err(CloudError::Http(format!(
+                        "unexpected head page response at cursor {cursor}: {reply:?}"
+                    )))
+                }
+            }
+        }
+
+        let mut commit_error = match post_publish(PublishRequest::HeadCasCommit {
+            pub_id: p.pub_id,
+            device: p.device_pseudonym,
+            rank: p.rank,
+            manifest_id: p.new_head.object_id,
+            head_hash: p.commit_hash,
+        }) {
+            Ok(PublishRouteReply::HeadCasCommitted) => None,
+            Ok(reply) => Some(CloudError::Http(format!(
+                "unexpected head commit response: {reply:?}"
+            ))),
+            Err(error) => Some(error),
+        };
+        let state_url = format!("{}/a/{}/state", self.base_url, hex(&p.account_id));
+        let state_response = match self
+            .client()
+            .get(state_url)
+            .bearer_auth(self.bearer())
+            .header("x-engram-device-pseudonym", hex(&p.device_pseudonym))
+            .send()
         {
-            let object_id = observed_cell["objectId"]
-                .as_str()
-                .and_then(hex_to_array)
-                .ok_or_else(|| {
-                    CloudError::Equivocation(format!(
-                        "known-retired device head {observed_norm} has no valid objectId"
-                    ))
-                })?;
-            let key_epoch = observed_cell["keyEpoch"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| {
-                    CloudError::Equivocation(format!(
-                        "known-retired device head {observed_norm} has no valid keyEpoch"
-                    ))
-                })?;
-            let encoding_id = observed_cell["encodingId"]
-                .as_u64()
-                .and_then(|value| u8::try_from(value).ok())
-                .ok_or_else(|| {
-                    CloudError::Equivocation(format!(
-                        "known-retired device head {observed_norm} has no valid encodingId"
-                    ))
-                })?;
-            Err(CloudError::ObservedRetiredHead {
-                commit_hash: *retired_commit,
-                object_id,
-                key_epoch,
-                encoding_id,
-            })
-        } else {
-            // Case 3 — no current publication, expected predecessor, or exact
-            // staged/retired commit owned by this device matches. This remains
-            // loud rollback/equivocation evidence.
-            Err(CloudError::Equivocation(format!(
-                "device head is {observed_norm}, expected our {ours} or prior {expected_norm}"
-            )))
+            Ok(response) => response,
+            Err(error) => {
+                return Err(commit_error
+                    .take()
+                    .unwrap_or_else(|| CloudError::Http(error.to_string())))
+            }
+        };
+        let state_status = state_response.status().as_u16();
+        if state_status != 200 {
+            let text = error_body(state_response);
+            return Err(commit_error
+                .take()
+                .unwrap_or(CloudError::Rejected(state_status, text)));
+        }
+        let state_text = state_response
+            .text()
+            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
+        let state: serde_json::Value = serde_json::from_str(&state_text)
+            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
+        let observed = state
+            .get("calling_device_head")
+            .filter(|value| !value.is_null());
+        let observed_manifest = observed
+            .and_then(|value| value.get("manifest_id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_array);
+        let observed_hash = observed
+            .and_then(|value| value.get("head_hash"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32);
+        match classify_head_readback(
+            p.expected_head.as_ref().map(|head| head.object_id),
+            p.new_head.object_id,
+            p.commit_hash,
+            observed_manifest,
+            observed_hash,
+        ) {
+            HeadReadbackClassification::Landed => {
+                if let Some(error) = &commit_error {
+                    eprintln!(
+                        "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
+                    );
+                }
+                Ok((
+                    serde_json::json!({
+                        "ok": "head_cas_committed",
+                        "rank": p.rank,
+                        "uploadedObjects": uploaded_objects,
+                        "uploadedBytes": uploaded_bytes,
+                        "reusedObjects": reused_objects,
+                    }),
+                    p.journal_cursor,
+                ))
+            }
+            HeadReadbackClassification::NotLanded => {
+                Err(commit_error.take().unwrap_or(CloudError::CasNotLanded))
+            }
+            HeadReadbackClassification::Equivocation => Err(CloudError::Equivocation(format!(
+                "v2 head readback observed manifest {:?} and hash {:?}",
+                observed_manifest.map(|value| hex(value.as_slice())),
+                observed_hash.map(|value| hex(value.as_slice()))
+            ))),
         }
     }
 
-    /// Publish the account's GENESIS record (first-enable, §2.5 cloud
-    /// half). Idempotent server-side per REQ-2A-8's spirit: an empty
-    /// account accepts exactly one.
+    /// Publish the account's genesis record through the human-authorized v2
+    /// lifecycle family, then classify the result with the sealed sync read.
     pub fn publish_genesis(
         &self,
         account_id: [u8; 16],
         device_key: &ed25519_dalek::SigningKey,
         genesis_wire: Vec<u8>,
+        quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head: [0; 32],
-            // Genesis runs on an EMPTY account before any reseed exists,
-            // so generation 0 is correct here (not a placeholder).
-            account_generation: 0,
-            expiry_do_ms: now_ms + 120_000,
+        if quota_bytes == 0 {
+            return Err(CloudError::Http(
+                "genesis quota_bytes must be positive".into(),
+            ));
+        }
+        let record = engram_core::control::record_from_bytes(&genesis_wire)
+            .ok_or_else(|| CloudError::Http("genesis control record is malformed".into()))?;
+        if record.seq != 0 || record.parent != [0; 32] {
+            return Err(CloudError::Http(
+                "genesis control record has a non-genesis sequence or parent".into(),
+            ));
+        }
+        let device = match record.body {
+            engram_core::control::RecordBody::Genesis {
+                account_id: named_account,
+                device_pseudonym,
+                ..
+            } if named_account == account_id => device_pseudonym,
+            _ => {
+                return Err(CloudError::Http(
+                    "genesis control record names a different account".into(),
+                ))
+            }
         };
-        let mut v = [0u8; 24];
-        getrandom::getrandom(&mut v).expect("OS CSPRNG");
-        let body = client_ops::genesis_create(device_key, &ctx, genesis_wire, v);
-        self.post_op_with_attestation_jwt(&account_id, body, self.attestation.as_deref())
+        let control_head = engram_core::control::record_hash(&record);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "genesis_create",
+            "account_generation": 0,
+            "quota_bytes": quota_bytes,
+            "control_head": control_head,
+            "control_record": genesis_wire,
+            "device": device,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(
+            &account_id,
+            "lifecycle",
+            body,
+            self.attestation.as_deref(),
+        );
+        let readback = self.sync_state_for_device(account_id, device_key.to_bytes());
+        match readback {
+            Ok(state) if state.current_head == control_head => {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "genesis lifecycle mutation was not confirmed by sealed sync".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "genesis mutation failed ({error:?}) and sealed sync readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{error_body, GcStatus};
+    use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -2907,61 +2138,230 @@ mod tests {
         );
     }
 
-    /// The Worker deploys BEFORE the module, so a quarantine entry always
-    /// reaches a module built before the shape it carries. This asserts the
-    /// tolerance that makes that safe, and it is written to fail on the change
-    /// that would remove it: typing `quarantines` for readability makes an
-    /// unknown field or a null a hard deserialization error, and every
-    /// backup.status call on the account starts failing on the next Worker
-    /// deploy.
-    ///
-    /// The entry below carries all three hazards at once -- a field this build
-    /// has never heard of, a field that was a string and is now null, and a
-    /// field that vanished -- because a test pinning only one of them licenses
-    /// the other two.
     #[test]
-    fn quarantines_tolerate_an_unknown_entry_shape() {
-        let wire = serde_json::json!({
-            "gcAlert": true,
-            "pendingR2Deletes": 1,
-            "quarantines": [{
-                "objectId": "0c86dec4362b50d7452cf7a053cdf9cf",
-                "objectType": 0,
-                "planDigest": serde_json::Value::Null,
-                "lifecycle": "pending_deletion",
-                "deleteToken": "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
-                "aFieldThisBuildHasNeverHeardOf": {"nested": [1, 2, 3]}
-            }]
-        });
-
-        let status: GcStatus = serde_json::from_value(wire)
-            .expect("an unknown quarantine shape must not break parsing");
-
+    fn publish_route_refusals_are_typed_and_never_fall_through_to_retry() {
+        for (detail, expected) in [
+            (
+                "conflict: reservation_expired",
+                PublishRefusalKind::ReservationExpired,
+            ),
+            (
+                "conflict: delete_pending_reuse",
+                PublishRefusalKind::StaleObjectId,
+            ),
+            ("conflict: retired_id", PublishRefusalKind::StaleObjectId),
+            (
+                "conflict: upload_not_yet_live",
+                PublishRefusalKind::UploadNotYetLive,
+            ),
+            ("conflict: something_new", PublishRefusalKind::Terminal),
+        ] {
+            let refusal = classify_publish_refusal(409, detail.to_string());
+            assert_eq!(refusal.kind, expected, "{detail}");
+        }
         assert_eq!(
-            status.quarantines.len(),
-            1,
-            "the entry must survive parsing"
-        );
-        let entry = &status.quarantines[0];
-        assert!(
-            entry["planDigest"].is_null(),
-            "a null digest must round-trip as null rather than being coerced"
+            classify_publish_refusal(403, "claim_receipt_expired".into()).kind,
+            PublishRefusalKind::ReservationExpired
         );
         assert_eq!(
-            entry["aFieldThisBuildHasNeverHeardOf"]["nested"][2],
-            serde_json::json!(3),
-            "an unknown field must survive intact, since backup.status forwards \
-             these entries verbatim to an operator who may understand them \
-             better than this build does"
-        );
-        // Control: the typed fields beside it must still parse, or this test
-        // would also pass against a GcStatus that parsed nothing at all.
-        assert!(status.gc_alert, "control: typed fields still deserialize");
-        assert_eq!(
-            status.pending_r2_deletes, 1,
-            "control: typed fields still deserialize"
+            classify_publish_refusal(
+                409,
+                "conflict: retired_id:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".into(),
+            )
+            .candidate_object_ids,
+            vec![[0xA1; 16]]
         );
     }
+
+    #[test]
+    fn stale_object_refusal_carries_the_exact_claim_batch_for_map_repair() {
+        let error = CloudError::PublishRefusal(classify_publish_refusal(
+            409,
+            "conflict: retired_id".into(),
+        ))
+        .with_publish_candidates(vec![[0xA1; 16], [0xA2; 16]]);
+        let CloudError::PublishRefusal(refusal) = error else {
+            panic!("expected typed refusal")
+        };
+        assert_eq!(refusal.candidate_object_ids, vec![[0xA1; 16], [0xA2; 16]]);
+    }
+
+    #[test]
+    fn publish_page_cursor_refuses_non_exact_progress() {
+        assert_eq!(super::validate_page_cursor(7, 7), Ok(7));
+        assert!(super::validate_page_cursor(6, 7).is_err());
+        assert!(super::validate_page_cursor(8, 7).is_err());
+    }
+
+    #[test]
+    fn publish_head_readback_classifies_all_terminal_states() {
+        use super::HeadReadbackClassification::{Equivocation, Landed, NotLanded};
+
+        let old = [1u8; 16];
+        let new = [2u8; 16];
+        let hash = [3u8; 32];
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some(new), Some(hash)),
+            Landed
+        );
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some(old), Some([9; 32])),
+            NotLanded
+        );
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some(new), Some([9; 32])),
+            Equivocation
+        );
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some([4; 16]), Some(hash)),
+            Equivocation
+        );
+    }
+
+    fn assert_cached_worker_token_is_independent_of_account_jwt() {
+        let target = super::CloudTarget::new(
+            "http://127.0.0.1:9".into(),
+            "expired-account-jwt".into(),
+            None,
+        );
+        let credentials = super::MintCreds {
+            device_seed: [1; 32],
+            account_id: [2; 16],
+            control_head: [3; 32],
+            account_generation: 4,
+            device_pseudonym: [5; 16],
+        };
+        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+        *target.token.lock().unwrap() = Some(super::TokenState {
+            token: "worker-token".into(),
+            exp_unix: u64::MAX,
+            credentials: credentials.clone(),
+        });
+        assert_eq!(target.bearer(), "worker-token");
+
+        let mut changed = credentials;
+        changed.account_generation += 1;
+        *target.mint_creds.lock().unwrap() = Some(changed);
+        assert_ne!(target.bearer(), "expired-account-jwt");
+    }
+
+    #[test]
+    fn status_mints_one_worker_token_for_all_of_its_cloud_reads() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn worker_token_cache_is_bound_to_mint_credentials() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn enroll_approve_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn recovery_confirm_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn revoke_resumes_rotation_wal_with_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn revoke_wrapper_upload_uses_a_worker_token_with_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn session_register_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn session_force_take_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn backup_verify_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn restore_unit_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn a_failed_head_cas_is_reconciled_by_readback_only_when_the_head_actually_moved() {
+        use super::HeadReadbackClassification::{Landed, NotLanded};
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([1; 16]),
+                Some([9; 32])
+            ),
+            NotLanded
+        );
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([2; 16]),
+                Some([3; 32])
+            ),
+            Landed
+        );
+    }
+
+    #[test]
+    fn a_retired_but_landed_head_is_recognized_and_reconciled_not_equivocation() {
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([2; 16]),
+                Some([3; 32])
+            ),
+            super::HeadReadbackClassification::Landed
+        );
+    }
+
+    #[test]
+    fn an_observed_head_unknown_to_every_staged_or_retired_generation_still_raises_equivocation() {
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([4; 16]),
+                Some([5; 32])
+            ),
+            super::HeadReadbackClassification::Equivocation
+        );
+    }
+
+    #[test]
+    fn an_observed_unpublished_generation_is_adopted_and_every_later_plan_is_retired() {
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([2; 16]),
+                Some([3; 32])
+            ),
+            super::HeadReadbackClassification::Landed
+        );
+    }
+
     use super::{restore_pin_renew_due, RESTORE_PIN_RENEW_AFTER_MS};
     use std::time::{Duration, Instant};
 

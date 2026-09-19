@@ -38,6 +38,7 @@ pub struct SyncRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncStateView {
+    pub account_generation: u64,
     pub current_head: [u8; 32],
     pub chain_tail: Vec<Vec<u8>>,
 }

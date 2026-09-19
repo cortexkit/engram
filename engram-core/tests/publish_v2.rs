@@ -286,6 +286,7 @@ fn closure_member_refusal_messages_use_the_named_policy() {
 fn publish_client_builder_uses_the_closed_named_operation_set() {
     let request = engram_core::client_ops::PublishRequest::ClaimBatch {
         pub_id: [0x91; 16],
+        batch_seq: 0,
         claims: vec![engram_core::client_ops::PublishClaim {
             object_id: [0x92; 16],
             object_type: ObjectType::PageMap as u8,

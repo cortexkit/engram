@@ -36,6 +36,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -45,6 +46,7 @@ const WRANGLER_VERSION: &str = "4.120.0";
 const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
 const WORKER_TOKEN_SEED: [u8; 32] = [0xC7; 32];
+const RECEIPT_KEY: [u8; 32] = [0xD9; 32];
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Serialises port allocation through Wrangler's bind within this process.
@@ -54,6 +56,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
 /// Holding this lock from allocation until the worker answers /health removes
 /// that window; the residual cross-process race is retried below.
 static START_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How many fresh port allocations `start` tries when Wrangler dies at bind
 /// with EADDRINUSE. Other failures are never retried.
@@ -67,7 +70,6 @@ const PORT_COLLISION_RETRIES: usize = 3;
 const OWNER_RECORD: &str = "owner.json";
 const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
 
-#[derive(serde::Serialize, serde::Deserialize)]
 struct OwnerRecord {
     owner_pid: u32,
     worker_pgid: i32,
@@ -103,8 +105,26 @@ pub fn reap_orphaned_harnesses() -> usize {
         let Ok(bytes) = fs::read(path.join(OWNER_RECORD)) else {
             continue;
         };
-        let Ok(record) = serde_json::from_slice::<OwnerRecord>(&bytes) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
+        };
+        let Some(owner_pid) = value
+            .get("owner_pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let Some(worker_pgid) = value
+            .get("worker_pgid")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let record = OwnerRecord {
+            owner_pid,
+            worker_pgid,
         };
         if process_alive(record.owner_pid) {
             continue;
@@ -222,8 +242,15 @@ pub enum RuntimeAvailability {
     Missing(String),
 }
 
+fn worker_manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("worker harness crate has a workspace parent")
+        .join("engram-worker")
+}
+
 pub fn runtime_availability() -> RuntimeAvailability {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = worker_manifest_dir();
     let binary = if cfg!(windows) {
         manifest_dir.join("node_modules/.bin/wrangler.cmd")
     } else {
@@ -268,7 +295,7 @@ pub struct WorkerHarness {
 
 impl WorkerHarness {
     pub fn start(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = worker_manifest_dir();
         let root = unique_temp_dir()?;
         let persist_dir = root.join("state");
         fs::create_dir_all(&persist_dir)
@@ -819,6 +846,8 @@ impl WorkerHarness {
             .arg("--var")
             .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
             .arg("--var")
+            .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
+            .arg("--var")
             .arg("TEST_ROW_COUNTERS:1")
             .arg("--log-level")
             .arg("warn")
@@ -843,7 +872,11 @@ impl WorkerHarness {
         };
         fs::write(
             self.root.join(OWNER_RECORD),
-            serde_json::to_vec(&record).expect("owner record serialises"),
+            serde_json::json!({
+                "owner_pid": record.owner_pid,
+                "worker_pgid": record.worker_pgid,
+            })
+            .to_string(),
         )
         .map_err(|error| format!("write harness owner record: {error}"))?;
         self.worker = Some(WorkerProcess { child });
@@ -935,7 +968,7 @@ impl WorkerHarness {
         }
     }
 
-    fn logs(&self) -> String {
+    pub fn logs(&self) -> String {
         fs::read_to_string(&self.log_path)
             .unwrap_or_else(|error| format!("<cannot read Wrangler log: {error}>"))
     }
@@ -1075,6 +1108,10 @@ impl WorkerClient {
             worker_token: None,
             nonce_counter: 0,
         })
+    }
+
+    pub fn account_jwt(&self) -> &str {
+        &self.account_jwt
     }
 
     pub fn worker_token(&self) -> Option<&str> {
@@ -1494,19 +1531,47 @@ impl WorkerClient {
         &self,
         object_id: &str,
         wire: &[u8],
-        account_generation: u32,
-        reservation: Option<([u8; 16], u32)>,
+        authority: Option<(
+            &engram_core::client_ops::ClaimReceipt,
+            &[engram_core::client_ops::PublishClaim],
+        )>,
     ) -> Result<HttpResponse, String> {
-        let mut request = self
-            .authorized(
-                self.http.put(format!("{}/o/{object_id}", self.base_url)),
-                false,
-            )
-            .header("x-engram-generation", account_generation.to_string());
-        if let Some((pub_id, attempt)) = reservation {
+        let domain = authority.map(|(receipt, _)| match receipt.domain {
+            engram_core::client_ops::ReceiptDomain::Publish => "publish",
+            engram_core::client_ops::ReceiptDomain::Session => "session",
+        });
+        self.put_object_with_domain(object_id, wire, authority, domain)
+    }
+
+    pub fn put_object_with_domain(
+        &self,
+        object_id: &str,
+        wire: &[u8],
+        authority: Option<(
+            &engram_core::client_ops::ClaimReceipt,
+            &[engram_core::client_ops::PublishClaim],
+        )>,
+        domain: Option<&str>,
+    ) -> Result<HttpResponse, String> {
+        let mut request = self.authorized(
+            self.http.put(format!("{}/o/{object_id}", self.base_url)),
+            false,
+        );
+        if let Some(domain) = domain {
+            request = request.header("x-engram-claim-domain", domain);
+        }
+        if let Some((receipt, claims)) = authority {
+            let receipt = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
+            let claims = serde_json::to_vec(claims).map_err(|error| error.to_string())?;
             request = request
-                .header("x-engram-pub-id", hex(&pub_id))
-                .header("x-engram-attempt", attempt.to_string());
+                .header(
+                    "x-engram-claim-receipt",
+                    engram_core::jwt::b64url_encode(&receipt),
+                )
+                .header(
+                    "x-engram-claim-batch",
+                    engram_core::jwt::b64url_encode(&claims),
+                );
         }
         self.send(request.body(wire.to_vec()))
     }
@@ -2573,17 +2638,28 @@ fn available_port() -> Result<u16, String> {
 }
 
 fn unique_temp_dir() -> Result<PathBuf, String> {
-    let suffix = SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "engram-real-worker-e2e-{}-{suffix}",
-        std::process::id()
-    ));
-    fs::create_dir(&path)
-        .map_err(|error| format!("create harness directory {}: {error}", path.display()))?;
-    Ok(path)
+    for _ in 0..16 {
+        let suffix = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "engram-real-worker-e2e-{}-{nanos}-{suffix}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "create harness directory {}: {error}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Err("could not allocate a unique real-Worker harness directory".into())
 }
 
 fn now_ms() -> u64 {

@@ -788,7 +788,7 @@ pub fn process_publish<S: AccountRows>(
             ])?;
             Ok(PublishReply::Reserved)
         }
-        PublishRequest::ClaimBatch { pub_id, claims } => {
+        PublishRequest::ClaimBatch { pub_id, claims, .. } => {
             if claims.is_empty() || claims.len() > PUBLISH_BATCH_CAP {
                 return Err(publish_invalid("claim batch must contain 1..=256 objects"));
             }
@@ -811,7 +811,10 @@ pub fn process_publish<S: AccountRows>(
                     return Err(publish_invalid("not a publication object type"));
                 }
                 if rows.retired(&claim.object_id)?.is_some() {
-                    return Err(publish_conflict("retired_id"));
+                    return Err(publish_conflict(format!(
+                        "retired_id:{}",
+                        engram_core::cloud::rows::object_cursor(&claim.object_id)
+                    )));
                 }
                 let exact_live = object.as_ref().is_some_and(|row| {
                     row.state == ObjectState::Live
@@ -834,7 +837,10 @@ pub fn process_publish<S: AccountRows>(
                 if object.as_ref().is_some_and(|row| {
                     matches!(row.state, ObjectState::DeletePending | ObjectState::Deleted)
                 }) {
-                    return Err(publish_conflict("delete_pending_reuse"));
+                    return Err(publish_conflict(format!(
+                        "delete_pending_reuse:{}",
+                        engram_core::cloud::rows::object_cursor(&claim.object_id)
+                    )));
                 }
                 if object
                     .as_ref()
@@ -843,7 +849,25 @@ pub fn process_publish<S: AccountRows>(
                         .as_ref()
                         .is_some_and(|binding| binding.pub_id != pub_id)
                 {
-                    return Err(publish_conflict("upload_not_yet_live"));
+                    return Err(publish_conflict(format!(
+                        "upload_not_yet_live:{}",
+                        engram_core::cloud::rows::object_cursor(&claim.object_id)
+                    )));
+                }
+                let exact_retry = object.as_ref().is_some_and(|row| {
+                    row.state == ObjectState::Claimed
+                        && row.object_type == claim.object_type
+                        && row.wire_len == claim.wire_len
+                        && row.wire_b3 == claim.wire_b3
+                }) && existing_pending
+                    .as_ref()
+                    .is_some_and(|binding| binding.pub_id == pub_id);
+                if exact_retry {
+                    classifications.push(ClaimClassification {
+                        object_id: claim.object_id,
+                        upload: true,
+                    });
+                    continue;
                 }
                 if object.is_some() || existing_pending.is_some() {
                     return Err(publish_conflict("object_id_bound_differently"));
@@ -1339,7 +1363,7 @@ struct V2RegistersSqlRow {
     current_rank: i64,
     purging: i64,
     retention_keep_generations: i64,
-    retention_keep_days: i64,
+    retention_keep_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1419,6 +1443,12 @@ struct V2SessionWatermarkSqlRow {
     #[serde(with = "serde_bytes")]
     session_ref: Vec<u8>,
     watermark: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2SessionRootSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1696,7 +1726,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -1712,6 +1742,8 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_session_roots (session_ref BLOB NOT NULL, device BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,device,object_id))",
+            "CREATE INDEX IF NOT EXISTS v2_session_roots_object ON v2_session_roots(object_id)",
             "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
             "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
@@ -1821,7 +1853,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
-            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), SqlParam::Integer(row.retention_keep_days as i64)]),
+            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
             Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
             Effect::UpsertWrapper(row) => (
                 "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",
@@ -1835,6 +1867,8 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
+            Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
+            Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.retired_at as i64)]),
@@ -2384,7 +2418,11 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 current_rank: row.current_rank as u64,
                 purging: row.purging != 0,
                 retention_keep_generations: row.retention_keep_generations as u64,
-                retention_keep_days: row.retention_keep_days as u64,
+                retention_keep_days: row
+                    .retention_keep_days
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| RowsError::Storage("retention_keep_days exceeds u32".into()))?,
             });
         }
         Ok(Registers::default())
@@ -2464,6 +2502,46 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 })
             })
             .transpose()
+    }
+
+    fn session_roots(
+        &self,
+        session_ref: &SessionRef,
+        device: &Pseudonym,
+    ) -> R<Option<SessionRootsRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2SessionRootSqlRow>(
+                "SELECT object_id FROM v2_session_roots WHERE session_ref=? AND device=? ORDER BY object_id",
+                &[
+                    SqlParam::Blob(session_ref.to_vec()),
+                    SqlParam::Blob(device.to_vec()),
+                ],
+            )
+            .map_err(RowsError::Storage)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let roots = rows
+            .into_iter()
+            .map(|row| fixed(row.deref().object_id.clone(), "session root object_id"))
+            .collect::<R<Vec<_>>>()?;
+        Ok(Some(SessionRootsRow {
+            session_ref: *session_ref,
+            device: *device,
+            roots,
+        }))
+    }
+
+    fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2SessionRootSqlRow>(
+                "SELECT object_id FROM v2_session_roots WHERE object_id=? LIMIT 1",
+                &[SqlParam::Blob(object_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(!rows.is_empty())
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {

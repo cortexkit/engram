@@ -1452,6 +1452,8 @@ mod tests {
                         encoding_id: 1,
                         key_epoch: 0,
                         raw_len: content.len() as u64,
+                        wire_len: content.len() as u64,
+                        wire_b3: *blake3::hash(content).as_bytes(),
                     },
                 }],
                 symlink_target: String::new(),
@@ -2316,6 +2318,8 @@ mod tests {
             encoding_id: 1,
             key_epoch: 0,
             raw_len: b.len() as u64,
+            wire_len: b.len() as u64,
+            wire_b3: [0; 32],
         };
         let item = Item {
             path: "big.bin".into(),

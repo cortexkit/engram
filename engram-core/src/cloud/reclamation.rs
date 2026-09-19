@@ -157,6 +157,9 @@ pub fn claim_delete<S: AccountRows>(
     if rows.delete_claim(&object_id)?.is_some() {
         return Err(RowsError::Conflict("delete_already_claimed".into()));
     }
+    if rows.session_root_protected(&object_id)? {
+        return Err(RowsError::Conflict("session_root_protected".into()));
+    }
     if !matches!(
         object.state,
         ObjectState::Live | ObjectState::ProtectedUnknown | ObjectState::DeletePending

@@ -24,7 +24,7 @@ enum LifecycleRequest {
     },
     RetentionPolicySet {
         keep_generations: u64,
-        keep_days: u64,
+        keep_days: Option<u32>,
     },
     ReleaseEntryFloor {
         device: [u8; 16],
@@ -68,7 +68,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
     };
-    let effects = match lifecycle_effects(rows, request) {
+    let account_id = req.path().split('/').nth(2).and_then(hex_to_array::<16>);
+    let Some(account_id) = account_id else {
+        return Some(typed_error(400, "bad_account_id"));
+    };
+    let effects = match lifecycle_effects(rows, account_id, request) {
         Ok(effects) => effects,
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
             return Some(typed_error(409, &code));
@@ -83,6 +87,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 
 fn lifecycle_effects(
     rows: &impl AccountRows,
+    account_id: [u8; 16],
     request: LifecycleRequest,
 ) -> std::result::Result<Vec<Effect>, RowsError> {
     let mut registers = rows.registers()?;
@@ -97,8 +102,14 @@ fn lifecycle_effects(
             if rows.control_head()? != [0; 32] || !rows.roster()?.devices.is_empty() {
                 return Err(RowsError::Conflict("genesis_exists".into()));
             }
-            if control_record.is_empty()
-                || blake3::hash(&control_record).as_bytes() != &control_head
+            let record = engram_core::control::record_from_bytes(&control_record)
+                .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+            let projection = engram_core::control::verify_chain(&[record])
+                .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
+            if projection.account_id != account_id
+                || projection.head != control_head
+                || projection.head_seq != 0
+                || projection.devices.values().copied().collect::<Vec<_>>() != vec![device]
             {
                 return Err(RowsError::InvalidInput("control_head_mismatch".into()));
             }
@@ -146,6 +157,12 @@ fn lifecycle_effects(
             keep_generations,
             keep_days,
         } => {
+            if keep_generations == 0 {
+                return Err(RowsError::InvalidInput("keep_generations_zero".into()));
+            }
+            if keep_days == Some(0) {
+                return Err(RowsError::InvalidInput("keep_days_zero".into()));
+            }
             registers.retention_keep_generations = keep_generations;
             registers.retention_keep_days = keep_days;
             Ok(vec![Effect::UpdateRegisters(registers)])
@@ -195,10 +212,27 @@ mod tests {
     #[test]
     fn lifecycle_rows_cover_genesis_quota_retention_and_unknown_reclaim() {
         let mut rows = MemRows::new();
-        let record = b"genesis".to_vec();
-        let head = *blake3::hash(&record).as_bytes();
+        let account = [0xAA; 16];
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &device_key,
+            engram_core::control::RecordBody::Genesis {
+                account_id: account,
+                keyset_id: [0x22; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: [0x33; 32],
+                bmk_commitment: [0x44; 32],
+                wrapper_locator: [0x55; 32],
+                ts: 1,
+            },
+        );
+        let head = engram_core::control::record_hash(&record);
+        let record = engram_core::control::record_to_bytes(&record);
         let effects = lifecycle_effects(
             &rows,
+            account,
             LifecycleRequest::GenesisCreate {
                 account_generation: 1,
                 quota_bytes: 100,
@@ -215,9 +249,10 @@ mod tests {
 
         let effects = lifecycle_effects(
             &rows,
+            account,
             LifecycleRequest::RetentionPolicySet {
                 keep_generations: 3,
-                keep_days: 7,
+                keep_days: Some(7),
             },
         )
         .unwrap();
@@ -239,6 +274,7 @@ mod tests {
         rows.apply(&[Effect::InsertObject(unknown)]).unwrap();
         let effects = lifecycle_effects(
             &rows,
+            account,
             LifecycleRequest::ReclaimUnknown { object_id: [2; 16] },
         )
         .unwrap();

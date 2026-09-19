@@ -11,6 +11,7 @@ fn exec(sql: &SqlStorage, query: &str, args: Vec<worker::SqlStorageValue>) -> Re
 // records are updated only by SessionClaimBatch in the account Durable Object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLeaseRow {
+    pub acquire_id: [u8; 16],
     pub holder: [u8; 16],
     pub term: u64,
     pub expires_at: u64,
@@ -18,6 +19,7 @@ pub struct SessionLeaseRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTokenHeadRow {
+    pub object_id: [u8; 16],
     pub seq: u64,
     pub blob_b3: [u8; 32],
     pub header_hash: [u8; 32],
@@ -33,6 +35,14 @@ pub struct SessionRootsRow {
 pub struct SessionOutboxRow {
     pub seq: u64,
     pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionSnapshot {
+    lease: Option<SessionLeaseRow>,
+    token_head: Option<SessionTokenHeadRow>,
+    roots: Vec<SessionRootsRow>,
+    outbox: Vec<SessionOutboxRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,8 +138,13 @@ impl SessionRows for MemSessionRows {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SessionRequest {
     LeaseAcquire {
+        acquire_id: [u8; 16],
         holder: [u8; 16],
         expires_at: u64,
+        force: bool,
+    },
+    LeaseRead {
+        device: Option<[u8; 16]>,
     },
     LeaseRenew {
         holder: [u8; 16],
@@ -141,6 +156,7 @@ pub enum SessionRequest {
         term: u64,
     },
     TokenHeadCas {
+        object_id: [u8; 16],
         holder: [u8; 16],
         term: u64,
         expected_seq: Option<u64>,
@@ -164,23 +180,38 @@ pub fn process_session_request(
     now: u64,
 ) -> std::result::Result<Vec<SessionEffect>, SessionRowsError> {
     match request {
-        SessionRequest::LeaseAcquire { holder, expires_at } => {
+        SessionRequest::LeaseAcquire {
+            acquire_id,
+            holder,
+            expires_at,
+            force,
+        } => {
             if expires_at <= now {
                 return Err(SessionRowsError::Conflict("lease_expired"));
             }
             let term = match rows.lease()? {
-                Some(existing) if existing.expires_at > now && existing.holder != holder => {
+                Some(existing) if existing.acquire_id == acquire_id => {
+                    if existing.holder != holder || existing.expires_at != expires_at {
+                        return Err(SessionRowsError::Conflict("acquire_id_conflict"));
+                    }
+                    return Ok(Vec::new());
+                }
+                Some(existing)
+                    if existing.expires_at > now && existing.holder != holder && !force =>
+                {
                     return Err(SessionRowsError::Conflict("lease_held"));
                 }
                 Some(existing) => existing.term.saturating_add(1),
                 None => 1,
             };
             Ok(vec![SessionEffect::SetLease(Some(SessionLeaseRow {
+                acquire_id,
                 holder,
                 term,
                 expires_at,
             }))])
         }
+        SessionRequest::LeaseRead { .. } => Ok(Vec::new()),
         SessionRequest::LeaseRenew {
             holder,
             term,
@@ -204,6 +235,7 @@ pub fn process_session_request(
             Ok(vec![SessionEffect::SetLease(None)])
         }
         SessionRequest::TokenHeadCas {
+            object_id,
             holder,
             term,
             expected_seq,
@@ -216,6 +248,14 @@ pub fn process_session_request(
             if lease.holder != holder || lease.term != term || lease.expires_at <= now {
                 return Err(SessionRowsError::Conflict("lease_mismatch"));
             }
+            if rows.token_head()?.as_ref().is_some_and(|head| {
+                head.object_id == object_id
+                    && head.seq == seq
+                    && head.blob_b3 == blob_b3
+                    && head.header_hash == header_hash
+            }) {
+                return Ok(Vec::new());
+            }
             if rows.token_head()?.as_ref().map(|head| head.seq) != expected_seq {
                 return Err(SessionRowsError::Conflict("token_head_mismatch"));
             }
@@ -224,6 +264,7 @@ pub fn process_session_request(
             }
             Ok(vec![
                 SessionEffect::SetTokenHead(SessionTokenHeadRow {
+                    object_id,
                     seq,
                     blob_b3,
                     header_hash,
@@ -248,6 +289,36 @@ pub fn process_session_request(
             Ok(vec![SessionEffect::RemoveOutbox(seq)])
         }
     }
+}
+
+pub fn lease_status(
+    rows: &impl SessionRows,
+    now: u64,
+    roots_device: Option<[u8; 16]>,
+) -> std::result::Result<serde_json::Value, SessionRowsError> {
+    let lease = rows.lease()?;
+    let token = rows.token_head()?;
+    let attested_roots = roots_device
+        .map(|device| rows.roots(&device))
+        .transpose()?
+        .flatten()
+        .map(|row| row.roots);
+    Ok(serde_json::json!({
+        "currentAcquireId": lease.as_ref().map(|row| hex(&row.acquire_id)),
+        "holder": lease.as_ref().map(|row| hex(&row.holder)),
+        "term": lease.as_ref().map(|row| row.term),
+        "expiryDoMs": lease.as_ref().map(|row| row.expires_at),
+        "unexpired": lease.as_ref().is_some_and(|row| row.expires_at > now),
+        "tokenSeq": token.as_ref().map_or(0, |row| row.seq),
+        "currentObjectId": token.as_ref().map(|row| hex(&row.object_id)),
+        "currentBlobB3": token.as_ref().map(|row| hex(&row.blob_b3)),
+        "currentHeaderHash": token.as_ref().map(|row| hex(&row.header_hash)),
+        "attestedRoots": attested_roots,
+    }))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 const V2_SESSION_ROWS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_rows (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
@@ -306,52 +377,71 @@ impl<'a> SqlSessionRows<'a> {
         )
         .map_err(|error| SessionRowsError::Storage(error.to_string()))
     }
+
+    fn snapshot(&self) -> std::result::Result<SessionSnapshot, SessionRowsError> {
+        Ok(self.read("snapshot", vec![0])?.unwrap_or_default())
+    }
+
+    fn write_snapshot(
+        &self,
+        snapshot: &SessionSnapshot,
+    ) -> std::result::Result<(), SessionRowsError> {
+        self.write("snapshot", vec![0], snapshot)
+    }
 }
 
 impl SessionRows for SqlSessionRows<'_> {
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError> {
-        self.read("lease", vec![0])
+        Ok(self.snapshot()?.lease)
     }
 
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError> {
-        self.read("token_head", vec![0])
+        Ok(self.snapshot()?.token_head)
     }
 
     fn roots(
         &self,
         device: &[u8; 16],
     ) -> std::result::Result<Option<SessionRootsRow>, SessionRowsError> {
-        self.read("roots", device.to_vec())
+        Ok(self
+            .snapshot()?
+            .roots
+            .into_iter()
+            .find(|row| &row.device == device))
     }
 
     fn outbox(&self, seq: u64) -> std::result::Result<Option<SessionOutboxRow>, SessionRowsError> {
-        self.read("outbox", seq.to_be_bytes().to_vec())
+        Ok(self
+            .snapshot()?
+            .outbox
+            .into_iter()
+            .find(|row| row.seq == seq))
     }
 
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
+        let mut snapshot = self.snapshot()?;
         for effect in effects {
             match effect {
-                SessionEffect::SetLease(Some(row)) => self.write("lease", vec![0], row)?,
-                SessionEffect::SetLease(None) => exec(
-                    self.sql,
-                    "DELETE FROM v2_session_rows WHERE kind='lease' AND row_key=?",
-                    vec![vec![0].into()],
-                )
-                .map_err(|error| SessionRowsError::Storage(error.to_string()))?,
-                SessionEffect::SetTokenHead(row) => self.write("token_head", vec![0], row)?,
-                SessionEffect::SetRoots(row) => self.write("roots", row.device.to_vec(), row)?,
-                SessionEffect::SetOutbox(row) => {
-                    self.write("outbox", row.seq.to_be_bytes().to_vec(), row)?
+                SessionEffect::SetLease(row) => snapshot.lease = row.clone(),
+                SessionEffect::SetTokenHead(row) => snapshot.token_head = Some(row.clone()),
+                SessionEffect::SetRoots(row) => {
+                    snapshot
+                        .roots
+                        .retain(|current| current.device != row.device);
+                    snapshot.roots.push(row.clone());
                 }
-                SessionEffect::RemoveOutbox(seq) => exec(
-                    self.sql,
-                    "DELETE FROM v2_session_rows WHERE kind='outbox' AND row_key=?",
-                    vec![seq.to_be_bytes().to_vec().into()],
-                )
-                .map_err(|error| SessionRowsError::Storage(error.to_string()))?,
+                SessionEffect::SetOutbox(row) => {
+                    snapshot.outbox.retain(|current| current.seq != row.seq);
+                    snapshot.outbox.push(row.clone());
+                }
+                SessionEffect::RemoveOutbox(seq) => {
+                    snapshot.outbox.retain(|current| current.seq != *seq);
+                }
             }
         }
-        Ok(())
+        snapshot.roots.sort_by_key(|row| row.device);
+        snapshot.outbox.sort_by_key(|row| row.seq);
+        self.write_snapshot(&snapshot)
     }
 }
 
@@ -367,8 +457,10 @@ mod v2_row_tests {
         let effects = process_session_request(
             &rows,
             SessionRequest::LeaseAcquire {
+                acquire_id: [9; 16],
                 holder: [1; 16],
                 expires_at: 100,
+                force: false,
             },
             1,
         )
@@ -377,6 +469,7 @@ mod v2_row_tests {
         let effects = process_session_request(
             &rows,
             SessionRequest::TokenHeadCas {
+                object_id: [8; 16],
                 holder: [1; 16],
                 term: 1,
                 expected_seq: None,
@@ -410,6 +503,7 @@ mod v2_row_tests {
             process_session_request(
                 &rows,
                 SessionRequest::TokenHeadCas {
+                    object_id: [10; 16],
                     holder: [1; 16],
                     term: 1,
                     expected_seq: None,

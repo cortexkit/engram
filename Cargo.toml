@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["engram-core", "engram-module", "engram-store", "engram-worker"]
+members = [
+    "engram-core",
+    "engram-module",
+    "engram-store",
+    "engram-worker",
+    "engram-worker-harness",
+]
 
 [workspace.package]
 version = "0.1.0"

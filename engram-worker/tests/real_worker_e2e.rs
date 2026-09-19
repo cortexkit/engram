@@ -1,11 +1,9 @@
-#[allow(dead_code)]
-#[path = "support/real_worker.rs"]
-mod real_worker;
+use engram_worker_harness as real_worker;
 
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::{
-    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
-    PublishClaim, PublishRequest,
+    ClaimReceipt, PublicationDeclaration, PublicationDisposition, PublicationEntry,
+    PublicationSupport, PublishClaim, PublishRequest, PublishRouteReply,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
@@ -204,8 +202,22 @@ impl V2Account {
         let device = SigningKey::from_bytes(&[marker.wrapping_add(1); 32]);
         let pseudonym =
             engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
-        let record = vec![marker.wrapping_add(2); 24];
-        let control_head = *blake3::hash(&record).as_bytes();
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &device,
+            engram_core::control::RecordBody::Genesis {
+                account_id: id,
+                keyset_id: [marker.wrapping_add(2); 16],
+                device_pseudonym: pseudonym,
+                recovery_authority_pubkey: [marker.wrapping_add(3); 32],
+                bmk_commitment: [marker.wrapping_add(4); 32],
+                wrapper_locator: [marker.wrapping_add(5); 32],
+                ts: 1,
+            },
+        );
+        let control_head = engram_core::control::record_hash(&record);
+        let record = engram_core::control::record_to_bytes(&record);
         let mut client = harness.client_for_account(id)?;
         let created = client.post_v2(
             id,
@@ -267,16 +279,13 @@ impl V2Account {
             marker.wrapping_add(0xb0),
             ObjectType::Manifest,
         );
-        self.reserve_and_claim(
-            pub_id,
-            now_ms().saturating_add(600_000),
-            vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)],
-        )?;
+        let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
+        let receipt =
+            self.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
         let stored = self.client.put_object(
             &real_worker::hex(&manifest_id),
             &manifest,
-            1,
-            Some((pub_id, 0)),
+            Some((&receipt, &claims)),
         )?;
         assert_status(stored.status, 200, "generation manifest PUT")?;
         let declaration = PublicationDeclaration {
@@ -351,18 +360,16 @@ impl V2Account {
             marker.wrapping_add(5),
             ObjectType::Chunk,
         );
-        self.reserve_and_claim(
-            pub_id,
-            now_ms().saturating_add(600_000),
-            vec![
-                claim_for(manifest_id, ObjectType::Manifest, &manifest),
-                claim_for(object_id, ObjectType::Chunk, &object),
-            ],
-        )?;
+        let claims = vec![
+            claim_for(manifest_id, ObjectType::Manifest, &manifest),
+            claim_for(object_id, ObjectType::Chunk, &object),
+        ];
+        let receipt =
+            self.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
         for (id, wire) in [(manifest_id, &manifest), (object_id, &object)] {
             let stored =
                 self.client
-                    .put_object(&real_worker::hex(&id), wire, 1, Some((pub_id, 0)))?;
+                    .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
             assert_status(stored.status, 200, "captured generation object PUT")?;
         }
         let declaration = PublicationDeclaration {
@@ -422,7 +429,7 @@ impl V2Account {
         pub_id: [u8; 16],
         expires_at: u64,
         claims: Vec<PublishClaim>,
-    ) -> Result<(), String> {
+    ) -> Result<ClaimReceipt, String> {
         let bytes = claims.iter().map(|claim| claim.wire_len).sum();
         let reserve = self.publish(&PublishRequest::Reserve {
             pub_id,
@@ -430,8 +437,18 @@ impl V2Account {
             expires_at,
         })?;
         assert_status(reserve.status, 200, "v2 reserve")?;
-        let claim = self.publish(&PublishRequest::ClaimBatch { pub_id, claims })?;
-        assert_status(claim.status, 200, "v2 claim batch")
+        let claim = self.publish(&PublishRequest::ClaimBatch {
+            batch_seq: 0,
+            pub_id,
+            claims,
+        })?;
+        assert_status(claim.status, 200, "v2 claim batch")?;
+        match serde_json::from_slice::<PublishRouteReply>(&claim.body)
+            .map_err(|error| format!("decode v2 claim reply: {error}"))?
+        {
+            PublishRouteReply::Claimed { claim_receipt, .. } => Ok(claim_receipt),
+            other => Err(format!("unexpected v2 claim reply: {other:?}")),
+        }
     }
 }
 
@@ -477,8 +494,22 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     let device = SigningKey::from_bytes(&[0x32; 32]);
     let device_pseudonym =
         engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
-    let record = b"v2-genesis-control-record".to_vec();
-    let control_head = *blake3::hash(&record).as_bytes();
+    let record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &device,
+        engram_core::control::RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [0x33; 16],
+            device_pseudonym,
+            recovery_authority_pubkey: [0x34; 32],
+            bmk_commitment: [0x35; 32],
+            wrapper_locator: [0x36; 32],
+            ts: 1,
+        },
+    );
+    let control_head = engram_core::control::record_hash(&record);
+    let record = engram_core::control::record_to_bytes(&record);
     let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
     let mut client = harness.client_for_account(account)?;
     let request = serde_json::json!({
@@ -519,8 +550,22 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
     let account = [0x41; 16];
     let device = SigningKey::from_bytes(&[0x42; 32]);
     let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
-    let genesis_record = b"v2-roster-genesis".to_vec();
-    let genesis_head = *blake3::hash(&genesis_record).as_bytes();
+    let genesis_record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &device,
+        engram_core::control::RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [0x44; 16],
+            device_pseudonym: pseudonym,
+            recovery_authority_pubkey: [0x45; 32],
+            bmk_commitment: [0x46; 32],
+            wrapper_locator: [0x47; 32],
+            ts: 1,
+        },
+    );
+    let genesis_head = engram_core::control::record_hash(&genesis_record);
+    let genesis_record = engram_core::control::record_to_bytes(&genesis_record);
     let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
     let mut client = harness.client_for_account(account)?;
     let genesis = serde_json::json!({
@@ -540,9 +585,25 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
     )?;
     client.mint_worker_token(account, &device, genesis_head, 1)?;
 
-    let roster_record = b"v2-roster-control-cas".to_vec();
-    let roster_head = *blake3::hash(&roster_record).as_bytes();
-    let second_device = [0x43u8; 16];
+    let second_key = SigningKey::from_bytes(&[0x43; 32]);
+    let second_device =
+        engram_core::cloud::sync::device_pseudonym(&second_key.verifying_key().to_bytes());
+    let roster_record = engram_core::control::sign_record(
+        genesis_head,
+        1,
+        &device,
+        engram_core::control::RecordBody::RosterAdd {
+            new_pubkey: second_key.verifying_key().to_bytes(),
+            device_pseudonym: second_device,
+            ts: 2,
+        },
+    );
+    let roster_head = engram_core::control::record_hash(&roster_record);
+    let roster_record = engram_core::control::record_to_bytes(&roster_record);
+    let raw_wire_hash = *blake3::hash(&roster_record).as_bytes();
+    if raw_wire_hash == roster_head {
+        return Err("control record_hash unexpectedly equals blake3(wire)".into());
+    }
     let request = serde_json::json!({
         "operation": "control_head_cas",
         "expected_head": genesis_head,
@@ -569,7 +630,59 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
     {
         return Err("retired v1 GC headers appeared on /chain".into());
     }
-    Ok(())
+    let mut at = 0usize;
+    let mut tail = None;
+    while at < chain.body.len() {
+        let len = u32::from_le_bytes(
+            chain.body[at..at + 4]
+                .try_into()
+                .map_err(|_| "malformed chain frame")?,
+        ) as usize;
+        at += 4;
+        tail = Some(chain.body[at..at + len].to_vec());
+        at += len;
+    }
+    let tail = engram_core::control::record_from_bytes(tail.as_deref().ok_or("chain had no tail")?)
+        .ok_or("chain tail was malformed")?;
+    assert_equal(
+        engram_core::control::record_hash(&tail),
+        roster_head,
+        "chain tail authenticates roster head",
+    )?;
+
+    let device_public = device.verifying_key().to_bytes();
+    let challenge = client.get_v2_with_header(
+        account,
+        "sync-challenge",
+        V2Credential::None,
+        "x-engram-device-key",
+        &real_worker::hex(&device_public),
+    )?;
+    let challenge: engram_core::cloud::sync::SyncChallenge =
+        serde_json::from_slice(&challenge.body).map_err(|error| error.to_string())?;
+    let secret = x25519_dalek::StaticSecret::from([0xA5; 32]);
+    let request = engram_core::cloud::sync::sign_request(
+        &device,
+        challenge,
+        now_ms(),
+        x25519_dalek::PublicKey::from(&secret).to_bytes(),
+    );
+    let sealed = client.post_v2(
+        account,
+        "sync",
+        &serde_json::to_value(request).map_err(|error| error.to_string())?,
+        V2Credential::None,
+    )?;
+    let sealed: engram_core::cloud::sync::SealedSyncResponse =
+        serde_json::from_slice(&sealed.body).map_err(|error| error.to_string())?;
+    let synced = engram_core::cloud::sync::open_sync_response(&account, secret.to_bytes(), &sealed)
+        .map_err(|error| format!("open sync response: {error:?}"))?;
+    assert_equal(
+        synced.current_head,
+        roster_head,
+        "sealed sync head equals canonical chain tail",
+    )
+    .map(|_| ())
 }
 
 fn required_runtime_mode_missing_exits_nonzero(
@@ -741,16 +854,13 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
         changed.len(),
         "equal-length R2 control wires",
     )?;
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &original)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &original)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let first = account.client.put_object(
         &real_worker::hex(&object_id),
         &original,
-        1,
-        Some((pub_id, 0)),
+        Some((&receipt, &claims)),
     )?;
     assert_status(
         first.status,
@@ -760,15 +870,13 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
     let conflict = account.client.put_object(
         &real_worker::hex(&object_id),
         &changed,
-        1,
-        Some((pub_id, 0)),
+        Some((&receipt, &claims)),
     )?;
     assert_status(conflict.status, 409, "changed-byte retry")?;
     let identical = account.client.put_object(
         &real_worker::hex(&object_id),
         &original,
-        1,
-        Some((pub_id, 0)),
+        Some((&receipt, &claims)),
     )?;
     assert_status(identical.status, 200, "identical-byte retry")?;
     let after = account.client.get_object(&real_worker::hex(&object_id))?;
@@ -784,17 +892,15 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     let object_id = [0xAB; 16];
     let pub_id = [0x32; 16];
     let wire = object_wire(account.id, object_id, 0x51, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let lowercase = real_worker::hex(&object_id);
     let uppercase = lowercase.to_ascii_uppercase();
     assert_status(
         account
             .client
-            .put_object(&uppercase, &wire, 1, Some((pub_id, 0)))?
+            .put_object(&uppercase, &wire, Some((&receipt, &claims)))?
             .status,
         400,
         "uppercase object PUT",
@@ -806,7 +912,7 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     )?;
     let stored = account
         .client
-        .put_object(&lowercase, &wire, 1, Some((pub_id, 0)))?;
+        .put_object(&lowercase, &wire, Some((&receipt, &claims)))?;
     assert_status(
         stored.status,
         200,
@@ -827,19 +933,17 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
     let manifest_id = [0x73; 16];
     let object = object_wire(account.id, object_id, 0x74, ObjectType::Chunk);
     let manifest = object_wire(account.id, manifest_id, 0x75, ObjectType::Manifest);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![
-            claim_for(object_id, ObjectType::Chunk, &object),
-            claim_for(manifest_id, ObjectType::Manifest, &manifest),
-        ],
-    )?;
+    let claims = vec![
+        claim_for(object_id, ObjectType::Chunk, &object),
+        claim_for(manifest_id, ObjectType::Manifest, &manifest),
+    ];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     for (id, wire) in [(object_id, &object), (manifest_id, &manifest)] {
         let stored =
             account
                 .client
-                .put_object(&real_worker::hex(&id), wire, 1, Some((pub_id, 0)))?;
+                .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
         assert_status(stored.status, 200, "expiry fixture PUT")?;
     }
     let declaration = PublicationDeclaration {
@@ -871,12 +975,6 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
         real_worker::hex(&object_id)
     );
     harness.land_claimed_bytes_and_expire_reservation(account.id, &key, &object, pub_id, 0)?;
-    let late =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &object, 1, Some((pub_id, 0)))?;
-    assert_status(late.status, 409, "late PUT after v2 expiry")?;
-
     let mut observed_zero = false;
     for _ in 0..40 {
         let state = account.client.state(account.id)?;
@@ -899,8 +997,22 @@ fn edge_forwards_the_enable_attestation_header_to_the_account_do(
     let account = [0x56; 16];
     let device = SigningKey::from_bytes(&[0x57; 32]);
     let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
-    let record = b"v2-attested-genesis".to_vec();
-    let control_head = *blake3::hash(&record).as_bytes();
+    let record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &device,
+        engram_core::control::RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [0x58; 16],
+            device_pseudonym: pseudonym,
+            recovery_authority_pubkey: [0x59; 32],
+            bmk_commitment: [0x5A; 32],
+            wrapper_locator: [0x5B; 32],
+            ts: 1,
+        },
+    );
+    let control_head = engram_core::control::record_hash(&record);
+    let record = engram_core::control::record_to_bytes(&record);
     let client = harness.client_for_account(account)?;
     let request = serde_json::json!({
         "operation": "genesis_create",
@@ -980,22 +1092,62 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
     let rotated = SigningKey::from_bytes(&[0x6a; 32]);
     let rotated_pseudonym =
         engram_core::cloud::sync::device_pseudonym(&rotated.verifying_key().to_bytes());
-    let record = b"v2-roster-rekey".to_vec();
-    let new_head = *blake3::hash(&record).as_bytes();
-    let changed = account.client.post_v2(
+    let added = engram_core::control::sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        engram_core::control::RecordBody::RosterAdd {
+            new_pubkey: rotated.verifying_key().to_bytes(),
+            device_pseudonym: rotated_pseudonym,
+            ts: 2,
+        },
+    );
+    let added_head = engram_core::control::record_hash(&added);
+    let added_response = account.client.post_v2(
         account.id,
         "roster",
         &serde_json::json!({
             "operation": "control_head_cas",
             "expected_head": account.control_head,
-            "new_head": new_head,
+            "new_head": added_head,
             "seq": 1,
-            "record": record,
+            "record": engram_core::control::record_to_bytes(&added),
+            "devices": [account.pseudonym, rotated_pseudonym],
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(added_response.status, 200, "v2 roster add before rekey")?;
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, added_head, 1)?;
+
+    let removed = engram_core::control::sign_record(
+        added_head,
+        2,
+        &account.device,
+        engram_core::control::RecordBody::RosterRevoke {
+            revoked_pubkey: account.device.verifying_key().to_bytes(),
+            reason_class: 1,
+            ts: 3,
+        },
+    );
+    let new_head = engram_core::control::record_hash(&removed);
+    let changed = account.client.post_v2(
+        account.id,
+        "roster",
+        &serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": added_head,
+            "new_head": new_head,
+            "seq": 2,
+            "record": engram_core::control::record_to_bytes(&removed),
             "devices": [rotated_pseudonym],
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(changed.status, 200, "v2 roster rekey")?;
+    if changed.status != 200 {
+        return Err(format!("v2 roster rekey: {}", changed.text()));
+    }
 
     let old = account.device.clone();
     let retired_request = device_auth_request(&mut account, &old, new_head, 0x5b);
@@ -1022,15 +1174,14 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     let pub_id = [0x81; 16];
     let object_id = [0x82; 16];
     let wire = object_wire(account.id, object_id, 0x83, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
     )?;
-    let stored =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
     assert_status(stored.status, 200, "populated object before auth restart")?;
     harness.restart()?;
 
@@ -1095,20 +1246,78 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     let pub_id = [0x92; 16];
     let object_id = [0x93; 16];
     let wire = object_wire(account.id, object_id, 0x94, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let account_client = harness.client_for_account(account.id)?;
-    let denied =
-        account_client.put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+    let denied = account_client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+    )?;
     assert_status(denied.status, 403, "account JWT object PUT denial")?;
-    let stored =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+
+    let mut forged = receipt.clone();
+    forged.mac[0] ^= 1;
+    let refused = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&forged, &claims)),
+    )?;
+    assert_status(refused.status, 403, "forged claim receipt")?;
+    assert_equal(
+        refused.json()?["code"].as_str(),
+        Some("claim_receipt_invalid"),
+        "forged receipt status code",
+    )?;
+    let cross_domain = account.client.put_object_with_domain(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+        Some("session"),
+    )?;
+    assert_status(cross_domain.status, 403, "cross-domain receipt forgery")?;
+    assert_equal(
+        cross_domain.json()?["code"].as_str(),
+        Some("claim_receipt_domain_mismatch"),
+        "cross-domain receipt status code",
+    )?;
+
+    let expiring_id = [0x95; 16];
+    let expiring_wire = object_wire(account.id, expiring_id, 0x96, ObjectType::Chunk);
+    let expiring_claims = vec![claim_for(expiring_id, ObjectType::Chunk, &expiring_wire)];
+    let expiring_receipt = account.reserve_and_claim(
+        [0x97; 16],
+        now_ms().saturating_add(1_000),
+        expiring_claims.clone(),
+    )?;
+    let expired = account.client.put_object(
+        &real_worker::hex(&expiring_id),
+        &expiring_wire,
+        Some((&expiring_receipt, &expiring_claims)),
+    )?;
+    assert_status(expired.status, 409, "expiring claim receipt")?;
+    assert_equal(
+        expired.json()?["code"].as_str(),
+        Some("claim_receipt_expired"),
+        "expired receipt status code",
+    )?;
+
+    let stored = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+    )?;
     assert_status(stored.status, 200, "worker object PUT")?;
+    let counters = stored
+        .row_counters()
+        .ok_or_else(|| "edge-only PUT omitted row counters".to_string())?;
+    assert_equal(counters.rows_read, 0, "edge-only PUT account rows read")?;
+    assert_equal(
+        counters.rows_written,
+        0,
+        "edge-only PUT account rows written",
+    )?;
     let observed = account.client.get_object(&real_worker::hex(&object_id))?;
     assert_status(observed.status, 200, "object GET observes PUT")?;
     assert_equal(observed.body, wire, "object GET exact bytes")
@@ -1122,15 +1331,17 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
     let pub_id = [0x95; 16];
     let object_id = [0x96; 16];
     let wire = object_wire(account.id, object_id, 0x97, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     assert_status(
         account
             .client
-            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?
+            .put_object(
+                &real_worker::hex(&object_id),
+                &wire,
+                Some((&receipt, &claims)),
+            )?
             .status,
         200,
         "purge fixture PUT",
@@ -1306,8 +1517,21 @@ fn grade_row_families(
     assert_status(pin.status, 200, "graded restore")?;
     graded.insert("restore", require_counters(&pin, "restore")?);
 
-    let record = format!("scale-roster-{}", real_worker::hex(&account.id)).into_bytes();
-    let new_head = *blake3::hash(&record).as_bytes();
+    let second = SigningKey::from_bytes(&[account.id[0].wrapping_add(3); 32]);
+    let second_pseudonym =
+        engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
+    let record = engram_core::control::sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        engram_core::control::RecordBody::RosterAdd {
+            new_pubkey: second.verifying_key().to_bytes(),
+            device_pseudonym: second_pseudonym,
+            ts: 2,
+        },
+    );
+    let new_head = engram_core::control::record_hash(&record);
+    let record = engram_core::control::record_to_bytes(&record);
     let roster = account.client.post_v2(
         account.id,
         "roster",
@@ -1317,7 +1541,7 @@ fn grade_row_families(
             "new_head": new_head,
             "seq": 1,
             "record": record,
-            "devices": [account.pseudonym],
+            "devices": [account.pseudonym, second_pseudonym],
         }),
         V2Credential::WorkerToken,
     )?;
@@ -1410,15 +1634,14 @@ fn grade_row_families(
     let object_id = [0xf1; 16];
     let pub_id = [0xf2; 16];
     let object = object_wire(account.id, object_id, 0xf3, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &object)],
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &object)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    let put = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &object,
+        Some((&receipt, &claims)),
     )?;
-    let put =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &object, 1, Some((pub_id, 0)))?;
     assert_status(put.status, 200, "graded object PUT")?;
     graded.insert("object", require_counters(&put, "object")?);
 

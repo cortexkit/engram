@@ -56,6 +56,36 @@ pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
 /// its type — so a declared Content-Length above it is rejected BEFORE
 /// buffering a single byte (unmetered-write DoS guard, audit #2).
 pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
+/// Maximum upload duration. A claim receipt must remain valid for this full
+/// interval so it cannot expire while the edge is writing an object.
+pub(crate) const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
+pub(crate) const CLAIM_RECEIPT_HEADER: &str = "x-engram-claim-receipt";
+pub(crate) const CLAIM_BATCH_HEADER: &str = "x-engram-claim-batch";
+pub(crate) const CLAIM_DOMAIN_HEADER: &str = "x-engram-claim-domain";
+
+fn receipt_key_from_hex(value: &str) -> Option<[u8; 32]> {
+    let value = value.trim();
+    if value.len() < 64 || !value.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut secret = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().as_chunks::<2>().0 {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        secret.push(((high << 4) | low) as u8);
+    }
+    Some(blake3::derive_key("engram/v2/receipt-key", &secret))
+}
+
+pub(crate) fn receipt_key(env: &Env) -> Result<[u8; 32]> {
+    let binding = env
+        .secret("RECEIPT_KEY")
+        .map_err(|_| Error::RustError("RECEIPT_KEY secret binding is required".to_string()))?;
+    receipt_key_from_hex(&binding.to_string()).ok_or_else(|| {
+        Error::RustError("RECEIPT_KEY must be hex encoding at least 32 bytes".to_string())
+    })
+}
+
 /// Signed operations must fit within the same 16 MiB-plus-64-byte request
 /// limit as the largest object PUT. Migration payloads reserve 266 bytes of
 /// that limit for signed-request framing.
@@ -130,11 +160,20 @@ mod guard_tests {
     use super::{
         account_do_url, account_route_content_length_limit, account_route_credential_denial,
         classify_edge_route, content_length_exceeds, is_unauthenticated_sync_route,
-        operation_credential_denial, EdgeRoute, MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
+        operation_credential_denial, receipt_key_from_hex, EdgeRoute, MAX_PUT_BYTES,
+        MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
     use engram_core::signed_req::Operation;
     use worker::Method;
+
+    #[test]
+    fn receipt_key_requires_hex_encoding_of_at_least_32_bytes() {
+        assert!(receipt_key_from_hex(&"41".repeat(32)).is_some());
+        assert!(receipt_key_from_hex(&"41".repeat(48)).is_some());
+        assert!(receipt_key_from_hex(&"41".repeat(31)).is_none());
+        assert!(receipt_key_from_hex(&format!("{}zz", "41".repeat(31))).is_none());
+    }
 
     #[test]
     fn oversized_declared_length_is_rejected_before_buffering() {
@@ -442,7 +481,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (
             Method::Get,
-            ["a", account_id, route @ ("state" | "chain" | "generations" | "sync-challenge")],
+            ["a", account_id, route @ ("state" | "roster" | "chain" | "generations" | "sync-challenge")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -473,12 +512,19 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    // Every isolate proves the shared edge/DO receipt authority before serving
+    // even health traffic, so a missing deployment secret never degrades into a
+    // partially available upload plane.
+    let _ = receipt_key(&env)?;
     let url = req.url()?;
     let path = url.path().to_string();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
     match classify_edge_route(&req.method(), &segments) {
-        EdgeRoute::Health => Response::ok("engram-worker ok"),
+        EdgeRoute::Health => Response::from_json(&serde_json::json!({
+            "status": "ok",
+            "version": 2,
+        })),
         EdgeRoute::Jwks => match auth::jwks_json(&env) {
             Ok(body) => Response::from_json(&serde_json::from_str::<serde_json::Value>(&body)?),
             Err(why) => {

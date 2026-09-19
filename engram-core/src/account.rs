@@ -10,10 +10,31 @@
 //! plane.
 
 use ed25519_dalek::SigningKey;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::control::{bmk_commitment, sign_record, ControlRecord, RecordBody, RosterState};
 use crate::wrapper::{generate_code, seal_wrapper, ArgonParams, WrapperError};
+
+const ENTRY_PSEUDONYM_INFO: &[u8] = b"engram/entry-pseudonym/v1";
+
+/// Derive the stable per-account entry pseudonym key from the epoch-zero BMK.
+pub fn derive_entry_pseudonym_key(bmk_epoch0: &[u8; 32]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, bmk_epoch0)
+        .expand(ENTRY_PSEUDONYM_INFO, &mut key)
+        .expect("32-byte HKDF output is valid");
+    key
+}
+
+/// Return the wire-width prefix of the keyed entry identity.
+pub fn entry_pseudonym(k_entry: &[u8; 32], entry_id: &str) -> [u8; 16] {
+    let digest = blake3::keyed_hash(k_entry, entry_id.as_bytes());
+    digest.as_bytes()[..16]
+        .try_into()
+        .expect("BLAKE3 digest has a 16-byte prefix")
+}
 
 /// Everything a freshly-created account holds locally after the
 /// genesis ceremony. Secrets are zeroized on drop where the type

@@ -31,6 +31,219 @@ pub struct PublishClaim {
     pub wire_b3: [u8; 32],
 }
 
+/// Server-authenticated reservation authority returned by `Reserve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationToken {
+    pub account_id: [u8; 16],
+    pub account_generation: u64,
+    pub pub_id: [u8; 16],
+    pub expires_at: u64,
+    pub mac: [u8; 32],
+}
+
+/// Server-authenticated authority for one exact publication claim batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptDomain {
+    Publish,
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimReceipt {
+    pub domain: ReceiptDomain,
+    pub account_id: [u8; 16],
+    pub account_generation: u64,
+    pub reservation_token_digest: [u8; 32],
+    pub batch_seq: u64,
+    pub claims_b3: [u8; 32],
+    pub expires_at: u64,
+    pub mac: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimClassification {
+    pub object_id: [u8; 16],
+    pub upload: bool,
+}
+
+/// Response set for the v2 `/publish` family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ok", rename_all = "snake_case")]
+pub enum PublishRouteReply {
+    Reserved {
+        reservation_token: ReservationToken,
+    },
+    Claimed {
+        classifications: Vec<ClaimClassification>,
+        claim_receipt: ClaimReceipt,
+    },
+    HeadCasBegun,
+    HeadCasPageReady {
+        next_cursor: u64,
+    },
+    HeadCasCommitted,
+    JournalAppended,
+}
+
+const RESERVATION_RECEIPT_DOMAIN: &[u8] = b"engram/v2/reservation-receipt\0";
+const CLAIM_RECEIPT_DOMAIN: &[u8] = b"engram/v2/claim-receipt\0";
+const CLAIM_BATCH_DOMAIN: &[u8] = b"engram/v2/claim-batch\0";
+const RESERVATION_TOKEN_DOMAIN: &[u8] = b"engram/v2/reservation-token\0";
+
+fn reservation_payload(
+    account_id: &[u8; 16],
+    account_generation: u64,
+    pub_id: &[u8; 16],
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(RESERVATION_RECEIPT_DOMAIN.len() + 48);
+    payload.extend_from_slice(RESERVATION_RECEIPT_DOMAIN);
+    payload.extend_from_slice(account_id);
+    payload.extend_from_slice(&account_generation.to_be_bytes());
+    payload.extend_from_slice(pub_id);
+    payload.extend_from_slice(&expires_at.to_be_bytes());
+    payload
+}
+
+fn claim_receipt_payload(
+    domain: ReceiptDomain,
+    account_id: &[u8; 16],
+    account_generation: u64,
+    reservation_token_digest: &[u8; 32],
+    batch_seq: u64,
+    claims_b3: &[u8; 32],
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(CLAIM_RECEIPT_DOMAIN.len() + 112);
+    payload.extend_from_slice(CLAIM_RECEIPT_DOMAIN);
+    payload.extend_from_slice(match domain {
+        ReceiptDomain::Publish => b"publish",
+        ReceiptDomain::Session => b"session",
+    });
+    payload.push(0);
+    payload.extend_from_slice(account_id);
+    payload.extend_from_slice(&account_generation.to_be_bytes());
+    payload.extend_from_slice(reservation_token_digest);
+    payload.extend_from_slice(&batch_seq.to_be_bytes());
+    payload.extend_from_slice(claims_b3);
+    payload.extend_from_slice(&expires_at.to_be_bytes());
+    payload
+}
+
+fn mac_matches(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
+    actual
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+
+impl ReservationToken {
+    pub fn sign(
+        key: &[u8; 32],
+        account_id: [u8; 16],
+        account_generation: u64,
+        pub_id: [u8; 16],
+        expires_at: u64,
+    ) -> Self {
+        let payload = reservation_payload(&account_id, account_generation, &pub_id, expires_at);
+        let mac = *blake3::keyed_hash(key, &payload).as_bytes();
+        Self {
+            account_id,
+            account_generation,
+            pub_id,
+            expires_at,
+            mac,
+        }
+    }
+
+    pub fn verify(&self, key: &[u8; 32]) -> bool {
+        let payload = reservation_payload(
+            &self.account_id,
+            self.account_generation,
+            &self.pub_id,
+            self.expires_at,
+        );
+        let expected = *blake3::keyed_hash(key, &payload).as_bytes();
+        mac_matches(&self.mac, &expected)
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        let mut payload = Vec::with_capacity(RESERVATION_TOKEN_DOMAIN.len() + 80);
+        payload.extend_from_slice(RESERVATION_TOKEN_DOMAIN);
+        payload.extend_from_slice(&self.account_id);
+        payload.extend_from_slice(&self.account_generation.to_be_bytes());
+        payload.extend_from_slice(&self.pub_id);
+        payload.extend_from_slice(&self.expires_at.to_be_bytes());
+        payload.extend_from_slice(&self.mac);
+        *blake3::hash(&payload).as_bytes()
+    }
+}
+
+impl ClaimReceipt {
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        key: &[u8; 32],
+        domain: ReceiptDomain,
+        account_id: [u8; 16],
+        account_generation: u64,
+        reservation_token_digest: [u8; 32],
+        batch_seq: u64,
+        claims_b3: [u8; 32],
+        expires_at: u64,
+    ) -> Self {
+        let payload = claim_receipt_payload(
+            domain,
+            &account_id,
+            account_generation,
+            &reservation_token_digest,
+            batch_seq,
+            &claims_b3,
+            expires_at,
+        );
+        let mac = *blake3::keyed_hash(key, &payload).as_bytes();
+        Self {
+            domain,
+            account_id,
+            account_generation,
+            reservation_token_digest,
+            batch_seq,
+            claims_b3,
+            expires_at,
+            mac,
+        }
+    }
+
+    pub fn verify(&self, key: &[u8; 32]) -> bool {
+        let payload = claim_receipt_payload(
+            self.domain,
+            &self.account_id,
+            self.account_generation,
+            &self.reservation_token_digest,
+            self.batch_seq,
+            &self.claims_b3,
+            self.expires_at,
+        );
+        let expected = *blake3::keyed_hash(key, &payload).as_bytes();
+        mac_matches(&self.mac, &expected)
+    }
+}
+
+/// Hash the exact ordered claim batch carried alongside an object PUT.
+pub fn publish_claims_digest(claims: &[PublishClaim]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CLAIM_BATCH_DOMAIN);
+    hasher.update(&(claims.len() as u32).to_be_bytes());
+    for claim in claims {
+        hasher.update(&claim.object_id);
+        hasher.update(&[claim.object_type]);
+        hasher.update(&claim.wire_len.to_be_bytes());
+        hasher.update(&claim.wire_b3);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
 pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
 pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
@@ -199,6 +412,7 @@ pub enum PublishRequest {
     },
     ClaimBatch {
         pub_id: [u8; 16],
+        batch_seq: u64,
         claims: Vec<PublishClaim>,
     },
     HeadCasBegin {
@@ -347,737 +561,44 @@ pub fn device_auth(
     )
 }
 
-/// GENESIS_CREATE: op body = the genesis control record's wire bytes.
-pub fn genesis_create(
-    key: &SigningKey,
-    ctx: &OpContext,
-    genesis_record_wire: Vec<u8>,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::GenesisCreate,
-        [0; 32],
-        genesis_record_wire,
-        [0; 16],
-        nonce,
-    )
-}
-
-/// CONTROL_HEAD_CAS: append one control record; resource_id = the
-/// expected current head (CAS serialization).
-pub fn control_append(
-    key: &SigningKey,
-    ctx: &OpContext,
-    record_wire: Vec<u8>,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::ControlHeadCas,
-        ctx.control_head,
-        record_wire,
-        [0; 16],
-        nonce,
-    )
-}
-
-/// OBJECT_RESERVE (§7 RESERVED).
-#[allow(clippy::too_many_arguments)]
-pub fn object_reserve(
-    key: &SigningKey,
-    ctx: &OpContext,
-    pub_id: [u8; 16],
-    attempt: u32,
-    intent_digest: [u8; 32],
-    total_bytes: u64,
-    pins: &[[u8; 16]],
-    upload_ids: &[[u8; 16]],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = Vec::with_capacity(68 + (pins.len() + upload_ids.len()) * 16);
-    op.extend_from_slice(&pub_id);
-    op.extend_from_slice(&attempt.to_le_bytes());
-    op.extend_from_slice(&intent_digest);
-    op.extend_from_slice(&total_bytes.to_le_bytes());
-    op.extend_from_slice(&(pins.len() as u32).to_le_bytes());
-    for p in pins {
-        op.extend_from_slice(p);
-    }
-    // Authorized upload set (audit #2b): the object-ids the DO admits
-    // for a publication-class PUT under this reservation.
-    op.extend_from_slice(&(upload_ids.len() as u32).to_le_bytes());
-    for u in upload_ids {
-        op.extend_from_slice(u);
-    }
-    build(
-        key,
-        ctx,
-        Operation::ObjectReserve,
-        [0; 32],
-        op,
-        pub_id,
-        nonce,
-    )
-}
-
-/// A CommitRef as the head-CAS wire encodes it.
-pub struct WireRef {
-    pub object_id: [u8; 16],
-    pub commit_hash: [u8; 32],
-    pub key_epoch: u32,
-    pub encoding_id: u8,
-}
-
-fn push_ref(op: &mut Vec<u8>, r: &WireRef) {
-    op.extend_from_slice(&r.object_id);
-    op.extend_from_slice(&r.commit_hash);
-    op.extend_from_slice(&r.key_epoch.to_le_bytes());
-    op.push(r.encoding_id);
-}
-
-/// MANIFEST_HEAD_CAS + atomic finalize (§7 PUBLISHING).
-#[allow(clippy::too_many_arguments)]
-pub fn manifest_head_cas(
-    key: &SigningKey,
-    ctx: &OpContext,
-    pseudonym: [u8; 16],
-    pub_id: [u8; 16],
-    attempt: u32,
-    expected: Option<&WireRef>,
-    new_head: &WireRef,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = Vec::new();
-    op.extend_from_slice(&pseudonym);
-    op.extend_from_slice(&pub_id);
-    op.extend_from_slice(&attempt.to_le_bytes());
-    match expected {
-        None => op.push(0),
-        Some(r) => {
-            op.push(1);
-            push_ref(&mut op, r);
-        }
-    }
-    push_ref(&mut op, new_head);
-    build(
-        key,
-        ctx,
-        Operation::ManifestHeadCas,
-        [0; 32],
-        op,
-        pub_id,
-        nonce,
-    )
-}
-
-/// JOURNAL_INTENT_APPEND (§12.4): register one journal-record object
-/// in the device's gapless index chain.
-#[allow(clippy::too_many_arguments)]
-pub fn journal_intent_append(
-    key: &SigningKey,
-    ctx: &OpContext,
-    pseudonym: [u8; 16],
-    intent_seq: u64,
-    object_id: [u8; 16],
-    kind: u8,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = Vec::with_capacity(41);
-    op.extend_from_slice(&pseudonym);
-    op.extend_from_slice(&intent_seq.to_le_bytes());
-    op.extend_from_slice(&object_id);
-    op.push(kind);
-    build(
-        key,
-        ctx,
-        Operation::JournalIntentAppend,
-        [0; 32],
-        op,
-        object_id,
-        nonce,
-    )
-}
-
-/// ACCOUNT_PURGE_REQUEST (§13): flip the terminal purge flag. The op
-/// body is the fixed confirmation string the gateway demands.
-pub fn account_purge_request(key: &SigningKey, ctx: &OpContext, nonce: [u8; 24]) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::AccountPurgeRequest,
-        [0; 32],
-        b"purge-this-account-permanently".to_vec(),
-        [0; 16],
-        nonce,
-    )
-}
-
-/// Set the account's data quota to a new byte count (arm-(a) bridge
-/// primitive). Op body = `new_quota_bytes` (u64 LE). Roster-device-signed
-/// (same authority class as purge); the gateway enforces the monotonic
-/// floor (a lower below current `used_bytes` is refused).
-pub fn quota_adjust(
-    key: &SigningKey,
-    ctx: &OpContext,
-    new_quota_bytes: u64,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::QuotaAdjust,
-        [0; 32],
-        new_quota_bytes.to_le_bytes().to_vec(),
-        [0; 16],
-        nonce,
-    )
-}
-
-/// Set an explicit-closure restore pin. The caller pins the manifest
-/// alone before its first cloud GET, then releases that pin and installs
-/// a second pin over the resolved payload closure before payload reads.
-#[allow(clippy::too_many_arguments)]
-pub fn restore_pin_set(
-    key: &SigningKey,
-    ctx: &OpContext,
-    pin_id: [u8; 16],
-    ttl_ms: u64,
-    object_ids: &[[u8; 16]],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    restore_pin_action(key, ctx, 0, pin_id, ttl_ms, object_ids, nonce)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn restore_pin_renew(
-    key: &SigningKey,
-    ctx: &OpContext,
-    pin_id: [u8; 16],
-    ttl_ms: u64,
-    object_ids: &[[u8; 16]],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    restore_pin_action(key, ctx, 1, pin_id, ttl_ms, object_ids, nonce)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn restore_pin_action(
-    key: &SigningKey,
-    ctx: &OpContext,
-    action: u8,
-    pin_id: [u8; 16],
-    ttl_ms: u64,
-    object_ids: &[[u8; 16]],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = vec![action];
-    op.extend_from_slice(&pin_id);
-    op.extend_from_slice(&ttl_ms.to_le_bytes());
-    op.extend_from_slice(&(object_ids.len() as u32).to_le_bytes());
-    for id in object_ids {
-        op.extend_from_slice(id);
-    }
-    build(key, ctx, Operation::RestorePin, [0; 32], op, pin_id, nonce)
-}
-
-pub fn restore_pin_release(
-    key: &SigningKey,
-    ctx: &OpContext,
-    pin_id: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::RestorePinRelease,
-        [0; 32],
-        pin_id.to_vec(),
-        pin_id,
-        nonce,
-    )
-}
-
-/// SESSION_ROOTS_ATTEST: bind the device's canonical local root set after
-/// reseed inventory reconstruction. The roots digest is both the resource
-/// identity and the idempotency key source.
-pub fn session_roots_attest(
-    key: &SigningKey,
-    ctx: &OpContext,
-    roots: Vec<u8>,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let digest = *blake3::hash(&roots).as_bytes();
-    build(
-        key,
-        ctx,
-        Operation::SessionRootsAttest,
-        digest,
-        roots,
-        digest[..16].try_into().unwrap(),
-        nonce,
-    )
-}
-
-/// GC_UNQUARANTINE: explicit rescue during quarantine grace.
-pub fn gc_unquarantine(
-    key: &SigningKey,
-    ctx: &OpContext,
-    ids: &[[u8; 16]],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = (ids.len() as u32).to_le_bytes().to_vec();
-    for id in ids {
-        op.extend_from_slice(id);
-    }
-    build(
-        key,
-        ctx,
-        Operation::GcUnquarantine,
-        [0; 32],
-        op,
-        [0; 16],
-        nonce,
-    )
-}
-
-pub fn token_head_cas(
-    key: &SigningKey,
-    ctx: &OpContext,
-    body: Vec<u8>,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::TokenHeadCas,
-        [0; 32],
-        body,
-        [0; 16],
-        nonce,
-    )
-}
-
-pub fn session_register(
-    key: &SigningKey,
-    ctx: &OpContext,
-    session_ref: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut body = vec![crate::signed_req::TokenHeadCasSubtype::Register as u8];
-    body.extend_from_slice(&session_ref);
-    build(
-        key,
-        ctx,
-        Operation::TokenHeadCas,
-        [0; 32],
-        body,
-        session_ref,
-        nonce,
-    )
-}
-
-/// Session-DO lease operations use the fixed leading action byte expected
-/// by `SessionGateway`; the older `lease_*` builders below remain the account
-/// GC lease wire for backwards compatibility.
-pub fn session_lease_acquire(
-    key: &SigningKey,
-    ctx: &OpContext,
-    acquire_id: [u8; 16],
-    force: bool,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut body = vec![0u8];
-    body.extend_from_slice(&acquire_id);
-    body.push(u8::from(force));
-    build(
-        key,
-        ctx,
-        Operation::LeaseAcquire,
-        [0; 32],
-        body,
-        acquire_id,
-        nonce,
-    )
-}
-
-pub fn session_lease_renew(
-    key: &SigningKey,
-    ctx: &OpContext,
-    expected_term: u64,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut body = vec![0u8];
-    body.extend_from_slice(&expected_term.to_le_bytes());
-    build(
-        key,
-        ctx,
-        Operation::LeaseRenew,
-        [0; 32],
-        body,
-        [0; 16],
-        nonce,
-    )
-}
-
-pub fn session_lease_release(
-    key: &SigningKey,
-    ctx: &OpContext,
-    expected_term: u64,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut body = vec![0u8];
-    body.extend_from_slice(&expected_term.to_le_bytes());
-    build(
-        key,
-        ctx,
-        Operation::LeaseRelease,
-        [0; 32],
-        body,
-        [0; 16],
-        nonce,
-    )
-}
-
-pub fn lease_acquire(
-    key: &SigningKey,
-    ctx: &OpContext,
-    lease_id: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::LeaseAcquire,
-        [0; 32],
-        lease_id.to_vec(),
-        lease_id,
-        nonce,
-    )
-}
-
-pub fn lease_renew(
-    key: &SigningKey,
-    ctx: &OpContext,
-    lease_id: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::LeaseRenew,
-        [0; 32],
-        lease_id.to_vec(),
-        lease_id,
-        nonce,
-    )
-}
-
-pub fn lease_release(
-    key: &SigningKey,
-    ctx: &OpContext,
-    lease_id: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::LeaseRelease,
-        [0; 32],
-        lease_id.to_vec(),
-        lease_id,
-        nonce,
-    )
-}
-
-pub fn gc_plan(
-    key: &SigningKey,
-    ctx: &OpContext,
-    plan: &crate::cloud::gateway::GcPlan,
-    nonce: [u8; 24],
-) -> Result<Vec<u8>, crate::cloud::gateway::GatewayError> {
-    let op = plan.to_body()?;
-    Ok(build(
-        key,
-        ctx,
-        Operation::GcPlanSubmit,
-        plan.plan_digest,
-        op,
-        plan.lease_id,
-        nonce,
-    ))
-}
-
-/// One ordered candidate in a batched ManifestRetire claim. The registry
-/// generation is captured per target device, so activity on another device
-/// cannot starve this claim while activity on its owner invalidates it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetireClaimCandidate {
-    pub device: [u8; 16],
-    pub rank: u64,
-    pub manifest_id: [u8; 16],
-    pub quarantined_at_ms: u64,
-    pub q_plan_digest: [u8; 32],
-    pub registry_generation: u64,
-}
-
-/// Build a domain-separated, generation-bound ManifestRetire Q or D claim.
-/// The digest is calculated over the body with its digest field zeroed, then
-/// inserted into both the signed resource id and the body.
-#[allow(clippy::too_many_arguments)]
-pub fn manifest_retire(
-    key: &SigningKey,
-    ctx: &OpContext,
-    phase: u8,
-    lease_id: [u8; 16],
-    sweep_epoch: u64,
-    inventory_cutoff: u64,
-    chain_seq: u64,
-    chain_parent: [u8; 32],
-    q_plan_digest: [u8; 32],
-    candidates: &[RetireClaimCandidate],
-    nonce: [u8; 24],
-) -> Result<Vec<u8>, crate::cloud::gateway::GatewayError> {
-    if !matches!(phase, 1 | 2)
-        || candidates.is_empty()
-        || candidates.len() > crate::cloud::gateway::MAX_RETIRE_BATCH
-    {
-        return Err(crate::cloud::gateway::GatewayError::Malformed);
-    }
-    let mut body = Vec::with_capacity(141 + candidates.len() * 88);
-    body.push(phase);
-    body.extend_from_slice(&[0; 32]);
-    body.extend_from_slice(&lease_id);
-    body.extend_from_slice(&sweep_epoch.to_le_bytes());
-    body.extend_from_slice(&inventory_cutoff.to_le_bytes());
-    body.extend_from_slice(&chain_seq.to_le_bytes());
-    body.extend_from_slice(&chain_parent);
-    body.extend_from_slice(&q_plan_digest);
-    body.extend_from_slice(&(candidates.len() as u32).to_le_bytes());
-    for candidate in candidates {
-        body.extend_from_slice(&candidate.device);
-        body.extend_from_slice(&candidate.rank.to_le_bytes());
-        body.extend_from_slice(&candidate.manifest_id);
-        body.extend_from_slice(&candidate.quarantined_at_ms.to_le_bytes());
-        body.extend_from_slice(&candidate.q_plan_digest);
-        body.extend_from_slice(&candidate.registry_generation.to_le_bytes());
-    }
-    let digest = crate::cloud::gateway::manifest_retire_plan_digest(
-        ctx.account_id,
-        ctx.account_generation,
-        key.verifying_key().to_bytes(),
-        &body,
-    )?;
-    body[1..33].copy_from_slice(&digest);
-    Ok(build(
-        key,
-        ctx,
-        Operation::ManifestRetire,
-        digest,
-        body,
-        lease_id,
-        nonce,
-    ))
-}
-
-pub fn manifest_rescue(
-    key: &SigningKey,
-    ctx: &OpContext,
-    device: [u8; 16],
-    rank: u64,
-    manifest_id: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(40);
-    body.extend_from_slice(&device);
-    body.extend_from_slice(&rank.to_le_bytes());
-    body.extend_from_slice(&manifest_id);
-    build(
-        key,
-        ctx,
-        Operation::ManifestRescue,
-        [0; 32],
-        body,
-        manifest_id,
-        nonce,
-    )
-}
-
-pub fn retention_policy_set(
-    key: &SigningKey,
-    ctx: &OpContext,
-    retention_n: u8,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::RetentionPolicySet,
-        [0; 32],
-        vec![retention_n],
-        [retention_n; 16],
-        nonce,
-    )
-}
-
-/// One client-attested historical generation for the retention migration.
-/// The server validates every object and assigns the dense rank; the module
-/// supplies only the authenticated manifest identity and closure membership.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoricalEntry {
-    pub manifest_id: [u8; 16],
-    pub parent_manifest: [u8; 16],
-    pub closure: Vec<[u8; 16]>,
-}
-
-/// REGISTER_HISTORICAL (Operation 25): oldest-first migration batch.
-pub fn register_historical(
-    key: &SigningKey,
-    ctx: &OpContext,
-    device: [u8; 16],
-    entries: &[HistoricalEntry],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&device);
-    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for entry in entries {
-        body.extend_from_slice(&entry.manifest_id);
-        body.extend_from_slice(&entry.parent_manifest);
-        body.extend_from_slice(&(entry.closure.len() as u32).to_le_bytes());
-        for object_id in &entry.closure {
-            body.extend_from_slice(object_id);
-        }
-    }
-    build(
-        key,
-        ctx,
-        Operation::RegisterHistorical,
-        [0; 32],
-        body,
-        [0; 16],
-        nonce,
-    )
-}
-
-/// REGISTRATION_COMPLETE (Operation 26): finish one device's migration.
-pub fn registration_complete(
-    key: &SigningKey,
-    ctx: &OpContext,
-    device: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        key,
-        ctx,
-        Operation::RegistrationComplete,
-        [0; 32],
-        device.to_vec(),
-        [0; 16],
-        nonce,
-    )
-}
-
-/// MIGRATION_EXCLUDE (Operation 27): recovery-authority exclusion of an
-/// unreachable device. The module normally uses the registration path; this
-/// builder remains available to the recovery ceremony.
-pub fn migration_exclude(
-    recovery_key: &SigningKey,
-    ctx: &OpContext,
-    device: [u8; 16],
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    build(
-        recovery_key,
-        ctx,
-        Operation::MigrationExclude,
-        [0; 32],
-        device.to_vec(),
-        [0; 16],
-        nonce,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{record_to_bytes, sign_record, RecordBody};
-    use crate::signed_req::{req_from_bytes, Operation};
-
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
-    }
-
-    fn split(wire: &[u8]) -> (crate::signed_req::SignedReq, &[u8]) {
-        let request_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
-        let signed = req_from_bytes(&wire[4..4 + request_len]).unwrap();
-        (signed, &wire[4 + request_len..])
-    }
 
     #[test]
-    fn legacy_builders_keep_their_signed_operation_and_body_framing() {
-        let device = key(1);
-        let recovery = key(9);
-        let context = OpContext {
-            account_id: [0xaa; 16],
-            control_head: [0; 32],
-            account_generation: 0,
-            expiry_do_ms: 120_000,
-        };
-        let genesis = sign_record(
-            [0; 32],
-            0,
-            &device,
-            RecordBody::Genesis {
-                account_id: context.account_id,
-                keyset_id: [0xbb; 16],
-                device_pseudonym: [1; 16],
-                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
-                bmk_commitment: [0; 32],
-                wrapper_locator: [0xcc; 32],
-                ts: 1,
-            },
-        );
-        let genesis_body = record_to_bytes(&genesis);
-        let wire = genesis_create(&device, &context, genesis_body.clone(), [1; 24]);
-        let (signed, body) = split(&wire);
-        assert_eq!(signed.operation, Operation::GenesisCreate);
-        assert_eq!(body, genesis_body);
+    fn receipt_macs_bind_reservation_and_exact_ordered_claim_batch() {
+        let key = [0x41; 32];
+        let reservation = ReservationToken::sign(&key, [1; 16], 2, [3; 16], 4);
+        assert!(reservation.verify(&key));
+        let mut forged_reservation = reservation.clone();
+        forged_reservation.expires_at += 1;
+        assert!(!forged_reservation.verify(&key));
 
-        let reserve = object_reserve(
-            &device,
-            &context,
-            [0x10; 16],
-            0,
-            [0x77; 32],
-            4096,
-            &[],
-            &[[0x20; 16]],
-            [2; 24],
+        let claims = vec![PublishClaim {
+            object_id: [5; 16],
+            object_type: 1,
+            wire_len: 6,
+            wire_b3: [7; 32],
+        }];
+        let receipt = ClaimReceipt::sign(
+            &key,
+            ReceiptDomain::Publish,
+            reservation.account_id,
+            reservation.account_generation,
+            reservation.digest(),
+            8,
+            publish_claims_digest(&claims),
+            reservation.expires_at,
         );
-        assert_eq!(split(&reserve).0.operation, Operation::ObjectReserve);
-        let head = WireRef {
-            object_id: [0x20; 16],
-            commit_hash: [0x21; 32],
-            key_epoch: 0,
-            encoding_id: 1,
-        };
-        let cas = manifest_head_cas(
-            &device, &context, [1; 16], [0x10; 16], 0, None, &head, [3; 24],
-        );
-        assert_eq!(split(&cas).0.operation, Operation::ManifestHeadCas);
-        let set = restore_pin_set(
-            &device,
-            &context,
-            [0x44; 16],
-            3_600_000,
-            &[[0x20; 16]],
-            [4; 24],
-        );
-        assert_eq!(split(&set).0.operation, Operation::RestorePin);
-        let release = restore_pin_release(&device, &context, [0x44; 16], [5; 24]);
-        assert_eq!(split(&release).0.operation, Operation::RestorePinRelease);
+        assert!(receipt.verify(&key));
+        let mut changed_claims = claims;
+        changed_claims[0].wire_len += 1;
+        assert_ne!(receipt.claims_b3, publish_claims_digest(&changed_claims));
+        let mut forged_receipt = receipt.clone();
+        forged_receipt.batch_seq += 1;
+        assert!(!forged_receipt.verify(&key));
+        let mut cross_domain = receipt;
+        cross_domain.domain = ReceiptDomain::Session;
+        assert!(!cross_domain.verify(&key));
     }
 }

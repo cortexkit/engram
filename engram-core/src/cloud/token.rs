@@ -653,6 +653,8 @@ fn put_objref(out: &mut Vec<u8>, value: &ObjRef) {
     out.push(value.encoding_id);
     out.extend_from_slice(&value.key_epoch.to_le_bytes());
     out.extend_from_slice(&value.raw_len.to_le_bytes());
+    out.extend_from_slice(&value.wire_len.to_le_bytes());
+    out.extend_from_slice(&value.wire_b3);
 }
 
 struct Cursor<'a> {
@@ -719,6 +721,8 @@ fn get_objref(c: &mut Cursor<'_>) -> Result<ObjRef, TokenError> {
         encoding_id: c.u8()?,
         key_epoch: c.u32()?,
         raw_len: c.u64()?,
+        wire_len: c.u64()?,
+        wire_b3: c.fixed()?,
     })
 }
 
@@ -752,6 +756,8 @@ mod tests {
                 encoding_id: 1,
                 key_epoch: 2,
                 raw_len: 4096,
+                wire_len: 4200,
+                wire_b3: [14; 32],
             }],
             hints: TokenHints {
                 segment_id: [12; 16],
@@ -796,6 +802,8 @@ mod tests {
                 encoding_id: 0,
                 key_epoch: 0,
                 raw_len: 0,
+                wire_len: 0,
+                wire_b3: [0; 32],
             })
             .collect();
         assert_eq!(body.canonical_bytes(), Err(TokenError::OverCap));

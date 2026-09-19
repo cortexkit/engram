@@ -647,6 +647,8 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
     };
 
     // Counterexample 1: constant D = SLAB_PAGES/2 over slabs just under half live (live = 100 < H)
@@ -917,6 +919,8 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
     };
     let slab_a = [0xaa; 16];
     let slab_b = [0xbb; 16];
@@ -998,6 +1002,8 @@ fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 200,
+        wire_len: 200,
+        wire_b3: [0; 32],
     };
     let new_base = PageMap {
         header: PageMapHeader {
@@ -1096,6 +1102,8 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
     };
     let slab_id = [0x21; 16];
     let map = PageMap {
@@ -1152,6 +1160,8 @@ fn test_pagemap_broken_chain_typed_refusal() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
     };
 
     // Case 1: Missing patch in chain
@@ -1176,6 +1186,8 @@ fn test_pagemap_broken_chain_typed_refusal() {
                 encoding_id: 1,
                 key_epoch: 1,
                 raw_len: 100,
+                wire_len: 100,
+                wire_b3: [0; 32],
             }),
             chunks: Vec::new(),
         },
@@ -1242,6 +1254,8 @@ fn test_pagemap_broken_chain_typed_refusal() {
                 encoding_id: 1,
                 key_epoch: 1,
                 raw_len: 100,
+                wire_len: 100,
+                wire_b3: [0; 32],
             })
         };
         let m = PageMap {
@@ -1277,6 +1291,8 @@ fn test_pagemap_broken_chain_typed_refusal() {
                 encoding_id: 1,
                 key_epoch: 1,
                 raw_len: 100,
+                wire_len: 100,
+                wire_b3: [0; 32],
             },
             m.encode().unwrap(),
         ));
@@ -1307,6 +1323,8 @@ fn test_pagemap_shrink_tombstones_and_totality() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
     };
 
     // Hole in the middle -> page_map_incomplete
@@ -1369,6 +1387,8 @@ fn test_pagemap_repack_cap_escalation() {
         encoding_id: 1,
         key_epoch: 1,
         raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
     };
     let page_count = 1000u32;
     let slab_pages = 256;

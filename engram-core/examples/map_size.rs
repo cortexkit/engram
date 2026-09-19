@@ -21,7 +21,8 @@ fn main() {
                     offset: (i * 4096) as u64,
                     len: 4096,
                 }),
-                wire_len: None,
+                wire_len: Some(8192),
+                wire_b3: Some([10; 32]),
             },
         );
     }

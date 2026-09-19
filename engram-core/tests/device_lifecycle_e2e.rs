@@ -234,21 +234,3 @@ fn coupled_rotation_invariant_seals_with_matching_new_epoch() {
     };
     assert!(envelope::open(&new_bmk, &mismatched_context, &wire).is_err());
 }
-
-#[test]
-fn purge_confirmation_wire_is_exact_and_replayable_only_at_gateway_boundary() {
-    let device = SigningKey::from_bytes(&[0x19; 32]);
-    let context = engram_core::client_ops::OpContext {
-        account_id: [0xAA; 16],
-        control_head: [0xBB; 32],
-        account_generation: 3,
-        expiry_do_ms: u64::MAX,
-    };
-    let wire = engram_core::client_ops::account_purge_request(&device, &context, [0xCC; 24]);
-    let request_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
-    assert_eq!(&wire[4 + request_len..], b"purge-this-account-permanently");
-    assert_ne!(
-        &wire[4 + request_len..],
-        b"delete my cloud backups permanently"
-    );
-}

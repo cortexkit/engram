@@ -71,6 +71,9 @@ pub struct Keystore {
     /// break unattended publish after any reseed.
     #[serde(default)]
     pub account_generation: u32,
+    /// Human-authorized initial cloud quota sent with v2 genesis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_quota_bytes: Option<u64>,
     /// The GENESIS record's wire bytes — kept until the cloud half
     /// publishes it (engram.cloud-init), then retained as provenance.
     #[serde(default)]
@@ -206,6 +209,7 @@ impl KeystoreFile {
         keyset_id: [u8; 16],
         device_pseudonym: [u8; 16],
         control_head: [u8; 32],
+        cloud_quota_bytes: Option<u64>,
     ) -> Result<(), KeystoreError> {
         if self.exists() {
             return Err(KeystoreError::AlreadyEnrolled);
@@ -227,6 +231,7 @@ impl KeystoreFile {
             cloud_purged: false,
             genesis_recovery_confirmed: false,
             account_generation: 0,
+            cloud_quota_bytes,
         };
         self.write_new(&ks)
     }
@@ -476,12 +481,28 @@ impl KeystoreFile {
         self.advance_control_root_with_roster(head, seq, Vec::new())
     }
 
-    /// Advance the root AND refresh the roster snapshot (chain sync).
-    /// Persist the account generation learned from a successful cloud
-    /// read. The mint path signs with this value (the §2A fence demands
-    /// equality), and post-reseed the daemon has no credential to read
-    /// /state until it can mint — so the persisted value is the only
-    /// bootstrap source after restart.
+    /// Atomically persist both Cloud Plane v2 auth fences learned from one
+    /// sealed sync reply. Writing them together prevents a restart from pairing
+    /// a new control head with the stale account generation.
+    pub fn advance_synced_auth_fences(
+        &self,
+        head: [u8; 32],
+        generation: u32,
+    ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        if ks.control_head == head && ks.account_generation == generation {
+            return Ok(());
+        }
+        ks.control_head = head;
+        ks.account_generation = generation;
+        self.write_existing(&ks)
+    }
+
+    /// Persist one account generation in keystore mutation tests.
+    #[cfg(test)]
     pub fn advance_account_generation(&self, generation: u32) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         let Some(mut ks) = self.load()? else {
@@ -567,7 +588,7 @@ mod tests {
         assert!(kf.load().unwrap().is_none());
 
         let out = genesis();
-        kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
+        kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32], None)
             .unwrap();
         let ks = kf.load().unwrap().unwrap();
         assert_eq!(ks.bmks, vec![(0, [0x42; 32])]);
@@ -575,7 +596,7 @@ mod tests {
 
         // Second enrollment refused.
         assert!(matches!(
-            kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32]),
+            kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32], None),
             Err(KeystoreError::AlreadyEnrolled)
         ));
 
@@ -603,14 +624,18 @@ mod tests {
             let left_out = &out;
             let left = scope.spawn(move || {
                 left_barrier.wait();
-                left_file.store_genesis(left_out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
+                left_file.store_genesis(
+                    left_out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32], None,
+                )
             });
             let right_file = KeystoreFile::new(&dir);
             let right_barrier = std::sync::Arc::clone(&barrier);
             let right_out = &out;
             let right = scope.spawn(move || {
                 right_barrier.wait();
-                right_file.store_genesis(right_out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xD2; 32])
+                right_file.store_genesis(
+                    right_out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xD2; 32], None,
+                )
             });
             (left.join().unwrap(), right.join().unwrap())
         });
@@ -633,8 +658,15 @@ mod tests {
     fn concurrent_mutations_preserve_control_head_and_account_generation() {
         let dir = tempdir();
         let file = KeystoreFile::new(&dir);
-        file.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
-            .unwrap();
+        file.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
         let mut wide = file.load().unwrap().unwrap();
         // A large serialized row widens the interval between load and replace
         // so the test exercises concurrent work even on a fast filesystem.
@@ -676,8 +708,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
-        kf.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
-            .unwrap();
+        kf.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
         fs::set_permissions(dir.join("keystore.json"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(kf.load(), Err(KeystoreError::BadMode(_))));
     }
@@ -693,8 +732,15 @@ mod tests {
     fn an_unknown_field_written_by_a_newer_build_survives_a_mutation_here() {
         let dir = tempdir();
         let file = KeystoreFile::new(&dir);
-        file.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
-            .unwrap();
+        file.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
 
         // Simulate the newer build: add a field this build has never heard of,
         // written through the real file path rather than by hand.

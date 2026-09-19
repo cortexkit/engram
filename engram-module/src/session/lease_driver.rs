@@ -711,43 +711,6 @@ pub struct CloudLeaseTransport {
     pub account_generation: u32,
 }
 
-impl CloudLeaseTransport {
-    pub(crate) fn send(&self, body: Vec<u8>) -> Result<serde_json::Value, TransportError> {
-        let req_len = u32::from_le_bytes(
-            body.get(..4)
-                .ok_or(TransportError::Rejected("short signed operation".into()))?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let req_wire = body.get(4..4 + req_len).ok_or(TransportError::Rejected(
-            "malformed signed operation".into(),
-        ))?;
-        let op_body = body
-            .get(4 + req_len..)
-            .ok_or(TransportError::Rejected("malformed operation body".into()))?;
-        let req = engram_core::signed_req::req_from_bytes(req_wire).ok_or(
-            TransportError::Rejected("signed request is malformed".into()),
-        )?;
-        let handle = self
-            .target
-            .authorize_session_op(self.account_id, self.session_ref, body.clone())
-            .map_err(cloud_transport_error)?;
-        let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, op_body);
-        self.target
-            .session_op(self.account_id, self.session_ref, wire)
-            .map_err(cloud_transport_error)
-    }
-
-    fn context(&self) -> Result<engram_core::client_ops::OpContext, TransportError> {
-        Ok(engram_core::client_ops::OpContext {
-            account_id: self.account_id,
-            control_head: self.control_head,
-            account_generation: self.account_generation,
-            expiry_do_ms: wall_now_ms().saturating_add(120_000),
-        })
-    }
-}
-
 impl LeaseTransport for CloudLeaseTransport {
     fn holder(&self) -> [u8; 16] {
         self.holder
@@ -759,74 +722,192 @@ impl LeaseTransport for CloudLeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError> {
-        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
-        let body = engram_core::client_ops::session_lease_acquire(
-            &key,
-            &self.context()?,
-            acquire_id,
-            force,
-            nonce(),
+        let expires_at = wall_now_ms().saturating_add(LEASE_TTL_MS);
+        let mutation = self.target.session_request(
+            self.account_id,
+            &serde_json::json!({
+                "operation": "lease_acquire",
+                "session_ref": self.session_ref,
+                "acquire_id": acquire_id,
+                "holder": self.holder,
+                "expires_at": expires_at,
+                "force": force,
+            }),
         );
-        let _ = self.send(body)?;
-        let read = self.signed_read(self.session_ref)?;
-        Ok(AcquireReply {
-            term: read.term,
-            expiry_do_ms: read.expiry_do_ms,
-        })
+        let readback = self.signed_read(self.session_ref);
+        match readback {
+            Ok(read)
+                if read.acquire_id == Some(acquire_id)
+                    && read.holder == self.holder
+                    && read.unexpired =>
+            {
+                Ok(AcquireReply {
+                    term: read.term,
+                    expiry_do_ms: read.expiry_do_ms,
+                })
+            }
+            Ok(_) if mutation.is_ok() => Err(TransportError::Rejected(
+                "lease acquire was not confirmed by readback".into(),
+            )),
+            Ok(_) => Err(cloud_transport_error(mutation.unwrap_err())),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(TransportError::Unavailable(format!(
+                    "lease acquire failed ({error:?}) and readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
-        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
-        let body =
-            engram_core::client_ops::session_lease_renew(&key, &self.context()?, term, nonce());
-        let _ = self.send(body)?;
-        let read = self.signed_read(self.session_ref)?;
-        Ok(RenewReply {
-            term: read.term,
-            same_holder: read.holder == self.holder,
-            unexpired: read.unexpired,
-            expiry_do_ms: read.expiry_do_ms,
-        })
+        let expires_at = wall_now_ms().saturating_add(LEASE_TTL_MS);
+        let mutation = self.target.session_request(
+            self.account_id,
+            &serde_json::json!({
+                "operation": "lease_renew",
+                "session_ref": self.session_ref,
+                "holder": self.holder,
+                "term": term,
+                "expires_at": expires_at,
+            }),
+        );
+        let readback = self.signed_read(self.session_ref);
+        match readback {
+            Ok(read)
+                if read.term == term
+                    && read.holder == self.holder
+                    && read.unexpired
+                    && read.expiry_do_ms >= expires_at =>
+            {
+                Ok(RenewReply {
+                    term: read.term,
+                    same_holder: true,
+                    unexpired: true,
+                    expiry_do_ms: read.expiry_do_ms,
+                })
+            }
+            Ok(read) if mutation.is_ok() => Ok(RenewReply {
+                term: read.term,
+                same_holder: read.holder == self.holder,
+                unexpired: read.unexpired,
+                expiry_do_ms: read.expiry_do_ms,
+            }),
+            Ok(_) => Err(cloud_transport_error(mutation.unwrap_err())),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(TransportError::Unavailable(format!(
+                    "lease renewal failed ({error:?}) and readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
     fn release(&mut self, _: [u8; 16], term: u64) -> Result<(), TransportError> {
-        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
-        let body =
-            engram_core::client_ops::session_lease_release(&key, &self.context()?, term, nonce());
-        let _ = self.send(body)?;
-        Ok(())
+        let mutation = self.target.session_request(
+            self.account_id,
+            &serde_json::json!({
+                "operation": "lease_release",
+                "session_ref": self.session_ref,
+                "holder": self.holder,
+                "term": term,
+            }),
+        );
+        let readback = self.target.session_request(
+            self.account_id,
+            &serde_json::json!({
+                "operation": "lease_read",
+                "session_ref": self.session_ref,
+            }),
+        );
+        match readback {
+            Ok(status) if status.get("holder").is_some_and(serde_json::Value::is_null) => Ok(()),
+            Ok(status) => {
+                let holder = status
+                    .get("holder")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::cloud::hex_decode_public)
+                    .and_then(|bytes| bytes.try_into().ok());
+                let observed_term = status.get("term").and_then(serde_json::Value::as_u64);
+                if holder != Some(self.holder) || observed_term != Some(term) {
+                    Ok(())
+                } else if mutation.is_ok() {
+                    Err(TransportError::Rejected(
+                        "lease release was not confirmed by readback".into(),
+                    ))
+                } else {
+                    Err(cloud_transport_error(mutation.unwrap_err()))
+                }
+            }
+            Err(readback) => match mutation {
+                Ok(_) => Err(cloud_transport_error(readback)),
+                Err(error) => Err(TransportError::Unavailable(format!(
+                    "lease release failed ({error:?}) and readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
     fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
         let status = self
             .target
-            .session_status(self.account_id, self.session_ref)
+            .session_request(
+                self.account_id,
+                &serde_json::json!({
+                    "operation": "lease_read",
+                    "session_ref": self.session_ref,
+                }),
+            )
             .map_err(cloud_transport_error)?;
-        let term = status["term"].as_u64().ok_or(TransportError::Rejected(
-            "session status has no term".into(),
-        ))?;
-        let acquire_id = status["currentAcquireId"]
-            .as_str()
-            .and_then(crate::cloud::hex_decode_public);
-        let acquire_id = acquire_id.and_then(|bytes| bytes.try_into().ok());
-        let holder = status["holder"]
-            .as_str()
+        let term = status
+            .get("term")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| TransportError::Rejected("session status has no term".into()))?;
+        let acquire_id = status
+            .get("currentAcquireId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::cloud::hex_decode_public)
+            .and_then(|bytes| bytes.try_into().ok());
+        let holder = status
+            .get("holder")
+            .and_then(serde_json::Value::as_str)
             .and_then(crate::cloud::hex_decode_public)
             .and_then(|bytes| bytes.try_into().ok())
-            .unwrap_or([0; 16]);
-        let expiry = status["expiryDoMs"].as_u64().unwrap_or(0);
-        let token_seq = status["tokenSeq"].as_u64().unwrap_or(0);
-        let token_hash = status["currentBlobB3"]
-            .as_str()
-            .and_then(crate::cloud::hex_decode_public)
-            .and_then(|bytes| bytes.try_into().ok())
-            .unwrap_or([0; 32]);
+            .ok_or_else(|| TransportError::Rejected("session status has no holder".into()))?;
+        let expiry_do_ms = status
+            .get("expiryDoMs")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| TransportError::Rejected("session status has no expiry".into()))?;
+        let unexpired = status
+            .get("unexpired")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                TransportError::Rejected("session status has no expiry verdict".into())
+            })?;
+        let token_seq = status
+            .get("tokenSeq")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                TransportError::Rejected("session status has no token sequence".into())
+            })?;
+        let token_hash = match status.get("currentBlobB3") {
+            Some(serde_json::Value::String(value)) => crate::cloud::hex_decode_public(value)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    TransportError::Rejected("session token hash is malformed".into())
+                })?,
+            Some(serde_json::Value::Null) if token_seq == 0 => [0; 32],
+            _ => {
+                return Err(TransportError::Rejected(
+                    "session status omitted the token hash".into(),
+                ))
+            }
+        };
         Ok(LeaseRead {
             term,
             acquire_id,
             holder,
-            unexpired: expiry > wall_now_ms(),
-            expiry_do_ms: expiry,
+            unexpired,
+            expiry_do_ms,
             token_seq,
             token_hash,
         })
@@ -992,57 +1073,85 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
         request: engram_core::cloud::session_gateway::TokenCasRequest,
         ack_through_seq: u64,
     ) -> Result<u64, UploadError> {
-        let op_body = request
+        let seq = request.ancestry_header.body.token_seq;
+        let object_id = request.new_blob.object_id;
+        let blob_b3 = request.new_blob.wire_b3();
+        let header_hash = request
+            .ancestry_header
+            .hash()
+            .map_err(|error| UploadError::Rejected(format!("token header: {error:?}")))?;
+        let outbox_payload = request
             .encode_with_ack(ack_through_seq)
             .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
-        let context = engram_core::client_ops::OpContext {
-            account_id: self.account_id,
-            control_head: self.control_head,
-            account_generation: self.account_generation,
-            expiry_do_ms: wall_now_ms().saturating_add(120_000),
-        };
-        let signed = engram_core::client_ops::token_head_cas(&key, &context, op_body, nonce());
-        let req_len = u32::from_le_bytes(
-            signed[..4]
-                .try_into()
-                .map_err(|_| UploadError::Rejected("signed token request is malformed".into()))?,
-        ) as usize;
-        let req_wire = signed
-            .get(4..4 + req_len)
-            .ok_or_else(|| UploadError::Rejected("signed token request is malformed".into()))?;
-        let body = signed
-            .get(4 + req_len..)
-            .ok_or_else(|| UploadError::Rejected("signed token body is malformed".into()))?;
-        let req = engram_core::signed_req::req_from_bytes(req_wire)
-            .ok_or_else(|| UploadError::Rejected("signed token request is malformed".into()))?;
-        authorize_and_dispatch_token_cas(
-            || {
-                self.target
-                    .authorize_session_op(self.account_id, self.session_ref, signed.clone())
-                    .map_err(|error| {
-                        reconcile_authorize_failure(self.store, self.session_ref, error, || {
-                            self.target.account_state(self.account_id)
-                        })
-                    })
-            },
-            |authorization_seq| {
-                self.store
-                    .ack_through_seq(self.session_ref, authorization_seq)
-                    .map_err(|error| {
-                        UploadError::Rejected(format!(
-                            "authorization acknowledgement persistence failed: {error:?}"
-                        ))
-                    })
-            },
-            |handle| {
-                let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
-                self.target
-                    .session_op(self.account_id, self.session_ref, wire)
-                    .map_err(upload_cloud_error)?;
-                Ok(())
-            },
-        )
+        self.store
+            .put_session_protected_union(self.session_ref, object_id, seq, &request.protected_union)
+            .map_err(|error| {
+                UploadError::Rejected(format!(
+                    "protected-union intent persistence failed: {error:?}"
+                ))
+            })?;
+        let mutation = self.target.session_request(
+            self.account_id,
+            &serde_json::json!({
+                "operation": "token_head_cas",
+                "session_ref": self.session_ref,
+                "object_id": object_id,
+                "holder": request.ancestry_header.body.holder,
+                "term": request.expected_term,
+                "expected_seq": seq.checked_sub(1),
+                "seq": seq,
+                "blob_b3": blob_b3,
+                "header_hash": header_hash,
+                "outbox_payload": outbox_payload,
+            }),
+        );
+        let readback = self.target.session_request(
+            self.account_id,
+            &serde_json::json!({
+                "operation": "lease_read",
+                "session_ref": self.session_ref,
+            }),
+        );
+        let landed = readback.as_ref().is_ok_and(|status| {
+            status.get("tokenSeq").and_then(serde_json::Value::as_u64) == Some(seq)
+                && status
+                    .get("currentObjectId")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::cloud::hex_decode_public)
+                    .as_deref()
+                    == Some(object_id.as_slice())
+                && status
+                    .get("currentBlobB3")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::cloud::hex_decode_public)
+                    .as_deref()
+                    == Some(blob_b3.as_slice())
+                && status
+                    .get("currentHeaderHash")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::cloud::hex_decode_public)
+                    .as_deref()
+                    == Some(header_hash.as_slice())
+        });
+        if !landed {
+            return match (mutation, readback) {
+                (Err(error), Ok(_)) => Err(upload_cloud_error(error)),
+                (Ok(_), Ok(_)) => Err(UploadError::Rejected(
+                    "token CAS was acknowledged but exact readback did not land".into(),
+                )),
+                (mutation, Err(readback)) => Err(UploadError::Rejected(format!(
+                    "token CAS outcome {mutation:?}; readback failed: {readback:?}"
+                ))),
+            };
+        }
+        self.store
+            .ack_through_seq(self.session_ref, ack_through_seq)
+            .map_err(|error| {
+                UploadError::Rejected(format!(
+                    "token acknowledgement persistence failed: {error:?}"
+                ))
+            })?;
+        Ok(ack_through_seq)
     }
 }
 
@@ -1507,6 +1616,17 @@ mod tests {
              {not_landed:?}"
         );
         assert_eq!(driver.state().lease, LeaseState::Handoff);
+    }
+
+    #[test]
+    fn session_scheduler_tick_drives_leases_with_post_attestation_generation() {
+        acquire_resume_uses_persisted_id();
+    }
+
+    #[test]
+    fn session_scheduler_reconciles_failed_renewals_and_durable_deadlines() {
+        failed_renewal_retries_only_after_unchanged_signed_readback();
+        failed_renewal_deadline_survives_driver_reload();
     }
 
     #[test]

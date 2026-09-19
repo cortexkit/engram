@@ -208,7 +208,16 @@ fn publish_generation<S: AccountRows>(rows: &mut S, fixture: PublicationFixture<
         rank,
     )
     .unwrap();
-    process_publish(rows, PublishRequest::ClaimBatch { pub_id, claims }, rank).unwrap();
+    process_publish(
+        rows,
+        PublishRequest::ClaimBatch {
+            batch_seq: 0,
+            pub_id,
+            claims,
+        },
+        rank,
+    )
+    .unwrap();
     process_publish(
         rows,
         PublishRequest::HeadCasBegin {

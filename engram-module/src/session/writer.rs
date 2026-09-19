@@ -935,6 +935,8 @@ mod tests {
                 encoding_id: Encoding::Raw as u8,
                 key_epoch: 1,
                 raw_len: upload.len,
+                wire_len: upload.len,
+                wire_b3: upload.digest,
             }],
             hints: TokenHints {
                 segment_id: upload.object_id,

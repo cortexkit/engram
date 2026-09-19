@@ -154,6 +154,16 @@ fn check_or_write(name: &str, content: &str) {
     }
 }
 
+/// Stable per-account entry pseudonyms are pinned at the wire width so
+/// clients cannot accidentally change the HKDF label or truncation rule.
+#[test]
+fn vector_entry_pseudonym() {
+    let key = engram_core::account::derive_entry_pseudonym_key(&[0x42; 32]);
+    let pseudonym = engram_core::account::entry_pseudonym(&key, "configs/tree");
+    let lines = format!("key {}\npseudonym {}\n", hex(&key), hex(&pseudonym));
+    check_or_write("entry_pseudonym.txt", &lines);
+}
+
 /// Commit encoding (design §6), pinned byte-exact — the design makes
 /// canonical byte-identical re-encode a golden-vector requirement. Covers: header encoding with parents/anchors,
 /// body encoding with every DataRef/ItemKind variant incl. tombstone +
@@ -170,6 +180,8 @@ fn vector_commit_encoding() {
         encoding_id: 1,
         key_epoch: 4,
         raw_len,
+        wire_len: raw_len + 64,
+        wire_b3: [fill.wrapping_add(2); 32],
     };
     let entries = vec![
         Entry {

@@ -71,18 +71,53 @@ fn roster_effects(
             if rows.control_head()? != expected_head {
                 return Err(RowsError::Conflict("control_head_mismatch".into()));
             }
-            if record.is_empty() || blake3::hash(&record).as_bytes() != &new_head {
+            let candidate = engram_core::control::record_from_bytes(&record)
+                .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+            if candidate.parent != expected_head
+                || candidate.seq != seq
+                || engram_core::control::record_hash(&candidate) != new_head
+                || engram_core::control::record_to_bytes(&candidate) != record
+            {
                 return Err(RowsError::InvalidInput(
                     "control_record_hash_mismatch".into(),
                 ));
             }
-            if seq == 0 || !rows.chain_page(seq, None)?.rows.is_empty() {
+            let mut chain = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = rows.chain_page(0, cursor.clone())?;
+                for row in page.rows {
+                    chain.push(
+                        engram_core::control::record_from_bytes(&row.wire).ok_or_else(|| {
+                            RowsError::InvalidInput("stored_control_record_malformed".into())
+                        })?,
+                    );
+                    if chain.len() > 4_096 {
+                        return Err(RowsError::InvalidInput("control_chain_too_long".into()));
+                    }
+                }
+                match page.next {
+                    Some(next) if cursor.as_deref() == Some(next.as_str()) => {
+                        return Err(RowsError::InvalidInput(
+                            "control_chain_cursor_stalled".into(),
+                        ));
+                    }
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            if seq == 0 || seq != chain.len() as u64 {
                 return Err(RowsError::Conflict("control_sequence_conflict".into()));
             }
+            chain.push(candidate);
+            let projection = engram_core::control::verify_chain(&chain)
+                .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
             devices.sort_unstable();
             devices.dedup();
-            if devices.is_empty() {
-                return Err(RowsError::InvalidInput("roster_empty".into()));
+            let mut projected: Vec<[u8; 16]> = projection.devices.values().copied().collect();
+            projected.sort_unstable();
+            if devices.is_empty() || devices != projected {
+                return Err(RowsError::InvalidInput("roster_projection_mismatch".into()));
             }
             Ok(vec![
                 Effect::SetControlHead(new_head),
@@ -105,19 +140,50 @@ mod tests {
     #[test]
     fn control_head_cas_is_exact_and_chain_visible() {
         let mut rows = MemRows::new();
+        let first = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let second = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]);
+        let genesis = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &first,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [2; 16],
+                recovery_authority_pubkey: [0x33; 32],
+                bmk_commitment: [0x44; 32],
+                wrapper_locator: [0x55; 32],
+                ts: 1,
+            },
+        );
+        let expected_head = engram_core::control::record_hash(&genesis);
         rows.apply(&[
-            Effect::SetControlHead([1; 32]),
+            Effect::SetControlHead(expected_head),
+            Effect::InsertChain(super::rows_sql::ChainRow {
+                seq: 0,
+                wire: engram_core::control::record_to_bytes(&genesis),
+            }),
             Effect::UpdateRoster(RosterState {
                 devices: vec![[2; 16]],
             }),
         ])
         .unwrap();
-        let record = b"roster update".to_vec();
-        let new_head = *blake3::hash(&record).as_bytes();
+        let record = engram_core::control::sign_record(
+            expected_head,
+            1,
+            &first,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: second.verifying_key().to_bytes(),
+                device_pseudonym: [3; 16],
+                ts: 2,
+            },
+        );
+        let new_head = engram_core::control::record_hash(&record);
+        let record = engram_core::control::record_to_bytes(&record);
         let effects = roster_effects(
             &rows,
             RosterRequest::ControlHeadCas {
-                expected_head: [1; 32],
+                expected_head,
                 new_head,
                 seq: 1,
                 record,
@@ -132,7 +198,7 @@ mod tests {
         assert!(roster_effects(
             &rows,
             RosterRequest::ControlHeadCas {
-                expected_head: [1; 32],
+                expected_head,
                 new_head,
                 seq: 2,
                 record: b"other".to_vec(),
