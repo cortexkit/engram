@@ -391,6 +391,12 @@ pub struct WireRefOwned {
     pub object_id: [u8; 16],
 }
 
+const PUBLICATION_RESERVATION_TTL_MS: u64 = 60 * 60 * 1_000;
+// Resume does not persist the head-pagination cursor, so it may repeat the slow
+// tail. A 21,126-object publication was still paging 54 minutes after reserve;
+// replay only when the persisted reservation retains roughly 50 minutes of TTL.
+const PUBLICATION_RESERVATION_REPLAY_MARGIN_MS: u64 = 50 * 60 * 1_000;
+
 pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
     pub journal_cursor: (u64, [u8; 16]),
@@ -407,6 +413,8 @@ pub struct PublishArgs<'a> {
     pub new_head: WireRefOwned,
     /// Test-only clock arm: expire the initial reservation before its first claim.
     pub test_expire_after_reserve: bool,
+    /// Test-only flag that simulates restart by persisting an expired reservation before loading it.
+    pub test_lapse_stored_reservation: bool,
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
@@ -1256,6 +1264,7 @@ fn publish_refusal_token(detail: &str, token: &str) -> bool {
 fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
     let (kind, code) = if publish_refusal_token(&detail, "reservation_expired")
         || publish_refusal_token(&detail, "claim_receipt_expired")
+        || (status == 400 && detail == "invalid input: reservation expiry must be in the future")
     {
         (
             PublishRefusalKind::ReservationExpired,
@@ -1407,6 +1416,25 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time after epoch")
         .as_millis() as u64
+}
+
+fn replayable_publication_reservation(
+    reservation: engram_store::PublicationReservationRow,
+    now_ms: u64,
+) -> Result<engram_store::PublicationReservationRow, CloudError> {
+    let remaining_ms = reservation.expires_at.saturating_sub(now_ms);
+    if remaining_ms < PUBLICATION_RESERVATION_REPLAY_MARGIN_MS {
+        return Err(CloudError::PublishRefusal(PublishRefusal {
+            kind: PublishRefusalKind::ReservationExpired,
+            status: 400,
+            code: "reservation_expired".into(),
+            detail: format!(
+                "stored publication reservation has {remaining_ms}ms remaining; at least {PUBLICATION_RESERVATION_REPLAY_MARGIN_MS}ms is required"
+            ),
+            candidate_object_ids: Vec::new(),
+        }));
+    }
+    Ok(reservation)
 }
 
 impl CloudTarget {
@@ -1684,12 +1712,21 @@ impl CloudTarget {
             sum.checked_add(claim.wire_len)
                 .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))
         })?;
+        if p.test_lapse_stored_reservation {
+            p.store
+                .put_publication_reservation(&engram_store::PublicationReservationRow {
+                    pub_id: p.pub_id,
+                    bytes: reservation_bytes,
+                    expires_at: now_ms.saturating_sub(1),
+                })
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+        }
         let reservation = match p
             .store
             .publication_reservation(p.pub_id)
             .map_err(|error| CloudError::Http(error.to_string()))?
         {
-            Some(reservation) => reservation,
+            Some(reservation) => replayable_publication_reservation(reservation, now_ms)?,
             None => {
                 let reservation = engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
@@ -1697,7 +1734,7 @@ impl CloudTarget {
                     expires_at: now_ms.saturating_add(if p.test_expire_after_reserve {
                         100
                     } else {
-                        60 * 60 * 1_000
+                        PUBLICATION_RESERVATION_TTL_MS
                     }),
                 };
                 p.store
@@ -2176,6 +2213,18 @@ mod tests {
         );
         assert_eq!(
             classify_publish_refusal(
+                400,
+                "invalid input: reservation expiry must be in the future".into(),
+            )
+            .kind,
+            PublishRefusalKind::ReservationExpired
+        );
+        assert_eq!(
+            classify_publish_refusal(400, "invalid input: reservation_expired".into()).kind,
+            PublishRefusalKind::ReservationExpired
+        );
+        assert_eq!(
+            classify_publish_refusal(
                 409,
                 "conflict: retired_id:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".into(),
             )
@@ -2195,6 +2244,45 @@ mod tests {
             panic!("expected typed refusal")
         };
         assert_eq!(refusal.candidate_object_ids, vec![[0xA1; 16], [0xA2; 16]]);
+    }
+
+    #[test]
+    fn lapsed_or_short_stored_reservation_requires_a_fresh_publication_id() {
+        for expires_at in [
+            999,
+            1_000,
+            1_000 + PUBLICATION_RESERVATION_REPLAY_MARGIN_MS - 1,
+        ] {
+            let error = replayable_publication_reservation(
+                engram_store::PublicationReservationRow {
+                    pub_id: [0xA1; 16],
+                    bytes: 42,
+                    expires_at,
+                },
+                1_000,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                CloudError::PublishRefusal(PublishRefusal {
+                    kind: PublishRefusalKind::ReservationExpired,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn live_stored_reservation_is_replayed_verbatim() {
+        let reservation = engram_store::PublicationReservationRow {
+            pub_id: [0xA2; 16],
+            bytes: 42,
+            expires_at: 1_000 + PUBLICATION_RESERVATION_REPLAY_MARGIN_MS,
+        };
+        assert_eq!(
+            replayable_publication_reservation(reservation.clone(), 1_000).unwrap(),
+            reservation
+        );
     }
 
     #[test]

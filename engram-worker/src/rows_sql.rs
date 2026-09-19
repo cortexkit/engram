@@ -754,7 +754,7 @@ pub fn process_publish<S: AccountRows>(
             expires_at,
         } => {
             if expires_at <= now {
-                return Err(publish_invalid("reservation expiry must be in the future"));
+                return Err(publish_invalid("reservation_expired"));
             }
             if let Some(existing) = rows.reservation(&pub_id)? {
                 return if existing.bytes == bytes && existing.expires_at == expires_at {

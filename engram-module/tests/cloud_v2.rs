@@ -202,6 +202,24 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         "incremental publish must classify Reuse: {second}"
     );
 
+    std::fs::write(source.join("tree/changing.txt"), b"third generation\n").unwrap();
+    let mut third_params = cloud_params(&descriptor, &source);
+    third_params["testLapseStoredReservation"] = Value::Bool(true);
+    let third = rpc(
+        &mut consumer,
+        route,
+        15,
+        "backup.run",
+        third_params,
+    )
+    .await;
+    assert_eq!(third["result"]["published"], true, "{third}");
+    assert_eq!(
+        third["result"]["cloud"]["reservationRetries"].as_u64(),
+        Some(1),
+        "a lapsed stored reservation must rotate to a new publication id and land: {third}"
+    );
+
     let keystore: Value = serde_json::from_slice(
         &std::fs::read(daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
     )
@@ -238,6 +256,9 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     assert!(rows
         .iter()
         .any(|row| row["rank"] == 2 && row["commit_hash"].is_string()));
+    assert!(rows
+        .iter()
+        .any(|row| row["rank"] == 3 && row["commit_hash"].is_string()));
 
     let staging = daemon.temp_dir.join("data/cortexkit/engram/staging");
     std::fs::remove_dir_all(&staging).expect("published staging exists");
@@ -245,7 +266,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     rpc(
         &mut consumer,
         route,
-        15,
+        16,
         "restore.run",
         serde_json::json!({
             "generation": 1,

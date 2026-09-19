@@ -8583,6 +8583,9 @@ impl EngramState {
             let expire_initial_reservation = cfg!(debug_assertions)
                 && params["testExpireFirstReservation"].as_bool() == Some(true)
                 && attempt.attempt == 0;
+            let lapse_stored_reservation = cfg!(debug_assertions)
+                && params["testLapseStoredReservation"].as_bool() == Some(true)
+                && attempt.attempt == 0;
             let result = cloud::publish_blocking(
                 &target,
                 cloud::PublishArgs {
@@ -8602,6 +8605,7 @@ impl EngramState {
                         object_id: generation.manifest_object_id,
                     },
                     test_expire_after_reserve: expire_initial_reservation,
+                    test_lapse_stored_reservation: lapse_stored_reservation,
                 },
             );
             let recovery = result
