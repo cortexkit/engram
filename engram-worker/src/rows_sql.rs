@@ -1350,6 +1350,11 @@ struct V2TaskSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2SchemaSqlRow {
+    sql: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2StateCountsSqlRow {
     pending_deletion: i64,
 }
@@ -1566,6 +1571,52 @@ pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
     }
 }
 
+const fn is_publication_task_kind(kind: TaskKind) -> bool {
+    matches!(
+        kind,
+        TaskKind::HeadCas | TaskKind::ExpirySweep | TaskKind::PublicationMaterialize
+    )
+}
+
+fn publication_task_key_from_cursor(kind: TaskKind, cursor: Option<&str>) -> R<String> {
+    if !is_publication_task_kind(kind) {
+        return Ok(String::new());
+    }
+    let cursor = cursor
+        .ok_or_else(|| RowsError::InvalidInput("publication task has no publication".into()))?;
+    let publication = match kind {
+        TaskKind::HeadCas | TaskKind::ExpirySweep => {
+            cursor.split_once('|').map(|(publication, _)| publication)
+        }
+        TaskKind::PublicationMaterialize => Some(
+            cursor
+                .split_once(':')
+                .map_or(cursor, |(publication, _)| publication),
+        ),
+        _ => unreachable!("publication task kind checked above"),
+    }
+    .ok_or_else(|| RowsError::InvalidInput("publication task cursor is invalid".into()))?;
+    if publication.len() != 32 || !publication.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput(
+            "publication task cursor is invalid".into(),
+        ));
+    }
+    Ok(publication.to_ascii_lowercase())
+}
+
+fn publication_task_key_from_effects(effects: &[Effect]) -> Option<String> {
+    effects.iter().find_map(|effect| {
+        let pub_id = match effect {
+            Effect::RemoveReservationHolds(pub_id)
+            | Effect::DeletePublicationDeclaration(pub_id)
+            | Effect::ClearStagedSettlement(pub_id) => pub_id,
+            Effect::UpdateReservation { pub_id, .. } => pub_id,
+            _ => return None,
+        };
+        Some(engram_core::cloud::rows::object_cursor(pub_id))
+    })
+}
+
 fn generation_state(value: i64, cursor: Option<String>) -> R<GenerationState> {
     match value {
         0 => Ok(GenerationState::Staged),
@@ -1709,7 +1760,21 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     pub fn prepare_publish_schema(&self) -> R<()> {
-        self.ensure_publish_schema()
+        self.ensure_publish_schema()?;
+        self.ensure_publication_task_schema()?;
+        self.counting
+            .exec_direct(
+                "CREATE INDEX IF NOT EXISTS v2_tasks_due ON v2_tasks(kind,deadline)",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        self.counting
+            .exec_direct(
+                "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 11,lower(hex(staged.pub_id)),lower(hex(staged.pub_id)) || '|' || staged.cursor,reservation.expires_at FROM v2_staged_settlements staged JOIN v2_reservations reservation ON reservation.pub_id=staged.pub_id WHERE reservation.state=0",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(())
     }
 
     fn ensure_publish_schema(&self) -> R<()> {
@@ -1725,7 +1790,8 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
             "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
+            "CREATE INDEX IF NOT EXISTS v2_tasks_due ON v2_tasks(kind, deadline)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
@@ -1757,7 +1823,59 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
-    fn apply_publish_effect(&self, effect: &Effect) -> R<()> {
+    fn ensure_publication_task_schema(&self) -> R<()> {
+        let schemas = self
+            .counting
+            .query_typed::<V2SchemaSqlRow>(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='v2_tasks'",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        let Some(schema) = schemas.first() else {
+            return Ok(());
+        };
+        if schema.sql.contains("task_key") {
+            return Ok(());
+        }
+
+        self.counting
+            .backend
+            .begin_atomic()
+            .map_err(RowsError::Storage)?;
+        let migration = (|| {
+            self.counting
+                .exec_direct("DROP TABLE IF EXISTS v2_tasks_migration", &[])
+                .map_err(RowsError::Storage)?;
+            self.counting
+                .exec_direct(
+                    "CREATE TABLE v2_tasks_migration (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
+                    &[],
+                )
+                .map_err(RowsError::Storage)?;
+            self.counting
+                .exec_direct(
+                    "INSERT OR REPLACE INTO v2_tasks_migration(kind,task_key,cursor,deadline) SELECT kind,CASE WHEN kind IN (4,11,12) AND cursor IS NOT NULL THEN substr(cursor,1,32) ELSE '' END,cursor,deadline FROM v2_tasks",
+                    &[],
+                )
+                .map_err(RowsError::Storage)?;
+            self.counting
+                .exec_direct("DROP TABLE v2_tasks", &[])
+                .map_err(RowsError::Storage)?;
+            self.counting
+                .exec_direct("ALTER TABLE v2_tasks_migration RENAME TO v2_tasks", &[])
+                .map_err(RowsError::Storage)
+        })();
+        if let Err(error) = migration {
+            let _ = self.counting.backend.rollback_atomic();
+            return Err(error);
+        }
+        self.counting
+            .backend
+            .commit_atomic()
+            .map_err(RowsError::Storage)
+    }
+
+    fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
         if let Effect::UpdateReservation {
             pub_id,
             state: ReservationState::Expired,
@@ -1872,8 +1990,20 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.retired_at as i64)]),
-            Effect::SetTask(row) => ("INSERT OR REPLACE INTO v2_tasks (kind,cursor,deadline) VALUES (?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)]),
-            Effect::ClearTask(kind) => ("DELETE FROM v2_tasks WHERE kind=?", vec![SqlParam::Integer(task_kind_code(*kind))]),
+            Effect::SetTask(row) => {
+                let task_key = publication_task_key_from_cursor(row.kind, row.cursor.as_deref())?;
+                ("INSERT OR REPLACE INTO v2_tasks (kind,task_key,cursor,deadline) VALUES (?,?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), SqlParam::Text(task_key), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)])
+            }
+            Effect::ClearTask(kind) => {
+                let task_key = if is_publication_task_kind(*kind) {
+                    publication_task_key
+                        .ok_or_else(|| RowsError::InvalidInput("publication task clear has no publication".into()))?
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                ("DELETE FROM v2_tasks WHERE kind=? AND task_key=?", vec![SqlParam::Integer(task_kind_code(*kind)), SqlParam::Text(task_key)])
+            }
         };
         let written = self
             .counting
@@ -1883,6 +2013,27 @@ impl<B: SqlBackend> SqlRows<B> {
             return Err(RowsError::Conflict("publication_declaration_exists".into()));
         }
         Ok(())
+    }
+
+    fn apply_effects_atomically(&self, effects: &[Effect]) -> R<()> {
+        let publication_task_key = publication_task_key_from_effects(effects);
+        self.counting
+            .backend
+            .begin_atomic()
+            .map_err(RowsError::Storage)?;
+        if let Err(error) = effects.iter().try_for_each(|effect| {
+            self.apply_publish_effect(effect, publication_task_key.as_deref())
+        }) {
+            self.counting
+                .backend
+                .rollback_atomic()
+                .map_err(RowsError::Storage)?;
+            return Err(error);
+        }
+        self.counting
+            .backend
+            .commit_atomic()
+            .map_err(RowsError::Storage)
     }
 }
 
@@ -2707,7 +2858,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2TaskSqlRow>(
-                "SELECT kind, cursor, deadline FROM v2_tasks WHERE kind = ?",
+                "SELECT kind, cursor, deadline FROM v2_tasks WHERE kind = ? ORDER BY deadline,task_key LIMIT 1",
                 &[SqlParam::Integer(task_kind_code(kind))],
             )
             .map_err(RowsError::Storage)?;
@@ -2939,24 +3090,13 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
         self.ensure_publish_schema()?;
-        self.counting
-            .backend
-            .begin_atomic()
-            .map_err(RowsError::Storage)?;
-        if let Err(error) = effects
-            .iter()
-            .try_for_each(|effect| self.apply_publish_effect(effect))
-        {
-            self.counting
-                .backend
-                .rollback_atomic()
-                .map_err(RowsError::Storage)?;
-            return Err(error);
+        match self.apply_effects_atomically(effects) {
+            Err(RowsError::Storage(error)) if error.contains("task_key") => {
+                self.prepare_publish_schema()?;
+                self.apply_effects_atomically(effects)
+            }
+            result => result,
         }
-        self.counting
-            .backend
-            .commit_atomic()
-            .map_err(RowsError::Storage)
     }
 }
 
@@ -3007,7 +3147,10 @@ pub fn materialize_publication_page<S: AccountRows>(
             )),
             deadline: now,
         })),
-        None => effects.push(Effect::ClearTask(TaskKind::PublicationMaterialize)),
+        None => effects.extend([
+            Effect::DeletePublicationDeclaration(pub_id),
+            Effect::ClearTask(TaskKind::PublicationMaterialize),
+        ]),
     }
     rows.apply(&effects)?;
     Ok(page.next)

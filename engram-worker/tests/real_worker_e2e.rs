@@ -86,6 +86,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["publish", "object"],
     ),
     (
+        "concurrent_abandoned_publications_all_release_quota",
+        concurrent_abandoned_publications_all_release_quota,
+        &["publish", "object"],
+    ),
+    (
         "edge_forwards_the_enable_attestation_header_to_the_account_do",
         edge_forwards_the_enable_attestation_header_to_the_account_do,
         &["lifecycle"],
@@ -427,6 +432,45 @@ impl V2Account {
             "captured generation commit",
         )?;
         Ok((entry, object_id))
+    }
+
+    fn begin_empty_publication(
+        &mut self,
+        pub_id: [u8; 16],
+        rank: u64,
+        marker: u8,
+        expires_at: u64,
+    ) -> Result<usize, String> {
+        let manifest_id = [marker; 16];
+        let manifest = object_wire(
+            self.id,
+            manifest_id,
+            marker.wrapping_add(1),
+            ObjectType::Manifest,
+        );
+        let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
+        let receipt = self.reserve_and_claim(pub_id, expires_at, claims.clone())?;
+        let stored = self.client.put_object(
+            &real_worker::hex(&manifest_id),
+            &manifest,
+            Some((&receipt, &claims)),
+        )?;
+        assert_status(stored.status, 200, "abandoned publication manifest PUT")?;
+        let begun = self.publish(&PublishRequest::HeadCasBegin {
+            declaration: PublicationDeclaration {
+                entries: Vec::new(),
+                closure: Vec::new(),
+                support: Vec::new(),
+            },
+            pub_id,
+            device: self.pseudonym,
+            rank,
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [marker.wrapping_add(2); 32],
+        })?;
+        assert_status(begun.status, 200, "abandoned publication head CAS begin")?;
+        Ok(manifest.len())
     }
 
     fn reserve_and_claim(
@@ -993,6 +1037,76 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
         return Err("expired v2 reservation did not release charged bytes".into());
     }
     Ok(())
+}
+
+fn concurrent_abandoned_publications_all_release_quota(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x6f, 1_000_000)?;
+    let deadline = now_ms().saturating_add(600_000);
+    let mut charged = 0usize;
+    let publications = [[0xa1; 16], [0xa2; 16], [0xa3; 16]];
+    for (index, pub_id) in publications.into_iter().enumerate() {
+        charged += account.begin_empty_publication(
+            pub_id,
+            index as u64 + 1,
+            0xb1 + index as u8 * 3,
+            deadline,
+        )?;
+    }
+    let before_expiry = account.client.state(account.id)?.json()?;
+    assert_equal(
+        before_expiry["used_bytes"].as_u64(),
+        Some(charged as u64),
+        "all abandoned publications charge quota before expiry",
+    )?;
+
+    harness.with_worker_stopped(|persist_dir| {
+        let (connection, file) = real_worker::open_account_do(persist_dir, account.id)?;
+        let mut updated = 0;
+        for pub_id in publications {
+            updated += connection
+                .execute(
+                    "UPDATE v2_reservations SET expires_at=0 WHERE pub_id=?1",
+                    rusqlite::params![pub_id.to_vec()],
+                )
+                .map_err(|error| {
+                    format!(
+                        "expire concurrent reservation in {}: {error}",
+                        file.display()
+                    )
+                })?;
+        }
+        if updated != 3 {
+            return Err(format!(
+                "expected three concurrent reservations, updated {updated}"
+            ));
+        }
+        connection
+            .execute("UPDATE v2_tasks SET deadline=0 WHERE kind=11", [])
+            .map_err(|error| {
+                format!(
+                    "make concurrent publication tasks due in {}: {error}",
+                    file.display()
+                )
+            })?;
+        Ok(())
+    })?;
+
+    for _ in 0..80 {
+        let used = account.client.state(account.id)?.json()?["used_bytes"].as_u64();
+        if used == Some(0) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let remaining = account.client.state(account.id)?.json()?["used_bytes"]
+        .as_u64()
+        .unwrap_or_default();
+    Err(format!(
+        "three abandoned publications did not all release quota: {remaining} bytes remain; the single-row task table leaves two reservations unreclaimed"
+    ))
 }
 
 fn edge_forwards_the_enable_attestation_header_to_the_account_do(
