@@ -149,14 +149,21 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     assert_eq!(entries.len(), 1, "{status}");
 
     std::fs::write(source.join("tree/changing.txt"), b"second generation\n").unwrap();
+    let mut second_params = cloud_params(&descriptor, &source);
+    second_params["testExpireFirstReservation"] = Value::Bool(true);
     let second = rpc(
         &mut consumer,
         route,
         14,
         "backup.run",
-        cloud_params(&descriptor, &source),
+        second_params,
     )
     .await;
+    assert_eq!(
+        second["result"]["cloud"]["reservationRetries"].as_u64(),
+        Some(1),
+        "an expired initial reservation must be abandoned and replaced: {second}"
+    );
     let reused = second["result"]["cloud"]["reusedObjects"]
         .as_u64()
         .expect("v2 publish reuse count");

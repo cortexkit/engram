@@ -811,7 +811,10 @@ pub fn process_publish<S: AccountRows>(
                     return Err(publish_invalid("not a publication object type"));
                 }
                 if rows.retired(&claim.object_id)?.is_some() {
-                    return Err(publish_conflict("retired_id"));
+                    return Err(publish_conflict(format!(
+                        "retired_id:{}",
+                        engram_core::cloud::rows::object_cursor(&claim.object_id)
+                    )));
                 }
                 let exact_live = object.as_ref().is_some_and(|row| {
                     row.state == ObjectState::Live
@@ -834,7 +837,10 @@ pub fn process_publish<S: AccountRows>(
                 if object.as_ref().is_some_and(|row| {
                     matches!(row.state, ObjectState::DeletePending | ObjectState::Deleted)
                 }) {
-                    return Err(publish_conflict("delete_pending_reuse"));
+                    return Err(publish_conflict(format!(
+                        "delete_pending_reuse:{}",
+                        engram_core::cloud::rows::object_cursor(&claim.object_id)
+                    )));
                 }
                 if object
                     .as_ref()
@@ -843,7 +849,10 @@ pub fn process_publish<S: AccountRows>(
                         .as_ref()
                         .is_some_and(|binding| binding.pub_id != pub_id)
                 {
-                    return Err(publish_conflict("upload_not_yet_live"));
+                    return Err(publish_conflict(format!(
+                        "upload_not_yet_live:{}",
+                        engram_core::cloud::rows::object_cursor(&claim.object_id)
+                    )));
                 }
                 let exact_retry = object.as_ref().is_some_and(|row| {
                     row.state == ObjectState::Claimed

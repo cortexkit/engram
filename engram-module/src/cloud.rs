@@ -405,6 +405,8 @@ pub struct PublishArgs<'a> {
     pub staging_dir: std::path::PathBuf,
     pub expected_head: Option<WireRefOwned>,
     pub new_head: WireRefOwned,
+    /// Test-only clock arm: expire the initial reservation before its first claim.
+    pub test_expire_after_reserve: bool,
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
@@ -1201,6 +1203,73 @@ pub enum CloudError {
     /// us, swept, or never written). Caller maps this to the typed
     /// `staging_missing` route error so the operator re-runs capture.
     StagingMissing(#[allow(dead_code)] String),
+    /// A publish operation was refused for a known reason; the module uses this
+    /// classification to refresh a reservation, re-plan stale object IDs, or stop.
+    PublishRefusal(PublishRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishRefusalKind {
+    ReservationExpired,
+    StaleObjectId,
+    UploadNotYetLive,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRefusal {
+    pub kind: PublishRefusalKind,
+    pub status: u16,
+    pub code: String,
+    pub detail: String,
+    pub candidate_object_ids: Vec<[u8; 16]>,
+}
+
+impl CloudError {
+    fn with_publish_candidates(mut self, candidate_object_ids: Vec<[u8; 16]>) -> Self {
+        if let Self::PublishRefusal(ref mut refusal) = self {
+            if refusal.candidate_object_ids.is_empty() {
+                refusal.candidate_object_ids = candidate_object_ids;
+            }
+        }
+        self
+    }
+}
+
+fn publish_refusal_token(detail: &str, token: &str) -> bool {
+    detail
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .any(|part| part == token)
+}
+
+fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
+    let (kind, code) = if publish_refusal_token(&detail, "reservation_expired")
+        || publish_refusal_token(&detail, "claim_receipt_expired")
+    {
+        (
+            PublishRefusalKind::ReservationExpired,
+            "reservation_expired",
+        )
+    } else if publish_refusal_token(&detail, "delete_pending_reuse") {
+        (PublishRefusalKind::StaleObjectId, "delete_pending_reuse")
+    } else if publish_refusal_token(&detail, "retired_id") {
+        (PublishRefusalKind::StaleObjectId, "retired_id")
+    } else if publish_refusal_token(&detail, "upload_not_yet_live") {
+        (PublishRefusalKind::UploadNotYetLive, "upload_not_yet_live")
+    } else {
+        (PublishRefusalKind::Terminal, "unclassified_publish_refusal")
+    };
+    let candidate_object_ids = detail
+        .split(|character: char| !character.is_ascii_hexdigit())
+        .filter_map(hex_to_array)
+        .collect();
+    PublishRefusal {
+        kind,
+        status,
+        code: code.to_string(),
+        detail,
+        candidate_object_ids,
+    }
 }
 
 /// The response body an error carries. Bounded, because the body is
@@ -1585,7 +1654,9 @@ impl CloudTarget {
             if status != 200 {
                 let text = error_body(response);
                 self.maybe_discard_stale_token(status, &text);
-                return Err(CloudError::Rejected(status, text));
+                return Err(CloudError::PublishRefusal(classify_publish_refusal(
+                    status, text,
+                )));
             }
             let text = response
                 .text()
@@ -1612,7 +1683,11 @@ impl CloudTarget {
                 let reservation = engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
                     bytes: reservation_bytes,
-                    expires_at: now_ms.saturating_add(60 * 60 * 1_000),
+                    expires_at: now_ms.saturating_add(if p.test_expire_after_reserve {
+                        100
+                    } else {
+                        60 * 60 * 1_000
+                    }),
                 };
                 p.store
                     .put_publication_reservation(&reservation)
@@ -1646,6 +1721,10 @@ impl CloudTarget {
             ));
         }
 
+        if p.test_expire_after_reserve {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+
         let durable_batches = p
             .store
             .publication_claim_batches(p.pub_id)
@@ -1677,6 +1756,11 @@ impl CloudTarget {
                     pub_id: p.pub_id,
                     batch_seq,
                     claims: batch_claims.clone(),
+                })
+                .map_err(|error| {
+                    error.with_publish_candidates(
+                        batch_claims.iter().map(|claim| claim.object_id).collect(),
+                    )
                 })?;
                 let row = engram_store::PublicationClaimBatchRow {
                     pub_id: p.pub_id,
@@ -1768,7 +1852,9 @@ impl CloudTarget {
                 if status != 200 {
                     let text = error_body(response);
                     self.maybe_discard_stale_token(status, &text);
-                    return Err(CloudError::Rejected(status, text));
+                    return Err(CloudError::PublishRefusal(classify_publish_refusal(
+                        status, text,
+                    )));
                 }
                 let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
                     CloudError::Http(format!(
@@ -1984,7 +2070,7 @@ impl CloudTarget {
 
 #[cfg(test)]
 mod tests {
-    use super::error_body;
+    use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -2050,6 +2136,54 @@ mod tests {
             error_body(response_with_body(&body)),
             format!("{} …[truncated, 1030 bytes total]", "a".repeat(1023))
         );
+    }
+
+    #[test]
+    fn publish_route_refusals_are_typed_and_never_fall_through_to_retry() {
+        for (detail, expected) in [
+            (
+                "conflict: reservation_expired",
+                PublishRefusalKind::ReservationExpired,
+            ),
+            (
+                "conflict: delete_pending_reuse",
+                PublishRefusalKind::StaleObjectId,
+            ),
+            ("conflict: retired_id", PublishRefusalKind::StaleObjectId),
+            (
+                "conflict: upload_not_yet_live",
+                PublishRefusalKind::UploadNotYetLive,
+            ),
+            ("conflict: something_new", PublishRefusalKind::Terminal),
+        ] {
+            let refusal = classify_publish_refusal(409, detail.to_string());
+            assert_eq!(refusal.kind, expected, "{detail}");
+        }
+        assert_eq!(
+            classify_publish_refusal(403, "claim_receipt_expired".into()).kind,
+            PublishRefusalKind::ReservationExpired
+        );
+        assert_eq!(
+            classify_publish_refusal(
+                409,
+                "conflict: retired_id:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".into(),
+            )
+            .candidate_object_ids,
+            vec![[0xA1; 16]]
+        );
+    }
+
+    #[test]
+    fn stale_object_refusal_carries_the_exact_claim_batch_for_map_repair() {
+        let error = CloudError::PublishRefusal(classify_publish_refusal(
+            409,
+            "conflict: retired_id".into(),
+        ))
+        .with_publish_candidates(vec![[0xA1; 16], [0xA2; 16]]);
+        let CloudError::PublishRefusal(refusal) = error else {
+            panic!("expected typed refusal")
+        };
+        assert_eq!(refusal.candidate_object_ids, vec![[0xA1; 16], [0xA2; 16]]);
     }
 
     #[test]

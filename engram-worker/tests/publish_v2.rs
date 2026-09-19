@@ -2222,7 +2222,10 @@ fn publication_visibility_waits_for_commit_and_ignores_materialization() {
                 },
                 3
             ),
-            Err(RowsError::Conflict("upload_not_yet_live".into()))
+            Err(RowsError::Conflict(format!(
+                "upload_not_yet_live:{}",
+                engram_core::cloud::rows::object_cursor(&claim.object_id)
+            )))
         );
         rows.apply(&[Effect::UpdateReservation {
             pub_id,
@@ -2336,11 +2339,14 @@ fn publication_deadline_is_visible_without_an_alarm_transition() {
                 PublishRequest::ClaimBatch {
                     batch_seq: 0,
                     pub_id: other,
-                    claims: vec![claim]
+                    claims: vec![claim.clone()]
                 },
                 10
             ),
-            Err(RowsError::Conflict("delete_pending_reuse".into()))
+            Err(RowsError::Conflict(format!(
+                "delete_pending_reuse:{}",
+                engram_core::cloud::rows::object_cursor(&claim.object_id)
+            )))
         );
         assert_eq!(
             process_publish(

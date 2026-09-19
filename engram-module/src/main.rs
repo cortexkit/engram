@@ -1272,6 +1272,43 @@ fn persist_dedup_map(
     }
 }
 
+fn evict_dedup_object_ids(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    object_ids: &[[u8; 16]],
+) -> Result<usize, String> {
+    let mut map = load_dedup_map(store, ks)
+        .ok_or_else(|| "the durable dedup map is absent or unreadable".to_string())?;
+    let before = map.rows.len();
+    let candidates = object_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    map.rows
+        .retain(|_, row| !candidates.contains(&row.object_id));
+    let removed = before.saturating_sub(map.rows.len());
+    if removed == 0 {
+        return Err("the refused claim batch contains no reusable dedup-map entry".into());
+    }
+
+    let mut object_id = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut object_id).map_err(|error| error.to_string())?;
+    getrandom::getrandom(&mut nonce).map_err(|error| error.to_string())?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id,
+        object_type: engram_core::envelope::ObjectType::DedupMap,
+        key_epoch: 0,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let body = serde_json::to_vec(&map).map_err(|error| error.to_string())?;
+    persist_dedup_map(store, ks, object_id, &context, &nonce, Some(body))
+        .ok_or_else(|| "persisting the repaired dedup map failed".to_string())?;
+    Ok(removed)
+}
+
 /// Whether a declared database entry names a file with no content.
 ///
 /// Reported, never refused. Size is used deliberately: opening a WAL database
@@ -6766,14 +6803,71 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     }
 }
 
-fn stale_publication_plan_reason(error: &cloud::CloudError) -> Option<String> {
-    match error {
-        cloud::CloudError::Rejected(409, detail) => {
-            let detail = detail.to_ascii_lowercase();
-            (detail.contains("pin refused") || detail.contains("delete_pending_reuse"))
-                .then(|| "the reserve refused an object selected by the dedup plan".to_string())
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublishRecoveryAction {
+    RefreshReservation,
+    ReplanObjectIds {
+        code: String,
+        object_ids: Vec<[u8; 16]>,
+    },
+    Terminal {
+        code: String,
+        detail: String,
+    },
+}
+
+fn stale_dedup_retry_available(params: &serde_json::Value) -> bool {
+    params["staleDedupRetry"].as_bool() != Some(true)
+}
+
+fn next_stale_dedup_self_heal(counter: &std::sync::atomic::AtomicU32) -> Result<u32, u32> {
+    let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if attempt > MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
+        Err(attempt)
+    } else {
+        Ok(attempt)
+    }
+}
+
+fn classify_publish_recovery(
+    error: &cloud::CloudError,
+    reservation_refreshes: u32,
+) -> PublishRecoveryAction {
+    let cloud::CloudError::PublishRefusal(refusal) = error else {
+        return PublishRecoveryAction::Terminal {
+            code: "cloud_publish_failed".into(),
+            detail: format!("{error:?}"),
+        };
+    };
+    match refusal.kind {
+        cloud::PublishRefusalKind::ReservationExpired if reservation_refreshes == 0 => {
+            PublishRecoveryAction::RefreshReservation
         }
-        _ => None,
+        cloud::PublishRefusalKind::ReservationExpired => PublishRecoveryAction::Terminal {
+            code: "reservation_expired".into(),
+            detail: format!(
+                "fresh publication reservation also expired: {}",
+                refusal.detail
+            ),
+        },
+        cloud::PublishRefusalKind::StaleObjectId => PublishRecoveryAction::ReplanObjectIds {
+            code: refusal.code.clone(),
+            object_ids: refusal.candidate_object_ids.clone(),
+        },
+        cloud::PublishRefusalKind::UploadNotYetLive => PublishRecoveryAction::Terminal {
+            code: "upload_not_yet_live".into(),
+            detail: format!(
+                "the publication's own reservation references an upload that is not live: {}",
+                refusal.detail
+            ),
+        },
+        cloud::PublishRefusalKind::Terminal => PublishRecoveryAction::Terminal {
+            code: "cloud_publish_terminal".into(),
+            detail: format!(
+                "unclassified publish refusal {} (HTTP {}): {}",
+                refusal.code, refusal.status, refusal.detail
+            ),
+        },
     }
 }
 
@@ -7694,6 +7788,22 @@ impl EngramState {
             }
         }
 
+        let replan_exclusions = store.publication_replan_exclusions().map_err(store_error)?;
+        if !replan_exclusions.is_empty() {
+            let excluded = replan_exclusions
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            let before = dedup.rows.len();
+            dedup
+                .rows
+                .retain(|_, row| !excluded.contains(&row.object_id));
+            eprintln!(
+                "engram: excluded {} stale cloud object ids from this capture's dedup plan",
+                before.saturating_sub(dedup.rows.len())
+            );
+        }
+
         // Fleet discovery has assembled the complete generation. The page-map
         // format removed the manifest reference budget that used to be
         // apportioned here; what remains before staging is the cheap
@@ -8157,7 +8267,7 @@ impl EngramState {
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
             Err((code, message))
-                if code == "stale_dedup_plan" && params["staleDedupRetry"] != true =>
+                if code == "stale_dedup_plan" && stale_dedup_retry_available(params) =>
             {
                 // A typed delete-pending/pin refusal invalidates the staged
                 // plan. publish_generation has already removed that row and
@@ -8172,23 +8282,23 @@ impl EngramState {
                 // presents as CPU with no progress, so stop recapturing and
                 // surface a loud degraded state carrying the reason. The count
                 // resets on any successful publish.
-                let attempt = self
-                    .consecutive_stale_dedup_self_heals
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                    + 1;
-                if attempt > MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
-                    return Err((
-                        "stale_dedup_plan_degraded".into(),
-                        format!(
-                            "the dedup map has stayed stale for {attempt} consecutive \
-                             capture attempts (latest: {message}); recapture is stopped \
-                             to avoid a livelock. The cloud may no longer hold objects \
-                             the published head references. Investigate the published \
-                             head and cloud store, then publish a healthy generation \
-                             to clear this degraded state."
-                        ),
-                    ));
-                }
+                let attempt =
+                    match next_stale_dedup_self_heal(&self.consecutive_stale_dedup_self_heals) {
+                        Ok(attempt) => attempt,
+                        Err(attempt) => {
+                            return Err((
+                                "stale_dedup_plan_degraded".into(),
+                                format!(
+                                    "the dedup map has stayed stale for {attempt} consecutive \
+                                 capture attempts (latest: {message}); recapture is stopped \
+                                 to avoid a livelock. The cloud may no longer hold objects \
+                                 the published head references. Investigate the published \
+                                 head and cloud store, then publish a healthy generation \
+                                 to clear this degraded state."
+                                ),
+                            ));
+                        }
+                    };
                 let mut retry_params = params.clone();
                 retry_params["staleDedupRetry"] = json!(true);
                 eprintln!(
@@ -8373,29 +8483,71 @@ impl EngramState {
         ))?;
 
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
+        let mut attempt = match store
+            .publication_attempt(generation.device_seq)
+            .map_err(store_error)?
+        {
+            Some(attempt) => attempt,
+            None => {
+                let attempt = engram_store::PublicationAttemptRow {
+                    generation_seq: generation.device_seq,
+                    pub_id: generation.pub_id,
+                    attempt: 0,
+                };
+                store
+                    .put_publication_attempt(&attempt)
+                    .map_err(store_error)?;
+                attempt
+            }
+        };
+        let mut attempted_pub_ids = vec![attempt.pub_id];
+        let mut reservation_refreshes = 0u32;
         // Keep local staged rows until reading the v2 head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
         // plans only after that confirmation.
-        let result = cloud::publish_blocking(
-            &target,
-            cloud::PublishArgs {
-                account_id: ks.account_id,
-                journal_cursor,
-                commit_hash: generation.commit_hash,
-                control_head: ks.control_head,
-                device_seed: ks.device_seed,
-                device_pseudonym: ks.device_pseudonym,
-                pub_id: generation.pub_id,
-                rank: generation.device_seq,
-                declaration,
-                store,
-                staging_dir: staging_dir.clone(),
-                expected_head,
-                new_head: cloud::WireRefOwned {
-                    object_id: generation.manifest_object_id,
+        let result = loop {
+            let expire_initial_reservation = cfg!(debug_assertions)
+                && params["testExpireFirstReservation"].as_bool() == Some(true)
+                && attempt.attempt == 0;
+            let result = cloud::publish_blocking(
+                &target,
+                cloud::PublishArgs {
+                    account_id: ks.account_id,
+                    journal_cursor,
+                    commit_hash: generation.commit_hash,
+                    control_head: ks.control_head,
+                    device_seed: ks.device_seed,
+                    device_pseudonym: ks.device_pseudonym,
+                    pub_id: attempt.pub_id,
+                    rank: generation.device_seq,
+                    declaration: declaration.clone(),
+                    store,
+                    staging_dir: staging_dir.clone(),
+                    expected_head: expected_head.clone(),
+                    new_head: cloud::WireRefOwned {
+                        object_id: generation.manifest_object_id,
+                    },
+                    test_expire_after_reserve: expire_initial_reservation,
                 },
-            },
-        );
+            );
+            let recovery = result
+                .as_ref()
+                .err()
+                .map(|error| classify_publish_recovery(error, reservation_refreshes));
+            if recovery == Some(PublishRecoveryAction::RefreshReservation) {
+                let mut next_pub_id = [0u8; 16];
+                getrandom::getrandom(&mut next_pub_id).map_err(|error| {
+                    ("publication_attempt_failed".to_string(), error.to_string())
+                })?;
+                attempt = store
+                    .rotate_publication_attempt(generation.device_seq, attempt.pub_id, next_pub_id)
+                    .map_err(store_error)?;
+                attempted_pub_ids.push(attempt.pub_id);
+                reservation_refreshes = reservation_refreshes.saturating_add(1);
+                continue;
+            }
+            break result;
+        };
 
         if result.is_err() {
             match target.get_state(&ks.account_id) {
@@ -8413,7 +8565,7 @@ impl EngramState {
                 Err(e) => eprintln!("engram: publish-failure quota read failed: {e:?}"),
             }
         }
-        let (response, advanced_cursor) = match result {
+        let (mut response, advanced_cursor) = match result {
             Ok(result) => result,
             Err(cloud::CloudError::StagingMissing(detail)) => {
                 return Err(("staging_missing".into(), detail));
@@ -8424,41 +8576,65 @@ impl EngramState {
                     format!("device head anomaly (possible rollback/equivocation): {detail}"),
                 ));
             }
-            Err(error) => {
-                let Some(reason) = stale_publication_plan_reason(&error) else {
-                    return Err(("cloud_publish_failed".into(), format!("{error:?}")));
-                };
-                // Pin refusal and a terminal reservation have the same local
-                // consequence: the sealed upload/pin plan is no longer
-                // admissible. Reuse the existing self-heal so both clear the
-                // cache and retire the unpublishable generation.
-                let _ = store.clear_dedup_map();
-                // Removing the row and staging directory lets the scheduler
-                // continue past this generation and makes the next capture
-                // mint a fresh plan. Source data and already-live cloud objects
-                // remain intact; re-planning can only cause duplicate uploads.
-                let broken_seq = generation.device_seq;
-                if store
-                    .delete_generation(broken_seq, "stale_dedup_plan")
-                    .is_ok()
-                {
-                    finish_staged_plan_retirement(
-                        kf,
-                        broken_seq,
-                        generation.pub_id,
-                        &format!("{reason}; re-capture will re-plan"),
-                    );
+            Err(error) => match classify_publish_recovery(&error, reservation_refreshes) {
+                PublishRecoveryAction::ReplanObjectIds { code, object_ids } => {
+                    store
+                        .put_publication_replan_exclusions(&object_ids)
+                        .map_err(store_error)?;
+                    let removed =
+                        evict_dedup_object_ids(store, &ks, &object_ids).map_err(|detail| {
+                            (
+                                "stale_dedup_repair_failed".to_string(),
+                                format!("{code}: {detail}"),
+                            )
+                        })?;
+                    let broken_seq = generation.device_seq;
+                    for pub_id in &attempted_pub_ids {
+                        store
+                            .clear_publication_claim_batches(*pub_id)
+                            .map_err(store_error)?;
+                    }
+                    store
+                        .clear_publication_attempt(broken_seq)
+                        .map_err(store_error)?;
+                    if store
+                        .delete_generation(broken_seq, "stale_dedup_plan")
+                        .is_ok()
+                    {
+                        finish_staged_plan_retirement(
+                            kf,
+                            broken_seq,
+                            generation.pub_id,
+                            &format!(
+                                "{code}; removed {removed} refused map entries; re-capture will mint fresh object ids"
+                            ),
+                        );
+                    }
+                    return Err((
+                        "stale_dedup_plan".into(),
+                        format!(
+                            "the worker refused {code}; {removed} matching dedup-map entries and the broken staged generation were deleted. Re-run backup.run to seal the same bytes under fresh object ids"
+                        ),
+                    ));
                 }
-                return Err((
-                    "stale_dedup_plan".into(),
-                    format!(
-                        "the staged cloud publication plan is no longer admissible ({reason}); \
-                         the local dedup map and broken staged generation have been deleted. \
-                         Re-run backup.run to re-capture with a fresh plan"
-                    ),
-                ));
-            }
+                PublishRecoveryAction::Terminal { code, detail } => {
+                    return Err((code, detail));
+                }
+                PublishRecoveryAction::RefreshReservation => {
+                    return Err((
+                        "reservation_refresh_failed".into(),
+                        "reservation refresh escaped the bounded retry loop".into(),
+                    ));
+                }
+            },
         };
+        response
+            .as_object_mut()
+            .ok_or((
+                "cloud_publish_failed".into(),
+                "v2 publish reply is not an object".into(),
+            ))?
+            .insert("reservationRetries".into(), json!(reservation_refreshes));
         let uploaded_bytes = response
             .get("uploadedBytes")
             .and_then(serde_json::Value::as_u64)
@@ -8482,8 +8658,16 @@ impl EngramState {
                 advanced_cursor.1,
             )
             .map_err(store_error)?;
+        for pub_id in attempted_pub_ids {
+            store
+                .clear_publication_claim_batches(pub_id)
+                .map_err(store_error)?;
+        }
         store
-            .clear_publication_claim_batches(generation.pub_id)
+            .clear_publication_attempt(generation.device_seq)
+            .map_err(store_error)?;
+        store
+            .clear_publication_replan_exclusions()
             .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
@@ -16742,6 +16926,106 @@ mod tests {
     }
 
     #[test]
+    fn upload_not_yet_live_is_terminal_and_named_in_status() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let error = cloud::CloudError::PublishRefusal(cloud::PublishRefusal {
+            kind: cloud::PublishRefusalKind::UploadNotYetLive,
+            status: 409,
+            code: "upload_not_yet_live".into(),
+            detail: "conflict: upload_not_yet_live".into(),
+            candidate_object_ids: vec![],
+        });
+        let PublishRecoveryAction::Terminal { code, detail } = classify_publish_recovery(&error, 0)
+        else {
+            panic!("upload_not_yet_live must be terminal")
+        };
+        assert_eq!(code, "upload_not_yet_live");
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .record_capture_attempt(Some(&code), Some(&detail))
+            .unwrap();
+        let status = state.status(&json!({}));
+        assert_eq!(status["captureAttempt"]["code"], code);
+        assert_eq!(status["captureAttempt"]["class"], "halted");
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn publish_refusal_recovery_is_bounded_and_terminal_by_default() {
+        let refusal = |kind, code: &str, ids: Vec<[u8; 16]>| {
+            cloud::CloudError::PublishRefusal(cloud::PublishRefusal {
+                kind,
+                status: 409,
+                code: code.into(),
+                detail: format!("conflict: {code}"),
+                candidate_object_ids: ids,
+            })
+        };
+        assert_eq!(
+            classify_publish_recovery(
+                &refusal(
+                    cloud::PublishRefusalKind::ReservationExpired,
+                    "reservation_expired",
+                    vec![],
+                ),
+                0,
+            ),
+            PublishRecoveryAction::RefreshReservation
+        );
+        assert!(matches!(
+            classify_publish_recovery(
+                &refusal(
+                    cloud::PublishRefusalKind::ReservationExpired,
+                    "reservation_expired",
+                    vec![],
+                ),
+                1,
+            ),
+            PublishRecoveryAction::Terminal { ref code, .. } if code == "reservation_expired"
+        ));
+        assert_eq!(
+            classify_publish_recovery(
+                &refusal(
+                    cloud::PublishRefusalKind::StaleObjectId,
+                    "retired_id",
+                    vec![[0xA1; 16]],
+                ),
+                0,
+            ),
+            PublishRecoveryAction::ReplanObjectIds {
+                code: "retired_id".into(),
+                object_ids: vec![[0xA1; 16]],
+            }
+        );
+        assert!(matches!(
+            classify_publish_recovery(
+                &refusal(
+                    cloud::PublishRefusalKind::UploadNotYetLive,
+                    "upload_not_yet_live",
+                    vec![],
+                ),
+                0,
+            ),
+            PublishRecoveryAction::Terminal { ref code, .. } if code == "upload_not_yet_live"
+        ));
+        assert!(matches!(
+            classify_publish_recovery(
+                &refusal(
+                    cloud::PublishRefusalKind::Terminal,
+                    "unclassified_publish_refusal",
+                    vec![],
+                ),
+                0,
+            ),
+            PublishRecoveryAction::Terminal { ref code, .. } if code == "cloud_publish_terminal"
+        ));
+    }
+
+    #[test]
     fn matching_capture_environment_halts_reporters_and_releases_the_gc_walk() {
         let (path, state, source, descriptor) = backup_test_fixture();
         let params = json!({
@@ -17017,6 +17301,86 @@ mod tests {
         assert!(store.pending_purge().unwrap().is_none());
         assert!(!store.cloud_purged().unwrap());
         assert!(!state.enrollment().unwrap().cloud_purged);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish() {
+        let counter = std::sync::atomic::AtomicU32::new(0);
+        assert!(stale_dedup_retry_available(&json!({})));
+        assert!(!stale_dedup_retry_available(
+            &json!({"staleDedupRetry": true})
+        ));
+        for expected in 1..=MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
+            assert_eq!(next_stale_dedup_self_heal(&counter), Ok(expected));
+        }
+        assert_eq!(
+            next_stale_dedup_self_heal(&counter),
+            Err(MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS + 1)
+        );
+        counter.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(next_stale_dedup_self_heal(&counter), Ok(1));
+    }
+
+    #[test]
+    fn stale_publish_replan_mints_a_fresh_id_for_the_same_bytes() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&params).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let keystore = state.enrollment().unwrap();
+        let before = load_dedup_map(store, &keystore).unwrap();
+        let (digest, row) = before.rows.iter().next().unwrap();
+        let digest = digest.clone();
+        let old_object_id = row.object_id;
+        store
+            .put_publication_replan_exclusions(&[old_object_id])
+            .unwrap();
+        evict_dedup_object_ids(store, &keystore, &[old_object_id]).unwrap();
+
+        state.backup_run(&params).unwrap();
+        let after = load_dedup_map(store, &keystore).unwrap();
+        let new_object_id = after.rows.get(&digest).unwrap().object_id;
+        assert_ne!(new_object_id, old_object_id);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn terminal_reservation_deletes_staged_generation_and_fresh_capture_replans_once() {
+        stale_publish_replan_mints_a_fresh_id_for_the_same_bytes();
+        stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish();
+    }
+
+    #[test]
+    fn stale_publish_refusal_evicts_only_matching_dedup_entries() {
+        let (path, state, _) = staged_local_publication();
+        let store = state.store.as_ref().unwrap();
+        let keystore = state.enrollment().unwrap();
+        let before = load_dedup_map(store, &keystore).expect("capture persisted dedup map");
+        let refused = before.rows.values().next().unwrap().object_id;
+        let refused_rows = before
+            .rows
+            .values()
+            .filter(|row| row.object_id == refused)
+            .count();
+        assert_eq!(
+            evict_dedup_object_ids(store, &keystore, &[refused]).unwrap(),
+            refused_rows
+        );
+        let after = load_dedup_map(store, &keystore).expect("repaired map reloads");
+        assert_eq!(after.rows.len(), before.rows.len() - refused_rows);
+        for (digest, row) in &before.rows {
+            if row.object_id != refused {
+                assert_eq!(after.rows.get(digest), Some(row));
+            }
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }

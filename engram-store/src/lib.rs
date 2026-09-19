@@ -791,6 +791,14 @@ const MIGRATIONS: &[Migration] = &[
             bytes INTEGER NOT NULL CHECK(bytes >= 0),
             expires_at INTEGER NOT NULL CHECK(expires_at >= 0)
         ) STRICT;
+        CREATE TABLE publication_attempts (
+            generation_seq INTEGER PRIMARY KEY CHECK(generation_seq >= 0),
+            pub_id BLOB NOT NULL CHECK(length(pub_id) = 16),
+            attempt INTEGER NOT NULL CHECK(attempt >= 0)
+        ) STRICT;
+        CREATE TABLE publication_replan_exclusions (
+            object_id BLOB PRIMARY KEY CHECK(length(object_id) = 16)
+        ) STRICT;
         CREATE TABLE publication_claim_batches (
             pub_id BLOB NOT NULL CHECK(length(pub_id) = 16),
             batch_seq INTEGER NOT NULL CHECK(batch_seq >= 0),
@@ -1352,6 +1360,13 @@ pub struct PublicationReservationRow {
     pub pub_id: [u8; 16],
     pub bytes: u64,
     pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationAttemptRow {
+    pub generation_seq: u64,
+    pub pub_id: [u8; 16],
+    pub attempt: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3760,6 +3775,137 @@ impl EngramStore {
                 .optional()
             })
             .map_err(Into::into)
+    }
+
+    pub fn publication_attempt(
+        &self,
+        generation_seq: u64,
+    ) -> Result<Option<PublicationAttemptRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pub_id,attempt FROM publication_attempts WHERE generation_seq=?1",
+                    params![generation_seq as i64],
+                    |row| {
+                        Ok(PublicationAttemptRow {
+                            generation_seq,
+                            pub_id: fixed_bytes(row.get(0)?, "publication attempt id")?,
+                            attempt: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| {
+                                rusqlite::Error::IntegralValueOutOfRange(1, i64::MAX)
+                            })?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn put_publication_attempt(
+        &self,
+        attempt: &PublicationAttemptRow,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO publication_attempts(generation_seq,pub_id,attempt) VALUES(?1,?2,?3)",
+                params![
+                    attempt.generation_seq as i64,
+                    attempt.pub_id,
+                    i64::from(attempt.attempt),
+                ],
+            )?;
+            let stored = conn.query_row(
+                "SELECT pub_id,attempt FROM publication_attempts WHERE generation_seq=?1",
+                params![attempt.generation_seq as i64],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            if stored != (attempt.pub_id.to_vec(), i64::from(attempt.attempt)) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn rotate_publication_attempt(
+        &self,
+        generation_seq: u64,
+        expected_pub_id: [u8; 16],
+        next_pub_id: [u8; 16],
+    ) -> Result<PublicationAttemptRow, EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                let changed = conn.execute(
+                    "UPDATE publication_attempts
+                 SET pub_id=?1,attempt=attempt+1
+                 WHERE generation_seq=?2 AND pub_id=?3",
+                    params![next_pub_id, generation_seq as i64, expected_pub_id],
+                )?;
+                let stored = conn.query_row(
+                    "SELECT pub_id,attempt FROM publication_attempts WHERE generation_seq=?1",
+                    params![generation_seq as i64],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                if changed == 0 && stored.0 != next_pub_id.to_vec() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Ok(PublicationAttemptRow {
+                    generation_seq,
+                    pub_id: fixed_bytes(stored.0, "publication attempt id")?,
+                    attempt: u32::try_from(stored.1)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, stored.1))?,
+                })
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn clear_publication_attempt(&self, generation_seq: u64) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM publication_attempts WHERE generation_seq=?1",
+                params![generation_seq as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn put_publication_replan_exclusions(
+        &self,
+        object_ids: &[[u8; 16]],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            for object_id in object_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO publication_replan_exclusions(object_id) VALUES(?1)",
+                    params![object_id],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn publication_replan_exclusions(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT object_id FROM publication_replan_exclusions ORDER BY object_id",
+                )?;
+                let rows = statement
+                    .query_map([], |row| fixed_bytes(row.get(0)?, "replan object id"))?
+                    .collect();
+                rows
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn clear_publication_replan_exclusions(&self) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM publication_replan_exclusions", [])?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn put_publication_reservation(
@@ -6376,6 +6522,38 @@ mod tests {
             })
             .unwrap();
         assert!(dropped.is_empty());
+
+        let attempt = PublicationAttemptRow {
+            generation_seq: 7,
+            pub_id: [0xA1; 16],
+            attempt: 0,
+        };
+        store.put_publication_attempt(&attempt).unwrap();
+        store.put_publication_attempt(&attempt).unwrap();
+        assert_eq!(store.publication_attempt(7).unwrap(), Some(attempt));
+        let rotated = store
+            .rotate_publication_attempt(7, [0xA1; 16], [0xA2; 16])
+            .unwrap();
+        assert_eq!(rotated.pub_id, [0xA2; 16]);
+        assert_eq!(rotated.attempt, 1);
+        assert!(store
+            .rotate_publication_attempt(7, [0xA1; 16], [0xA3; 16])
+            .is_err());
+        store.clear_publication_attempt(7).unwrap();
+        assert!(store.publication_attempt(7).unwrap().is_none());
+
+        store
+            .put_publication_replan_exclusions(&[[0xB1; 16], [0xB2; 16]])
+            .unwrap();
+        store
+            .put_publication_replan_exclusions(&[[0xB1; 16]])
+            .unwrap();
+        assert_eq!(
+            store.publication_replan_exclusions().unwrap(),
+            vec![[0xB1; 16], [0xB2; 16]]
+        );
+        store.clear_publication_replan_exclusions().unwrap();
+        assert!(store.publication_replan_exclusions().unwrap().is_empty());
 
         let reservation = PublicationReservationRow {
             pub_id: [1; 16],
