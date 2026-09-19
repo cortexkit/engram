@@ -98,7 +98,7 @@ This table is the PR-body source of truth for every test removed from the pre-v2
 | `revoke_transport_failure_without_server_commit_does_not_rotate` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_reuse_restore_and_preflight` plus named local durability/classification coverage |
 | `revoke_wrapper_upload_uses_a_worker_token_with_an_expired_account_jwt` | c — property survives; SimCloud removed | `revoke_wrapper_upload_uses_a_worker_token_with_an_expired_account_jwt` (v2 decision seam / Worker-token unit) |
 | `revoked_manifest_without_chain_reports_authorization_unavailable_offline` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_reuse_restore_and_preflight` plus named local durability/classification coverage |
-| `run_guard_serializes_gc_and_restore_runs` | a — v1-only machinery | deleted with its production path |
+| `run_guard_serializes_gc_and_restore_runs` | c — surviving single-flight property; GC half removed | `scheduler_publish_grant_is_scoped_to_the_scheduler_caller` |
 | `same_publication_retry_with_moved_cursor_replays_identical_journal_bytes` | a — v1-only machinery | deleted with its production path |
 | `scheduler_drain_skips_terminal_newest_and_publishes_next_newest_viable_snapshot` | c — property survives; SimCloud removed | `cloud_v2::enroll_capture_publish_reuse_restore_and_preflight` plus named local durability/classification coverage |
 | `scheduler_gc_preview_resumes_durable_cursor_across_ticks` | a — v1-only machinery | deleted with its production path |
