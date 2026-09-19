@@ -3870,6 +3870,14 @@ impl EngramStore {
                 if changed == 0 && stored.0 != next_pub_id.to_vec() {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
+                conn.execute(
+                    "DELETE FROM publication_claim_batches WHERE pub_id=?1",
+                    params![expected_pub_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM publication_reservations WHERE pub_id=?1",
+                    params![expected_pub_id],
+                )?;
                 Ok(PublicationAttemptRow {
                     generation_seq,
                     pub_id: fixed_bytes(stored.0, "publication attempt id")?,
@@ -6600,6 +6608,41 @@ mod tests {
         store.clear_publication_claim_batches([1; 16]).unwrap();
         assert!(store.publication_claim_batches([1; 16]).unwrap().is_empty());
         assert!(store.publication_reservation([1; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn rotating_publication_attempt_removes_abandoned_reservation_and_claim_batches() {
+        let (_dir, store) = store();
+        let pub_id = [0xA1; 16];
+        store
+            .put_publication_attempt(&PublicationAttemptRow {
+                generation_seq: 7,
+                pub_id,
+                attempt: 0,
+            })
+            .unwrap();
+        store
+            .put_publication_reservation(&PublicationReservationRow {
+                pub_id,
+                bytes: 42,
+                expires_at: 99,
+            })
+            .unwrap();
+        store
+            .put_publication_claim_batch(&PublicationClaimBatchRow {
+                pub_id,
+                batch_seq: 0,
+                claims_json: br#"[{"object":"abandoned"}]"#.to_vec(),
+                reply_json: br#"{"ok":"claimed"}"#.to_vec(),
+            })
+            .unwrap();
+
+        store
+            .rotate_publication_attempt(7, pub_id, [0xA2; 16])
+            .unwrap();
+
+        assert!(store.publication_reservation(pub_id).unwrap().is_none());
+        assert!(store.publication_claim_batches(pub_id).unwrap().is_empty());
     }
 
     #[test]

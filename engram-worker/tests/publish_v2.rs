@@ -995,7 +995,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
             },
             10,
         ),
-        Err(RowsError::InvalidInput(message)) if message == "reservation expiry must be in the future"
+        Err(RowsError::InvalidInput(message)) if message == "reservation_expired"
     ));
 
     let max_default_quota = 10u64 << 30;
