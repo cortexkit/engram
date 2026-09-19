@@ -15,7 +15,7 @@ use engram_worker_harness::{
 use serde_json::Value;
 use subc_protocol::FrameType;
 
-use support::{open_engram_route_with_storage, route_request};
+use support::{open_engram_route_with_storage, route_request_with, CLOUD_WORK_TIMEOUT};
 
 fn required_runtime() -> Option<std::path::PathBuf> {
     match runtime_availability() {
@@ -40,11 +40,12 @@ async fn rpc(
     method: &str,
     params: Value,
 ) -> Value {
-    let frame = route_request(
+    let frame = route_request_with(
         stream,
         route,
         corr,
         serde_json::json!({ "method": method, "params": params }),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(
@@ -63,11 +64,12 @@ async fn rpc_error(
     method: &str,
     params: Value,
 ) -> Value {
-    let frame = route_request(
+    let frame = route_request_with(
         stream,
         route,
         corr,
         serde_json::json!({ "method": method, "params": params }),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(
@@ -520,7 +522,7 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
     // Control: an unreachable cloud must leave the enrollment alone. Port 1 on
     // loopback refuses immediately, which is a transport failure rather than an
     // answer, so the module must not read it as "the account is gone".
-    let refused = route_request(
+    let refused = route_request_with(
         &mut consumer,
         route,
         62,
@@ -529,16 +531,18 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
             "workerUrl": "http://127.0.0.1:1",
             "accountJwt": "unused-on-an-unreachable-host",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(refused.header.ty, FrameType::Error);
-    let still_enrolled = route_request(
+    let still_enrolled = route_request_with(
         &mut consumer,
         route,
         63,
         serde_json::json!({ "method": "engram.unenroll", "params": {
             "confirmPhrase": "delete my local engram enrollment",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(still_enrolled.header.ty, FrameType::Error);
@@ -567,7 +571,7 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
         .unwrap_or_else(|| panic!("status must expose the device pseudonym: {status}"))
         .to_string();
     let live = LiveRosterWorker::start(&pseudonym);
-    let refused_live = route_request(
+    let refused_live = route_request_with(
         &mut consumer,
         route,
         71,
@@ -576,6 +580,7 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
             "workerUrl": live.url,
             "accountJwt": "unused",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(
@@ -583,13 +588,14 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
         FrameType::Error,
         "a live account must not reconcile as purged"
     );
-    let still_live = route_request(
+    let still_live = route_request_with(
         &mut consumer,
         route,
         72,
         serde_json::json!({ "method": "engram.unenroll", "params": {
             "confirmPhrase": "delete my local engram enrollment",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(still_live.header.ty, FrameType::Error);
@@ -604,7 +610,7 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
     // produce, and reading an absent field as "no devices" would delete the
     // keystore on a misunderstanding rather than on an observation.
     let fieldless = RosterlessWorker::start();
-    let refused_fieldless = route_request(
+    let refused_fieldless = route_request_with(
         &mut consumer,
         route,
         66,
@@ -613,6 +619,7 @@ async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds()
             "workerUrl": fieldless.url,
             "accountJwt": "unused",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(refused_fieldless.header.ty, FrameType::Error);
@@ -812,7 +819,7 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
         r#"{"schema_version":1,"module_id":"rb2","entries":[{"entry_id":"rb2/value","class":"portable","mechanism":"filetree","path":"value"}]}"#,
     )
     .unwrap();
-    let frame = route_request(
+    let frame = route_request_with(
         &mut consumer,
         route,
         32,
@@ -822,6 +829,7 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
             "workerUrl": worker.url,
             "accountJwt": "not-used-before-version-preflight",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Error);
@@ -857,7 +865,7 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
     )
     .await;
     let dir = daemon.temp_dir.join("rb1-export");
-    let frame = route_request(
+    let frame = route_request_with(
         &mut consumer,
         route,
         42,
@@ -867,6 +875,7 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
             "workerUrl": worker.url,
             "accountJwt": "not-used-before-version-preflight",
         }}),
+        CLOUD_WORK_TIMEOUT,
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Error);

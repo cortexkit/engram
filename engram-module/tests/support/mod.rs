@@ -208,11 +208,31 @@ async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> (
     )
 }
 
+/// A frame deadline for requests that do REAL WORK behind the wire.
+///
+/// `READ_TIMEOUT` is sized for management calls that answer from memory. A
+/// `backup.run` against a live Worker captures the fleet, seals objects, pages a
+/// declaration, uploads, and commits a head inside ONE request/response pair, so
+/// thirty seconds is not a slow answer, it is the wrong question. Measured at
+/// 111s and 120s solo for the real-Worker trial; under a parallel gate it is
+/// longer still, and the timeout fired there while passing in isolation.
+pub(crate) const CLOUD_WORK_TIMEOUT: Duration = Duration::from_secs(600);
+
 pub(crate) async fn route_request(
     stream: &mut TcpStream,
     route: (u16, u32),
     corr: u64,
     body: Value,
+) -> subc_daemon::Frame {
+    route_request_with(stream, route, corr, body, READ_TIMEOUT).await
+}
+
+pub(crate) async fn route_request_with(
+    stream: &mut TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    body: Value,
+    wait: Duration,
 ) -> subc_daemon::Frame {
     let frame = subc_daemon::Frame::build(
         FrameType::Request,
@@ -225,7 +245,7 @@ pub(crate) async fn route_request(
     .unwrap();
     write_frame(stream, &frame).await.unwrap();
     loop {
-        let frame = read_frame_timeout(stream).await;
+        let frame = read_frame_timeout_with(stream, wait).await;
         if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
