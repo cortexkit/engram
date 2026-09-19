@@ -63,6 +63,27 @@ fn decode_entry_references(bytes: Vec<u8>) -> Result<BTreeMap<String, u64>, rusq
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(10, Type::Blob, Box::new(error)))
 }
 
+/// Prefix owning the tables `cortexkit-store` maintains for itself: the
+/// migration ledger (clearing it would re-run every migration) and the lease
+/// fence. Matching on OWNERSHIP rather than on a list of names is what keeps
+/// this correct across a wrapper upgrade -- the first version named
+/// `cortexkit_lease`, a table that does not exist, while the real fence is
+/// `cortexkit_fence`, so the clearer was emptying a store-owned table and
+/// nothing said so.
+///
+/// `unenroll_keep_set_is_exactly_the_store_owned_tables` reds if this widens,
+/// because widening it is how account state survives an unenrolment with no
+/// error anywhere -- the silent failure the derivation removed, wearing a
+/// different name.
+const STORE_OWNED_TABLE_PREFIX: &str = "cortexkit_";
+
+/// The one account-scoped row that is RESET rather than removed. The generation
+/// allocator is a floor, not a row set: a fresh enrolment starts at sequence 1,
+/// and leaving the previous account's high-water mark behind would make the
+/// first generation's signed identity depend on a history the new account does
+/// not have.
+const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -4687,11 +4708,6 @@ impl EngramStore {
     /// forgotten by default, which is what unenroll means, and anything that
     /// must SURVIVE has to be named in `KEEP` where the decision is visible.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
-        // Owned by the store or the device, not by the account: the migration
-        // ledger (clearing it would re-run every migration), the lease fence,
-        // and SQLite's own bookkeeping.
-        const KEEP: &[&str] = &["cortexkit_schema_version", "cortexkit_lease"];
-
         self.inner.with_conn_fenced(|conn| {
             let mut tables = Vec::new();
             {
@@ -4705,7 +4721,7 @@ impl EngramStore {
                 }
             }
             for table in tables {
-                if KEEP.contains(&table.as_str()) {
+                if table.starts_with(STORE_OWNED_TABLE_PREFIX) {
                     continue;
                 }
                 conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
@@ -6600,5 +6616,103 @@ mod tests {
             Err(EngramStoreError::Store(StoreError::Lease(_)))
         ));
         drop(s);
+    }
+
+    /// The KEEP rule is the auditable half of `clear_for_unenroll`: everything
+    /// else is derived from `sqlite_master`, so a DROPPED table fails loudly,
+    /// but widening what is kept would let account state survive an
+    /// unenrolment with no error anywhere.
+    ///
+    /// Three arms, because the combination is what makes it non-vacuous: the
+    /// prefix is what the store actually owns; the fixture must populate at
+    /// least one account-owned table before clearing (or the check below proves
+    /// nothing); and after clearing, every table that is neither store-owned
+    /// nor the floored allocator is empty. The last arm enumerates from the
+    /// schema, so a table added by a later migration is checked without anyone
+    /// remembering to add it here.
+    #[test]
+    fn unenroll_keep_set_is_exactly_the_store_owned_tables() {
+        assert_eq!(STORE_OWNED_TABLE_PREFIX, "cortexkit_");
+
+        let (dir, s) = store();
+        s.put_pending_purge(PendingPurge {
+            account_id: [7u8; 16],
+        })
+        .unwrap();
+        s.record_capture_attempt(Some("nothing_to_capture"), None)
+            .ok();
+
+        let counts = |s: &EngramStore| -> Vec<(String, i64)> {
+            s.inner
+                .with_conn_fenced(|conn| {
+                    let mut names = Vec::new();
+                    {
+                        let mut st = conn.prepare(
+                            "SELECT name FROM sqlite_master WHERE type='table' \
+                             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                        )?;
+                        let mut rows = st.query([])?;
+                        while let Some(row) = rows.next()? {
+                            names.push(row.get::<_, String>(0)?);
+                        }
+                    }
+                    let mut out = Vec::new();
+                    for name in names {
+                        let n: i64 = conn.query_row(
+                            &format!("SELECT count(*) FROM \"{name}\""),
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        out.push((name, n));
+                    }
+                    Ok(out)
+                })
+                .unwrap()
+        };
+        let account_owned = |name: &str| {
+            !name.starts_with(STORE_OWNED_TABLE_PREFIX) && name != UNENROLL_FLOORED_TABLE
+        };
+
+        assert!(
+            counts(&s)
+                .iter()
+                .any(|(name, n)| *n > 0 && account_owned(name)),
+            "fixture populated no account-owned table, so the check below proves nothing"
+        );
+
+        s.clear_for_unenroll().unwrap();
+
+        let after = counts(&s);
+        let survivors: Vec<&(String, i64)> = after
+            .iter()
+            .filter(|(name, n)| *n > 0 && account_owned(name))
+            .collect();
+        assert!(
+            survivors.is_empty(),
+            "account state survived an unenrolment: {survivors:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|(name, n)| name.starts_with(STORE_OWNED_TABLE_PREFIX) && *n > 0),
+            "the store's own ledger must survive, or every migration re-runs"
+        );
+        // The floored table survives with its VALUE reset, which is a different
+        // claim from "it has a row": a surviving high-water mark is the
+        // sequence-reuse defect this floor exists to prevent.
+        let floor: i64 = s
+            .inner
+            .with_conn_fenced(|conn| {
+                conn.query_row(
+                    "SELECT reserved_through FROM generation_seq_watermark WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(floor, 0, "the generation allocator must be floored to 0");
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
