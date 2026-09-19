@@ -27,7 +27,7 @@ use rusqlite::Connection;
 use engram_core::capture_db::{
     audit_map_closure, check_patch_prev, compute_repack_selection, materialize_page_map,
     verify_page_row, AuditPending, MaterializedPageMap, PageMap, PageMapError, PageMapHeader,
-    PageMapKind, PageMapRow, SlabRef,
+    PageMapKind, PageMapRow, SlabRef, PAGE_MAP_FORMAT_VERSION, PAGE_MAP_ROW_BYTES,
 };
 use engram_core::commit::ObjRef;
 use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
@@ -183,6 +183,73 @@ fn seq_minter() -> impl FnMut() -> [u8; 16] {
         counter += 1;
         val.to_le_bytes()
     }
+}
+
+#[test]
+fn fixed_width_page_map_rows_have_expected_encoded_size() {
+    const ROW_COUNT: usize = 10_000;
+    const FIXED_ROW_BYTES: usize = 56;
+    const MEASURED_JSON_ROW_BYTES: usize = 537;
+
+    let slab = SlabRef {
+        object_id: [0x5a; 16],
+        digest: [0x6b; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 4 * 1024 * 1024,
+        wire_len: 4 * 1024 * 1024 + 43,
+        wire_b3: [0x7c; 32],
+    };
+    let rows = (0..ROW_COUNT)
+        .map(|index| PageMapRow {
+            page_index: index as u32,
+            page_digest: *blake3::hash(&(index as u64).to_le_bytes()).as_bytes(),
+            slab: Some(slab.clone()),
+            offset: (index % 256) as u16,
+        })
+        .collect::<Vec<_>>();
+    let map = PageMap {
+        header: PageMapHeader {
+            format_version: PAGE_MAP_FORMAT_VERSION,
+            kind: PageMapKind::Base,
+            entry_id: "fixed-width-size".into(),
+            page_bytes: 4096,
+            page_count: ROW_COUNT as u32,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+            slabs: Vec::new(),
+        },
+        rows,
+    };
+
+    let encoded = map.encode().unwrap();
+    assert_eq!(PAGE_MAP_ROW_BYTES, FIXED_ROW_BYTES);
+    let expected_row_bytes = ROW_COUNT * FIXED_ROW_BYTES;
+    assert!(encoded.len() >= expected_row_bytes);
+    assert!(
+        encoded.len() <= expected_row_bytes + expected_row_bytes / 100,
+        "{} encoded bytes exceeded 1% header allowance over {} row bytes",
+        encoded.len(),
+        expected_row_bytes
+    );
+    assert_eq!(PageMap::decode(&encoded).unwrap().rows, map.rows);
+    eprintln!(
+        "page-map size: {ROW_COUNT} rows measured JSON {} bytes; binary {} bytes",
+        ROW_COUNT * MEASURED_JSON_ROW_BYTES,
+        encoded.len()
+    );
+}
+
+#[test]
+fn unknown_page_map_format_version_is_refused_by_name() {
+    let legacy = br#"{"header":{"format_version":1}}"#;
+    let err = PageMap::decode(legacy).unwrap_err();
+    assert!(matches!(err, PageMapError::UnsupportedFormatVersion(1)));
+    assert!(
+        err.to_string().contains("unknown format_version 1"),
+        "{err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -739,7 +806,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
             map_objects: vec![dummy_tip.clone()],
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
-                format_version: 1,
+                format_version: PAGE_MAP_FORMAT_VERSION,
                 kind: PageMapKind::Base,
                 entry_id: "repack_test".to_string(),
                 page_bytes: 4096,
@@ -747,6 +814,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                 seq: 0,
                 prev: None,
                 chunks: Vec::new(),
+                slabs: Vec::new(),
             },
             rows,
         };
@@ -846,7 +914,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
             map_objects: vec![dummy_tip.clone()],
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
-                format_version: 1,
+                format_version: PAGE_MAP_FORMAT_VERSION,
                 kind: PageMapKind::Base,
                 entry_id: "repack_test2".to_string(),
                 page_bytes: 4096,
@@ -854,6 +922,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                 seq: 0,
                 prev: None,
                 chunks: Vec::new(),
+                slabs: Vec::new(),
             },
             rows,
         };
@@ -896,7 +965,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
             map_objects: vec![dummy_tip.clone()],
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
-                format_version: 1,
+                format_version: PAGE_MAP_FORMAT_VERSION,
                 kind: PageMapKind::Base,
                 entry_id: "dichotomy".to_string(),
                 page_bytes: 4096,
@@ -904,6 +973,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                 seq: 0,
                 prev: None,
                 chunks: Vec::new(),
+                slabs: Vec::new(),
             },
             rows,
         };
@@ -1012,7 +1082,7 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
 
     let map = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Base,
             entry_id: "audit_entry".to_string(),
             page_bytes: 4096,
@@ -1020,6 +1090,7 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
             seq: 0,
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows,
     };
@@ -1063,7 +1134,7 @@ fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
     };
     let new_base = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Base,
             entry_id: "roll_test".to_string(),
             page_bytes: 4096,
@@ -1071,6 +1142,7 @@ fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
             seq: 0,
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows: vec![PageMapRow {
             page_index: 0,
@@ -1164,7 +1236,7 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
     let slab_id = [0x21; 16];
     let map = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Base,
             entry_id: "corrupt".to_string(),
             page_bytes: 4096,
@@ -1172,6 +1244,7 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
             seq: 0,
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows: vec![PageMapRow {
             page_index: 0,
@@ -1230,7 +1303,7 @@ fn test_pagemap_broken_chain_typed_refusal() {
     // Case 2: Discontinuous seq (seq 5 with prev.seq = 3)
     let patch = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Patch,
             entry_id: "broken".to_string(),
             page_bytes: 4096,
@@ -1246,12 +1319,13 @@ fn test_pagemap_broken_chain_typed_refusal() {
                 wire_b3: [0; 32],
             }),
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows: Vec::new(),
     };
     let prev_patch = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Base,
             entry_id: "broken".to_string(),
             page_bytes: 4096,
@@ -1259,6 +1333,7 @@ fn test_pagemap_broken_chain_typed_refusal() {
             seq: 3, // should be 4!
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows: vec![PageMapRow {
             page_index: 0,
@@ -1280,7 +1355,7 @@ fn test_pagemap_broken_chain_typed_refusal() {
     // Case 3: Unknown format version
     let bad_version = PageMap {
         header: PageMapHeader {
-            format_version: 2, // unsupported!
+            format_version: PAGE_MAP_FORMAT_VERSION + 1, // unsupported!
             kind: PageMapKind::Base,
             entry_id: "broken".to_string(),
             page_bytes: 4096,
@@ -1288,13 +1363,25 @@ fn test_pagemap_broken_chain_typed_refusal() {
             seq: 0,
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows: Vec::new(),
     };
     let fetch_bad_version =
         move |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> { Ok(bad_version.encode().unwrap()) };
     let err = materialize_page_map(&dummy_tip, &fetch_bad_version).unwrap_err();
-    assert!(matches!(err, PageMapError::UnsupportedFormatVersion(_)));
+    assert!(matches!(
+        err,
+        PageMapError::UnsupportedFormatVersion(version)
+            if version == PAGE_MAP_FORMAT_VERSION + 1
+    ));
+    assert!(
+        err.to_string().contains(&format!(
+            "unknown format_version {}",
+            PAGE_MAP_FORMAT_VERSION + 1
+        )),
+        "{err}"
+    );
 
     // Case 4: Chain length exceeding 31
     let mut chain_maps: Vec<(ObjRef, Vec<u8>)> = Vec::new();
@@ -1316,7 +1403,7 @@ fn test_pagemap_broken_chain_typed_refusal() {
         };
         let m = PageMap {
             header: PageMapHeader {
-                format_version: 1,
+                format_version: PAGE_MAP_FORMAT_VERSION,
                 kind: if is_base {
                     PageMapKind::Base
                 } else {
@@ -1328,6 +1415,7 @@ fn test_pagemap_broken_chain_typed_refusal() {
                 seq: 31 - i as u32,
                 prev,
                 chunks: Vec::new(),
+                slabs: Vec::new(),
             },
             rows: if is_base {
                 vec![PageMapRow {
@@ -1386,7 +1474,7 @@ fn test_pagemap_shrink_tombstones_and_totality() {
     // Hole in the middle -> page_map_incomplete
     let map_with_hole = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Base,
             entry_id: "hole".to_string(),
             page_bytes: 4096,
@@ -1394,6 +1482,7 @@ fn test_pagemap_shrink_tombstones_and_totality() {
             seq: 0,
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         // Has index 0 and 2, but missing index 1!
         rows: vec![
@@ -1474,7 +1563,7 @@ fn test_pagemap_repack_cap_escalation() {
         map_objects: vec![dummy_tip.clone()],
         tip_ref: dummy_tip,
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Base,
             entry_id: "escalation".to_string(),
             page_bytes: 4096,
@@ -1482,6 +1571,7 @@ fn test_pagemap_repack_cap_escalation() {
             seq: 0,
             prev: None,
             chunks: Vec::new(),
+            slabs: Vec::new(),
         },
         rows,
     };

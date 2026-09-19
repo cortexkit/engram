@@ -37,6 +37,8 @@ pub struct PageMapHeader {
     pub seq: u32,
     pub prev: Option<ObjRef>,
     pub chunks: Vec<ObjRef>,
+    /// Full references for the slab object ids used by this map's binary rows.
+    pub slabs: Vec<SlabRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -64,7 +66,7 @@ impl SlabRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageMapRow {
     pub page_index: u32,
     pub page_digest: [u8; 32],
@@ -72,27 +74,236 @@ pub struct PageMapRow {
     pub offset: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub const PAGE_MAP_FORMAT_VERSION: u16 = 2;
+pub const PAGE_MAP_ROW_BYTES: usize = PageMapRowWire::WIDTH;
+const PAGE_MAP_HEADER_LEN_BYTES: usize = 4;
+
+struct PageMapRowWire;
+
+impl PageMapRowWire {
+    // Fixed row layout, with little-endian integers:
+    //  0..4  page index (u32)
+    //  4..36 page digest ([u8; 32])
+    // 36..52 slab object id ([u8; 16])
+    // 52..56 page offset within the slab (u32; u32::MAX means tombstone)
+    // The encoder and decoder both use these offsets so the wire layout has one
+    // authoritative spelling.
+    const PAGE_INDEX: usize = 0;
+    const PAGE_DIGEST: usize = 4;
+    const SLAB_OBJECT_ID: usize = 36;
+    const OFFSET: usize = 52;
+    const WIDTH: usize = 56;
+    const TOMBSTONE_OFFSET: u32 = u32::MAX;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageMap {
     pub header: PageMapHeader,
     pub rows: Vec<PageMapRow>,
 }
 
+fn slab_refs_by_id(slabs: &[SlabRef]) -> Result<HashMap<[u8; 16], &SlabRef>, PageMapError> {
+    let mut refs = HashMap::with_capacity(slabs.len());
+    for slab in slabs {
+        if let Some(existing) = refs.insert(slab.object_id, slab) {
+            if existing != slab {
+                return Err(PageMapError::ChainBroken(format!(
+                    "conflicting slab references for {}",
+                    hex(&slab.object_id)
+                )));
+            }
+        }
+    }
+    Ok(refs)
+}
+
+fn collect_page_map_slab_refs(rows: &[PageMapRow]) -> Result<Vec<SlabRef>, PageMapError> {
+    let mut refs = BTreeMap::new();
+    for row in rows {
+        let Some(slab) = &row.slab else {
+            continue;
+        };
+        if let Some(existing) = refs.insert(slab.object_id, slab.clone()) {
+            if existing != *slab {
+                return Err(PageMapError::ChainBroken(format!(
+                    "conflicting slab references for {}",
+                    hex(&slab.object_id)
+                )));
+            }
+        }
+    }
+    Ok(refs.into_values().collect())
+}
+
+fn encode_page_map_rows(rows: &[PageMapRow], slabs: &[SlabRef]) -> Result<Vec<u8>, PageMapError> {
+    let refs = slab_refs_by_id(slabs)?;
+    let encoded_len = rows
+        .len()
+        .checked_mul(PageMapRowWire::WIDTH)
+        .ok_or_else(|| PageMapError::InternalSizeBound("row byte length overflow".into()))?;
+    let mut encoded = vec![0; encoded_len];
+    for (row, wire) in rows
+        .iter()
+        .zip(encoded.chunks_exact_mut(PageMapRowWire::WIDTH))
+    {
+        wire[PageMapRowWire::PAGE_INDEX..PageMapRowWire::PAGE_DIGEST]
+            .copy_from_slice(&row.page_index.to_le_bytes());
+        wire[PageMapRowWire::PAGE_DIGEST..PageMapRowWire::SLAB_OBJECT_ID]
+            .copy_from_slice(&row.page_digest);
+        let offset = match &row.slab {
+            Some(slab) => {
+                let Some(header_slab) = refs.get(&slab.object_id) else {
+                    return Err(PageMapError::ChainBroken(format!(
+                        "row {} names slab {} absent from the map header",
+                        row.page_index,
+                        hex(&slab.object_id)
+                    )));
+                };
+                if **header_slab != *slab {
+                    return Err(PageMapError::ChainBroken(format!(
+                        "row {} disagrees with the map header for slab {}",
+                        row.page_index,
+                        hex(&slab.object_id)
+                    )));
+                }
+                wire[PageMapRowWire::SLAB_OBJECT_ID..PageMapRowWire::OFFSET]
+                    .copy_from_slice(&slab.object_id);
+                u32::from(row.offset)
+            }
+            None => PageMapRowWire::TOMBSTONE_OFFSET,
+        };
+        wire[PageMapRowWire::OFFSET..PageMapRowWire::WIDTH].copy_from_slice(&offset.to_le_bytes());
+    }
+    Ok(encoded)
+}
+
+fn decode_page_map_rows(bytes: &[u8], slabs: &[SlabRef]) -> Result<Vec<PageMapRow>, PageMapError> {
+    if !bytes.len().is_multiple_of(PageMapRowWire::WIDTH) {
+        return Err(PageMapError::ChainBroken(format!(
+            "binary row bytes {} are not a multiple of {}",
+            bytes.len(),
+            PageMapRowWire::WIDTH
+        )));
+    }
+    let refs = slab_refs_by_id(slabs)?;
+    let mut rows = Vec::with_capacity(bytes.len() / PageMapRowWire::WIDTH);
+    for wire in bytes.chunks_exact(PageMapRowWire::WIDTH) {
+        let page_index = u32::from_le_bytes(
+            wire[PageMapRowWire::PAGE_INDEX..PageMapRowWire::PAGE_DIGEST]
+                .try_into()
+                .expect("page-index width is fixed"),
+        );
+        let page_digest = wire[PageMapRowWire::PAGE_DIGEST..PageMapRowWire::SLAB_OBJECT_ID]
+            .try_into()
+            .expect("page-digest width is fixed");
+        let object_id: [u8; 16] = wire[PageMapRowWire::SLAB_OBJECT_ID..PageMapRowWire::OFFSET]
+            .try_into()
+            .expect("slab-id width is fixed");
+        let offset = u32::from_le_bytes(
+            wire[PageMapRowWire::OFFSET..PageMapRowWire::WIDTH]
+                .try_into()
+                .expect("offset width is fixed"),
+        );
+        let (slab, offset) = if offset == PageMapRowWire::TOMBSTONE_OFFSET {
+            if object_id != [0; 16] {
+                return Err(PageMapError::ChainBroken(format!(
+                    "tombstone row {page_index} has a nonzero slab object id"
+                )));
+            }
+            (None, 0)
+        } else {
+            let slab = refs.get(&object_id).ok_or_else(|| {
+                PageMapError::ChainBroken(format!(
+                    "row {page_index} names slab {} absent from the map header",
+                    hex(&object_id)
+                ))
+            })?;
+            let offset = u16::try_from(offset).map_err(|_| {
+                PageMapError::ChainBroken(format!(
+                    "row {page_index} slab offset {offset} exceeds u16"
+                ))
+            })?;
+            (Some((*slab).clone()), offset)
+        };
+        rows.push(PageMapRow {
+            page_index,
+            page_digest,
+            slab,
+            offset,
+        });
+    }
+    Ok(rows)
+}
+
 impl PageMap {
+    /// Encodes a length-prefixed JSON header followed by fixed-width binary rows.
+    /// JSON is retained for the one-per-map header because its readability is
+    /// useful and its cost is amortized across all rows.
     pub fn encode(&self) -> Result<Vec<u8>, PageMapError> {
-        serde_json::to_vec(self)
-            .map_err(|e| PageMapError::ChainBroken(format!("encode pagemap: {e}")))
+        let mut wire_header = self.header.clone();
+        if wire_header.slabs.is_empty() && self.rows.iter().any(|row| row.slab.is_some()) {
+            wire_header.slabs = collect_page_map_slab_refs(&self.rows)?;
+        }
+        let rows = encode_page_map_rows(&self.rows, &wire_header.slabs)?;
+        let header = serde_json::to_vec(&wire_header)
+            .map_err(|e| PageMapError::ChainBroken(format!("encode pagemap header: {e}")))?;
+        let header_len = u32::try_from(header.len())
+            .map_err(|_| PageMapError::InternalSizeBound("header exceeds u32".into()))?;
+        let mut encoded = Vec::with_capacity(PAGE_MAP_HEADER_LEN_BYTES + header.len() + rows.len());
+        encoded.extend_from_slice(&header_len.to_le_bytes());
+        encoded.extend_from_slice(&header);
+        encoded.extend_from_slice(&rows);
+        Ok(encoded)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, PageMapError> {
-        let map: Self = serde_json::from_slice(bytes)
-            .map_err(|e| PageMapError::ChainBroken(format!("decode pagemap: {e}")))?;
-        if map.header.format_version != 1 {
+        // Version 1 was all JSON. It was never published, but recognize its
+        // header so an old map is refused by version rather than mis-parsed.
+        if bytes.first() == Some(&b'{') {
+            #[derive(serde::Deserialize)]
+            struct LegacyMapVersion {
+                header: LegacyHeaderVersion,
+            }
+            #[derive(serde::Deserialize)]
+            struct LegacyHeaderVersion {
+                format_version: u16,
+            }
+            let legacy: LegacyMapVersion = serde_json::from_slice(bytes).map_err(|e| {
+                PageMapError::ChainBroken(format!("decode legacy pagemap header: {e}"))
+            })?;
             return Err(PageMapError::UnsupportedFormatVersion(
-                map.header.format_version,
+                legacy.header.format_version,
             ));
         }
-        Ok(map)
+        if bytes.len() < PAGE_MAP_HEADER_LEN_BYTES {
+            return Err(PageMapError::ChainBroken(
+                "decode pagemap: missing header length".into(),
+            ));
+        }
+        let header_len = u32::from_le_bytes(
+            bytes[..PAGE_MAP_HEADER_LEN_BYTES]
+                .try_into()
+                .expect("header-length width is fixed"),
+        ) as usize;
+        let header_end = PAGE_MAP_HEADER_LEN_BYTES
+            .checked_add(header_len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| {
+                PageMapError::ChainBroken(format!(
+                    "decode pagemap: header length {header_len} exceeds object length {}",
+                    bytes.len()
+                ))
+            })?;
+        let header: PageMapHeader =
+            serde_json::from_slice(&bytes[PAGE_MAP_HEADER_LEN_BYTES..header_end])
+                .map_err(|e| PageMapError::ChainBroken(format!("decode pagemap header: {e}")))?;
+        if header.format_version != PAGE_MAP_FORMAT_VERSION {
+            return Err(PageMapError::UnsupportedFormatVersion(
+                header.format_version,
+            ));
+        }
+        let rows = decode_page_map_rows(&bytes[header_end..], &header.slabs)?;
+        Ok(Self { header, rows })
     }
 }
 
@@ -104,51 +315,32 @@ pub(crate) fn page_map_plaintext_budget() -> usize {
         as usize
 }
 
-// Count serialized bytes without allocating the full JSON document. Row chunks
-// are sealed as soon as they fill, rather than retaining every encoded chunk.
+// Fixed-width rows make chunk capacity exact. Chunks contain only whole rows;
+// the root's JSON header owns the slab-reference dictionary used to decode them.
 fn split_page_map(
     mut map: PageMap,
     mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
 ) -> Result<PageMap, DbCaptureError> {
-    struct Counter(usize);
-    impl Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let budget = page_map_plaintext_budget();
-    let mut count = Counter(0);
-    serde_json::to_writer(&mut count, &map)
-        .map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?;
-    if count.0 <= budget {
+    let header_len = serde_json::to_vec(&map.header)
+        .map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?
+        .len();
+    let inline_row_budget = budget.saturating_sub(PAGE_MAP_HEADER_LEN_BYTES + header_len);
+    if map.rows.len() <= inline_row_budget / PageMapRowWire::WIDTH {
         return Ok(map);
     }
-    let mut chunk = Vec::with_capacity(budget);
-    chunk.push(b'[');
-    for row in std::mem::take(&mut map.rows) {
-        let encoded =
-            serde_json::to_vec(&row).map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?;
-        if encoded.len() + 2 > budget {
-            return Err(PageMapError::InternalSizeBound("row exceeds chunk budget".into()).into());
-        }
-        if chunk.len() + usize::from(chunk.len() > 1) + encoded.len() + 1 > budget {
-            chunk.push(b']');
-            map.header.chunks.push(seal(&chunk)?);
-            chunk.clear();
-            chunk.push(b'[');
-        }
-        if chunk.len() > 1 {
-            chunk.push(b',');
-        }
-        chunk.extend(encoded);
+
+    let rows_per_chunk = budget / PageMapRowWire::WIDTH;
+    if rows_per_chunk == 0 {
+        return Err(PageMapError::InternalSizeBound("row exceeds chunk budget".into()).into());
     }
-    if chunk.len() > 1 {
-        chunk.push(b']');
-        map.header.chunks.push(seal(&chunk)?);
+    for rows in map.rows.chunks(rows_per_chunk) {
+        let encoded = encode_page_map_rows(rows, &map.header.slabs)?;
+        map.header.chunks.push(seal(&encoded)?);
+    }
+    map.rows.clear();
+    if map.encode()?.len() > budget {
+        return Err(PageMapError::InternalSizeBound("chunked root exceeds budget".into()).into());
     }
     Ok(map)
 }
@@ -183,8 +375,6 @@ fn project_page_map_closure(
     page_bytes: u32,
     head: Option<&MaterializedPageMap>,
 ) -> Result<(), DbCaptureError> {
-    // JSON numbers have variable widths. Maximal field values bound every row,
-    // including tombstones, without reading or hashing database pages.
     let slab = SlabRef {
         object_id: [255; 16],
         digest: [255; 32],
@@ -194,18 +384,11 @@ fn project_page_map_closure(
         wire_len: u64::MAX,
         wire_b3: [255; 32],
     };
-    let row = PageMapRow {
-        page_index: u32::MAX,
-        page_digest: [255; 32],
-        slab: Some(slab.clone()),
-        offset: u16::MAX,
-    };
-    let row_bytes = serde_json::to_vec(&row).expect("row serializes").len() + 1;
     let budget = page_map_plaintext_budget();
     let retained_head = head;
     let head = head.filter(|h| h.header.seq < 30 && h.header.page_bytes == page_bytes);
     let rows = pages.max(head.map_or(0, |h| h.header.page_count as u64));
-    let chunks = rows.div_ceil(((budget - 2) / row_bytes) as u64);
+    let chunks = rows.div_ceil((budget / PageMapRowWire::WIDTH) as u64);
     let retained_maps = head.map_or(0, |h| h.map_object_count);
     let retained_slabs = retained_head.map_or(0, |h| {
         h.rows
@@ -222,9 +405,12 @@ fn project_page_map_closure(
         slabs + retained_slabs + retained_maps + 1 + chunks,
     )]);
     check_page_map_closure(&counts)?;
+    // The generation-closure check bounds the number of slabs that can remain
+    // live. Build a maximum-size JSON SlabRef dictionary only after it passes.
+    let projected_slabs = vec![slab.clone(); (slabs + retained_slabs) as usize];
     let root = PageMap {
         header: PageMapHeader {
-            format_version: 1,
+            format_version: PAGE_MAP_FORMAT_VERSION,
             kind: PageMapKind::Patch,
             entry_id: entry_id.into(),
             page_bytes,
@@ -232,6 +418,7 @@ fn project_page_map_closure(
             seq: 30,
             prev: Some(slab.to_obj_ref()),
             chunks: vec![slab.to_obj_ref(); chunks as usize],
+            slabs: projected_slabs,
         },
         rows: Vec::new(),
     };
@@ -526,7 +713,7 @@ pub fn materialize_page_map(
         }
 
         let latest = chain.last().unwrap();
-        if latest.header.format_version != 1 {
+        if latest.header.format_version != PAGE_MAP_FORMAT_VERSION {
             return Err(PageMapError::UnsupportedFormatVersion(
                 latest.header.format_version,
             ));
@@ -584,9 +771,7 @@ pub fn materialize_page_map(
             for chunk_ref in &map.header.chunks {
                 map_objects.insert(chunk_ref.object_id, chunk_ref.clone());
                 let chunk_bytes = fetch_map(chunk_ref)?;
-                let partial: Vec<PageMapRow> = serde_json::from_slice(&chunk_bytes)
-                    .map_err(|e| PageMapError::ChainBroken(format!("chunk decode: {e}")))?;
-                chunk_rows.extend(partial);
+                chunk_rows.extend(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?);
             }
             chunk_rows
         } else {
@@ -1269,9 +1454,10 @@ impl Staging<'_> {
                 )
             };
 
+            let map_slabs = collect_page_map_slab_refs(&rows_to_emit)?;
             let map = PageMap {
                 header: PageMapHeader {
-                    format_version: 1,
+                    format_version: PAGE_MAP_FORMAT_VERSION,
                     kind,
                     entry_id: entry_id.to_string(),
                     page_bytes: page_size as u32,
@@ -1279,6 +1465,7 @@ impl Staging<'_> {
                     seq,
                     prev,
                     chunks: Vec::new(),
+                    slabs: map_slabs,
                 },
                 rows: rows_to_emit,
             };
@@ -1756,7 +1943,8 @@ mod tests {
     fn page_db_publication_type_truth() {
         let tmp = tempdir("publication-types");
         let db = tmp.join("live.db");
-        let _conn = make_chunking_db(&db, 30_000);
+        // Keep the fixture above 5 MiB after fixed-width rows replaced JSON.
+        let _conn = make_chunking_db(&db, 100_000);
         let st = staging(&[0x61; 32], &tmp.join("stage"));
         let mut ids = seq_ids();
         let capture = st.capture_page_db("db", &db, &mut ids, None).unwrap();
@@ -1902,7 +2090,7 @@ mod tests {
         let fetch = |obj: &ObjRef| fetch_staged_map(&st, obj);
         let root = PageMap::decode(&fetch(&capture.map_tip).unwrap()).unwrap();
         assert!(root.rows.is_empty());
-        assert!(root.header.chunks.len() >= 2);
+        assert_eq!(root.header.chunks.len(), 2);
         let closure: HashSet<_> = capture
             .items
             .iter()
@@ -1928,9 +2116,10 @@ mod tests {
             );
         }
         let encoded_bytes: usize = root.header.chunks.iter().map(|c| c.raw_len as usize).sum();
+        assert_eq!(encoded_bytes, head.rows.len() * PAGE_MAP_ROW_BYTES);
         assert!(encoded_bytes > 16 * 1024 * 1024);
         eprintln!(
-            "chunked fixture: {} pages, {} JSON row bytes, {} chunks",
+            "chunked fixture: {} pages, {} binary row bytes, {} chunks",
             head.rows.len(),
             encoded_bytes,
             root.header.chunks.len()
@@ -1969,30 +2158,13 @@ mod tests {
     fn chunked_map_closure_refuses_before_staging() {
         let tmp = tempdir("chunked-planning");
         let db = tmp.join("live.db");
-        let conn = make_chunking_db(&db, 60_000);
+        let conn = make_chunking_db(&db, 300_000);
         let pages: u64 = conn
             .query_row("PRAGMA page_count", [], |r| r.get(0))
             .unwrap();
-        let smallest_row = PageMapRow {
-            page_index: 0,
-            page_digest: [0; 32],
-            offset: 0,
-            slab: Some(SlabRef {
-                object_id: [0; 16],
-                digest: [0; 32],
-                encoding_id: 0,
-                key_epoch: 0,
-                raw_len: 0,
-                wire_len: 0,
-                wire_b3: [0; 32],
-            }),
-        };
-        // Even the shortest possible live JSON rows cannot fit this fixture
-        // in one map, independently of the planner's worst-case estimate.
-        assert!(
-            pages * serde_json::to_vec(&smallest_row).unwrap().len() as u64
-                > page_map_plaintext_budget() as u64
-        );
+        // The fixed-width rows alone exceed this fixture's single-map capacity,
+        // so this assertion does not depend on the projected map count.
+        assert!(pages * PAGE_MAP_ROW_BYTES as u64 > page_map_plaintext_budget() as u64);
         let st = staging(&[0x64; 32], &tmp.join("stage"));
         let limit = pages.div_ceil(slab_pages_for(512) as u64) + 1;
         PAGE_MAP_TEST_CLOSURE_LIMIT.with(|l| l.set(limit));
@@ -2020,12 +2192,12 @@ mod tests {
             slab: Some(slab.clone()),
             offset: 0,
         };
-        let chunk = st
-            .seal_pagemap(&serde_json::to_vec(&vec![row]).unwrap(), &mut ids)
-            .unwrap();
+        let chunk_bytes =
+            encode_page_map_rows(std::slice::from_ref(&row), std::slice::from_ref(&slab)).unwrap();
+        let chunk = st.seal_pagemap(&chunk_bytes, &mut ids).unwrap();
         let mut root = PageMap {
             header: PageMapHeader {
-                format_version: 1,
+                format_version: PAGE_MAP_FORMAT_VERSION,
                 kind: PageMapKind::Base,
                 entry_id: "db".into(),
                 page_bytes: 512,
@@ -2033,6 +2205,7 @@ mod tests {
                 seq: 0,
                 prev: None,
                 chunks: vec![chunk.clone()],
+                slabs: vec![slab.clone()],
             },
             rows: vec![],
         };
