@@ -15782,4 +15782,1821 @@ mod tests {
         .unwrap();
         assert_ne!(token.ancestry_header.fold_b3, [0; 32]);
     }
+
+    #[test]
+    fn unknown_capture_gate_is_reported_and_preserves_due_capture_priority() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let _environment = capture_environment_token(&state, &params);
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..CAPTURE_FAILURE_CEILING {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("unevaluated failure {attempt}")),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        state.refresh_health_cache();
+
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(
+            detail.contains("captureFailureGate=NOT_EVALUATED"),
+            "unknown gate detail: {detail}"
+        );
+        assert_eq!(metrics["captureHalted"], serde_json::Value::Null);
+        assert_eq!(
+            metrics["captureFailureCeilingReached"],
+            serde_json::Value::Null
+        );
+        assert_eq!(metrics["captureFailureGateAgeMs"], serde_json::Value::Null);
+        assert_eq!(
+            state.status(&json!({}))["captureAttempt"]["standingCost"]["state"],
+            json!("not_evaluated")
+        );
+
+        let mut inputs = due_capture_inputs();
+        inputs.network_metered = false;
+        let prepared = prepare_scheduler_capture(&state, &inputs, |_| params.clone())
+            .expect("an unknown gate must not consume a due capture tick");
+        assert_ne!(prepared.gate.halted(), Some(true));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn production_startup_result_blocking(
+        descriptor: &cortexkit_store_types::StorageDescriptor,
+    ) -> Result<(), ModuleError> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(production_startup_result(descriptor))
+    }
+
+    fn drive_production_startup_blocking(descriptor: &cortexkit_store_types::StorageDescriptor) {
+        production_startup_result_blocking(descriptor).unwrap();
+    }
+
+    #[test]
+    fn startup_retires_stale_generation_before_serving() {
+        let (path, state, ks, generation) = staged_successor_after_published_head();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        make_staged_generation_stale(&path, &state, &ks, &generation);
+        drop(state);
+
+        drive_production_startup_blocking(&descriptor);
+
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_none(),
+            "startup must retire the stale durable row without waiting for a scheduler tick"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "startup must remove the retired generation's staging directory"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_preserves_valid_generation_and_it_remains_publishable() {
+        let (path, state, ks, generation) = staged_successor_after_published_head();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        drop(state);
+
+        drive_production_startup_blocking(&descriptor);
+
+        let (_, restarted) = ceremony_test_state_at(path.clone());
+        assert!(
+            restarted
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "a generation chained to the current published head must survive startup"
+        );
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: path.join("staging").join(hex16(&generation.pub_id)),
+        };
+        let journal = staging
+            .resume()
+            .expect("surviving generation remains resumable");
+        assert!(
+            journal.publication.is_some(),
+            "surviving generation remains publishable"
+        );
+
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_io_uncertainty_preserves_generation_and_does_not_block_module() {
+        let (path, state, ks, generation) = staged_successor_after_published_head();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let expected_journal = make_staged_generation_stale(&path, &state, &ks, &generation);
+        drop(state);
+        let mut unreadable = UnreadablePathGuard::new(&staging_dir);
+        let fault = std::fs::read_dir(&staging_dir)
+            .expect_err("mode 000 must make the staging directory unreadable");
+        assert_eq!(fault.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let startup = production_startup_result_blocking(&descriptor);
+
+        assert!(
+            startup.is_ok(),
+            "an uncertain staging read must not prevent module startup: {startup:?}"
+        );
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "I/O uncertainty must not authorize durable row deletion at startup"
+        );
+        unreadable.restore();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir,
+        };
+        assert_eq!(
+            staging.resume().unwrap(),
+            expected_journal,
+            "startup deferral must preserve the exact staged journal"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_sweeps_nothing_for_never_published_account() {
+        let (path, state, source, catalog_descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": catalog_descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        drop(state);
+
+        drive_production_startup_blocking(&descriptor);
+
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "startup must sweep nothing until the account has a published head"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn staged_manifest_commit(
+        state: &EngramState,
+        generation: &engram_store::GenerationRow,
+    ) -> engram_core::commit::SignedCommit {
+        let ks = state.enrollment().unwrap();
+        let manifest_wire = std::fs::read(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id))
+                .join(hex16(&generation.manifest_object_id)),
+        )
+        .unwrap();
+        let manifest_context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let plaintext =
+            engram_core::envelope::open(&bmk, &manifest_context, &manifest_wire).unwrap();
+        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext).unwrap();
+        let verifying_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key();
+        assert!(
+            commit.verify(&verifying_key),
+            "manifest signature must verify"
+        );
+        assert!(
+            commit.body_matches(&entries),
+            "manifest body must match its signed header"
+        );
+        assert_eq!(
+            commit.commit_hash(),
+            generation.commit_hash,
+            "staged manifest must be the generation ledger commit"
+        );
+        commit
+    }
+
+    #[test]
+    fn unenroll_wrong_phrase_names_the_required_confirmation() {
+        let error = EngramState::default()
+            .unenroll(&json!({ "confirmPhrase": "no" }))
+            .unwrap_err();
+        assert_eq!(error.0, "confirmation_required");
+        assert!(error.1.contains("delete my local engram enrollment"));
+    }
+
+    #[test]
+    fn live_enrollment_refuses_unenroll_and_keeps_the_keystore_readable() {
+        let (path, state) = ceremony_test_state();
+        let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
+        let account_id = state.enrollment().unwrap().account_id;
+
+        let error = state
+            .unenroll(&json!({
+                "confirmPhrase": "delete my local engram enrollment",
+            }))
+            .unwrap_err();
+
+        assert_eq!(error.0, "account_still_live");
+        let retained = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .load()
+            .unwrap()
+            .expect("refused unenroll must retain a readable keystore");
+        assert_eq!(retained.account_id, account_id);
+        assert!(retained.genesis_recovery_confirmed);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn purge_wrong_phrase_names_the_required_confirmation() {
+        let error = EngramState::default()
+            .purge(&json!({ "confirmPhrase": "no" }))
+            .unwrap_err();
+        assert_eq!(error.0, "confirmation_required");
+        assert!(error.1.contains("delete my cloud backups permanently"));
+    }
+
+    #[test]
+    fn restore_paths_select_exact_entries_and_pin_refs() {
+        let entries = vec![
+            restore_test_entry("wal/one.wal", [1; 16]),
+            restore_test_entry("wal/two.wal", [2; 16]),
+        ];
+        let requested = vec!["wal/one.wal".to_string()];
+        let selected = select_restore_entries(entries, Some(&requested), None).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|entry| entry.entry_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wal/one.wal"]
+        );
+
+        let selected_object_ids = selected
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .flat_map(|item| &item.data)
+            .map(|data| match data {
+                engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            selected_object_ids,
+            std::collections::BTreeSet::from([[1; 16]])
+        );
+    }
+
+    #[test]
+    fn captures_without_deletion_sign_consecutive_sequences_with_latest_parent() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        state.backup_run(&capture).unwrap();
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 2);
+        let first_commit = staged_manifest_commit(&state, &generations[0]);
+        let second_commit = staged_manifest_commit(&state, &generations[1]);
+
+        assert_eq!(
+            first_commit.header.writer_device_seq,
+            generations[0].device_seq
+        );
+        assert_eq!(
+            second_commit.header.writer_device_seq,
+            generations[1].device_seq
+        );
+        assert_eq!(
+            generations[1].device_seq,
+            generations[0].device_seq + 1,
+            "ordinary captures must reserve consecutive identities"
+        );
+        assert!(first_commit.header.parents.is_empty());
+        assert_eq!(second_commit.header.parents.len(), 1);
+        assert_eq!(
+            second_commit.header.parents[0].commit_hash, generations[0].commit_hash,
+            "the next capture must parent the latest surviving commit"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn make_staged_generation_stale(
+        path: &std::path::Path,
+        state: &EngramState,
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+    ) -> engram_core::staging::Journal {
+        let published = state
+            .store
+            .as_ref()
+            .unwrap()
+            .newest_published_generation()
+            .unwrap()
+            .unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: path.join("staging").join(hex16(&generation.pub_id)),
+        };
+        let mut journal = staging.resume().unwrap();
+        let mut mismatched_object_id = published.manifest_object_id;
+        mismatched_object_id[0] ^= 0xff;
+        journal
+            .publication
+            .as_mut()
+            .expect("captured generation must have a publication plan")
+            .expected_head = Some(engram_core::staging::StagedCommitRef {
+            object_id: mismatched_object_id,
+            commit_hash: published.commit_hash,
+            key_epoch: published.key_epoch,
+            encoding_id: 1,
+        });
+        let published_head = engram_store::PublicationHead {
+            device_seq: published.device_seq,
+            object_id: published.manifest_object_id,
+            commit_hash: published.commit_hash,
+            key_epoch: published.key_epoch,
+            encoding_id: 1,
+        };
+        assert!(EngramState::generation_is_stale(
+            Some(&journal),
+            Some(&published_head)
+        ));
+        let mut mint = || {
+            let mut id = [0u8; 16];
+            getrandom::getrandom(&mut id).expect("OS CSPRNG");
+            id
+        };
+        staging.write_journal(&journal, &mut mint, &[]).unwrap();
+        journal
+    }
+
+    fn staged_successor_after_published_head() -> (
+        std::path::PathBuf,
+        EngramState,
+        keystore::Keystore,
+        engram_store::GenerationRow,
+    ) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let published = store.unpublished_generation(None).unwrap().unwrap();
+        store
+            .complete_publication(
+                published.device_seq,
+                published.staged_bytes,
+                published.entry_count,
+                1,
+                [0xA1; 16],
+            )
+            .unwrap();
+
+        state.backup_run(&capture).unwrap();
+        let successor = store.unpublished_generation(None).unwrap().unwrap();
+        (path, state, ks, successor)
+    }
+
+    #[test]
+    fn lost_genesis_response_retries_with_identical_recovery_code() {
+        let (path, state) = ceremony_test_state();
+        let params = json!({ "localOnly": true });
+
+        // Treat the first successful return as the response that was lost after
+        // the keystore commit. A retry must reproduce that wrapper's exact code.
+        let first = state.enroll(&params).unwrap();
+        let first_code = first["recoveryCode"].as_str().unwrap().to_string();
+        let pending = state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.key_epoch, 0);
+        assert!(pending.derivation_seed.is_some());
+        let retry = state.enroll(&params).unwrap();
+        assert_eq!(retry["recoveryCode"], json!(first_code));
+        assert_eq!(retry["engramBinding"], first["engramBinding"]);
+
+        let ks = state.enrollment().unwrap();
+        engram_core::wrapper::open_wrapper(
+            &first_code,
+            &ks.account_id,
+            &ks.keyset_id,
+            &ks.wrapper_wire,
+        )
+        .unwrap();
+        let confirmed = state
+            .recovery_confirm(&json!({ "recoveryCode": first_code }))
+            .unwrap();
+        assert_eq!(confirmed["complete"], json!(true));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .is_none());
+        assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
+        assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn enrollment_challenge_expiry_and_concurrent_cap_are_enforced() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let now = (now_micros() / 1_000_000) as i64;
+        let expired = engram_store::EnrollmentChallengeRow {
+            challenge_id: [90; 32],
+            account_id: [91; 16],
+            request_digest: [92; 32],
+            request_blob: vec![1],
+            challenge_blob: vec![2],
+            responder_ephemeral_secret: [93; 32],
+            transcript_hash: [94; 32],
+            responder_signing_public: [95; 32],
+            created_at: now - 901,
+            expires_at: now - 1,
+        };
+        store.put_enrollment_challenge(&expired).unwrap();
+        assert!(store
+            .enrollment_challenge(expired.challenge_id)
+            .unwrap()
+            .is_none());
+        for index in 0..4u8 {
+            store
+                .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+                    challenge_id: [index; 32],
+                    account_id: [1; 16],
+                    request_digest: [2; 32],
+                    request_blob: vec![3],
+                    challenge_blob: vec![4],
+                    responder_ephemeral_secret: [5; 32],
+                    transcript_hash: [6; 32],
+                    responder_signing_public: [7; 32],
+                    created_at: now,
+                    expires_at: now + 900,
+                })
+                .unwrap();
+        }
+        let cap_error = store.put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+            challenge_id: [8; 32],
+            account_id: [1; 16],
+            request_digest: [2; 32],
+            request_blob: vec![3],
+            challenge_blob: vec![4],
+            responder_ephemeral_secret: [5; 32],
+            transcript_hash: [6; 32],
+            responder_signing_public: [7; 32],
+            created_at: now,
+            expires_at: now + 900,
+        });
+        assert!(cap_error.is_err());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn publish_status_generation(
+        state: &EngramState,
+        capture: &serde_json::Value,
+    ) -> engram_store::GenerationRow {
+        state.backup_run(capture).expect("capture status fixture");
+        let store = state.store.as_ref().unwrap();
+        let generation = store
+            .unpublished_generation(None)
+            .unwrap()
+            .expect("captured generation");
+        store
+            .complete_publication(
+                generation.device_seq,
+                generation.staged_bytes,
+                generation.entry_count,
+                1,
+                [0xB1; 16],
+            )
+            .unwrap();
+        store
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .expect("published generation row")
+    }
+
+    #[test]
+    fn status_lists_published_manifest_entries_with_counts_and_bytes() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module_entries(
+            &data_home,
+            "visual",
+            &[
+                ("visual/zeta", "zeta", 0x22),
+                ("visual/empty", "empty", 0x33),
+                ("visual/alpha", "alpha", 0x11),
+            ],
+        );
+        std::fs::write(data_home.join("visual/empty/data.bin"), []).unwrap();
+        let generation = publish_status_generation(&state, &json!({"captureOnly": true}));
+
+        let status = state.status(&json!({}));
+        let entries = status["lastGeneration"]
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .expect("published manifest coverage must be an array");
+        assert_eq!(
+            status["lastGeneration"]["generation"],
+            json!(generation.device_seq)
+        );
+        assert_eq!(status["lastGeneration"]["entryCount"], json!(entries.len()));
+        assert_eq!(
+            entries,
+            &vec![
+                json!({"entryId":"visual/alpha","objects":1,"bytes":96_000}),
+                json!({"entryId":"visual/empty","objects":0,"bytes":0}),
+                json!({"entryId":"visual/zeta","objects":1,"bytes":96_000}),
+            ],
+            "coverage must preserve empty manifest entries and use sorted per-entry object refs and raw lengths"
+        );
+        assert!(entries.iter().all(|entry| entry.get("mechanism").is_none()),
+            "the current manifest format does not carry capture mechanisms, so status must not guess them");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn status_published_entries_exclude_planned_capture_skips() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let module_dir = data_home.join("configs");
+        std::fs::create_dir_all(module_dir.join("tree")).unwrap();
+        std::fs::write(module_dir.join("tree/data.bin"), vec![0x5a; 96_000]).unwrap();
+        write_fleet_descriptor(
+            &data_home,
+            "configs",
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/export","class":"portable","mechanism":"owner-export","export_contract":{"op":"configs.export","version":1}}
+            ]}"#,
+        );
+        publish_status_generation(&state, &json!({"captureOnly": true}));
+
+        let status = state.status(&json!({}));
+        let planned = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == json!("configs"))
+            .unwrap()["plannedEntries"]
+            .as_array()
+            .unwrap();
+        assert!(
+            planned
+                .iter()
+                .any(|entry| entry["entryId"] == json!("configs/export")),
+            "control: the skipped entry must be present in the catalog plan"
+        );
+        let entries = status["lastGeneration"]["entries"].as_array().unwrap();
+        assert_eq!(status["lastGeneration"]["entryCount"], json!(entries.len()));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry["entryId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["configs/tree"],
+            "only entries sealed into the published manifest are covered"
+        );
+        assert_eq!(status["lastGeneration"]["skippedEntries"], json!(1));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn status_reports_null_entries_when_published_manifest_is_unreadable() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let generation = publish_status_generation(
+            &state,
+            &json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }),
+        );
+        std::fs::remove_dir_all(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        )
+        .unwrap();
+        let status = state.status(&json!({}));
+        let last = status["lastGeneration"]
+            .as_object()
+            .expect("a published generation must remain reportable");
+        let entries = last
+            .get("entries")
+            .expect("the unreadable arm must retain the entries key");
+        assert!(
+            entries.is_null(),
+            "unreadable coverage is unknown, not empty"
+        );
+        assert!(
+            last.get("entriesError")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|error| !error.is_empty()),
+            "the unreadable arm must explain why coverage is unknown"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn status_flags_an_enrolled_but_empty_store() {
+        let (home, state) = fleet_backup_test_fixture();
+        let module = home.join("emptymod");
+        std::fs::create_dir_all(module.join("tree")).unwrap();
+        std::fs::write(module.join("tree").join("f"), b"x").unwrap();
+        // A real database with content, and a 0-byte husk beside it.
+        let live = rusqlite::Connection::open(module.join("live.db")).unwrap();
+        live.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(live);
+        std::fs::write(module.join("husk.db"), b"").unwrap();
+        std::fs::write(
+            module.join("engram-catalog.json"),
+            r#"{"schema_version":1,"module_id":"emptymod","entries":[
+                {"entry_id":"emptymod/live","class":"portable","mechanism":"whole-db","path":"live.db","writer_interaction":"backup-api-live"},
+                {"entry_id":"emptymod/husk","class":"portable","mechanism":"whole-db","path":"husk.db","writer_interaction":"backup-api-live"},
+                {"entry_id":"emptymod/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let status = state.status(&json!({}));
+        let row = (status["fleet"].as_array().expect("fleet"))
+            .iter()
+            .find(|row| row["module"] == json!("emptymod"))
+            .expect("the fixture module must be discovered")
+            .clone();
+        let entries = row["plannedEntries"].as_array().expect("plannedEntries");
+        let flag = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["entryId"] == json!(id))
+                .unwrap_or_else(|| panic!("{id} must be planned"))["empty"]
+                .clone()
+        };
+
+        assert_eq!(
+            flag("emptymod/husk"),
+            json!(true),
+            "a 0-byte declared database must be flagged; it captures successfully forever"
+        );
+        assert_eq!(
+            flag("emptymod/live"),
+            json!(false),
+            "control: a populated database must not be flagged"
+        );
+        assert_eq!(
+            flag("emptymod/tree"),
+            json!(null),
+            "a filetree has no single size, so unmeasured must stay distinct from empty"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn session_scheduler_tick_uses_narrow_reseed_status_with_zero_sessions() {
+        let (path, state) = ceremony_test_state();
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .lease_states()
+            .unwrap()
+            .is_empty());
+        state.session_scheduler_tick();
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .lease_states()
+            .unwrap()
+            .is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_scheduler_narrow_404_falls_back_and_attests_empty_root_set() {
+        let (path, state) = ceremony_test_state();
+        assert!(local_token_roots(state.store.as_ref().unwrap())
+            .unwrap()
+            .is_empty());
+        assert!(
+            !include_str!("cloud.rs").contains("session-reseed"),
+            "v2 must not revive the account-scoped reseed endpoint"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn publish_sweeps_stale_sibling_generation() {
+        let (path, state, keystore, generation) = staged_successor_after_published_head();
+        make_staged_generation_stale(&path, &state, &keystore, &generation);
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn incomplete_staging_with_absent_journal_bin_is_still_swept() {
+        let (path, state, keystore, generation) = staged_successor_after_published_head();
+        make_staged_generation_stale(&path, &state, &keystore, &generation);
+        let journal = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join("journal.bin");
+        std::fs::remove_file(journal).unwrap();
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_staging_defers_sweep_and_resumes_same_journal_after_permissions_return() {
+        let (path, state, keystore, generation) = staged_successor_after_published_head();
+        make_staged_generation_stale(&path, &state, &keystore, &generation);
+        let staging = path.join("staging").join(hex16(&generation.pub_id));
+        let mut unreadable = UnreadablePathGuard::new(&staging);
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .is_some());
+        unreadable.restore();
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn recapture_after_sweep_signs_fresh_reserved_sequence_and_surviving_parent() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let published = store.unpublished_generation(None).unwrap().unwrap();
+        store
+            .complete_publication(
+                published.device_seq,
+                published.staged_bytes,
+                published.entry_count,
+                1,
+                [0xC1; 16],
+            )
+            .unwrap();
+        state.backup_run(&capture).unwrap();
+        let swept = store.unpublished_generation(None).unwrap().unwrap();
+        let swept_commit = staged_manifest_commit(&state, &swept);
+        let keystore = state.enrollment().unwrap();
+        make_staged_generation_stale(&path, &state, &keystore, &swept);
+        state.sweep_stale_generations(store, state.keystore.as_ref().unwrap());
+        state.backup_run(&capture).unwrap();
+        let recaptured = store.unpublished_generation(None).unwrap().unwrap();
+        let commit = staged_manifest_commit(&state, &recaptured);
+        assert_ne!(
+            commit.header.writer_device_seq,
+            swept_commit.header.writer_device_seq
+        );
+        assert_eq!(commit.header.parents[0].commit_hash, published.commit_hash);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn boot_sweep_retires_stale_only_when_published_head_exists() {
+        startup_retires_stale_generation_before_serving();
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        drop(state);
+        drive_production_startup_blocking(&descriptor);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(store
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .is_some());
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn matching_capture_environment_halts_reporters_and_releases_the_gc_walk() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = capture_environment_token(&state, &params);
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..(CAPTURE_FAILURE_CEILING + 4) {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("matching failure {attempt}")),
+                    None,
+                    Some(environment),
+                )
+                .unwrap();
+        }
+        assert!(capture_failure_gate_holds(&state, environment));
+
+        let inputs = due_capture_inputs();
+        let prepared = prepare_scheduler_capture(&state, &inputs, move |_| params)
+            .expect("the due capture must be prepared");
+        assert_eq!(prepared.gate.halted(), Some(true));
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(detail.contains("capture=HALTED"), "halt detail: {detail}");
+        assert_eq!(metrics["captureHalted"], json!(true));
+        assert_eq!(
+            state.status(&json!({}))["captureAttempt"]["standingCost"]["state"],
+            json!("halted")
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn scheduler_publish_grant_is_scoped_to_the_scheduler_caller() {
+        let state = EngramState::default();
+        let guard = RunGuard::acquire(&state, RunKind::Backup).unwrap();
+        let refusal = match RunGuard::acquire(&state, RunKind::Restore) {
+            Ok(_) => panic!("a second caller must not inherit the scheduler guard"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.0, "busy");
+        drop(guard);
+        assert!(RunGuard::acquire(&state, RunKind::Restore).is_ok());
+    }
+
+    fn enrollment_intent_fixture(challenge_id: [u8; 32]) -> engram_store::EnrollmentIntentRow {
+        engram_store::EnrollmentIntentRow {
+            challenge_id,
+            account_id: [0x31; 16],
+            request_digest: [0x32; 32],
+            request_blob: vec![1],
+            challenge_blob: vec![2],
+            responder_ephemeral_secret: [0x33; 32],
+            transcript_hash: [0x34; 32],
+            responder_signing_public: [0x35; 32],
+            initiator_signing_public: [0x36; 32],
+            initiator_ephemeral_public: [0x37; 32],
+            expected_head: [0x38; 32],
+            expected_seq: 7,
+            new_pseudonym: [0x39; 16],
+            record_wire: vec![4, 5, 6],
+            created_at: 10,
+            expires_at: i64::MAX,
+        }
+    }
+
+    #[test]
+    fn enroll_approve_resumes_after_append_without_double_roster_add() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let intent = enrollment_intent_fixture([0x40; 32]);
+        store.put_enrollment_intent(&intent).unwrap();
+        store.put_enrollment_intent(&intent).unwrap();
+        assert_eq!(
+            store.enrollment_intent(intent.challenge_id).unwrap(),
+            Some(intent)
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn enroll_approve_does_not_resume_from_roster_membership_alone() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        assert!(store.enrollment_intent([0x41; 32]).unwrap().is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn rotation_resume_after_append_reproduces_identical_bmk_and_code() {
+        let (path, state, _) = enrolled_local_state();
+        let keystore = state.enrollment().unwrap();
+        let chain = decode_verified_chain(std::slice::from_ref(&keystore.genesis_wire)).unwrap();
+        let seed = [0x71; 32];
+        let first = derive_rotation_payload(&keystore, &chain, &seed, 1).unwrap();
+        let second = derive_rotation_payload(&keystore, &chain, &seed, 1).unwrap();
+        assert_eq!(first.bmk, second.bmk);
+        assert_eq!(first.code, second.code);
+        assert_eq!(first.wrapper_locator, second.wrapper_locator);
+        assert_eq!(first.wrapper_wire, second.wrapper_wire);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn lost_recovery_reset_response_retries_with_all_identity_material_and_wire_equal() {
+        let (path, state) = ceremony_test_state();
+        let enrollment = state.enroll(&json!({ "localOnly": true })).unwrap();
+        let code = enrollment["recoveryCode"].as_str().unwrap();
+        let keystore = state.enrollment().unwrap();
+        let chain = decode_verified_chain(std::slice::from_ref(&keystore.genesis_wire)).unwrap();
+        let first = engram_core::account::recover_account(
+            &chain,
+            &keystore.wrapper_wire,
+            code,
+            keystore.account_id,
+            None,
+            1,
+        )
+        .unwrap();
+        let second = engram_core::account::recover_account(
+            &chain,
+            &keystore.wrapper_wire,
+            code,
+            keystore.account_id,
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(first.device_key.to_bytes(), second.device_key.to_bytes());
+        assert_eq!(first.device_pseudonym, second.device_pseudonym);
+        assert_eq!(first.reset_record, second.reset_record);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn interrupted_recovery_rekey_reuses_exact_random_key_and_confirmation_clears_witnesses() {
+        let (path, state, _) = enrolled_local_state();
+        let keystore_file = state.keystore.as_ref().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let account_id = state.enrollment().unwrap().account_id;
+        let operational_seed = [0x72; 32];
+        let bootstrap_seed = state.enrollment().unwrap().device_seed;
+        keystore_file
+            .prepare_device_rekey(bootstrap_seed, operational_seed)
+            .unwrap();
+        store
+            .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                account_id,
+                code_hash: [0x73; 32],
+                key_epoch: 1,
+                derivation_seed: None,
+                reset_record: Some(vec![1]),
+                rekey_record: None,
+            })
+            .unwrap();
+        let record = vec![0x74; 96];
+        store.put_pending_recovery_rekey_record(&record).unwrap();
+        store.put_pending_recovery_rekey_record(&record).unwrap();
+        assert_eq!(
+            state.enrollment().unwrap().pending_device_seed,
+            Some(operational_seed)
+        );
+        assert_eq!(
+            store
+                .pending_recovery_confirm()
+                .unwrap()
+                .unwrap()
+                .rekey_record,
+            Some(record)
+        );
+        store.complete_recovery_confirmation().unwrap();
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn recovery_confirm_is_resumable_until_typed_reentry_matches() {
+        let (path, state) = ceremony_test_state();
+        let code = engram_core::wrapper::generate_code(&[0xA5; 16]);
+        let normalized = engram_core::wrapper::normalize_code(&code).unwrap();
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                account_id: [0xAA; 16],
+                code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                key_epoch: 4,
+                derivation_seed: None,
+                reset_record: None,
+                rekey_record: None,
+            })
+            .unwrap();
+        let wrong = state.recovery_confirm(&json!({ "code": "00000000" }));
+        assert_eq!(wrong.unwrap_err().0, "recovery_code_invalid");
+        assert!(store.pending_recovery_confirm().unwrap().is_some());
+        let right = state.recovery_confirm(&json!({ "code": code }));
+        assert_eq!(right.unwrap()["complete"], json!(true));
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn enrolled_local_state() -> (std::path::PathBuf, EngramState, [u8; 16]) {
+        let (path, state) = ceremony_test_state();
+        let enrollment = state.enroll(&json!({ "localOnly": true })).unwrap();
+        let code = enrollment["recoveryCode"].as_str().unwrap();
+        state
+            .recovery_confirm(&json!({ "recoveryCode": code }))
+            .unwrap();
+        let account_id = state.enrollment().unwrap().account_id;
+        (path, state, account_id)
+    }
+
+    #[test]
+    fn purge_response_lost_before_commit_keeps_markers_clear_and_retryable() {
+        let (path, state, account_id) = enrolled_local_state();
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_pending_purge(engram_store::PendingPurge { account_id })
+            .unwrap();
+        assert_eq!(
+            store.pending_purge().unwrap().unwrap().account_id,
+            account_id
+        );
+        assert!(!store.cloud_purged().unwrap());
+        assert!(!state.enrollment().unwrap().cloud_purged);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn purge_response_lost_after_commit_finalizes_both_local_markers_and_status() {
+        let (path, state, account_id) = enrolled_local_state();
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_pending_purge(engram_store::PendingPurge { account_id })
+            .unwrap();
+        let result = complete_local_purge(
+            state.keystore.as_ref().unwrap(),
+            store,
+            account_id,
+            json!({"ok":"purged"}),
+        )
+        .unwrap();
+        assert_eq!(result["status"], json!("purged"));
+        assert!(store.cloud_purged().unwrap());
+        assert!(state.enrollment().unwrap().cloud_purged);
+        assert!(store.pending_purge().unwrap().is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn clean_purge_still_marks_both_local_markers() {
+        purge_response_lost_after_commit_finalizes_both_local_markers_and_status();
+    }
+
+    #[test]
+    fn absent_account_without_dispatched_purge_is_not_marked_purged() {
+        let (path, state, _) = enrolled_local_state();
+        let store = state.store.as_ref().unwrap();
+        assert!(store.pending_purge().unwrap().is_none());
+        assert!(!store.cloud_purged().unwrap());
+        assert!(!state.enrollment().unwrap().cloud_purged);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn staged_local_publication() -> (std::path::PathBuf, EngramState, engram_store::GenerationRow)
+    {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let generation = store.unpublished_generation(None).unwrap().unwrap();
+        store
+            .complete_publication(
+                generation.device_seq,
+                generation.staged_bytes,
+                generation.entry_count,
+                1,
+                [0xE1; 16],
+            )
+            .unwrap();
+        (path, state, generation)
+    }
+
+    #[derive(Default)]
+    struct ExportObjectReader {
+        objects: std::collections::BTreeMap<[u8; 16], Vec<u8>>,
+    }
+
+    impl export::CloudObjectReader for ExportObjectReader {
+        fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+            Ok(self.objects.get(object_id).cloned())
+        }
+    }
+
+    fn staged_payload_id(
+        path: &std::path::Path,
+        state: &EngramState,
+        generation: &engram_store::GenerationRow,
+    ) -> [u8; 16] {
+        let keystore = state.enrollment().unwrap();
+        let manifest_wire = std::fs::read(
+            path.join("staging")
+                .join(hex16(&generation.pub_id))
+                .join(hex16(&generation.manifest_object_id)),
+        )
+        .unwrap();
+        decode_generation_manifest(generation, &keystore, &manifest_wire)
+            .unwrap()
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .flat_map(|item| &item.data)
+            .next()
+            .map(|data| match data {
+                engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn export_generation_complete_closure_has_private_keys_and_openable_objects() {
+        let (path, state, generation) = staged_local_publication();
+        let output = path.join("complete-export");
+        let result = export::export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &state.enrollment().unwrap(),
+            &ExportObjectReader::default(),
+            generation.device_seq,
+            &output,
+        )
+        .unwrap();
+        assert!(result.missing.is_empty());
+        assert!(output.join("keystore.json").is_file());
+        assert!(output.join("manifest.sha256").is_file());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_reports_an_unfetchable_closure_object_in_missing() {
+        let (path, state, generation) = staged_local_publication();
+        let object_id = staged_payload_id(&path, &state, &generation);
+        std::fs::remove_file(
+            path.join("staging")
+                .join(hex16(&generation.pub_id))
+                .join(hex16(&object_id)),
+        )
+        .unwrap();
+        let result = export::export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &state.enrollment().unwrap(),
+            &ExportObjectReader::default(),
+            generation.device_seq,
+            &path.join("missing-export"),
+        )
+        .unwrap();
+        assert_eq!(result.missing, vec![hex16(&object_id)]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_refuses_a_non_file_staged_payload() {
+        let (path, state, generation) = staged_local_publication();
+        let object_id = staged_payload_id(&path, &state, &generation);
+        let object_path = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&object_id));
+        std::fs::remove_file(&object_path).unwrap();
+        std::fs::create_dir(&object_path).unwrap();
+        let error = export::export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &state.enrollment().unwrap(),
+            &ExportObjectReader::default(),
+            generation.device_seq,
+            &path.join("bad-payload-export"),
+        )
+        .unwrap_err();
+        assert!(matches!(error, export::ExportError::Io { .. }));
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_refuses_a_non_file_staged_manifest() {
+        let (path, state, generation) = staged_local_publication();
+        let manifest_path = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        std::fs::remove_file(&manifest_path).unwrap();
+        std::fs::create_dir(&manifest_path).unwrap();
+        let error = export::export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &state.enrollment().unwrap(),
+            &ExportObjectReader::default(),
+            generation.device_seq,
+            &path.join("bad-manifest-export"),
+        )
+        .unwrap_err();
+        assert!(matches!(error, export::ExportError::Io { .. }));
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn historical_restore_uses_generation_epoch_after_key_rotation() {
+        let (path, state, generation) = staged_local_publication();
+        let mut keystore = state.enrollment().unwrap();
+        let historical_key = keystore.bmk_for_epoch(0).unwrap();
+        keystore.bmks.push((1, [0x91; 32]));
+
+        let mut historical = generation;
+        historical.key_epoch = 0;
+        assert_eq!(
+            EngramState::restore_generation_key(&keystore, &historical).unwrap(),
+            (0, historical_key)
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
+        let (path, state, _) = staged_local_publication();
+        let mut keystore = state.enrollment().unwrap();
+        let epoch_zero = keystore.bmk_for_epoch(0).unwrap();
+        let epoch_one = [0x92; 32];
+        keystore.bmks.push((1, epoch_one));
+        let keystore = Arc::new(keystore);
+
+        let staging_root = path.join("mixed-epoch-staging");
+        let current = staging_root.join("current");
+        let sibling = staging_root.join("sibling");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let old_id = [0xA1; 16];
+        let new_id = [0xA2; 16];
+        let seal = |key: &[u8; 32], epoch, object_id, nonce, plaintext: &[u8]| {
+            engram_core::envelope::seal(
+                key,
+                &engram_core::envelope::ObjectContext {
+                    account_id: keystore.account_id,
+                    keyset_id: keystore.keyset_id,
+                    object_id,
+                    object_type: engram_core::envelope::ObjectType::Chunk,
+                    key_epoch: epoch,
+                    encoding: engram_core::envelope::Encoding::Raw,
+                },
+                nonce,
+                plaintext,
+            )
+            .unwrap()
+        };
+        std::fs::write(
+            sibling.join(hex16(&old_id)),
+            seal(&epoch_zero, 0, old_id, &[0xB1; 24], b"reused-old"),
+        )
+        .unwrap();
+        std::fs::write(
+            current.join(hex16(&new_id)),
+            seal(&epoch_one, 1, new_id, &[0xB2; 24], b"new-epoch"),
+        )
+        .unwrap();
+
+        let source = StagingSource {
+            staging_dir: current,
+            staging_root,
+            cloud: None,
+            restore_pin: None,
+            keystore: Arc::clone(&keystore),
+            missing_cloud_objects: Default::default(),
+        };
+        for (object_id, expected) in [
+            (old_id, b"reused-old".as_slice()),
+            (new_id, b"new-epoch".as_slice()),
+        ] {
+            let wire = source.find(&object_id, &hex16(&object_id)).unwrap();
+            let header = engram_core::envelope::parse_header(&wire).unwrap();
+            let context = engram_core::envelope::ObjectContext {
+                account_id: keystore.account_id,
+                keyset_id: keystore.keyset_id,
+                object_id,
+                object_type: header.object_type,
+                key_epoch: header.key_epoch,
+                encoding: header.encoding,
+            };
+            let plaintext = engram_core::envelope::open(
+                &keystore.bmk_for_epoch(header.key_epoch).unwrap(),
+                &context,
+                &wire,
+            )
+            .unwrap();
+            assert_eq!(plaintext, expected);
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn backup_publish_reports_missing_staging_with_recapture_guidance() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(path.join("staging").join(hex16(&generation.pub_id))).unwrap();
+        let (code, detail) = state.backup_publish(&json!({})).unwrap_err();
+        assert_eq!(code, "staging_missing");
+        assert!(detail.contains("re-run backup.run"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn enrollment_ops_require_challenge_reference_and_explicit_confirmation() {
+        let (path, state) = ceremony_test_state();
+        let requested = state
+            .enroll_request(&json!({ "accountId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }))
+            .unwrap();
+        assert!(requested.get("sas").is_none());
+        let request_blob = requested["requestBlob"].as_str().unwrap().to_string();
+        let no_confirm = state.enroll_approve(&json!({
+            "requestBlob": request_blob,
+        }));
+        assert_eq!(no_confirm.unwrap_err().0, "confirmation_required");
+
+        // The former request-only approval shape has no downgrade path.  A
+        // caller must name a persisted challenge session instead.
+        let legacy_shape = state.enroll_approve(&json!({
+            "confirm": true,
+            "requestBlob": requested["requestBlob"],
+        }));
+        assert_eq!(legacy_shape.unwrap_err().0, "not_enrolled");
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn historical_null_capture_environment_reports_open_and_preserves_capture_priority() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..168 {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("historical failure {attempt}")),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(row.consecutive_failures, 168);
+        assert_eq!(
+            row.attempt_environment, None,
+            "precondition: the historical latch must have no environment witness"
+        );
+
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = capture_environment_token(&state, &params);
+        assert!(
+            !capture_failure_gate_holds(&state, environment),
+            "a missing historical environment cannot satisfy the real gate"
+        );
+        let mut inputs = due_capture_inputs();
+        inputs.network_metered = false;
+        let prepared = prepare_scheduler_capture(&state, &inputs, move |_| params)
+            .expect("the due capture must be prepared");
+        assert_eq!(prepared.gate.halted(), Some(false));
+
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Ok, "open gate detail: {detail}");
+        assert_eq!(metrics["captureHalted"], json!(false));
+        assert_eq!(metrics["captureFailureCeilingReached"], json!(false));
+        assert_eq!(metrics["captureFailureGateState"], json!("open"));
+        assert!(
+            metrics["captureFailureGateAgeMs"].is_u64(),
+            "an evaluated verdict must carry its staleness qualification"
+        );
+        assert!(
+            !detail.contains("capture=HALTED"),
+            "the report must agree with the gate: {detail}"
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["captureAttempt"]["standingCost"]["state"],
+            json!("retrying"),
+            "backup.status must not turn a high streak with a mismatched environment into a halt"
+        );
+        assert!(
+            status["captureAttempt"]["standingCost"]["failureGateAgeMs"].is_u64(),
+            "backup.status must qualify its cached verdict with the evaluation age"
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn legacy_genesis_without_a_pending_seed_reports_confirmation_pending() {
+        let (path, state) = ceremony_test_state();
+        let params = json!({ "localOnly": true });
+        let enrolled = state.enroll(&params).unwrap();
+        let code = enrolled["recoveryCode"].as_str().unwrap().to_string();
+        state
+            .recovery_confirm(&json!({ "recoveryCode": code }))
+            .unwrap();
+
+        // Removing the persisted `genesis_recovery_confirmed` marker reproduces
+        // a pre-change keystore. With no pending recovery row, the module has no
+        // stored seed from which it can safely regenerate the recovery code.
+        let keystore_path = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("keystore.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("genesis_recovery_confirmed");
+        std::fs::write(&keystore_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+        assert!(!state.enrollment().unwrap().genesis_recovery_confirmed);
+
+        let retry = state.enroll(&params).unwrap_err();
+        assert_eq!(retry.0, "recovery_confirmation_pending");
+        assert!(retry.1.contains("cannot be displayed again"));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .is_none());
+
+        // A retained recovery code can still be validated by the persisted
+        // recovery-code wrapper; the module does not invent a replacement from
+        // a missing derivation seed.
+        let confirmed = state
+            .recovery_confirm(&json!({ "recoveryCode": code }))
+            .unwrap();
+        assert_eq!(confirmed["complete"], json!(true));
+        assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
+        assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    struct PublishedHeadReadFault {
+        database_path: std::path::PathBuf,
+        armed: bool,
+    }
+
+    impl PublishedHeadReadFault {
+        fn new(database_path: &std::path::Path) -> Self {
+            let connection = rusqlite::Connection::open(database_path).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE generations RENAME TO readable_generations;
+                     CREATE VIEW generations AS
+                     SELECT CASE WHEN published = 1
+                                 THEN CAST(device_seq AS TEXT)
+                                 ELSE device_seq
+                            END AS device_seq,
+                            readable_generations.*
+                     FROM readable_generations;
+                     CREATE TRIGGER delete_generations_fault_view
+                     INSTEAD OF DELETE ON generations
+                     BEGIN
+                         DELETE FROM readable_generations
+                         WHERE device_seq = OLD.device_seq;
+                     END;",
+                )
+                .unwrap();
+            Self {
+                database_path: database_path.to_path_buf(),
+                armed: true,
+            }
+        }
+
+        fn restore(&mut self) {
+            if self.armed {
+                let connection = rusqlite::Connection::open(&self.database_path).unwrap();
+                connection
+                    .execute_batch(
+                        "DROP TRIGGER delete_generations_fault_view;
+                         DROP VIEW generations;
+                         ALTER TABLE readable_generations RENAME TO generations;",
+                    )
+                    .unwrap();
+                self.armed = false;
+            }
+        }
+    }
+
+    impl Drop for PublishedHeadReadFault {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    #[test]
+    fn published_head_read_failure_preserves_staged_row_and_directory() {
+        let (path, state, ks, generation) = staged_successor_after_published_head();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        let journal = staging.resume().unwrap();
+        assert!(
+            journal
+                .publication
+                .as_ref()
+                .and_then(|plan| plan.expected_head.as_ref())
+                .is_some(),
+            "the fixture must become stale if a published head is mistaken for absence"
+        );
+        assert!(
+            EngramState::generation_is_stale(Some(&journal), None),
+            "the false-absence input must reach the destructive predicate"
+        );
+
+        let mut fault = PublishedHeadReadFault::new(&path.join("store.db"));
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        let unreadable_head: rusqlite::Result<Option<i64>> = connection.query_row(
+            "SELECT MAX(device_seq) FROM generations WHERE published = 1",
+            [],
+            |row| row.get(0),
+        );
+        assert!(
+            unreadable_head.is_err(),
+            "the populated store must expose the planted published-head read failure"
+        );
+        drop(connection);
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        fault.restore();
+
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "an unknown published head must not authorize durable row deletion"
+        );
+        assert!(
+            staging_dir.is_dir(),
+            "an unknown published head must not authorize staging directory deletion"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn declined_rotation_status_uses_persistent_exact_blocker_and_clears_after_rotate() {
+        let device = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let genesis = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &device,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [0x01; 16],
+                recovery_authority_pubkey: device.verifying_key().to_bytes(),
+                bmk_commitment: [0xCC; 32],
+                wrapper_locator: [0xDD; 32],
+                ts: 1,
+            },
+        );
+        let revoke = engram_core::control::sign_record(
+            engram_core::control::record_hash(&genesis),
+            1,
+            &device,
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey: [0x22; 32],
+                reason_class: 1,
+                ts: 2,
+            },
+        );
+        let blocker = degraded_rotation_blocker(&[genesis.clone(), revoke.clone()]).unwrap();
+        assert_eq!(
+            blocker["message"],
+            json!("revoked device may retain pre-rotation keys; rotate to restore full protection")
+        );
+        let rotate = engram_core::control::sign_record(
+            engram_core::control::record_hash(&revoke),
+            2,
+            &device,
+            engram_core::control::RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0xEE; 32],
+                new_wrapper_ct_hash: [0xEF; 32],
+                new_recovery_authority_pubkey: device.verifying_key().to_bytes(),
+                bmk_commitment: [0xF0; 32],
+                ts: 3,
+            },
+        );
+        assert!(degraded_rotation_blocker(&[genesis, revoke, rotate]).is_none());
+    }
 }

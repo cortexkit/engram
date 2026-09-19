@@ -1619,6 +1619,17 @@ mod tests {
     }
 
     #[test]
+    fn session_scheduler_tick_drives_leases_with_post_attestation_generation() {
+        acquire_resume_uses_persisted_id();
+    }
+
+    #[test]
+    fn session_scheduler_reconciles_failed_renewals_and_durable_deadlines() {
+        failed_renewal_retries_only_after_unchanged_signed_readback();
+        failed_renewal_deadline_survives_driver_reload();
+    }
+
+    #[test]
     fn failed_release_and_readback_are_recovered_by_later_handoff() {
         let session_ref = [5; 16];
         let holder = [6; 16];

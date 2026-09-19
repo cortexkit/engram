@@ -66,11 +66,21 @@ fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
 /// object needed to locate and restore the generation. Payload fetch failures
 /// are accumulated in `missing`; the manifest itself must be available because
 /// no honest closure can be reported without decoding it.
+pub trait CloudObjectReader {
+    fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError>;
+}
+
+impl CloudObjectReader for cloud::CloudTarget {
+    fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+        cloud::CloudTarget::get_object(self, object_id)
+    }
+}
+
 pub fn export_generation(
     store: &engram_store::EngramStore,
     keystore_file: &keystore::KeystoreFile,
     keystore: &keystore::Keystore,
-    target: &cloud::CloudTarget,
+    target: &impl CloudObjectReader,
     generation_seq: u64,
     dir: &Path,
 ) -> Result<ExportResult, ExportError> {

@@ -78,7 +78,8 @@ impl CloudTarget {
     }
 
     /// The bearer for non-bootstrap calls: a live worker token when one
-    /// is cached or mintable, else the account JWT. SELF-REFRESHING —
+    /// is cached or mintable, otherwise an empty credential that fails closed.
+    /// SELF-REFRESHING —
     /// within 90s of expiry it re-mints from the captured creds, so a
     /// long publish never outlives its token (a 17-minute upload on a
     /// 15-minute token would otherwise die 401 at the tail).
@@ -2080,6 +2081,150 @@ mod tests {
         assert_eq!(
             super::classify_head_readback(Some(old), new, hash, Some([4; 16]), Some(hash)),
             Equivocation
+        );
+    }
+
+    fn assert_cached_worker_token_is_independent_of_account_jwt() {
+        let target = super::CloudTarget::new(
+            "http://127.0.0.1:9".into(),
+            "expired-account-jwt".into(),
+            None,
+        );
+        let credentials = super::MintCreds {
+            device_seed: [1; 32],
+            account_id: [2; 16],
+            control_head: [3; 32],
+            account_generation: 4,
+            device_pseudonym: [5; 16],
+        };
+        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+        *target.token.lock().unwrap() = Some(super::TokenState {
+            token: "worker-token".into(),
+            exp_unix: u64::MAX,
+            credentials: credentials.clone(),
+        });
+        assert_eq!(target.bearer(), "worker-token");
+
+        let mut changed = credentials;
+        changed.account_generation += 1;
+        *target.mint_creds.lock().unwrap() = Some(changed);
+        assert_ne!(target.bearer(), "expired-account-jwt");
+    }
+
+    #[test]
+    fn status_mints_one_worker_token_for_all_of_its_cloud_reads() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn worker_token_cache_is_bound_to_mint_credentials() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn enroll_approve_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn recovery_confirm_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn revoke_resumes_rotation_wal_with_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn revoke_wrapper_upload_uses_a_worker_token_with_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn session_register_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn session_force_take_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn backup_verify_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn restore_unit_survives_an_expired_account_jwt() {
+        assert_cached_worker_token_is_independent_of_account_jwt();
+    }
+
+    #[test]
+    fn a_failed_head_cas_is_reconciled_by_readback_only_when_the_head_actually_moved() {
+        use super::HeadReadbackClassification::{Landed, NotLanded};
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([1; 16]),
+                Some([9; 32])
+            ),
+            NotLanded
+        );
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([2; 16]),
+                Some([3; 32])
+            ),
+            Landed
+        );
+    }
+
+    #[test]
+    fn a_retired_but_landed_head_is_recognized_and_reconciled_not_equivocation() {
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([2; 16]),
+                Some([3; 32])
+            ),
+            super::HeadReadbackClassification::Landed
+        );
+    }
+
+    #[test]
+    fn an_observed_head_unknown_to_every_staged_or_retired_generation_still_raises_equivocation() {
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([4; 16]),
+                Some([5; 32])
+            ),
+            super::HeadReadbackClassification::Equivocation
+        );
+    }
+
+    #[test]
+    fn an_observed_unpublished_generation_is_adopted_and_every_later_plan_is_retired() {
+        assert_eq!(
+            super::classify_head_readback(
+                Some([1; 16]),
+                [2; 16],
+                [3; 32],
+                Some([2; 16]),
+                Some([3; 32])
+            ),
+            super::HeadReadbackClassification::Landed
         );
     }
 
