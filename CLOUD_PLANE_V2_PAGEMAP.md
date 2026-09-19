@@ -64,11 +64,14 @@ A PageDb entry in the manifest carries ONE data reference: to its **page
 map tip**. A page map object has its own wire type, `ObjectType::PageMap`,
 with a 16 MiB cap (the edge enforces caps per declared type, so this is a
 row in `ObjectType::from_u8` / `wire_cap` and the edge's type check — the one
-server-side change). Its plaintext is:
+server-side change). Its plaintext starts with a little-endian `u32` JSON-header length, then that
+many bytes of JSON, then zero or more fixed-width binary rows. The header stays
+JSON because there is one per map rather than one per page; its readability is
+worth the negligible cost.
 
 ```
 header {
-  format_version : u16          -- 1
+  format_version : u16          -- 2
   kind           : Base | Patch
   entry_id       : str
   page_bytes     : u32          -- SQLite page size; a change forces a Base
@@ -78,17 +81,28 @@ header {
   chunks         : [ObjRef]     -- non-empty iff this object is a ROOT whose rows
                                 -- live in the named chunk objects (§2); the
                                 -- root itself then carries no rows
+  slabs          : [SlabRef]    -- unique full refs resolved by row slab_object_id
 }
-rows [ (page_index: u32, page_digest: [u8;32], slab: SlabRef | None, offset: u16) ]
-     sorted by page_index, unique; slab = None is a tombstone (page absent)
 SlabRef = ObjRef { object_id, digest, encoding_id, key_epoch, raw_len } + wire_len: u64 + wire_b3: [u8;32]
 ```
 
-Rows carry the slab's FULL object reference plus its wire bindings, because a
-reused page becomes a Reuse claim at publish and `CLOUD_PLANE_V2.md` §5 binds
-every claim by `wire_len` and `wire_b3`; a digest alone cannot reconstruct a
-claim (the lesson the superseded region-addressing design recorded; that
-document was deleted with region addressing and lives in git history).
+Every row is exactly 56 bytes. Integer fields are little-endian and the byte
+offsets are authoritative:
+
+```
+ 0..4   page_index       u32
+ 4..36  page_digest      [u8; 32]
+36..52  slab_object_id   [u8; 16]
+52..56  slab_offset      u32; 0xffffffff means tombstone and requires a zero slab id
+```
+
+Rows are sorted by `page_index` and unique. A live row resolves its 16-byte id
+through `header.slabs`; the in-memory offset remains bounded to `u16`. The
+header dictionary carries the slab's FULL object reference and wire bindings,
+because a reused page becomes a Reuse claim at publish and
+`CLOUD_PLANE_V2.md` §5 binds every claim by `wire_len` and `wire_b3`; a digest
+or object id alone cannot reconstruct a claim. Moving the repeated reference
+out of each row changes no object type or claim semantics.
 
 Pages themselves are packed, as before regions existed, into **slabs**: sealed
 `ObjectType::Slab` objects of `SLAB_PAGES = min(256, ⌊4 MiB / page_bytes⌋)`
@@ -109,20 +123,25 @@ the geometry selector, hysteresis, the corrective, the sequential repack and
 
 ## 2. Maps are base + patches, and materialisation is a contract
 
-A full map for `context.db` is 1.4 M rows × ~110 bytes ≈ 150 MB, and digests
-do not compress. Dirty pages are scattered, so any chunking of a full map has
-every chunk dirty every day; re-uploading the map daily would cost more than
-the real change. So the map is **incremental**:
+The former JSON row measured 537 bytes. The fixed row is 56 bytes, so
+1,481,794 `context.db` rows occupy 82,980,464 bytes before the one-per-map JSON
+header, about one tenth of the former 795,723,378 row bytes. Digests do not
+compress. Dirty pages are scattered, so any chunking of a full map has every
+chunk dirty every day; re-uploading the map daily would cost more than the real
+change. So the map is **incremental**:
 
 - A **Base** lists every page in `[0, page_count)`. A **Patch** lists only the
   rows that changed since `prev` (new digest, moved location, or tombstone).
   A capture emits one map object; the manifest ref points at it; the chain
   `tip → prev → … → Base` is followed to materialise.
 - **Chunking.** A map whose rows exceed the 16 MiB wire cap is emitted as a
-  small ROOT object (header only, `chunks` non-empty) plus row chunks of ≤ 16
-  MiB each, split on row boundaries. `prev` always names a root or a small
-  self-contained object, never a chunk. Every chunk is in the closure. For
-  `context.db` a Base is ~10 chunks; a daily Patch is one object.
+  small ROOT object (JSON header only, `chunks` non-empty) plus raw binary row
+  chunks within the PageMap plaintext budget. Capacity is exactly
+  `floor(plaintext_budget / 56)` rows, so every split is on a row boundary and
+  needs no serialization-counting loop. The root's `slabs` dictionary decodes
+  every chunk. `prev` always names a root or a small self-contained object,
+  never a chunk. Every chunk is in the closure. For `context.db` a Base is
+  about 5 row chunks; a daily Patch is one object.
 - **A new Base is emitted** when any of: `seq ≥ 30`; this capture's changed
   rows ≥ 50% of `page_count` (a near-full rewrite is not a patch); or
   `page_bytes` differs from the head's. Otherwise a Patch.

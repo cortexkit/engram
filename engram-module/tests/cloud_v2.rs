@@ -140,7 +140,9 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let tx = db.unchecked_transaction().unwrap();
     {
         let mut insert = tx.prepare("INSERT INTO t VALUES (?1, zeroblob(400))").unwrap();
-        for id in 0..30_000 {
+        // A 5 MiB map needs more than 93,622 fixed 56-byte page rows. Keep
+        // 100,000 records so SQLite's page count clears that boundary with margin.
+        for id in 0..100_000 {
             insert.execute([id]).unwrap();
         }
     }
@@ -198,7 +200,17 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     }.resume().unwrap();
     let declaration = &staged.publication.as_ref().unwrap().declaration;
     let page_refs: Vec<_> = engram_core::staging::entry_closure(&staged.entries["configs/pages"]).collect();
-    assert!(page_refs.iter().any(|r| r.object_type == engram_core::envelope::ObjectType::PageMap && r.wire_len.unwrap() > 5 * 1024 * 1024));
+    let oversized_map = page_refs
+        .iter()
+        .filter(|reference| reference.object_type == engram_core::envelope::ObjectType::PageMap)
+        .max_by_key(|reference| reference.wire_len)
+        .expect("PageDb closure contains a page map");
+    eprintln!(
+        "module PageDb fixture: {} pages, largest PageMap wire {} bytes",
+        expected_db.len() / 512,
+        oversized_map.wire_len.unwrap()
+    );
+    assert!(oversized_map.wire_len.unwrap() > 5 * 1024 * 1024);
     assert!(page_refs.iter().filter(|r| r.object_type == engram_core::envelope::ObjectType::Slab).count() >= 100);
     let pseudonym = engram_core::account::entry_pseudonym(&engram_core::account::derive_entry_pseudonym_key(&bmk), "configs/pages");
     let support_count = declaration.support.iter().filter(|s| s.entry_pseudonym == pseudonym).count();
