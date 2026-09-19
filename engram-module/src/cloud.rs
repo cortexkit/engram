@@ -1253,6 +1253,39 @@ fn hex_to_array(s: &str) -> Option<[u8; 16]> {
     Some(result)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadReadbackClassification {
+    Landed,
+    NotLanded,
+    Equivocation,
+}
+
+fn classify_head_readback(
+    expected_manifest: Option<[u8; 16]>,
+    new_manifest: [u8; 16],
+    new_hash: [u8; 32],
+    observed_manifest: Option<[u8; 16]>,
+    observed_hash: Option<[u8; 32]>,
+) -> HeadReadbackClassification {
+    if observed_manifest == Some(new_manifest) && observed_hash == Some(new_hash) {
+        HeadReadbackClassification::Landed
+    } else if observed_manifest == expected_manifest {
+        HeadReadbackClassification::NotLanded
+    } else {
+        HeadReadbackClassification::Equivocation
+    }
+}
+
+fn validate_page_cursor(next_cursor: u64, expected_next: u64) -> Result<u64, String> {
+    if next_cursor == expected_next {
+        Ok(next_cursor)
+    } else {
+        Err(format!(
+            "head page cursor advanced to {next_cursor}, expected {expected_next}"
+        ))
+    }
+}
+
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
@@ -1782,10 +1815,9 @@ impl CloudTarget {
                 cursor,
                 records,
             })? {
-                PublishRouteReply::HeadCasPageReady { next_cursor }
-                    if next_cursor == expected_next =>
-                {
-                    cursor = next_cursor;
+                PublishRouteReply::HeadCasPageReady { next_cursor } => {
+                    cursor = validate_page_cursor(next_cursor, expected_next)
+                        .map_err(CloudError::Http)?;
                 }
                 reply => {
                     return Err(CloudError::Http(format!(
@@ -1846,31 +1878,39 @@ impl CloudTarget {
             .and_then(|value| value.get("head_hash"))
             .and_then(serde_json::Value::as_str)
             .and_then(hex_to_32);
-        if observed_manifest == Some(p.new_head.object_id) && observed_hash == Some(p.commit_hash) {
-            if let Some(error) = &commit_error {
-                eprintln!(
-                    "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
-                );
+        match classify_head_readback(
+            p.expected_head.as_ref().map(|head| head.object_id),
+            p.new_head.object_id,
+            p.commit_hash,
+            observed_manifest,
+            observed_hash,
+        ) {
+            HeadReadbackClassification::Landed => {
+                if let Some(error) = &commit_error {
+                    eprintln!(
+                        "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
+                    );
+                }
+                Ok((
+                    serde_json::json!({
+                        "ok": "head_cas_committed",
+                        "rank": p.rank,
+                        "uploadedObjects": uploaded_objects,
+                        "uploadedBytes": uploaded_bytes,
+                        "reusedObjects": reused_objects,
+                    }),
+                    p.journal_cursor,
+                ))
             }
-            return Ok((
-                serde_json::json!({
-                    "ok": "head_cas_committed",
-                    "rank": p.rank,
-                    "uploadedObjects": uploaded_objects,
-                    "uploadedBytes": uploaded_bytes,
-                    "reusedObjects": reused_objects,
-                }),
-                p.journal_cursor,
-            ));
+            HeadReadbackClassification::NotLanded => {
+                Err(commit_error.take().unwrap_or(CloudError::CasNotLanded))
+            }
+            HeadReadbackClassification::Equivocation => Err(CloudError::Equivocation(format!(
+                "v2 head readback observed manifest {:?} and hash {:?}",
+                observed_manifest.map(|value| hex(value.as_slice())),
+                observed_hash.map(|value| hex(value.as_slice()))
+            ))),
         }
-        if observed_manifest == p.expected_head.as_ref().map(|head| head.object_id) {
-            return Err(commit_error.take().unwrap_or(CloudError::CasNotLanded));
-        }
-        Err(CloudError::Equivocation(format!(
-            "v2 head readback observed manifest {:?} and hash {:?}",
-            observed_manifest.map(|value| hex(value.as_slice())),
-            observed_hash.map(|value| hex(value.as_slice()))
-        )))
     }
 
     /// Publish the account's genesis record through the human-authorized v2
@@ -2008,6 +2048,38 @@ mod tests {
         assert_eq!(
             error_body(response_with_body(&body)),
             format!("{} …[truncated, 1030 bytes total]", "a".repeat(1023))
+        );
+    }
+
+    #[test]
+    fn publish_page_cursor_refuses_non_exact_progress() {
+        assert_eq!(super::validate_page_cursor(7, 7), Ok(7));
+        assert!(super::validate_page_cursor(6, 7).is_err());
+        assert!(super::validate_page_cursor(8, 7).is_err());
+    }
+
+    #[test]
+    fn publish_head_readback_classifies_all_terminal_states() {
+        use super::HeadReadbackClassification::{Equivocation, Landed, NotLanded};
+
+        let old = [1u8; 16];
+        let new = [2u8; 16];
+        let hash = [3u8; 32];
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some(new), Some(hash)),
+            Landed
+        );
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some(old), Some([9; 32])),
+            NotLanded
+        );
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some(new), Some([9; 32])),
+            Equivocation
+        );
+        assert_eq!(
+            super::classify_head_readback(Some(old), new, hash, Some([4; 16]), Some(hash)),
+            Equivocation
         );
     }
 
