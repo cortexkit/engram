@@ -15,8 +15,8 @@
 //!
 //! Mints its own worker token from the keystore exactly as the daemon
 //! does, so this reads what the daemon reads rather than a neighbouring
-//! fact. Reads only: /account/<id>/device-auth (mint) and
-//! /account/<id>/state, and /account/<id>/registry-projection.
+//! fact. Reads only the Cloud Plane v2 routes: /a/<id>/auth (mint),
+//! /a/<id>/state, and /a/<id>/generations.
 
 use engram_core::{client_ops, client_ops::OpContext};
 
@@ -211,7 +211,7 @@ fn main() {
         "POST",
         "--data-binary",
         &format!("@{}", body_path.display()),
-        &format!("{base}/account/{}/device-auth", hex(&account_id)),
+        &format!("{base}/a/{}/auth", hex(&account_id)),
     ]);
     let _ = std::fs::remove_file(&body_path);
     let mint_text = String::from_utf8_lossy(&mint_body).to_string();
@@ -238,7 +238,7 @@ fn main() {
     let (status, state_body) = curl(&[
         "-H",
         &format!("authorization: Bearer {token}"),
-        &format!("{base}/account/{}/state", hex(&account_id)),
+        &format!("{base}/a/{}/state", hex(&account_id)),
     ]);
     let text = String::from_utf8_lossy(&state_body).to_string();
     if status == 0 {
@@ -251,11 +251,14 @@ fn main() {
     }
     let state: serde_json::Value = serde_json::from_str(&text).expect("state json");
 
-    println!("generation : {}", state["generation"]);
-    println!("chainLen   : {}", state["chainLen"]);
-    println!("control    : {}", state["control"]);
-    println!("usedBytes  : {}", state["usedBytes"]);
-    println!("quotaBytes : {}", state["quotaBytes"]);
+    // Print the state document verbatim rather than plucking field names: this
+    // probe was blind for one session because it pulled v1 keys out of a v2
+    // document and rendered every one of them as `null`, which reads as an
+    // empty account rather than as a probe asking the wrong questions.
+    println!(
+        "state      : {}",
+        serde_json::to_string_pretty(&state).expect("state serializes")
+    );
     println!("our device : {}", hex(&pseudonym));
     println!("heads      :");
     let device_key = hex(&pseudonym);
@@ -280,103 +283,117 @@ fn main() {
         }
     };
 
-    let page_limit = engram_core::cloud::gateway::MAX_RETIRE_BATCH;
-    let mut after_rank = None;
+    // Cloud Plane v2 has no retention registry: the durable record of what the
+    // cloud holds for this device is /a/<id>/generations, walked by its opaque
+    // cursor. The cursor must ADVANCE on every page -- a repeated cursor is a
+    // server-side defect that would otherwise spin here forever.
+    let mut cursor: Option<String> = None;
     let mut page_count = 0usize;
-    let mut projection_entries = Vec::new();
+    let mut generation_rows = Vec::new();
     loop {
-        let mut url = format!(
-            "{base}/account/{}/registry-projection?device={device_key}&limit={page_limit}",
-            hex(&account_id),
-        );
-        if let Some(rank) = after_rank {
-            url.push_str(&format!("&after={rank}"));
+        // No device/rank: that form lists the account's generations. Supplying
+        // BOTH device and rank asks a different question (one generation's
+        // entries), and supplying only one is refused `device_and_rank_required`.
+        let mut url = format!("{base}/a/{}/generations", hex(&account_id));
+        if let Some(cursor) = cursor.as_deref() {
+            url.push_str(&format!("?after={cursor}"));
         }
-        let (projection_status, projection_body) =
-            curl(&["-H", &format!("authorization: Bearer {token}"), &url]);
-        let projection_text = String::from_utf8_lossy(&projection_body).to_string();
-        if projection_status == 0 {
-            println!("REGISTRY PROJECTION TRANSPORT FAILED 0: {projection_text}");
+        let (page_status, page_body) = curl(&[
+            "-H",
+            &format!("authorization: Bearer {token}"),
+            "-H",
+            &format!("x-engram-device-pseudonym: {device_key}"),
+            &url,
+        ]);
+        let page_text = String::from_utf8_lossy(&page_body).to_string();
+        if page_status == 0 {
+            println!("GENERATIONS TRANSPORT FAILED 0: {page_text}");
             return;
         }
-        if projection_status != 200 {
-            println!("REGISTRY PROJECTION REFUSED {projection_status}: {projection_text}");
+        if page_status != 200 {
+            println!("GENERATIONS REFUSED {page_status}: {page_text}");
             return;
         }
-        let page: serde_json::Value = match serde_json::from_str(&projection_text) {
+        let page: serde_json::Value = match serde_json::from_str(&page_text) {
             Ok(page) => page,
             Err(error) => {
-                println!("REGISTRY PROJECTION BAD JSON: {error}: {projection_text}");
+                println!("GENERATIONS BAD JSON: {error}: {page_text}");
                 return;
             }
         };
-        let Some(entries) = page["entries"].as_array() else {
-            println!("REGISTRY PROJECTION BAD JSON: missing entries: {projection_text}");
+        let Some(rows) = page["rows"].as_array() else {
+            println!("GENERATIONS BAD JSON: missing rows: {page_text}");
             return;
         };
-        projection_entries.extend(entries.iter().cloned());
+        generation_rows.extend(rows.iter().cloned());
         page_count += 1;
-        match page["nextRank"].as_u64() {
-            Some(next_rank) if Some(next_rank) != after_rank => after_rank = Some(next_rank),
-            Some(_) => {
-                println!("REGISTRY PROJECTION BAD CURSOR: {projection_text}");
+        match page.get("next") {
+            Some(serde_json::Value::String(next)) if cursor.as_deref() != Some(next.as_str()) => {
+                cursor = Some(next.clone());
+            }
+            Some(serde_json::Value::String(_)) => {
+                println!("GENERATIONS CURSOR DID NOT ADVANCE: {page_text}");
                 return;
             }
-            None => break,
+            _ => break,
         }
     }
 
     println!(
-        "registry projection: {} entries across {page_count} page(s)",
-        projection_entries.len()
+        "cloud generations: {} row(s) across {page_count} page(s)",
+        generation_rows.len()
     );
-    match (projection_entries.first(), projection_entries.last()) {
+    for row in &generation_rows {
+        println!(
+            "  rank {} state {} commit {}",
+            row["rank"], row["state"], row["commit_hash"]
+        );
+    }
+
+    match (generation_rows.first(), generation_rows.last()) {
         (Some(first), Some(last)) => {
-            println!("registry rank range: {}..={}", first["rank"], last["rank"])
+            println!("cloud rank range: {}..={}", first["rank"], last["rank"])
         }
-        _ => println!("registry rank range: no entries"),
+        _ => println!("cloud rank range: no rows"),
     }
     match head_manifest_id.as_deref() {
         Some(manifest_id) => println!("current head manifest objectId: {manifest_id}"),
         None => println!("current head manifest objectId: MISSING for this device"),
     }
 
-    let boundary_count = projection_entries.len().min(3);
-    println!("first {boundary_count} projection entries (verbatim):");
-    for entry in &projection_entries[..boundary_count] {
-        println!(
-            "  {}",
-            serde_json::to_string(entry).expect("projection entry serializes")
-        );
+    // The pairing that matters: every generation the LOCAL ledger believes it
+    // published must appear in the cloud's own list. A local row with no cloud
+    // row is a publication the device thinks landed and the cloud does not,
+    // which is the divergence this probe exists to catch.
+    match local_generations.as_ref() {
+        None => println!("local/cloud pairing: skipped, the local ledger is unreadable"),
+        Some(local) => {
+            // Pair on RANK rather than on a hash: the local ledger records a
+            // manifest object id and the cloud row records a commit hash, which
+            // are different values for the same generation. Rank is the one
+            // identity both sides name, and a local rank the cloud does not
+            // list is a publication this device believes landed and the cloud
+            // has no record of.
+            let cloud_ranks: std::collections::BTreeSet<u64> = generation_rows
+                .iter()
+                .filter_map(|row| row["rank"].as_u64())
+                .collect();
+            let missing: Vec<u64> = local
+                .iter()
+                .map(|(seq, _)| *seq)
+                .filter(|seq| !cloud_ranks.contains(seq))
+                .collect();
+            println!(
+                "local/cloud pairing: {} local published, {} cloud ranks, {} local rank(s) the cloud does not list",
+                local.len(),
+                cloud_ranks.len(),
+                missing.len()
+            );
+            for seq in missing.iter().take(5) {
+                println!("  LOCAL ONLY: rank {seq}");
+            }
+        }
     }
-    let last_start = projection_entries
-        .len()
-        .saturating_sub(3)
-        .max(boundary_count);
-    println!(
-        "last {} projection entries (verbatim):",
-        projection_entries.len() - last_start
-    );
-    for entry in &projection_entries[last_start..] {
-        println!(
-            "  {}",
-            serde_json::to_string(entry).expect("projection entry serializes")
-        );
-    }
-
-    let (oldest, newest) = local_generations
-        .as_ref()
-        .map_or((None, None), |generations| {
-            (generations.first(), generations.last())
-        });
-    println!("paired local/projection specimens:");
-    print_specimen("oldest published", oldest, &projection_entries, None);
-    print_specimen(
-        "recent published",
-        newest,
-        &projection_entries,
-        head_manifest_id.as_deref(),
-    );
 
     if let Some(want) = expect_commit {
         let want = want.to_lowercase();
