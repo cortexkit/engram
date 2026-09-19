@@ -2493,6 +2493,291 @@ fn empty_closure_publication_keeps_its_manifest_live() {
     )));
 }
 
+fn stage_empty_publication(
+    rows: &mut impl AccountRows,
+    marker: u8,
+    deadline: u64,
+    now: u64,
+) -> (PubId, Pseudonym, ObjectId) {
+    let pub_id = [marker; 16];
+    let device = [marker.wrapping_add(1); 16];
+    let manifest_id = [marker.wrapping_add(2); 16];
+    process_publish(
+        rows,
+        PublishRequest::Reserve {
+            pub_id,
+            bytes: 10,
+            expires_at: deadline,
+        },
+        now,
+    )
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::ClaimBatch {
+            batch_seq: 0,
+            pub_id,
+            claims: vec![PublishClaim {
+                object_id: manifest_id,
+                object_type: ObjectType::Manifest as u8,
+                wire_len: 10,
+                wire_b3: [marker.wrapping_add(3); 32],
+            }],
+        },
+        now + 1,
+    )
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasBegin {
+            declaration: PublicationDeclaration {
+                entries: Vec::new(),
+                closure: Vec::new(),
+                support: Vec::new(),
+            },
+            pub_id,
+            device,
+            rank: u64::from(marker),
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [marker.wrapping_add(4); 32],
+        },
+        now + 2,
+    )
+    .unwrap();
+    (pub_id, device, manifest_id)
+}
+
+fn publication_id_from_task(task: &TaskRow, delimiter: char) -> PubId {
+    let cursor = task.cursor.as_deref().expect("publication task cursor");
+    let publication = cursor.split_once(delimiter).map_or(cursor, |pair| pair.0);
+    assert_eq!(publication.len(), 32, "publication task key width");
+    let mut pub_id = [0u8; 16];
+    for (index, byte) in pub_id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&publication[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    pub_id
+}
+
+fn run_publication_tasks_to_quiescence(rows: &mut impl AccountRows, now: u64) {
+    for _ in 0..100 {
+        if let Some(task) = rows.task(TaskKind::ExpirySweep).unwrap() {
+            let cursor = task.cursor.as_deref().unwrap();
+            let (_, phase) = cursor.split_once('|').unwrap();
+            expire_staged_publication_page(
+                rows,
+                publication_id_from_task(&task, '|'),
+                Some(phase.to_owned()),
+                now,
+            )
+            .unwrap();
+            continue;
+        }
+        if let Some(task) = rows.task(TaskKind::HeadCas).unwrap() {
+            if task.deadline <= now {
+                expire_staged_publication_page(
+                    rows,
+                    publication_id_from_task(&task, '|'),
+                    None,
+                    now,
+                )
+                .unwrap();
+                continue;
+            }
+        }
+        if let Some(task) = rows.task(TaskKind::PublicationMaterialize).unwrap() {
+            let cursor = task.cursor.as_deref().unwrap();
+            let after = cursor
+                .split_once(':')
+                .and_then(|(_, after)| (!after.is_empty()).then(|| after.to_owned()));
+            materialize_publication_page(rows, publication_id_from_task(&task, ':'), after, now)
+                .unwrap();
+            continue;
+        }
+        return;
+    }
+    panic!("publication tasks did not quiesce");
+}
+
+#[test]
+fn legacy_single_row_task_schema_backfills_every_staged_publication() {
+    let backend = Arc::new(TestSqlBackend::new());
+    {
+        let connection = backend.connection.lock().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL);
+                 CREATE TABLE v2_reservations (pub_id BLOB PRIMARY KEY, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+                 CREATE TABLE v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        for (index, marker) in [0xa1u8, 0xb1, 0xc1].into_iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO v2_reservations(pub_id,state,bytes,unspent_allotment,created_at,expires_at) VALUES(?1,0,10,0,1,?2)",
+                    rusqlite::params![[marker; 16].to_vec(), (index as i64 + 1) * 10],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO v2_staged_settlements(pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at) VALUES(?1,?2,?3,?4,?5,NULL,0,2)",
+                    rusqlite::params![
+                        [marker; 16].to_vec(),
+                        [marker.wrapping_add(1); 16].to_vec(),
+                        index as i64 + 1,
+                        [marker.wrapping_add(2); 16].to_vec(),
+                        [marker.wrapping_add(3); 32].to_vec(),
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO v2_tasks(kind,cursor,deadline) VALUES(11,?1,30)",
+                [format!("{}|0", real_worker::hex(&[0xc1; 16]))],
+            )
+            .unwrap();
+    }
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "publication-task-schema-migration".into(),
+    )));
+    let rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+
+    rows.prepare_publish_schema().unwrap();
+
+    let connection = backend.connection.lock().unwrap();
+    let task_count: i64 = connection
+        .query_row("SELECT count(*) FROM v2_tasks WHERE kind=11", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(task_count, 3);
+    let primary_key_columns: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('v2_tasks') WHERE pk > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(primary_key_columns, 2);
+    drop(connection);
+    assert_eq!(rows.task(TaskKind::HeadCas).unwrap().unwrap().deadline, 10);
+}
+
+#[test]
+fn every_concurrently_abandoned_publication_is_refunded() {
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "concurrent-publication-expiry".into(),
+    )));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
+    seed_registers(&mut rows);
+    let baseline = rows.registers().unwrap().used_bytes;
+    let publications = [
+        stage_empty_publication(&mut rows, 0xb1, 10, 1),
+        stage_empty_publication(&mut rows, 0xc1, 20, 1),
+        stage_empty_publication(&mut rows, 0xd1, 30, 1),
+    ];
+    assert_eq!(rows.registers().unwrap().used_bytes, baseline + 30);
+
+    run_publication_tasks_to_quiescence(&mut rows, 40);
+
+    assert_eq!(
+        rows.registers().unwrap().used_bytes,
+        baseline,
+        "all three abandoned reservations must be refunded"
+    );
+    for (pub_id, device, _) in publications {
+        assert_eq!(
+            rows.reservation(&pub_id).unwrap().unwrap().state,
+            ReservationState::Expired
+        );
+        assert!(rows
+            .generation(&device, u64::from(pub_id[0]))
+            .unwrap()
+            .is_none());
+    }
+    assert!(rows.task(TaskKind::HeadCas).unwrap().is_none());
+    assert!(rows.task(TaskKind::ExpirySweep).unwrap().is_none());
+    assert!(rows
+        .task(TaskKind::PublicationMaterialize)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn in_progress_expiry_survives_another_publication_starting() {
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "interleaved-publication-expiry".into(),
+    )));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
+    seed_registers(&mut rows);
+    let (first, _, _) = stage_empty_publication(&mut rows, 0xa1, 10, 1);
+    let next = expire_staged_publication_page(&mut rows, first, None, 10)
+        .unwrap()
+        .expect("first publication expiry has another page");
+    let (second, _, _) = stage_empty_publication(&mut rows, 0xe1, 20, 11);
+    assert_eq!(
+        publication_id_from_task(&rows.task(TaskKind::ExpirySweep).unwrap().unwrap(), '|'),
+        first
+    );
+
+    assert_eq!(
+        expire_staged_publication_page(&mut rows, first, Some(next), 12).unwrap(),
+        None
+    );
+    let pending_head = rows.task(TaskKind::HeadCas).unwrap().unwrap();
+    assert_eq!(publication_id_from_task(&pending_head, '|'), second);
+    assert_eq!(pending_head.deadline, 20);
+
+    run_publication_tasks_to_quiescence(&mut rows, 20);
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+    assert_eq!(
+        rows.reservation(&second).unwrap().unwrap().state,
+        ReservationState::Expired
+    );
+}
+
+#[test]
+fn committed_publication_is_never_swept_or_refunded() {
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "committed-publication-expiry-control".into(),
+    )));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
+    seed_registers(&mut rows);
+    let (pub_id, device, manifest_id) = stage_empty_publication(&mut rows, 0x91, 10, 1);
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id,
+                device,
+                rank: 0x91,
+                manifest_id,
+                head_hash: [0x95; 32],
+            },
+            4,
+        )
+        .unwrap(),
+        PublishReply::HeadCasCommitted
+    );
+
+    run_publication_tasks_to_quiescence(&mut rows, 20);
+
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    assert_eq!(
+        rows.reservation(&pub_id).unwrap().unwrap().state,
+        ReservationState::Committed
+    );
+    assert_eq!(
+        rows.generation(&device, 0x91).unwrap().unwrap().state,
+        GenerationState::Retained
+    );
+    assert_eq!(
+        rows.object(&manifest_id).unwrap().unwrap().state,
+        ObjectState::Live
+    );
+}
+
 #[test]
 fn abandoned_staged_publication_rolls_back_before_claim_materialization() {
     fn exercise(rows: &mut impl AccountRows) {

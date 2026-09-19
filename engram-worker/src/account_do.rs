@@ -107,6 +107,39 @@ pub struct EngramAccountDo {
     test_retained_rows: RefCell<Vec<rows_sql::Tracked<Vec<u8>>>>,
 }
 
+impl EngramAccountDo {
+    async fn rearm_publish_alarm<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<()> {
+        let expiry = match rows.task(rows_sql::TaskKind::ExpirySweep) {
+            Ok(task) => task,
+            Err(_) => {
+                rows.prepare_publish_schema()
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                rows.task(rows_sql::TaskKind::ExpirySweep)
+                    .map_err(|error| Error::RustError(error.to_string()))?
+            }
+        };
+        let immediate = expiry.is_some()
+            || rows
+                .task(rows_sql::TaskKind::PublicationMaterialize)
+                .map_err(|error| Error::RustError(error.to_string()))?
+                .is_some();
+        if immediate {
+            self.state.storage().set_alarm(1i64).await?;
+        } else if let Some(task) = rows
+            .task(rows_sql::TaskKind::HeadCas)
+            .map_err(|error| Error::RustError(error.to_string()))?
+        {
+            self.state.storage().set_alarm(task.deadline as i64).await?;
+        } else {
+            self.state.storage().delete_alarm().await?;
+        }
+        Ok(())
+    }
+}
+
 impl DurableObject for EngramAccountDo {
     fn new(state: State, env: Env) -> Self {
         static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -154,22 +187,7 @@ impl DurableObject for EngramAccountDo {
             Some(response) => response?,
             None => Response::error("not found", 404)?,
         };
-        if let Ok(Some(task)) = rows.task(rows_sql::TaskKind::HeadCas) {
-            let _ = self.state.storage().set_alarm(task.deadline as i64).await;
-        }
-        if rows
-            .task(rows_sql::TaskKind::ExpirySweep)
-            .ok()
-            .flatten()
-            .is_some()
-            || rows
-                .task(rows_sql::TaskKind::PublicationMaterialize)
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            let _ = self.state.storage().set_alarm(1i64).await;
-        }
+        let _ = self.rearm_publish_alarm(&rows).await;
         self.attach_test_counters(response, &counters)
     }
 
@@ -203,7 +221,7 @@ impl DurableObject for EngramAccountDo {
                 )
                 .map_err(|error| Error::RustError(error.to_string()))?;
                 let _ = next;
-                self.state.storage().set_alarm(1i64).await?;
+                self.rearm_publish_alarm(&rows).await?;
                 return Response::ok("publication expiry advanced");
             }
         }
@@ -222,7 +240,7 @@ impl DurableObject for EngramAccountDo {
                     .ok_or_else(|| Error::RustError("invalid head CAS publication".into()))?;
                 rows_sql::expire_staged_publication_page(&mut rows, pub_id, None, now)
                     .map_err(|error| Error::RustError(error.to_string()))?;
-                self.state.storage().set_alarm(1i64).await?;
+                self.rearm_publish_alarm(&rows).await?;
                 return Response::ok("publication expiry started");
             }
         }
@@ -241,15 +259,12 @@ impl DurableObject for EngramAccountDo {
                     now,
                 )
                 .map_err(|error| Error::RustError(error.to_string()))?;
-                if next.is_some() {
-                    self.state.storage().set_alarm(1i64).await?;
-                } else {
-                    self.state.storage().delete_alarm().await?;
-                }
+                let _ = next;
+                self.rearm_publish_alarm(&rows).await?;
                 return Response::ok("publication materialization advanced");
             }
         }
-        self.state.storage().delete_alarm().await?;
+        self.rearm_publish_alarm(&rows).await?;
         Response::ok("no row task due")
     }
 }
