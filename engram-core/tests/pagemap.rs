@@ -62,6 +62,36 @@ fn make_staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
     }
 }
 
+// Read the quiescent fixture through SQLite so uncheckpointed WAL bytes are
+// included. This oracle is independent of the capture writer and restore path.
+fn source_image(conn: &Connection) -> Vec<u8> {
+    let mut statement = conn
+        .prepare("SELECT data FROM sqlite_dbpage ORDER BY pgno")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .flat_map(Result::unwrap)
+        .collect()
+}
+
+struct StagedSource(PathBuf);
+
+impl ChunkSource for StagedSource {
+    fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
+        let wire = fs::read(self.0.join(hex(&object.object_id))).unwrap();
+        let ctx = ObjectContext {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            object_id: object.object_id,
+            object_type,
+            key_epoch: 1,
+            encoding: Encoding::Raw,
+        };
+        open(&BMK, &ctx, &wire).map_err(|_| RestoreError::ObjectCorrupt(object.object_id))
+    }
+}
+
 fn mask_sqlite_header(bytes: &mut [u8]) {
     if bytes.len() > 27 {
         bytes[27] = 0;
@@ -279,6 +309,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             }
         }
 
+        let mut snapshot_bytes = source_image(&conn);
         let capture = staging
             .capture_page_db(
                 "test_entry",
@@ -344,7 +375,6 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             .unwrap_or_else(|e| panic!("restore step {step} must succeed: {e:?}"));
 
         let mut restored_bytes = fs::read(&restored_file).unwrap();
-        let mut snapshot_bytes = capture.snapshot_image.clone();
 
         mask_sqlite_header(&mut restored_bytes);
         mask_sqlite_header(&mut snapshot_bytes);
@@ -909,7 +939,7 @@ fn test_pagemap_two_sweeps_under_one_read_transaction() {
     let mut minter = seq_minter();
 
     let stage_dir = tmp.join("stage");
-    let staging = make_staging(&BMK, stage_dir);
+    let staging = make_staging(&BMK, stage_dir.clone());
 
     // Initial capture
     let capture1 = staging
@@ -919,15 +949,16 @@ fn test_pagemap_two_sweeps_under_one_read_transaction() {
 
     // Second capture under ongoing concurrent writes
     update_random_rows(&conn, 20, 1);
+    let expected = source_image(&conn);
     let capture2 = staging
         .capture_page_db("entry_wal", &db_path, &mut minter, None)
         .unwrap();
 
-    // Verify snapshot length equals exact page_count * page_size
-    assert_eq!(
-        capture2.snapshot_image.len(),
-        capture2.status.page_count as usize * 4096
-    );
+    let restored = tmp.join("restored.db");
+    restore_page_db(&StagedSource(stage_dir), &capture2.map_tip, &restored).unwrap();
+    let actual = fs::read(restored).unwrap();
+    assert_eq!(actual.len(), capture2.status.page_count as usize * 4096);
+    assert_eq!(actual, expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -1460,4 +1491,78 @@ fn test_pagemap_repack_cap_escalation() {
     assert!(!repack.selected_slabs.is_empty());
     let l_after = repack.l_after_projected + 31;
     assert!(l_after <= 35);
+}
+
+// Measure Rust heap bytes on the capture thread only: parallel tests and the
+// fixture's SQLite cache must not contaminate the peak. SQLite's C allocations
+// are outside this counter; the regression concerns Rust-owned image buffers.
+struct CaptureAllocator;
+thread_local! {
+    static CAPTURE_HEAP: std::cell::Cell<Option<(isize, usize)>> = const { std::cell::Cell::new(None) };
+}
+fn track_heap(delta: isize) {
+    let _ = CAPTURE_HEAP.try_with(|state| {
+        if let Some((live, peak)) = state.get() {
+            let live = live + delta;
+            state.set(Some((live, peak.max(live.max(0) as usize))));
+        }
+    });
+}
+unsafe impl std::alloc::GlobalAlloc for CaptureAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let ptr = std::alloc::System.alloc(layout);
+        if !ptr.is_null() {
+            track_heap(layout.size() as isize);
+        }
+        ptr
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        track_heap(-(layout.size() as isize));
+        std::alloc::System.dealloc(ptr, layout);
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let new = std::alloc::System.realloc(ptr, layout, size);
+        if !new.is_null() {
+            track_heap(size as isize - layout.size() as isize);
+        }
+        new
+    }
+}
+#[global_allocator]
+static CAPTURE_ALLOCATOR: CaptureAllocator = CaptureAllocator;
+
+#[test]
+fn capture_heap_is_bounded_by_working_set() {
+    let tmp = tempdir("capture-heap");
+    let db = tmp.join("large.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA page_size=65536; PRAGMA journal_mode=WAL;
+        CREATE TABLE large (payload BLOB);
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048)
+        INSERT INTO large SELECT zeroblob(65000) FROM n;",
+    )
+    .unwrap();
+    let pages: usize = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap();
+    assert!(pages >= 2048);
+    let staging = make_staging(&BMK, tmp.join("stage"));
+    CAPTURE_HEAP.with(|s| s.set(Some((0, 0))));
+    let result = staging.capture_page_db("large", &db, &mut seq_minter(), None);
+    let (_, peak) = CAPTURE_HEAP.with(|s| s.replace(None).unwrap());
+    let capture = result.unwrap();
+    assert_eq!(capture.status.page_count as usize, pages);
+    eprintln!(
+        "capture allocation: {pages} pages x 65536 = {} image bytes; peak Rust heap {peak} bytes",
+        pages * 65536
+    );
+    // Metadata still scales with page count, but plaintext must fit a small
+    // number of 4 MiB slabs plus the bounded map/sealing working set.
+    assert!(
+        peak < 64 * 1024 * 1024,
+        "capture retained image-sized buffers: {peak} bytes"
+    );
+    drop(conn);
+    fs::remove_dir_all(tmp).unwrap();
 }
