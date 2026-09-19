@@ -7765,7 +7765,8 @@ impl EngramState {
         // can never corrupt the next one. The cost is one local manifest read
         // per capture; the lost cross-unpublished-generation dedup is
         // acceptable (duplicate uploads are waste, never incorrect). No
-        // published head (never-published account): keep the loaded map.
+        // published head: the reusable set is EMPTY by definition, so the map
+        // is cleared rather than kept (see the else branch below).
         //
         // This reset (and the load above) runs BEFORE capture so the SAME map
         // value can be threaded into capture — where a hit skips sealing — and
@@ -7839,6 +7840,19 @@ impl EngramState {
                     ));
                 }
             }
+        } else {
+            // No published head means no object is cloud-live, so the reusable
+            // set is empty by definition. Keeping a loaded map here breaks the
+            // invariant the reset above exists to maintain: the only way such a
+            // map can hold rows is that earlier captures warmed it and their
+            // publishes never landed, so every row names an object the cloud
+            // has as Pending or DeletePending. Reusing one is refused
+            // (`delete_pending_reuse`); the self-heal evicts the single id the
+            // worker named, deletes the staged generation and recaptures, and
+            // the next capture reuses the next poisoned row. That loop spent
+            // 43.7 GB of quota in ten minutes on this account, paying a full
+            // fleet capture per bad id, before it was stopped by hand.
+            dedup = engram_core::dedup::DedupMap::default();
         }
 
         let replan_exclusions = store.publication_replan_exclusions().map_err(store_error)?;
@@ -13390,6 +13404,93 @@ mod tests {
             restore_journal_row_count(&data_dir),
             0,
             "validation must precede every restore journal write"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A device with no published head must capture against an EMPTY reusable
+    /// set. The only way its stored map can hold rows is that earlier captures
+    /// warmed it and their publishes never landed, so every row names an object
+    /// the cloud holds as Pending or DeletePending. Reusing one is refused
+    /// (`delete_pending_reuse`); the self-heal evicts the single id the worker
+    /// named, deletes the staged generation and recaptures -- and the next
+    /// capture reuses the next poisoned row. That loop spent 43.7 GB of quota in
+    /// ten minutes on the live account, paying a full fleet capture per bad id.
+    ///
+    /// The assertion is on the PERSISTED map after capture rather than on the
+    /// capture's outcome, because a poisoned row that survives is invisible in a
+    /// captureOnly run and only fires later, at publish, against the cloud.
+    #[test]
+    fn a_device_with_no_published_head_captures_against_an_empty_reusable_set() {
+        use engram_core::envelope::{ObjectContext, ObjectType};
+
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "magic-db", "magic-context/context-db", 0x33);
+        let ks = state.enrollment().expect("fixture enrollment");
+        let store = state.store.as_ref().expect("fixture store");
+
+        // A row naming an object that was never published: exactly what a failed
+        // publish leaves behind.
+        const POISON: [u8; 16] = [0xAB; 16];
+        let mut map = engram_core::dedup::DedupMap::default();
+        map.rows.insert(
+            "00".repeat(32),
+            engram_core::dedup::MapRow {
+                object_id: POISON,
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 4096,
+                slice: None,
+                wire_len: Some(8192),
+                wire_b3: Some([10; 32]),
+            },
+        );
+        let ctx = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: [5u8; 16],
+            object_type: ObjectType::DedupMap,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        persist_dedup_map(
+            store,
+            &ks,
+            [5u8; 16],
+            &ctx,
+            &[0u8; 24],
+            Some(serde_json::to_vec(&map).expect("serialize")),
+        )
+        .expect("seed the poisoned map");
+        assert!(
+            load_dedup_map(store, &ks)
+                .expect("the seeded map must load")
+                .rows
+                .values()
+                .any(|row| row.object_id == POISON),
+            "precondition: the poisoned row must be in the map before capture, or \
+             this test passes without exercising the reset"
+        );
+        assert!(
+            store
+                .newest_published_generation()
+                .expect("store readable")
+                .is_none(),
+            "precondition: the fixture must have no published head"
+        );
+
+        state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect("capture must succeed");
+
+        let after = load_dedup_map(store, &ks).expect("the map must be readable after capture");
+        assert!(
+            !after.rows.values().any(|row| row.object_id == POISON),
+            "a device with no published head reused an object that was never \
+             published: {} rows survived the capture",
+            after.rows.len()
         );
 
         drop(state);
