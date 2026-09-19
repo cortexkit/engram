@@ -7480,7 +7480,9 @@ impl EngramState {
             "export_cloud_not_configured".into(),
             "configure workerUrl/accountJwt or jwtPath before export".into(),
         ))?;
-        ensure_cloud_plane_version(&target)?;
+        // No cloud-plane version preflight here: export only READS objects, and
+        // the cutover runbook runs it against the pre-v2 worker on purpose (RB-1
+        // precedes the worker deploy). The preflight guards mutating calls.
         target
             .ensure_worker_token(&keystore)
             .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;

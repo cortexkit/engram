@@ -307,3 +307,51 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["code"], "cloud_plane_version_mismatch", "{body}");
 }
+
+/// RB-1 runs the export against the pre-v2 worker on purpose: it precedes the
+/// worker deploy and only reads objects. So the export must NOT be gated by the
+/// cloud-plane version preflight that refuses mutation above. The control arm
+/// (`rb2_preflight_refuses_version_one_before_cloud_mutation`) proves the same
+/// worker does refuse a mutating call; this arm proves the export gets past the
+/// preflight and fails, if at all, on something later than the version.
+#[tokio::test]
+async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
+    let worker = VersionOneWorker::start();
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+    let enrolled = rpc(
+        &mut consumer,
+        route,
+        40,
+        "engram.enroll",
+        serde_json::json!({ "localOnly": true }),
+    )
+    .await;
+    let code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+    rpc(
+        &mut consumer,
+        route,
+        41,
+        "engram.recovery_confirm",
+        serde_json::json!({ "recoveryCode": code }),
+    )
+    .await;
+    let dir = daemon.temp_dir.join("rb1-export");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        42,
+        serde_json::json!({ "method": "engram.export_generation", "params": {
+            "generationSeq": 1,
+            "dir": dir,
+            "workerUrl": worker.url,
+            "accountJwt": "not-used-before-version-preflight",
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_ne!(
+        body["code"], "cloud_plane_version_mismatch",
+        "export must not be refused on the worker version: {body}"
+    );
+}
