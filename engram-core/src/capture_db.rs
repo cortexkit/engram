@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -103,25 +104,42 @@ pub(crate) fn page_map_plaintext_budget() -> usize {
         as usize
 }
 
-fn split_page_map(mut map: PageMap) -> Result<(PageMap, Vec<Vec<u8>>), PageMapError> {
-    let budget = page_map_plaintext_budget();
-    if map.encode()?.len() <= budget {
-        return Ok((map, Vec::new()));
+// Count serialized bytes without allocating the full JSON document. Row chunks
+// are sealed as soon as they fill, rather than retaining every encoded chunk.
+fn split_page_map(
+    mut map: PageMap,
+    mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
+) -> Result<PageMap, DbCaptureError> {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
-    let mut chunks = Vec::new();
-    let mut chunk = vec![b'['];
+    let budget = page_map_plaintext_budget();
+    let mut count = Counter(0);
+    serde_json::to_writer(&mut count, &map)
+        .map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?;
+    if count.0 <= budget {
+        return Ok(map);
+    }
+    let mut chunk = Vec::with_capacity(budget);
+    chunk.push(b'[');
     for row in std::mem::take(&mut map.rows) {
         let encoded =
             serde_json::to_vec(&row).map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?;
         if encoded.len() + 2 > budget {
-            return Err(PageMapError::InternalSizeBound(
-                "row exceeds chunk budget".into(),
-            ));
+            return Err(PageMapError::InternalSizeBound("row exceeds chunk budget".into()).into());
         }
         if chunk.len() + usize::from(chunk.len() > 1) + encoded.len() + 1 > budget {
             chunk.push(b']');
-            chunks.push(chunk);
-            chunk = vec![b'['];
+            map.header.chunks.push(seal(&chunk)?);
+            chunk.clear();
+            chunk.push(b'[');
         }
         if chunk.len() > 1 {
             chunk.push(b',');
@@ -130,9 +148,9 @@ fn split_page_map(mut map: PageMap) -> Result<(PageMap, Vec<Vec<u8>>), PageMapEr
     }
     if chunk.len() > 1 {
         chunk.push(b']');
-        chunks.push(chunk);
+        map.header.chunks.push(seal(&chunk)?);
     }
-    Ok((map, chunks))
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -388,12 +406,11 @@ pub struct PageDbCapture {
     /// Wall time from BEGIN through COMMIT. Packing, sealing, integrity check,
     /// and plaintext cleanup all occur after this interval.
     pub read_transaction_hold: Duration,
-    /// Test/telemetry view of the swept page digests. It is returned to the
-    /// caller but never serialized into the region manifest or journal.
+    /// Swept digests used by slab packing and exposed to capture benchmarks.
+    /// Never serialized into the region manifest or journal.
     pub page_digests: Vec<[u8; 32]>,
     pub map_tip: ObjRef,
     pub slabs_sealed: Vec<SlabRef>,
-    pub snapshot_image: Vec<u8>,
 }
 
 fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
@@ -892,7 +909,6 @@ impl Staging<'_> {
             }
 
             let mut page_digests = Vec::with_capacity(page_count);
-            let mut snapshot_image = Vec::with_capacity(page_count * page_size);
             let mut dirty_indices = BTreeSet::new();
             {
                 let mut statement = transaction
@@ -922,7 +938,6 @@ impl Staging<'_> {
                     let page_idx = (page_number - 1) as u32;
                     let digest = *blake3::hash(&page).as_bytes();
                     page_digests.push(digest);
-                    snapshot_image.extend_from_slice(&page);
 
                     let is_dirty = match head_map {
                         None => true,
@@ -974,7 +989,13 @@ impl Staging<'_> {
                 }
             }
 
-            let mut copied_pages: HashMap<u32, Vec<u8>> = HashMap::new();
+            // Spool the selected pages to private disk storage so sealing happens
+            // after COMMIT without retaining a database-sized plaintext heap.
+            let mut copied_pages = fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(snapshot_dir.join("pages"))?;
             if !pages_to_copy.is_empty() {
                 let mut statement = transaction
                     .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
@@ -996,7 +1017,8 @@ impl Staging<'_> {
                         let page_bytes: Vec<u8> = row.get(1).map_err(|error| {
                             DbCaptureError::PageSweep(format!("read copy page bytes: {error}"))
                         })?;
-                        copied_pages.insert(page_idx, page_bytes);
+                        copied_pages.seek(SeekFrom::Start(page_idx as u64 * page_size as u64))?;
+                        copied_pages.write_all(&page_bytes)?;
                     }
                 }
             }
@@ -1042,13 +1064,11 @@ impl Staging<'_> {
                             offset: *offset,
                         });
                     } else {
-                        let page_bytes = copied_pages.get(&idx).ok_or_else(|| {
-                            DbCaptureError::PageSweep(format!(
-                                "missing copied bytes for dirty page {idx}"
-                            ))
-                        })?;
+                        let mut page_bytes = vec![0; page_size];
+                        copied_pages.seek(SeekFrom::Start(idx as u64 * page_size as u64))?;
+                        copied_pages.read_exact(&mut page_bytes)?;
                         let offset_in_slab = current_slab_rows.len() as u16;
-                        current_slab_bytes.extend_from_slice(page_bytes);
+                        current_slab_bytes.extend_from_slice(&page_bytes);
                         current_slab_rows.push((idx, offset_in_slab, digest));
 
                         if current_slab_rows.len() == slab_pages {
@@ -1079,13 +1099,11 @@ impl Staging<'_> {
                     let head_row = head.rows.get(&idx).unwrap();
                     let head_slab = head_row.slab.as_ref().unwrap();
                     if repack.selected_slabs.contains(&head_slab.object_id) {
-                        let page_bytes = copied_pages.get(&idx).ok_or_else(|| {
-                            DbCaptureError::PageSweep(format!(
-                                "missing copied bytes for repack page {idx}"
-                            ))
-                        })?;
+                        let mut page_bytes = vec![0; page_size];
+                        copied_pages.seek(SeekFrom::Start(idx as u64 * page_size as u64))?;
+                        copied_pages.read_exact(&mut page_bytes)?;
                         let offset_in_slab = current_slab_rows.len() as u16;
-                        current_slab_bytes.extend_from_slice(page_bytes);
+                        current_slab_bytes.extend_from_slice(&page_bytes);
                         current_slab_rows.push((idx, offset_in_slab, digest));
 
                         if current_slab_rows.len() == slab_pages {
@@ -1266,9 +1284,9 @@ impl Staging<'_> {
             };
 
             let total_slabs_count = final_live_slabs.len() as u64;
-            let (map, row_chunks) = split_page_map(map)?;
+            let map = split_page_map(map, |chunk| Ok(self.seal_pagemap(chunk, mint_object_id)?))?;
             let total_map_objects = 1
-                + row_chunks.len() as u64
+                + map.header.chunks.len() as u64
                 + if is_base {
                     0
                 } else {
@@ -1278,12 +1296,6 @@ impl Staging<'_> {
             entries_counts.insert(entry_id.to_string(), total_slabs_count + total_map_objects);
             check_page_map_closure(&entries_counts)?;
 
-            let mut map = map;
-            for chunk in row_chunks {
-                map.header
-                    .chunks
-                    .push(self.seal_pagemap(&chunk, mint_object_id)?);
-            }
             let map_plaintext = map.encode()?;
             let map_tip = self.seal_pagemap(&map_plaintext, mint_object_id)?;
 
@@ -1356,7 +1368,6 @@ impl Staging<'_> {
                 page_digests,
                 map_tip,
                 slabs_sealed: sealed_slabs,
-                snapshot_image,
             })
         })();
 
