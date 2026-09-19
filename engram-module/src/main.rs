@@ -1276,7 +1276,7 @@ fn evict_dedup_object_ids(
         .retain(|_, row| !candidates.contains(&row.object_id));
     let removed = before.saturating_sub(map.rows.len());
     if removed == 0 {
-        return Err("the refused claim batch contains no reusable dedup-map entry".into());
+        return Ok(0);
     }
 
     let mut object_id = [0u8; 16];
@@ -1295,6 +1295,105 @@ fn evict_dedup_object_ids(
     persist_dedup_map(store, ks, object_id, &context, &nonce, Some(body))
         .ok_or_else(|| "persisting the repaired dedup map failed".to_string())?;
     Ok(removed)
+}
+
+fn publication_upload_object_ids(
+    store: &engram_store::EngramStore,
+    pub_id: [u8; 16],
+) -> Result<Vec<[u8; 16]>, String> {
+    let batches = store
+        .publication_claim_batches(pub_id)
+        .map_err(|error| format!("reading durable claim batches failed: {error:?}"))?;
+    let mut upload_ids = std::collections::BTreeSet::new();
+    for batch in batches {
+        let claims: Vec<engram_core::client_ops::PublishClaim> =
+            serde_json::from_slice(&batch.claims_json)
+                .map_err(|error| format!("decoding durable claim batch failed: {error}"))?;
+        let reply: engram_core::client_ops::PublishRouteReply =
+            serde_json::from_slice(&batch.reply_json)
+                .map_err(|error| format!("decoding durable claim reply failed: {error}"))?;
+        let engram_core::client_ops::PublishRouteReply::Claimed {
+            classifications, ..
+        } = reply
+        else {
+            return Err("durable claim batch does not contain a Claimed reply".into());
+        };
+        if classifications.len() != claims.len()
+            || classifications
+                .iter()
+                .zip(&claims)
+                .any(|(classification, claim)| classification.object_id != claim.object_id)
+        {
+            return Err("durable claim classifications do not match their claims".into());
+        }
+        upload_ids.extend(
+            classifications
+                .into_iter()
+                .filter(|classification| classification.upload)
+                .map(|classification| classification.object_id),
+        );
+    }
+    Ok(upload_ids.into_iter().collect())
+}
+
+fn recover_stale_publish_plan(
+    store: &engram_store::EngramStore,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    generation: &engram_store::GenerationRow,
+    attempted_pub_ids: &[[u8; 16]],
+    code: &str,
+    object_ids: &[[u8; 16]],
+) -> Result<String, (String, String)> {
+    let repair_failed = |detail: String| {
+        (
+            "stale_dedup_repair_failed".to_string(),
+            format!("{code}: {detail}"),
+        )
+    };
+    store
+        .put_publication_replan_exclusions(object_ids)
+        .map_err(|error| {
+            repair_failed(format!("recording refused object ids failed: {error:?}"))
+        })?;
+    let removed = evict_dedup_object_ids(store, ks, object_ids).map_err(repair_failed)?;
+    let recovery_detail = if removed == 0 {
+        eprintln!(
+            "engram: stale object-id recovery: no map entry matched; the condemned id is staged-local; re-capture will mint fresh object ids"
+        );
+        "no dedup-map entry matched because the condemned id is staged-local".to_string()
+    } else {
+        eprintln!(
+            "engram: stale object-id recovery: evicted {removed} matching dedup-map entries; re-capture will mint fresh object ids"
+        );
+        format!("evicted {removed} matching dedup-map entries")
+    };
+
+    for pub_id in attempted_pub_ids {
+        store
+            .clear_publication_claim_batches(*pub_id)
+            .map_err(|error| {
+                repair_failed(format!("clearing durable claim batches failed: {error:?}"))
+            })?;
+    }
+    store
+        .clear_publication_attempt(generation.device_seq)
+        .map_err(|error| {
+            repair_failed(format!("clearing publication attempt failed: {error:?}"))
+        })?;
+    store
+        .delete_generation(generation.device_seq, "stale_dedup_plan")
+        .map_err(|error| repair_failed(format!("deleting staged generation failed: {error:?}")))?;
+    finish_staged_plan_retirement(
+        kf,
+        generation.device_seq,
+        generation.pub_id,
+        &format!("{code}; {recovery_detail}; re-capture will mint fresh object ids"),
+    );
+
+    Ok(format!(
+        "the worker refused {code}; {recovery_detail}, and the broken staged generation was deleted. Re-run backup.run to seal the same bytes under fresh object ids"
+    ))
 }
 
 /// Whether a declared database entry names a file with no content.
@@ -8606,6 +8705,8 @@ impl EngramState {
                     },
                     test_expire_after_reserve: expire_initial_reservation,
                     test_lapse_stored_reservation: lapse_stored_reservation,
+                    test_stop_after_first_upload: cfg!(debug_assertions)
+                        && params["testStopAfterFirstUpload"].as_bool() == Some(true),
                 },
             );
             let recovery = result
@@ -8613,6 +8714,34 @@ impl EngramState {
                 .err()
                 .map(|error| classify_publish_recovery(error, reservation_refreshes));
             if recovery == Some(PublishRecoveryAction::RefreshReservation) {
+                let upload_ids =
+                    publication_upload_object_ids(store, attempt.pub_id).map_err(|detail| {
+                        (
+                            "stale_dedup_repair_failed".to_string(),
+                            format!("reservation_expired: {detail}"),
+                        )
+                    })?;
+                if !upload_ids.is_empty() {
+                    // The Worker binds Upload claims to one pub_id and moves every
+                    // uncommitted claim to DeletePending when the reservation expires,
+                    // even if its PUT never finished. A new pub_id can replay only an
+                    // all-Reuse plan or a plan with no claims, so skip rotation because
+                    // it cannot repair the current lapsed publish plan.
+                    eprintln!(
+                        "engram: lapsed reservation has {} durable Upload claims; rotating only the publication id cannot re-claim ids condemned at expiry, so re-capturing directly",
+                        upload_ids.len()
+                    );
+                    let detail = recover_stale_publish_plan(
+                        store,
+                        kf,
+                        &ks,
+                        generation,
+                        &attempted_pub_ids,
+                        "reservation_expired_after_upload",
+                        &upload_ids,
+                    )?;
+                    return Err(("stale_dedup_plan".into(), detail));
+                }
                 let mut next_pub_id = [0u8; 16];
                 getrandom::getrandom(&mut next_pub_id).map_err(|error| {
                     ("publication_attempt_failed".to_string(), error.to_string())
@@ -8656,44 +8785,16 @@ impl EngramState {
             }
             Err(error) => match classify_publish_recovery(&error, reservation_refreshes) {
                 PublishRecoveryAction::ReplanObjectIds { code, object_ids } => {
-                    store
-                        .put_publication_replan_exclusions(&object_ids)
-                        .map_err(store_error)?;
-                    let removed =
-                        evict_dedup_object_ids(store, &ks, &object_ids).map_err(|detail| {
-                            (
-                                "stale_dedup_repair_failed".to_string(),
-                                format!("{code}: {detail}"),
-                            )
-                        })?;
-                    let broken_seq = generation.device_seq;
-                    for pub_id in &attempted_pub_ids {
-                        store
-                            .clear_publication_claim_batches(*pub_id)
-                            .map_err(store_error)?;
-                    }
-                    store
-                        .clear_publication_attempt(broken_seq)
-                        .map_err(store_error)?;
-                    if store
-                        .delete_generation(broken_seq, "stale_dedup_plan")
-                        .is_ok()
-                    {
-                        finish_staged_plan_retirement(
-                            kf,
-                            broken_seq,
-                            generation.pub_id,
-                            &format!(
-                                "{code}; removed {removed} refused map entries; re-capture will mint fresh object ids"
-                            ),
-                        );
-                    }
-                    return Err((
-                        "stale_dedup_plan".into(),
-                        format!(
-                            "the worker refused {code}; {removed} matching dedup-map entries and the broken staged generation were deleted. Re-run backup.run to seal the same bytes under fresh object ids"
-                        ),
-                    ));
+                    let detail = recover_stale_publish_plan(
+                        store,
+                        kf,
+                        &ks,
+                        generation,
+                        &attempted_pub_ids,
+                        &code,
+                        &object_ids,
+                    )?;
+                    return Err(("stale_dedup_plan".into(), detail));
                 }
                 PublishRecoveryAction::Terminal { code, detail } => {
                     return Err((code, detail));
@@ -17545,9 +17646,91 @@ mod tests {
         stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish();
     }
 
+    fn stale_publish_recovery_fixture(
+    ) -> (std::path::PathBuf, EngramState, engram_store::GenerationRow) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let generation = store.unpublished_generation(None).unwrap().unwrap();
+        store
+            .put_publication_attempt(&engram_store::PublicationAttemptRow {
+                generation_seq: generation.device_seq,
+                pub_id: generation.pub_id,
+                attempt: 0,
+            })
+            .unwrap();
+        store
+            .put_publication_claim_batch(&engram_store::PublicationClaimBatchRow {
+                pub_id: generation.pub_id,
+                batch_seq: 0,
+                claims_json: vec![0xC1],
+                reply_json: vec![0xC2],
+            })
+            .unwrap();
+        (path, state, generation)
+    }
+
     #[test]
-    fn stale_publish_refusal_evicts_only_matching_dedup_entries() {
-        let (path, state, _) = staged_local_publication();
+    fn delete_pending_refusal_for_staged_local_id_drops_generation_and_returns_stale_plan() {
+        let (path, state, generation) = stale_publish_recovery_fixture();
+        let store = state.store.as_ref().unwrap();
+        let keystore = state.enrollment().unwrap();
+        let map = load_dedup_map(store, &keystore).expect("capture persisted dedup map");
+        let refused = (0u8..=u8::MAX)
+            .map(|byte| [byte; 16])
+            .find(|candidate| !map.rows.values().any(|row| row.object_id == *candidate))
+            .expect("fixture leaves a staged-local object id outside the dedup map");
+
+        let result = recover_stale_publish_plan(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &keystore,
+            &generation,
+            &[generation.pub_id],
+            "delete_pending_reuse",
+            &[refused],
+        )
+        .map(|detail| ("stale_dedup_plan", detail));
+
+        let (code, detail) = result.expect("a zero-match eviction is recoverable");
+        assert_eq!(code, "stale_dedup_plan");
+        assert!(detail.contains("no dedup-map entry matched"), "{detail}");
+        assert!(detail.contains("staged-local"), "{detail}");
+        assert!(store.unpublished_generation(None).unwrap().is_none());
+        assert!(store
+            .publication_attempt(generation.device_seq)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .publication_claim_batches(generation.pub_id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.publication_replan_exclusions().unwrap(),
+            vec![refused]
+        );
+        assert!(!state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .exists());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn delete_pending_refusal_for_dedup_id_evicts_and_reports_count() {
+        let (path, state, generation) = stale_publish_recovery_fixture();
         let store = state.store.as_ref().unwrap();
         let keystore = state.enrollment().unwrap();
         let before = load_dedup_map(store, &keystore).expect("capture persisted dedup map");
@@ -17557,10 +17740,25 @@ mod tests {
             .values()
             .filter(|row| row.object_id == refused)
             .count();
-        assert_eq!(
-            evict_dedup_object_ids(store, &keystore, &[refused]).unwrap(),
-            refused_rows
+
+        let detail = recover_stale_publish_plan(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &keystore,
+            &generation,
+            &[generation.pub_id],
+            "delete_pending_reuse",
+            &[refused],
+        )
+        .expect("a matching map entry is repairable");
+
+        assert!(
+            detail.contains(&format!(
+                "evicted {refused_rows} matching dedup-map entries"
+            )),
+            "{detail}"
         );
+        assert!(!detail.contains("staged-local"), "{detail}");
         let after = load_dedup_map(store, &keystore).expect("repaired map reloads");
         assert_eq!(after.rows.len(), before.rows.len() - refused_rows);
         for (digest, row) in &before.rows {
@@ -17568,6 +17766,7 @@ mod tests {
                 assert_eq!(after.rows.get(digest), Some(row));
             }
         }
+
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }

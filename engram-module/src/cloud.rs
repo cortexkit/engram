@@ -413,8 +413,10 @@ pub struct PublishArgs<'a> {
     pub new_head: WireRefOwned,
     /// Test-only clock arm: expire the initial reservation before its first claim.
     pub test_expire_after_reserve: bool,
-    /// Test-only flag that simulates restart by persisting an expired reservation before loading it.
+    /// Test-only flag that treats the stored reservation as lapsed after a simulated restart.
     pub test_lapse_stored_reservation: bool,
+    /// Test-only crash seam after one Upload-classified object is durably PUT.
+    pub test_stop_after_first_upload: bool,
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
@@ -1712,7 +1714,11 @@ impl CloudTarget {
             sum.checked_add(claim.wire_len)
                 .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))
         })?;
-        if p.test_lapse_stored_reservation {
+        let stored_reservation = p
+            .store
+            .publication_reservation(p.pub_id)
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        if p.test_lapse_stored_reservation && stored_reservation.is_none() {
             p.store
                 .put_publication_reservation(&engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
@@ -1721,12 +1727,22 @@ impl CloudTarget {
                 })
                 .map_err(|error| CloudError::Http(error.to_string()))?;
         }
-        let reservation = match p
-            .store
-            .publication_reservation(p.pub_id)
-            .map_err(|error| CloudError::Http(error.to_string()))?
-        {
-            Some(reservation) => replayable_publication_reservation(reservation, now_ms)?,
+        let stored_reservation = if stored_reservation.is_some() {
+            stored_reservation
+        } else {
+            p.store
+                .publication_reservation(p.pub_id)
+                .map_err(|error| CloudError::Http(error.to_string()))?
+        };
+        let reservation = match stored_reservation {
+            Some(reservation) => {
+                let replay_now_ms = if p.test_lapse_stored_reservation {
+                    reservation.expires_at
+                } else {
+                    now_ms
+                };
+                replayable_publication_reservation(reservation, replay_now_ms)?
+            }
             None => {
                 let reservation = engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
@@ -1915,6 +1931,13 @@ impl CloudTarget {
                 {
                     return Err(CloudError::Equivocation(format!(
                         "object PUT readback disagrees for {}",
+                        hex(&claim.object_id)
+                    )));
+                }
+                if p.test_stop_after_first_upload && uploaded_objects == 1 {
+                    return Err(CloudError::Http(format!(
+                        "test interruption after first durable object upload pub_id={} object_id={}",
+                        hex(&p.pub_id),
                         hex(&claim.object_id)
                     )));
                 }
