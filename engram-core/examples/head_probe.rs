@@ -69,45 +69,6 @@ fn published_manifest_ids(dir: &str) -> Result<Vec<(u64, String)>, rusqlite::Err
     generations
 }
 
-fn print_specimen(
-    label: &str,
-    local: Option<&(u64, String)>,
-    entries: &[serde_json::Value],
-    head_manifest_id: Option<&str>,
-) {
-    println!("{label} specimen:");
-    match local {
-        Some((generation, manifest_id)) => {
-            println!("  local generation       : {generation}");
-            println!("  local manifestId bytes : {manifest_id}");
-            let matching = entries.iter().find(|entry| {
-                entry["manifestId"]
-                    .as_str()
-                    .is_some_and(|value| value == manifest_id)
-            });
-            match matching {
-                Some(entry) => {
-                    println!(
-                        "  projection manifestId  : {}",
-                        entry["manifestId"]
-                            .as_str()
-                            .expect("matched manifestId is a string")
-                    );
-                    println!(
-                        "  projection entry       : {}",
-                        serde_json::to_string(entry).expect("projection entry serializes")
-                    );
-                }
-                None => println!("  projection entry       : MISSING for this local generation"),
-            }
-        }
-        None => println!("  local ledger           : MISSING published generation"),
-    }
-    if let Some(manifest_id) = head_manifest_id {
-        println!("  current head objectId  : {manifest_id}");
-    }
-}
-
 fn main() {
     let dir = std::env::args()
         .nth(1)
