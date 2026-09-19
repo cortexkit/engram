@@ -4732,8 +4732,10 @@ impl EngramStore {
             // first generation's signed identity depend on a history the new
             // account does not have.
             conn.execute(
-                "INSERT INTO generation_seq_watermark(id,reserved_through) VALUES(1,0)
-                 ON CONFLICT(id) DO UPDATE SET reserved_through=0",
+                &format!(
+                    "INSERT INTO {UNENROLL_FLOORED_TABLE}(id,reserved_through) VALUES(1,0)
+                     ON CONFLICT(id) DO UPDATE SET reserved_through=0"
+                ),
                 [],
             )?;
             conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
@@ -6704,11 +6706,10 @@ mod tests {
             .inner
             .with_conn_fenced(|conn| {
                 conn.query_row(
-                    "SELECT reserved_through FROM generation_seq_watermark WHERE id=1",
+                    &format!("SELECT reserved_through FROM {UNENROLL_FLOORED_TABLE} WHERE id=1"),
                     [],
                     |row| row.get(0),
                 )
-                .map_err(Into::into)
             })
             .unwrap();
         assert_eq!(floor, 0, "the generation allocator must be floored to 0");
