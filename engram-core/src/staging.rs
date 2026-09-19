@@ -462,6 +462,13 @@ impl Staging<'_> {
         plaintext: &[u8],
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<crate::commit::ObjRef, StageError> {
+        if plaintext.len() > crate::capture_db::page_map_plaintext_budget() {
+            return Err(StageError::PageMap(
+                crate::capture_db::PageMapError::InternalSizeBound(
+                    "writer exceeded planned plaintext budget".into(),
+                ),
+            ));
+        }
         let object_id = mint_object_id();
         let digest = *blake3::hash(plaintext).as_bytes();
         let wire = seal(

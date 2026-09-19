@@ -574,7 +574,24 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
                 declared_closure.insert(slab.object_id);
             }
         }
-        declared_closure.insert(head.tip_ref.object_id);
+        // The persisted closure must include every root and chunk, not just
+        // the tip and live slabs, so a resumed audit can resolve the chain.
+        let mut next = Some(head.tip_ref.clone());
+        while let Some(obj) = next {
+            declared_closure.insert(obj.object_id);
+            let ctx = ObjectContext {
+                account_id: [0; 16],
+                keyset_id: [0; 16],
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            };
+            let wire = fs::read(stage_dir.join(hex(&obj.object_id))).unwrap();
+            let map = PageMap::decode(&open(&BMK, &ctx, &wire).unwrap()).unwrap();
+            declared_closure.extend(map.header.chunks.iter().map(|chunk| chunk.object_id));
+            next = map.header.prev;
+        }
 
         let gen_seq = 42u64;
         let tip_ref = head.tip_ref.clone();
@@ -688,6 +705,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
         }
 
         let map = MaterializedPageMap {
+            map_object_count: 1,
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
                 format_version: 1,
@@ -793,6 +811,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
         }
 
         let map = MaterializedPageMap {
+            map_object_count: 1,
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
                 format_version: 1,
@@ -841,6 +860,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
             );
         }
         let map = MaterializedPageMap {
+            map_object_count: 1,
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
                 format_version: 1,
@@ -973,14 +993,16 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
 
     let fetch_map = |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> { Ok(encoded.clone()) };
 
-    // Correct declared closure containing slab_a and slab_b
+    // A complete closure contains the map as well as both live slabs.
     let mut complete_closure = HashSet::new();
+    complete_closure.insert(tip.object_id);
     complete_closure.insert(slab_a);
     complete_closure.insert(slab_b);
     assert!(audit_map_closure(&tip, &complete_closure, &fetch_map).is_ok());
 
     // Incomplete declared closure omitting slab_b -> fails map-only audit!
     let mut incomplete_closure = HashSet::new();
+    incomplete_closure.insert(tip.object_id);
     incomplete_closure.insert(slab_a);
     let err = audit_map_closure(&tip, &incomplete_closure, &fetch_map)
         .expect_err("audit must fail when slab is omitted");
@@ -1414,6 +1436,7 @@ fn test_pagemap_repack_cap_escalation() {
         );
     }
     let map = MaterializedPageMap {
+        map_object_count: 1,
         tip_ref: dummy_tip,
         header: PageMapHeader {
             format_version: 1,
