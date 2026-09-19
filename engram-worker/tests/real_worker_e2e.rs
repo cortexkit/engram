@@ -46,6 +46,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge"],
     ),
     (
+        "purge_clears_every_v2_row_family_and_leaves_the_account_enrollable",
+        purge_clears_every_v2_row_family_and_leaves_the_account_enrollable,
+        &["purge"],
+    ),
+    (
         "wrapper_write_is_observed_by_get_and_has_bidirectional_fences",
         wrapper_write_is_observed_by_get_and_has_bidirectional_fences,
         &["wrapper"],
@@ -1363,6 +1368,82 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
     assert_status(executed.status, 200, "worker purge execution")?;
     let observed = account.client.get_object(&real_worker::hex(&object_id))?;
     assert_status(observed.status, 404, "purge removes object bytes")
+}
+
+/// The purge trial above observes R2 object absence, which is what a client
+/// can see. It says nothing about the Durable Object's own rows, and a purge
+/// that clears the table families its code happens to name would pass it while
+/// leaving state behind — state that resurfaces at the next enrolment looking
+/// like a fresh defect rather than an incomplete purge. So: populate several
+/// row families, purge, then count rows in every `v2_` table the database
+/// actually holds (enumerated from `sqlite_master`, not from a list written
+/// beside the purge), and require the account to be genesis-able afterwards.
+/// The second half is what catches a surviving `purging` register, which would
+/// refuse every write on a freshly enrolled account.
+fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x6e, 4_000_000)?;
+    populate_v2_entries(&mut account, 26)?;
+    let object_id = [0x6f; 16];
+    let pub_id = [0x70; 16];
+    let wire = object_wire(account.id, object_id, 0x71, ObjectType::Chunk);
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    assert_status(
+        account
+            .client
+            .put_object(
+                &real_worker::hex(&object_id),
+                &wire,
+                Some((&receipt, &claims)),
+            )?
+            .status,
+        200,
+        "purge residue fixture PUT",
+    )?;
+    let before = harness
+        .v2_row_residue(account.id)?
+        .ok_or_else(|| "populated account has no Durable Object database".to_string())?;
+    let populated: Vec<&(String, i64)> = before.iter().filter(|(_, count)| *count > 0).collect();
+    if populated.len() < 4 {
+        return Err(format!(
+            "fixture did not populate enough row families to make the residue check meaningful: {populated:?}"
+        ));
+    }
+    let requested = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation": "purge_request"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(requested.status, 200, "purge request")?;
+    loop {
+        let executed = account
+            .client
+            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+        assert_status(executed.status, 200, "purge execution slice")?;
+        let body: serde_json::Value = serde_json::from_slice(&executed.body)
+            .map_err(|error| format!("purge slice body: {error}"))?;
+        if body["complete"].as_bool() == Some(true) {
+            break;
+        }
+    }
+    if let Some(after) = harness.v2_row_residue(account.id)? {
+        let residue: Vec<&(String, i64)> = after.iter().filter(|(_, count)| *count > 0).collect();
+        if !residue.is_empty() {
+            return Err(format!("purge left rows behind: {residue:?}"));
+        }
+        if after.is_empty() {
+            return Err("residue reader found no v2 tables to count, so it proved nothing".into());
+        }
+    }
+    let reenrolled = V2Account::create(&harness, 0x6e, 4_000_000)?;
+    let state = reenrolled.client.state(reenrolled.id)?;
+    assert_status(state.status, 200, "state read after re-enrolment")?;
+    Ok(())
 }
 
 fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(

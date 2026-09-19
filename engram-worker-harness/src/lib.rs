@@ -401,6 +401,54 @@ impl WorkerHarness {
         Ok(value)
     }
 
+    /// Count rows in every `v2_` table the account Durable Object actually
+    /// holds, enumerated from `sqlite_master` rather than from a list of names
+    /// a caller remembered. `Ok(None)` means the database itself is gone.
+    ///
+    /// A purge that clears the families its own code names, and returns 200,
+    /// is indistinguishable from a complete one when the assertion is written
+    /// against the same list. Deriving the list from the schema is what makes
+    /// the residue measurable instead of reported.
+    pub fn v2_row_residue(
+        &mut self,
+        account_id: [u8; 16],
+    ) -> Result<Option<Vec<(String, i64)>>, String> {
+        self.stop_worker();
+        let opened = open_account_do(&self.persist_dir, account_id);
+        let result: Result<Option<Vec<(String, i64)>>, String> = match opened {
+            Err(_) => Ok(None),
+            Ok((connection, _)) => (|| {
+                let mut names = Vec::new();
+                {
+                    let mut statement = connection
+                        .prepare(
+                            "SELECT name FROM sqlite_master WHERE type='table' \
+                             AND name LIKE 'v2\\_%' ESCAPE '\\' ORDER BY name",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    let mut rows = statement.query([]).map_err(|error| error.to_string())?;
+                    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                        names.push(row.get::<_, String>(0).map_err(|error| error.to_string())?);
+                    }
+                }
+                let mut counts = Vec::new();
+                for name in names {
+                    let count: i64 = connection
+                        .query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |row| {
+                            row.get(0)
+                        })
+                        .map_err(|error| error.to_string())?;
+                    counts.push((name, count));
+                }
+                Ok(Some(counts))
+            })(),
+        };
+        let restart = self.spawn_worker();
+        let value = result?;
+        restart?;
+        Ok(value)
+    }
+
     pub fn set_restore_pin_object_state(
         &mut self,
         account_id: [u8; 16],
