@@ -36,3 +36,4 @@ rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 rustix = { version = "1", features = ["process"] }
 subc-core = { workspace = true }
+subc-daemon = { workspace = true }

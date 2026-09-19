@@ -1185,7 +1185,7 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
 
     // Fire backup.publish WITHOUT waiting for its response.
     let (route_channel, route_epoch) = route;
-    let publish = subc_core::Frame::build(
+    let publish = subc_daemon::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
         route_channel,

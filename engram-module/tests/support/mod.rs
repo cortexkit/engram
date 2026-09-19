@@ -3,7 +3,7 @@
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 
 use serde_json::Value;
-use subc_core::{serve_listener, ControlHandler, Registry, Router, ServerAuth};
+use subc_daemon::{serve_listener, ControlHandler, Registry, Router, ServerAuth};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
 use subc_transport::{
     authenticate_client, connection_file, generate_daemon_id, generate_key, read_frame,
@@ -29,7 +29,7 @@ pub(crate) struct TestDaemon {
     pub(crate) registry: std::sync::Arc<Registry>,
     pub(crate) connection_file_path: PathBuf,
     pub(crate) temp_dir: PathBuf,
-    task: tokio::task::JoinHandle<Result<(), subc_core::ServerError>>,
+    task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
 }
 
 impl Drop for TestDaemon {
@@ -71,7 +71,7 @@ async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
     let mut control = ControlHandler::new(std::sync::Arc::clone(&registry));
     if with_storage {
         control =
-            control.with_storage_config(Some(subc_core::daemon_config::StorageConfig::Sqlite {
+            control.with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {
                 data_home: temp_dir.join("data"),
             }));
     }
@@ -138,14 +138,14 @@ pub(crate) async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     stream
 }
 
-async fn read_frame_timeout(stream: &mut TcpStream) -> subc_core::Frame {
+async fn read_frame_timeout(stream: &mut TcpStream) -> subc_daemon::Frame {
     read_frame_timeout_with(stream, READ_TIMEOUT).await
 }
 
 pub(crate) async fn read_frame_timeout_with(
     stream: &mut TcpStream,
     wait: Duration,
-) -> subc_core::Frame {
+) -> subc_daemon::Frame {
     timeout(wait, async {
         read_frame(stream)
             .await
@@ -160,8 +160,8 @@ pub(crate) async fn control_rpc(
     stream: &mut TcpStream,
     corr: u64,
     body: Value,
-) -> subc_core::Frame {
-    let frame = subc_core::Frame::build(
+) -> subc_daemon::Frame {
+    let frame = subc_daemon::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
         0,
@@ -213,8 +213,8 @@ pub(crate) async fn route_request(
     route: (u16, u32),
     corr: u64,
     body: Value,
-) -> subc_core::Frame {
-    let frame = subc_core::Frame::build(
+) -> subc_daemon::Frame {
+    let frame = subc_daemon::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
         route.0,

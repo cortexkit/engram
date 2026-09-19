@@ -39,6 +39,7 @@ getrandom = { version = "0.2", features = ["js"] }
 subc-protocol = { path = "../subconscious/crates/subc-protocol" }
 subc-transport = { path = "../subconscious/crates/subc-transport" }
 subc-core = { path = "../subconscious/crates/subc-core" }
+subc-daemon = { path = "../subconscious/crates/subc-daemon" }
 
 # Module storage — commons path deps (fleet pattern: the module owns its
 # schema, cortexkit-store owns lease + migration mechanics). rusqlite

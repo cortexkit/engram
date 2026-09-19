@@ -561,6 +561,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-core",
+ "subc-daemon",
  "subc-protocol",
  "subc-transport",
  "thiserror",
