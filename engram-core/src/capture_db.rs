@@ -144,7 +144,7 @@ fn encode_page_map_rows(rows: &[PageMapRow], slabs: &[SlabRef]) -> Result<Vec<u8
     let mut encoded = vec![0; encoded_len];
     for (row, wire) in rows
         .iter()
-        .zip(encoded.chunks_exact_mut(PageMapRowWire::WIDTH))
+        .zip(encoded.as_chunks_mut::<{ PageMapRowWire::WIDTH }>().0)
     {
         wire[PageMapRowWire::PAGE_INDEX..PageMapRowWire::PAGE_DIGEST]
             .copy_from_slice(&row.page_index.to_le_bytes());
@@ -187,7 +187,7 @@ fn decode_page_map_rows(bytes: &[u8], slabs: &[SlabRef]) -> Result<Vec<PageMapRo
     }
     let refs = slab_refs_by_id(slabs)?;
     let mut rows = Vec::with_capacity(bytes.len() / PageMapRowWire::WIDTH);
-    for wire in bytes.chunks_exact(PageMapRowWire::WIDTH) {
+    for wire in bytes.as_chunks::<{ PageMapRowWire::WIDTH }>().0 {
         let page_index = u32::from_le_bytes(
             wire[PageMapRowWire::PAGE_INDEX..PageMapRowWire::PAGE_DIGEST]
                 .try_into()
