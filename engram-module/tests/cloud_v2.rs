@@ -232,6 +232,278 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     });
 }
 
+/// A Worker that answers every request 404. It stands for an account whose
+/// objects and Durable Object state are already gone -- the state the v1->v2
+/// cutover leaves behind, because the pre-cutover device is not in the new
+/// roster and the sweep therefore has to be driven from outside the module.
+struct PurgedAccountWorker {
+    url: String,
+    _thread: thread::JoinHandle<()>,
+}
+
+impl PurgedAccountWorker {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            for mut stream in listener.incoming().flatten().take(8) {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                // A purged account answers /state with an EMPTY ROSTER rather
+                // than 404: purge deletes rows, so the account reads like a
+                // fresh one. The device asks whether the cloud still lists it.
+                let body = br#"{"account_generation":0,"used_bytes":0,"quota_bytes":0,"current_rank":0,"purging":false,"roster":[],"control_head":"","pending_deletion":0,"migration_pending_count":0}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        Self {
+            url,
+            _thread: handle,
+        }
+    }
+}
+
+/// `engram.unenroll` reads a LOCAL flag that only `engram.purge` sets, and has
+/// no force flag on purpose. So a purge completed by any other route -- which
+/// the cutover requires -- would strand the enrollment permanently: keys for an
+/// account that no longer exists, and no way to delete them. The purge path
+/// reconciles that state instead, and this proves the full sequence an operator
+/// runs: purge reports `reconciled`, and unenroll then succeeds.
+///
+/// The control arm is the one that matters for safety: when the cloud is
+/// UNREACHABLE rather than answering 404, nothing may be recorded, because
+/// deleting the only copy of a device key on a network blip is unrecoverable.
+#[tokio::test]
+async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds() {
+    let worker = PurgedAccountWorker::start();
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+    let enrolled = rpc(
+        &mut consumer,
+        route,
+        60,
+        "engram.enroll",
+        serde_json::json!({ "localOnly": true }),
+    )
+    .await;
+    let code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+    rpc(
+        &mut consumer,
+        route,
+        61,
+        "engram.recovery_confirm",
+        serde_json::json!({ "recoveryCode": code }),
+    )
+    .await;
+
+    // Control: an unreachable cloud must leave the enrollment alone. Port 1 on
+    // loopback refuses immediately, which is a transport failure rather than an
+    // answer, so the module must not read it as "the account is gone".
+    let refused = route_request(
+        &mut consumer,
+        route,
+        62,
+        serde_json::json!({ "method": "engram.purge", "params": {
+            "confirmPhrase": "delete my cloud backups permanently",
+            "workerUrl": "http://127.0.0.1:1",
+            "accountJwt": "unused-on-an-unreachable-host",
+        }}),
+    )
+    .await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    let still_enrolled = route_request(
+        &mut consumer,
+        route,
+        63,
+        serde_json::json!({ "method": "engram.unenroll", "params": {
+            "confirmPhrase": "delete my local engram enrollment",
+        }}),
+    )
+    .await;
+    assert_eq!(still_enrolled.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&still_enrolled.body).unwrap();
+    assert_eq!(
+        body["code"], "account_still_live",
+        "an unreachable cloud must not license deleting the keystore: {body}"
+    );
+
+    // Third control, and the one that proves the roster is READ rather than
+    // merely fetched: an account that still lists this device is LIVE, so the
+    // purge must not record a completion and unenroll must still refuse.
+    // Without this arm an implementation that answers "absent" unconditionally
+    // passes every other arm in this test.
+    let status = rpc(
+        &mut consumer,
+        route,
+        70,
+        "backup.status",
+        serde_json::json!({}),
+    )
+    .await;
+    let pseudonym = status["result"]["stage"]["devicePseudonym"]
+        .as_str()
+        .or_else(|| status["result"]["devicePseudonym"].as_str())
+        .unwrap_or_else(|| panic!("status must expose the device pseudonym: {status}"))
+        .to_string();
+    let live = LiveRosterWorker::start(&pseudonym);
+    let refused_live = route_request(
+        &mut consumer,
+        route,
+        71,
+        serde_json::json!({ "method": "engram.purge", "params": {
+            "confirmPhrase": "delete my cloud backups permanently",
+            "workerUrl": live.url,
+            "accountJwt": "unused",
+        }}),
+    )
+    .await;
+    assert_eq!(
+        refused_live.header.ty,
+        FrameType::Error,
+        "a live account must not reconcile as purged"
+    );
+    let still_live = route_request(
+        &mut consumer,
+        route,
+        72,
+        serde_json::json!({ "method": "engram.unenroll", "params": {
+            "confirmPhrase": "delete my local engram enrollment",
+        }}),
+    )
+    .await;
+    assert_eq!(still_live.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&still_live.body).unwrap();
+    assert_eq!(
+        body["code"], "account_still_live",
+        "an account that still lists this device must keep its keystore: {body}"
+    );
+
+    // Second control: a 200 that does not carry a roster field must NOT read as
+    // an empty roster. This is the shape a wire change or a wrong route would
+    // produce, and reading an absent field as "no devices" would delete the
+    // keystore on a misunderstanding rather than on an observation.
+    let fieldless = RosterlessWorker::start();
+    let refused_fieldless = route_request(
+        &mut consumer,
+        route,
+        66,
+        serde_json::json!({ "method": "engram.purge", "params": {
+            "confirmPhrase": "delete my cloud backups permanently",
+            "workerUrl": fieldless.url,
+            "accountJwt": "unused",
+        }}),
+    )
+    .await;
+    assert_eq!(refused_fieldless.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&refused_fieldless.body).unwrap();
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("roster"),
+        "a response with no roster field must be refused by name: {body}"
+    );
+
+    let reconciled = rpc(
+        &mut consumer,
+        route,
+        64,
+        "engram.purge",
+        serde_json::json!({
+            "confirmPhrase": "delete my cloud backups permanently",
+            "workerUrl": worker.url,
+            "accountJwt": "unused-because-the-account-is-absent",
+        }),
+    )
+    .await;
+    assert_eq!(
+        reconciled["result"]["job"]["reconciled"],
+        serde_json::json!(true),
+        "an absent account should record the purge another route completed: {reconciled}"
+    );
+    assert_eq!(reconciled["result"]["purged"], serde_json::json!(true));
+    let unenrolled = rpc(
+        &mut consumer,
+        route,
+        65,
+        "engram.unenroll",
+        serde_json::json!({ "confirmPhrase": "delete my local engram enrollment" }),
+    )
+    .await;
+    assert_eq!(
+        unenrolled["result"]["unenrolled"],
+        serde_json::json!(true),
+        "unenroll must succeed once the purge is recorded: {unenrolled}"
+    );
+    drop(daemon);
+}
+
+/// Answers 200 with a roster that CONTAINS the calling device: a live account.
+struct LiveRosterWorker {
+    url: String,
+    _thread: thread::JoinHandle<()>,
+}
+
+impl LiveRosterWorker {
+    fn start(pseudonym: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body = format!(
+            r#"{{"account_generation":1,"used_bytes":0,"quota_bytes":0,"current_rank":0,"purging":false,"roster":["{pseudonym}"],"control_head":"","pending_deletion":0,"migration_pending_count":0}}"#
+        );
+        let handle = thread::spawn(move || {
+            for mut stream in listener.incoming().flatten().take(8) {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+            }
+        });
+        Self {
+            url,
+            _thread: handle,
+        }
+    }
+}
+
+/// Answers 200 with no `roster` field: the shape a wire change would produce.
+struct RosterlessWorker {
+    url: String,
+    _thread: thread::JoinHandle<()>,
+}
+
+impl RosterlessWorker {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            for mut stream in listener.incoming().flatten().take(8) {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let body = br#"{"account_generation":0,"quota_bytes":0}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        Self {
+            url,
+            _thread: handle,
+        }
+    }
+}
+
 struct VersionOneWorker {
     url: String,
     _thread: thread::JoinHandle<()>,

@@ -4033,7 +4033,9 @@ impl EngramState {
             // that intent, the same observation means NOT ENROLLED. The local
             // intent is the only witness because successful deletion destroys
             // the server-side purge flag and roster.
-            if purge_account_absent(&target, ks.account_id).map_err(cloud_route_error)? {
+            if purge_account_absent(&target, ks.account_id, ks.device_pseudonym)
+                .map_err(cloud_route_error)?
+            {
                 return complete_local_purge(
                     kf,
                     store,
@@ -4042,6 +4044,40 @@ impl EngramState {
                 );
             }
         } else {
+            // A purge completed by any route other than this method leaves the
+            // module holding keys for an account that no longer exists, and the
+            // unenroll gate reads a LOCAL flag only this method sets -- so
+            // without this branch the enrollment can never be deleted and there
+            // is deliberately no force flag. The v1->v2 cutover produces
+            // exactly that state: the pre-cutover account's device is not in
+            // the new roster, so the sweep had to be driven by a bootstrap
+            // identity outside the module.
+            //
+            // The ambiguity the pending-intent witness exists to resolve
+            // (absent means purged, or absent means never enrolled) cannot
+            // arise here: a keystore naming this account IS the witness that we
+            // were enrolled to it. A transport failure still returns Err and is
+            // propagated, so nothing is recorded on a network outage -- only a
+            // definitive answer that the account is gone.
+            if purge_account_absent(&target, ks.account_id, ks.device_pseudonym)
+                .map_err(cloud_route_error)?
+            {
+                // Completion is only recordable against a dispatched intent, so
+                // write the intent first rather than adding a second way to set
+                // the purged flag. The ordering invariant is unchanged (intent,
+                // then completion) and both rows describe what is now true.
+                store
+                    .put_pending_purge(engram_store::PendingPurge {
+                        account_id: ks.account_id,
+                    })
+                    .map_err(store_error)?;
+                return complete_local_purge(
+                    kf,
+                    store,
+                    ks.account_id,
+                    json!({"ok":"purged","reconciled":true,"detail":"the account was already absent; recorded the purge that another route completed"}),
+                );
+            }
             sync_chain(&target, &ks, kf)?;
             ks = self.enrollment().ok_or((
                 "keystore_failed".into(),
@@ -4075,27 +4111,29 @@ impl EngramState {
                         json!({"ok":"purged","reconciled":true,"evidence":"purge_fence"}),
                     );
                 }
-                Err(error) => match purge_account_absent(&target, ks.account_id) {
-                    Ok(true) => {
-                        return complete_local_purge(
-                            kf,
-                            store,
-                            ks.account_id,
-                            json!({"ok":"purged","reconciled":true}),
-                        );
-                    }
-                    // Name the mint outcome alongside the sweep error. A bare
-                    // fallback error reports the expired account JWT and hides
-                    // whichever refusal actually stopped the sweep.
-                    Ok(false) | Err(_) => {
-                        return Err((
-                            "cloud_unreachable".into(),
-                            format!(
+                Err(error) => {
+                    match purge_account_absent(&target, ks.account_id, ks.device_pseudonym) {
+                        Ok(true) => {
+                            return complete_local_purge(
+                                kf,
+                                store,
+                                ks.account_id,
+                                json!({"ok":"purged","reconciled":true}),
+                            );
+                        }
+                        // Name the mint outcome alongside the sweep error. A bare
+                        // fallback error reports the expired account JWT and hides
+                        // whichever refusal actually stopped the sweep.
+                        Ok(false) | Err(_) => {
+                            return Err((
+                                "cloud_unreachable".into(),
+                                format!(
                                 "purge sweep failed ({error:?}); worker token mint: {mint_outcome}"
                             ),
-                        ))
+                            ))
+                        }
                     }
-                },
+                }
             };
             let terminal = result["ok"].as_str() == Some("purged")
                 || result["status"].as_str() == Some("purged")
@@ -5923,12 +5961,37 @@ fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
     }
 }
 
+/// Is this device's enrollment gone from the cloud?
+///
+/// Not "does the account exist": a purged account and a never-used one are
+/// indistinguishable, because purge deletes the rows rather than marking them.
+/// The answerable question is whether the cloud still lists THIS device, and
+/// the local keystore supplies the subject. `/state` is also the only account
+/// read an account JWT may make -- `/chain` and `/roster` require a device
+/// token, which an account with an empty roster cannot mint, so a 404 there is
+/// unobservable by construction.
+///
+/// Fails closed in both directions that matter: a transport failure returns
+/// Err rather than "absent", and a response with NO roster field returns Err
+/// rather than reading a missing field as an empty roster. The caller deletes
+/// the only copy of a device key on the strength of this answer.
 fn purge_account_absent(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
+    device_pseudonym: [u8; 16],
 ) -> Result<bool, cloud::CloudError> {
-    match target.get_chain(&account_id, 0) {
-        Ok(chain) => Ok(chain.is_empty()),
+    match target.get_state(&account_id) {
+        Ok(state) => {
+            let roster = state.get("roster").and_then(|value| value.as_array()).ok_or(
+                cloud::CloudError::Http(
+                    "account state has no roster field; refusing to read an absent field as an empty roster".into(),
+                ),
+            )?;
+            let mine = hex16(&device_pseudonym);
+            Ok(!roster
+                .iter()
+                .any(|device| device.as_str() == Some(mine.as_str())))
+        }
         Err(cloud::CloudError::Rejected(404, _)) => Ok(true),
         Err(error) => Err(error),
     }

@@ -4674,50 +4674,47 @@ impl EngramStore {
     /// ceremony witnesses, session state, or GC progress from the purged account.
     /// The fenced transaction keeps the old account state intact unless every
     /// table is cleared and the generation allocator is reset together.
+    /// Forget every row that belongs to the account this device was enrolled
+    /// to, keeping only what belongs to the DEVICE or to the store itself.
+    ///
+    /// The table list is derived from `sqlite_master` rather than written out
+    /// here. A hand-written list is checked against nothing: migration 36
+    /// dropped six tables and left their names in this function, so unenroll
+    /// failed outright with `no such table: gc_plan_wal` -- and the opposite
+    /// error is worse, because a table added later would simply never be
+    /// cleared and account state would survive an unenrolment silently.
+    /// Deriving the list inverts that failure direction: a new table is
+    /// forgotten by default, which is what unenroll means, and anything that
+    /// must SURVIVE has to be named in `KEEP` where the decision is visible.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
-        const ACCOUNT_STATE_TABLES: &[&str] = &[
-            "staging_journal",
-            "generations",
-            "generation_retirement_tombstones",
-            "dedup_map",
-            "dedup_map_chunks",
-            "dedup_map_meta",
-            "restore_journal",
-            "restore_unit_runs",
-            "lease_state",
-            "journal_chain",
-            "gc_plan_wal",
-            "gc_sweeps",
-            "gc_preview_walk_consumers",
-            "gc_preview_walk_pages",
-            "gc_preview_walk",
-            "gc_preview_cadence",
-            "session_roots",
-            "fork_nonces",
-            "root_store",
-            "session_watermarks",
-            "retired_roots",
-            "writer_claim_watermarks",
-            "session_wal_records",
-            "writer_upload_watermarks",
-            "writer_fold_state",
-            "pending_enrollment",
-            "pending_recovery_confirm",
-            "enrollment_challenges",
-            "enrollment_intents",
-            "pending_control_appends",
-            "rotation_wal",
-            "pending_purge",
-            "cloud_state",
-            "capture_refusal_modules",
-            "capture_refusal_latch",
-            "capture_attempt_latch",
-        ];
+        // Owned by the store or the device, not by the account: the migration
+        // ledger (clearing it would re-run every migration), the lease fence,
+        // and SQLite's own bookkeeping.
+        const KEEP: &[&str] = &["cortexkit_schema_version", "cortexkit_lease"];
 
         self.inner.with_conn_fenced(|conn| {
-            for table in ACCOUNT_STATE_TABLES {
-                conn.execute(&format!("DELETE FROM {table}"), [])?;
+            let mut tables = Vec::new();
+            {
+                let mut statement = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' \
+                     AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    tables.push(row.get::<_, String>(0)?);
+                }
             }
+            for table in tables {
+                if KEEP.contains(&table.as_str()) {
+                    continue;
+                }
+                conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+            }
+            // The generation allocator is a floor rather than a row set: a
+            // fresh enrolment starts a new account at sequence 1, and leaving
+            // the previous account's high-water mark behind would make the
+            // first generation's signed identity depend on a history the new
+            // account does not have.
             conn.execute(
                 "INSERT INTO generation_seq_watermark(id,reserved_through) VALUES(1,0)
                  ON CONFLICT(id) DO UPDATE SET reserved_through=0",
