@@ -315,13 +315,22 @@ pub(crate) fn page_map_plaintext_budget() -> usize {
         as usize
 }
 
+// The production-Worker sweep stored a 1.25 MiB ciphertext object while 6,
+// 12, and 16 MiB objects lost the connection. Emit PageMaps in the largest
+// demonstrated-safe class, retaining 4.75 MiB (79%) below the first failure.
+// The 32 bytes are the raw envelope's plaintext prefix and AEAD tag.
+const PAGE_MAP_CHUNK_PLAINTEXT_BUDGET: usize = 5 * 1024 * 1024 / 4 - 32;
+#[cfg(test)]
+const PAGE_MAP_MAX_EMITTED_WIRE_BYTES: u64 =
+    5 * 1024 * 1024 / 4 + crate::fmt::OBJECT_HEADER_LEN as u64;
+
 // Fixed-width rows make chunk capacity exact. Chunks contain only whole rows;
 // the root's JSON header owns the slab-reference dictionary used to decode them.
 fn split_page_map(
     mut map: PageMap,
     mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
 ) -> Result<PageMap, DbCaptureError> {
-    let budget = page_map_plaintext_budget();
+    let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
     let header_len = serde_json::to_vec(&map.header)
         .map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?
         .len();
@@ -384,7 +393,7 @@ fn project_page_map_closure(
         wire_len: u64::MAX,
         wire_b3: [255; 32],
     };
-    let budget = page_map_plaintext_budget();
+    let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
     let retained_head = head;
     let head = head.filter(|h| h.header.seq < 30 && h.header.page_bytes == page_bytes);
     let rows = pages.max(head.map_or(0, |h| h.header.page_count as u64));
@@ -405,9 +414,10 @@ fn project_page_map_closure(
         slabs + retained_slabs + retained_maps + 1 + chunks,
     )]);
     check_page_map_closure(&counts)?;
-    // The generation-closure check bounds the number of slabs that can remain
-    // live. Build a maximum-size JSON SlabRef dictionary only after it passes.
-    let projected_slabs = vec![slab.clone(); (slabs + retained_slabs) as usize];
+    // A map header's dictionary contains only slabs named by that map's
+    // emitted rows, not every retained slab in the generation closure. A base
+    // emits at most `slabs` distinct references; a patch emits fewer rows.
+    let projected_slabs = vec![slab.clone(); slabs as usize];
     let root = PageMap {
         header: PageMapHeader {
             format_version: PAGE_MAP_FORMAT_VERSION,
@@ -1968,10 +1978,11 @@ mod tests {
         let declaration = crate::publish::publication_declaration(&split, &[0; 32]).unwrap();
         let head =
             materialize_page_map(&capture.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        assert!(head.map_objects.len() > 2);
         assert!(head
             .map_objects
             .iter()
-            .any(|obj| obj.wire_len > 5 * 1024 * 1024));
+            .all(|obj| obj.wire_len <= PAGE_MAP_MAX_EMITTED_WIRE_BYTES));
         for claim in &declaration.closure {
             let wire = fs::read(st.dir.join(hex(&claim.object_id))).unwrap();
             assert_eq!(
@@ -2090,7 +2101,10 @@ mod tests {
         let fetch = |obj: &ObjRef| fetch_staged_map(&st, obj);
         let root = PageMap::decode(&fetch(&capture.map_tip).unwrap()).unwrap();
         assert!(root.rows.is_empty());
-        assert_eq!(root.header.chunks.len(), 2);
+        assert!(
+            root.header.chunks.len() >= 14,
+            "production-size map must exercise the measured emission boundary"
+        );
         let closure: HashSet<_> = capture
             .items
             .iter()
@@ -2100,7 +2114,12 @@ mod tests {
             .collect();
         for chunk in &root.header.chunks {
             assert!(closure.contains(&chunk.object_id));
-            assert!(chunk.wire_len <= crate::envelope::wire_cap(ObjectType::PageMap));
+            assert!(
+                chunk.wire_len <= PAGE_MAP_MAX_EMITTED_WIRE_BYTES,
+                "PageMap chunk {} bytes exceeded the measured-safe emission size {}",
+                chunk.wire_len,
+                PAGE_MAP_MAX_EMITTED_WIRE_BYTES
+            );
             let _ = fetch(chunk).unwrap();
         }
         audit_map_closure(&capture.map_tip, &closure, &fetch).unwrap();
