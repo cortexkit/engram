@@ -29,7 +29,8 @@
 //! - a module data dir WITHOUT a descriptor is NOT ENROLLED (reported
 //!   as such, never guessed at);
 //! - a descriptor whose module_id mismatches its directory name is an
-//!   ERROR (never captured under either name).
+//!   ERROR (never captured under either name), with the single narrow
+//!   exception described on `ModuleCatalog::SkippedCopy`.
 
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,28 @@ pub enum ModuleCatalog {
     NotEnrolled { module_id: String, stores: usize },
     /// Descriptor present or expected but unreadable/rejected — fleet capture must refuse.
     Invalid { module_id: String, error: String },
+    /// A descriptor naming a module that is enrolled from its OWN directory:
+    /// a copy of that module's directory, not a module. Capture passes over it.
+    ///
+    /// This is the ONLY descriptor rejection that is ever skipped, and it is
+    /// skipped only when the named module was independently discovered and
+    /// enrolled, so nothing goes uncaptured by passing over this directory.
+    /// A mismatch with no enrolled owner stays `Invalid`: that shape cannot be
+    /// told apart from a module that was renamed, and skipping it would stop
+    /// backing that module up while every surface still read healthy.
+    ///
+    /// The alternative — refusing the whole walk — is what a single stray
+    /// directory copy did on a live box: one `claustrum-premigration-<date>/`
+    /// snapshot beside the real `claustrum/` failed fleet capture for all 20+
+    /// modules until it was removed by hand.
+    SkippedCopy {
+        /// The directory holding the copy, named as it sits on disk.
+        directory: String,
+        /// The module its descriptor declared, which is enrolled elsewhere.
+        claimed_module_id: String,
+        /// Why passing over this directory dropped nothing.
+        reason: String,
+    },
 }
 
 /// The complete result of one fleet walk, or the reason no complete result exists.
@@ -145,7 +168,7 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
         }
     }
     dirs.sort();
-    let mut modules = Vec::new();
+    let mut walked = Vec::new();
     for dir in dirs {
         let module_id = dir
             .file_name()
@@ -156,56 +179,126 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let stores = count_top_level_stores(&dir);
-                modules.push(ModuleCatalog::NotEnrolled { module_id, stores });
+                walked.push(Walked::Classified(ModuleCatalog::NotEnrolled {
+                    module_id,
+                    stores,
+                }));
                 continue;
             }
             Err(error) => {
-                modules.push(ModuleCatalog::Invalid {
+                walked.push(Walked::Classified(ModuleCatalog::Invalid {
                     module_id,
                     error: format!(
                         "reading descriptor metadata {}: {error}",
                         descriptor_path.display()
                     ),
-                });
+                }));
                 continue;
             }
         }
         let outcome = match std::fs::read_to_string(&descriptor_path) {
-            Err(e) => ModuleCatalog::Invalid {
+            Err(e) => Walked::Classified(ModuleCatalog::Invalid {
                 module_id,
                 error: format!("unreadable descriptor: {e}"),
-            },
+            }),
             Ok(json) => match engram_core::catalog::plan(&json) {
-                Err(e) => ModuleCatalog::Invalid {
+                Err(e) => Walked::Classified(ModuleCatalog::Invalid {
                     module_id,
                     error: format!("descriptor rejected: {e:?}"),
-                },
+                }),
                 Ok(plan) => {
-                    // Ruling pin: module_id must match the dir name.
+                    // Ruling pin: module_id must match the dir name. The verdict
+                    // on a mismatch depends on whether the named module turns up
+                    // enrolled somewhere else in this same walk, which is not
+                    // known until every directory has been read, so the decision
+                    // waits for the second pass below.
                     if plan.module_id != module_id {
-                        ModuleCatalog::Invalid {
-                            module_id: module_id.clone(),
-                            error: format!(
-                                "descriptor module_id '{}' does not match directory '{}'",
-                                plan.module_id, module_id
-                            ),
+                        Walked::ModuleIdMismatch {
+                            directory: module_id,
+                            claimed_module_id: plan.module_id,
                         }
                     } else {
-                        ModuleCatalog::Enrolled {
+                        Walked::Classified(ModuleCatalog::Enrolled {
                             module_id,
                             data_dir: dir,
                             plan,
-                        }
+                        })
                     }
                 }
             },
         };
-        modules.push(outcome);
+        walked.push(outcome);
     }
     FleetDiscovery {
-        modules,
+        modules: settle_module_id_mismatches(walked),
         error: None,
     }
+}
+
+/// A directory read during the walk, before mismatched descriptors are judged.
+enum Walked {
+    Classified(ModuleCatalog),
+    /// A descriptor that parsed but declared a module other than its directory.
+    ModuleIdMismatch {
+        directory: String,
+        claimed_module_id: String,
+    },
+}
+
+/// Decide every module_id/directory mismatch against the modules this SAME
+/// walk enrolled. This is where the "is the named module enrolled elsewhere?"
+/// question is answered, and it needs the finished walk: a copy can sort before
+/// the directory that owns its module.
+///
+/// Only a module enrolled from its own directory counts as the owner. A
+/// directory that is merely present, or present and itself rejected, leaves the
+/// named module uncaptured, so a copy naming it stays fatal. Two copies naming
+/// the same module with no enrolled owner are therefore both fatal without
+/// needing a separate ambiguity rule: neither can be shown redundant, and
+/// picking one to capture under would be a guess.
+fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
+    let enrolled: std::collections::HashSet<String> = walked
+        .iter()
+        .filter_map(|entry| match entry {
+            Walked::Classified(ModuleCatalog::Enrolled { module_id, .. }) => {
+                Some(module_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    walked
+        .into_iter()
+        .map(|entry| match entry {
+            Walked::Classified(module) => module,
+            Walked::ModuleIdMismatch {
+                directory,
+                claimed_module_id,
+            } => {
+                if enrolled.contains(&claimed_module_id) {
+                    ModuleCatalog::SkippedCopy {
+                        reason: format!(
+                            "descriptor module_id '{claimed_module_id}' does not match directory \
+                             '{directory}'; module '{claimed_module_id}' is separately enrolled \
+                             from its own directory and is captured from there, so this copy was \
+                             skipped without dropping a module"
+                        ),
+                        directory,
+                        claimed_module_id,
+                    }
+                } else {
+                    ModuleCatalog::Invalid {
+                        error: format!(
+                            "descriptor module_id '{claimed_module_id}' does not match directory \
+                             '{directory}'; no enrolled '{claimed_module_id}' directory was \
+                             discovered, so this may be a renamed module and skipping it would \
+                             silently stop capturing it"
+                        ),
+                        module_id: directory,
+                    }
+                }
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -320,12 +413,15 @@ mod tests {
         .unwrap();
         // Not enrolled (no descriptor).
         std::fs::create_dir_all(home.join("bare")).unwrap();
-        // module_id mismatch — fail loud.
+        // module_id mismatch naming a module nothing enrolled — fail loud.
+        // (The name it claims is deliberately absent from this walk: a mismatch
+        // naming an ENROLLED module is the skippable copy case, which
+        // `a_copy_of_an_enrolled_module_is_skipped_not_fatal` covers.)
         let evil = home.join("evilmod");
         std::fs::create_dir_all(&evil).unwrap();
         std::fs::write(
             evil.join("engram-catalog.json"),
-            r#"{"schema_version":1,"module_id":"goodmod","entries":[]}"#,
+            r#"{"schema_version":1,"module_id":"absentmod","entries":[]}"#,
         )
         .unwrap();
         // Unparseable descriptor — invalid, never a guess.
@@ -351,6 +447,181 @@ mod tests {
         assert!(
             matches!(&found[3], ModuleCatalog::Enrolled { module_id, plan, .. } if module_id == "goodmod" && plan.include.len() == 1)
         );
+    }
+
+    /// Write a directory holding a descriptor that declares `claimed`.
+    fn write_descriptor(home: &Path, directory: &str, claimed: &str) {
+        let dir = home.join(directory);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("engram-catalog.json"),
+            format!(r#"{{"schema_version":1,"module_id":"{claimed}","entries":[]}}"#),
+        )
+        .unwrap();
+    }
+
+    /// The unblock: a snapshot copy of an enrolled module's directory is a copy,
+    /// not a module. The module it names is captured from its own directory, so
+    /// the copy is skipped instead of failing the walk for every module on the
+    /// box.
+    ///
+    /// One copy sorts before the owning directory and one after, because the
+    /// walk reads directories in sorted order: judging a mismatch while walking
+    /// would answer differently depending on which side of the owner it landed.
+    #[test]
+    fn a_copy_of_an_enrolled_module_is_skipped_not_fatal() {
+        let home = tempdir();
+        let owner = home.join("claustrum");
+        std::fs::create_dir_all(owner.join("docs")).unwrap();
+        std::fs::write(
+            owner.join("engram-catalog.json"),
+            r#"{"schema_version":1,"module_id":"claustrum","entries":[
+                {"entry_id":"claustrum/tree","class":"portable","mechanism":"filetree","path":"docs"}
+            ]}"#,
+        )
+        .unwrap();
+        write_descriptor(&home, "archived-claustrum-20260901", "claustrum");
+        write_descriptor(&home, "claustrum-premigration-20260919-185240", "claustrum");
+
+        let discovery = discover(&home);
+        assert_eq!(discovery.error, None);
+        let found = discovery.modules;
+        assert_eq!(found.len(), 3);
+
+        let skipped = |directory: &str| {
+            found
+                .iter()
+                .find_map(|module| match module {
+                    ModuleCatalog::SkippedCopy {
+                        directory: found_dir,
+                        claimed_module_id,
+                        reason,
+                    } if found_dir == directory => Some((claimed_module_id, reason)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{directory} must be skipped, not fatal: {found:?}"))
+        };
+        for directory in [
+            "archived-claustrum-20260901",
+            "claustrum-premigration-20260919-185240",
+        ] {
+            let (claimed, reason) = skipped(directory);
+            assert_eq!(claimed, "claustrum");
+            assert!(
+                reason.contains("separately enrolled"),
+                "the reason must say why skipping dropped nothing: {reason}"
+            );
+        }
+        assert!(
+            found.iter().any(|module| matches!(module,
+                ModuleCatalog::Enrolled { module_id, plan, .. }
+                    if module_id == "claustrum" && plan.include.len() == 1)),
+            "the real module is still captured from its own directory: {found:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The control, and the one that matters: with no enrolled `claustrum`, the
+    /// same descriptor may be a module that was RENAMED. Skipping it would stop
+    /// capturing that module while every surface still reported healthy, which
+    /// is the defect the fail-closed rule exists to prevent.
+    #[test]
+    fn a_mismatch_with_no_enrolled_owner_stays_fatal() {
+        let home = tempdir();
+        write_descriptor(&home, "claustrum-premigration-20260919-185240", "claustrum");
+
+        let discovery = discover(&home);
+        assert_eq!(discovery.error, None);
+        let found = discovery.modules;
+        assert_eq!(found.len(), 1);
+        assert!(
+            matches!(&found[0], ModuleCatalog::Invalid { module_id, error }
+                if module_id == "claustrum-premigration-20260919-185240"
+                    && error.contains("does not match directory")
+                    && error.contains("renamed module")),
+            "a mismatch nothing owns must fail loud: {:?}",
+            found[0]
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A directory that merely EXISTS under the claimed name does not make the
+    /// copy safe: nothing captures that module either way, so the copy could
+    /// still be the only descriptor a renamed module has.
+    #[test]
+    fn an_owner_directory_that_is_not_enrolled_does_not_make_a_copy_skippable() {
+        let home = tempdir();
+        std::fs::create_dir_all(home.join("claustrum")).unwrap();
+        write_descriptor(&home, "claustrum-premigration-20260919-185240", "claustrum");
+
+        let discovery = discover(&home);
+        assert_eq!(discovery.error, None);
+        assert!(
+            discovery.modules.iter().any(|module| matches!(
+                module,
+                ModuleCatalog::Invalid { module_id, .. }
+                    if module_id == "claustrum-premigration-20260919-185240"
+            )),
+            "only an ENROLLED owner makes the copy redundant: {:?}",
+            discovery.modules
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Two directories naming the same module with no enrolled owner: neither
+    /// can be shown redundant, and choosing one to capture under would be a
+    /// guess. Both stay fatal.
+    #[test]
+    fn two_copies_of_an_unenrolled_module_are_both_fatal() {
+        let home = tempdir();
+        write_descriptor(&home, "claustrum-copy-a", "claustrum");
+        write_descriptor(&home, "claustrum-copy-b", "claustrum");
+
+        let discovery = discover(&home);
+        assert_eq!(discovery.error, None);
+        let fatal = discovery
+            .modules
+            .iter()
+            .filter(|module| matches!(module, ModuleCatalog::Invalid { .. }))
+            .count();
+        assert_eq!(
+            fatal, 2,
+            "both ambiguous copies must refuse: {:?}",
+            discovery.modules
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The skip is allowed for exactly one rejection kind. A descriptor that
+    /// cannot be parsed never names a module, so nothing can be shown to own
+    /// it — even in a directory that otherwise looks exactly like a copy of an
+    /// enrolled module.
+    #[test]
+    fn an_unparseable_descriptor_beside_an_enrolled_module_stays_fatal() {
+        let home = tempdir();
+        write_descriptor(&home, "claustrum", "claustrum");
+        let copy = home.join("claustrum-premigration-20260919-185240");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("engram-catalog.json"), "{").unwrap();
+
+        let discovery = discover(&home);
+        assert_eq!(discovery.error, None);
+        assert!(
+            discovery.modules.iter().any(|module| matches!(
+                module,
+                ModuleCatalog::Invalid { module_id, error }
+                    if module_id == "claustrum-premigration-20260919-185240"
+                        && error.contains("descriptor rejected")
+            )),
+            "only a module_id/directory mismatch is ever skippable: {:?}",
+            discovery.modules
+        );
+
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

@@ -1906,6 +1906,10 @@ impl EngramState {
         let mut excluded = Vec::new();
         let mut uncapturable_entry_count = None;
         let mut invalid_descriptor_count = None;
+        // Directories whose descriptor named a module that is enrolled from its
+        // own directory. Capture passes over them; this is where a reader sees
+        // that it did, and why that was safe.
+        let mut skipped_descriptor_copies: Vec<serde_json::Value> = Vec::new();
         if let Some(kf) = self.keystore.as_ref() {
             if let Some(data_home) = kf.data_dir().parent() {
                 let discovery = fleet::discover(data_home);
@@ -2006,6 +2010,30 @@ impl EngramState {
                             }
                             fleet.push(json!({
                                 "module": module_id, "status": "invalid", "error": error,
+                            }));
+                        }
+                        fleet::ModuleCatalog::SkippedCopy {
+                            directory,
+                            claimed_module_id,
+                            reason,
+                        } => {
+                            // Deliberately NOT counted in `invalidDescriptors`:
+                            // that count is what a reader checks to learn
+                            // whether capture is refusing, and a skipped copy
+                            // does not refuse anything. It gets its own named
+                            // list instead, so "a copy was passed over" cannot
+                            // read as either "capture is blocked" or "nothing
+                            // was wrong".
+                            skipped_descriptor_copies.push(json!({
+                                "directory": directory.clone(),
+                                "claimedModule": claimed_module_id.clone(),
+                                "reason": reason.clone(),
+                            }));
+                            fleet.push(json!({
+                                "module": directory,
+                                "status": "skipped_copy",
+                                "claimedModule": claimed_module_id,
+                                "reason": reason,
                             }));
                         }
                     }
@@ -2348,6 +2376,7 @@ impl EngramState {
             "captureAttempt": capture_attempt,
             "unprotectedModules": unprotected_modules,
             "invalidDescriptors": invalid_descriptor_count,
+            "skippedDescriptorCopies": skipped_descriptor_copies,
             "fleet": fleet,
             "excludedEntries": excluded,
             "gc": gc,
@@ -7900,6 +7929,26 @@ impl EngramState {
                             }));
                             invalid_descriptors.push((module_id, error));
                         }
+                        fleet::ModuleCatalog::SkippedCopy {
+                            directory,
+                            claimed_module_id,
+                            reason,
+                        } => {
+                            // A copy of a module's directory, not a module: the
+                            // module it names is captured from its own
+                            // directory in this same run, so passing over this
+                            // one drops nothing. Loud anyway — a directory
+                            // nobody meant to leave here is still a finding.
+                            eprintln!(
+                                "engram: skipped fleet descriptor copy in {directory}: {reason}"
+                            );
+                            fleet_status.push(json!({
+                                "module": directory,
+                                "status": "skipped_copy",
+                                "claimedModule": claimed_module_id,
+                                "reason": reason,
+                            }));
+                        }
                     }
                 }
                 if !invalid_descriptors.is_empty() {
@@ -10627,6 +10676,15 @@ fn capture_environment_token(state: &EngramState, params: &serde_json::Value) ->
                             fleet::ModuleCatalog::Invalid { module_id, error } => {
                                 hasher.update(module_id.as_bytes());
                                 hasher.update(error.as_bytes());
+                            }
+                            fleet::ModuleCatalog::SkippedCopy {
+                                directory,
+                                claimed_module_id,
+                                reason,
+                            } => {
+                                hasher.update(directory.as_bytes());
+                                hasher.update(claimed_module_id.as_bytes());
+                                hasher.update(reason.as_bytes());
                             }
                         }
                     }
@@ -15314,6 +15372,37 @@ mod tests {
         .unwrap();
     }
 
+    /// Write a directory that is a COPY of another module's data dir: the
+    /// descriptor it carries still declares `claimed_module`, which is what a
+    /// `cp -a` snapshot beside the real module looks like on disk.
+    fn write_fleet_directory_copy(
+        data_home: &std::path::Path,
+        directory: &str,
+        claimed_module: &str,
+        entries: &[(&str, &str, u8)],
+    ) {
+        let copy_dir = data_home.join(directory);
+        let declarations = entries
+            .iter()
+            .map(|(entry_id, path, byte)| {
+                std::fs::create_dir_all(copy_dir.join(path)).unwrap();
+                std::fs::write(copy_dir.join(path).join("data.bin"), vec![*byte; 96_000]).unwrap();
+                format!(
+                    r#"{{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"{path}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+        std::fs::write(
+            copy_dir.join("engram-catalog.json"),
+            format!(
+                r#"{{"schema_version":1,"module_id":"{claimed_module}","entries":[{declarations}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
     fn write_fleet_descriptor(data_home: &std::path::Path, directory: &str, descriptor: &str) {
         let module_dir = data_home.join(directory);
         std::fs::create_dir_all(&module_dir).unwrap();
@@ -15760,6 +15849,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    /// A skipped copy is not a clean fleet, and a reader must be able to tell
+    /// the two apart. Both arms run against the same fixture: the status read
+    /// BEFORE the copy exists is the control, and without it a surface that
+    /// always listed something would pass the second half.
+    #[test]
+    fn backup_status_names_the_skipped_descriptor_copy_and_why_it_was_safe() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "claustrum", "claustrum/state", 0x11);
+
+        let clean = state.status(&json!({}));
+        assert_eq!(clean["invalidDescriptors"], json!(0));
+        assert_eq!(
+            clean["skippedDescriptorCopies"],
+            json!([]),
+            "nothing was wrong, so nothing is listed"
+        );
+
+        write_fleet_descriptor(
+            &data_home,
+            "claustrum-premigration-20260919-185240",
+            r#"{"schema_version":1,"module_id":"claustrum","entries":[]}"#,
+        );
+
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["invalidDescriptors"],
+            json!(0),
+            "a skipped copy refuses nothing, so it must not read as a blocked capture"
+        );
+        let copies = status["skippedDescriptorCopies"].as_array().unwrap();
+        assert_eq!(copies.len(), 1, "{status}");
+        assert_eq!(
+            copies[0]["directory"],
+            json!("claustrum-premigration-20260919-185240")
+        );
+        assert_eq!(copies[0]["claimedModule"], json!("claustrum"));
+        let reason = copies[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("does not match directory") && reason.contains("separately enrolled"),
+            "the reason must carry both what was wrong and why skipping was safe: {reason}"
+        );
+        let row = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == json!("claustrum-premigration-20260919-185240"))
+            .unwrap_or_else(|| panic!("the copy keeps a fleet row: {status}"));
+        assert_eq!(row["status"], json!("skipped_copy"));
+        assert_eq!(row["claimedModule"], json!("claustrum"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     #[test]
     fn clean_capture_reports_measured_zero_skips() {
         let (path, state, source, descriptor) = backup_test_fixture();
@@ -16178,6 +16321,219 @@ mod tests {
                 .len(),
             1
         );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// The unblock. A directory copy of an enrolled module's data dir used to
+    /// fail fleet capture for EVERY module on the box, because a rejected
+    /// descriptor refuses the whole run. The module the copy names is captured
+    /// from its own directory, so the copy is passed over and every module
+    /// (including the one it names) is still captured.
+    #[test]
+    fn fleet_capture_proceeds_past_a_copy_of_an_enrolled_module() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module_entries(
+            &data_home,
+            "claustrum",
+            &[
+                ("claustrum/store", "store", 0x11),
+                ("claustrum/trust", "trust", 0x22),
+            ],
+        );
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x33);
+        // The copy declares an entry the live module no longer has, so a plan
+        // sourced from the copy would be visible in what got captured.
+        write_fleet_directory_copy(
+            &data_home,
+            "claustrum-premigration-20260919-185240",
+            "claustrum",
+            &[
+                ("claustrum/store", "store", 0x44),
+                ("claustrum/trust", "trust", 0x55),
+                ("claustrum/premigration-scratch", "scratch", 0x66),
+            ],
+        );
+
+        let result = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        assert_eq!(
+            result["entries"],
+            json!(3),
+            "alpha plus claustrum's own two entries, nothing from the copy: {result}"
+        );
+        let fleet = result["fleet"].as_array().unwrap();
+        let copy_row = fleet
+            .iter()
+            .find(|module| module["module"] == json!("claustrum-premigration-20260919-185240"))
+            .unwrap_or_else(|| panic!("the copy must still be reported: {fleet:?}"));
+        assert_eq!(copy_row["status"], json!("skipped_copy"));
+        assert_eq!(copy_row["claimedModule"], json!("claustrum"));
+        assert!(
+            copy_row["reason"]
+                .as_str()
+                .unwrap()
+                .contains("separately enrolled"),
+            "{copy_row}"
+        );
+        assert!(
+            fleet
+                .iter()
+                .any(|module| module["module"] == json!("claustrum")
+                    && module["status"] == json!("captured")),
+            "the named module is captured from its own directory: {fleet:?}"
+        );
+        assert!(
+            fleet.iter().any(|module| module["module"] == json!("alpha")
+                && module["status"] == json!("captured")),
+            "the unrelated module the copy used to block is captured: {fleet:?}"
+        );
+
+        // The plan claustrum was captured under is the one in its OWN
+        // directory: the copy's extra entry appears nowhere.
+        let status = state.status(&json!({}));
+        let planned = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == json!("claustrum"))
+            .unwrap()["plannedEntries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["entryId"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(planned, vec!["claustrum/store", "claustrum/trust"]);
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .list_unpublished_generations()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// The control that matters. With no enrolled `claustrum`, this descriptor
+    /// may belong to a module that was RENAMED, and skipping it would stop
+    /// capturing that module with every surface still reading healthy. Capture
+    /// refuses, exactly as before.
+    #[test]
+    fn descriptor_naming_an_unenrolled_module_still_refuses_fleet_capture() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_directory_copy(
+            &data_home,
+            "claustrum-premigration-20260919-185240",
+            "claustrum",
+            &[("claustrum/store", "store", 0x22)],
+        );
+
+        let error = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(
+            error.1.contains("claustrum-premigration-20260919-185240"),
+            "{}",
+            error.1
+        );
+        assert!(error.1.contains("does not match directory"), "{}", error.1);
+        assert!(error.1.contains("renamed module"), "{}", error.1);
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(None)
+                .unwrap()
+                .is_none(),
+            "a mismatch with no enrolled owner still fails the whole run closed"
+        );
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        assert_eq!(
+            std::fs::read_dir(staging_root)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "descriptor refusal must happen before staging plaintext exists"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// Two directories naming the same module with no enrolled owner: nothing
+    /// says which one is the module, so capture refuses rather than guessing.
+    #[test]
+    fn two_copies_of_an_unenrolled_module_refuse_fleet_capture() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_directory_copy(
+            &data_home,
+            "claustrum-copy-a",
+            "claustrum",
+            &[("claustrum/store", "store", 0x22)],
+        );
+        write_fleet_directory_copy(
+            &data_home,
+            "claustrum-copy-b",
+            "claustrum",
+            &[("claustrum/store", "store", 0x33)],
+        );
+
+        let error = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("claustrum-copy-a"), "{}", error.1);
+        assert!(error.1.contains("claustrum-copy-b"), "{}", error.1);
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// The skip covers exactly one rejection kind. A descriptor that cannot be
+    /// parsed names no module, so nothing can be shown to capture it — even
+    /// sitting in a directory that otherwise looks like a copy of an enrolled
+    /// module.
+    #[test]
+    fn unparseable_descriptor_beside_its_module_still_refuses_fleet_capture() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "claustrum", "claustrum/state", 0x11);
+        write_fleet_descriptor(&data_home, "claustrum-premigration-20260919-185240", "{");
+
+        let error = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(
+            error.1.contains("claustrum-premigration-20260919-185240"),
+            "{}",
+            error.1
+        );
+        assert!(error.1.contains("descriptor rejected"), "{}", error.1);
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
