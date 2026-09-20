@@ -510,8 +510,32 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
     }
 }
 
+/// Never let an `Err` escape the edge.
+///
+/// An escaped error is rendered by the runtime as the body "INTERNAL SERVER
+/// ERROR" -- no route, no reason -- and the analytics plane still counts the
+/// invocation a success, so the failure is invisible on the dashboard and opaque
+/// at the client. The only witness is `wrangler tail`, and its endpoint is not
+/// always reachable.
+///
+/// This cost most of a day on a stalled publish. The client classifies an object
+/// PUT failure as a publish refusal (`cloud.rs`, the `/o/` PUT arm), so a bare
+/// 500 from THIS handler reads as a failure of the publish route and sends the
+/// reader to the wrong plane entirely -- the object route is edge-only and never
+/// touches the Durable Object.
+///
+/// The text is ours: route and error, never caller data.
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let method = req.method().to_string();
+    let path = req.path();
+    match fetch_inner(req, env, ctx).await {
+        Ok(response) => Ok(response),
+        Err(error) => Response::error(format!("edge {method} {path} failed: {error}"), 500),
+    }
+}
+
+async fn fetch_inner(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // Every isolate proves the shared edge/DO receipt authority before serving
     // even health traffic, so a missing deployment secret never degrades into a
     // partially available upload plane.
