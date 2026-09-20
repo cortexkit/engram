@@ -6912,23 +6912,65 @@ fn cloud_target_for_publish(
     )))
 }
 
+/// How many times the version preflight may re-ask when it gets no answer.
+///
+/// Not a general retry budget: it applies only to outcomes that are not an
+/// answer about the worker's version. Small on purpose, because the publish
+/// behind it is what we actually want to spend time on.
+const CLOUD_PLANE_VERSION_ATTEMPTS: u32 = 3;
+
 fn ensure_cloud_plane_version(target: &cloud::CloudTarget) -> Result<(), (String, String)> {
-    match target.ensure_cloud_plane_version() {
-        Ok(_) => Ok(()),
-        Err(cloud::CloudError::CloudPlaneVersionMismatch { found }) => Err((
-            cloud::cloud_plane_version_mismatch_code(),
-            format!(
-                "worker cloud-plane version {} is below the required version 2",
-                found
-                    .map(|version| version.to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
-            ),
-        )),
-        Err(error) => Err((
-            "cloud_health_failed".into(),
-            format!("reading worker cloud-plane version: {error:?}"),
-        )),
+    // The preflight has THREE outcomes, not two: the worker answered and its
+    // version is acceptable, the worker answered and it is too old, or the
+    // check never ran. A transport drop and a 5xx are the third case -- they
+    // say nothing whatsoever about the worker's version -- and collapsing them
+    // into the refusal arm means one blip costs a whole publish cycle, which on
+    // a daily cadence with multi-hour uploads is expensive. Re-asking an
+    // UNANSWERED question is not softening the gate: the gate still fails
+    // closed once the question has actually been answered, and a version
+    // mismatch is never retried because that IS an answer.
+    let mut last: Option<cloud::CloudError> = None;
+    for attempt in 0..CLOUD_PLANE_VERSION_ATTEMPTS {
+        match target.ensure_cloud_plane_version() {
+            Ok(_) => return Ok(()),
+            Err(cloud::CloudError::CloudPlaneVersionMismatch { found }) => {
+                return Err((
+                    cloud::cloud_plane_version_mismatch_code(),
+                    format!(
+                        "worker cloud-plane version {} is below the required version 2",
+                        found
+                            .map(|version| version.to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    ),
+                ));
+            }
+            Err(error) => {
+                let unanswered = matches!(
+                    error,
+                    cloud::CloudError::Http(_) | cloud::CloudError::Rejected(500..=599, _)
+                );
+                last = Some(error);
+                if !unanswered {
+                    break;
+                }
+                if attempt + 1 < CLOUD_PLANE_VERSION_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        250 * (attempt as u64 + 1),
+                    ));
+                }
+            }
+        }
     }
+    // Report the attempt count with the failure. Without it, a reader cannot
+    // tell a worker that is down from one that answered wrongly once, and that
+    // is the distinction this loop exists to make.
+    Err((
+        "cloud_health_failed".into(),
+        format!(
+            "reading worker cloud-plane version after {CLOUD_PLANE_VERSION_ATTEMPTS} attempt(s): {:?}",
+            last.expect("a loop that did not return has recorded an error")
+        ),
+    ))
 }
 
 fn cloud_configured(params: &serde_json::Value) -> bool {
@@ -11650,6 +11692,119 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A /health double that answers a scripted sequence of responses and counts
+    /// how many requests it received. The COUNT is the load-bearing part: it is
+    /// the only way to prove an outcome was not retried.
+    fn health_double(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 1024];
+                let received = stream.read(&mut request).unwrap_or(0);
+                if received == 0 {
+                    return;
+                }
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    #[test]
+    fn an_unanswered_version_preflight_is_re_asked_and_a_refusal_is_not() {
+        // Arm 1: two transport-level failures then a good answer. The publish
+        // behind this must proceed -- a dropped connection says nothing about
+        // the worker's version, so treating it as a refusal loses a whole
+        // publish cycle to a blip.
+        let (base, seen) = health_double(vec![
+            (500, "Error: Network connection lost".to_string()),
+            (503, "upstream unavailable".to_string()),
+            (200, "{\"version\":2}".to_string()),
+        ]);
+        let target = cloud::CloudTarget::new(base, String::new(), None);
+        assert!(
+            ensure_cloud_plane_version(&target).is_ok(),
+            "a preflight that eventually gets an answer must admit the publish"
+        );
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the two unanswered attempts must both have been re-asked"
+        );
+
+        // Arm 2: the worker ANSWERS, and the answer is a version too old. That
+        // is a verdict, not a missing reply, so it must be taken on the first
+        // response -- re-asking a refusal would be the softening this loop must
+        // not become. The request count is what proves it.
+        let (base, seen) = health_double(vec![
+            (200, "{\"version\":1}".to_string()),
+            (200, "{\"version\":2}".to_string()),
+            (200, "{\"version\":2}".to_string()),
+        ]);
+        let target = cloud::CloudTarget::new(base, String::new(), None);
+        let refused = ensure_cloud_plane_version(&target)
+            .expect_err("a worker below the required version must refuse the publish");
+        assert_eq!(refused.0, cloud::cloud_plane_version_mismatch_code());
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a version verdict must be taken on the first answer, never re-asked"
+        );
+
+        // Arm 3: the edge answers a definite 4xx. That is a refusal with a
+        // reason, not a missing reply, so it must be taken once. This arm is
+        // what actually exercises the answered/unanswered discriminator: the
+        // version-mismatch arm returns before reaching it, so without a 4xx
+        // case the branch that declines to re-ask is never run at all.
+        let (base, seen) = health_double(vec![
+            (400, "malformed".to_string()),
+            (200, "{\"version\":2}".to_string()),
+            (200, "{\"version\":2}".to_string()),
+        ]);
+        let target = cloud::CloudTarget::new(base, String::new(), None);
+        let refused = ensure_cloud_plane_version(&target)
+            .expect_err("a 4xx from the edge is an answer and must not be re-asked into a pass");
+        assert_eq!(refused.0, "cloud_health_failed");
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a definite refusal must be taken on the first answer, never re-asked"
+        );
+
+        // Arm 4: never answered. Fail closed, and say how many times we asked --
+        // without the count a reader cannot tell a worker that is down from one
+        // that blipped once.
+        let (base, seen) = health_double(vec![
+            (500, "a".to_string()),
+            (500, "b".to_string()),
+            (500, "c".to_string()),
+        ]);
+        let target = cloud::CloudTarget::new(base, String::new(), None);
+        let failed = ensure_cloud_plane_version(&target)
+            .expect_err("a preflight that never gets an answer must fail closed");
+        assert_eq!(failed.0, "cloud_health_failed");
+        assert!(
+            failed.1.contains("3 attempt(s)"),
+            "the failure must carry how many times it asked: {}",
+            failed.1
+        );
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
 
     #[test]
     fn saturation_status_renders_insufficient_data_as_unknown_not_zero() {
