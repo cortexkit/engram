@@ -55,8 +55,6 @@ const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const BACKUP_PUBLISH_OP: &str = "backup.publish";
 const BACKUP_STATUS_REUSED_OBJECTS_PATH: [&str; 2] = ["lastGeneration", "reusedObjects"];
-const BACKUP_STATUS_REGION_REFERENCES_PATH: [&str; 2] =
-    ["lastGeneration", "regionAddressedReferences"];
 const EXPORT_GENERATION_OP: &str = "engram.export_generation";
 const GENERATION_RETIREMENT_BACKFILL_OP: &str = "engram.generation_retirement_backfill";
 const RESTORE_RUN_OP: &str = "restore.run";
@@ -2419,8 +2417,6 @@ impl EngramState {
                 "skips": skips,
             });
             rendered[BACKUP_STATUS_REUSED_OBJECTS_PATH[1]] = json!(row.reused_objects);
-            rendered[BACKUP_STATUS_REGION_REFERENCES_PATH[1]] =
-                json!(row.region_addressed_references);
             rendered
         });
         if let (Some(reason), Some(last_generation)) = (rechunk_reason, last_generation.as_mut()) {
@@ -8490,15 +8486,13 @@ impl EngramState {
         let commit_hash = commit.commit_hash();
 
         // Persist the exact projection that admitted capture; status consumes
-        // these values instead of constructing another closure count. Reuse is
-        // the immutable publication pin set, and v2 has no region-addressed
-        // PageDb reference form, so each new generation measures that count as
-        // zero rather than leaving it unknown.
+        // these values instead of constructing another closure count. Reuse
+        // records the objects already pinned by this publication, using the
+        // immutable pin inventory admitted during capture.
         let closure_accounting = engram_store::GenerationClosureAccounting {
             objects: closure_projection.used,
             entry_objects: closure_by_entry.clone(),
             reused_objects: split.pin_ids.len() as u64,
-            region_addressed_references: 0,
         };
 
         // Seal the manifest into staging alongside the chunks — it IS
@@ -8655,7 +8649,6 @@ impl EngramState {
             generation_closure_objects: Some(closure_accounting.objects),
             generation_closure_entries: Some(closure_accounting.entry_objects.clone()),
             reused_objects: Some(closure_accounting.reused_objects),
-            region_addressed_references: Some(closure_accounting.region_addressed_references),
             created_at: 0,
             published: false,
         };
@@ -12038,7 +12031,6 @@ mod tests {
             generation_closure_objects: None,
             generation_closure_entries: None,
             reused_objects: None,
-            region_addressed_references: None,
             created_at: 1,
             published: true,
         }];
@@ -12170,7 +12162,6 @@ mod tests {
             generation_closure_objects,
             generation_closure_entries: entry_objects,
             reused_objects: None,
-            region_addressed_references: None,
             created_at: at,
             published: true,
         }
@@ -18045,6 +18036,31 @@ mod tests {
             .generation(Some(generation.device_seq))
             .unwrap()
             .expect("published generation row")
+    }
+
+    #[test]
+    fn status_omits_retired_region_addressing_measurement() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        publish_status_generation(
+            &state,
+            &json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }),
+        );
+
+        let status = state.status(&json!({}));
+        let last_generation = status["lastGeneration"]
+            .as_object()
+            .expect("a captured generation must render as an object");
+        assert!(
+            !last_generation.contains_key("regionAddressedReferences"),
+            "retired accounting must be absent, not null or zero: {status}"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
