@@ -182,7 +182,34 @@ impl DurableObject for EngramAccountDo {
         }
     }
 
-    async fn fetch(&self, mut req: Request) -> Result<Response> {
+    /// Never let an `Err` escape this object.
+    ///
+    /// The runtime renders an escaped error as the three-word body "INTERNAL
+    /// SERVER ERROR" with no route and no reason, and the analytics plane counts
+    /// the invocation as a SUCCESS because the script itself did not throw -- so
+    /// the failure is invisible from both the client side and the dashboard, and
+    /// the only tool that would show it is `wrangler tail`, whose endpoint is not
+    /// always reachable. That combination cost an afternoon on a stalled publish.
+    ///
+    /// Every failure now leaves here as a 500 carrying its own message. The text
+    /// is ours, never caller data.
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        match self.fetch_inner(req).await {
+            Ok(response) => Ok(response),
+            Err(error) => Response::error(format!("account object failed: {error}"), 500),
+        }
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        match self.alarm_inner().await {
+            Ok(response) => Ok(response),
+            Err(error) => Response::error(format!("account alarm failed: {error}"), 500),
+        }
+    }
+}
+
+impl EngramAccountDo {
+    async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = Date::now().as_millis();
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
         #[cfg(target_arch = "wasm32")]
@@ -220,7 +247,7 @@ impl DurableObject for EngramAccountDo {
         self.attach_test_counters(response?, &counters)
     }
 
-    async fn alarm(&self) -> Result<Response> {
+    async fn alarm_inner(&self) -> Result<Response> {
         let now = Date::now().as_millis();
         #[cfg(target_arch = "wasm32")]
         let backend = Arc::new(self.state.storage().sql());
