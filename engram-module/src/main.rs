@@ -8691,10 +8691,19 @@ impl EngramState {
                                 format!(
                                     "the dedup map has stayed stale for {attempt} consecutive \
                                  capture attempts (latest: {message}); recapture is stopped \
-                                 to avoid a livelock. The cloud may no longer hold objects \
-                                 the published head references. Investigate the published \
-                                 head and cloud store, then publish a healthy generation \
-                                 to clear this degraded state."
+                                 to avoid a livelock. TWO CAUSES REACH THIS STATE AND THEY \
+                                 WANT DIFFERENT ACTIONS. (1) An interrupted publish left \
+                                 objects claimed under a publication id this device no \
+                                 longer uses: each is re-planned one refusal at a time, so \
+                                 more than {attempt} of them trips this ceiling before the \
+                                 map converges. That clears itself once the old \
+                                 reservation lapses and its claims are released -- wait for \
+                                 it rather than intervening. (2) The cloud genuinely no \
+                                 longer holds objects the published head references, which \
+                                 does not clear on its own. Tell them apart by whether an \
+                                 open reservation exists for a publication id that is not \
+                                 the current attempt's; if so it is (1). Then publish a \
+                                 healthy generation to clear this degraded state."
                                 ),
                             ));
                         }
