@@ -195,6 +195,14 @@ fn main() {
         .and_then(|v| v["token"].as_str().map(str::to_string))
         .expect("mint response carries a token");
     println!("minted worker token ok");
+    // Hand the token to a shell probe when explicitly asked. Several
+    // diagnostics need an authenticated request that this binary does not make
+    // -- an object PUT, a transfer-encoding comparison -- and without this the
+    // only way to reach them is to reimplement minting. Opt-in, never on by
+    // default, and the token is short-lived by construction.
+    if std::env::var("ENGRAM_PRINT_TOKEN").as_deref() == Ok("1") {
+        println!("ENGRAM_TOKEN={token}");
+    }
 
     let (status, state_body) = curl(&[
         "-H",
