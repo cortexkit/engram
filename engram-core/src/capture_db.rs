@@ -74,7 +74,7 @@ pub struct PageMapRow {
     pub offset: u16,
 }
 
-pub const PAGE_MAP_FORMAT_VERSION: u16 = 2;
+pub const PAGE_MAP_FORMAT_VERSION: u16 = 3;
 pub const PAGE_MAP_ROW_BYTES: usize = PageMapRowWire::WIDTH;
 const PAGE_MAP_HEADER_LEN_BYTES: usize = 4;
 
@@ -297,7 +297,7 @@ impl PageMap {
         let header: PageMapHeader =
             serde_json::from_slice(&bytes[PAGE_MAP_HEADER_LEN_BYTES..header_end])
                 .map_err(|e| PageMapError::ChainBroken(format!("decode pagemap header: {e}")))?;
-        if header.format_version != PAGE_MAP_FORMAT_VERSION {
+        if header.format_version != 2 && header.format_version != PAGE_MAP_FORMAT_VERSION {
             return Err(PageMapError::UnsupportedFormatVersion(
                 header.format_version,
             ));
@@ -324,30 +324,50 @@ const PAGE_MAP_CHUNK_PLAINTEXT_BUDGET: usize = 5 * 1024 * 1024 / 4 - 32;
 const PAGE_MAP_MAX_EMITTED_WIRE_BYTES: u64 =
     5 * 1024 * 1024 / 4 + crate::fmt::OBJECT_HEADER_LEN as u64;
 
-// Fixed-width rows make chunk capacity exact. Chunks contain only whole rows;
-// the root's JSON header owns the slab-reference dictionary used to decode them.
+// Limit leaves to 2048 rows and indexes to 64 children so neither dictionaries
+// nor child lists grow without bound. With a 24-byte entry id, worst-case JSON
+// references give at most 1,063,532 plaintext bytes for a leaf (including rows)
+// and 30,252 for an index, below the 1.25 MiB emission budget. Larger entry ids
+// are checked in the pre-staging projection.
+const PAGE_MAP_LEAF_ROWS: usize = 2048;
+const PAGE_MAP_FANOUT: usize = 64;
 fn split_page_map(
     mut map: PageMap,
     mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
 ) -> Result<PageMap, DbCaptureError> {
     let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
-    let header_len = serde_json::to_vec(&map.header)
-        .map_err(|e| PageMapError::InternalSizeBound(e.to_string()))?
-        .len();
-    let inline_row_budget = budget.saturating_sub(PAGE_MAP_HEADER_LEN_BYTES + header_len);
-    if map.rows.len() <= inline_row_budget / PageMapRowWire::WIDTH {
+    if map.rows.len() <= PAGE_MAP_LEAF_ROWS && map.encode()?.len() <= budget {
         return Ok(map);
     }
 
-    let rows_per_chunk = budget / PageMapRowWire::WIDTH;
-    if rows_per_chunk == 0 {
-        return Err(PageMapError::InternalSizeBound("row exceeds chunk budget".into()).into());
-    }
-    for rows in map.rows.chunks(rows_per_chunk) {
-        let encoded = encode_page_map_rows(rows, &map.header.slabs)?;
+    map.header.slabs.clear();
+    let mut child = PageMap {
+        header: map.header.clone(),
+        rows: Vec::new(),
+    };
+    child.header.prev = None;
+    for rows in map.rows.chunks(PAGE_MAP_LEAF_ROWS) {
+        child.rows = rows.to_vec();
+        let encoded = child.encode()?;
+        if encoded.len() > budget {
+            return Err(PageMapError::InternalSizeBound("leaf exceeds budget".into()).into());
+        }
         map.header.chunks.push(seal(&encoded)?);
     }
     map.rows.clear();
+    child.rows.clear();
+    while map.header.chunks.len() > PAGE_MAP_FANOUT {
+        let mut parents = Vec::new();
+        for refs in map.header.chunks.chunks(PAGE_MAP_FANOUT) {
+            child.header.chunks = refs.to_vec();
+            let encoded = child.encode()?;
+            if encoded.len() > budget {
+                return Err(PageMapError::InternalSizeBound("index exceeds budget".into()).into());
+            }
+            parents.push(seal(&encoded)?);
+        }
+        map.header.chunks = parents;
+    }
     if map.encode()?.len() > budget {
         return Err(PageMapError::InternalSizeBound("chunked root exceeds budget".into()).into());
     }
@@ -397,7 +417,12 @@ fn project_page_map_closure(
     let retained_head = head;
     let head = head.filter(|h| h.header.seq < 30 && h.header.page_bytes == page_bytes);
     let rows = pages.max(head.map_or(0, |h| h.header.page_count as u64));
-    let chunks = rows.div_ceil((budget / PageMapRowWire::WIDTH) as u64);
+    let mut level = rows.div_ceil(PAGE_MAP_LEAF_ROWS as u64);
+    let mut chunks = level;
+    while level > PAGE_MAP_FANOUT as u64 {
+        level = level.div_ceil(PAGE_MAP_FANOUT as u64);
+        chunks += level;
+    }
     let retained_maps = head.map_or(0, |h| h.map_object_count);
     let retained_slabs = retained_head.map_or(0, |h| {
         h.rows
@@ -414,10 +439,9 @@ fn project_page_map_closure(
         slabs + retained_slabs + retained_maps + 1 + chunks,
     )]);
     check_page_map_closure(&counts)?;
-    // A map header's dictionary contains only slabs named by that map's
-    // emitted rows, not every retained slab in the generation closure. A base
-    // emits at most `slabs` distinct references; a patch emits fewer rows.
-    let projected_slabs = vec![slab.clone(); slabs as usize];
+    // Distinct slabs and oversized entry ids can exceed the plaintext budget.
+    // Validate a leaf with maximum-width references before scanning or staging
+    // pages, so an impossible map is refused without staging its database.
     let root = PageMap {
         header: PageMapHeader {
             format_version: PAGE_MAP_FORMAT_VERSION,
@@ -427,11 +451,17 @@ fn project_page_map_closure(
             page_count: u32::MAX,
             seq: 30,
             prev: Some(slab.to_obj_ref()),
-            chunks: vec![slab.to_obj_ref(); chunks as usize],
-            slabs: projected_slabs,
+            chunks: vec![slab.to_obj_ref(); PAGE_MAP_FANOUT],
+            slabs: Vec::new(),
         },
         rows: Vec::new(),
     };
+    let mut leaf = root.clone();
+    leaf.header.chunks.clear();
+    leaf.header.slabs = vec![slab; PAGE_MAP_LEAF_ROWS];
+    if leaf.encode()?.len() + PAGE_MAP_LEAF_ROWS * PAGE_MAP_ROW_BYTES > budget {
+        return Err(PageMapError::InternalSizeBound("projected leaf exceeds budget".into()).into());
+    }
     if root.encode()?.len() > budget {
         return Err(PageMapError::InternalSizeBound("projected root exceeds budget".into()).into());
     }
@@ -697,6 +727,41 @@ pub fn verify_page_row(
     Ok(())
 }
 
+fn read_page_map_tree(
+    bytes: &[u8],
+    root: &PageMapHeader,
+    fetch: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
+    objects: &mut BTreeMap<[u8; 16], ObjRef>,
+    rows: &mut Vec<PageMapRow>,
+    depth: usize,
+) -> Result<(), PageMapError> {
+    if depth > 8 {
+        return Err(PageMapError::ChainBroken("chunk tree too deep".into()));
+    }
+    let node = PageMap::decode(bytes)?;
+    if node.header.format_version != PAGE_MAP_FORMAT_VERSION
+        || node.header.entry_id != root.entry_id
+        || node.header.page_bytes != root.page_bytes
+        || node.header.page_count != root.page_count
+        || node.header.kind != root.kind
+        || node.header.seq != root.seq
+        || node.header.prev.is_some()
+        || (!node.header.chunks.is_empty() && !node.rows.is_empty())
+    {
+        return Err(PageMapError::ChainBroken(
+            "chunk header disagrees with root".into(),
+        ));
+    }
+    rows.extend(node.rows);
+    for child in node.header.chunks {
+        if objects.insert(child.object_id, child.clone()).is_some() {
+            return Err(PageMapError::ChainBroken("duplicate chunk or cycle".into()));
+        }
+        read_page_map_tree(&fetch(&child)?, root, fetch, objects, rows, depth + 1)?;
+    }
+    Ok(())
+}
+
 pub fn materialize_page_map(
     tip_ref: &ObjRef,
     fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
@@ -723,7 +788,9 @@ pub fn materialize_page_map(
         }
 
         let latest = chain.last().unwrap();
-        if latest.header.format_version != PAGE_MAP_FORMAT_VERSION {
+        if latest.header.format_version != 2
+            && latest.header.format_version != PAGE_MAP_FORMAT_VERSION
+        {
             return Err(PageMapError::UnsupportedFormatVersion(
                 latest.header.format_version,
             ));
@@ -781,7 +848,18 @@ pub fn materialize_page_map(
             for chunk_ref in &map.header.chunks {
                 map_objects.insert(chunk_ref.object_id, chunk_ref.clone());
                 let chunk_bytes = fetch_map(chunk_ref)?;
-                chunk_rows.extend(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?);
+                if map.header.format_version == 2 {
+                    chunk_rows.extend(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?);
+                } else {
+                    read_page_map_tree(
+                        &chunk_bytes,
+                        &map.header,
+                        fetch_map,
+                        &mut map_objects,
+                        &mut chunk_rows,
+                        0,
+                    )?;
+                }
             }
             chunk_rows
         } else {
@@ -1481,9 +1559,14 @@ impl Staging<'_> {
             };
 
             let total_slabs_count = final_live_slabs.len() as u64;
-            let map = split_page_map(map, |chunk| Ok(self.seal_pagemap(chunk, mint_object_id)?))?;
+            let mut emitted_maps = Vec::new();
+            let map = split_page_map(map, |chunk| {
+                let obj = self.seal_pagemap(chunk, mint_object_id)?;
+                emitted_maps.push(obj.clone());
+                Ok(obj)
+            })?;
             let total_map_objects = 1
-                + map.header.chunks.len() as u64
+                + emitted_maps.len() as u64
                 + if is_base {
                     0
                 } else {
@@ -1508,9 +1591,7 @@ impl Staging<'_> {
                 wire_b3: Some(obj.wire_b3),
                 staged_locally,
             };
-            let mut closure_only: Vec<_> = map
-                .header
-                .chunks
+            let mut closure_only: Vec<_> = emitted_maps
                 .iter()
                 .map(|obj| reference(obj, ObjectType::PageMap, true))
                 .collect();
@@ -2090,6 +2171,143 @@ mod tests {
         fs::remove_dir_all(tmp).unwrap();
     }
 
+    fn shape_map(pages: u32) -> PageMap {
+        let rows = (0..pages)
+            .map(|index| {
+                let mut object_id = [255; 16];
+                object_id[..4].copy_from_slice(&(index / 256).to_le_bytes());
+                PageMapRow {
+                    page_index: index,
+                    page_digest: *blake3::hash(&index.to_le_bytes()).as_bytes(),
+                    slab: Some(SlabRef {
+                        object_id,
+                        digest: [255; 32],
+                        encoding_id: u8::MAX,
+                        key_epoch: u32::MAX,
+                        raw_len: u64::MAX,
+                        wire_len: u64::MAX,
+                        wire_b3: [255; 32],
+                    }),
+                    offset: (index % 256) as u16,
+                }
+            })
+            .collect::<Vec<_>>();
+        PageMap {
+            header: PageMapHeader {
+                format_version: PAGE_MAP_FORMAT_VERSION,
+                kind: PageMapKind::Base,
+                entry_id: "magic-context/context-db".into(),
+                page_bytes: 4096,
+                page_count: pages,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+                slabs: collect_page_map_slab_refs(&rows).unwrap(),
+            },
+            rows,
+        }
+    }
+
+    #[test]
+    fn legacy_production_projection_size_breakdown() {
+        let mut map = shape_map(1);
+        let mut slab = map.rows[0].slab.clone().unwrap();
+        slab.object_id = [255; 16];
+        map.rows.clear();
+        map.header.kind = PageMapKind::Patch;
+        map.header.seq = 30;
+        map.header.page_count = u32::MAX;
+        map.header.prev = Some(slab.to_obj_ref());
+        map.header.slabs = vec![slab.clone(); 1_481_794_usize.div_ceil(256)];
+        map.header.chunks = vec![slab.to_obj_ref(); 64];
+        let total = map.encode().unwrap().len();
+        map.header.slabs.clear();
+        let without_slabs = map.encode().unwrap().len();
+        map.header.chunks.clear();
+        let fixed = map.encode().unwrap().len();
+        assert_eq!(
+            (total, total - without_slabs, without_slabs - fixed, fixed),
+            (2_710_558, 2_680_306, 29_631, 621)
+        );
+    }
+
+    #[test]
+    fn production_shape_plans_emits_and_materializes() {
+        project_page_map_closure("magic-context/context-db", 1_481_794, 4096, None).unwrap();
+        let tmp = tempdir("production-shape");
+        let st = staging(&[0x65; 32], &tmp.join("stage"));
+        fs::create_dir_all(&st.dir).unwrap();
+        let mut ids = seq_ids();
+        let mut emitted = Vec::new();
+        let root = split_page_map(shape_map(1_481_794), |bytes| {
+            assert!(bytes.len() <= PAGE_MAP_CHUNK_PLAINTEXT_BUDGET);
+            let obj = st.seal_pagemap(bytes, &mut ids)?;
+            assert!(obj.wire_len <= PAGE_MAP_MAX_EMITTED_WIRE_BYTES);
+            emitted.push(obj.clone());
+            Ok(obj)
+        })
+        .unwrap();
+        assert!(root.header.slabs.is_empty());
+        assert!(root.encode().unwrap().len() <= 30_252);
+        let tip = st.seal_pagemap(&root.encode().unwrap(), &mut ids).unwrap();
+        assert!(tip.wire_len <= PAGE_MAP_MAX_EMITTED_WIRE_BYTES);
+        let materialized = materialize_page_map(&tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        assert_eq!(materialized.map_object_count, emitted.len() as u64 + 1);
+        assert_eq!(materialized.rows.len(), 1_481_794);
+        for (index, row) in materialized.rows {
+            assert_eq!(row.page_index, index);
+            assert_eq!(
+                row.page_digest,
+                *blake3::hash(&index.to_le_bytes()).as_bytes()
+            );
+            assert_eq!(row.offset, (index % 256) as u16);
+            let mut expected_id = [255; 16];
+            expected_id[..4].copy_from_slice(&(index / 256).to_le_bytes());
+            assert_eq!(
+                row.slab.unwrap(),
+                SlabRef {
+                    object_id: expected_id,
+                    digest: [255; 32],
+                    encoding_id: u8::MAX,
+                    key_epoch: u32::MAX,
+                    raw_len: u64::MAX,
+                    wire_len: u64::MAX,
+                    wire_b3: [255; 32],
+                }
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn root_size_is_bounded_across_scale() {
+        let mut sizes = Vec::new();
+        for pages in [131_072, 1_481_794] {
+            let root = split_page_map(shape_map(pages), |bytes| {
+                let mut obj = shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref();
+                obj.raw_len = bytes.len() as u64;
+                Ok(obj)
+            })
+            .unwrap();
+            sizes.push(root.encode().unwrap().len());
+        }
+        eprintln!("root scale: {} -> {} bytes", sizes[0], sizes[1]);
+        assert!(sizes[0] <= 30_252 && sizes[1] <= 30_252);
+        assert!(sizes[1] <= sizes[0] * 2);
+    }
+
+    #[test]
+    fn impossible_map_refused_in_projection() {
+        assert!(matches!(
+            project_page_map_closure("db", u32::MAX as u64, 4096, None),
+            Err(DbCaptureError::GenerationClosureOverCap(_))
+        ));
+        assert!(matches!(
+            project_page_map_closure(&"x".repeat(PAGE_MAP_CHUNK_PLAINTEXT_BUDGET), 1, 4096, None),
+            Err(DbCaptureError::PageMap(PageMapError::InternalSizeBound(_)))
+        ));
+    }
+
     #[test]
     fn chunked_map_real_threshold_round_trip_and_patch() {
         let tmp = tempdir("chunked-map");
@@ -2102,7 +2320,7 @@ mod tests {
         let root = PageMap::decode(&fetch(&capture.map_tip).unwrap()).unwrap();
         assert!(root.rows.is_empty());
         assert!(
-            root.header.chunks.len() >= 14,
+            root.header.chunks.len() >= 2,
             "production-size map must exercise the measured emission boundary"
         );
         let closure: HashSet<_> = capture
@@ -2124,7 +2342,7 @@ mod tests {
         }
         audit_map_closure(&capture.map_tip, &closure, &fetch).unwrap();
         let head = materialize_page_map(&capture.map_tip, &fetch).unwrap();
-        assert_eq!(head.map_object_count, 1 + root.header.chunks.len() as u64);
+        assert!(head.map_object_count > 1 + root.header.chunks.len() as u64);
         let direct = fs::read(&db).unwrap();
         assert_eq!(head.rows.len(), direct.len() / 512);
         assert_restored_image(&st, &capture.map_tip, &direct, &tmp.join("restore/base.db"));
@@ -2134,8 +2352,8 @@ mod tests {
                 *blake3::hash(page).as_bytes()
             );
         }
-        let encoded_bytes: usize = root.header.chunks.iter().map(|c| c.raw_len as usize).sum();
-        assert_eq!(encoded_bytes, head.rows.len() * PAGE_MAP_ROW_BYTES);
+        let encoded_bytes: usize = head.map_objects.iter().map(|c| c.raw_len as usize).sum();
+        assert!(encoded_bytes > head.rows.len() * PAGE_MAP_ROW_BYTES);
         assert!(encoded_bytes > 16 * 1024 * 1024);
         eprintln!(
             "chunked fixture: {} pages, {} binary row bytes, {} chunks",
@@ -2228,6 +2446,8 @@ mod tests {
             },
             rows: vec![],
         };
+        // Raw row chunks belong to version 2; keep exercising old-map reads.
+        root.header.format_version = 2;
         let base = st.seal_pagemap(&root.encode().unwrap(), &mut ids).unwrap();
         root.header.kind = PageMapKind::Patch;
         root.header.seq = 1;
