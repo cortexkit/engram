@@ -104,7 +104,25 @@ fn main() {
     if rejected > 0 {
         // Fail loudly: a rejected descriptor takes down the whole fleet capture,
         // so a nonzero count here is not an advisory.
+        //
+        // One rejection kind no longer always does. A descriptor whose module_id
+        // names a module that IS separately enrolled in its own directory is a
+        // copy, and the daemon now skips it and reports it rather than refusing
+        // the fleet. This tool validates the descriptors it is pointed at and
+        // does not know the rest of the fleet, so it cannot tell that case apart
+        // from a module RENAMED in place -- which stays fatal, because skipping
+        // it would silently stop backing that module up. Overstating is the
+        // right direction for a pre-flight check, but a reader who has just been
+        // told their descriptor takes down every module's backup is owed the one
+        // case where it does not.
         println!("FLEET CAPTURE WOULD FAIL: a rejected descriptor fails every module.");
+        println!(
+            "  EXCEPTION this tool cannot check for you: if the rejection is a\n  \
+             module_id that does not match its directory, AND that module is\n  \
+             separately enrolled in its own directory, the daemon treats this as a\n  \
+             copy -- skips it, names it on backup.status, and captures the rest of\n  \
+             the fleet. With no such enrolled module it stays fatal."
+        );
         std::process::exit(1);
     }
     if with_descriptor == 0 {
