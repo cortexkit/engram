@@ -391,11 +391,62 @@ pub struct WireRefOwned {
     pub object_id: [u8; 16],
 }
 
-const PUBLICATION_RESERVATION_TTL_MS: u64 = 60 * 60 * 1_000;
-// Resume does not persist the head-pagination cursor, so it may repeat the slow
-// tail. A 21,126-object publication was still paging 54 minutes after reserve;
-// replay only when the persisted reservation retains roughly 50 minutes of TTL.
-const PUBLICATION_RESERVATION_REPLAY_MARGIN_MS: u64 = 50 * 60 * 1_000;
+/// The longest a publish has been MEASURED to take before it commits.
+///
+/// Load-bearing, not documentation: the reservation TTL and the replay margin
+/// are both derived from it, and `a_reservation_outlives_the_publish_it_covers`
+/// fails if either stops covering it. A 21,126-object publication was still
+/// paging 54 minutes after reserve, and the first real v2 generation (21,676
+/// objects, 13 GiB) never got further than 19 claim batches inside an hour.
+/// Raise this when a slower publish is measured, and the constants below move
+/// with it.
+const MEASURED_PUBLISH_CEILING_MS: u64 = 60 * 60 * 1_000;
+
+/// How long a publication reservation stays open.
+///
+/// THIS MUST EXCEED THE TIME A COLD PUBLISH TAKES, OR A COLD PUBLISH CAN NEVER
+/// COMPLETE. It was exactly the measured ceiling above, so the first real v2
+/// generation lapsed, restarted from zero, and would have looped forever:
+/// observed in production on 2026-09-20, claim batches climbing to 19 and
+/// resetting to 0 under a fresh reservation.
+///
+/// The Worker applies NO ceiling (Reserve rejects only an expiry already in the
+/// past), so this is purely the client's choice, and v1 used 24 hours. The two
+/// failure directions are not symmetric: too short means the publication never
+/// lands at all, while too long only means an abandoned publication holds its
+/// bytes against quota until it lapses. At 13 GiB per generation against a 96
+/// GiB quota that hold is affordable and the loop is not, so this errs long.
+const PUBLICATION_RESERVATION_TTL_MS: u64 = 12 * MEASURED_PUBLISH_CEILING_MS;
+
+/// How much TTL a stored reservation must retain before a resumed publish will
+/// replay it rather than start fresh.
+///
+/// Resume does not persist the head-pagination cursor, so a replay may repeat
+/// the slow tail -- the margin therefore has to cover a WHOLE publish, not a
+/// remainder. Replaying with less than that left is precisely what produced the
+/// lapse-and-restart loop.
+const PUBLICATION_RESERVATION_REPLAY_MARGIN_MS: u64 = 3 * MEASURED_PUBLISH_CEILING_MS;
+
+// These three relationships are the difference between a publish that lands and
+// one that loops forever, and they are knowable at COMPILE time -- so the BUILD
+// enforces them rather than a test somebody has to remember to run. The
+// production loop on 2026-09-20 happened because the first was false and nothing
+// anywhere said so: the publish simply never landed.
+const _: () = assert!(
+    PUBLICATION_RESERVATION_TTL_MS > MEASURED_PUBLISH_CEILING_MS,
+    "a reservation that expires within a publish's own duration can never be \
+     committed: the publication restarts from zero on every lapse"
+);
+const _: () = assert!(
+    PUBLICATION_RESERVATION_REPLAY_MARGIN_MS >= MEASURED_PUBLISH_CEILING_MS,
+    "a replay reruns the slow tail, so requiring less than a whole publish of \
+     remaining TTL replays straight into the next lapse"
+);
+const _: () = assert!(
+    PUBLICATION_RESERVATION_REPLAY_MARGIN_MS < PUBLICATION_RESERVATION_TTL_MS,
+    "a margin at or above the TTL makes replay unreachable, silently disabling \
+     resume while looking healthy"
+);
 
 pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
