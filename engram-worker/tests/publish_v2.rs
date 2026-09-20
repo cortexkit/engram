@@ -2911,3 +2911,172 @@ fn abandoned_staged_publication_rolls_back_before_claim_materialization() {
         counters,
     )));
 }
+
+fn reservation_expiry_rows() -> SqlRows<TestSqlBackend> {
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("reservation-expiry".into())));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
+    seed_registers(&mut rows);
+    rows
+}
+
+fn reserve_expiry_fixture(rows: &mut impl AccountRows, pub_id: PubId, bytes: u64, expires_at: u64) {
+    process_publish(
+        rows,
+        PublishRequest::Reserve {
+            pub_id,
+            bytes,
+            expires_at,
+        },
+        1,
+    )
+    .unwrap();
+}
+
+#[test]
+fn reservation_expiry_reserve_arms_refund_and_retry_is_noop() {
+    let mut rows = reservation_expiry_rows();
+    let baseline = rows.registers().unwrap().used_bytes;
+    reserve_expiry_fixture(&mut rows, [1; 16], 1234, 10);
+    assert_eq!(rows.registers().unwrap().used_bytes, baseline + 1234);
+    // No schema backfill or HeadCas is invoked between Reserve and the alarm.
+    sweep_reservations_page(&mut rows, 11).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, baseline);
+    sweep_reservations_page(&mut rows, 11).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, baseline);
+}
+
+#[test]
+fn reservation_expiry_unexpired_is_untouched() {
+    let mut rows = reservation_expiry_rows();
+    reserve_expiry_fixture(&mut rows, [1; 16], 1234, 100);
+    rows.apply(&[Effect::SetTask(TaskRow {
+        kind: TaskKind::ReservationSweep,
+        cursor: None,
+        deadline: 1,
+    })])
+    .unwrap();
+    sweep_reservations_page(&mut rows, 50).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, 1234);
+    assert_eq!(
+        rows.reservation(&[1; 16]).unwrap().unwrap().state,
+        ReservationState::Open
+    );
+}
+
+#[test]
+fn reservation_expiry_committed_live_bytes_stay_charged() {
+    let mut rows = reservation_expiry_rows();
+    exercise_page_map_publish(&mut rows);
+    let used = rows.registers().unwrap().used_bytes;
+    assert_eq!(used, 512);
+    sweep_reservations_page(&mut rows, 2000).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, used);
+    assert_eq!(
+        rows.reservation(&[0x10; 16]).unwrap().unwrap().state,
+        ReservationState::Committed
+    );
+    reserve_expiry_fixture(&mut rows, [0x50; 16], 100, 3000);
+    process_publish(
+        &mut rows,
+        PublishRequest::ClaimBatch {
+            pub_id: [0x50; 16],
+            batch_seq: 0,
+            claims: vec![
+                PublishClaim {
+                    object_id: [0x13; 16],
+                    object_type: ObjectType::PageMap as u8,
+                    wire_len: 256,
+                    wire_b3: [0x22; 32],
+                },
+                PublishClaim {
+                    object_id: [0x51; 16],
+                    object_type: ObjectType::Chunk as u8,
+                    wire_len: 10,
+                    wire_b3: [0x52; 32],
+                },
+            ],
+        },
+        2,
+    )
+    .unwrap();
+    sweep_reservations_page(&mut rows, 3001).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, used);
+    assert_eq!(
+        rows.object(&[0x13; 16]).unwrap().unwrap().state,
+        ObjectState::Live
+    );
+}
+
+#[test]
+fn reservation_expiry_backfills_stranded_and_drains_claims_in_pages() {
+    let mut rows = reservation_expiry_rows();
+    reserve_expiry_fixture(&mut rows, [1; 16], 4000, 10);
+    let claims: Vec<_> = (0u128..300)
+        .map(|id| PublishClaim {
+            object_id: id.to_be_bytes(),
+            object_type: ObjectType::Chunk as u8,
+            wire_len: 10,
+            wire_b3: [7; 32],
+        })
+        .collect();
+    for (seq, batch) in claims.chunks(256).enumerate() {
+        process_publish(
+            &mut rows,
+            PublishRequest::ClaimBatch {
+                pub_id: [1; 16],
+                batch_seq: seq as u64,
+                claims: batch.to_vec(),
+            },
+            2,
+        )
+        .unwrap();
+    }
+    rows.apply(&[Effect::ClearTask(TaskKind::ReservationSweep)])
+        .unwrap();
+    rows.backfill_reservation_alarm().unwrap();
+    sweep_reservations_page(&mut rows, 11).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, 440);
+    assert_eq!(
+        rows.reservation_claims(&[1; 16], None).unwrap().rows.len(),
+        44
+    );
+    sweep_reservations_page(&mut rows, 11).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+    for claim in claims {
+        assert_eq!(
+            rows.object(&claim.object_id).unwrap().unwrap().state,
+            ObjectState::DeletePending
+        );
+        assert!(rows
+            .open_holds_on(&claim.object_id, None)
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+    assert!(rows
+        .reservation_claims(&[1; 16], None)
+        .unwrap()
+        .rows
+        .is_empty());
+    rows.backfill_reservation_alarm().unwrap();
+    sweep_reservations_page(&mut rows, 11).unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+}
+
+#[test]
+fn reservation_expiry_staged_unused_allotment_is_refunded() {
+    let mut rows = reservation_expiry_rows();
+    let (pub_id, _, _) = stage_empty_publication(&mut rows, 0xa1, 10, 1);
+    let mut reservation = rows.reservation(&pub_id).unwrap().unwrap();
+    reservation.bytes += 50;
+    reservation.unspent_allotment += 50;
+    let mut registers = rows.registers().unwrap();
+    registers.used_bytes += 50;
+    rows.apply(&[
+        Effect::InsertReservation(reservation),
+        Effect::UpdateRegisters(registers),
+    ])
+    .unwrap();
+    run_publication_tasks_to_quiescence(&mut rows, 11);
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+}

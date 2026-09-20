@@ -775,6 +775,9 @@ pub fn process_publish<S: AccountRows>(
                 return Err(publish_conflict("quota_exceeded"));
             }
             registers.used_bytes = projected;
+            let deadline = rows
+                .task(TaskKind::ReservationSweep)?
+                .map_or(expires_at, |task| task.deadline.min(expires_at));
             rows.apply(&[
                 Effect::InsertReservation(ReservationRow {
                     pub_id,
@@ -785,6 +788,11 @@ pub fn process_publish<S: AccountRows>(
                     expires_at,
                 }),
                 Effect::UpdateRegisters(registers),
+                Effect::SetTask(TaskRow {
+                    kind: TaskKind::ReservationSweep,
+                    cursor: None,
+                    deadline,
+                }),
             ])?;
             Ok(PublishReply::Reserved)
         }
@@ -1568,6 +1576,7 @@ pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
         TaskKind::HeadCas => 11,
         TaskKind::PublicationMaterialize => 12,
         TaskKind::Reattest => 13,
+        TaskKind::ReservationSweep => 14,
     }
 }
 
@@ -1757,6 +1766,18 @@ impl<B: SqlBackend> SqlRows<B> {
                 self.counting.counters.clone(),
             ),
         }
+    }
+
+    /// Recover pre-upgrade reservations on the next account request. The indexed
+    /// minimum records one alarm obligation, not one task per stranded row.
+    pub fn backfill_reservation_alarm(&self) -> R<()> {
+        self.counting.exec_direct(
+            "CREATE INDEX IF NOT EXISTS v2_reservations_expiry ON v2_reservations(state,expires_at)", &[]
+        ).map_err(RowsError::Storage)?;
+        self.counting.exec_direct(
+            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,expires_at FROM v2_reservations WHERE state=0 ORDER BY expires_at LIMIT 1", &[]
+        ).map_err(RowsError::Storage)?;
+        Ok(())
     }
 
     pub fn prepare_publish_schema(&self) -> R<()> {
@@ -3100,6 +3121,74 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 }
 
+/// Drain one claim page from one expired, unstaged reservation. Removing each
+/// binding in the same transaction as its refund makes retries harmless. Live
+/// objects retain their charge, matching gateway::expired_reservation_refund.
+pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool> {
+    rows.set_request_time(now);
+    if !rows
+        .task(TaskKind::ReservationSweep)?
+        .is_some_and(|task| task.deadline <= now)
+    {
+        return Ok(false);
+    }
+    let page = rows.expired_reservations(now, None)?;
+    for reservation in page.rows {
+        if rows.staged_settlement(&reservation.pub_id)?.is_some() {
+            continue;
+        }
+        let claims = rows.reservation_claims(&reservation.pub_id, None)?;
+        let mut refund = reservation.unspent_allotment;
+        let mut effects = Vec::new();
+        for claim in claims.rows {
+            let object = rows
+                .object(&claim.object_id)?
+                .ok_or_else(|| publish_conflict("reservation_object_missing"))?;
+            let live = object.state == ObjectState::Live;
+            refund = refund
+                .checked_add(engram_core::cloud::gateway::expired_reservation_refund(
+                    claim.wire_len,
+                    if live { claim.wire_len } else { 0 },
+                ))
+                .ok_or_else(|| publish_invalid("reservation refund overflow"))?;
+            if !live {
+                effects.push(Effect::UpdateObjectState {
+                    id: claim.object_id,
+                    state: ObjectState::DeletePending,
+                });
+                effects.push(Effect::UpdateObjectUnreferencedSince {
+                    id: claim.object_id,
+                    at: Some(now),
+                });
+            }
+            effects.push(Effect::RemovePending(claim.object_id));
+        }
+        let mut registers = rows.registers()?;
+        registers.used_bytes = registers
+            .used_bytes
+            .checked_sub(refund)
+            .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
+        effects.push(Effect::UpdateRegisters(registers));
+        effects.push(Effect::UpdateReservation {
+            pub_id: reservation.pub_id,
+            state: if claims.next.is_some() {
+                ReservationState::Open
+            } else {
+                ReservationState::Expired
+            },
+            unspent: 0,
+        });
+        if claims.next.is_none() {
+            effects.push(Effect::RemoveReservationHolds(reservation.pub_id));
+            effects.push(Effect::DeletePublicationDeclaration(reservation.pub_id));
+        }
+        rows.apply(&effects)?;
+        return Ok(true);
+    }
+    rows.apply(&[Effect::ClearTask(TaskKind::ReservationSweep)])?;
+    Ok(false)
+}
+
 /// Materialize at most one page for the publication claim. The page is derived
 /// data: visibility is determined by the committed reservation and pending
 /// binding, so this task cannot change whether readers see the publication.
@@ -3239,13 +3328,11 @@ pub fn expire_staged_publication_page<S: AccountRows>(
     }
 
     let mut registers = rows.registers()?;
-    let charged_bytes = reservation
-        .bytes
-        .checked_sub(reservation.unspent_allotment)
-        .ok_or_else(|| publish_invalid("reservation accounting underflow"))?;
+    // A staged publication has not committed: none of its new claims are Live.
+    // Reused Live objects have separate charges and never consume the reservation's allotment.
     registers.used_bytes = registers
         .used_bytes
-        .checked_sub(charged_bytes)
+        .checked_sub(reservation.bytes)
         .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
     effects.extend([
         Effect::DeleteGeneration {

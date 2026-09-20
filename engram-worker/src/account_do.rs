@@ -121,6 +121,8 @@ impl EngramAccountDo {
                     .map_err(|error| Error::RustError(error.to_string()))?
             }
         };
+        rows.backfill_reservation_alarm()
+            .map_err(|error| Error::RustError(error.to_string()))?;
         let immediate = expiry.is_some()
             || rows
                 .task(rows_sql::TaskKind::PublicationMaterialize)
@@ -128,11 +130,22 @@ impl EngramAccountDo {
                 .is_some();
         if immediate {
             self.state.storage().set_alarm(1i64).await?;
-        } else if let Some(task) = rows
-            .task(rows_sql::TaskKind::HeadCas)
-            .map_err(|error| Error::RustError(error.to_string()))?
+        } else if let Some(deadline) = [
+            rows_sql::TaskKind::HeadCas,
+            rows_sql::TaskKind::ReservationSweep,
+        ]
+        .into_iter()
+        .map(|kind| rows.task(kind))
+        .collect::<rows_sql::R<Vec<_>>>()
+        .map_err(|error| Error::RustError(error.to_string()))?
+        .into_iter()
+        .flatten()
+        .map(|task| task.deadline)
+        .min()
         {
-            self.state.storage().set_alarm(task.deadline as i64).await?;
+            // workers-rs interprets integer alarm times as delays, not Unix timestamps.
+            let delay = deadline.saturating_sub(Date::now().as_millis()).max(1);
+            self.state.storage().set_alarm(delay as i64).await?;
         } else {
             self.state.storage().delete_alarm().await?;
         }
@@ -184,11 +197,11 @@ impl DurableObject for EngramAccountDo {
         }
 
         let response = match routes_v2::dispatch(&mut req, &rows, self).await {
-            Some(response) => response?,
-            None => Response::error("not found", 404)?,
+            Some(response) => response,
+            None => Response::error("not found", 404),
         };
-        let _ = self.rearm_publish_alarm(&rows).await;
-        self.attach_test_counters(response, &counters)
+        self.rearm_publish_alarm(&rows).await?;
+        self.attach_test_counters(response?, &counters)
     }
 
     async fn alarm(&self) -> Result<Response> {
@@ -264,8 +277,14 @@ impl DurableObject for EngramAccountDo {
                 return Response::ok("publication materialization advanced");
             }
         }
+        let advanced = rows_sql::sweep_reservations_page(&mut rows, now)
+            .map_err(|error| Error::RustError(error.to_string()))?;
         self.rearm_publish_alarm(&rows).await?;
-        Response::ok("no row task due")
+        Response::ok(if advanced {
+            "reservation expiry advanced"
+        } else {
+            "no row task due"
+        })
     }
 }
 
