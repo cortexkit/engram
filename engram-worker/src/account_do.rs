@@ -123,6 +123,22 @@ impl EngramAccountDo {
         };
         rows.backfill_reservation_alarm()
             .map_err(|error| Error::RustError(error.to_string()))?;
+        // Say out loud whether an obligation now exists. Without this line the
+        // only observable is used_bytes, and a FLAT used_bytes cannot separate
+        // "this object never woke, so nothing ran" from "the sweep ran and found
+        // nothing to refund" -- the absent-versus-cannot-look split, on the one
+        // number an operator watches after deploying this. Both readings are
+        // reachable here: the live account was stranded precisely because no
+        // request had woken the object.
+        match rows.task(rows_sql::TaskKind::ReservationSweep) {
+            Ok(Some(task)) => console_log!(
+                "reservation sweep armed, deadline {} (now {})",
+                task.deadline,
+                Date::now().as_millis()
+            ),
+            Ok(None) => console_log!("reservation sweep not armed: no open reservation"),
+            Err(error) => console_error!("reservation sweep arming unreadable: {error}"),
+        }
         let immediate = expiry.is_some()
             || rows
                 .task(rows_sql::TaskKind::PublicationMaterialize)
