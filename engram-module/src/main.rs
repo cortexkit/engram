@@ -667,7 +667,6 @@ const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 /// an environment change or a successful staged publication admits recovery
 /// without a timer that would replay a permanent fault forever.
 const CAPTURE_FAILURE_CEILING: u64 = 3;
-const SCHEDULER_CAPTURE_ENVIRONMENT_PARAM: &str = "__schedulerCaptureEnvironment";
 
 /// Compact age rendering for the health line — "5d", "7h", "12m": one
 /// unit, no decimals, because the line is scanned at a glance in a fleet
@@ -1004,6 +1003,12 @@ struct EngramState {
     active_run: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
+    /// How many times `capture_environment_token` has run against this state.
+    /// Deriving the token walks the fleet, so the count is the only thing that
+    /// separates one derivation per capture attempt from two: both derivations
+    /// return the same bytes, so no assertion on the VALUE can tell them apart.
+    #[cfg(test)]
+    capture_environment_derivations: std::sync::atomic::AtomicUsize,
     health_cache: std::sync::RwLock<HealthSnapshot>,
     /// Authoritative scheduler evaluation of the capture-failure gate. This is
     /// separate from HealthSnapshot so a just-computed verdict is visible before
@@ -1037,6 +1042,7 @@ impl Default for EngramState {
             run_slot: std::sync::Mutex::new(None),
             active_run: std::sync::atomic::AtomicU8::new(0),
             run_acquisitions: std::sync::Mutex::new(Vec::new()),
+            capture_environment_derivations: std::sync::atomic::AtomicUsize::new(0),
             health_cache: std::sync::RwLock::new(HealthSnapshot::default()),
             capture_failure_gate: std::sync::RwLock::new(
                 CaptureFailureGateEvaluation::NotEvaluated,
@@ -7594,10 +7600,21 @@ impl EngramState {
     /// ceiling, a management run is not -- and recovering that difference from
     /// request fields downstream would be the same guess the column exists to
     /// remove.
+    ///
+    /// `environment` is threaded the same way and for a sharper reason. It is the
+    /// witness the capture ceiling compares against, and there is ONE latch row
+    /// for both entry points. While it was carried in a magic request parameter
+    /// that only the scheduler set, a hand-driven `backup.run` latched a NULL
+    /// witness: the streak kept climbing but the ceiling compared against nothing
+    /// and stopped holding, so an operator investigating a halted capture silently
+    /// released full-cost captures back into the environment that was failing
+    /// them. Every entry point now MEASURES the environment its attempt runs in,
+    /// so no caller can arrive without one and none can state an arbitrary one.
     fn backup_run(
         &self,
         params: &serde_json::Value,
         caller: engram_store::CaptureCaller,
+        environment: [u8; 32],
     ) -> Result<serde_json::Value, (String, String)> {
         // Keep acquisition and execution converged on the terminal funnel below.
         // Only the guard holder has a capture outcome to report: a `busy` caller
@@ -7640,16 +7657,17 @@ impl EngramState {
                     bytes_written: cost.local_bytes_written,
                 }
             });
-            let environment = params[SCHEDULER_CAPTURE_ENVIRONMENT_PARAM]
-                .as_str()
-                .and_then(hex_to_32);
-            // The caller rides along with the outcome; it never decides whether
-            // there is an outcome to record. Every exit through this funnel
-            // latches, which is what makes silence -- no recent row at all --
-            // readable as the loop having stopped.
-            if let Err(error) =
-                store.record_capture_attempt_with_cost(code, detail, cost, environment, caller)
-            {
+            // The caller and the environment ride along with the outcome; they
+            // never decide whether there is an outcome to record. Every exit
+            // through this funnel latches, which is what makes silence -- no
+            // recent row at all -- readable as the loop having stopped.
+            if let Err(error) = store.record_capture_attempt_with_cost(
+                code,
+                detail,
+                cost,
+                Some(environment),
+                caller,
+            ) {
                 // The attempt outcome is the report; failing to RECORD it must
                 // not replace it, or a store blip turns a real refusal into a
                 // different error and the operator chases the wrong one.
@@ -7661,6 +7679,29 @@ impl EngramState {
         self.refresh_health_cache();
         drop(guard);
         result
+    }
+
+    /// Entry point for a capture somebody ASKED for: the `backup.run`
+    /// management op, and the tests that stand in for an operator typing it.
+    ///
+    /// The environment is measured here, at the edge, because this is the lane's
+    /// only chance to observe the conditions the attempt is about to run under.
+    /// The scheduler measures its own at gate-evaluation time and hands that same
+    /// value down, so the two lanes agree on what "this environment" means and
+    /// a hand-driven failure continues the streak it belongs to instead of
+    /// blanking the witness the ceiling compares against.
+    ///
+    /// Cost note: the derivation walks the fleet before the run guard is taken,
+    /// so a `backup.run` that loses the guard race pays one walk for its `busy`
+    /// refusal. That lane is operator-driven and the walk is stats over module
+    /// directories, not a capture; the alternative -- deriving it after the guard
+    /// -- would put the measurement somewhere a future early return could skip.
+    fn backup_run_management(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let environment = capture_environment_token(self, params);
+        self.backup_run(params, engram_store::CaptureCaller::Management, environment)
     }
 
     fn export_generation(
@@ -10200,6 +10241,8 @@ where
         active_run: Default::default(),
         #[cfg(test)]
         run_acquisitions: Default::default(),
+        #[cfg(test)]
+        capture_environment_derivations: Default::default(),
         health_cache: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
@@ -10508,7 +10551,18 @@ fn hash_capture_plan_environment(
 /// loop merely because its contents keep changing. Descriptor bytes, executable
 /// identity, source existence/type/permissions, and atomic replacement identity
 /// do change when the conditions that can repair capture change.
+///
+/// "Cheap" is relative to a capture, not to nothing: without an explicit
+/// descriptor and source this walks the whole fleet's module directories and
+/// stats every planned entry. That belongs only on lanes that are about to read
+/// the fleet anyway -- one derivation per capture attempt. It must never land on
+/// the health probe lane, which answers a five-second supervisor deadline out of
+/// memory and performs no I/O at all.
 fn capture_environment_token(state: &EngramState, params: &serde_json::Value) -> [u8; 32] {
+    #[cfg(test)]
+    state
+        .capture_environment_derivations
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hasher = blake3::Hasher::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     match std::env::current_exe() {
@@ -10614,6 +10668,11 @@ struct PreparedSchedulerCapture {
     params: serde_json::Value,
     network_upload: bool,
     gate: CaptureFailureGateEvaluation,
+    /// The environment this tick's gate verdict was computed against, carried
+    /// to the attempt so the latch records the same bytes the gate was decided
+    /// on. Deriving it again at the capture would walk the fleet a second time
+    /// and could measure a different environment than the one that was judged.
+    environment: [u8; 32],
 }
 
 fn prepare_scheduler_capture<F>(
@@ -10637,14 +10696,14 @@ where
     // Fleet discovery belongs on the scheduler lane. The resulting verdict is
     // cached before arbitration, so neither guard priority nor health needs to
     // repeat the filesystem walk or approximate the environment-sensitive gate.
-    let mut params = capture_params(network_upload);
+    let params = capture_params(network_upload);
     let environment = capture_environment_token(state, &params);
-    params[SCHEDULER_CAPTURE_ENVIRONMENT_PARAM] = json!(hex32(&environment));
     let gate = evaluate_capture_failure_gate(state, environment);
     Some(PreparedSchedulerCapture {
         params,
         network_upload,
         gate,
+        environment,
     })
 }
 
@@ -10659,6 +10718,7 @@ async fn capture_scheduler_tick_with_evaluation(
                 mut params,
                 network_upload,
                 gate,
+                environment,
             }) = capture
             else {
                 eprintln!("engram scheduler: due capture had no gate evaluation; deferring safely");
@@ -10700,7 +10760,7 @@ async fn capture_scheduler_tick_with_evaluation(
             // The scheduler decided this on its own cadence with nobody asking,
             // and it is the only caller the capture ceiling governs.
             let outcome = tokio::task::spawn_blocking(move || {
-                run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler)
+                run_state.backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
             })
             .await;
             match outcome {
@@ -11341,7 +11401,7 @@ async fn handle_management_request(
                         // exempt from the capture ceiling. Recording that here
                         // is what lets a streak past the ceiling be read as
                         // operator traffic instead of a broken gate.
-                        state.backup_run(&params, engram_store::CaptureCaller::Management)
+                        state.backup_run_management(&params)
                     }
                 })
                 .await
@@ -12748,10 +12808,7 @@ mod tests {
             .expect("record actor A's live phase");
         let while_running = store.capture_attempt().unwrap().expect("running latch row");
 
-        let _refused = state.backup_run(
-            &json!({"captureOnly": true}),
-            engram_store::CaptureCaller::Management,
-        );
+        let _refused = state.backup_run_management(&json!({"captureOnly": true}));
 
         let after_refusal = store
             .capture_attempt()
@@ -13226,6 +13283,337 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// Latch a failure streak at the ceiling under the environment `params`
+    /// describes, exactly the way a scheduler that kept failing latches one,
+    /// and return that environment.
+    fn arm_capture_ceiling(state: &EngramState, params: &serde_json::Value) -> [u8; 32] {
+        let environment = capture_environment_token(state, params);
+        let store = state.store.as_ref().expect("fixture store");
+        for attempt in 0..CAPTURE_FAILURE_CEILING {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("scheduler failure {attempt}")),
+                    None,
+                    Some(environment),
+                    engram_store::CaptureCaller::Scheduler,
+                )
+                .expect("seed the scheduler streak");
+        }
+        assert!(
+            capture_failure_gate_holds(state, environment),
+            "precondition: the ceiling must be armed under this environment"
+        );
+        environment
+    }
+
+    /// The defect, end to end: investigating a halted capture used to DISARM the
+    /// ceiling that halted it. The environment witness was carried in a request
+    /// parameter only the scheduler set, so a hand-driven `backup.run` latched
+    /// NULL on the single shared row; the gate's `is_some_and` then answered
+    /// false and full-cost captures resumed into the same broken environment.
+    /// A capture that fails at seal has already read the whole fleet and written
+    /// gigabytes, which is what the ceiling is buying back: the failure loop it
+    /// was built for ran 122 times and cost ~504 GB read and ~1.54 TB written.
+    #[test]
+    fn a_hand_driven_capture_failure_keeps_the_ceiling_armed() {
+        let (path, state, source, _descriptor) = backup_test_fixture();
+        // The standing fault: a descriptor that is not on the box. It refuses
+        // every capture at the same point and it is already in place when the
+        // streak starts, so every attempt below runs in one unchanging
+        // environment -- the only case where the ceiling is meant to stay armed.
+        let params = json!({
+            "descriptorPath": path.join("undeployed-capture-catalog.json"),
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = arm_capture_ceiling(&state, &params);
+        let store = state.store.as_ref().expect("fixture store");
+
+        // The operator runs backup.run by hand to see what is wrong.
+        let failure = state
+            .backup_run_management(&params)
+            .expect_err("the fault must fail the hand-driven capture too");
+        assert_eq!(
+            failure.0, "capture_failed",
+            "unexpected refusal: {failure:?}"
+        );
+
+        let latched = store
+            .capture_attempt()
+            .unwrap()
+            .expect("the hand-driven attempt must latch");
+        assert_eq!(latched.caller, engram_store::CaptureCaller::Management);
+        assert_eq!(
+            latched.consecutive_failures,
+            CAPTURE_FAILURE_CEILING + 1,
+            "a hand-driven failure continues the streak it joined"
+        );
+        assert_eq!(
+            latched.attempt_environment,
+            Some(environment),
+            "the attempt must record the environment it actually ran in; a NULL \
+             witness here is the defect, and it reads as 'no environment' rather \
+             than as the environment that is failing"
+        );
+        assert!(
+            capture_failure_gate_holds(&state, environment),
+            "an operator's diagnostic run must not release full-cost captures back \
+             into the environment that is failing them"
+        );
+        let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+            .expect("a due capture must still be evaluated");
+        assert_eq!(
+            prepared.gate.halted(),
+            Some(true),
+            "the scheduler's own verdict must agree with the gate: still halted"
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The control for the test above, and the one that matters more: a ceiling
+    /// that never clears is worse than one that clears too easily, because it
+    /// blocks every unattended capture with no way back. Recovery is
+    /// event-driven, so the real-world repair -- editing the capture contract --
+    /// must open the gate, including when the latched row was written by a
+    /// hand-driven attempt.
+    #[test]
+    fn editing_the_capture_contract_clears_the_armed_ceiling() {
+        let (path, state, source, fixture_descriptor) = backup_test_fixture();
+        let deployed_descriptor = std::fs::read(&fixture_descriptor).unwrap();
+        let descriptor = path.join("undeployed-capture-catalog.json");
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = arm_capture_ceiling(&state, &params);
+
+        state
+            .backup_run_management(&params)
+            .expect_err("the fault must fail the hand-driven capture too");
+        assert!(
+            capture_failure_gate_holds(&state, environment),
+            "precondition: the hand-driven failure leaves the ceiling armed"
+        );
+
+        // The operator repairs the capture contract. Nothing about the streak
+        // changes -- the row still reads past the ceiling -- but the evidence it
+        // carries is about an environment that is gone.
+        std::fs::write(&descriptor, deployed_descriptor).unwrap();
+        let repaired = capture_environment_token(&state, &params);
+        assert_ne!(
+            repaired, environment,
+            "precondition: a descriptor edit must move the witness"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            CAPTURE_FAILURE_CEILING + 1,
+            "the streak is untouched: only the environment moved"
+        );
+        assert!(
+            !capture_failure_gate_holds(&state, repaired),
+            "a changed capture contract must admit a probe; a ceiling with no way \
+             back blocks every backup on the box"
+        );
+        let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+            .expect("a due capture must be evaluated");
+        assert_eq!(
+            prepared.gate.halted(),
+            Some(false),
+            "the scheduler must resume on its own once the environment changes"
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The boundary the measured witness creates, stated here so a reader meets
+    /// it in a test rather than in an incident: with ONE latch row, a streak
+    /// built entirely by hand arms the ceiling too. The evidence is the same --
+    /// three failures in this environment -- and it governs only the unattended
+    /// lane. A management run never consults the gate, so the operator who armed
+    /// it is never locked out, and a success clears it like any other.
+    #[test]
+    fn a_hand_driven_streak_arms_the_ceiling_only_for_the_unattended_lane() {
+        let (path, state, source, fixture_descriptor) = backup_test_fixture();
+        let deployed_descriptor = std::fs::read(&fixture_descriptor).unwrap();
+        let descriptor = path.join("undeployed-capture-catalog.json");
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let store = state.store.as_ref().expect("fixture store");
+        for _ in 0..CAPTURE_FAILURE_CEILING {
+            state
+                .backup_run_management(&params)
+                .expect_err("an undeployed descriptor must fail the capture");
+        }
+        let latched = store.capture_attempt().unwrap().expect("latched attempt");
+        assert_eq!(latched.caller, engram_store::CaptureCaller::Management);
+        assert_eq!(latched.consecutive_failures, CAPTURE_FAILURE_CEILING);
+
+        // The unattended loop defers: the environment is failing, and who
+        // observed it failing does not change what a full-cost capture costs.
+        let prepared = prepare_scheduler_capture(&state, &due_capture_inputs(), |_| params.clone())
+            .expect("a due capture must be evaluated");
+        assert_eq!(
+            prepared.gate.halted(),
+            Some(true),
+            "three failures in one environment are the same evidence whoever drove them"
+        );
+
+        // The operator is not locked out by their own streak: this run is
+        // admitted -- it latches a further failure -- rather than refused.
+        state
+            .backup_run_management(&params)
+            .expect_err("an undeployed descriptor must fail the capture");
+        assert_eq!(
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            CAPTURE_FAILURE_CEILING + 1,
+            "the ceiling governs the scheduler's cadence, never a run somebody asked for"
+        );
+
+        // And it is not sticky: the first capture that works clears it.
+        std::fs::write(&descriptor, deployed_descriptor).unwrap();
+        state
+            .backup_run_management(&params)
+            .expect("the repaired descriptor must capture");
+        assert_eq!(
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0,
+            "a success clears the streak a hand-driven investigation built"
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The environment is MEASURED by each entry point, never carried on the
+    /// wire. A caller-supplied fingerprint would let any management tool copying
+    /// a params blob state an arbitrary one, and the retired parameter was also
+    /// the reason management attempts recorded no environment at all.
+    ///
+    /// The needle is assembled from halves on purpose: spelled out whole, this
+    /// test would be the crate's last remaining occurrence of the very string it
+    /// asserts is gone.
+    #[test]
+    fn no_capture_environment_parameter_survives_in_the_crate() {
+        let needle = format!("__{}{}", "schedulerCapture", "Environment");
+        let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        // A file this crate certainly contains. Without it a scan that silently
+        // read nothing -- wrong root, wrong extension -- would pass as proof.
+        let mut read_this_crate = false;
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    scanned += 1;
+                    read_this_crate |= text.contains("fn backup_run_management");
+                    if text.contains(&needle) {
+                        offenders.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            read_this_crate && scanned > 0,
+            "the scan read {scanned} source files and never found this crate's own \
+             code, so it proves nothing"
+        );
+        assert!(
+            offenders.is_empty(),
+            "the capture environment must be measured, not passed as a parameter; \
+             still named in {offenders:?}"
+        );
+    }
+
+    /// Deriving the environment walks the fleet. The scheduler evaluates the
+    /// gate against one derivation and the attempt must record THAT value, so a
+    /// tick pays for exactly one walk. Both derivations would return the same
+    /// bytes, so only a count can tell one walk from two.
+    #[tokio::test]
+    async fn a_scheduler_tick_derives_the_capture_environment_once() {
+        let (path, state, source, _descriptor) = backup_test_fixture();
+        // A failing capture, because the witness is written for failures -- the
+        // streak is what it qualifies -- and because a failure is the case the
+        // whole ceiling is about.
+        let params = json!({
+            "descriptorPath": path.join("undeployed-capture-catalog.json"),
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let state = Arc::new(state);
+        let derivations = || {
+            state
+                .capture_environment_derivations
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        let before = derivations();
+        let tick_params = params.clone();
+        capture_scheduler_tick(Arc::clone(&state), &due_capture_inputs(), move |_| {
+            tick_params
+        })
+        .await;
+        assert_eq!(
+            derivations() - before,
+            1,
+            "one due capture must derive the environment once: the gate evaluation \
+             and the attempt share a single walk"
+        );
+
+        let latched = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .expect("the tick must latch its attempt");
+        // The count is only evidence if the tick reached the attempt: a tick
+        // that skipped the capture would derive once for the gate and stop.
+        assert_eq!(latched.caller, engram_store::CaptureCaller::Scheduler);
+        assert_eq!(
+            latched.consecutive_failures, 1,
+            "the tick must have run the capture, not skipped it"
+        );
+        assert_eq!(
+            latched.attempt_environment,
+            Some(capture_environment_token(&state, &params)),
+            "the row must carry the environment the gate was judged against"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[tokio::test]
     async fn scheduler_persists_skips_after_discarding_the_capture_reply() {
         let (path, state, source, descriptor) = backup_test_fixture();
@@ -13408,14 +13796,11 @@ mod tests {
         let missing_descriptor = path.join("missing-capture-catalog.json");
 
         let failure = state
-            .backup_run(
-                &json!({
-                    "descriptorPath": missing_descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": missing_descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .expect_err("an unreadable descriptor must fail inside backup_run_inner");
         assert_eq!(failure.0, "capture_failed");
 
@@ -13454,14 +13839,11 @@ mod tests {
             .expect("seed a live capture phase");
 
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .expect("the fixture capture must succeed");
 
         let latched = store.capture_attempt().unwrap().expect("success latch row");
@@ -13523,7 +13905,7 @@ mod tests {
         });
         tokio::task::spawn_blocking(move || {
             management_state
-                .backup_run(&management_params, engram_store::CaptureCaller::Management)
+                .backup_run_management(&management_params)
                 .expect("the management capture must succeed")
         })
         .await
@@ -13571,14 +13953,11 @@ mod tests {
         // streak says only that it grew.
         let missing_descriptor = path.join("missing-capture-catalog.json");
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": missing_descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": missing_descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .expect_err("an unreadable descriptor must fail");
 
         let management_view = state.status(&json!({}));
@@ -13592,14 +13971,11 @@ mod tests {
     fn backup_verification_fixture() -> (std::path::PathBuf, EngramState, u64, u64) {
         let (path, state, source, descriptor) = backup_test_fixture();
         let captured = state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let total_chunks = captured["totalChunks"].as_u64().unwrap();
         assert!(
@@ -13621,14 +13997,11 @@ mod tests {
     ) {
         let (path, state, source, descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let generation = state
             .store
@@ -13657,14 +14030,11 @@ mod tests {
         let (path, state, source, descriptor) = backup_test_fixture();
         std::fs::remove_file(source.join("tree/data.bin")).unwrap();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let generation = state
             .store
@@ -13969,10 +14339,7 @@ mod tests {
              exercises the local-only rule instead"
         );
         state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect("capture must succeed");
 
         let after = load_dedup_map(store, &ks).expect("the map must be readable after capture");
@@ -14000,10 +14367,7 @@ mod tests {
             write_fleet_module(&data_home, module_id, entry_id, byte);
         }
         state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
         let generation = state
             .store
@@ -15224,10 +15588,7 @@ mod tests {
 
         write_fleet_descriptor(&data_home, "refusing-module", "{");
         let refusal = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect_err("an invalid live descriptor must refuse capture");
         assert_eq!(refusal.0, "capture_failed");
         let refused = backup_status_wire_reply(&state, 2).await;
@@ -15403,14 +15764,11 @@ mod tests {
     fn clean_capture_reports_measured_zero_skips() {
         let (path, state, source, descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .expect("clean capture");
 
         let generation = state
@@ -15491,10 +15849,7 @@ mod tests {
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
 
         state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect("healthy fleet capture");
         let status = state.status(&json!({}));
         assert_eq!(
@@ -15517,10 +15872,7 @@ mod tests {
 
         // Case 1: a device with no published generation is not cloud backed.
         state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect("first capture");
         assert_eq!(
             state.status(&json!({}))["stage"]["backup"],
@@ -15548,10 +15900,7 @@ mod tests {
         // the time. Reading the NEWEST generation here reported a cloud-backed
         // account as never having reached the cloud.
         state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect("second capture");
         let newest = store
             .generation(None)
@@ -15583,10 +15932,7 @@ mod tests {
 
         for expected_count in 1..=2 {
             let error = state
-                .backup_run(
-                    &json!({"captureOnly": true}),
-                    engram_store::CaptureCaller::Management,
-                )
+                .backup_run_management(&json!({"captureOnly": true}))
                 .unwrap_err();
             assert_eq!(error.0, "capture_failed");
             assert!(error.1.contains("beta"), "{}", error.1);
@@ -15633,20 +15979,14 @@ mod tests {
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         let before = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect("initial healthy capture")["generation"]
             .as_u64()
             .unwrap();
         write_fleet_descriptor(&data_home, "beta", "{");
 
         state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect_err("malformed beta descriptor must refuse the fleet");
         let unresolved = &state.status(&json!({}))["captureRefusal"];
         assert_eq!(unresolved["state"], json!("unresolved"));
@@ -15655,10 +15995,7 @@ mod tests {
 
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
         let after = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .expect("fixed fleet capture")["generation"]
             .as_u64()
             .unwrap();
@@ -15712,14 +16049,11 @@ mod tests {
         .unwrap();
 
         let error = state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
         assert!(error.1.contains("PortableEntryIdCollision"));
@@ -15748,10 +16082,7 @@ mod tests {
         write_fleet_descriptor(&data_home, "beta", "{");
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
         assert!(error.1.contains("beta"), "{}", error.1);
@@ -15798,10 +16129,7 @@ mod tests {
         );
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
         assert!(error.1.contains("beta"), "{}", error.1);
@@ -15834,10 +16162,7 @@ mod tests {
         std::fs::create_dir_all(data_home.join("bare")).unwrap();
 
         let result = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
         assert_eq!(result["entries"], json!(1));
         assert!(result["fleet"].as_array().unwrap().iter().any(|module| {
@@ -15866,10 +16191,7 @@ mod tests {
         std::fs::remove_dir_all(data_home.join("beta/tree")).unwrap();
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
         assert!(
@@ -15904,10 +16226,7 @@ mod tests {
         write_fleet_module(&data_home, "beta", "shared/state", 0x22);
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
         assert!(error.1.contains("shared/state"));
@@ -15935,10 +16254,7 @@ mod tests {
         write_fleet_module(&data_home, "beta", "probe/a_b", 0x22);
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
 
         assert_eq!(error.0, "capture_failed");
@@ -15974,10 +16290,7 @@ mod tests {
         write_fleet_module(&data_home, "beta", "case/entry", 0x22);
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
 
         assert_eq!(error.0, "capture_failed");
@@ -16007,10 +16320,7 @@ mod tests {
         write_fleet_module(&data_home, "beta", "cafe\u{301}/entry", 0x22);
 
         let error = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap_err();
 
         assert_eq!(error.0, "capture_failed");
@@ -16038,10 +16348,7 @@ mod tests {
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
 
         let result = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
         assert_eq!(result["entries"], json!(2));
         let generations = state
@@ -16093,10 +16400,7 @@ mod tests {
         );
 
         let result = state
-            .backup_run(
-                &json!({"captureOnly": true}),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
         assert_eq!(result["entries"], json!(8));
         let generations = state
@@ -16180,9 +16484,7 @@ mod tests {
             "captureOnly": true,
         });
         for _ in 0..3 {
-            state
-                .backup_run(&capture, engram_store::CaptureCaller::Management)
-                .unwrap();
+            state.backup_run_management(&capture).unwrap();
         }
         let store = state.store.as_ref().unwrap();
         let generations = store.list_unpublished_generations().unwrap();
@@ -16555,6 +16857,7 @@ mod tests {
                 run_slot: Default::default(),
                 active_run: Default::default(),
                 run_acquisitions: Default::default(),
+                capture_environment_derivations: Default::default(),
                 health_cache: Default::default(),
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
@@ -16877,14 +17180,11 @@ mod tests {
     fn startup_sweeps_nothing_for_never_published_account() {
         let (path, state, source, catalog_descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": catalog_descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": catalog_descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let generation = state
             .store
@@ -17043,12 +17343,8 @@ mod tests {
             "captureOnly": true,
         });
 
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&capture).unwrap();
+        state.backup_run_management(&capture).unwrap();
         let generations = state
             .store
             .as_ref()
@@ -17151,9 +17447,7 @@ mod tests {
             "captureOnly": true,
         });
 
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&capture).unwrap();
         let store = state.store.as_ref().unwrap();
         let published = store.unpublished_generation(None).unwrap().unwrap();
         store
@@ -17166,9 +17460,7 @@ mod tests {
             )
             .unwrap();
 
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&capture).unwrap();
         let successor = store.unpublished_generation(None).unwrap().unwrap();
         (path, state, ks, successor)
     }
@@ -17280,7 +17572,7 @@ mod tests {
         capture: &serde_json::Value,
     ) -> engram_store::GenerationRow {
         state
-            .backup_run(capture, engram_store::CaptureCaller::Management)
+            .backup_run_management(capture)
             .expect("capture status fixture");
         let store = state.store.as_ref().unwrap();
         let generation = store
@@ -17611,9 +17903,7 @@ mod tests {
             "sourceRoot": source,
             "captureOnly": true,
         });
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&capture).unwrap();
         let store = state.store.as_ref().unwrap();
         let published = store.unpublished_generation(None).unwrap().unwrap();
         store
@@ -17625,17 +17915,13 @@ mod tests {
                 [0xC1; 16],
             )
             .unwrap();
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&capture).unwrap();
         let swept = store.unpublished_generation(None).unwrap().unwrap();
         let swept_commit = staged_manifest_commit(&state, &swept);
         let keystore = state.enrollment().unwrap();
         make_staged_generation_stale(&path, &state, &keystore, &swept);
         state.sweep_stale_generations(store, state.keystore.as_ref().unwrap());
-        state
-            .backup_run(&capture, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&capture).unwrap();
         let recaptured = store.unpublished_generation(None).unwrap().unwrap();
         let commit = staged_manifest_commit(&state, &recaptured);
         assert_ne!(
@@ -17652,14 +17938,11 @@ mod tests {
         startup_retires_stale_generation_before_serving();
         let (path, state, source, descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let generation = state
             .store
@@ -18091,9 +18374,7 @@ mod tests {
             "sourceRoot": source,
             "captureOnly": true,
         });
-        state
-            .backup_run(&params, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&params).unwrap();
         let store = state.store.as_ref().unwrap();
         let keystore = state.enrollment().unwrap();
         let before = load_dedup_map(store, &keystore).unwrap();
@@ -18105,9 +18386,7 @@ mod tests {
             .unwrap();
         evict_dedup_object_ids(store, &keystore, &[old_object_id]).unwrap();
 
-        state
-            .backup_run(&params, engram_store::CaptureCaller::Management)
-            .unwrap();
+        state.backup_run_management(&params).unwrap();
         let after = load_dedup_map(store, &keystore).unwrap();
         let new_object_id = after.rows.get(&digest).unwrap().object_id;
         assert_ne!(new_object_id, old_object_id);
@@ -18126,14 +18405,11 @@ mod tests {
     ) -> (std::path::PathBuf, EngramState, engram_store::GenerationRow) {
         let (path, state, source, descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let store = state.store.as_ref().unwrap();
         let generation = store.unpublished_generation(None).unwrap().unwrap();
@@ -18254,14 +18530,11 @@ mod tests {
     {
         let (path, state, source, descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let store = state.store.as_ref().unwrap();
         let generation = store.unpublished_generation(None).unwrap().unwrap();
@@ -18504,14 +18777,11 @@ mod tests {
     fn backup_publish_reports_missing_staging_with_recapture_guidance() {
         let (path, state, source, descriptor) = backup_test_fixture();
         state
-            .backup_run(
-                &json!({
-                    "descriptorPath": descriptor,
-                    "sourceRoot": source,
-                    "captureOnly": true,
-                }),
-                engram_store::CaptureCaller::Management,
-            )
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
             .unwrap();
         let generation = state
             .store
