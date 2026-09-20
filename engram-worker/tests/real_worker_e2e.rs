@@ -538,12 +538,12 @@ fn object_wire(
         .expect("fixed real-Worker envelope seals")
 }
 
-fn sized_object_wire(
+fn raw_sized_object_wire(
     account_id: [u8; 16],
     object_id: [u8; 16],
     marker: u8,
     object_type: ObjectType,
-    ciphertext_bytes: usize,
+    raw_bytes: usize,
 ) -> Vec<u8> {
     let context = ObjectContext {
         account_id,
@@ -557,7 +557,7 @@ fn sized_object_wire(
         &[0x42; 32],
         &context,
         &[marker; 24],
-        &vec![marker; ciphertext_bytes - 32],
+        &vec![marker; raw_bytes],
     )
     .expect("sized real-Worker envelope seals")
 }
@@ -1395,17 +1395,17 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
-    let mut account = V2Account::create(&harness, 0x70, 8 * 1024 * 1024)?;
+    let mut account = V2Account::create(&harness, 0x70, 32 * 1024 * 1024)?;
     let safe_ciphertext_bytes = 5 * 1024 * 1024 / 4;
 
     for (marker, object_type) in [(0x71, ObjectType::Chunk), (0x72, ObjectType::Slab)] {
         let object_id = [marker; 16];
-        let wire = sized_object_wire(
+        let wire = raw_sized_object_wire(
             account.id,
             object_id,
             marker,
             object_type,
-            safe_ciphertext_bytes,
+            safe_ciphertext_bytes - 32,
         );
         assert_equal(
             wire.len(),
@@ -1431,12 +1431,42 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
 
     let marker = 0x73;
     let object_id = [marker; 16];
-    let wire = sized_object_wire(
+    let wire = raw_sized_object_wire(
+        account.id,
+        object_id,
+        marker,
+        ObjectType::Chunk,
+        engram_core::chunker::MAX_CHUNK,
+    );
+    assert_equal(
+        wire.len() as u64,
+        engram_core::envelope::wire_cap(ObjectType::Chunk),
+        "maximum legal chunk wire size",
+    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt = account.reserve_and_claim(
+        [marker.wrapping_add(0x40); 16],
+        now_ms().saturating_add(600_000),
+        claims.clone(),
+    )?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+    )?;
+    assert_status(stored.status, 200, "maximum legal chunk edge admission")?;
+    let fetched = account.client.get_object(&real_worker::hex(&object_id))?;
+    assert_status(fetched.status, 200, "maximum legal chunk GET")?;
+    assert_equal(fetched.body, wire, "maximum legal chunk exact bytes")?;
+
+    let marker = 0x74;
+    let object_id = [marker; 16];
+    let wire = raw_sized_object_wire(
         account.id,
         object_id,
         marker,
         ObjectType::PageMap,
-        2 * 1024 * 1024,
+        6 * 1024 * 1024 - 32,
     );
     let claims = vec![claim_for(object_id, ObjectType::PageMap, &wire)];
     let receipt = account.reserve_and_claim(

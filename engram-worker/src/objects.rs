@@ -84,11 +84,12 @@ fn typed_upload_error(status: u16, code: &str) -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({ "code": code }))?.with_status(status))
 }
 
-// The production-Worker sweep stored a 1.25 MiB ciphertext body while 6,
-// 12, and 16 MiB bodies disconnected before meaningful CPU time. Refuse above
-// the largest demonstrated-safe whole-wire class before allocating or reading.
+// Authenticated production uploads succeed at 1,310,763 bytes and disconnect
+// at 6,291,499 bytes. A legal raw MAX_CHUNK seals to the 5 MiB guard bucket
+// plus its header, inside that unmeasured gap. Admit the legal producer maximum:
+// it may see retryable transport loss, but must not receive a deterministic 413.
 const MAX_BUFFERED_OBJECT_WIRE_BYTES: u64 =
-    5 * 1024 * 1024 / 4 + engram_core::fmt::OBJECT_HEADER_LEN as u64;
+    engram_core::envelope::wire_cap(engram_core::envelope::ObjectType::Chunk);
 
 fn exceeds_edge_buffer_limit(bytes: u64) -> bool {
     bytes > MAX_BUFFERED_OBJECT_WIRE_BYTES
@@ -417,9 +418,11 @@ mod tests {
     }
 
     #[test]
-    fn edge_buffer_limit_is_the_largest_demonstrated_safe_wire_class() {
-        assert_eq!(MAX_BUFFERED_OBJECT_WIRE_BYTES, 1_310_763);
-        assert!(!exceeds_edge_buffer_limit(1_310_763));
-        assert!(exceeds_edge_buffer_limit(1_310_764));
+    fn edge_buffer_limit_admits_the_largest_legal_chunk_wire() {
+        assert_eq!(MAX_BUFFERED_OBJECT_WIRE_BYTES, 5_242_923);
+        assert!(!exceeds_edge_buffer_limit(engram_core::envelope::wire_cap(
+            engram_core::envelope::ObjectType::Chunk
+        )));
+        assert!(exceeds_edge_buffer_limit(5_242_924));
     }
 }

@@ -157,10 +157,12 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
 
 /// Per-type whole-wire caps (§12.3, closure finding 11: ONE arithmetic —
 /// `wire_len = 43 + ct_len`, caps include the header).
-pub fn wire_cap(object_type: ObjectType) -> u64 {
+pub const fn wire_cap(object_type: ObjectType) -> u64 {
     const H: u64 = fmt::OBJECT_HEADER_LEN as u64;
     match object_type {
-        ObjectType::Chunk | ObjectType::Slab => 5 * 1024 * 1024 + H,
+        // The final 1 MiB is the guard bucket for a MAX_CHUNK payload whose
+        // prefix and tag carry its unpadded ciphertext just above 4 MiB.
+        ObjectType::Chunk | ObjectType::Slab => crate::chunker::MAX_CHUNK as u64 + 1024 * 1024 + H,
         ObjectType::Manifest
         | ObjectType::HeaderArchive
         | ObjectType::StagingJournal
