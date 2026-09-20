@@ -1,0 +1,963 @@
+//! Where a descriptor sits relative to the module it declares.
+//!
+//! A descriptor whose `module_id` does not match the directory holding it is
+//! never captured under either name. What happens next is not a single answer:
+//! if the module it names is separately ENROLLED from its own directory, this
+//! directory is a copy of that module and capture passes over it; if nothing
+//! enrolled that name, the directory may be the module RENAMED in place, and
+//! skipping it would silently stop backing that module up, so it refuses the
+//! whole fleet capture.
+//!
+//! That rule has two callers and they must answer identically:
+//!
+//! - the daemon's fleet discovery (`engram-module/src/fleet.rs`), which acts on
+//!   the answer at capture time, and
+//! - the `catalog_check` pre-flight example, which tells a module owner what
+//!   capture will do BEFORE they place a descriptor.
+//!
+//! The rule lived only in the daemon, and the pre-flight tool parsed each
+//! descriptor in isolation: it never compared `module_id` against the directory
+//! at all. On 2026-09-19 one copied module directory refused every module's
+//! capture for hours while the tool, run on the same disk, reported "OK: every
+//! descriptor parses". A pre-flight check that answers OK for the failure mode
+//! that takes the whole fleet down is worse than none, because it turns a
+//! deployable mistake into a confident one. Writing the comparison a second
+//! time in the tool would have fixed that day and set up the next one: two
+//! implementations of one rule agree until they drift, and the operator tool is
+//! the side nobody notices has drifted. So the rule lives here once, and both
+//! callers reach it.
+//!
+//! ## Scope: the third answer
+//!
+//! The daemon always asks this question over a walk of the whole fleet, so
+//! "no enrolled owner was found" means there is none. A pre-flight scan can be
+//! pointed anywhere, and inside some staging root the absence of the named
+//! module says nothing about the fleet. Absence of evidence is reported as
+//! [`ScanPlacement::Unresolved`] rather than folded into either of the answers
+//! that pretend to know. [`settle_over_scan`] is defined in terms of
+//! [`settle_over_fleet`], so the only difference the scan is allowed to have is
+//! that downgrade.
+//!
+//! ## Why a directory walk lives in engram-core
+//!
+//! This crate is otherwise pure logic, and a filesystem scan is a poor fit for
+//! it. It sits here because the pre-flight tool is a cargo EXAMPLE: nothing can
+//! import an example, so a tool whose scan lived in its own file could never be
+//! run beside `fleet::discover` over one fixture, and "both callers agree" would
+//! be a claim no test could make. With [`preflight`] here, the daemon's own test
+//! module runs the tool's scan and the daemon's discovery over the same
+//! directory and compares the verdicts.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::catalog::{self, CapturePlan, CatalogError};
+
+/// The filename every enrolled module places at its data-dir root.
+pub const DESCRIPTOR_FILENAME: &str = "engram-catalog.json";
+
+/// How much of the fleet one walk saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanCoverage {
+    /// Every directory a fleet capture would walk was read. "No enrolled owner
+    /// here" therefore means "no enrolled owner", and a mismatch that finds
+    /// none is the refusal the daemon will produce.
+    WholeFleet,
+    /// Some smaller or unrelated root was read. A module absent from it may be
+    /// enrolled and captured perfectly well elsewhere, so a mismatch that finds
+    /// no owner here is unresolved rather than fatal.
+    PartOfTheFleet,
+}
+
+/// The modules a walk found ENROLLED: a descriptor that parsed and declared the
+/// very directory it sits in.
+///
+/// Only such a module is captured under its own name, and that is what makes a
+/// copy of it redundant. A directory that merely exists under the name, or
+/// exists and was itself rejected, leaves the named module uncaptured, so a
+/// mismatch naming it stays fatal.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EnrolledModules(BTreeSet<String>);
+
+impl EnrolledModules {
+    /// Whether `module_id` was enrolled from its own directory in this walk.
+    pub fn contains(&self, module_id: &str) -> bool {
+        self.0.contains(module_id)
+    }
+}
+
+impl FromIterator<String> for EnrolledModules {
+    fn from_iter<I: IntoIterator<Item = String>>(ids: I) -> Self {
+        Self(ids.into_iter().collect())
+    }
+}
+
+/// A descriptor that parsed but declared a module other than its directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisplacedDescriptor {
+    /// The directory holding the descriptor, named as it sits on disk.
+    pub directory: String,
+    /// The module the descriptor declared.
+    pub claimed_module_id: String,
+}
+
+/// The verdict over a walk that covered the whole fleet: what capture does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FleetPlacement {
+    /// A copy of a module that is enrolled elsewhere. Capture passes over this
+    /// directory and every other module is captured.
+    SkippedCopy { reason: String },
+    /// Possibly a renamed module. Capture refuses — for the whole fleet, which
+    /// is severe on purpose: the alternative silently stops backing up whatever
+    /// module this directory actually holds.
+    Fatal { reason: String },
+}
+
+/// The verdict over a scan that may have covered less than the fleet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanPlacement {
+    /// Same as [`FleetPlacement::SkippedCopy`]: the named module was found
+    /// enrolled in this very scan, which is positive evidence and does not
+    /// depend on having seen the rest of the fleet.
+    SkippedCopy { reason: String },
+    /// Same as [`FleetPlacement::Fatal`], and proven: the scan covered the
+    /// fleet, so the missing owner is missing everywhere.
+    Fatal { reason: String },
+    /// A mismatch whose owner was not in this scan, from a scan that did not
+    /// cover the fleet. It is one of the two answers above and this scan cannot
+    /// say which.
+    Unresolved { reason: String },
+}
+
+impl ScanPlacement {
+    /// The operator-facing sentence, whichever answer this is.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::SkippedCopy { reason } | Self::Fatal { reason } | Self::Unresolved { reason } => {
+                reason
+            }
+        }
+    }
+
+    /// The short label the report prints in front of [`Self::reason`].
+    ///
+    /// Three distinct words for three distinct outcomes: an operator reading a
+    /// failed pre-flight needs to tell "this refuses your fleet" from "this is
+    /// a copy and is skipped" from "I cannot tell from what you pointed me at".
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SkippedCopy { .. } => "SKIPPED COPY",
+            Self::Fatal { .. } => "FLEET-FATAL",
+            Self::Unresolved { .. } => "UNRESOLVED",
+        }
+    }
+}
+
+/// THE RULE, as the daemon asks it: over a walk covering the whole fleet, is a
+/// misplaced descriptor a copy to skip, or a refusal?
+///
+/// Two copies naming the same unenrolled module need no separate ambiguity
+/// rule: neither can be shown redundant, so both come back `Fatal`, and nothing
+/// is captured under a guessed name.
+pub fn settle_over_fleet(
+    misplaced: &MisplacedDescriptor,
+    enrolled: &EnrolledModules,
+) -> FleetPlacement {
+    let MisplacedDescriptor {
+        directory,
+        claimed_module_id,
+    } = misplaced;
+    if enrolled.contains(claimed_module_id) {
+        FleetPlacement::SkippedCopy {
+            reason: format!(
+                "descriptor module_id '{claimed_module_id}' does not match directory \
+                 '{directory}'; module '{claimed_module_id}' is separately enrolled \
+                 from its own directory and is captured from there, so this copy was \
+                 skipped without dropping a module"
+            ),
+        }
+    } else {
+        FleetPlacement::Fatal {
+            reason: format!(
+                "descriptor module_id '{claimed_module_id}' does not match directory \
+                 '{directory}'; no enrolled '{claimed_module_id}' directory was \
+                 discovered, so this may be a renamed module and skipping it would \
+                 silently stop capturing it"
+            ),
+        }
+    }
+}
+
+/// The same rule, for a scan that may have read less than the whole fleet.
+///
+/// This calls [`settle_over_fleet`] and changes exactly one thing: a refusal
+/// reached by a scan that did not cover the fleet becomes
+/// [`ScanPlacement::Unresolved`], because that refusal rests on not having
+/// found the named module, and a scan of one staging root never looked. Calling
+/// that "fatal" trains operators to ignore the answer; calling it "fine" is the
+/// defect this whole module exists to remove.
+pub fn settle_over_scan(
+    misplaced: &MisplacedDescriptor,
+    enrolled: &EnrolledModules,
+    coverage: ScanCoverage,
+) -> ScanPlacement {
+    match settle_over_fleet(misplaced, enrolled) {
+        FleetPlacement::SkippedCopy { reason } => ScanPlacement::SkippedCopy { reason },
+        FleetPlacement::Fatal { reason } => match coverage {
+            ScanCoverage::WholeFleet => ScanPlacement::Fatal { reason },
+            ScanCoverage::PartOfTheFleet => ScanPlacement::Unresolved {
+                reason: format!(
+                    "descriptor module_id '{claimed}' does not match directory '{directory}'; \
+                     no enrolled '{claimed}' directory was found in what this scan covered, \
+                     but this scan is not the fleet data home, so '{claimed}' may be enrolled \
+                     and captured somewhere this scan cannot see. Unresolved: this is either a \
+                     copy the daemon skips or a renamed module that refuses every module's \
+                     capture. Re-run against the fleet data home to find out which",
+                    claimed = misplaced.claimed_module_id,
+                    directory = misplaced.directory,
+                ),
+            },
+        },
+    }
+}
+
+/// What one directory of a pre-flight scan turned out to be.
+#[derive(Debug)]
+pub enum Finding {
+    /// The descriptor parsed and declares the module whose directory it is in.
+    Enrolled(CapturePlan),
+    /// The descriptor parsed and declares some other module.
+    Misplaced {
+        claimed_module_id: String,
+        placement: ScanPlacement,
+    },
+    /// `catalog::plan` refused the descriptor. Fatal for the fleet capture: a
+    /// rejected descriptor fails every module, not only its own entry.
+    Rejected(CatalogError),
+    /// The descriptor is there and could not be read. Reported rather than
+    /// treated as absent; an absent descriptor is a non-event, an unreadable
+    /// one is a finding.
+    Unreadable(String),
+}
+
+/// One directory the scan read, in the order the walk saw it.
+#[derive(Debug)]
+pub struct DirectoryFinding {
+    /// The directory name as it sits on disk.
+    pub directory: String,
+    /// The descriptor path, for messages an operator has to act on.
+    pub descriptor_path: PathBuf,
+    pub finding: Finding,
+}
+
+/// Everything one pre-flight scan established.
+#[derive(Debug)]
+pub struct Preflight {
+    /// The root that was walked.
+    pub root: PathBuf,
+    /// Whether that root is the fleet data home a capture walks.
+    pub coverage: ScanCoverage,
+    /// Directories holding a descriptor, in walk order. A directory with no
+    /// descriptor is not enrolled and is not a pre-flight finding, so it is
+    /// absent here.
+    pub directories: Vec<DirectoryFinding>,
+}
+
+/// Read every descriptor under `root` and settle every misplaced one.
+///
+/// Read-only: opens no databases, makes no network calls, writes nothing. The
+/// errors it returns are about `root` itself; a failure inside one directory is
+/// a [`Finding`], not an aborted scan, because a pre-flight that stops at the
+/// first problem hides the others.
+pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
+    let entries = std::fs::read_dir(root).map_err(|error| error.to_string())?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .collect();
+    dirs.sort();
+
+    // First pass: read what is on disk. A mismatch cannot be judged yet — the
+    // module it names may be enrolled in a directory this walk has not reached,
+    // since a copy can sort before the directory that owns its module.
+    enum Read {
+        Settled(Finding),
+        Misplaced(String),
+    }
+    let mut read = Vec::new();
+    for dir in dirs {
+        let directory = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        let descriptor_path = dir.join(DESCRIPTOR_FILENAME);
+        let raw = match std::fs::read_to_string(&descriptor_path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                read.push((
+                    directory,
+                    descriptor_path,
+                    Read::Settled(Finding::Unreadable(error.to_string())),
+                ));
+                continue;
+            }
+        };
+        let outcome = match catalog::plan(&raw) {
+            Err(error) => Read::Settled(Finding::Rejected(error)),
+            Ok(plan) if plan.module_id == directory => Read::Settled(Finding::Enrolled(plan)),
+            Ok(plan) => Read::Misplaced(plan.module_id),
+        };
+        read.push((directory, descriptor_path, outcome));
+    }
+
+    let enrolled: EnrolledModules = read
+        .iter()
+        .filter_map(|(directory, _, outcome)| match outcome {
+            Read::Settled(Finding::Enrolled(_)) => Some(directory.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Second pass: the shared rule, once the walk can answer "is the named
+    // module enrolled elsewhere?".
+    let directories = read
+        .into_iter()
+        .map(|(directory, descriptor_path, outcome)| {
+            let finding = match outcome {
+                Read::Settled(finding) => finding,
+                Read::Misplaced(claimed_module_id) => {
+                    let misplaced = MisplacedDescriptor {
+                        directory: directory.clone(),
+                        claimed_module_id,
+                    };
+                    let placement = settle_over_scan(&misplaced, &enrolled, coverage);
+                    Finding::Misplaced {
+                        claimed_module_id: misplaced.claimed_module_id,
+                        placement,
+                    }
+                }
+            };
+            DirectoryFinding {
+                directory,
+                descriptor_path,
+                finding,
+            }
+        })
+        .collect();
+
+    Ok(Preflight {
+        root: root.to_path_buf(),
+        coverage,
+        directories,
+    })
+}
+
+/// Counted outcomes of a scan, as the report prints them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub with_descriptor: usize,
+    /// Unreadable or `catalog::plan`-rejected descriptors.
+    pub rejected: usize,
+    pub skipped_copies: usize,
+    pub fleet_fatal: usize,
+    pub unresolved: usize,
+    pub planned_entries: usize,
+    pub uncapturable_entries: usize,
+}
+
+impl Preflight {
+    /// Tally the findings.
+    pub fn counts(&self) -> Counts {
+        let mut counts = Counts {
+            with_descriptor: self.directories.len(),
+            ..Counts::default()
+        };
+        for directory in &self.directories {
+            match &directory.finding {
+                Finding::Enrolled(plan) => {
+                    counts.planned_entries += plan.include.len();
+                    counts.uncapturable_entries += plan
+                        .include
+                        .iter()
+                        .filter(|entry| !entry.mechanism.is_implemented())
+                        .count();
+                }
+                Finding::Misplaced { placement, .. } => match placement {
+                    ScanPlacement::SkippedCopy { .. } => counts.skipped_copies += 1,
+                    ScanPlacement::Fatal { .. } => counts.fleet_fatal += 1,
+                    ScanPlacement::Unresolved { .. } => counts.unresolved += 1,
+                },
+                Finding::Rejected(_) | Finding::Unreadable(_) => counts.rejected += 1,
+            }
+        }
+        counts
+    }
+
+    /// The process exit status. Checks outside this repository gate on it, so
+    /// it is a contract, not a convenience.
+    ///
+    /// 0 only when the scan cleared everything it saw. Non-zero for a rejected
+    /// or unreadable descriptor, for a proven fleet-fatal placement, for an
+    /// UNRESOLVED placement, and for a scan that validated nothing at all.
+    ///
+    /// Unresolved exits non-zero because the tool's one job is to never answer
+    /// OK to something that can refuse a fleet capture, and an unresolved
+    /// mismatch is either the benign case or exactly that refusal. It shares
+    /// code 1 with the proven cases rather than taking a code of its own: every
+    /// mismatch exits 1 today, so keeping 1 cannot loosen a check anyone has
+    /// already written, while a fresh code would turn a failing `[ $? -eq 1 ]`
+    /// into a pass for the case that most deserves a human. The difference an
+    /// operator acts on is in the report, which is where an operator looks; an
+    /// automated check only needs to stop.
+    pub fn exit_code(&self) -> i32 {
+        let counts = self.counts();
+        let clear = counts.rejected == 0
+            && counts.fleet_fatal == 0
+            && counts.unresolved == 0
+            && counts.with_descriptor > 0;
+        i32::from(!clear)
+    }
+
+    /// The whole operator-facing report, ending in a newline.
+    ///
+    /// Rendering lives here, not in the example, so the words an operator reads
+    /// are under test. The sentence "OK: every descriptor parses" was true,
+    /// tested by nobody, and wrong about the only failure that mattered.
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        let counts = self.counts();
+
+        for directory in &self.directories {
+            match &directory.finding {
+                Finding::Enrolled(plan) => {
+                    for entry in &plan.include {
+                        let implemented = entry.mechanism.is_implemented();
+                        let _ = writeln!(
+                            out,
+                            "  {:<34} {:<12} {:<22} {}",
+                            entry.entry_id,
+                            format!("{:?}", entry.mechanism),
+                            format!("{:?}", entry.writer_interaction),
+                            if implemented {
+                                "capturable"
+                            } else {
+                                "UNCAPTURABLE"
+                            }
+                        );
+                    }
+                    for (entry_id, class) in &plan.excluded {
+                        let _ = writeln!(out, "  {entry_id:<34} {:<12} excluded ({class:?})", "-");
+                    }
+                }
+                Finding::Misplaced { placement, .. } => {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}: {}",
+                        placement.label(),
+                        directory.directory,
+                        placement.reason()
+                    );
+                }
+                Finding::Rejected(error) => {
+                    let _ = writeln!(out, "  REJECTED {}: {error:?}", directory.directory);
+                }
+                Finding::Unreadable(error) => {
+                    let _ = writeln!(
+                        out,
+                        "  UNREADABLE {}: {error}",
+                        directory.descriptor_path.display()
+                    );
+                }
+            }
+        }
+
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "modules with a descriptor  : {}",
+            counts.with_descriptor
+        );
+        let _ = writeln!(out, "descriptors rejected       : {}", counts.rejected);
+        let _ = writeln!(
+            out,
+            "misplaced, skipped as copy : {}",
+            counts.skipped_copies
+        );
+        let _ = writeln!(out, "misplaced, fleet-fatal     : {}", counts.fleet_fatal);
+        let _ = writeln!(out, "misplaced, unresolved      : {}", counts.unresolved);
+        let _ = writeln!(
+            out,
+            "planned entries            : {}",
+            counts.planned_entries
+        );
+        let _ = writeln!(
+            out,
+            "uncapturable entries       : {}",
+            counts.uncapturable_entries
+        );
+        let _ = writeln!(out);
+
+        // Both of these take the whole fleet capture down, so neither is an
+        // advisory, and each names its own cause: an operator fixes a rejected
+        // descriptor and a misplaced one in completely different ways.
+        if counts.rejected > 0 {
+            let _ = writeln!(
+                out,
+                "FLEET CAPTURE WOULD FAIL: a rejected or unreadable descriptor fails every\n  \
+                 module's capture, not only its own entry."
+            );
+        }
+        if counts.fleet_fatal > 0 {
+            let _ = writeln!(
+                out,
+                "FLEET CAPTURE WOULD FAIL: each FLEET-FATAL directory above declares a module no\n  \
+                 other directory enrolled. That cannot be told apart from a module renamed in\n  \
+                 place, so capture refuses everything rather than quietly stop backing it up.\n  \
+                 If it is a copy, the module it names must be enrolled in its own directory --\n  \
+                 or delete the copy."
+            );
+        }
+        if counts.unresolved > 0 {
+            let _ = writeln!(
+                out,
+                "CANNOT TELL FROM THIS ROOT: the UNRESOLVED directories above name modules this\n  \
+                 scan did not cover. Each is either a copy the daemon skips or a rename that\n  \
+                 refuses every module's capture. Re-run against the fleet data home -- this scan\n  \
+                 was not it -- and this check will say which."
+            );
+        }
+        if counts.skipped_copies > 0 && counts.fleet_fatal == 0 && counts.unresolved == 0 {
+            let _ = writeln!(
+                out,
+                "SKIPPED COPIES ARE NOT FAILURES: each names a module that IS enrolled from its\n  \
+                 own directory and is captured from there, so the daemon passes over the copy,\n  \
+                 names it on backup.status, and captures the rest of the fleet."
+            );
+        }
+        if counts.with_descriptor == 0 {
+            let _ = writeln!(
+                out,
+                "NO DESCRIPTORS FOUND: nothing was validated, which is not the same as OK."
+            );
+        }
+        if self.exit_code() == 0 {
+            let _ = writeln!(
+                out,
+                "OK: every descriptor parses, sits in the directory it declares or is a copy of\n  \
+                 an enrolled module, and every planned entry is capturable."
+            );
+        }
+        out
+    }
+
+    /// The header an operator needs before reading anything else: which root
+    /// was walked, and whether this scan could speak for the fleet.
+    pub fn header(root: &Path, coverage: ScanCoverage, fleet_data_home: Option<&Path>) -> String {
+        let mut out = format!("scanned root   : {}\n", root.display());
+        match coverage {
+            ScanCoverage::WholeFleet => {
+                let _ = writeln!(
+                    out,
+                    "fleet coverage : this IS the fleet data home, so a mismatch with no enrolled\n  \
+                     owner here is the refusal capture will produce"
+                );
+            }
+            ScanCoverage::PartOfTheFleet => {
+                let conventional = fleet_data_home
+                    .map(|home| home.display().to_string())
+                    .unwrap_or_else(|| "undeterminable from this environment".to_string());
+                let _ = writeln!(
+                    out,
+                    "fleet coverage : this is NOT the fleet data home ({conventional}); modules\n  \
+                     outside this root are invisible here, so a mismatch naming one cannot be\n  \
+                     settled from this scan"
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Whether `root` is the fleet data home a capture walks.
+///
+/// Compared after canonicalization so a symlinked, relative or trailing-slash
+/// spelling of the same directory is the same directory. Anything that cannot
+/// be canonicalized, and an environment that cannot name the fleet data home at
+/// all, count as [`ScanCoverage::PartOfTheFleet`]: an unproven "unresolved" is
+/// the safe direction, an unproven "fatal" is not.
+pub fn scan_coverage(root: &Path, fleet_data_home: Option<&Path>) -> ScanCoverage {
+    let Some(home) = fleet_data_home else {
+        return ScanCoverage::PartOfTheFleet;
+    };
+    let (Ok(root), Ok(home)) = (root.canonicalize(), home.canonicalize()) else {
+        return ScanCoverage::PartOfTheFleet;
+    };
+    if root == home {
+        ScanCoverage::WholeFleet
+    } else {
+        ScanCoverage::PartOfTheFleet
+    }
+}
+
+/// The fleet data home for this environment: `<data home>/cortexkit`.
+///
+/// This re-derives the XDG ladder that `cortexkit_store_types::resolve_data_home`
+/// owns, which that crate asks callers not to do, because engram-core does not
+/// depend on it and gaining a dependency for one path would relock the
+/// workspace. The copy is limited to the two rungs that decide a data home on
+/// the platforms this tool runs on, and it is only ever used to answer "is the
+/// root I was pointed at the fleet one?" — a wrong answer downgrades a proven
+/// verdict to UNRESOLVED, which still exits non-zero, rather than inventing one.
+pub fn conventional_fleet_data_home() -> Option<PathBuf> {
+    fleet_data_home_from(
+        non_empty_env("XDG_DATA_HOME"),
+        non_empty_env("HOME"),
+        non_empty_env("APPDATA"),
+    )
+}
+
+/// The ladder itself, over explicit values so it can be tested without touching
+/// the process environment. Empty values count as unset, as the resolver does.
+fn fleet_data_home_from(
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+    app_data: Option<OsString>,
+) -> Option<PathBuf> {
+    let data_home = if let Some(xdg) = xdg_data_home {
+        PathBuf::from(xdg)
+    } else if cfg!(windows) {
+        PathBuf::from(app_data?)
+    } else {
+        PathBuf::from(home?).join(".local").join("share")
+    };
+    Some(data_home.join("cortexkit"))
+}
+
+fn non_empty_env(key: &str) -> Option<OsString> {
+    let value = std::env::var_os(key)?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "engram-placement-test-{}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A directory holding a descriptor that declares `claimed`.
+    fn write_descriptor(root: &Path, directory: &str, claimed: &str) {
+        let dir = root.join(directory);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(
+            dir.join(DESCRIPTOR_FILENAME),
+            format!(
+                r#"{{"schema_version":1,"module_id":"{claimed}","entries":[
+                    {{"entry_id":"{claimed}/tree","class":"portable","mechanism":"filetree","path":"docs"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn enrolled(ids: &[&str]) -> EnrolledModules {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    fn misplaced(directory: &str, claimed: &str) -> MisplacedDescriptor {
+        MisplacedDescriptor {
+            directory: directory.to_string(),
+            claimed_module_id: claimed.to_string(),
+        }
+    }
+
+    fn placement_of<'a>(preflight: &'a Preflight, directory: &str) -> &'a ScanPlacement {
+        preflight
+            .directories
+            .iter()
+            .find_map(|found| match &found.finding {
+                Finding::Misplaced { placement, .. } if found.directory == directory => {
+                    Some(placement)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{directory} must be a misplaced descriptor: {preflight:?}"))
+    }
+
+    /// Both arms of the rule the daemon acts on. An implementation that always
+    /// skipped would pass the first and re-create the silent-drop defect; one
+    /// that always refused would pass the second and keep the fleet down.
+    #[test]
+    fn the_fleet_rule_skips_a_copy_and_refuses_a_possible_rename() {
+        let copy = misplaced("claustrum-premigration-20260919-185240", "claustrum");
+
+        let skipped = settle_over_fleet(&copy, &enrolled(&["claustrum"]));
+        assert!(
+            matches!(&skipped, FleetPlacement::SkippedCopy { reason }
+                if reason.contains("separately enrolled")),
+            "an enrolled owner makes the copy redundant: {skipped:?}"
+        );
+
+        let refused = settle_over_fleet(&copy, &enrolled(&["someone-else"]));
+        assert!(
+            matches!(&refused, FleetPlacement::Fatal { reason }
+                if reason.contains("renamed module")),
+            "with no enrolled owner the copy may be a rename: {refused:?}"
+        );
+    }
+
+    /// The scan's extra answer, and its limits: coverage changes ONLY the
+    /// no-owner arm. Finding the owner is positive evidence and reads the same
+    /// from any root.
+    #[test]
+    fn coverage_downgrades_only_the_verdict_that_rests_on_absence() {
+        let copy = misplaced("claustrum-copy-x", "claustrum");
+        let owner_present = enrolled(&["claustrum"]);
+        let owner_absent = enrolled(&[]);
+
+        for coverage in [ScanCoverage::WholeFleet, ScanCoverage::PartOfTheFleet] {
+            assert!(
+                matches!(
+                    settle_over_scan(&copy, &owner_present, coverage),
+                    ScanPlacement::SkippedCopy { .. }
+                ),
+                "a found owner does not depend on how much was scanned ({coverage:?})"
+            );
+        }
+
+        assert!(matches!(
+            settle_over_scan(&copy, &owner_absent, ScanCoverage::WholeFleet),
+            ScanPlacement::Fatal { .. }
+        ));
+        let unresolved = settle_over_scan(&copy, &owner_absent, ScanCoverage::PartOfTheFleet);
+        assert!(
+            matches!(&unresolved, ScanPlacement::Unresolved { reason }
+                if reason.contains("may be enrolled") && reason.contains("Re-run against the fleet data home")),
+            "an unscanned owner is unknown, not absent: {unresolved:?}"
+        );
+    }
+
+    /// The scan the failure night needed: a copy beside its enrolled owner is
+    /// named as skippable and does not fail the check.
+    ///
+    /// Both orderings of copy and owner are present because the walk is sorted:
+    /// a rule applied while walking would answer differently depending on which
+    /// side of the owner the copy landed.
+    #[test]
+    fn a_copy_of_an_enrolled_module_is_reported_skippable_and_exits_zero() {
+        let root = tempdir();
+        write_descriptor(&root, "claustrum", "claustrum");
+        write_descriptor(&root, "archived-claustrum-20260901", "claustrum");
+        write_descriptor(&root, "claustrum-copy-x", "claustrum");
+
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).expect("root is readable");
+        for copy in ["archived-claustrum-20260901", "claustrum-copy-x"] {
+            let placement = placement_of(&preflight, copy);
+            assert!(
+                matches!(placement, ScanPlacement::SkippedCopy { .. }),
+                "{copy} is a copy of an enrolled module: {placement:?}"
+            );
+        }
+        assert_eq!(preflight.counts().skipped_copies, 2);
+        assert_eq!(preflight.counts().fleet_fatal, 0);
+        assert_eq!(
+            preflight.exit_code(),
+            0,
+            "a skipped copy does not stop a capture: {}",
+            preflight.report()
+        );
+
+        let report = preflight.report();
+        assert!(report.contains("SKIPPED COPY claustrum-copy-x"), "{report}");
+        assert!(
+            report.contains("SKIPPED COPIES ARE NOT FAILURES"),
+            "the report must say a copy is survivable: {report}"
+        );
+        assert!(
+            !report.contains("FLEET CAPTURE WOULD FAIL"),
+            "a copy is not a fleet failure: {report}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The control. With no enrolled owner in a scan that covered the fleet,
+    /// the same descriptor may be a module RENAMED in place, which refuses
+    /// every module's capture. A fix that makes every mismatch benign passes
+    /// the test above and fails here.
+    #[test]
+    fn a_misplaced_descriptor_with_no_owner_is_fatal_over_the_whole_fleet() {
+        let root = tempdir();
+        write_descriptor(&root, "claustrum-copy-x", "claustrum");
+
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).expect("root is readable");
+        let placement = placement_of(&preflight, "claustrum-copy-x");
+        assert!(
+            matches!(placement, ScanPlacement::Fatal { reason }
+                if reason.contains("renamed module")),
+            "a mismatch nothing owns must be named fatal: {placement:?}"
+        );
+        assert_ne!(
+            preflight.exit_code(),
+            0,
+            "CI gates on this: {}",
+            preflight.report()
+        );
+
+        let report = preflight.report();
+        assert!(report.contains("FLEET-FATAL claustrum-copy-x"), "{report}");
+        assert!(report.contains("FLEET CAPTURE WOULD FAIL"), "{report}");
+        assert!(
+            !report.contains("CANNOT TELL FROM THIS ROOT"),
+            "a proven refusal must not read as an unknown: {report}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The third outcome, over the SAME fixture as the control: all that
+    /// changed is that this root is not the fleet, so the tool says it cannot
+    /// tell rather than calling a possibly-enrolled module a rename.
+    #[test]
+    fn the_same_fixture_is_unresolved_when_the_scan_is_not_the_fleet() {
+        let root = tempdir();
+        write_descriptor(&root, "claustrum-copy-x", "claustrum");
+
+        let preflight = preflight(&root, ScanCoverage::PartOfTheFleet).expect("root is readable");
+        let placement = placement_of(&preflight, "claustrum-copy-x");
+        assert!(
+            matches!(placement, ScanPlacement::Unresolved { .. }),
+            "an owner outside the scan is unknown, not absent: {placement:?}"
+        );
+        assert_ne!(
+            preflight.exit_code(),
+            0,
+            "unknown is not OK: {}",
+            preflight.report()
+        );
+
+        let report = preflight.report();
+        assert!(report.contains("UNRESOLVED claustrum-copy-x"), "{report}");
+        assert!(report.contains("CANNOT TELL FROM THIS ROOT"), "{report}");
+        assert!(
+            !report.contains("FLEET CAPTURE WOULD FAIL"),
+            "unknown must not be reported as the proven refusal: {report}"
+        );
+        assert!(
+            !report.contains("SKIPPED COPY"),
+            "unknown must not be reported as the benign copy: {report}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The pre-flight's original job, unchanged: a descriptor the parser
+    /// refuses is still fatal, and a directory with no descriptor is not a
+    /// finding at all.
+    #[test]
+    fn a_rejected_descriptor_still_fails_and_a_bare_directory_is_not_a_finding() {
+        let root = tempdir();
+        write_descriptor(&root, "goodmod", "goodmod");
+        std::fs::create_dir_all(root.join("bare")).unwrap();
+        let broken = root.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(DESCRIPTOR_FILENAME), "{").unwrap();
+
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).expect("root is readable");
+        assert_eq!(
+            preflight.counts().with_descriptor,
+            2,
+            "the bare directory holds no descriptor: {preflight:?}"
+        );
+        assert_eq!(preflight.counts().rejected, 1);
+        assert_ne!(preflight.exit_code(), 0);
+        assert!(preflight.report().contains("REJECTED broken"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Nothing scanned is not OK, and says so.
+    #[test]
+    fn an_empty_root_is_not_an_endorsement() {
+        let root = tempdir();
+        let preflight = preflight(&root, ScanCoverage::WholeFleet).expect("root is readable");
+        assert_ne!(preflight.exit_code(), 0);
+        assert!(preflight.report().contains("NO DESCRIPTORS FOUND"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Coverage is the switch between "fatal" and "cannot tell", so both arms
+    /// are pinned: the fleet home itself, some other root, and an environment
+    /// that cannot name a fleet home at all.
+    #[test]
+    fn coverage_recognizes_the_fleet_data_home_and_nothing_else() {
+        let root = tempdir();
+        let fleet_home = root.join("cortexkit");
+        let elsewhere = root.join("staging");
+        std::fs::create_dir_all(&fleet_home).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        assert_eq!(
+            scan_coverage(&fleet_home, Some(&fleet_home)),
+            ScanCoverage::WholeFleet
+        );
+        // The same directory reached through a different spelling is the same
+        // directory; canonicalization is what makes that true.
+        let indirect = root.join("staging").join("..").join("cortexkit");
+        assert_eq!(
+            scan_coverage(&indirect, Some(&fleet_home)),
+            ScanCoverage::WholeFleet
+        );
+        assert_eq!(
+            scan_coverage(&elsewhere, Some(&fleet_home)),
+            ScanCoverage::PartOfTheFleet
+        );
+        assert_eq!(
+            scan_coverage(&fleet_home, None),
+            ScanCoverage::PartOfTheFleet
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The XDG ladder copy: the override wins, `HOME` is the fallback, and an
+    /// environment with neither names nothing rather than guessing a root.
+    #[test]
+    #[cfg(not(windows))]
+    fn the_fleet_data_home_ladder_prefers_the_xdg_override() {
+        let from_xdg = fleet_data_home_from(
+            Some(OsString::from("/rig/data")),
+            Some(OsString::from("/home/op")),
+            None,
+        );
+        assert_eq!(from_xdg, Some(PathBuf::from("/rig/data/cortexkit")));
+
+        let from_home = fleet_data_home_from(None, Some(OsString::from("/home/op")), None);
+        assert_eq!(
+            from_home,
+            Some(PathBuf::from("/home/op/.local/share/cortexkit"))
+        );
+
+        assert_eq!(fleet_data_home_from(None, None, None), None);
+    }
+}

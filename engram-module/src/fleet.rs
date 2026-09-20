@@ -250,14 +250,17 @@ enum Walked {
 /// question is answered, and it needs the finished walk: a copy can sort before
 /// the directory that owns its module.
 ///
-/// Only a module enrolled from its own directory counts as the owner. A
-/// directory that is merely present, or present and itself rejected, leaves the
-/// named module uncaptured, so a copy naming it stays fatal. Two copies naming
-/// the same module with no enrolled owner are therefore both fatal without
-/// needing a separate ambiguity rule: neither can be shown redundant, and
-/// picking one to capture under would be a guess.
+/// The rule itself — which mismatch is a skippable copy and which is a possible
+/// rename that must refuse — lives in `engram_core::catalog_placement`, because
+/// the `catalog_check` pre-flight example answers the same question for module
+/// owners before they place a descriptor. It used to answer it by not asking:
+/// it parsed each descriptor alone and reported OK while this walk was refusing
+/// every module's capture. A second copy of the comparison would have agreed on
+/// the day it was written and drifted afterwards, so both callers reach one
+/// implementation. This function only maps that verdict onto discovery's own
+/// outcome type.
 fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
-    let enrolled: std::collections::HashSet<String> = walked
+    let enrolled: engram_core::catalog_placement::EnrolledModules = walked
         .iter()
         .filter_map(|entry| match entry {
             Walked::Classified(ModuleCatalog::Enrolled { module_id, .. }) => {
@@ -274,26 +277,27 @@ fn settle_module_id_mismatches(walked: Vec<Walked>) -> Vec<ModuleCatalog> {
                 directory,
                 claimed_module_id,
             } => {
-                if enrolled.contains(&claimed_module_id) {
-                    ModuleCatalog::SkippedCopy {
-                        reason: format!(
-                            "descriptor module_id '{claimed_module_id}' does not match directory \
-                             '{directory}'; module '{claimed_module_id}' is separately enrolled \
-                             from its own directory and is captured from there, so this copy was \
-                             skipped without dropping a module"
-                        ),
-                        directory,
-                        claimed_module_id,
+                let misplaced = engram_core::catalog_placement::MisplacedDescriptor {
+                    directory,
+                    claimed_module_id,
+                };
+                // The daemon's walk always covers the whole fleet, so it asks
+                // the two-answer form of the rule: there is no third "the owner
+                // might be somewhere I did not look" for a walk that looked
+                // everywhere capture will.
+                match engram_core::catalog_placement::settle_over_fleet(&misplaced, &enrolled) {
+                    engram_core::catalog_placement::FleetPlacement::SkippedCopy { reason } => {
+                        ModuleCatalog::SkippedCopy {
+                            reason,
+                            directory: misplaced.directory,
+                            claimed_module_id: misplaced.claimed_module_id,
+                        }
                     }
-                } else {
-                    ModuleCatalog::Invalid {
-                        error: format!(
-                            "descriptor module_id '{claimed_module_id}' does not match directory \
-                             '{directory}'; no enrolled '{claimed_module_id}' directory was \
-                             discovered, so this may be a renamed module and skipping it would \
-                             silently stop capturing it"
-                        ),
-                        module_id: directory,
+                    engram_core::catalog_placement::FleetPlacement::Fatal { reason } => {
+                        ModuleCatalog::Invalid {
+                            error: reason,
+                            module_id: misplaced.directory,
+                        }
                     }
                 }
             }
@@ -629,5 +633,104 @@ mod tests {
         let discovery = discover(Path::new("/nonexistent/engram-test"));
         assert!(discovery.modules.is_empty());
         assert!(discovery.error.is_some());
+    }
+
+    /// The two callers of the placement rule, run over ONE directory, must
+    /// reach the same verdict with the same words.
+    ///
+    /// This is the test that keeps the operator's pre-flight honest. The tool
+    /// and the daemon answered differently for months — the tool never asked at
+    /// all — and nothing failed, because nothing ran them side by side. Calling
+    /// one shared function is what makes them agree; this fixture is what
+    /// notices if a future edit gives either side its own opinion again.
+    ///
+    /// The fixture carries both mismatch verdicts plus the directories that are
+    /// not mismatches, so an implementation that finds no mismatch at all
+    /// cannot pass by agreeing about nothing.
+    #[test]
+    fn the_preflight_tool_and_the_daemon_settle_one_fixture_identically() {
+        use engram_core::catalog_placement::{self, Finding, ScanCoverage, ScanPlacement};
+
+        let home = tempdir();
+        write_descriptor(&home, "claustrum", "claustrum");
+        // A copy of the enrolled module: skippable on both sides.
+        write_descriptor(&home, "claustrum-premigration-20260919-185240", "claustrum");
+        // A mismatch naming a module nothing enrolled: fatal on both sides.
+        write_descriptor(&home, "orphan-copy", "ghostmod");
+        // Neither a mismatch nor enrolled, and present so the two walks have to
+        // agree about a directory the rule never sees.
+        let broken = home.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("engram-catalog.json"), "{").unwrap();
+        std::fs::create_dir_all(home.join("bare")).unwrap();
+
+        let daemon = discover(&home);
+        assert_eq!(daemon.error, None);
+        // The tool is pointed at the fleet root here, which is the case where
+        // it claims to speak for capture; that claim is what is under test.
+        let tool = catalog_placement::preflight(&home, ScanCoverage::WholeFleet)
+            .expect("the fixture root is readable");
+
+        let mut compared = 0usize;
+        for found in &tool.directories {
+            let Finding::Misplaced { placement, .. } = &found.finding else {
+                continue;
+            };
+            compared += 1;
+            let directory = &found.directory;
+            match placement {
+                ScanPlacement::SkippedCopy { reason } => assert!(
+                    daemon.modules.iter().any(|module| matches!(module,
+                        ModuleCatalog::SkippedCopy { directory: daemon_dir, reason: daemon_reason, .. }
+                            if daemon_dir == directory && daemon_reason == reason)),
+                    "the tool calls {directory} a skipped copy; the daemon must too, \
+                     word for word: {:?}",
+                    daemon.modules
+                ),
+                ScanPlacement::Fatal { reason } => assert!(
+                    daemon.modules.iter().any(|module| matches!(module,
+                        ModuleCatalog::Invalid { module_id, error }
+                            if module_id == directory && error == reason)),
+                    "the tool calls {directory} fleet-fatal; the daemon must too, \
+                     word for word: {:?}",
+                    daemon.modules
+                ),
+                ScanPlacement::Unresolved { .. } => panic!(
+                    "a scan of the whole fleet has nothing left unresolved: {placement:?}"
+                ),
+            }
+        }
+        assert_eq!(
+            compared, 2,
+            "both mismatches in the fixture must reach the rule: {tool:?}"
+        );
+
+        // And the other half of agreement: who each side considers enrolled,
+        // which is the input the rule decides against.
+        let mut daemon_enrolled: Vec<&str> = daemon
+            .modules
+            .iter()
+            .filter_map(|module| match module {
+                ModuleCatalog::Enrolled { module_id, .. } => Some(module_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut tool_enrolled: Vec<&str> = tool
+            .directories
+            .iter()
+            .filter_map(|found| match &found.finding {
+                Finding::Enrolled(_) => Some(found.directory.as_str()),
+                _ => None,
+            })
+            .collect();
+        daemon_enrolled.sort_unstable();
+        tool_enrolled.sort_unstable();
+        assert_eq!(
+            daemon_enrolled, tool_enrolled,
+            "the rule is only as shared as the enrollment both sides feed it"
+        );
+        assert_eq!(daemon_enrolled, ["claustrum"]);
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }

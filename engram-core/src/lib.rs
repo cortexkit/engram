@@ -16,6 +16,8 @@ pub mod account;
 pub mod capture_db;
 #[cfg(feature = "client")]
 pub mod catalog;
+#[cfg(feature = "client")]
+pub mod catalog_placement;
 pub mod chunker;
 pub mod client_ops;
 pub mod cloud;
