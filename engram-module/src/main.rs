@@ -1342,6 +1342,75 @@ fn publication_upload_object_ids(
     Ok(upload_ids.into_iter().collect())
 }
 
+/// How a publication whose reservation has lapsed can go forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LapsedReservationRecovery {
+    /// The worker cannot be holding a claim bound to this publication id, so a
+    /// fresh id may claim the same staged objects and the publish continues.
+    RotatePublicationId,
+    /// The worker may already hold claims bound to this publication id. Delete
+    /// the staged plan and re-capture, naming whichever object ids are known
+    /// locally to be condemned so the re-capture mints fresh ones for them.
+    RecaptureGeneration {
+        code: &'static str,
+        condemned_object_ids: Vec<[u8; 16]>,
+    },
+}
+
+/// Decide whether a lapsed publication reservation may be recovered by rotating
+/// to a fresh publication id.
+///
+/// The worker binds every Upload claim to one publication id and condemns the
+/// uncommitted ones when the reservation expires, so a second publication id
+/// can never adopt them: claiming such an object is refused while its pending
+/// binding names the first id. Rotation is therefore safe only when the worker
+/// holds no claim bound to the previous id, and the question this answers is
+/// the pessimistic one - can it be holding one - not the optimistic one.
+///
+/// The durable claim-batch rows answer the optimistic question only. They are
+/// written AFTER the worker has already claimed, and they are deleted whenever
+/// a publication is retired or superseded, so an empty table means "this device
+/// recorded no claim", never "no claim exists". Reading it as the latter is how
+/// a publication with live cloud claims rotated into an id that could not
+/// re-adopt them and wedged the generation.
+///
+/// `reservation_predates_attempt` is the evidence that survives that table
+/// being cleared. The local reservation row is written BEFORE the reserve
+/// request that first tells the worker a publication id exists, and it lives
+/// until the publication is finished or retired. So a reservation row this
+/// attempt did not mint means an earlier attempt had already announced the id
+/// to the worker and may have gone on to claim under it, whatever the batch
+/// table now says. Only when this attempt minted the reservation itself is the
+/// batch table a complete account of that id's claims: within a single attempt
+/// a claim the worker accepted is recorded before anything else runs, and a
+/// failure to record it aborts the publish rather than reaching this decision.
+fn lapsed_reservation_recovery(
+    store: &engram_store::EngramStore,
+    pub_id: [u8; 16],
+    reservation_predates_attempt: bool,
+) -> Result<LapsedReservationRecovery, String> {
+    let upload_ids = publication_upload_object_ids(store, pub_id)?;
+    if !upload_ids.is_empty() {
+        return Ok(LapsedReservationRecovery::RecaptureGeneration {
+            code: "reservation_expired_after_upload",
+            condemned_object_ids: upload_ids,
+        });
+    }
+    if reservation_predates_attempt {
+        // Which object ids that earlier attempt claimed is exactly what is not
+        // knowable here, so the re-capture is told none of them. It still makes
+        // progress: every object the worker still holds is named one refusal at
+        // a time by upload_not_yet_live or delete_pending_reuse, both of which
+        // re-plan the named id, and the consecutive-self-heal bound stops the
+        // sequence if it does not converge.
+        return Ok(LapsedReservationRecovery::RecaptureGeneration {
+            code: "reservation_expired_after_reserve",
+            condemned_object_ids: Vec::new(),
+        });
+    }
+    Ok(LapsedReservationRecovery::RotatePublicationId)
+}
+
 fn recover_stale_publish_plan(
     store: &engram_store::EngramStore,
     kf: &keystore::KeystoreFile,
@@ -7090,12 +7159,16 @@ fn classify_publish_recovery(
             code: refusal.code.clone(),
             object_ids: refusal.candidate_object_ids.clone(),
         },
-        cloud::PublishRefusalKind::UploadNotYetLive => PublishRecoveryAction::Terminal {
-            code: "upload_not_yet_live".into(),
-            detail: format!(
-                "the publication's own reservation references an upload that is not live: {}",
-                refusal.detail
-            ),
+        // The refused object is Claimed in the cloud with a pending binding to
+        // some OTHER publication id - an interrupted publish of the same bytes.
+        // That id cannot be adopted and the object cannot be reused until the
+        // worker releases it, but the bytes are still on this device, so the
+        // way out is the one a condemned id already takes: re-plan the refused
+        // id and seal the same bytes under a fresh one. Terminal here charged a
+        // whole generation's re-upload for a publish that could recover.
+        cloud::PublishRefusalKind::UploadNotYetLive => PublishRecoveryAction::ReplanObjectIds {
+            code: refusal.code.clone(),
+            object_ids: refusal.candidate_object_ids.clone(),
         },
         cloud::PublishRefusalKind::Terminal => PublishRecoveryAction::Terminal {
             code: "cloud_publish_terminal".into(),
@@ -8839,6 +8912,17 @@ impl EngramState {
             let lapse_stored_reservation = cfg!(debug_assertions)
                 && params["testLapseStoredReservation"].as_bool() == Some(true)
                 && attempt.attempt == 0;
+            // Read BEFORE this attempt touches the publication id: a
+            // reservation row already in the store was written by an earlier
+            // attempt, before that attempt told the worker the id exists, so
+            // finding one means the worker may already hold claims under it.
+            // The lapse arm simulates a restart onto a stored reservation and
+            // therefore stands for the same history.
+            let reservation_predates_attempt = lapse_stored_reservation
+                || store
+                    .publication_reservation(attempt.pub_id)
+                    .map_err(store_error)?
+                    .is_some();
             let result = cloud::publish_blocking(
                 &target,
                 cloud::PublishArgs {
@@ -8868,22 +8952,26 @@ impl EngramState {
                 .err()
                 .map(|error| classify_publish_recovery(error, reservation_refreshes));
             if recovery == Some(PublishRecoveryAction::RefreshReservation) {
-                let upload_ids =
-                    publication_upload_object_ids(store, attempt.pub_id).map_err(|detail| {
-                        (
-                            "stale_dedup_repair_failed".to_string(),
-                            format!("reservation_expired: {detail}"),
-                        )
-                    })?;
-                if !upload_ids.is_empty() {
-                    // The Worker binds Upload claims to one pub_id and moves every
-                    // uncommitted claim to DeletePending when the reservation expires,
-                    // even if its PUT never finished. A new pub_id can replay only an
-                    // all-Reuse plan or a plan with no claims, so skip rotation because
-                    // it cannot repair the current lapsed publish plan.
+                let lapse_recovery = lapsed_reservation_recovery(
+                    store,
+                    attempt.pub_id,
+                    reservation_predates_attempt,
+                )
+                .map_err(|detail| {
+                    (
+                        "stale_dedup_repair_failed".to_string(),
+                        format!("reservation_expired: {detail}"),
+                    )
+                })?;
+                if let LapsedReservationRecovery::RecaptureGeneration {
+                    code,
+                    condemned_object_ids,
+                } = lapse_recovery
+                {
                     eprintln!(
-                        "engram: lapsed reservation has {} durable Upload claims; rotating only the publication id cannot re-claim ids condemned at expiry, so re-capturing directly",
-                        upload_ids.len()
+                        "engram: lapsed reservation on pub_id {} ({code}); a fresh publication id cannot re-claim objects the previous one may still hold, so re-capturing directly ({} condemned object ids are known locally)",
+                        hex16(&attempt.pub_id),
+                        condemned_object_ids.len()
                     );
                     let detail = recover_stale_publish_plan(
                         store,
@@ -8891,8 +8979,8 @@ impl EngramState {
                         &ks,
                         generation,
                         &attempted_pub_ids,
-                        "reservation_expired_after_upload",
-                        &upload_ids,
+                        code,
+                        &condemned_object_ids,
                     )?;
                     return Err(("stale_dedup_plan".into(), detail));
                 }
@@ -18320,33 +18408,38 @@ mod tests {
     }
 
     #[test]
-    fn upload_not_yet_live_is_terminal_and_named_in_status() {
+    fn upload_not_yet_live_replans_the_refused_id_and_is_named_in_status() {
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
+        let refused = [0x45u8; 16];
         let error = cloud::CloudError::PublishRefusal(cloud::PublishRefusal {
             kind: cloud::PublishRefusalKind::UploadNotYetLive,
             status: 409,
             code: "upload_not_yet_live".into(),
-            detail: "conflict: upload_not_yet_live".into(),
-            candidate_object_ids: vec![],
+            detail: format!("conflict: upload_not_yet_live:{}", hex16(&refused)),
+            candidate_object_ids: vec![refused],
         });
-        let PublishRecoveryAction::Terminal { code, detail } = classify_publish_recovery(&error, 0)
+        let PublishRecoveryAction::ReplanObjectIds { code, object_ids } =
+            classify_publish_recovery(&error, 0)
         else {
-            panic!("upload_not_yet_live must be terminal")
+            panic!("an upload that is not live names the object to re-plan, so it is recoverable")
         };
         assert_eq!(code, "upload_not_yet_live");
+        assert_eq!(object_ids, vec![refused]);
+        // The re-plan reports itself as stale_dedup_plan, and an operator still
+        // sees a halted capture until a healthy generation publishes.
         state
             .store
             .as_ref()
             .unwrap()
             .record_capture_attempt(
-                Some(&code),
-                Some(&detail),
+                Some("stale_dedup_plan"),
+                Some(&format!("re-planning {}", hex16(&refused))),
                 engram_store::CaptureCaller::Scheduler,
             )
             .unwrap();
         let status = state.status(&json!({}));
-        assert_eq!(status["captureAttempt"]["code"], code);
+        assert_eq!(status["captureAttempt"]["code"], "stale_dedup_plan");
         assert_eq!(status["captureAttempt"]["class"], "halted");
         drop(state);
         let _ = std::fs::remove_dir_all(path);
@@ -18399,17 +18492,20 @@ mod tests {
                 object_ids: vec![[0xA1; 16]],
             }
         );
-        assert!(matches!(
+        assert_eq!(
             classify_publish_recovery(
                 &refusal(
                     cloud::PublishRefusalKind::UploadNotYetLive,
                     "upload_not_yet_live",
-                    vec![],
+                    vec![[0xB2; 16]],
                 ),
                 0,
             ),
-            PublishRecoveryAction::Terminal { ref code, .. } if code == "upload_not_yet_live"
-        ));
+            PublishRecoveryAction::ReplanObjectIds {
+                code: "upload_not_yet_live".into(),
+                object_ids: vec![[0xB2; 16]],
+            }
+        );
         assert!(matches!(
             classify_publish_recovery(
                 &refusal(
@@ -18421,6 +18517,135 @@ mod tests {
             ),
             PublishRecoveryAction::Terminal { ref code, .. } if code == "cloud_publish_terminal"
         ));
+    }
+
+    /// One durable claim batch recording that the worker classified `object_id`
+    /// as an Upload bound to `pub_id`.
+    fn durable_upload_claim_batch(
+        pub_id: [u8; 16],
+        object_id: [u8; 16],
+    ) -> engram_store::PublicationClaimBatchRow {
+        let claims = vec![engram_core::client_ops::PublishClaim {
+            object_id,
+            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            wire_len: 4096,
+            wire_b3: [0x11; 32],
+        }];
+        let reply = engram_core::client_ops::PublishRouteReply::Claimed {
+            classifications: vec![engram_core::client_ops::ClaimClassification {
+                object_id,
+                upload: true,
+            }],
+            claim_receipt: engram_core::client_ops::ClaimReceipt {
+                domain: engram_core::client_ops::ReceiptDomain::Publish,
+                account_id: [0x21; 16],
+                account_generation: 1,
+                reservation_token_digest: [0x22; 32],
+                batch_seq: 0,
+                claims_b3: [0x23; 32],
+                expires_at: 1,
+                mac: [0x24; 32],
+            },
+        };
+        engram_store::PublicationClaimBatchRow {
+            pub_id,
+            batch_seq: 0,
+            claims_json: serde_json::to_vec(&claims).unwrap(),
+            reply_json: serde_json::to_vec(&reply).unwrap(),
+        }
+    }
+
+    /// The production shape: an earlier attempt reserved this publication id and
+    /// the worker still holds claims under it, but this device's claim-batch
+    /// rows are gone. Rotating would mint an id that cannot re-adopt those
+    /// claims and would wedge the generation until the worker expires them, so
+    /// the lapsed reservation has to be recovered by re-capture instead.
+    #[test]
+    fn a_publication_id_already_announced_to_the_worker_never_rotates() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let pub_id = [0xB8; 16];
+        store
+            .put_publication_reservation(&engram_store::PublicationReservationRow {
+                pub_id,
+                bytes: 14_006_479_119,
+                expires_at: 1,
+            })
+            .unwrap();
+        // Genuinely empty, not merely unread: the guard this replaces read this
+        // table, found nothing, and concluded that nothing had been claimed.
+        assert!(store.publication_claim_batches(pub_id).unwrap().is_empty());
+
+        let reservation_predates_attempt = store.publication_reservation(pub_id).unwrap().is_some();
+        assert!(reservation_predates_attempt);
+        assert_eq!(
+            lapsed_reservation_recovery(store, pub_id, reservation_predates_attempt).unwrap(),
+            LapsedReservationRecovery::RecaptureGeneration {
+                code: "reservation_expired_after_reserve",
+                condemned_object_ids: Vec::new(),
+            }
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A publication id this attempt reserved itself and never claimed under is
+    /// unknown to the worker, so rotating to a fresh id is safe and still the
+    /// cheap way out of an expiry that beat the first claim.
+    #[test]
+    fn a_publication_with_no_cloud_trace_still_rotates() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let pub_id = [0x5A; 16];
+        assert!(store.publication_reservation(pub_id).unwrap().is_none());
+        assert!(store.publication_claim_batches(pub_id).unwrap().is_empty());
+        assert_eq!(
+            lapsed_reservation_recovery(store, pub_id, false).unwrap(),
+            LapsedReservationRecovery::RotatePublicationId
+        );
+
+        // Claims recorded under an id this attempt minted still name the ids to
+        // condemn, which is the one case the old guard did see.
+        store
+            .put_publication_claim_batch(&durable_upload_claim_batch(pub_id, [0xC3; 16]))
+            .unwrap();
+        assert_eq!(
+            lapsed_reservation_recovery(store, pub_id, false).unwrap(),
+            LapsedReservationRecovery::RecaptureGeneration {
+                code: "reservation_expired_after_upload",
+                condemned_object_ids: vec![[0xC3; 16]],
+            }
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Making upload_not_yet_live recoverable must not turn a wedged generation
+    /// into an unbounded re-capture loop: every re-plan returns stale_dedup_plan,
+    /// and backup.run's consecutive-self-heal ceiling still stops the sequence.
+    #[test]
+    fn upload_not_yet_live_recovery_stays_under_the_self_heal_ceiling() {
+        let error = cloud::CloudError::PublishRefusal(cloud::PublishRefusal {
+            kind: cloud::PublishRefusalKind::UploadNotYetLive,
+            status: 409,
+            code: "upload_not_yet_live".into(),
+            detail: "conflict: upload_not_yet_live".into(),
+            candidate_object_ids: vec![[0xD4; 16]],
+        });
+        assert!(matches!(
+            classify_publish_recovery(&error, 0),
+            PublishRecoveryAction::ReplanObjectIds { .. }
+        ));
+        let counter = std::sync::atomic::AtomicU32::new(0);
+        for expected in 1..=MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
+            assert_eq!(next_stale_dedup_self_heal(&counter), Ok(expected));
+        }
+        assert_eq!(
+            next_stale_dedup_self_heal(&counter),
+            Err(MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS + 1)
+        );
     }
 
     #[test]
