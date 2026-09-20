@@ -835,6 +835,32 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 37,
+        // Who started the attempt. The latch keeps one row, so a streak it
+        // reports is only attributable if the row says who drove it: a streak of
+        // five past a ceiling of three reads identically as "the ceiling failed"
+        // and as "an operator ran backup.run twice by hand", and the gauge could
+        // not tell those apart while an operator was looking straight at it.
+        //
+        // Only the automatic scheduler is governed by the capture ceiling, so
+        // scheduler and management are the two values that change how a streak
+        // should be read. See CaptureCaller for what each value means.
+        //
+        // No value CHECK, for the same reason outcome_code has none: a caller
+        // string this schema has never heard of is recorded as written rather
+        // than rejected, and a reader that does not recognize it reports UNKNOWN
+        // instead of mistaking it for a caller it does know.
+        //
+        // NOT NULL DEFAULT 'unknown' backfills the pre-existing row, which is the
+        // honest value for an attempt nobody recorded a caller on. Guessing
+        // 'scheduler' there would make the very first reading of this column a
+        // fabricated attribution -- exactly the answer this column exists to stop
+        // inventing.
+        statements: r#"
+        ALTER TABLE capture_attempt_latch ADD COLUMN caller TEXT NOT NULL DEFAULT 'unknown';
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1337,6 +1363,57 @@ pub struct CaptureAttemptCost {
     pub bytes_written: u64,
 }
 
+/// Who started a capture attempt.
+///
+/// The latch keeps one row, not a history, so the only way its streak can be
+/// attributed is for the row to say who drove the attempts. The distinction
+/// that matters is which starts are governed by the capture ceiling: the
+/// automatic scheduler's are, and an attempt started by hand through the
+/// management surface is not. Without it a streak longer than the ceiling is
+/// equally well explained by "the ceiling failed" and by "someone ran backup.run
+/// past it", and those call for opposite responses.
+///
+/// Every entry point must state its own value at the point the attempt begins.
+/// Deriving it downstream from request parameters would reproduce the guess this
+/// type exists to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureCaller {
+    /// The module's own scheduler, on its cadence, with no one asking. These are
+    /// the attempts the capture-failure ceiling governs, so a streak of them is
+    /// the loop failing on its own.
+    Scheduler,
+    /// A human or a tool, through the management surface (`backup.run`). These
+    /// bypass the ceiling by design, so they are what explains a streak that runs
+    /// past it.
+    Management,
+    /// No caller was recorded: a row written before the caller column existed, or
+    /// a value written by a newer binary that this one does not recognize.
+    /// Absence is reported rather than resolved to a real caller, because a
+    /// fabricated attribution is worse than a missing one.
+    Unknown,
+}
+
+impl CaptureCaller {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduler => "scheduler",
+            Self::Management => "management",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// `None` for a stored string this binary does not know, which the read path
+    /// turns into [`CaptureCaller::Unknown`] rather than a plausible guess.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "scheduler" => Self::Scheduler,
+            "management" => Self::Management,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
 /// The most recent capture attempt: what it returned and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureAttemptRow {
@@ -1360,6 +1437,9 @@ pub struct CaptureAttemptRow {
     /// cloud half. This records that recovery without calling publish a capture.
     pub recovered_at: Option<u64>,
     pub recovery_reason: Option<String>,
+    /// Who started the attempt these fields describe. `Unknown` for a row that
+    /// predates the column or carries a caller this binary does not know.
+    pub caller: CaptureCaller,
     /// The phase a run is in RIGHT NOW, or `None` when nothing is running.
     ///
     /// Load-bearing for reading the fields above: while this is `Some`, they
@@ -2326,12 +2406,16 @@ impl EngramStore {
     /// Record a capture attempt at the single terminal funnel. The compatibility
     /// entry point records no cost or scheduler environment, so callers that did
     /// not measure I/O cannot accidentally turn absence into zero.
+    ///
+    /// `caller` has no such shorthand: every attempt states who started it, so a
+    /// caller-less recording cannot quietly land as a real caller.
     pub fn record_capture_attempt(
         &self,
         outcome_code: Option<&str>,
         detail: Option<&str>,
+        caller: CaptureCaller,
     ) -> Result<(), EngramStoreError> {
-        self.record_capture_attempt_with_cost(outcome_code, detail, None, None)
+        self.record_capture_attempt_with_cost(outcome_code, detail, None, None, caller)
     }
 
     /// Record one terminal capture outcome and its already-observed logical I/O.
@@ -2341,12 +2425,18 @@ impl EngramStore {
     /// work. `attempt_environment` is written only for failures; it is the event
     /// witness the automatic scheduler uses to admit a recovery probe after the
     /// ceiling without falling back to timer-based retries forever.
+    ///
+    /// `caller` is recorded for every outcome, success included: it is metadata
+    /// on the record, never a condition on making one. It comes from the entry
+    /// point that began the attempt, so this function neither infers it nor
+    /// defaults it.
     pub fn record_capture_attempt_with_cost(
         &self,
         outcome_code: Option<&str>,
         detail: Option<&str>,
         cost: Option<CaptureAttemptCost>,
         attempt_environment: Option<[u8; 32]>,
+        caller: CaptureCaller,
     ) -> Result<(), EngramStoreError> {
         let now = unix_now().max(0);
         let as_sql = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
@@ -2439,9 +2529,10 @@ impl EngramStore {
                      (id, outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at,
                       streak_started_at, measured_attempts, streak_bytes_read,
                       streak_bytes_written, last_bytes_read, last_bytes_written,
-                      attempt_environment, failure_phase, recovered_at, recovery_reason)
+                      attempt_environment, failure_phase, recovered_at, recovery_reason,
+                      caller)
                  VALUES (1, ?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10,
-                         ?11, ?12, NULL, NULL)
+                         ?11, ?12, NULL, NULL, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                      outcome_code = excluded.outcome_code,
                      detail = excluded.detail,
@@ -2458,7 +2549,8 @@ impl EngramStore {
                      attempt_environment = excluded.attempt_environment,
                      failure_phase = excluded.failure_phase,
                      recovered_at = NULL,
-                     recovery_reason = NULL",
+                     recovery_reason = NULL,
+                     caller = excluded.caller",
                 params![
                     outcome_code,
                     detail,
@@ -2472,6 +2564,7 @@ impl EngramStore {
                     last_bytes_written,
                     environment,
                     failure_phase,
+                    caller.as_str(),
                 ],
             )?;
             Ok(())
@@ -2485,6 +2578,12 @@ impl EngramStore {
     /// now" and "how did the last attempt end" cannot drift apart. Deliberately
     /// does not touch the streak: a phase transition is not an attempt, and
     /// counting it as one would reset a real failure streak mid-run.
+    ///
+    /// It leaves `caller` alone for the same reason. While a run is in flight the
+    /// outcome fields describe the PREVIOUS attempt, and the caller is one of
+    /// them; the running attempt's caller lands with its outcome. When this write
+    /// is what creates the row, the column takes its 'unknown' default, which is
+    /// accurate: no attempt has finished on this store yet.
     pub fn record_capture_phase(&self, phase: &str) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
@@ -2512,7 +2611,7 @@ impl EngramStore {
                         streak_started_at, measured_attempts, streak_bytes_read,
                         streak_bytes_written, last_bytes_read, last_bytes_written,
                         attempt_environment, failure_phase, recovered_at, recovery_reason,
-                        phase, phase_at
+                        phase, phase_at, caller
                    FROM capture_attempt_latch WHERE id = 1",
                 [],
                 |row| {
@@ -2520,6 +2619,15 @@ impl EngramStore {
                         .get::<_, Option<Vec<u8>>>(10)?
                         .map(|bytes| fixed_bytes::<32>(bytes, "capture attempt environment"))
                         .transpose()?;
+                    // A stored caller this binary does not know reads as Unknown
+                    // rather than as the nearest value it does know: the point of
+                    // the column is attribution, and a wrong attribution is worse
+                    // than a missing one.
+                    let caller = row
+                        .get::<_, Option<String>>(16)?
+                        .as_deref()
+                        .and_then(CaptureCaller::parse)
+                        .unwrap_or(CaptureCaller::Unknown);
                     Ok(CaptureAttemptRow {
                         outcome_code: row.get::<_, Option<String>>(0)?,
                         detail: row.get::<_, Option<String>>(1)?,
@@ -2543,6 +2651,7 @@ impl EngramStore {
                         failure_phase: row.get::<_, Option<String>>(11)?,
                         recovered_at: row.get::<_, Option<i64>>(12)?.map(|at| at.max(0) as u64),
                         recovery_reason: row.get::<_, Option<String>>(13)?,
+                        caller,
                         phase: row.get::<_, Option<String>>(14)?,
                         phase_at: row.get::<_, Option<i64>>(15)?.map(|at| at.max(0) as u64),
                     })
@@ -5108,7 +5217,7 @@ mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend};
 
-    fn store() -> (std::path::PathBuf, EngramStore) {
+    fn store_dir() -> std::path::PathBuf {
         // Unique per call WITHIN the process: SystemTime alone is
         // microsecond-grained on macOS, so two parallel test threads
         // can collide on it (observed as a flaky lease Held).
@@ -5123,15 +5232,23 @@ mod tests {
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let s = EngramStore::open(&StorageDescriptor {
+        dir
+    }
+
+    fn descriptor_at(dir: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
             module_id: "engram-test".to_string(),
             storage_namespace: "engram".to_string(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: dir.join("store.db").to_string_lossy().to_string(),
             },
-        })
-        .unwrap();
+        }
+    }
+
+    fn store() -> (std::path::PathBuf, EngramStore) {
+        let dir = store_dir();
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
         (dir, s)
     }
 
@@ -5617,7 +5734,11 @@ mod tests {
         assert!(store.capture_attempt().unwrap().is_none());
 
         store
-            .record_capture_attempt(Some("capture_failed"), Some("unmeasured"))
+            .record_capture_attempt(
+                Some("capture_failed"),
+                Some("unmeasured"),
+                CaptureCaller::Scheduler,
+            )
             .unwrap();
         let unmeasured = store.capture_attempt().unwrap().unwrap();
         assert_eq!(unmeasured.measured_attempts, 0);
@@ -5634,6 +5755,7 @@ mod tests {
                     bytes_written: 0,
                 }),
                 Some(environment),
+                CaptureCaller::Scheduler,
             )
             .unwrap();
         let measured_zero = store.capture_attempt().unwrap().unwrap();
@@ -5669,6 +5791,144 @@ mod tests {
             Some("capture_failed"),
             "publication recovery must not be relabelled as a capture success"
         );
+    }
+
+    /// The caller column as it is actually stored, read straight out of the row
+    /// rather than through the typed accessor, so a test cannot pass on a value
+    /// the parse step invented.
+    fn stored_capture_caller(store: &EngramStore) -> String {
+        store
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT caller FROM capture_attempt_latch WHERE id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap()
+    }
+
+    /// The migration chain as it stood before `version` was added: what an older
+    /// binary's store looks like on disk.
+    fn migrations_before(version: u32) -> &'static [Migration] {
+        let end = MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == version)
+            .expect("the chain must carry the version under test");
+        &MIGRATIONS[..end]
+    }
+
+    #[test]
+    fn each_capture_attempt_persists_the_caller_that_started_it() {
+        let (_dir, store) = store();
+
+        store
+            .record_capture_attempt(
+                Some("stale_dedup_plan"),
+                Some("publishing"),
+                CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        assert_eq!(stored_capture_caller(&store), "scheduler");
+        assert_eq!(
+            store.capture_attempt().unwrap().unwrap().caller,
+            CaptureCaller::Scheduler
+        );
+
+        // The same outcome from the management surface must be distinguishable
+        // from the one above: that difference is the whole point of the column,
+        // because only the scheduler's attempts are governed by the ceiling.
+        store
+            .record_capture_attempt_with_cost(
+                Some("stale_dedup_plan"),
+                Some("publishing"),
+                Some(CaptureAttemptCost {
+                    bytes_read: 7,
+                    bytes_written: 3,
+                }),
+                Some([0x51; 32]),
+                CaptureCaller::Management,
+            )
+            .unwrap();
+        assert_eq!(stored_capture_caller(&store), "management");
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(row.caller, CaptureCaller::Management);
+        assert_eq!(
+            row.consecutive_failures, 2,
+            "the caller is metadata on the record; it must not change how the streak counts"
+        );
+
+        store
+            .record_capture_attempt(None, None, CaptureCaller::Scheduler)
+            .unwrap();
+        let succeeded = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            succeeded.caller,
+            CaptureCaller::Scheduler,
+            "a success carries its caller too, or the row can only attribute failures"
+        );
+        assert_eq!(succeeded.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn a_capture_attempt_recorded_before_the_caller_column_reads_as_unknown() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        // A store as an older binary left it: the latch carrying a failure streak
+        // that no caller was ever recorded for.
+        {
+            let older = open_sqlite(&descriptor).unwrap();
+            older.migrate(NS, migrations_before(37)).unwrap();
+            older
+                .with_conn_fenced(|conn| {
+                    conn.execute(
+                        "INSERT INTO capture_attempt_latch
+                             (id, outcome_code, detail, attempted_at, consecutive_failures)
+                         VALUES (1, 'stale_dedup_plan', 'publishing', 1700000000, 5)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let store = EngramStore::open(&descriptor).unwrap();
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            row.consecutive_failures, 5,
+            "the migration must carry the existing streak forward"
+        );
+        assert_eq!(
+            row.caller,
+            CaptureCaller::Unknown,
+            "a streak recorded before the caller column must read as unattributed; \
+             naming a caller here invents the answer the column exists to supply"
+        );
+        assert_eq!(
+            stored_capture_caller(&store),
+            "unknown",
+            "the backfill must write an honest absence, not a plausible caller"
+        );
+
+        // A caller value only a newer binary knows is not rounded down to one
+        // this binary happens to recognize.
+        store
+            .inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE capture_attempt_latch SET caller = 'fleet_sweep' WHERE id = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.capture_attempt().unwrap().unwrap().caller,
+            CaptureCaller::Unknown
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6531,7 +6791,9 @@ mod tests {
     #[test]
     fn v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state() {
         let (_dir, store) = store();
-        assert_eq!(store.schema_head().unwrap(), 36);
+        // Bumped with migration 37 (the capture-attempt caller column); the v2
+        // publication rows this test is about are unchanged.
+        assert_eq!(store.schema_head().unwrap(), 37);
         let dropped = store
             .inner
             .with_conn(|conn| {
@@ -6684,7 +6946,7 @@ mod tests {
             account_id: [7u8; 16],
         })
         .unwrap();
-        s.record_capture_attempt(Some("nothing_to_capture"), None)
+        s.record_capture_attempt(Some("nothing_to_capture"), None, CaptureCaller::Scheduler)
             .ok();
 
         let counts = |s: &EngramStore| -> Vec<(String, i64)> {
