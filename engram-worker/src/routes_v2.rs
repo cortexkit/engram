@@ -215,6 +215,23 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
 }
 
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
+/// Give a failed v2 route an error a reader can act on.
+///
+/// The runtime renders an unhandled `Err` as the body "INTERNAL SERVER ERROR",
+/// which names neither the route nor the reason. A client logging that -- and
+/// the operator reading the client's log -- learns only that something failed
+/// somewhere on a plane with a dozen routes. Chasing one such 500 on the publish
+/// path cost an afternoon with no way in from outside, because the one tool that
+/// shows worker exceptions needs a network path that was itself unavailable.
+///
+/// The strings are ours: route names and our own error text, never caller data.
+fn named(route: &str, response: Result<Response>) -> Result<Response> {
+    match response {
+        Ok(response) => Ok(response),
+        Err(error) => Response::error(format!("v2 {route} route failed: {error}"), 500),
+    }
+}
+
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
@@ -228,34 +245,34 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ));
     }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("auth", response));
     }
     if let Some(response) = lifecycle_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("lifecycle", response));
     }
     if let Some(response) = roster_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("roster", response));
     }
     if let Some(response) = restore_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("restore", response));
     }
     if let Some(response) = session_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("session", response));
     }
     if let Some(response) = purge_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("purge", response));
     }
     if let Some(response) = wrapper_row_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("wrapper_row", response));
     }
     if let Some(response) = read_routes::dispatch(req, rows) {
-        return Some(response);
+        return Some(named("read", response));
     }
     if let Some(response) = sync_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("sync", response));
     }
     if let Some(response) = reclamation_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
+        return Some(named("reclamation", response));
     }
     if req.method() == Method::Post && path.ends_with("/publish") {
         if let Err(error) = rows.prepare_publish_schema() {
