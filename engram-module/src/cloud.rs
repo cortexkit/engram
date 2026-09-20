@@ -16,6 +16,27 @@
 use engram_core::client_ops::{self, OpContext};
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
+const CLOUD_REQUEST_TIMEOUT_MS: u64 = 120_000;
+
+/// Mirrors the Worker's `MAX_EDGE_UPLOAD_MS` admission window. Checking this
+/// locally before every object attempt prevents a retry from spending its
+/// entire timeout on a receipt the edge is already required to refuse.
+const EDGE_UPLOAD_ADMISSION_MARGIN_MS: u64 = 180_000;
+const _: () = assert!(
+    CLOUD_REQUEST_TIMEOUT_MS < EDGE_UPLOAD_ADMISSION_MARGIN_MS,
+    "an admitted upload must time out before its claim receipt expires"
+);
+
+/// Eight total attempts make exhausting one object a 1e-8 event when a link
+/// independently drops one transfer in ten. Across 21,676 objects that leaves
+/// less than a 0.022% chance of abandoning the publication, while connect and
+/// request timeouts still bound a wholly unreachable endpoint.
+const OBJECT_UPLOAD_ATTEMPTS: u32 = 8;
+#[cfg(not(test))]
+const OBJECT_UPLOAD_BACKOFF_BASE_MS: u64 = 250;
+#[cfg(test)]
+const OBJECT_UPLOAD_BACKOFF_BASE_MS: u64 = 1;
+const OBJECT_UPLOAD_BACKOFF_CAP_MS: u64 = 4_000;
 
 /// Build the route code without adding a second static copy: the session
 /// writer's typed-error table is the binary's canonical strings-check entry.
@@ -1245,6 +1266,14 @@ pub enum CloudError {
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
+    /// The object PUT never received a server verdict. This is separate from
+    /// `PublishRefusal`: retrying it is safe, while retrying a typed refusal is not.
+    UploadTransport {
+        #[allow(dead_code)]
+        attempts: u32,
+        #[allow(dead_code)]
+        detail: String,
+    },
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
     /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
@@ -1328,6 +1357,56 @@ fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
         detail,
         candidate_object_ids,
     }
+}
+
+fn edge_reported_upload_transport_failure(status: u16, detail: &str) -> bool {
+    status == 500
+        && detail
+            .trim()
+            .eq_ignore_ascii_case("Error: Network connection lost.")
+}
+
+fn object_upload_backoff(retry: u32) -> std::time::Duration {
+    let multiplier = 1u64
+        .checked_shl(retry.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    std::time::Duration::from_millis(
+        OBJECT_UPLOAD_BACKOFF_BASE_MS
+            .saturating_mul(multiplier)
+            .min(OBJECT_UPLOAD_BACKOFF_CAP_MS),
+    )
+}
+
+fn claim_receipt_allows_upload(expires_at: u64, at_ms: u64) -> bool {
+    at_ms
+        .checked_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS)
+        .is_some_and(|latest_start| latest_start <= expires_at)
+}
+
+fn expired_upload_receipt(expires_at: u64, at_ms: u64) -> CloudError {
+    CloudError::PublishRefusal(classify_publish_refusal(
+        409,
+        format!(
+            "claim_receipt_expired: object retry needs {EDGE_UPLOAD_ADMISSION_MARGIN_MS}ms at {at_ms}, receipt expires at {expires_at}"
+        ),
+    ))
+}
+
+fn publish_success_response(
+    rank: u64,
+    uploaded_objects: u64,
+    uploaded_bytes: u64,
+    reused_objects: u64,
+    object_upload_retries: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": "head_cas_committed",
+        "rank": rank,
+        "uploadedObjects": uploaded_objects,
+        "uploadedBytes": uploaded_bytes,
+        "reusedObjects": reused_objects,
+        "objectUploadRetries": object_upload_retries,
+    })
 }
 
 /// The response body an error carries. Bounded, because the body is
@@ -1484,7 +1563,7 @@ impl CloudTarget {
                     // fails: the total-request timeout does not reliably cover
                     // the connect/pool-checkout phase, so bound it explicitly.
                     .connect_timeout(std::time::Duration::from_secs(20))
-                    .timeout(std::time::Duration::from_secs(120))
+                    .timeout(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
                     // Pooling is also what keeps a dead socket from outliving
                     // the request that discovered it. A connection killed
                     // without FIN/RST (host sleep/wake) reports nothing, so a
@@ -1496,6 +1575,80 @@ impl CloudTarget {
                     .expect("TLS backend init")
             })
             .clone()
+    }
+
+    fn put_publish_object(
+        &self,
+        object_id: &[u8; 16],
+        receipt_header: &str,
+        batch_header: &str,
+        wire: &[u8],
+        receipt_expires_at: u64,
+    ) -> Result<u32, CloudError> {
+        let url = format!("{}/o/{}", self.base_url, hex(object_id));
+        let mut last_transport_detail = String::new();
+
+        for attempt in 1..=OBJECT_UPLOAD_ATTEMPTS {
+            let attempt_started_at = now_ms();
+            if !claim_receipt_allows_upload(receipt_expires_at, attempt_started_at) {
+                return Err(expired_upload_receipt(
+                    receipt_expires_at,
+                    attempt_started_at,
+                ));
+            }
+
+            let response = self
+                .client()
+                .put(&url)
+                .bearer_auth(self.bearer())
+                .header("x-engram-claim-receipt", receipt_header)
+                .header("x-engram-claim-domain", "publish")
+                .header("x-engram-claim-batch", batch_header)
+                .body(wire.to_vec())
+                .send();
+            match response {
+                Ok(response) if response.status().as_u16() == 200 => return Ok(attempt - 1),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let detail = error_body(response);
+                    self.maybe_discard_stale_token(status, &detail);
+                    if edge_reported_upload_transport_failure(status, &detail) {
+                        last_transport_detail = format!("HTTP {status}: {detail}");
+                    } else {
+                        return Err(CloudError::PublishRefusal(classify_publish_refusal(
+                            status, detail,
+                        )));
+                    }
+                }
+                Err(error) => {
+                    last_transport_detail = error.to_string();
+                }
+            }
+
+            if attempt == OBJECT_UPLOAD_ATTEMPTS {
+                break;
+            }
+            let retry = attempt;
+            let backoff = object_upload_backoff(retry);
+            let retry_at = now_ms().saturating_add(backoff.as_millis() as u64);
+            if !claim_receipt_allows_upload(receipt_expires_at, retry_at) {
+                return Err(expired_upload_receipt(receipt_expires_at, retry_at));
+            }
+            eprintln!(
+                "engram: object upload {} lost transport on attempt {attempt}/{OBJECT_UPLOAD_ATTEMPTS}; retry {retry} in {}ms: {last_transport_detail}",
+                hex(object_id),
+                backoff.as_millis()
+            );
+            std::thread::sleep(backoff);
+        }
+
+        Err(CloudError::UploadTransport {
+            attempts: OBJECT_UPLOAD_ATTEMPTS,
+            detail: format!(
+                "object PUT /o/{} received no server verdict: {last_transport_detail}",
+                hex(object_id)
+            ),
+        })
     }
 
     fn post_family(
@@ -1835,6 +1988,7 @@ impl CloudTarget {
         let mut uploaded_objects = 0u64;
         let mut uploaded_bytes = 0u64;
         let mut reused_objects = 0u64;
+        let mut object_upload_retries = 0u64;
         for (batch_index, batch_claims) in claims.chunks(PUBLICATION_PAGE_CAP).enumerate() {
             let batch_seq = batch_index as u64;
             let batch_claims = batch_claims.to_vec();
@@ -1937,25 +2091,14 @@ impl CloudTarget {
                         hex(&claim.object_id)
                     )));
                 }
-                let url = format!("{}/o/{}", self.base_url, hex(&claim.object_id));
-                let response = self
-                    .client()
-                    .put(url)
-                    .bearer_auth(self.bearer())
-                    .header("x-engram-claim-receipt", &receipt_header)
-                    .header("x-engram-claim-domain", "publish")
-                    .header("x-engram-claim-batch", &batch_header)
-                    .body(wire)
-                    .send()
-                    .map_err(|error| CloudError::Http(error.to_string()))?;
-                let status = response.status().as_u16();
-                if status != 200 {
-                    let text = error_body(response);
-                    self.maybe_discard_stale_token(status, &text);
-                    return Err(CloudError::PublishRefusal(classify_publish_refusal(
-                        status, text,
-                    )));
-                }
+                object_upload_retries =
+                    object_upload_retries.saturating_add(u64::from(self.put_publish_object(
+                        &claim.object_id,
+                        &receipt_header,
+                        &batch_header,
+                        &wire,
+                        claim_receipt.expires_at,
+                    )?));
                 let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
                     CloudError::Http(format!(
                         "object PUT readback did not find {}",
@@ -2086,13 +2229,13 @@ impl CloudTarget {
                     );
                 }
                 Ok((
-                    serde_json::json!({
-                        "ok": "head_cas_committed",
-                        "rank": p.rank,
-                        "uploadedObjects": uploaded_objects,
-                        "uploadedBytes": uploaded_bytes,
-                        "reusedObjects": reused_objects,
-                    }),
+                    publish_success_response(
+                        p.rank,
+                        uploaded_objects,
+                        uploaded_bytes,
+                        reused_objects,
+                        object_upload_retries,
+                    ),
                     p.journal_cursor,
                 ))
             }
@@ -2180,6 +2323,86 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    enum UploadReply {
+        Http(u16, &'static str),
+        Disconnect,
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut content_length = None;
+        loop {
+            let mut chunk = [0u8; 4096];
+            let received = stream.read(&mut chunk).unwrap();
+            assert!(received > 0, "the fixture client must send a request");
+            request.extend_from_slice(&chunk[..received]);
+            if content_length.is_none() {
+                if let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    content_length = Some((header_end + 4, length));
+                }
+            }
+            if content_length.is_some_and(|(body_start, length)| {
+                request.len() >= body_start.saturating_add(length)
+            }) {
+                return;
+            }
+        }
+    }
+
+    fn upload_server(replies: Vec<UploadReply>) -> (CloudTarget, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut attempts = 0;
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                attempts += 1;
+                read_http_request(&mut stream);
+                match reply {
+                    UploadReply::Http(status, body) => {
+                        let reason = if status == 200 { "OK" } else { "Failure" };
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                    }
+                    UploadReply::Disconnect => {
+                        stream.shutdown(std::net::Shutdown::Both).unwrap();
+                    }
+                }
+            }
+            attempts
+        });
+        (
+            CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None),
+            server,
+        )
+    }
+
+    fn put_test_object(target: &CloudTarget) -> Result<u32, CloudError> {
+        target.put_publish_object(
+            &[0xA1; 16],
+            "receipt",
+            "batch",
+            b"wire",
+            now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
+        )
+    }
 
     fn response_with_body(body: &str) -> reqwest::blocking::Response {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -2305,6 +2528,96 @@ mod tests {
             error_body(response_with_body(&body)),
             format!("{} …[truncated, 1030 bytes total]", "a".repeat(1023))
         );
+    }
+
+    #[test]
+    fn object_upload_retry_edge_network_loss_then_success_continues_publish() {
+        let (target, server) = upload_server(vec![
+            UploadReply::Http(500, "Error: Network connection lost."),
+            UploadReply::Http(200, "stored"),
+        ]);
+
+        assert_eq!(put_test_object(&target).unwrap(), 1);
+        assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn object_upload_retry_reqwest_transport_loss_then_success_continues_publish() {
+        let (target, server) = upload_server(vec![
+            UploadReply::Disconnect,
+            UploadReply::Http(200, "stored"),
+        ]);
+
+        assert_eq!(put_test_object(&target).unwrap(), 1);
+        assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn object_upload_retry_typed_server_refusal_is_not_retried() {
+        let (target, server) = upload_server(vec![UploadReply::Http(
+            409,
+            "conflict: delete_pending_reuse",
+        )]);
+
+        let error = put_test_object(&target).unwrap_err();
+        assert!(matches!(
+            error,
+            CloudError::PublishRefusal(PublishRefusal {
+                kind: PublishRefusalKind::StaleObjectId,
+                ..
+            })
+        ));
+        assert_eq!(server.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn object_upload_retry_persistent_drop_stops_at_the_attempt_bound() {
+        const EXPECTED_ATTEMPTS: u32 = 8;
+        let replies = (0..EXPECTED_ATTEMPTS)
+            .map(|_| UploadReply::Http(500, "Error: Network connection lost."))
+            .collect();
+        let (target, server) = upload_server(replies);
+
+        let error = put_test_object(&target).unwrap_err();
+        assert!(matches!(
+            error,
+            CloudError::UploadTransport {
+                attempts: EXPECTED_ATTEMPTS,
+                ..
+            }
+        ));
+        assert_eq!(server.join().unwrap(), EXPECTED_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn object_upload_retry_count_reaches_the_success_response() {
+        let response = publish_success_response(7, 11, 13, 17, 3);
+        assert_eq!(response["objectUploadRetries"], 3);
+    }
+
+    #[test]
+    fn object_upload_retry_stops_before_the_receipt_admission_window_closes() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let target = CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None);
+        let error = target
+            .put_publish_object(
+                &[0xA1; 16],
+                "receipt",
+                "batch",
+                b"wire",
+                now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS - 1),
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CloudError::PublishRefusal(PublishRefusal {
+                kind: PublishRefusalKind::ReservationExpired,
+                ..
+            })
+        ));
     }
 
     #[test]
