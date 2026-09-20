@@ -84,6 +84,16 @@ fn typed_upload_error(status: u16, code: &str) -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({ "code": code }))?.with_status(status))
 }
 
+// The production-Worker sweep stored a 1.25 MiB ciphertext body while 6,
+// 12, and 16 MiB bodies disconnected before meaningful CPU time. Refuse above
+// the largest demonstrated-safe whole-wire class before allocating or reading.
+const MAX_BUFFERED_OBJECT_WIRE_BYTES: u64 =
+    5 * 1024 * 1024 / 4 + engram_core::fmt::OBJECT_HEADER_LEN as u64;
+
+fn exceeds_edge_buffer_limit(bytes: u64) -> bool {
+    bytes > MAX_BUFFERED_OBJECT_WIRE_BYTES
+}
+
 pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<Response> {
     use engram_core::client_ops::{
         publish_claims_digest, ClaimReceipt, PublishClaim, ReceiptDomain,
@@ -108,8 +118,16 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     let Some(object_path) = canonical_object_path(&account_hex, object_id) else {
         return typed_upload_error(400, "malformed_object_id");
     };
-    if let Some(response) = crate::precheck_content_length(&req, crate::MAX_PUT_BYTES) {
-        return response;
+    let declared_length = match req
+        .headers()
+        .get("content-length")?
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(length) => length,
+        None => return typed_upload_error(411, "content_length_required"),
+    };
+    if exceeds_edge_buffer_limit(declared_length) {
+        return typed_upload_error(413, "object_exceeds_edge_buffer_limit");
     }
 
     let expected_domain = match req.headers().get(crate::CLAIM_DOMAIN_HEADER)?.as_deref() {
@@ -182,14 +200,6 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return typed_upload_error(400, "object_type_not_admitted_for_receipt_domain");
     }
 
-    let declared_length = match req
-        .headers()
-        .get("content-length")?
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        Some(length) => length,
-        None => return typed_upload_error(411, "content_length_required"),
-    };
     if declared_length != claim.wire_len {
         return typed_upload_error(400, "content_length_mismatch");
     }
@@ -404,5 +414,12 @@ mod tests {
 
         assert_eq!(path.object_id, [0xab; 16]);
         assert_eq!(path.r2_key, format!("{account}/{object_id}"));
+    }
+
+    #[test]
+    fn edge_buffer_limit_is_the_largest_demonstrated_safe_wire_class() {
+        assert_eq!(MAX_BUFFERED_OBJECT_WIRE_BYTES, 1_310_763);
+        assert!(!exceeds_edge_buffer_limit(1_310_763));
+        assert!(exceeds_edge_buffer_limit(1_310_764));
     }
 }

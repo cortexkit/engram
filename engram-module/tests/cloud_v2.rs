@@ -202,17 +202,25 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     }.resume().unwrap();
     let declaration = &staged.publication.as_ref().unwrap().declaration;
     let page_refs: Vec<_> = engram_core::staging::entry_closure(&staged.entries["configs/pages"]).collect();
-    let oversized_map = page_refs
+    let page_maps: Vec<_> = page_refs
         .iter()
         .filter(|reference| reference.object_type == engram_core::envelope::ObjectType::PageMap)
+        .collect();
+    let largest_map = page_maps
+        .iter()
         .max_by_key(|reference| reference.wire_len)
         .expect("PageDb closure contains a page map");
     eprintln!(
-        "module PageDb fixture: {} pages, largest PageMap wire {} bytes",
+        "module PageDb fixture: {} pages, {} PageMap objects, largest wire {} bytes",
         expected_db.len() / 512,
-        oversized_map.wire_len.unwrap()
+        page_maps.len(),
+        largest_map.wire_len.unwrap()
     );
-    assert!(oversized_map.wire_len.unwrap() > 5 * 1024 * 1024);
+    assert!(page_maps.len() >= 6);
+    assert!(page_maps.iter().all(|reference| {
+        reference.wire_len.unwrap()
+            <= 5 * 1024 * 1024 / 4 + engram_core::fmt::OBJECT_HEADER_LEN as u64
+    }));
     assert!(page_refs.iter().filter(|r| r.object_type == engram_core::envelope::ObjectType::Slab).count() >= 100);
     let pseudonym = engram_core::account::entry_pseudonym(&engram_core::account::derive_entry_pseudonym_key(&bmk), "configs/pages");
     let support_count = declaration.support.iter().filter(|s| s.entry_pseudonym == pseudonym).count();

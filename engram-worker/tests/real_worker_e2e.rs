@@ -46,6 +46,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["object"],
     ),
     (
+        "oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whole",
+        oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whole,
+        &["object"],
+    ),
+    (
         "purge_write_is_observed_by_object_absence_and_has_bidirectional_fences",
         purge_write_is_observed_by_object_absence_and_has_bidirectional_fences,
         &["purge"],
@@ -531,6 +536,30 @@ fn object_wire(
     };
     envelope::seal(&[0x42; 32], &context, &[marker; 24], &[marker; 96])
         .expect("fixed real-Worker envelope seals")
+}
+
+fn sized_object_wire(
+    account_id: [u8; 16],
+    object_id: [u8; 16],
+    marker: u8,
+    object_type: ObjectType,
+    ciphertext_bytes: usize,
+) -> Vec<u8> {
+    let context = ObjectContext {
+        account_id,
+        keyset_id: [0xB2; 16],
+        key_epoch: 0,
+        object_type,
+        object_id,
+        encoding: Encoding::Raw,
+    };
+    envelope::seal(
+        &[0x42; 32],
+        &context,
+        &[marker; 24],
+        &vec![marker; ciphertext_bytes - 32],
+    )
+    .expect("sized real-Worker envelope seals")
 }
 
 fn now_ms() -> u64 {
@@ -1360,6 +1389,72 @@ fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
         V2Credential::WorkerToken,
     )?;
     assert_status(released.status, 200, "pin release")
+}
+
+fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whole(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x70, 8 * 1024 * 1024)?;
+    let safe_ciphertext_bytes = 5 * 1024 * 1024 / 4;
+
+    for (marker, object_type) in [(0x71, ObjectType::Chunk), (0x72, ObjectType::Slab)] {
+        let object_id = [marker; 16];
+        let wire = sized_object_wire(
+            account.id,
+            object_id,
+            marker,
+            object_type,
+            safe_ciphertext_bytes,
+        );
+        assert_equal(
+            wire.len(),
+            safe_ciphertext_bytes + engram_core::fmt::OBJECT_HEADER_LEN,
+            "ordinary object remains one measured-safe wire body",
+        )?;
+        let claims = vec![claim_for(object_id, object_type, &wire)];
+        let receipt = account.reserve_and_claim(
+            [marker.wrapping_add(0x40); 16],
+            now_ms().saturating_add(600_000),
+            claims.clone(),
+        )?;
+        let stored = account.client.put_object(
+            &real_worker::hex(&object_id),
+            &wire,
+            Some((&receipt, &claims)),
+        )?;
+        assert_status(stored.status, 200, "ordinary object at safe class")?;
+        let fetched = account.client.get_object(&real_worker::hex(&object_id))?;
+        assert_status(fetched.status, 200, "ordinary object GET")?;
+        assert_equal(fetched.body, wire, "ordinary object exact bytes")?;
+    }
+
+    let marker = 0x73;
+    let object_id = [marker; 16];
+    let wire = sized_object_wire(
+        account.id,
+        object_id,
+        marker,
+        ObjectType::PageMap,
+        2 * 1024 * 1024,
+    );
+    let claims = vec![claim_for(object_id, ObjectType::PageMap, &wire)];
+    let receipt = account.reserve_and_claim(
+        [marker.wrapping_add(0x40); 16],
+        now_ms().saturating_add(600_000),
+        claims.clone(),
+    )?;
+    let refused = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+    )?;
+    assert_status(refused.status, 413, "edge buffer limit")?;
+    assert_equal(
+        refused.json()?["code"].as_str(),
+        Some("object_exceeds_edge_buffer_limit"),
+        "edge buffer refusal code",
+    )
 }
 
 fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
