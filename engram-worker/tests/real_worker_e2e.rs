@@ -16,6 +16,11 @@ type Scenario = fn(&Mutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "reserve_abandon_alarm_refunds_without_head_cas",
+        reserve_abandon_alarm_refunds_without_head_cas,
+        &["publish", "state"],
+    ),
+    (
         "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
         lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
         &["lifecycle", "state"],
@@ -1989,4 +1994,54 @@ fn assert_equal<T: std::fmt::Debug + PartialEq>(
     } else {
         Err(format!("{label}: expected {expected:?}, got {actual:?}"))
     }
+}
+
+fn reserve_abandon_alarm_refunds_without_head_cas(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x48, 1_000_000)?;
+    for backfill in [false, true] {
+        let pub_id = [if backfill { 0x49 } else { 0x4a }; 16];
+        let response = account.publish(&PublishRequest::Reserve {
+            pub_id,
+            bytes: 1234,
+            expires_at: now_ms() + if backfill { 600_000 } else { 3000 },
+        })?;
+        assert_status(response.status, 200, "reserve without HeadCas")?;
+        assert_equal(
+            account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
+            Some(1234),
+            "reservation charges quota",
+        )?;
+        if backfill {
+            harness.with_worker_stopped(|persist_dir| {
+                let (connection, _) = real_worker::open_account_do(persist_dir, account.id)?;
+                connection
+                    .execute("DELETE FROM v2_tasks WHERE kind=14", [])
+                    .map_err(|e| e.to_string())?;
+                connection
+                    .execute(
+                        "UPDATE v2_reservations SET expires_at=0 WHERE pub_id=?",
+                        rusqlite::params![pub_id.to_vec()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })?;
+        }
+        let mut refunded = false;
+        for _ in 0..120 {
+            if account.client.state(account.id)?.json()?["used_bytes"].as_u64() == Some(0) {
+                refunded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !refunded {
+            return Err(format!(
+                "abandoned reservation remains charged (backfill={backfill})"
+            ));
+        }
+    }
+    Ok(())
 }

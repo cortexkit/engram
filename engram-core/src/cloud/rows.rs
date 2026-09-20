@@ -459,6 +459,7 @@ pub enum TaskKind {
     HeadCas,
     PublicationMaterialize,
     Reattest,
+    ReservationSweep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
