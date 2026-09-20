@@ -2317,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn lapsed_or_short_stored_reservation_requires_a_fresh_publication_id() {
+    fn lapsed_or_short_stored_reservation_is_refused_as_expired() {
         for expires_at in [
             999,
             1_000,
