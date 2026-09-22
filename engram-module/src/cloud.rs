@@ -1359,11 +1359,24 @@ fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
     }
 }
 
+/// The runtime's text when the connection carrying an edge request body drops.
+const EDGE_NETWORK_LOSS: &str = "Error: Network connection lost.";
+
+/// True when the edge reports that the request body's connection dropped.
+///
+/// The Worker's top-level handler wraps every uncaught error as
+/// `edge {method} {path} failed: {error}` (engram-worker/src/lib.rs), so the
+/// production body is `edge PUT /o/<id> failed: Error: Network connection
+/// lost.`, not the bare runtime text. An exact-equality match on the bare text
+/// never fired in production, so every dropped upload ended the publication.
+/// Match the suffix so both the wrapped form and an unwrapped one qualify.
 fn edge_reported_upload_transport_failure(status: u16, detail: &str) -> bool {
+    let detail = detail.trim();
     status == 500
+        && detail.len() >= EDGE_NETWORK_LOSS.len()
         && detail
-            .trim()
-            .eq_ignore_ascii_case("Error: Network connection lost.")
+            .get(detail.len() - EDGE_NETWORK_LOSS.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(EDGE_NETWORK_LOSS))
 }
 
 fn object_upload_backoff(retry: u32) -> std::time::Duration {
@@ -2532,13 +2545,40 @@ mod tests {
 
     #[test]
     fn object_upload_retry_edge_network_loss_then_success_continues_publish() {
+        // The exact body the deployed edge returns: its top-level handler
+        // prefixes the runtime error with the method and path.
         let (target, server) = upload_server(vec![
-            UploadReply::Http(500, "Error: Network connection lost."),
+            UploadReply::Http(
+                500,
+                "edge PUT /o/01b4715ee2d6063f076a60c26d06fde7 failed: Error: Network connection lost.",
+            ),
             UploadReply::Http(200, "stored"),
         ]);
 
         assert_eq!(put_test_object(&target).unwrap(), 1);
         assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn edge_network_loss_classifier_accepts_wrapped_and_bare_forms_only_on_500() {
+        let wrapped =
+            "edge PUT /o/055f99b97876f120890303a620055be8 failed: Error: Network connection lost.";
+        assert!(edge_reported_upload_transport_failure(500, wrapped));
+        assert!(edge_reported_upload_transport_failure(
+            500,
+            EDGE_NETWORK_LOSS
+        ));
+        // Same text on another status is an answered refusal, not a drop.
+        assert!(!edge_reported_upload_transport_failure(502, wrapped));
+        // A 500 that merely mentions the phrase mid-message is not a drop.
+        assert!(!edge_reported_upload_transport_failure(
+            500,
+            "Error: Network connection lost. then storage failed"
+        ));
+        assert!(!edge_reported_upload_transport_failure(
+            500,
+            "publish storage failed: quota"
+        ));
     }
 
     #[test]
@@ -2574,7 +2614,12 @@ mod tests {
     fn object_upload_retry_persistent_drop_stops_at_the_attempt_bound() {
         const EXPECTED_ATTEMPTS: u32 = 8;
         let replies = (0..EXPECTED_ATTEMPTS)
-            .map(|_| UploadReply::Http(500, "Error: Network connection lost."))
+            .map(|_| {
+                UploadReply::Http(
+                    500,
+                    "edge PUT /o/01b4715ee2d6063f076a60c26d06fde7 failed: Error: Network connection lost.",
+                )
+            })
             .collect();
         let (target, server) = upload_server(replies);
 
