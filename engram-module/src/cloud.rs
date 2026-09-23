@@ -2946,7 +2946,8 @@ mod tests {
         assert_eq!(refusal.candidate_object_ids, vec![[0xA1; 16], [0xA2; 16]]);
     }
 
-    /// Shape of the generation that was condemned in production: 29,245 claims
+    /// Shape of a real production generation whose finished upload was once
+    /// discarded because its stored reservation was refused for replay: 29,245 claims
     /// (29,244 closure objects plus the manifest) is ceil(29,245 / 256) = 115
     /// claim batches, and the 29,244-record declaration is 115 head pages.
     const PRODUCTION_BATCHES: u64 = 115;
