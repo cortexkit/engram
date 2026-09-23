@@ -6,14 +6,6 @@ on:
     # master. Without it the first train lands on a check that never ran.
     branches: [master, 'train/**']
   pull_request:
-  # The push gate asks "is this change good". This run asks "is what already
-  # landed still good against the siblings as they are NOW". Engram's CI
-  # checks out subconscious and commons at their tips, so a green sha stays
-  # green only until a sibling ships -- which happened five times in one day
-  # while this line was being written. Same sha, push=success in the
-  # morning, schedule=failure by noon, nothing in this repo moved.
-  schedule:
-    - cron: '0 6 * * *'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -42,37 +34,6 @@ jobs:
       - name: Train-branch preconditions still hold
         run: scripts/check-train-preconditions.sh
 
-      # The workspace path-deps two private siblings: subconscious
-      # (subc-protocol/subc-transport, plus subc-core as a dev-dep for
-      # the in-process-daemon E2E) and commons (cortexkit-store for the
-      # module-owned SQLite). The default GITHUB_TOKEN is scoped to this
-      # repo only, so mint a short-lived token from the org-installed
-      # cortexkit-ci GitHub App (Contents: read) to check them out. The
-      # path-dep layout is ../subconscious and ../commons relative to
-      # the workspace, so the siblings check out next to engram.
-      - name: Mint cross-repo read token
-        id: app-token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CK_CI_APP_ID }}
-          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
-          owner: cortexkit
-          repositories: subconscious,commons
-
-      - name: Checkout subconscious
-        uses: actions/checkout@v4
-        with:
-          repository: cortexkit/subconscious
-          token: ${{ steps.app-token.outputs.token }}
-          path: subconscious
-
-      - name: Checkout commons
-        uses: actions/checkout@v4
-        with:
-          repository: cortexkit/commons
-          token: ${{ steps.app-token.outputs.token }}
-          path: commons
-
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -92,19 +53,10 @@ jobs:
           rustup component add rustfmt
           cargo fmt --all -- --check
 
-      # The workspace path-deps two sibling repos, so an upstream version bump
-      # invalidates this lock WITHOUT A BYTE CHANGING HERE and without any
-      # event this repo can observe. A developer whose working tree holds a
-      # refreshed-but-uncommitted lock sees every local build pass while origin
-      # is unbuildable for everyone else -- the mask strengthens the longer it
-      # sits, because more local builds mean more confidence in a file nobody
-      # else has.
-      #
-      # This job is the only place in the fleet that checks out fresh siblings,
-      # so it is the only instrument that can see the class. Verified to
-      # discriminate: reverting one sibling version in the lock fails this step
-      # with exit 101, and the refreshed lock passes.
-      - name: Lock file is current against sibling path dependencies
+      # A lock that does not match Cargo.toml passes every local build that
+      # quietly rewrites it, while origin stays unbuildable for everyone
+      # else. Checking before the build names that failure in seconds.
+      - name: Lock file matches the manifests
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Build

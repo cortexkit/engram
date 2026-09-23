@@ -138,14 +138,14 @@ pub(crate) async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     stream
 }
 
-async fn read_frame_timeout(stream: &mut TcpStream) -> subc_daemon::Frame {
+async fn read_frame_timeout(stream: &mut TcpStream) -> subc_protocol::Frame {
     read_frame_timeout_with(stream, READ_TIMEOUT).await
 }
 
 pub(crate) async fn read_frame_timeout_with(
     stream: &mut TcpStream,
     wait: Duration,
-) -> subc_daemon::Frame {
+) -> subc_protocol::Frame {
     timeout(wait, async {
         read_frame(stream)
             .await
@@ -160,8 +160,8 @@ pub(crate) async fn control_rpc(
     stream: &mut TcpStream,
     corr: u64,
     body: Value,
-) -> subc_daemon::Frame {
-    let frame = subc_daemon::Frame::build(
+) -> subc_protocol::Frame {
+    let frame = subc_protocol::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
         0,
@@ -223,7 +223,7 @@ pub(crate) async fn route_request(
     route: (u16, u32),
     corr: u64,
     body: Value,
-) -> subc_daemon::Frame {
+) -> subc_protocol::Frame {
     route_request_with(stream, route, corr, body, READ_TIMEOUT).await
 }
 
@@ -233,8 +233,8 @@ pub(crate) async fn route_request_with(
     corr: u64,
     body: Value,
     wait: Duration,
-) -> subc_daemon::Frame {
-    let frame = subc_daemon::Frame::build(
+) -> subc_protocol::Frame {
+    let frame = subc_protocol::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
         route.0,

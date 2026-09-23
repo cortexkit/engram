@@ -34,19 +34,21 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # (the engram-worker) draw entropy from the JS host.
 getrandom = { version = "0.2", features = ["js"] }
 
-# subc wire — path deps into the subconscious monorepo, the same
-# arrangement every shipped CortexKit module uses (quota is canonical).
-subc-protocol = { path = "../subconscious/crates/subc-protocol" }
-subc-transport = { path = "../subconscious/crates/subc-transport" }
-subc-core = { path = "../subconscious/crates/subc-core" }
-subc-daemon = { path = "../subconscious/crates/subc-daemon" }
+# subc wire and the in-process daemon the module's E2E tests run, from
+# crates.io. These were path deps into the subconscious monorepo; every
+# sibling version bump then invalidated this lock without a byte changing
+# here and killed gates mid-run. Registry pins move only when engram moves
+# them.
+subc-protocol = "0.24.1"
+subc-transport = "0.7.3"
+subc-daemon = "0.20.21"
 
-# Module storage — commons path deps (fleet pattern: the module owns its
-# schema, cortexkit-store owns lease + migration mechanics). rusqlite
-# pinned to the same version+features cortexkit-store uses so the
-# bundled SQLite is compiled once.
-cortexkit-store = { path = "../commons/crates/cortexkit-store", features = ["sqlite"] }
-cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
+# Module storage from crates.io (fleet pattern: the module owns its schema,
+# cortexkit-store owns lease + migration mechanics). rusqlite pinned to the
+# same version+features cortexkit-store uses so the bundled SQLite is
+# compiled once.
+cortexkit-store = { version = "0.2.0", features = ["sqlite"] }
+cortexkit-store-types = "0.2.2"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "process"] }
 tokio-util = "0.7"
