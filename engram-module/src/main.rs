@@ -8513,12 +8513,7 @@ impl EngramState {
         // = staging.key_epoch = write_epoch).
         let manifest_wire =
             engram_core::envelope::seal(&write_bmk, &manifest_ctx, &nonce, &manifest_plaintext)
-                .map_err(|e| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("sealing manifest: {e:?}"),
-                    )
-                })?;
+                .map_err(manifest_seal_refusal)?;
         let manifest_name: String = manifest_object_id
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -13085,8 +13080,8 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_dedup_map_reports_and_does_not_block_capture() {
-        use engram_core::envelope::{wire_cap, ObjectContext, ObjectType};
+    fn failed_dedup_map_store_write_keeps_prior_map_and_capture_proceeds() {
+        use engram_core::envelope::{ObjectContext, ObjectType};
 
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
@@ -13100,46 +13095,36 @@ mod tests {
             key_epoch: 0,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-
-        // Control: a body under the cap persists.
-        let _ = persist_dedup_map(
-            store,
-            &ks,
-            [3u8; 16],
-            &ctx,
-            &[0u8; 24],
-            Some(vec![7u8; 4096]),
-        );
         assert!(
-            store.get_dedup_map_chunks().unwrap().is_some(),
-            "control: a map within the cap must persist, or this test proves nothing about the over-cap arm"
+            persist_dedup_map(store, &ks, [3; 16], &ctx, &[0; 24], Some(vec![7; 4096])).is_some()
         );
+        assert_eq!(store.get_dedup_map_chunks().unwrap().unwrap().0, [3; 16]);
 
-        // Treatment: a body past the cap. Incompressible, so zstd cannot bring
-        // it back under -- a run of identical bytes would compress to nothing
-        // and never reach the limit this test is about.
-        let cap = wire_cap(ObjectType::DedupMap) as usize;
-        let mut oversized = vec![0u8; cap * 2];
-        let mut seed = 0x243f_6a88_85a3_08d3u64;
-        for byte in oversized.iter_mut() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            *byte = seed as u8;
-        }
-        let _ = persist_dedup_map(store, &ks, [4u8; 16], &ctx, &[0u8; 24], Some(oversized));
-
-        // The capture must still be able to proceed: no panic, no poisoned
-        // store, and the previous map is left intact rather than half-written.
-        let persisted = store
-            .get_dedup_map_chunks()
-            .expect("the store must remain readable after a failed persist")
-            .expect("the prior map must survive a failed persist");
-        assert_eq!(
-            persisted.0, [3u8; 16],
-            "a failed persist must not replace or corrupt the map that did fit"
+        // The store can refuse writes even when every chunk fits its envelope.
+        // A transactional INSERT failure must retain the previous complete map.
+        let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_dedup_chunk BEFORE INSERT ON dedup_map_chunks
+             BEGIN SELECT RAISE(ABORT, 'dedup store write refused'); END;",
+        )
+        .unwrap();
+        assert!(
+            persist_dedup_map(store, &ks, [4; 16], &ctx, &[0; 24], Some(vec![8; 4096])).is_none()
         );
+        assert_eq!(store.get_dedup_map_chunks().unwrap().unwrap().0, [3; 16]);
 
+        let src = path.join("source");
+        std::fs::create_dir_all(src.join("tree")).unwrap();
+        std::fs::write(src.join("tree/data.bin"), b"capturable bytes").unwrap();
+        let descriptor = path.join("catalog.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"test","entries":[{"entry_id":"test/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        state
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor, "sourceRoot": src, "captureOnly": true,
+            }))
+            .expect("a failed dedup cache write must not block capture");
+        assert_eq!(store.get_dedup_map_chunks().unwrap().unwrap().0, [3; 16]);
+        drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
@@ -19710,5 +19695,138 @@ mod tests {
             },
         );
         assert!(degraded_rotation_blocker(&[genesis, revoke, rotate]).is_none());
+    }
+}
+
+fn manifest_seal_refusal(error: engram_core::envelope::EnvelopeError) -> (String, String) {
+    match error {
+        engram_core::envelope::EnvelopeError::ManifestExceedsUploadLimit { sealed_size, limit } => {
+            (
+                "manifest_exceeds_upload_limit".into(),
+                format!("sealing manifest: sealed_size={sealed_size} limit={limit}"),
+            )
+        }
+        other => (
+            "capture_failed".into(),
+            format!("sealing manifest: {other:?}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod manifest_upload_limit_tests {
+    use super::manifest_seal_refusal;
+    use engram_core::envelope::{
+        seal, Encoding, EnvelopeError, ObjectContext, ObjectType, EDGE_OBJECT_WIRE_LIMIT,
+    };
+
+    #[test]
+    fn oversized_manifest_seal_maps_to_typed_capture_refusal() {
+        let ctx = ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            object_id: [3; 16],
+            object_type: ObjectType::Manifest,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        };
+        let error = seal(&[4; 32], &ctx, &[5; 24], &vec![0; 5 * 1024 * 1024])
+            .expect_err("manifest larger than edge buffer");
+        assert_eq!(
+            manifest_seal_refusal(error),
+            (
+                "manifest_exceeds_upload_limit".into(),
+                format!("sealing manifest: sealed_size=6291499 limit={EDGE_OBJECT_WIRE_LIMIT}"),
+            )
+        );
+        assert_eq!(
+            manifest_seal_refusal(EnvelopeError::OverCap).0,
+            "capture_failed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod manifest_closure_limit_tests {
+    use super::manifest_seal_refusal;
+    use engram_core::commit::{CommitHeader, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit};
+    use engram_core::envelope::{
+        seal, Encoding, ObjectContext, ObjectType, EDGE_OBJECT_WIRE_LIMIT,
+    };
+
+    #[test]
+    fn maximal_manifest_reports_typed_upload_limit_with_sealed_size() {
+        let mut entries: Vec<Entry> = (0..19)
+            .map(|n| Entry {
+                entry_id: format!("fleet/entry-{n:02}"),
+                adapter_version: 1,
+                class: 2,
+                capture_stamp: 0,
+                cursor_authority: 0,
+                items: Vec::new(),
+            })
+            .collect();
+        for n in 0..65_536u64 {
+            let digest = *blake3::hash(&n.to_le_bytes()).as_bytes();
+            let object_id = *blake3::hash(&[&n.to_le_bytes()[..], b"id"].concat()).as_bytes();
+            let wire_b3 = *blake3::hash(&[&n.to_le_bytes()[..], b"wire"].concat()).as_bytes();
+            let entry = if n < 56_814 { 0 } else { 1 };
+            entries[entry].items.push(Item {
+                path: format!("path/{n:05}.json"),
+                kind: ItemKind::File,
+                mode: 0o644,
+                raw_len: 4096,
+                digest,
+                data: vec![DataRef::Whole {
+                    obj: ObjRef {
+                        object_id: object_id[..16].try_into().unwrap(),
+                        digest,
+                        encoding_id: 1,
+                        key_epoch: 0,
+                        raw_len: 4096,
+                        wire_len: 4139,
+                        wire_b3,
+                    },
+                }],
+                symlink_target: String::new(),
+            });
+        }
+        let header = CommitHeader {
+            fmt_features: 0,
+            writer_device_id: [0; 16],
+            writer_device_seq: 0,
+            control_head: [0; 32],
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let commit = SignedCommit::build(
+            header,
+            &entries,
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        );
+        let body = commit.to_manifest_plaintext(&entries);
+        let ctx = ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            object_id: [3; 16],
+            object_type: ObjectType::Manifest,
+            key_epoch: 0,
+            encoding: Encoding::Zstd,
+        };
+        let refusal = seal(&[4; 32], &ctx, &[5; 24], &body)
+            .map_err(manifest_seal_refusal)
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            (
+                "manifest_exceeds_upload_limit".into(),
+                format!("sealing manifest: sealed_size=6291499 limit={EDGE_OBJECT_WIRE_LIMIT}"),
+            )
+        );
     }
 }

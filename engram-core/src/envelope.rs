@@ -155,14 +155,19 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
     }
 }
 
-/// Per-type whole-wire caps (§12.3, closure finding 11: ONE arithmetic —
-/// `wire_len = 43 + ct_len`, caps include the header).
+/// Largest whole-wire object the edge PUT buffers. The chunk-class guard
+/// bucket determines the transport ceiling for every uploaded object.
+pub const EDGE_OBJECT_WIRE_LIMIT: u64 =
+    crate::chunker::MAX_CHUNK as u64 + 1024 * 1024 + fmt::OBJECT_HEADER_LEN as u64;
+
+/// Per-type whole-wire caps (§12.3: `wire_len = 43 + ct_len`).
+/// Read-side caps include the header and can exceed the smaller seal ceiling.
 pub const fn wire_cap(object_type: ObjectType) -> u64 {
     const H: u64 = fmt::OBJECT_HEADER_LEN as u64;
     match object_type {
         // The final 1 MiB is the guard bucket for a MAX_CHUNK payload whose
         // prefix and tag carry its unpadded ciphertext just above 4 MiB.
-        ObjectType::Chunk | ObjectType::Slab => crate::chunker::MAX_CHUNK as u64 + 1024 * 1024 + H,
+        ObjectType::Chunk | ObjectType::Slab => EDGE_OBJECT_WIRE_LIMIT,
         ObjectType::Manifest
         | ObjectType::HeaderArchive
         | ObjectType::StagingJournal
@@ -186,6 +191,8 @@ pub enum EnvelopeError {
     UnknownCritical,
     #[error("over cap (§4.3: reject before allocation)")]
     OverCap,
+    #[error("manifest sealed size {sealed_size} exceeds upload limit {limit}")]
+    ManifestExceedsUploadLimit { sealed_size: u64, limit: u64 },
     #[error("malformed frame")]
     Malformed,
 }
@@ -217,8 +224,8 @@ pub fn object_key(bmk: &[u8; 32], ctx: &ObjectContext) -> Zeroizing<[u8; 32]> {
 
 /// §5.2 bucket table over ct_len: 4 KiB steps to 64 KiB, 16 KiB steps
 /// to 256 KiB, 64 KiB steps to 1 MiB, 256 KiB steps to 4 MiB, one 5 MiB
-/// guard bucket. Manifests/tokens use their own multiples at the call
-/// site; this is the chunk-class table.
+/// guard bucket. Per-type bounds and the local-only upper buckets are
+/// applied by `bucket_ct_len_for`; this table stays the chunk-class shape.
 pub fn bucket_ct_len(ct_len: u64) -> Option<u64> {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
@@ -238,24 +245,22 @@ pub fn bucket_ct_len(ct_len: u64) -> Option<u64> {
 
 /// Per-type bucket table over ct_len.
 ///
-/// For chunk-class and other object types, uses [`bucket_ct_len`] which caps at
-/// the 5 MiB chunk-class guard bucket. For [`ObjectType::PageMap`], a map is
-/// one object per PageDb entry that must reach 16 MiB (chunk-class objects never
-/// exceed 5 MiB), so the table extends from 5 MiB in 1 MiB steps up to 16 MiB.
+/// Local INDEX objects may fill their documented wire cap. Objects admitted
+/// by PUT cannot exceed the edge buffer, even when their raw cap is larger.
 pub fn bucket_ct_len_for(object_type: ObjectType, ct_len: u64) -> Option<u64> {
     const MIB: u64 = 1024 * 1024;
-    match object_type {
-        ObjectType::PageMap => {
-            if ct_len <= 5 * MIB {
-                bucket_ct_len(ct_len)
-            } else if ct_len <= 16 * MIB {
-                Some(ct_len.div_ceil(MIB) * MIB)
-            } else {
-                None
-            }
+    let bucket = match object_type {
+        ObjectType::StagingJournal | ObjectType::DedupMap if ct_len > 5 * MIB => {
+            let max_ct = wire_cap(object_type) - fmt::OBJECT_HEADER_LEN as u64;
+            (ct_len <= max_ct).then(|| ct_len.div_ceil(MIB) * MIB)
         }
         _ => bucket_ct_len(ct_len),
-    }
+    }?;
+    let cap = wire_cap(object_type).min(match object_type {
+        ObjectType::StagingJournal | ObjectType::DedupMap => u64::MAX,
+        _ => EDGE_OBJECT_WIRE_LIMIT,
+    });
+    (bucket + fmt::OBJECT_HEADER_LEN as u64 <= cap).then_some(bucket)
 }
 
 /// Encode one object (§4.3): compress per encoding, build the canonical
@@ -285,12 +290,22 @@ pub fn seal(
 
     // Canonical plaintext: prefix + payload, then zero padding chosen so
     // ct_len (= 16-prefix + payload + pad + 16-tag ... i.e. plaintext+16)
-    // lands exactly on its bucket boundary. PageMap has its own upper table
-    // up to 16 MiB (a map is one object per PageDb entry and must reach 16 MiB;
-    // chunk-class objects never exceed 5 MiB).
+    // lands exactly on its bucket boundary. Local journal and dedup-map
+    // objects can exceed the edge's upload ceiling; uploaded objects cannot.
     let unpadded_ct = fmt::PLAINTEXT_PREFIX_LEN as u64 + encoded_len + fmt::TAG_LEN as u64;
-    let target_ct =
-        bucket_ct_len_for(ctx.object_type, unpadded_ct).ok_or(EnvelopeError::OverCap)?;
+    let target_ct = bucket_ct_len_for(ctx.object_type, unpadded_ct).ok_or_else(|| {
+        if ctx.object_type == ObjectType::Manifest
+            && unpadded_ct > EDGE_OBJECT_WIRE_LIMIT - fmt::OBJECT_HEADER_LEN as u64
+        {
+            EnvelopeError::ManifestExceedsUploadLimit {
+                sealed_size: unpadded_ct.div_ceil(1024 * 1024) * 1024 * 1024
+                    + fmt::OBJECT_HEADER_LEN as u64,
+                limit: EDGE_OBJECT_WIRE_LIMIT,
+            }
+        } else {
+            EnvelopeError::OverCap
+        }
+    })?;
     let pad = (target_ct - unpadded_ct) as usize;
 
     let mut plaintext = Vec::with_capacity(fmt::PLAINTEXT_PREFIX_LEN + payload.len() + pad);
@@ -561,6 +576,66 @@ mod tests {
         assert_ne!(
             object_key(&BMK, &c_chunk).as_ref(),
             object_key(&BMK, &c_manifest).as_ref()
+        );
+    }
+
+    #[test]
+    fn bucket_tables_fit_wire_caps_and_uploaded_edge_limit() {
+        const TYPES: [ObjectType; 10] = [
+            ObjectType::Chunk,
+            ObjectType::Slab,
+            ObjectType::Manifest,
+            ObjectType::HeaderArchive,
+            ObjectType::Token,
+            ObjectType::JournalIntent,
+            ObjectType::TokenHeaderArchive,
+            ObjectType::StagingJournal,
+            ObjectType::DedupMap,
+            ObjectType::PageMap,
+        ];
+        let header = fmt::OBJECT_HEADER_LEN as u64;
+        for object_type in TYPES {
+            // Find the actual last accepted bucket, rather than comparing two
+            // constants that could agree while the table returns a larger value.
+            let mut low = 0;
+            let mut high = wire_cap(object_type) + EDGE_OBJECT_WIRE_LIMIT;
+            while low + 1 < high {
+                let middle = low + (high - low) / 2;
+                if bucket_ct_len_for(object_type, middle).is_some() {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            let last = bucket_ct_len_for(object_type, low).unwrap();
+            assert!(
+                last + header <= wire_cap(object_type),
+                "{object_type:?} wire cap"
+            );
+            if !matches!(
+                object_type,
+                ObjectType::StagingJournal | ObjectType::DedupMap
+            ) {
+                assert!(
+                    last + header <= EDGE_OBJECT_WIRE_LIMIT,
+                    "{object_type:?} edge cap"
+                );
+            }
+            assert_eq!(
+                bucket_ct_len_for(object_type, high),
+                None,
+                "{object_type:?} next bucket"
+            );
+        }
+        for object_type in [ObjectType::StagingJournal, ObjectType::DedupMap] {
+            assert_eq!(
+                bucket_ct_len_for(object_type, 16 * 1024 * 1024),
+                Some(16 * 1024 * 1024)
+            );
+        }
+        assert_eq!(
+            bucket_ct_len_for(ObjectType::PageMap, 5 * 1024 * 1024),
+            Some(5 * 1024 * 1024)
         );
     }
 

@@ -236,3 +236,68 @@ fn staged_barrier_covers_exactly_the_sealed_chunk_set() {
     // authority.
     assert_eq!(st.resume().unwrap(), journal);
 }
+
+#[test]
+fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
+    use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
+    use engram_core::staging::{ChunkRef, Journal, StagedItem};
+    use std::collections::BTreeMap;
+
+    let tmp = tempdir();
+    let bmk = [9; 32];
+    let st = staging(&bmk, &tmp.join("stage"));
+    fs::create_dir_all(&st.dir).unwrap();
+    let references = (0..65_000u64)
+        .map(|index| {
+            let digest = *blake3::hash(&index.to_le_bytes()).as_bytes();
+            ChunkRef {
+                object_type: ObjectType::Slab,
+                object_id: digest[..16].try_into().unwrap(),
+                digest,
+                raw_len: 4096,
+                encoding_id: 1,
+                key_epoch: 0,
+                slice: None,
+                wire_len: Some(4139),
+                wire_b3: Some(*blake3::hash(&digest).as_bytes()),
+                staged_locally: false,
+            }
+        })
+        .collect();
+    let journal = Journal {
+        module_id: "fleet".into(),
+        entries: BTreeMap::from([(
+            "db".into(),
+            vec![StagedItem {
+                path: "large.bin".into(),
+                raw_len: 1_481_794 * 4096,
+                digest: [3; 32],
+                is_db: false,
+                chunks: vec![],
+                closure_only: references,
+            }],
+        )]),
+        complete: true,
+        ..Default::default()
+    };
+    st.write_journal(&journal, &mut seq_ids(), &[]).unwrap();
+    let wire = fs::read(st.dir.join("journal.bin")).unwrap();
+    assert!(wire.len() > 5 * 1024 * 1024 + 43);
+    let object_id: [u8; 16] = fs::read(st.dir.join("journal.id"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let ctx = ObjectContext {
+        account_id: st.account_id,
+        keyset_id: st.keyset_id,
+        object_id,
+        object_type: ObjectType::StagingJournal,
+        key_epoch: st.key_epoch,
+        encoding: Encoding::Zstd,
+    };
+    assert_eq!(
+        open(&bmk, &ctx, &wire).unwrap(),
+        serde_json::to_vec(&journal).unwrap()
+    );
+    assert_eq!(st.resume().unwrap(), journal);
+}
