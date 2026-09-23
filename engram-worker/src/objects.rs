@@ -43,9 +43,11 @@ async fn exact_r2_binding(
     wire_b3: &[u8; 32],
     reservation_digest: &[u8; 32],
 ) -> Result<bool> {
-    Ok(existing_r2_binding(bucket, key, bytes, wire_b3, reservation_digest)
-        .await?
-        .unwrap_or(false))
+    Ok(
+        existing_r2_binding(bucket, key, bytes, wire_b3, reservation_digest)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// `None` when no object is stored under `key`; otherwise whether the stored
@@ -61,16 +63,18 @@ async fn existing_r2_binding(
         return Ok(None);
     };
     let metadata = object.custom_metadata()?;
-    Ok(Some(object.size() == bytes
-        && metadata
-            .get("len")
-            .is_some_and(|value| value == &bytes.to_string())
-        && metadata
-            .get("b3")
-            .is_some_and(|value| value == &hex(wire_b3))
-        && metadata
-            .get("res")
-            .is_some_and(|value| value == &hex(reservation_digest))))
+    Ok(Some(
+        object.size() == bytes
+            && metadata
+                .get("len")
+                .is_some_and(|value| value == &bytes.to_string())
+            && metadata
+                .get("b3")
+                .is_some_and(|value| value == &hex(wire_b3))
+            && metadata
+                .get("res")
+                .is_some_and(|value| value == &hex(reservation_digest)),
+    ))
 }
 
 /// Test-only response header naming whether the edge attempted the R2 write
@@ -324,7 +328,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         }
         response.headers_mut().set(
             HEADER_TEST_R2_PUT,
-            if put_attempted { "attempted" } else { "skipped" },
+            if put_attempted {
+                "attempted"
+            } else {
+                "skipped"
+            },
         )?;
     }
     Ok(response)

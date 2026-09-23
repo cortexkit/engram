@@ -1513,9 +1513,7 @@ fn resent_stored_object_is_answered_without_writing_r2_again(
             Some((&receipt, &claims)),
         )?;
         assert_status(response.status, 200, label)?;
-        Ok(response
-            .header("x-engram-test-r2-put")
-            .map(str::to_string))
+        Ok(response.header("x-engram-test-r2-put").map(str::to_string))
     };
 
     // Control: the first send writes R2. Without this arm, a handler that
