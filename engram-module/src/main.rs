@@ -617,6 +617,29 @@ impl CaptureFailureGateEvaluation {
     }
 }
 
+/// Last-known publication progress, served on the health lane and
+/// `backup.status`. `in_flight` means exactly one thing: a durable
+/// reservation exists for a staged generation that has not published and
+/// that reservation has not lapsed — the state a supervisor cut would
+/// interrupt, and the state a restarted publish resumes from. The batch
+/// counts come from the publish loop's durable transition events (claim
+/// batch persisted, per-batch upload marker recorded) and from the
+/// scheduler/store refresh re-reading those same rows, so a crashed publish
+/// is re-derived after restart instead of frozen at its last event.
+/// `total_batches` is knowable only to the running loop (the declaration is
+/// not in SQLite), so a refresh-derived value leaves it `None` and the
+/// health line renders `?` for the denominator rather than inventing one.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct PublishHealth {
+    in_flight: bool,
+    generation: Option<u64>,
+    claimed_batches: u64,
+    uploaded_batches: u64,
+    total_batches: Option<u64>,
+    /// Unix milliseconds, the same clock the reservation row stores.
+    reservation_expires_at_ms: Option<u64>,
+}
+
 /// Last-known module state served on the health lane. The supervisor's
 /// health probe has a 5s deadline and runs while long operations hold the
 /// store, so the health path must NEVER touch SQLite, the keystore file,
@@ -650,6 +673,11 @@ struct HealthSnapshot {
     /// old instead of mistaking them for current, without the probe
     /// touching the store. `None` before the first refresh.
     computed_at: Option<std::time::Instant>,
+    /// Publish progress. Unlike the counters above this one DOES advance
+    /// during a run: the publish loop folds each durable transition in as
+    /// it happens, which is precisely when the pre-run counters are frozen
+    /// and the operator asking "is a restart safe" has no other answer.
+    publish: PublishHealth,
 }
 
 /// The scheduler stops starting new captures once three staged generations
@@ -678,6 +706,20 @@ fn health_age_short(age_secs: u64) -> String {
         format!("{}h", age_secs / HOUR_SECS)
     } else {
         format!("{}m", age_secs / 60)
+    }
+}
+
+/// Remaining-time rendering with two units — "7h20m", "43m05s", "50s" —
+/// because a reservation countdown is read against a cut decision and one
+/// rounded unit ("7h") hides whether the margin is twenty minutes or fifty.
+fn health_duration_short(secs: u64) -> String {
+    const HOUR_SECS: u64 = 60 * 60;
+    if secs >= HOUR_SECS {
+        format!("{}h{:02}m", secs / HOUR_SECS, (secs % HOUR_SECS) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -981,6 +1023,28 @@ fn generation_closure_status(
             "entryId": entry.entry_id,
             "objects": entry.objects,
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// Machine-readable publish progress — one renderer for the health metrics
+/// and `backup.status`, so the two surfaces cannot drift apart in shape.
+/// Idle is explicit (`state: "idle"`), and every count is null rather than
+/// zero when no publication is in flight: zero would claim a publish that
+/// has uploaded nothing, which is a different fact from no publish at all.
+fn publish_metrics_json(publish: &PublishHealth, now_unix: u64) -> serde_json::Value {
+    json!({
+        "state": if publish.in_flight { "in_flight" } else { "idle" },
+        "generation": publish.generation.filter(|_| publish.in_flight),
+        "claimedBatches": publish.in_flight.then_some(publish.claimed_batches),
+        "uploadedBatches": publish.in_flight.then_some(publish.uploaded_batches),
+        "totalBatches": publish.total_batches.filter(|_| publish.in_flight),
+        "reservationExpiresAtUnixMs": publish
+            .reservation_expires_at_ms
+            .filter(|_| publish.in_flight),
+        "reservationExpiresInSeconds": publish
+            .reservation_expires_at_ms
+            .filter(|_| publish.in_flight)
+            .map(|ms| (ms / 1000).saturating_sub(now_unix)),
     })
 }
 
@@ -1592,6 +1656,47 @@ impl EngramState {
             engram_core::scheduler::PublishStaleness::Behind
                 | engram_core::scheduler::PublishStaleness::StaleLoud
         );
+        // The in-flight segment leads the publish position: an operator
+        // reading this line before a supervisor cut needs "a publish is
+        // running and this is what a restart interrupts" ahead of any
+        // recency verdict. Idle is stated explicitly rather than left
+        // absent, because an absent field and an idle publisher answer
+        // "is a restart safe" as different statements. The key is
+        // `publishing=`, deliberately NOT `publish=`: the staleness verdict
+        // already owns that key on this line, and a duplicated key parses
+        // differently per reader — a last-wins parser would keep
+        // `publish=STALE` and silently drop the IN_FLIGHT this field
+        // exists to carry.
+        let publish_progress_detail = if snap.publish.in_flight {
+            let total = snap
+                .publish
+                .total_batches
+                .map(|total| total.to_string())
+                .unwrap_or_else(|| "?".into());
+            let expires_at = snap
+                .publish
+                .reservation_expires_at_ms
+                .map(|ms| (ms / 1000).to_string())
+                .unwrap_or_else(|| "?".into());
+            let expires_in = snap
+                .publish
+                .reservation_expires_at_ms
+                .map(|ms| health_duration_short((ms / 1000).saturating_sub(now_unix)))
+                .unwrap_or_else(|| "?".into());
+            let generation = snap
+                .publish
+                .generation
+                .map(|generation| generation.to_string())
+                .unwrap_or_else(|| "?".into());
+            format!(
+                " publishing=IN_FLIGHT gen={generation} batches={}/{} uploaded={} reservation_expires_in={expires_in} reservation_expires_at={expires_at}",
+                snap.publish.claimed_batches,
+                total,
+                snap.publish.uploaded_batches,
+            )
+        } else {
+            " publishing=idle".to_string()
+        };
         // Degraded rather than Failing: the module is healthy and the work is
         // stopped or not yet measured, which is the supervisor's "report, do not
         // restart" case. Restarting cannot settle an unknown verdict, and it can
@@ -1656,7 +1761,7 @@ impl EngramState {
         // captures reads publish-first instead of burying the consequential
         // fact behind its backpressure symptom.
         let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}{publish_detail}{halt_detail}{gate_detail}{tick_detail}",
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{halt_detail}{gate_detail}{tick_detail}",
             if snap.enrolled { "yes" } else { "no" },
             snap.staged,
             last_published,
@@ -1685,6 +1790,10 @@ impl EngramState {
             // reached the cloud — never-published is absence, not a huge age.
             "lastPublishUnix": snap.last_publish_unix,
             "publishAgeSeconds": publish_age_secs,
+            // Publish progress in machine-readable form, mirroring the
+            // publishing=IN_FLIGHT / publishing=idle segment of the detail
+            // line, under the same key the line uses.
+            "publishing": publish_metrics_json(&snap.publish, now_unix),
             "publishStaleness": match publish_state {
                 engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
                 engram_core::scheduler::PublishStaleness::Fresh => "fresh",
@@ -1716,6 +1825,140 @@ impl EngramState {
         (status, detail, metrics)
     }
 
+    /// Fold one durable publish transition into the health snapshot. This
+    /// is the publish loop's only window into the health lane: it runs on
+    /// the publish thread after the corresponding store write, so the probe
+    /// path still performs no I/O and the numbers it reports can never run
+    /// ahead of the durable rows a reader might cross-check.
+    fn record_publish_progress(&self, event: cloud::PublishProgress) {
+        use cloud::PublishProgress as P;
+        let Ok(mut snap) = self.health_cache.write() else {
+            return;
+        };
+        match event {
+            // A fresh reservation (initial, replayed, or rotated) restarts
+            // the batch counters; the loop re-emits every already-durable
+            // batch as it walks, so the prefix counts rebuild immediately.
+            P::Reserved {
+                generation,
+                expires_at_ms,
+                total_batches,
+            } => {
+                snap.publish = PublishHealth {
+                    in_flight: true,
+                    generation: Some(generation),
+                    claimed_batches: 0,
+                    uploaded_batches: 0,
+                    total_batches: Some(total_batches),
+                    reservation_expires_at_ms: Some(expires_at_ms),
+                };
+            }
+            // Events from a superseded publication (an older generation
+            // resumed late) must not scribble over the current one.
+            P::Claimed {
+                generation,
+                claimed,
+            } if snap.publish.generation == Some(generation) => {
+                snap.publish.claimed_batches = claimed;
+            }
+            P::Uploaded {
+                generation,
+                uploaded,
+            } if snap.publish.generation == Some(generation) => {
+                snap.publish.uploaded_batches = uploaded;
+            }
+            _ => {}
+        }
+    }
+
+    /// Read the durable publication progress: the live reservation and its
+    /// claim-batch tallies. Runs on the status op and the snapshot refresh —
+    /// both allowed store I/O — never on the health probe path.
+    ///
+    /// The derivation starts from the RESERVATIONS, not from the newest
+    /// staged generation: with several generations staged, the one holding
+    /// the live reservation is whichever a publish is (or was last) working
+    /// on — a resumed or drained older generation, not necessarily the
+    /// newest. Answering idle because the newest staged row has no
+    /// reservation while an older one's reservation is live would be a false
+    /// all-clear on exactly the restart-safety question this field answers.
+    ///
+    /// A reservation whose expiry has passed reports as idle: it cannot be
+    /// replayed (the publish path rotates or recaptures it), so calling it
+    /// IN_FLIGHT would pin the health line on a publish that is not running
+    /// and cannot resume. This expiry check, not a timer, is what bounds a
+    /// stale IN_FLIGHT after a crash.
+    ///
+    /// Several live reservations on DIFFERENT generations can coexist only
+    /// when an abandoned publish's generation escaped the post-publish
+    /// sweep (runs are RunGuard-serialized, and a successful publish sweeps
+    /// the other staged rows). The one with claim batches — and among
+    /// those the most progressed — is the one uploads ran under, so it is
+    /// the honest answer to "what would a restart interrupt".
+    fn durable_publish_progress(&self) -> Result<Option<PublishHealth>, String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let staged = store
+            .list_unpublished_generations()
+            .map_err(|error| format!("reading staged generations: {error}"))?;
+        let mut best: Option<PublishHealth> = None;
+        for generation in staged {
+            // The reservation lives under the CURRENT attempt's publication
+            // id, which rotation moves away from the generation row's
+            // original id.
+            let pub_id = match store
+                .publication_attempt(generation.device_seq)
+                .map_err(|error| format!("reading publication attempt: {error}"))?
+            {
+                Some(attempt) => attempt.pub_id,
+                None => generation.pub_id,
+            };
+            let Some(reservation) = store
+                .publication_reservation(pub_id)
+                .map_err(|error| format!("reading publication reservation: {error}"))?
+            else {
+                continue;
+            };
+            if reservation.expires_at <= now_ms {
+                continue;
+            }
+            let claimed = store
+                .publication_claim_batches(pub_id)
+                .map_err(|error| format!("reading claim batches: {error}"))?
+                .len() as u64;
+            let uploaded = store
+                .publication_uploaded_claim_batches(pub_id)
+                .map_err(|error| format!("reading uploaded claim batches: {error}"))?
+                .len() as u64;
+            let candidate = PublishHealth {
+                in_flight: true,
+                generation: Some(generation.device_seq),
+                claimed_batches: claimed,
+                uploaded_batches: uploaded,
+                total_batches: None,
+                reservation_expires_at_ms: Some(reservation.expires_at),
+            };
+            let better = match &best {
+                None => true,
+                Some(current) => {
+                    (
+                        candidate.claimed_batches,
+                        candidate.reservation_expires_at_ms,
+                    ) > (current.claimed_batches, current.reservation_expires_at_ms)
+                }
+            };
+            if better {
+                best = Some(candidate);
+            }
+        }
+        Ok(best)
+    }
+
     /// Recompute the health snapshot from real state. Runs at startup,
     /// after every run completes, and on every scheduler tick — never on
     /// the health probe path.
@@ -1725,6 +1968,11 @@ impl EngramState {
     /// starting runs stops refreshing entirely. That is precisely the
     /// backpressure state, where the gauge would otherwise freeze at the
     /// moment the stall began and report it forever as current.
+    ///
+    /// The publish field is re-derived from the durable reservation and
+    /// claim-batch rows here, which is also what reports a publish resumed
+    /// (or orphaned) across a process restart: the rows survive, so the
+    /// derivation does.
     fn refresh_health_cache(&self) {
         let enrolled = self.enrollment().is_some();
         // A store that cannot be read must not become a snapshot that reads
@@ -1759,6 +2007,35 @@ impl EngramState {
                 (stats, failures)
             }
         };
+        // Publish progress from the durable rows, so a publish orphaned by
+        // a crash or panic is re-derived rather than frozen at its last
+        // event (and one that completed or was abandoned reads idle). A read
+        // failure keeps the PREVIOUS publish field for the same reason the
+        // whole refresh keeps the previous snapshot on failure: a fabricated
+        // idle would be indistinguishable from a true one.
+        let publish = match self.durable_publish_progress() {
+            Ok(Some(mut progress)) => {
+                // Only the running loop knows the declaration's batch count;
+                // carry it across refreshes while the same generation is
+                // still the one in flight.
+                if let Ok(previous) = self.health_cache.read() {
+                    if previous.publish.in_flight
+                        && previous.publish.generation == progress.generation
+                    {
+                        progress.total_batches = previous.publish.total_batches;
+                    }
+                }
+                progress
+            }
+            Ok(None) => PublishHealth::default(),
+            Err(error) => {
+                eprintln!("engram: health refresh kept prior publish progress: {error}");
+                self.health_cache
+                    .read()
+                    .map(|previous| previous.publish)
+                    .unwrap_or_default()
+            }
+        };
         let snapshot = HealthSnapshot {
             enrolled,
             staged: stats.staged,
@@ -1773,6 +2050,7 @@ impl EngramState {
             capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
             capture_failure_count,
             computed_at: Some(std::time::Instant::now()),
+            publish,
         };
         if let Ok(mut guard) = self.health_cache.write() {
             *guard = snapshot;
@@ -1960,6 +2238,30 @@ impl EngramState {
                 engram_core::scheduler::PublishStaleness::Behind => "behind".to_string(),
                 engram_core::scheduler::PublishStaleness::StaleLoud => publish_stale_loud_label(),
             }
+        };
+
+        // Publish progress, from the same durable rows the health snapshot
+        // refresh re-derives: status may read the store, and the answer must
+        // agree with the health line an operator just read. The total batch
+        // count exists only in the live snapshot (the declaration is not in
+        // SQLite), so it overlays when the snapshot tracks the same
+        // generation and stays null otherwise.
+        let publish_status = match self.durable_publish_progress() {
+            Ok(mut progress) => {
+                if let Some(progress) = progress.as_mut().filter(|p| p.in_flight) {
+                    if let Ok(snap) = self.health_cache.read() {
+                        if snap.publish.in_flight && snap.publish.generation == progress.generation
+                        {
+                            progress.total_batches = snap.publish.total_batches;
+                        }
+                    }
+                }
+                publish_metrics_json(&progress.unwrap_or_default(), now_unix)
+            }
+            Err(error) => json!({
+                "state": "unknown",
+                "error": error,
+            }),
         };
 
         // Fleet view + excluded entries from live discovery (the same
@@ -2434,6 +2736,7 @@ impl EngramState {
             "staleness": staleness,
             "lastPublishUnix": last_publish_unix,
             "publishAgeSeconds": publish_age_secs,
+            "publishing": publish_status,
             "publishStaleness": publish_staleness,
             "captureRefusal": capture_refusal,
             "pageDbFragmentation": page_db_fragmentation,
@@ -8942,6 +9245,9 @@ impl EngramState {
                     test_lapse_stored_reservation: lapse_stored_reservation,
                     test_stop_after_first_upload: cfg!(debug_assertions)
                         && params["testStopAfterFirstUpload"].as_bool() == Some(true),
+                    // The health lane learns the publish's durable progress
+                    // from the loop itself; the probe never reads the store.
+                    progress: Some(&|event| self.record_publish_progress(event)),
                 },
             );
             let recovery = result
@@ -12541,6 +12847,19 @@ mod tests {
             HealthStatus::Degraded,
             "five days without anything reaching the cloud is not ok: {detail}"
         );
+        // The in-flight/idle field uses its OWN key, exactly once, so a
+        // last-wins key=value parser cannot drop either verdict: the
+        // staleness token keeps `publish=`, the publisher state is
+        // `publishing=`, and both are present here.
+        assert_eq!(
+            detail.matches("publishing=").count(),
+            1,
+            "the line carries exactly one publishing= key: {detail}"
+        );
+        assert!(
+            detail.contains("publishing=idle"),
+            "the idle publisher is stated beside the staleness verdict: {detail}"
+        );
         let publish_pos = detail
             .find("publish=STALE")
             .unwrap_or_else(|| panic!("the line must lead with the publish verdict, got {detail}"));
@@ -12777,6 +13096,664 @@ mod tests {
             age_ms >= 25,
             "an unreadable store must not restamp the snapshot; age reset to {age_ms}ms"
         );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn test_now_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// A staged unpublished generation whose publish was interrupted: the
+    /// attempt row names the CURRENT publication id (rotations move it off
+    /// the generation row's original), the reservation is still live, and
+    /// `claimed` claim-batch rows exist of which `uploaded` carry the
+    /// migration-38 upload marker.
+    fn interrupted_publish_fixture(
+        state: &EngramState,
+        expires_at_ms: u64,
+        claimed: u64,
+        uploaded: u64,
+    ) -> (u64, [u8; 16]) {
+        let store = state.store.as_ref().unwrap();
+        let generation = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x71; 16],
+                [0x72; 32],
+                [0x73; 16],
+                0,
+                engram_store::ChunkPolicy::ContentDefined,
+                1,
+                4096,
+            )
+            .unwrap();
+        let pub_id = [0x74; 16];
+        store
+            .put_publication_attempt(&engram_store::PublicationAttemptRow {
+                generation_seq: generation,
+                pub_id,
+                attempt: 1,
+            })
+            .unwrap();
+        store
+            .put_publication_reservation(&engram_store::PublicationReservationRow {
+                pub_id,
+                bytes: 4096,
+                expires_at: expires_at_ms,
+            })
+            .unwrap();
+        for batch_seq in 0..claimed {
+            store
+                .put_publication_claim_batch(&engram_store::PublicationClaimBatchRow {
+                    pub_id,
+                    batch_seq,
+                    claims_json: b"[]".to_vec(),
+                    reply_json: b"null".to_vec(),
+                })
+                .unwrap();
+        }
+        for batch_seq in 0..uploaded {
+            store
+                .mark_publication_claim_batch_uploaded(pub_id, batch_seq, 1)
+                .unwrap();
+        }
+        (generation, pub_id)
+    }
+
+    /// The 05:28Z incident shape: a publish interrupted mid-upload leaves a
+    /// durable reservation and its claim batches behind, and the health
+    /// refresh (startup, post-run, scheduler tick — all off the probe path)
+    /// re-derives IN_FLIGHT from those rows. Counts are asserted against the
+    /// store, not against the rendering alone. The total batch count is not
+    /// in SQLite (the declaration lives in the sealed journal), so the
+    /// denominator must render as `?` rather than a fabricated number.
+    #[test]
+    fn health_line_reports_an_interrupted_publish_from_the_durable_rows() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({ "localOnly": true })).unwrap();
+        let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
+        let (generation, pub_id) = interrupted_publish_fixture(&state, expires_at, 2, 1);
+
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            detail.contains(&format!(
+                "publishing=IN_FLIGHT gen={generation} batches=2/? uploaded=1"
+            )),
+            "the health line must carry the in-flight publish and its counts: {detail}"
+        );
+        assert!(
+            detail.contains("reservation_expires_in=11h")
+                || detail.contains("reservation_expires_in=12h"),
+            "the reservation countdown must be readable: {detail}"
+        );
+        let expires_in = metrics["publishing"]["reservationExpiresInSeconds"]
+            .as_u64()
+            .expect("countdown reported");
+        assert!(
+            (43_000..=43_200).contains(&expires_in),
+            "a fresh 12h reservation counts down from 12h, not less: {expires_in}"
+        );
+        assert!(
+            detail.contains(&format!("reservation_expires_at={}", expires_at / 1000)),
+            "the absolute expiry must be on the line: {detail}"
+        );
+        // Cross-check the report against the durable rows themselves.
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.publication_claim_batches(pub_id).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .publication_uploaded_claim_batches(pub_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(metrics["publishing"]["state"], json!("in_flight"));
+        assert_eq!(metrics["publishing"]["generation"], json!(generation));
+        assert_eq!(metrics["publishing"]["claimedBatches"], json!(2));
+        assert_eq!(metrics["publishing"]["uploadedBatches"], json!(1));
+        assert_eq!(
+            metrics["publishing"]["totalBatches"],
+            serde_json::Value::Null,
+            "a refresh-derived report has no batch denominator: {metrics}"
+        );
+        assert_eq!(
+            metrics["publishing"]["reservationExpiresAtUnixMs"],
+            json!(expires_at)
+        );
+        assert_eq!(
+            detail.matches("publishing=").count(),
+            1,
+            "the line carries exactly one publishing= key: {detail}"
+        );
+
+        // backup.status derives from the same rows and must agree.
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["publishing"]["state"],
+            json!("in_flight"),
+            "{status}"
+        );
+        assert_eq!(status["publishing"]["generation"], json!(generation));
+        assert_eq!(status["publishing"]["claimedBatches"], json!(2));
+        assert_eq!(status["publishing"]["uploadedBatches"], json!(1));
+        assert_eq!(
+            status["publishing"]["reservationExpiresAtUnixMs"],
+            json!(expires_at)
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// With two generations staged, the live reservation belongs to
+    /// whichever generation a publish is working on — a resumed or drained
+    /// older one — not necessarily the newest. Deriving from the newest
+    /// staged row would report idle while the older generation's uploads
+    /// are running: the false all-clear this field exists to prevent.
+    /// Non-vacuous: selecting the newest staged generation instead of the
+    /// reservation holder leaves the newest without a reservation and the
+    /// gen=1 assertions fail by name.
+    #[test]
+    fn in_flight_follows_the_live_reservation_not_the_newest_staged_generation() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({ "localOnly": true })).unwrap();
+        let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
+        // Generation 1: interrupted mid-publish, reservation live.
+        let (older, _pub_id) = interrupted_publish_fixture(&state, expires_at, 1, 0);
+        // Generation 2: staged later, never attempted, no reservation.
+        let store = state.store.as_ref().unwrap();
+        let newer = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x81; 16],
+                [0x82; 32],
+                [0x83; 16],
+                0,
+                engram_store::ChunkPolicy::ContentDefined,
+                1,
+                4096,
+            )
+            .unwrap();
+        assert!(newer > older, "the fixture stages the generations in order");
+
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            detail.contains(&format!("publishing=IN_FLIGHT gen={older} ")),
+            "IN_FLIGHT must name the generation holding the live reservation: {detail}"
+        );
+        assert!(
+            !detail.contains(&format!("gen={newer}")),
+            "the newest staged generation holds no reservation: {detail}"
+        );
+        assert_eq!(metrics["publishing"]["generation"], json!(older));
+        assert_eq!(metrics["publishing"]["claimedBatches"], json!(1));
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["publishing"]["state"],
+            json!("in_flight"),
+            "{status}"
+        );
+        assert_eq!(
+            status["publishing"]["generation"],
+            json!(older),
+            "status must follow the reservation holder too: {status}"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// `publishing=idle` is a statement, not an absence: an operator deciding
+    /// whether a restart is safe must not have to distinguish "no publish
+    /// running" from "this module does not report publish state". The
+    /// publish's success path marks the generation published and clears the
+    /// reservation with the claim batches, so the next refresh derives idle.
+    /// Non-vacuous: omitting the idle rendering fails the contains
+    /// assertion by name.
+    #[test]
+    fn publish_idle_is_stated_explicitly_after_a_publish_completes() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({ "localOnly": true })).unwrap();
+        let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
+        let (generation, pub_id) = interrupted_publish_fixture(&state, expires_at, 2, 1);
+        state.refresh_health_cache();
+        let (_, detail, _) = state.health_report();
+        assert!(
+            detail.contains("publishing=IN_FLIGHT"),
+            "precondition: the interrupted publish must read in flight first: {detail}"
+        );
+
+        // publish_generation's success path: published marker, claim batches
+        // and reservation cleared, attempt row consumed.
+        let store = state.store.as_ref().unwrap();
+        store
+            .complete_publication(generation, 4096, 2, 1, [9; 16])
+            .unwrap();
+        store.clear_publication_claim_batches(pub_id).unwrap();
+        store.clear_publication_attempt(generation).unwrap();
+        state.refresh_health_cache();
+
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            detail.contains("publishing=idle"),
+            "idle must be stated in as many words: {detail}"
+        );
+        assert!(
+            !detail.contains("IN_FLIGHT"),
+            "a completed publish must not linger as in flight: {detail}"
+        );
+        assert_eq!(metrics["publishing"]["state"], json!("idle"));
+        assert_eq!(
+            metrics["publishing"]["claimedBatches"],
+            serde_json::Value::Null,
+            "idle carries no counts — null, not zero: {metrics}"
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(status["publishing"]["state"], json!("idle"), "{status}");
+        assert_eq!(
+            status["publishing"]["reservationExpiresAtUnixMs"],
+            serde_json::Value::Null
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A reservation past its expiry cannot be replayed — the publish path
+    /// rotates or recaptures it — so the health line must not keep claiming
+    /// IN_FLIGHT for it. This expiry check is the bound on a stale IN_FLIGHT
+    /// after a crash: no timer, just the durable expiry read at every
+    /// refresh.
+    #[test]
+    fn a_lapsed_reservation_does_not_read_as_an_in_flight_publish() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({ "localOnly": true })).unwrap();
+        interrupted_publish_fixture(&state, 1, 2, 1);
+        state.refresh_health_cache();
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            detail.contains("publishing=idle"),
+            "a lapsed reservation is not a running publish: {detail}"
+        );
+        assert!(
+            !detail.contains("IN_FLIGHT"),
+            "a stale IN_FLIGHT is the failure this bounds: {detail}"
+        );
+        assert_eq!(metrics["publishing"]["state"], json!("idle"));
+        let status = state.status(&json!({}));
+        assert_eq!(status["publishing"]["state"], json!("idle"), "{status}");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Read one HTTP request head and body from a mock-server connection.
+    fn mock_read_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+        use std::io::Read;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let mut request = Vec::new();
+        let head_end = loop {
+            let mut chunk = [0u8; 8192];
+            let received = stream.read(&mut chunk).unwrap();
+            assert!(received > 0, "the module must send a request");
+            request.extend_from_slice(&chunk[..received]);
+            if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                break end;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next().unwrap_or_default().split(' ');
+        let method = request_line.next().unwrap_or_default().to_string();
+        let path = request_line.next().unwrap_or_default().to_string();
+        let content_length = lines
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        let mut body = request[head_end + 4..].to_vec();
+        while body.len() < content_length {
+            let mut chunk = [0u8; 8192];
+            let received = stream.read(&mut chunk).unwrap();
+            assert!(received > 0, "request body truncated");
+            body.extend_from_slice(&chunk[..received]);
+        }
+        body.truncate(content_length);
+        (method, path, body)
+    }
+
+    fn mock_respond(stream: &mut std::net::TcpStream, content_type: &str, body: &[u8]) {
+        use std::io::Write;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+    }
+
+    /// Just enough of the v2 worker protocol to run `cloud::publish`
+    /// in-process: Reserve, ClaimBatch (the second batch parks until the
+    /// test releases it, which is what holds the publish mid-flight while
+    /// the health lane is read), object PUT/GET, the head-CAS trio, and the
+    /// /state readback. Receipts are built from the actual request bytes
+    /// with the same digest functions the module verifies against.
+    fn mock_publish_server(release_second_batch: std::sync::mpsc::Receiver<()>) -> String {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use engram_core::client_ops::{
+                ClaimClassification, ClaimReceipt, PublishEnvelope, PublishRequest,
+                PublishRouteReply, ReceiptDomain, ReservationToken,
+            };
+            let mut objects: std::collections::BTreeMap<[u8; 16], Vec<u8>> = Default::default();
+            let mut reservation: Option<ReservationToken> = None;
+            let mut committed: Option<([u8; 16], [u8; 32])> = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            listener.set_nonblocking(true).unwrap();
+            while std::time::Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (method, path, body) = mock_read_request(&mut stream);
+                if method == "PUT" && path.starts_with("/o/") {
+                    let decoded = cloud::hex_decode_public(&path[3..]).unwrap();
+                    let object_id: [u8; 16] = decoded.as_slice().try_into().unwrap();
+                    objects.insert(object_id, body);
+                    mock_respond(&mut stream, "application/json", b"{}");
+                    continue;
+                }
+                if method == "GET" && path.starts_with("/o/") {
+                    let decoded = cloud::hex_decode_public(&path[3..]).unwrap();
+                    let object_id: [u8; 16] = decoded.as_slice().try_into().unwrap();
+                    let wire = objects
+                        .get(&object_id)
+                        .cloned()
+                        .expect("object was PUT before its readback");
+                    mock_respond(&mut stream, "application/octet-stream", &wire);
+                    continue;
+                }
+                if method == "GET" && path.ends_with("/state") {
+                    let (manifest_id, head_hash) = committed.expect("commit precedes /state");
+                    let state_body = serde_json::to_vec(&json!({
+                        "calling_device_head": {
+                            "manifest_id": hex16(&manifest_id),
+                            "head_hash": hex32(&head_hash),
+                        }
+                    }))
+                    .unwrap();
+                    mock_respond(&mut stream, "application/json", &state_body);
+                    return;
+                }
+                assert!(
+                    method == "POST" && path.ends_with("/publish"),
+                    "unexpected request {method} {path}"
+                );
+                let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
+                let account_id: [u8; 16] = cloud::hex_decode_public(&path[3..35])
+                    .unwrap()
+                    .as_slice()
+                    .try_into()
+                    .unwrap();
+                let reply = match envelope.request {
+                    PublishRequest::Reserve {
+                        pub_id, expires_at, ..
+                    } => {
+                        let token = ReservationToken {
+                            account_id,
+                            account_generation: 1,
+                            pub_id,
+                            expires_at,
+                            mac: [7; 32],
+                        };
+                        reservation = Some(token.clone());
+                        PublishRouteReply::Reserved {
+                            reservation_token: token,
+                        }
+                    }
+                    PublishRequest::ClaimBatch {
+                        batch_seq, claims, ..
+                    } => {
+                        let token = reservation.clone().expect("reserve precedes claim");
+                        if batch_seq == 1 {
+                            // Park the publish here until the test has read
+                            // the health lane; the timeout keeps a failed
+                            // test from hanging the suite forever.
+                            let _ = release_second_batch
+                                .recv_timeout(std::time::Duration::from_secs(120));
+                        }
+                        PublishRouteReply::Claimed {
+                            classifications: claims
+                                .iter()
+                                .map(|claim| ClaimClassification {
+                                    object_id: claim.object_id,
+                                    upload: true,
+                                })
+                                .collect(),
+                            claim_receipt: ClaimReceipt {
+                                domain: ReceiptDomain::Publish,
+                                account_id: token.account_id,
+                                account_generation: token.account_generation,
+                                reservation_token_digest: token.digest(),
+                                batch_seq,
+                                claims_b3: engram_core::client_ops::publish_claims_digest(&claims),
+                                expires_at: token.expires_at,
+                                mac: [7; 32],
+                            },
+                        }
+                    }
+                    PublishRequest::HeadCasBegin { .. } => PublishRouteReply::HeadCasBegun,
+                    PublishRequest::HeadCasPage {
+                        cursor, records, ..
+                    } => PublishRouteReply::HeadCasPageReady {
+                        next_cursor: cursor + records.len() as u64,
+                    },
+                    PublishRequest::HeadCasCommit {
+                        manifest_id,
+                        head_hash,
+                        ..
+                    } => {
+                        committed = Some((manifest_id, head_hash));
+                        PublishRouteReply::HeadCasCommitted
+                    }
+                    other => panic!("unexpected publish request: {other:?}"),
+                };
+                mock_respond(
+                    &mut stream,
+                    "application/json",
+                    &serde_json::to_vec(&reply).unwrap(),
+                );
+            }
+        });
+        url
+    }
+
+    /// The live path: a running publish folds each durable transition into
+    /// the health snapshot as it happens, so the probe lane reports real
+    /// progress mid-upload while performing no store reads of its own. A
+    /// scripted v2 server parks the second claim batch; while the publish
+    /// is parked, the health line and backup.status must agree with the
+    /// durable rows. Non-vacuous: dropping the Uploaded event at the batch
+    /// marker leaves the snapshot at 0 and the uploaded assertions fail.
+    #[test]
+    fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({ "localOnly": true })).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let pub_id = [0x5E; 16];
+        let manifest_id = [0xAA; 16];
+        let generation = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                pub_id,
+                [0x72; 32],
+                manifest_id,
+                0,
+                engram_store::ChunkPolicy::ContentDefined,
+                1,
+                4096,
+            )
+            .unwrap();
+
+        // 256 closure claims + the manifest = two claim batches at the
+        // 256-claim page cap, so the upload marker for batch 0 exists while
+        // batch 1 is still unclaimed.
+        let staging_dir = path.join("mock-staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let mut closure = Vec::new();
+        for index in 0..256u128 {
+            let object_id = (index + 1).to_be_bytes();
+            let wire = format!("object-{index}").into_bytes();
+            closure.push(engram_core::client_ops::PublishClaim {
+                object_id,
+                object_type: engram_core::envelope::ObjectType::Slab as u8,
+                wire_len: wire.len() as u64,
+                wire_b3: *blake3::hash(&wire).as_bytes(),
+            });
+            std::fs::write(staging_dir.join(hex16(&object_id)), wire).unwrap();
+        }
+        std::fs::write(staging_dir.join(hex16(&manifest_id)), b"mock manifest").unwrap();
+        let declaration = engram_core::client_ops::PublicationDeclaration {
+            entries: vec![engram_core::client_ops::PublicationEntry {
+                entry_pseudonym: [0xEE; 16],
+                disposition: engram_core::client_ops::PublicationDisposition::Captured,
+                object_count: 256,
+            }],
+            support: closure
+                .iter()
+                .map(|claim| engram_core::client_ops::PublicationSupport {
+                    entry_pseudonym: [0xEE; 16],
+                    object_id: claim.object_id,
+                })
+                .collect(),
+            closure,
+        };
+        declaration.validate().unwrap();
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let url = mock_publish_server(release_rx);
+        let target = cloud::CloudTarget::new(url, "mock-jwt".to_string(), None);
+        let sink = |event| state.record_publish_progress(event);
+        let sink = &sink;
+        std::thread::scope(|scope| {
+            let publish = scope.spawn(move || {
+                cloud::publish_blocking(
+                    &target,
+                    cloud::PublishArgs {
+                        account_id: [0xA0; 16],
+                        journal_cursor: (0, [0; 16]),
+                        commit_hash: [0xC0; 32],
+                        control_head: [0xC1; 32],
+                        device_seed: [0xD0; 32],
+                        device_pseudonym: [0xE0; 16],
+                        pub_id,
+                        rank: generation,
+                        declaration,
+                        store,
+                        staging_dir,
+                        expected_head: None,
+                        new_head: cloud::WireRefOwned {
+                            object_id: manifest_id,
+                        },
+                        test_expire_after_reserve: false,
+                        test_lapse_stored_reservation: false,
+                        test_stop_after_first_upload: false,
+                        progress: Some(sink),
+                    },
+                )
+            });
+
+            // Batch 0 confirms (durable marker, snapshot event) and the
+            // publish parks on the batch-1 claim. Poll the probe view until
+            // the marker event lands, with a deadline so a broken loop
+            // fails instead of hanging.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let (_, _, metrics) = state.health_report();
+                if metrics["publishing"]["uploadedBatches"] == json!(1) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the publish did not reach the batch-1 hold: {metrics}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let (_, detail, metrics) = state.health_report();
+            assert!(
+                detail.contains(&format!(
+                    "publishing=IN_FLIGHT gen={generation} batches=1/2 uploaded=1"
+                )),
+                "the probe reads live publish progress: {detail}"
+            );
+            assert!(
+                detail.contains("reservation_expires_in=11h")
+                    || detail.contains("reservation_expires_in=12h"),
+                "the reservation countdown must be readable: {detail}"
+            );
+            assert_eq!(metrics["publishing"]["state"], json!("in_flight"));
+            assert_eq!(metrics["publishing"]["claimedBatches"], json!(1));
+            assert_eq!(metrics["publishing"]["uploadedBatches"], json!(1));
+            assert_eq!(metrics["publishing"]["totalBatches"], json!(2));
+            // The live report must equal the durable rows, not merely look
+            // plausible.
+            assert_eq!(store.publication_claim_batches(pub_id).unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .publication_uploaded_claim_batches(pub_id)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let reservation = store
+                .publication_reservation(pub_id)
+                .unwrap()
+                .expect("the reservation row exists");
+            assert_eq!(
+                metrics["publishing"]["reservationExpiresAtUnixMs"],
+                json!(reservation.expires_at)
+            );
+
+            let status = state.status(&json!({}));
+            assert_eq!(
+                status["publishing"]["state"],
+                json!("in_flight"),
+                "{status}"
+            );
+            assert_eq!(status["publishing"]["claimedBatches"], json!(1));
+            assert_eq!(status["publishing"]["uploadedBatches"], json!(1));
+            assert_eq!(
+                status["publishing"]["totalBatches"],
+                json!(2),
+                "status overlays the live snapshot's batch total: {status}"
+            );
+            assert_eq!(
+                status["publishing"]["reservationExpiresAtUnixMs"],
+                json!(reservation.expires_at)
+            );
+
+            release_tx.send(()).unwrap();
+            let (response, _) = publish.join().unwrap().unwrap();
+            assert_eq!(
+                response["ok"],
+                json!("head_cas_committed"),
+                "the released publish completes against the mock: {response}"
+            );
+        });
+
+        drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
 

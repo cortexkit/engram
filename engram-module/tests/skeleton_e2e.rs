@@ -1235,6 +1235,14 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
         if body.contains("oldestOpMethod") && body.contains("backup.publish") {
             saw_in_flight_metric = true;
         }
+        // The wedged publish never reached its reserve call (the mock parks
+        // the first HTTP request), so no reservation exists and the publish
+        // field must say idle in as many words — an absent field and an idle
+        // publisher answer "is a restart safe" as different statements.
+        assert!(
+            body.contains("publishing=idle"),
+            "probe {i} must state the publisher is idle: {body}"
+        );
     }
     assert!(
         saw_in_flight_metric,
