@@ -18,6 +18,28 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
 
+/// Every test here runs a real Worker, a real engram module and an in-process
+/// subc daemon, and drives uploads through them. Run in parallel on one
+/// machine they contend badly enough that a later Worker misses its 240 s
+/// startup deadline: measured on 2026-09-23, the seven tests in parallel took
+/// 1,175 s with two startup failures, and the same seven in series took 385 s
+/// and all passed. Holding this lock for each whole test body makes the suite
+/// run in series under any runner, including CI's default parallel threads.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// For the synchronous tests, taken before they build their own runtime.
+/// An async lock rather than std's, because the async tests below must hold
+/// it across awaits. It also does not poison, so a test that panicked while
+/// holding it cannot fail the rest.
+fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.blocking_lock()
+}
+
+/// For the `#[tokio::test]` tests, which already run inside a runtime.
+async fn serial_async() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
 use support::{
     control_rpc, open_engram_route_with_storage, route_request_with, CLOUD_WORK_TIMEOUT, MODULE_ID,
 };
@@ -99,6 +121,7 @@ fn fixed_hex<const N: usize>(value: &str) -> [u8; N] {
 
 #[test]
 fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
+    let _serial = serial();
     let Some(wrangler) = required_runtime() else {
         return;
     };
@@ -634,6 +657,7 @@ async fn assert_cloud_restore_of_many_object_fixture(
 /// satisfied by a module that merely reports fewer uploads.
 #[test]
 fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
+    let _serial = serial();
     let Some(wrangler) = required_runtime() else {
         return;
     };
@@ -772,6 +796,7 @@ fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
 /// the object loop.
 #[test]
 fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
+    let _serial = serial();
     let Some(wrangler) = required_runtime() else {
         return;
     };
@@ -953,6 +978,7 @@ impl PurgedAccountWorker {
 /// deleting the only copy of a device key on a network blip is unrecoverable.
 #[tokio::test]
 async fn purge_reconciles_an_already_absent_account_and_unenroll_then_succeeds() {
+    let _serial = serial_async().await;
     let worker = PurgedAccountWorker::start();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
     let enrolled = rpc(
@@ -1245,6 +1271,7 @@ impl VersionOneWorker {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
+    let _serial = serial_async().await;
     let worker = VersionOneWorker::start();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
     let enrolled = rpc(
@@ -1299,6 +1326,7 @@ async fn rb2_preflight_refuses_version_one_before_cloud_mutation() {
 /// preflight and fails, if at all, on something later than the version.
 #[tokio::test]
 async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
+    let _serial = serial_async().await;
     let worker = VersionOneWorker::start();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
     let enrolled = rpc(
@@ -1349,6 +1377,7 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
 /// are different statements about restart safety.
 #[test]
 fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
+    let _serial = serial();
     let Some(wrangler) = required_runtime() else {
         return;
     };
