@@ -229,20 +229,14 @@ fn main() {
         serde_json::to_string_pretty(&state).expect("state serializes")
     );
     println!("our device : {}", hex(&pseudonym));
-    println!("heads      :");
     let device_key = hex(&pseudonym);
-    let observed = state["heads"][&device_key]["commitHash"]
-        .as_str()
-        .map(str::to_string);
-    let head_manifest_id = state["heads"][&device_key]["objectId"]
-        .as_str()
-        .map(str::to_string);
-    if let Some(map) = state["heads"].as_object() {
-        for (p, head) in map {
-            let mine = if *p == device_key { " <- ours" } else { "" };
-            println!("  {p}{mine}\n     {head}");
-        }
-    }
+    // The v2 `/state` reports only the calling device's head, under
+    // `calling_device_head` with snake_case fields. The v1 per-device `heads`
+    // map no longer exists, so reading it reported every head as missing.
+    let head = &state["calling_device_head"];
+    let observed = head["head_hash"].as_str().map(str::to_string);
+    let head_manifest_id = head["manifest_id"].as_str().map(str::to_string);
+    println!("our head   : {head}");
 
     let local_generations = match published_manifest_ids(&dir) {
         Ok(generations) => Some(generations),
