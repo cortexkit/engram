@@ -10,9 +10,12 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use engram_worker_harness::{
-    hex, runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness,
+    hex,
+    proxy::{ProxiedRequest, RecordingProxy},
+    runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 use subc_protocol::FrameType;
 
 use support::{open_engram_route_with_storage, route_request_with, CLOUD_WORK_TIMEOUT};
@@ -440,6 +443,447 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         expected_db
     );
     drop(db);
+    });
+}
+
+/// Object ids as the module sends them: lowercase hex. A `[u8; 16]` serialises
+/// as a JSON array of numbers; accept a hex string too so a wire change to
+/// either spelling does not silently empty every set below.
+fn object_id_hex(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.to_ascii_lowercase(),
+        Value::Array(bytes) => {
+            let bytes: Vec<u8> = bytes
+                .iter()
+                .map(|byte| byte.as_u64().expect("object id byte") as u8)
+                .collect();
+            hex(&bytes)
+        }
+        other => panic!("unexpected object id encoding: {other}"),
+    }
+}
+
+/// The batch sequence number of a v2 publish claim-batch request, if it is one.
+fn claim_batch_seq(request: &ProxiedRequest) -> Option<u64> {
+    let body = request.json_body.as_ref()?;
+    (request.method == "POST" && request.path.ends_with("/publish") && body["op"] == "claim_batch")
+        .then(|| body["batch_seq"].as_u64())
+        .flatten()
+}
+
+/// Claim batches the Worker actually received, as (batch_seq, object ids).
+fn forwarded_claim_batches(requests: &[ProxiedRequest]) -> Vec<(u64, BTreeSet<String>)> {
+    requests
+        .iter()
+        .filter(|request| !request.refused)
+        .filter_map(|request| {
+            let seq = claim_batch_seq(request)?;
+            let ids = request.json_body.as_ref()?["claims"]
+                .as_array()
+                .expect("claim batch carries claims")
+                .iter()
+                .map(|claim| object_id_hex(&claim["object_id"]))
+                .collect();
+            Some((seq, ids))
+        })
+        .collect()
+}
+
+/// Object ids the Worker received a PUT for, counted at the wire.
+fn forwarded_put_ids(requests: &[ProxiedRequest]) -> Vec<String> {
+    requests
+        .iter()
+        .filter(|request| !request.refused && request.method == "PUT")
+        .filter_map(|request| request.path.strip_prefix("/o/"))
+        .map(|id| id.to_ascii_lowercase())
+        .collect()
+}
+
+/// (batch_seq, upload confirmed) for every durable claim batch in the module's
+/// store. A fresh store holds exactly one publication, so no pub_id filter.
+fn stored_batch_markers(daemon_dir: &std::path::Path) -> Vec<(u64, bool)> {
+    let store =
+        rusqlite::Connection::open(daemon_dir.join("data/cortexkit/engram/store.db")).unwrap();
+    let mut statement = store
+        .prepare(
+            "SELECT batch_seq, uploaded_at IS NOT NULL FROM publication_claim_batches ORDER BY batch_seq",
+        )
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)? as u64, row.get::<_, bool>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+/// Files in the many-object fixture. Every file is smaller than the minimum
+/// CDC chunk and has distinct content, so each is its own Upload object and the
+/// publication spans at least three 256-claim batches.
+const MANY_OBJECT_FILES: usize = 700;
+
+fn many_object_file(index: usize) -> Vec<u8> {
+    format!("resume fixture object {index:05}\n")
+        .into_bytes()
+        .repeat(40)
+}
+
+/// Enroll a fresh module, write the many-object fixture, and return the
+/// parameters a cloud backup.run needs.
+async fn enroll_with_many_object_fixture(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    temp_dir: &std::path::Path,
+    worker_url: &str,
+    account_jwt: &str,
+) -> Value {
+    let enrolled = rpc(
+        consumer,
+        route,
+        80,
+        "engram.enroll",
+        serde_json::json!({
+            "accountJwt": account_jwt,
+            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+        }),
+    )
+    .await;
+    let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+    rpc(
+        consumer,
+        route,
+        81,
+        "engram.recovery_confirm",
+        serde_json::json!({ "recoveryCode": recovery_code }),
+    )
+    .await;
+    let source = temp_dir.join("resume-source");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    for index in 0..MANY_OBJECT_FILES {
+        std::fs::write(
+            source.join(format!("tree/object-{index:05}.txt")),
+            many_object_file(index),
+        )
+        .unwrap();
+    }
+    let descriptor = temp_dir.join("resume-catalog.json");
+    std::fs::write(
+        &descriptor,
+        r#"{"schema_version":1,"module_id":"resume","entries":[{"entry_id":"resume/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+    )
+    .unwrap();
+    serde_json::json!({
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "workerUrl": worker_url,
+        "accountJwt": account_jwt,
+    })
+}
+
+/// Restore generation 1 from the cloud alone (staging and the local generation
+/// row removed first) and check every fixture file came back byte-exact.
+async fn assert_cloud_restore_of_many_object_fixture(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    temp_dir: &std::path::Path,
+    worker_url: &str,
+    account_jwt: &str,
+) {
+    std::fs::remove_dir_all(temp_dir.join("data/cortexkit/engram/staging"))
+        .expect("published staging exists");
+    let local_store =
+        rusqlite::Connection::open(temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
+    assert_eq!(
+        local_store
+            .execute("DELETE FROM generations WHERE device_seq = ?1", [1_i64])
+            .unwrap(),
+        1,
+        "the cloud restore requires the local generation row to be absent"
+    );
+    drop(local_store);
+    let target = temp_dir.join("resume-restored");
+    rpc(
+        consumer,
+        route,
+        90,
+        "restore.run",
+        serde_json::json!({
+            "generation": 1,
+            "targetRoot": target,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        }),
+    )
+    .await;
+    for index in 0..MANY_OBJECT_FILES {
+        assert_eq!(
+            std::fs::read(target.join(format!("resume_tree/object-{index:05}.txt"))).unwrap(),
+            many_object_file(index),
+            "restored fixture file {index} differs"
+        );
+    }
+}
+
+/// A publish interrupted after whole claim batches were uploaded and read back
+/// must not send those batches' objects again when it resumes. The count is
+/// taken at the wire, between the module and the real Worker, so it cannot be
+/// satisfied by a module that merely reports fewer uploads.
+#[test]
+fn resumed_publish_sends_no_object_from_batches_an_earlier_run_confirmed() {
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xC4; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let params = enroll_with_many_object_fixture(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &proxy_url,
+            &account_jwt,
+        )
+        .await;
+
+        // Stand for a restart after two whole batches: the third claim never
+        // reaches the Worker, so batches 0 and 1 are fully uploaded and read
+        // back, and nothing of batch 2 has been sent.
+        const COMPLETE_BATCHES: u64 = 2;
+        proxy.set_refusal(Some(Box::new(|request| {
+            claim_batch_seq(request) == Some(COMPLETE_BATCHES)
+        })));
+        let interrupted = rpc_error(&mut consumer, route, 82, "backup.run", params).await;
+        let first = proxy.take_requests();
+        assert!(
+            first.iter().any(
+                |request| request.refused && claim_batch_seq(request) == Some(COMPLETE_BATCHES)
+            ),
+            "the interruption must be the refused claim batch: {interrupted}"
+        );
+        let first_batches = forwarded_claim_batches(&first);
+        assert_eq!(
+            first_batches
+                .iter()
+                .map(|(seq, _)| *seq)
+                .collect::<Vec<_>>(),
+            (0..COMPLETE_BATCHES).collect::<Vec<_>>(),
+            "{interrupted}"
+        );
+        let completed_ids: BTreeSet<String> = first_batches
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect();
+        let first_puts: BTreeSet<String> = forwarded_put_ids(&first).into_iter().collect();
+        assert!(
+            first_puts.len() >= 2 * 200,
+            "the fixture must upload most of two batches, got {}",
+            first_puts.len()
+        );
+        assert!(first_puts.is_subset(&completed_ids));
+        assert_eq!(
+            stored_batch_markers(&daemon.temp_dir),
+            vec![(0, true), (1, true)],
+            "both finished batches must be recorded as uploaded"
+        );
+
+        proxy.set_refusal(None);
+        let resumed = rpc(
+            &mut consumer,
+            route,
+            83,
+            "backup.publish",
+            serde_json::json!({ "workerUrl": proxy_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(resumed["result"]["published"], true, "{resumed}");
+        let second = proxy.take_requests();
+        let second_puts = forwarded_put_ids(&second);
+        let repeated: Vec<&String> = second_puts
+            .iter()
+            .filter(|id| completed_ids.contains(*id))
+            .collect();
+        assert!(
+            repeated.is_empty(),
+            "the resumed publish re-sent {} objects from batches an earlier run confirmed: {:?}",
+            repeated.len(),
+            repeated.iter().take(5).collect::<Vec<_>>()
+        );
+        assert!(
+            forwarded_claim_batches(&second)
+                .iter()
+                .all(|(seq, _)| *seq >= COMPLETE_BATCHES),
+            "confirmed batches resume from their durable claim, not a new one"
+        );
+        // The resumed run's report separates what it sent from what an
+        // earlier run had already confirmed.
+        let cloud = &resumed["result"]["cloud"];
+        let second_distinct: BTreeSet<&String> = second_puts.iter().collect();
+        assert_eq!(
+            cloud["transferredObjects"].as_u64(),
+            Some(second_distinct.len() as u64),
+            "{resumed}"
+        );
+        assert_eq!(
+            cloud["resumedObjects"].as_u64(),
+            Some(first_puts.len() as u64),
+            "{resumed}"
+        );
+        assert_eq!(
+            cloud["uploadedObjects"].as_u64(),
+            Some((first_puts.len() + second_distinct.len()) as u64),
+            "{resumed}"
+        );
+        assert!(
+            stored_batch_markers(&daemon.temp_dir).is_empty(),
+            "a completed publication must leave no claim batch or marker behind"
+        );
+
+        assert_cloud_restore_of_many_object_fixture(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &proxy_url,
+            &account_jwt,
+        )
+        .await;
+        drop(daemon);
+    });
+}
+
+/// A publish interrupted INSIDE a batch must not have recorded that batch as
+/// uploaded, and the resumed run must send every object of it again. This is
+/// the ordering property: the marker follows the last readback, never precedes
+/// the object loop.
+#[test]
+fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xC5; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let params = enroll_with_many_object_fixture(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &proxy_url,
+            &account_jwt,
+        )
+        .await;
+
+        // Refuse the third object PUT of batch 1: two of its objects land and
+        // are read back, the rest never leave the device.
+        const INTERRUPTED_BATCH: u64 = 1;
+        let mut current_batch = None;
+        let mut puts_in_batch = 0usize;
+        proxy.set_refusal(Some(Box::new(move |request| {
+            if let Some(seq) = claim_batch_seq(request) {
+                current_batch = Some(seq);
+                puts_in_batch = 0;
+                return false;
+            }
+            if request.method != "PUT" || current_batch != Some(INTERRUPTED_BATCH) {
+                return false;
+            }
+            puts_in_batch += 1;
+            puts_in_batch == 3
+        })));
+        let interrupted = rpc_error(&mut consumer, route, 84, "backup.run", params).await;
+        let first = proxy.take_requests();
+        assert!(
+            first
+                .iter()
+                .any(|request| request.refused && request.method == "PUT"),
+            "the interruption must be the refused object PUT: {interrupted}"
+        );
+        let first_batches = forwarded_claim_batches(&first);
+        assert_eq!(
+            first_batches.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![0, INTERRUPTED_BATCH]
+        );
+        let first_puts = forwarded_put_ids(&first);
+        let landed_in_interrupted: BTreeSet<String> = first_puts
+            .iter()
+            .filter(|id| first_batches[1].1.contains(*id))
+            .cloned()
+            .collect();
+        assert_eq!(
+            landed_in_interrupted.len(),
+            2,
+            "two objects of the interrupted batch landed before the refusal"
+        );
+        assert_eq!(
+            stored_batch_markers(&daemon.temp_dir),
+            vec![(0, true), (INTERRUPTED_BATCH, false)],
+            "a batch with objects still unsent must not be recorded as uploaded"
+        );
+
+        proxy.set_refusal(None);
+        let resumed = rpc(
+            &mut consumer,
+            route,
+            85,
+            "backup.publish",
+            serde_json::json!({ "workerUrl": proxy_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(resumed["result"]["published"], true, "{resumed}");
+        let second_puts: BTreeSet<String> =
+            forwarded_put_ids(&proxy.take_requests()).into_iter().collect();
+        assert!(
+            landed_in_interrupted.is_subset(&second_puts),
+            "the interrupted batch must be uploaded again in full, including the objects that landed before the cut"
+        );
+        assert!(
+            second_puts.iter().all(|id| !first_batches[0].1.contains(id)),
+            "the batch confirmed before the cut must still be skipped"
+        );
+        // Every Upload object of the interrupted batch was sent by the
+        // resumed run, not only the two that had landed.
+        let resumed_in_interrupted = second_puts
+            .iter()
+            .filter(|id| first_batches[1].1.contains(*id))
+            .count();
+        assert!(
+            resumed_in_interrupted > landed_in_interrupted.len(),
+            "objects of the interrupted batch that never left must be sent on resume"
+        );
+
+        assert_cloud_restore_of_many_object_fixture(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &proxy_url,
+            &account_jwt,
+        )
+        .await;
+        drop(daemon);
     });
 }
 

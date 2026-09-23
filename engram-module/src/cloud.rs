@@ -1405,20 +1405,45 @@ fn expired_upload_receipt(expires_at: u64, at_ms: u64) -> CloudError {
     ))
 }
 
-fn publish_success_response(
-    rank: u64,
-    uploaded_objects: u64,
-    uploaded_bytes: u64,
+/// What the upload loop did for one publication, split by who did it.
+///
+/// A publication can be resumed after a restart. Batches an earlier run
+/// already uploaded and read back are not sent again, so this run's transfer
+/// and the publication's total upload set are different numbers, and both are
+/// reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PublishUploadCounts {
+    /// Objects this run PUT and read back.
+    transferred_objects: u64,
+    transferred_bytes: u64,
+    /// Upload-classified objects in batches an earlier run of this same
+    /// publication confirmed; this run skipped them.
+    resumed_objects: u64,
+    resumed_bytes: u64,
+    /// Objects the cloud already held, so no run uploaded them.
     reused_objects: u64,
+    /// Transport retries of this run's PUTs.
     object_upload_retries: u64,
-) -> serde_json::Value {
+}
+
+fn publish_success_response(rank: u64, counts: PublishUploadCounts) -> serde_json::Value {
     serde_json::json!({
         "ok": "head_cas_committed",
         "rank": rank,
-        "uploadedObjects": uploaded_objects,
-        "uploadedBytes": uploaded_bytes,
-        "reusedObjects": reused_objects,
-        "objectUploadRetries": object_upload_retries,
+        // The publication's whole upload set, including batches an earlier
+        // run confirmed. The caller records this as the generation's upload
+        // cost (the saturation numerator), which is a property of the
+        // generation, not of whichever run happened to commit it.
+        "uploadedObjects": counts.transferred_objects.saturating_add(counts.resumed_objects),
+        "uploadedBytes": counts.transferred_bytes.saturating_add(counts.resumed_bytes),
+        // The same set split by run: sent now, versus confirmed earlier and
+        // skipped. A resumed publish reports its real transfer here.
+        "transferredObjects": counts.transferred_objects,
+        "transferredBytes": counts.transferred_bytes,
+        "resumedObjects": counts.resumed_objects,
+        "resumedBytes": counts.resumed_bytes,
+        "reusedObjects": counts.reused_objects,
+        "objectUploadRetries": counts.object_upload_retries,
     })
 }
 
@@ -1998,10 +2023,14 @@ impl CloudTarget {
             .into_iter()
             .map(|batch| (batch.batch_seq, batch))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let mut uploaded_objects = 0u64;
-        let mut uploaded_bytes = 0u64;
-        let mut reused_objects = 0u64;
-        let mut object_upload_retries = 0u64;
+        // Batches an earlier run of this publication finished: every Upload
+        // object PUT and read back. They are skipped below, which bounds the
+        // work a restart repeats to the one batch it interrupted.
+        let uploaded_batches = p
+            .store
+            .publication_uploaded_claim_batches(p.pub_id)
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mut counts = PublishUploadCounts::default();
         for (batch_index, batch_claims) in claims.chunks(PUBLICATION_PAGE_CAP).enumerate() {
             let batch_seq = batch_index as u64;
             let batch_claims = batch_claims.to_vec();
@@ -2073,6 +2102,7 @@ impl CloudTarget {
                 &serde_json::to_vec(&batch_claims)
                     .map_err(|error| CloudError::Http(error.to_string()))?,
             );
+            let batch_already_uploaded = uploaded_batches.contains(&batch_seq);
             for (claim, classification) in batch_claims.iter().zip(classifications) {
                 if classification.object_id != claim.object_id {
                     return Err(CloudError::Http(
@@ -2080,11 +2110,16 @@ impl CloudTarget {
                     ));
                 }
                 if !classification.upload {
-                    reused_objects = reused_objects.saturating_add(1);
+                    counts.reused_objects = counts.reused_objects.saturating_add(1);
                     continue;
                 }
-                uploaded_objects = uploaded_objects.saturating_add(1);
-                uploaded_bytes = uploaded_bytes.saturating_add(claim.wire_len);
+                if batch_already_uploaded {
+                    counts.resumed_objects = counts.resumed_objects.saturating_add(1);
+                    counts.resumed_bytes = counts.resumed_bytes.saturating_add(claim.wire_len);
+                    continue;
+                }
+                counts.transferred_objects = counts.transferred_objects.saturating_add(1);
+                counts.transferred_bytes = counts.transferred_bytes.saturating_add(claim.wire_len);
                 let wire = if claim.object_id == p.new_head.object_id {
                     manifest_wire.clone()
                 } else {
@@ -2104,14 +2139,15 @@ impl CloudTarget {
                         hex(&claim.object_id)
                     )));
                 }
-                object_upload_retries =
-                    object_upload_retries.saturating_add(u64::from(self.put_publish_object(
+                counts.object_upload_retries = counts.object_upload_retries.saturating_add(
+                    u64::from(self.put_publish_object(
                         &claim.object_id,
                         &receipt_header,
                         &batch_header,
                         &wire,
                         claim_receipt.expires_at,
-                    )?));
+                    )?),
+                );
                 let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
                     CloudError::Http(format!(
                         "object PUT readback did not find {}",
@@ -2126,13 +2162,23 @@ impl CloudTarget {
                         hex(&claim.object_id)
                     )));
                 }
-                if p.test_stop_after_first_upload && uploaded_objects == 1 {
+                if p.test_stop_after_first_upload && counts.transferred_objects == 1 {
                     return Err(CloudError::Http(format!(
                         "test interruption after first durable object upload pub_id={} object_id={}",
                         hex(&p.pub_id),
                         hex(&claim.object_id)
                     )));
                 }
+            }
+            // Only now, with every Upload object in the batch PUT and its
+            // readback matching the claim, is the batch recorded as done. A
+            // marker written any earlier would survive a crash mid-batch and
+            // make the resumed run skip objects that never landed, and the
+            // head commit would then publish a generation with holes.
+            if !batch_already_uploaded {
+                p.store
+                    .mark_publication_claim_batch_uploaded(p.pub_id, batch_seq, self::now_ms())
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
             }
         }
 
@@ -2241,16 +2287,7 @@ impl CloudTarget {
                         "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
                     );
                 }
-                Ok((
-                    publish_success_response(
-                        p.rank,
-                        uploaded_objects,
-                        uploaded_bytes,
-                        reused_objects,
-                        object_upload_retries,
-                    ),
-                    p.journal_cursor,
-                ))
+                Ok((publish_success_response(p.rank, counts), p.journal_cursor))
             }
             HeadReadbackClassification::NotLanded => {
                 Err(commit_error.take().unwrap_or(CloudError::CasNotLanded))
@@ -2636,8 +2673,36 @@ mod tests {
 
     #[test]
     fn object_upload_retry_count_reaches_the_success_response() {
-        let response = publish_success_response(7, 11, 13, 17, 3);
+        let response = publish_success_response(
+            7,
+            PublishUploadCounts {
+                object_upload_retries: 3,
+                ..PublishUploadCounts::default()
+            },
+        );
         assert_eq!(response["objectUploadRetries"], 3);
+    }
+
+    #[test]
+    fn resumed_publish_reports_its_transfer_apart_from_the_upload_set() {
+        let response = publish_success_response(
+            7,
+            PublishUploadCounts {
+                transferred_objects: 11,
+                transferred_bytes: 1_100,
+                resumed_objects: 70,
+                resumed_bytes: 7_000,
+                reused_objects: 5,
+                object_upload_retries: 0,
+            },
+        );
+        assert_eq!(response["transferredObjects"], 11);
+        assert_eq!(response["transferredBytes"], 1_100);
+        assert_eq!(response["resumedObjects"], 70);
+        assert_eq!(response["resumedBytes"], 7_000);
+        assert_eq!(response["uploadedObjects"], 81);
+        assert_eq!(response["uploadedBytes"], 8_100);
+        assert_eq!(response["reusedObjects"], 5);
     }
 
     #[test]
