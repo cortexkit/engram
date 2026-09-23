@@ -1,0 +1,294 @@
+//! A recording, fault-injecting HTTP proxy for the real-Worker tests.
+//!
+//! A client under test is pointed at the proxy instead of the Worker. The proxy
+//! forwards every request unchanged, keeps a log of what was sent, and can
+//! refuse chosen requests with a 503 instead of forwarding them. Tests use the
+//! log to count requests at the wire (for example, which objects were PUT) rather
+//! than trusting a counter the client reports about itself, and use refusals to
+//! interrupt a client at an exact point in a multi-request operation.
+//!
+//! Each connection carries one request and is closed after the response
+//! (`Connection: close`), so the proxy needs no keep-alive handling. Request
+//! bodies must carry a Content-Length; a chunked request is answered 501 so a
+//! client that changes framing fails loudly instead of being forwarded wrong.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+use serde_json::Value;
+
+/// Largest request head the proxy accepts before refusing the connection.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// The body a refused request is answered with.
+pub const PROXY_REFUSAL_BODY: &str = "recording proxy refused this request";
+
+/// One request the proxy received, whether forwarded or refused.
+#[derive(Debug, Clone)]
+pub struct ProxiedRequest {
+    pub method: String,
+    /// Request target as sent: path plus any query string.
+    pub path: String,
+    /// The request body parsed as JSON, when it is JSON. Object PUT bodies are
+    /// ciphertext and are not kept.
+    pub json_body: Option<Value>,
+    /// True when the refusal rule answered this request instead of the Worker.
+    pub refused: bool,
+}
+
+/// Decides, per request, whether the proxy refuses it. The rule sees requests
+/// in arrival order and may keep its own state (e.g. "refuse the third PUT
+/// after the second claim batch").
+pub type RefusalRule = Box<dyn FnMut(&ProxiedRequest) -> bool + Send>;
+
+pub struct RecordingProxy {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    log: Arc<Mutex<Vec<ProxiedRequest>>>,
+    rule: Arc<Mutex<Option<RefusalRule>>>,
+}
+
+impl RecordingProxy {
+    /// Start a proxy forwarding to `upstream` (a base URL such as
+    /// `http://127.0.0.1:8787`, without a trailing slash).
+    pub fn start(upstream: String) -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|error| format!("bind recording proxy: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("configure recording proxy: {error}"))?;
+        let address = listener
+            .local_addr()
+            .map_err(|error| format!("read recording proxy address: {error}"))?;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|error| format!("build recording proxy client: {error}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let rule: Arc<Mutex<Option<RefusalRule>>> = Arc::new(Mutex::new(None));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            let log = Arc::clone(&log);
+            let rule = Arc::clone(&rule);
+            thread::Builder::new()
+                .name("engram-e2e-proxy".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let client = client.clone();
+                                let upstream = upstream.clone();
+                                let log = Arc::clone(&log);
+                                let rule = Arc::clone(&rule);
+                                thread::spawn(move || {
+                                    let _ = serve_one(stream, &client, &upstream, &log, &rule);
+                                });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .map_err(|error| format!("start recording proxy thread: {error}"))?
+        };
+        Ok(Self {
+            address,
+            stop,
+            thread: Some(thread),
+            log,
+            rule,
+        })
+    }
+
+    /// Base URL to hand the client under test in place of the Worker's.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    /// Install (or with `None`, remove) the refusal rule for later requests.
+    pub fn set_refusal(&self, rule: Option<RefusalRule>) {
+        *self.rule.lock().expect("proxy rule lock") = rule;
+    }
+
+    /// Remove and return every request logged so far.
+    pub fn take_requests(&self) -> Vec<ProxiedRequest> {
+        std::mem::take(&mut *self.log.lock().expect("proxy log lock"))
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn find_head_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn write_simple(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+fn serve_one(
+    mut stream: TcpStream,
+    client: &Client,
+    upstream: &str,
+    log: &Mutex<Vec<ProxiedRequest>>,
+    rule: &Mutex<Option<RefusalRule>>,
+) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(end) = find_head_end(&buffer) {
+            break end;
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            write_simple(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "head too large",
+            );
+            return Ok(());
+        }
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if name == "transfer-encoding" {
+            write_simple(
+                &mut stream,
+                501,
+                "Not Implemented",
+                "chunked requests are not proxied",
+            );
+            return Ok(());
+        }
+        if name == "content-length" {
+            content_length = value.parse().unwrap_or(0);
+        }
+        headers.push((name, value));
+    }
+    let mut body = buffer[head_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+
+    let mut record = ProxiedRequest {
+        json_body: if method == "PUT" {
+            None
+        } else {
+            serde_json::from_slice(&body).ok()
+        },
+        method,
+        path,
+        refused: false,
+    };
+    // Decide and log under the rule lock, so the log order is the order the
+    // rule saw requests in.
+    {
+        let mut rule = rule.lock().expect("proxy rule lock");
+        record.refused = rule.as_mut().is_some_and(|rule| rule(&record));
+        log.lock().expect("proxy log lock").push(record.clone());
+    }
+    if record.refused {
+        write_simple(&mut stream, 503, "Service Unavailable", PROXY_REFUSAL_BODY);
+        return Ok(());
+    }
+
+    let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {
+        Ok(method) => method,
+        Err(_) => {
+            write_simple(&mut stream, 400, "Bad Request", "invalid method");
+            return Ok(());
+        }
+    };
+    let mut forwarded = client.request(method, format!("{upstream}{}", record.path));
+    for (name, value) in &headers {
+        if matches!(
+            name.as_str(),
+            "host" | "connection" | "content-length" | "keep-alive" | "proxy-connection"
+        ) {
+            continue;
+        }
+        forwarded = forwarded.header(name.as_str(), value.as_str());
+    }
+    let response = match forwarded.body(body).send() {
+        Ok(response) => response,
+        Err(error) => {
+            write_simple(&mut stream, 502, "Bad Gateway", &error.to_string());
+            return Ok(());
+        }
+    };
+    let status = response.status();
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("Status")
+    );
+    for (name, value) in response.headers() {
+        if matches!(
+            name.as_str(),
+            "connection" | "content-length" | "transfer-encoding" | "keep-alive"
+        ) {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            out.push_str(&format!("{}: {value}\r\n", name.as_str()));
+        }
+    }
+    let body = match response.bytes() {
+        Ok(body) => body,
+        Err(error) => {
+            write_simple(&mut stream, 502, "Bad Gateway", &error.to_string());
+            return Ok(());
+        }
+    };
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(out.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()
+}

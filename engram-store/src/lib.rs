@@ -863,6 +863,28 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE capture_attempt_latch ADD COLUMN caller TEXT NOT NULL DEFAULT 'unknown';
         "#,
     },
+    Migration {
+        version: 38,
+        // When every object a claim batch told this device to upload was PUT
+        // and read back intact (length and BLAKE3 matching the claim), in unix
+        // milliseconds. NULL means that has not been confirmed, so a resumed
+        // publish must upload the batch again.
+        //
+        // A column on the claim batch row rather than a sibling table: the
+        // marker can then never outlive the row it describes, and every path
+        // that deletes claim batches (publication completion, stale-plan
+        // recovery, reservation rotation) removes the marker in the same
+        // statement without having to know it exists. The row's key is
+        // (pub_id, batch_seq), so a marker cannot apply to another publication.
+        //
+        // Rows written before this migration read NULL: an in-flight
+        // publication resumed across the upgrade re-uploads what it had done,
+        // which is the old behaviour and never skips unconfirmed work.
+        statements: r#"
+        ALTER TABLE publication_claim_batches ADD COLUMN uploaded_at INTEGER
+            CHECK (uploaded_at IS NULL OR uploaded_at >= 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -4124,6 +4146,55 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
+    /// Record that every object this claim batch classified as an upload has
+    /// been PUT and read back intact. Call it only after the last object's
+    /// readback passed: a resumed publish skips a marked batch entirely, so a
+    /// marker written early would let a generation commit with objects that
+    /// never reached the cloud.
+    ///
+    /// Refuses when the batch row does not exist, so a marker cannot be
+    /// recorded for a batch this device never durably claimed.
+    pub fn mark_publication_claim_batch_uploaded(
+        &self,
+        pub_id: [u8; 16],
+        batch_seq: u64,
+        uploaded_at: u64,
+    ) -> Result<(), EngramStoreError> {
+        let changed = self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE publication_claim_batches SET uploaded_at=COALESCE(uploaded_at,?3)
+                 WHERE pub_id=?1 AND batch_seq=?2",
+                params![pub_id, batch_seq as i64, uploaded_at as i64],
+            )
+        })?;
+        if changed != 1 {
+            return Err(EngramStoreError::InvalidData(format!(
+                "no durable claim batch {batch_seq} to mark uploaded"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sequence numbers of this publication's claim batches whose uploads were
+    /// confirmed by [`Self::mark_publication_claim_batch_uploaded`].
+    pub fn publication_uploaded_claim_batches(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<std::collections::BTreeSet<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT batch_seq FROM publication_claim_batches
+                     WHERE pub_id=?1 AND uploaded_at IS NOT NULL ORDER BY batch_seq",
+                )?;
+                let rows = statement
+                    .query_map(params![pub_id], |row| Ok(row.get::<_, i64>(0)? as u64))?
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>();
+                rows
+            })
+            .map_err(Into::into)
+    }
+
     pub fn clear_publication_claim_batches(
         &self,
         pub_id: [u8; 16],
@@ -6776,9 +6847,10 @@ mod tests {
     #[test]
     fn v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state() {
         let (_dir, store) = store();
-        // Bumped with migration 37 (the capture-attempt caller column); the v2
-        // publication rows this test is about are unchanged.
-        assert_eq!(store.schema_head().unwrap(), 37);
+        // Bumped with migration 38 (the claim batch upload marker). The rows
+        // this test writes do not set the marker, so their exact round trip
+        // is unchanged.
+        assert_eq!(store.schema_head().unwrap(), 38);
         let dropped = store
             .inner
             .with_conn(|conn| {
@@ -6890,6 +6962,121 @@ mod tests {
 
         assert!(store.publication_reservation(pub_id).unwrap().is_none());
         assert!(store.publication_claim_batches(pub_id).unwrap().is_empty());
+    }
+
+    fn claim_batch(pub_id: [u8; 16], batch_seq: u64) -> PublicationClaimBatchRow {
+        PublicationClaimBatchRow {
+            pub_id,
+            batch_seq,
+            claims_json: format!(r#"[{{"batch":{batch_seq}}}]"#).into_bytes(),
+            reply_json: br#"{"ok":"claimed"}"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn claim_batch_upload_marker_is_scoped_to_its_publication() {
+        let (_dir, store) = store();
+        let pub_a = [0xA1; 16];
+        let pub_b = [0xB1; 16];
+        for pub_id in [pub_a, pub_b] {
+            for batch_seq in 0..2 {
+                store
+                    .put_publication_claim_batch(&claim_batch(pub_id, batch_seq))
+                    .unwrap();
+            }
+        }
+        assert!(store
+            .publication_uploaded_claim_batches(pub_a)
+            .unwrap()
+            .is_empty());
+
+        store
+            .mark_publication_claim_batch_uploaded(pub_a, 0, 1_000)
+            .unwrap();
+        // Marking twice keeps the first confirmation time and is not an error.
+        store
+            .mark_publication_claim_batch_uploaded(pub_a, 0, 2_000)
+            .unwrap();
+        assert_eq!(
+            store.publication_uploaded_claim_batches(pub_a).unwrap(),
+            std::collections::BTreeSet::from([0])
+        );
+        // The same batch sequence number under another publication is a
+        // different batch; A's confirmation says nothing about B's objects.
+        assert!(
+            store
+                .publication_uploaded_claim_batches(pub_b)
+                .unwrap()
+                .is_empty(),
+            "a marker for one publication must never make another skip its batch"
+        );
+        // Re-putting the identical claim batch (what a resumed publish does
+        // not do, but a replayed write could) must not erase the marker.
+        store
+            .put_publication_claim_batch(&claim_batch(pub_a, 0))
+            .unwrap();
+        assert_eq!(
+            store.publication_uploaded_claim_batches(pub_a).unwrap(),
+            std::collections::BTreeSet::from([0])
+        );
+        // A batch that was never durably claimed cannot be marked uploaded.
+        assert!(store
+            .mark_publication_claim_batch_uploaded([0xC1; 16], 0, 1_000)
+            .is_err());
+        assert!(store
+            .mark_publication_claim_batch_uploaded(pub_a, 9, 1_000)
+            .is_err());
+    }
+
+    #[test]
+    fn claim_batch_upload_marker_is_removed_with_its_batch_on_every_deletion_path() {
+        let (_dir, store) = store();
+        let completed = [0xA1; 16];
+        let rotated = [0xA2; 16];
+        let untouched = [0xA3; 16];
+        store
+            .put_publication_attempt(&PublicationAttemptRow {
+                generation_seq: 7,
+                pub_id: rotated,
+                attempt: 0,
+            })
+            .unwrap();
+        for pub_id in [completed, rotated, untouched] {
+            store
+                .put_publication_claim_batch(&claim_batch(pub_id, 0))
+                .unwrap();
+            store
+                .mark_publication_claim_batch_uploaded(pub_id, 0, 1_000)
+                .unwrap();
+        }
+
+        // Completion and stale-plan recovery both clear through this call.
+        store.clear_publication_claim_batches(completed).unwrap();
+        // An expired reservation abandons its publication id by rotation.
+        store
+            .rotate_publication_attempt(7, rotated, [0xA4; 16])
+            .unwrap();
+
+        for pub_id in [completed, rotated] {
+            assert!(store
+                .publication_uploaded_claim_batches(pub_id)
+                .unwrap()
+                .is_empty());
+            // A batch re-claimed under the same id after its deletion starts
+            // unconfirmed: nothing of the old marker survives the old row.
+            store
+                .put_publication_claim_batch(&claim_batch(pub_id, 0))
+                .unwrap();
+            assert!(store
+                .publication_uploaded_claim_batches(pub_id)
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(
+            store.publication_uploaded_claim_batches(untouched).unwrap(),
+            std::collections::BTreeSet::from([0]),
+            "deleting one publication's batches must leave another's markers"
+        );
     }
 
     #[test]

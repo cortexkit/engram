@@ -16,6 +16,8 @@
 //! `127.0.0.1`, and every R2 management command includes `--local`, so this
 //! harness cannot address a deployed Worker or remote bucket.
 
+pub mod proxy;
+
 use ed25519_dalek::{Signer, SigningKey};
 use engram_core::control::{record_from_bytes, RecordBody};
 use reqwest::blocking::{Client, RequestBuilder};
