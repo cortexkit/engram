@@ -626,7 +626,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1420,7 +1420,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1648,7 +1648,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "subc-core"
-version = "0.20.10"
+version = "0.20.13"
 dependencies = [
  "base64",
  "cortexkit-log",
@@ -1945,12 +1945,13 @@ dependencies = [
 
 [[package]]
 name = "subc-daemon"
-version = "0.20.10"
+version = "0.20.15"
 dependencies = [
  "cortexkit-log",
  "cortexkit-paths",
  "fs4",
  "getrandom 0.2.17",
+ "memchr",
  "rlimit",
  "rustix",
  "serde",
@@ -2062,7 +2063,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
