@@ -1609,7 +1609,21 @@ impl EngramState {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let capture_failure_gate = self.capture_failure_gate_evaluation();
-        let capture_failure_halted = capture_failure_gate.halted();
+        // The scheduler evaluates the gate only on a tick where a capture is
+        // due. With a daily cadence that leaves it unevaluated for up to a day
+        // after every restart, and health used to read degraded for all of
+        // that time on a module with nothing wrong. The gate can only hold
+        // with a ceiling-sized failure streak, and the streak is already in
+        // the snapshot, so below the ceiling the answer is known to be "not
+        // halted" without the environment check. At or above the ceiling it
+        // stays unknown until the scheduler measures. A snapshot that has
+        // never been refreshed says nothing about the streak, so it settles
+        // nothing.
+        let capture_failure_halted = capture_failure_gate.halted().or_else(|| {
+            (snap.computed_at.is_some()
+                && !failure_streak_can_close_capture_gate(snap.capture_failure_count))
+            .then_some(false)
+        });
         let captures_running = (self.active_run.load(std::sync::atomic::Ordering::Acquire)
             == RunKind::Backup.metric_code()) as u8;
         // Oldest in-flight management op (name + age). A scan under a
@@ -11109,11 +11123,19 @@ fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> boo
         .as_ref()
         .and_then(|store| store.capture_attempt().ok().flatten())
         .is_some_and(|attempt| {
-            attempt.consecutive_failures >= CAPTURE_FAILURE_CEILING
+            failure_streak_can_close_capture_gate(attempt.consecutive_failures)
                 && attempt
                     .attempt_environment
                     .is_some_and(|previous| previous == environment)
         })
+}
+
+/// The streak half of the capture failure gate: the gate can only hold once
+/// this many consecutive failures are recorded. The health probe uses it on its
+/// own to settle the gate without the environment (see `health_report`), so
+/// both callers must go through this one function.
+fn failure_streak_can_close_capture_gate(consecutive_failures: u64) -> bool {
+    consecutive_failures >= CAPTURE_FAILURE_CEILING
 }
 
 fn evaluate_capture_failure_gate(
@@ -12738,6 +12760,54 @@ mod tests {
             metrics["snapshotAgeMs"].is_u64(),
             "health metrics must carry the snapshot age: {metrics}"
         );
+    }
+
+    #[test]
+    fn health_settles_an_unevaluated_gate_from_the_failure_streak() {
+        // The scheduler measures the gate only on a tick where a capture is
+        // due, so under a daily cadence the gate sits unevaluated for most of
+        // the day. Below the ceiling it cannot hold, and health must say ok.
+        let (_path, state) = ceremony_test_state();
+        state.refresh_health_cache();
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(metrics["captureFailureGateState"], json!("not_evaluated"));
+        assert_eq!(
+            status,
+            HealthStatus::Ok,
+            "an unmeasured gate with no failure streak cannot hold: {detail}"
+        );
+        assert!(!detail.contains("NOT_EVALUATED"), "{detail}");
+        assert_eq!(metrics["captureFailureCeilingReached"], json!(false));
+
+        // At the ceiling the gate CAN hold, and only the scheduler's
+        // environment check can say whether it does: unknown stays unknown.
+        let store = state.store.as_ref().expect("fixture store");
+        for _ in 0..CAPTURE_FAILURE_CEILING {
+            store
+                .record_capture_attempt(
+                    Some("catalog_invalid"),
+                    Some("fixture failure"),
+                    engram_store::CaptureCaller::Scheduler,
+                )
+                .expect("record a failed attempt");
+        }
+        assert_eq!(
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            CAPTURE_FAILURE_CEILING,
+            "the fixture must reach the ceiling or the second half proves nothing"
+        );
+        state.refresh_health_cache();
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(status, HealthStatus::Degraded, "{detail}");
+        assert!(
+            detail.contains("captureFailureGate=NOT_EVALUATED"),
+            "{detail}"
+        );
+        assert_eq!(metrics["captureFailureCeilingReached"], json!(null));
     }
 
     #[test]
