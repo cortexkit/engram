@@ -1459,26 +1459,13 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
     assert_status(fetched.status, 200, "maximum legal chunk GET")?;
     assert_equal(fetched.body, wire, "maximum legal chunk exact bytes")?;
 
-    let marker = 0x74;
-    let object_id = [marker; 16];
-    let wire = raw_sized_object_wire(
-        account.id,
-        object_id,
-        marker,
-        ObjectType::PageMap,
-        6 * 1024 * 1024 - 32,
-    );
-    let claims = vec![claim_for(object_id, ObjectType::PageMap, &wire)];
-    let receipt = account.reserve_and_claim(
-        [marker.wrapping_add(0x40); 16],
-        now_ms().saturating_add(600_000),
-        claims.clone(),
-    )?;
-    let refused = account.client.put_object(
-        &real_worker::hex(&object_id),
-        &wire,
-        Some((&receipt, &claims)),
-    )?;
+    let object_id = [0x74; 16];
+    // Opaque bytes exercise the Content-Length guard before envelope parsing;
+    // uploaded producers cannot seal a body above this limit.
+    let body = vec![0x74; engram_core::envelope::EDGE_OBJECT_WIRE_LIMIT as usize + 1];
+    let refused = account
+        .client
+        .put_object(&real_worker::hex(&object_id), &body, None)?;
     assert_status(refused.status, 413, "edge buffer limit")?;
     assert_equal(
         refused.json()?["code"].as_str(),

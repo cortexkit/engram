@@ -320,6 +320,23 @@ pub(crate) fn page_map_plaintext_budget() -> usize {
 // demonstrated-safe class, retaining 4.75 MiB (79%) below the first failure.
 // The 32 bytes are the raw envelope's plaintext prefix and AEAD tag.
 const PAGE_MAP_CHUNK_PLAINTEXT_BUDGET: usize = 5 * 1024 * 1024 / 4 - 32;
+// The emitter stays below the seal ceiling: a 1,310,763-byte upload succeeded
+// in production, while a 6,291,499-byte upload lost the connection.
+const _: () = assert!(
+    PAGE_MAP_CHUNK_PLAINTEXT_BUDGET as u64 + 32 + crate::fmt::OBJECT_HEADER_LEN as u64
+        <= crate::envelope::EDGE_OBJECT_WIRE_LIMIT
+);
+#[cfg(test)]
+#[test]
+fn emitted_pagemap_budget_stays_below_edge_seal_ceiling() {
+    let unpadded_ct = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET as u64 + 32;
+    let bucket = crate::envelope::bucket_ct_len_for(ObjectType::PageMap, unpadded_ct)
+        .expect("PageMap emission must fit a sealable edge bucket");
+    assert!(
+        bucket + crate::fmt::OBJECT_HEADER_LEN as u64 <= crate::envelope::EDGE_OBJECT_WIRE_LIMIT
+    );
+}
+
 #[cfg(test)]
 const PAGE_MAP_MAX_EMITTED_WIRE_BYTES: u64 =
     5 * 1024 * 1024 / 4 + crate::fmt::OBJECT_HEADER_LEN as u64;

@@ -88,8 +88,7 @@ fn typed_upload_error(status: u16, code: &str) -> Result<Response> {
 // at 6,291,499 bytes. A legal raw MAX_CHUNK seals to the 5 MiB guard bucket
 // plus its header, inside that unmeasured gap. Admit the legal producer maximum:
 // it may see retryable transport loss, but must not receive a deterministic 413.
-const MAX_BUFFERED_OBJECT_WIRE_BYTES: u64 =
-    engram_core::envelope::wire_cap(engram_core::envelope::ObjectType::Chunk);
+const MAX_BUFFERED_OBJECT_WIRE_BYTES: u64 = engram_core::envelope::EDGE_OBJECT_WIRE_LIMIT;
 
 fn exceeds_edge_buffer_limit(bytes: u64) -> bool {
     bytes > MAX_BUFFERED_OBJECT_WIRE_BYTES

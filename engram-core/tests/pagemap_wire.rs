@@ -4,15 +4,9 @@
 //! - ObjectType::PageMap = 9 in engram-core/src/envelope.rs, persisted numerically,
 //!   with from_u8 still failing closed; pinned by a discriminant round-trip test
 //!   and a test that an unknown byte is still refused.
-//! - raw_len_cap = 16 MiB and wire_cap = 16 MiB + OBJECT_HEADER_LEN for PageMap (OA3).
-//!   Because wire_len = 43 + ct_len and sealing expands plaintext, the design commit
-//!   records by file:function at 8795b18 the exact ct_len - raw_len expansion (32 bytes
-//!   in engram-core/src/envelope.rs:seal, where PLAINTEXT_PREFIX_LEN = 16 and TAG_LEN = 16)
-//!   and names which of the two ruled caps binds (wire_cap binds); the two pinning tests
-//!   are stated in those terms — 'at cap accepted' is the largest raw length whose sealed
-//!   wire length is at or below wire_cap (16 MiB - 32 = 16,777,184 bytes), 'cap+1 refused'
-//!   is the next raw byte (16,777,185 bytes), and each test names the cap that produced
-//!   the refusal (wire_cap).
+//! - PageMap retains a 16 MiB read cap for existing envelopes, but seal is
+//!   bounded by the smaller edge PUT buffer ceiling. A 6 MiB sealed map cannot
+//!   traverse the only upload path and must be refused before staging.
 //! - The HKDF role selector gives PageMap the Index role, the same subkey family as the
 //!   existing Index role; a named test asserts a PageMap seal derives under the Index subkey
 //!   family and not the payload family, and the C8 four-property command stays green.
@@ -195,131 +189,37 @@ fn pagemap_derives_under_index_role_and_not_payload_family() {
 // 4. Cap satisfiability: expansion arithmetic, binding cap, and pinning tests
 // ---------------------------------------------------------------------------
 
-// Arithmetic at 8795b18:
-// wire_len = OBJECT_HEADER_LEN (43) + ct_len
-// In engram-core/src/envelope.rs:seal:
-// ct_len = PLAINTEXT_PREFIX_LEN (16) + encoded_len + pad + TAG_LEN (16)
-// With Encoding::Raw, encoded_len = raw_len. PageMap pads to its bucket like
-// every other type (see bucket_ct_len_for); at a 1 MiB boundary pad = 0, so:
-// ct_len = raw_len + 32 (exact ct_len - raw_len expansion = 32 bytes)
-// wire_len = 43 + raw_len + 32 = raw_len + 75
-//
-// Ruled caps (OA3):
-// raw_len_cap = 16 MiB = 16,777,216 bytes
-// wire_cap = 16 MiB + OBJECT_HEADER_LEN = 16,777,216 + 43 = 16,777,259 bytes
-//
-// Binding cap analysis:
-// For wire_len <= wire_cap:
-// raw_len + 75 <= 16,777,259 => raw_len <= 16,777,184 (16 MiB - 32)
-// Because 16,777,184 < 16,777,216 (raw_len_cap), wire_cap binds.
-// A raw length of 16 MiB cannot be sealed because wire_len would be 16 MiB + 75 > wire_cap.
-// Therefore:
-// - Largest raw length whose sealed wire length is at or below wire_cap: 16,777,184 bytes (16 MiB - 32)
-// - Cap+1 refused: 16,777,185 bytes, refused by wire_cap.
-
+// A raw PageMap adds a 16-byte prefix and a 16-byte tag before padding.
+// The read-side wire cap remains 16 MiB + header for compatibility. The
+// producer's effective limit is the 5 MiB edge buffer, not that read cap.
 const MIB_16: u64 = 16 * 1024 * 1024;
-const RAW_LEN_EXPANSION: u64 = (PLAINTEXT_PREFIX_LEN + TAG_LEN) as u64; // 16 + 16 = 32
-const LARGEST_RAW_AT_WIRE_CAP: u64 = MIB_16 - RAW_LEN_EXPANSION; // 16,777,184 bytes
+const RAW_LEN_EXPANSION: u64 = (PLAINTEXT_PREFIX_LEN + TAG_LEN) as u64;
 
 #[test]
-fn pagemap_padding_buckets_to_next_mib_boundary() {
+fn pagemap_seal_stops_at_edge_bucket() {
     const MIB: u64 = 1024 * 1024;
-
-    // Direct table assertions for bucket_ct_len_for
-    // Below 5 MiB: PageMap follows the chunk-class table (coarser than 1 MiB)
-    assert_eq!(bucket_ct_len_for(ObjectType::PageMap, 100), Some(4096));
-    assert_eq!(
-        bucket_ct_len_for(ObjectType::PageMap, 2 * MIB + 1),
-        Some(2 * MIB + 256 * 1024)
-    );
+    let edge = engram_core::envelope::EDGE_OBJECT_WIRE_LIMIT;
     assert_eq!(
         bucket_ct_len_for(ObjectType::PageMap, 5 * MIB),
         Some(5 * MIB)
     );
-    assert_eq!(
-        bucket_ct_len_for(ObjectType::PageMap, 5 * MIB + 1),
-        Some(6 * MIB)
-    );
-    assert_eq!(
-        bucket_ct_len_for(ObjectType::PageMap, 16 * MIB),
-        Some(16 * MIB)
-    );
-    assert_eq!(bucket_ct_len_for(ObjectType::PageMap, 16 * MIB + 1), None);
-    // Non-PageMap types remain capped at the 5 MiB guard bucket
-    assert_eq!(bucket_ct_len_for(ObjectType::Chunk, 5 * MIB + 1), None);
-
-    // End-to-end seal test: raw 5 MiB + 1 byte seals to ct_len exactly 6 MiB
-    // (proves the extension is padding, not pass-through).
-    let raw_len = 5 * MIB + 1;
-    let ctx = make_ctx(ObjectType::PageMap, Encoding::Raw);
-    let content = vec![0x42; raw_len as usize];
-
-    let wire = seal(&BMK, &ctx, &NONCE, &content).expect("5 MiB + 1 raw PageMap must seal");
-    let header = parse_header(&wire).expect("header parses");
-
-    assert_eq!(
-        header.ct_len,
-        6 * MIB,
-        "PageMap of raw 5 MiB + 1 byte must pad to ct_len exactly 6 MiB"
-    );
-    assert_eq!(
-        wire.len(),
-        (OBJECT_HEADER_LEN as u64 + 6 * MIB) as usize,
-        "sealed wire length must equal 43 + 6 MiB"
-    );
-
-    let opened = open(&BMK, &ctx, &wire).expect("opens cleanly");
-    assert_eq!(opened.len(), raw_len as usize);
-}
-
-#[test]
-fn pagemap_wire_cap_largest_raw_length_at_cap_accepted() {
+    assert_eq!(bucket_ct_len_for(ObjectType::PageMap, 5 * MIB + 1), None);
+    assert_eq!(edge, 5 * MIB + OBJECT_HEADER_LEN as u64);
     assert_eq!(RAW_LEN_EXPANSION, 32);
-    assert_eq!(LARGEST_RAW_AT_WIRE_CAP, 16_777_184);
     assert_eq!(
         wire_cap(ObjectType::PageMap),
         MIB_16 + OBJECT_HEADER_LEN as u64
     );
 
     let ctx = make_ctx(ObjectType::PageMap, Encoding::Raw);
-    let content = vec![0x3A; LARGEST_RAW_AT_WIRE_CAP as usize];
+    let content = vec![0x3A; (5 * MIB - RAW_LEN_EXPANSION) as usize];
+    let wire = seal(&BMK, &ctx, &NONCE, &content).expect("largest edge-size map seals");
+    assert_eq!(wire.len() as u64, edge);
+    assert_eq!(parse_header(&wire).unwrap().ct_len, 5 * MIB);
+    assert_eq!(open(&BMK, &ctx, &wire).unwrap(), content);
 
-    let wire = seal(&BMK, &ctx, &NONCE, &content).expect(
-        "largest raw length whose sealed wire length is at or below wire_cap must be accepted",
-    );
-
-    // The sealed wire length lands exactly at wire_cap
-    assert_eq!(wire.len() as u64, wire_cap(ObjectType::PageMap));
-    assert_eq!(wire.len() as u64, MIB_16 + OBJECT_HEADER_LEN as u64);
-
-    // Verify header parses and opens cleanly
-    let header = parse_header(&wire).expect("header parses at wire_cap");
-    assert_eq!(header.object_type, ObjectType::PageMap);
-    assert_eq!(header.ct_len, MIB_16);
-
-    let opened = open(&BMK, &ctx, &wire).expect("opens at wire_cap");
-    assert_eq!(opened.len(), LARGEST_RAW_AT_WIRE_CAP as usize);
-}
-
-#[test]
-fn pagemap_wire_cap_plus_one_raw_byte_refused_by_wire_cap() {
-    // cap+1 is the next raw byte: 16,777,185 bytes
-    let cap_plus_one = LARGEST_RAW_AT_WIRE_CAP + 1;
-    assert_eq!(cap_plus_one, 16_777_185);
-
-    // Note: cap_plus_one is still well below raw_len_cap (16,777,216),
-    // so this refusal is exclusively produced by wire_cap, proving wire_cap binds.
-    assert!(cap_plus_one <= MIB_16);
-
-    let ctx = make_ctx(ObjectType::PageMap, Encoding::Raw);
-    let content = vec![0x3A; cap_plus_one as usize];
-
-    let err = seal(&BMK, &ctx, &NONCE, &content).unwrap_err();
-    assert_eq!(
-        err,
-        EnvelopeError::OverCap,
-        "cap+1 raw byte must be refused by wire_cap"
-    );
+    let over = vec![0x3A; (5 * MIB - RAW_LEN_EXPANSION + 1) as usize];
+    assert_eq!(seal(&BMK, &ctx, &NONCE, &over), Err(EnvelopeError::OverCap));
 }
 
 #[test]
