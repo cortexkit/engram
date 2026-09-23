@@ -43,11 +43,25 @@ async fn exact_r2_binding(
     wire_b3: &[u8; 32],
     reservation_digest: &[u8; 32],
 ) -> Result<bool> {
+    Ok(existing_r2_binding(bucket, key, bytes, wire_b3, reservation_digest)
+        .await?
+        .unwrap_or(false))
+}
+
+/// `None` when no object is stored under `key`; otherwise whether the stored
+/// object's size and metadata match this binding exactly.
+async fn existing_r2_binding(
+    bucket: &Bucket,
+    key: &str,
+    bytes: u64,
+    wire_b3: &[u8; 32],
+    reservation_digest: &[u8; 32],
+) -> Result<Option<bool>> {
     let Some(object) = bucket.head(key).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let metadata = object.custom_metadata()?;
-    Ok(object.size() == bytes
+    Ok(Some(object.size() == bytes
         && metadata
             .get("len")
             .is_some_and(|value| value == &bytes.to_string())
@@ -56,8 +70,13 @@ async fn exact_r2_binding(
             .is_some_and(|value| value == &hex(wire_b3))
         && metadata
             .get("res")
-            .is_some_and(|value| value == &hex(reservation_digest)))
+            .is_some_and(|value| value == &hex(reservation_digest))))
 }
+
+/// Test-only response header naming whether the edge attempted the R2 write
+/// (`attempted`) or answered from the object already stored (`skipped`). Set
+/// only when the row-counter test binding is present.
+const HEADER_TEST_R2_PUT: &str = "x-engram-test-r2-put";
 
 /// Verify one staged publication upload using R2's own metadata without
 /// materialising the object body in the Durable Object.
@@ -238,27 +257,53 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         ("res".to_string(), hex(&reservation_digest)),
     ]
     .into();
-    let written = bucket(env)?
-        .put(&key, body)
-        .only_if(Conditional {
-            etag_does_not_match: Some("*".to_string()),
-            ..Default::default()
-        })
-        .custom_metadata(metadata)
-        .execute()
-        .await?;
-    if written.is_none()
-        && !exact_r2_binding(
-            &bucket(env)?,
-            &key,
-            claim.wire_len,
-            &claim.wire_b3,
-            &reservation_digest,
-        )
-        .await?
+    // Answer a re-sent object from what R2 already holds instead of writing it
+    // again. A conditional put against an existing key does not fail cleanly
+    // for larger bodies: measured in production, re-sending an object already
+    // stored at 1,835,051 bytes threw "Network connection lost" on every
+    // attempt, while the same object's first put and re-sends of 1,310,763-byte
+    // objects succeeded. A resumed publish re-sends objects routinely, so one
+    // such object blocked the whole publication. The body above was already
+    // verified against the claim, so a matching stored binding is the same
+    // object; the conditional put below still guards a key that appears
+    // between this check and the write.
+    let objects = bucket(env)?;
+    let put_attempted = match existing_r2_binding(
+        &objects,
+        &key,
+        claim.wire_len,
+        &claim.wire_b3,
+        &reservation_digest,
+    )
+    .await?
     {
-        return typed_upload_error(409, "object_id_bound_differently");
-    }
+        Some(true) => false,
+        Some(false) => return typed_upload_error(409, "object_id_bound_differently"),
+        None => {
+            let written = objects
+                .put(&key, body)
+                .only_if(Conditional {
+                    etag_does_not_match: Some("*".to_string()),
+                    ..Default::default()
+                })
+                .custom_metadata(metadata)
+                .execute()
+                .await?;
+            if written.is_none()
+                && !exact_r2_binding(
+                    &objects,
+                    &key,
+                    claim.wire_len,
+                    &claim.wire_b3,
+                    &reservation_digest,
+                )
+                .await?
+            {
+                return typed_upload_error(409, "object_id_bound_differently");
+            }
+            true
+        }
+    };
 
     let mut response = Response::ok("stored")?;
     if env
@@ -277,6 +322,10 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         ] {
             response.headers_mut().set(name, value)?;
         }
+        response.headers_mut().set(
+            HEADER_TEST_R2_PUT,
+            if put_attempted { "attempted" } else { "skipped" },
+        )?;
     }
     Ok(response)
 }

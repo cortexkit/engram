@@ -51,6 +51,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["object"],
     ),
     (
+        "resent_stored_object_is_answered_without_writing_r2_again",
+        resent_stored_object_is_answered_without_writing_r2_again,
+        &["object"],
+    ),
+    (
         "purge_write_is_observed_by_object_absence_and_has_bidirectional_fences",
         purge_write_is_observed_by_object_absence_and_has_bidirectional_fences,
         &["purge"],
@@ -1472,6 +1477,64 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
         Some("object_exceeds_edge_buffer_limit"),
         "edge buffer refusal code",
     )
+}
+
+fn resent_stored_object_is_answered_without_writing_r2_again(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    // Production evidence this pins: re-sending an object R2 already held, at
+    // 1,835,051 bytes, made the conditional put throw "Network connection
+    // lost" on every attempt, which blocked a resumed publication. The local
+    // runtime does not reproduce that transport failure, so the test asserts
+    // the property that removes it: a re-send never reaches the R2 write.
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x75, 32 * 1024 * 1024)?;
+    let marker = 0x76;
+    let object_id = [marker; 16];
+    // The size class that failed in production, not a toy body.
+    let wire = raw_sized_object_wire(
+        account.id,
+        object_id,
+        marker,
+        ObjectType::Chunk,
+        1_835_051 - engram_core::fmt::OBJECT_HEADER_LEN - 32,
+    );
+    assert_equal(wire.len(), 1_835_051, "fixture is the production size")?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt = account.reserve_and_claim(
+        [marker.wrapping_add(0x40); 16],
+        now_ms().saturating_add(600_000),
+        claims.clone(),
+    )?;
+    let put = |label: &str| -> Result<Option<String>, String> {
+        let response = account.client.put_object(
+            &real_worker::hex(&object_id),
+            &wire,
+            Some((&receipt, &claims)),
+        )?;
+        assert_status(response.status, 200, label)?;
+        Ok(response
+            .header("x-engram-test-r2-put")
+            .map(str::to_string))
+    };
+
+    // Control: the first send writes R2. Without this arm, a handler that
+    // never wrote at all would satisfy the re-send assertion below.
+    assert_equal(
+        put("first send")?.as_deref(),
+        Some("attempted"),
+        "first send writes R2",
+    )?;
+    for attempt in 0..2 {
+        assert_equal(
+            put("re-send")?.as_deref(),
+            Some("skipped"),
+            &format!("re-send {attempt} is answered from the stored object"),
+        )?;
+    }
+    let fetched = account.client.get_object(&real_worker::hex(&object_id))?;
+    assert_status(fetched.status, 200, "stored object GET")?;
+    assert_equal(fetched.body, wire, "stored object exact bytes")
 }
 
 fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
