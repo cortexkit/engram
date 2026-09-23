@@ -34,7 +34,8 @@ use serde::Deserialize;
 use serde_json::json;
 use subc_protocol::{
     manifest::{
-        Concurrency, IdentityScope, ManagementOperation, ManagementOperationKind, ModuleManifest,
+        build_provenance_from_source, BuildGitShaSource, Concurrency, IdentityScope,
+        ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
         ProviderRole,
     },
     session::{
@@ -12142,9 +12143,9 @@ fn manifest(module_id: &str) -> ModuleManifest {
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project],
         }])
-    // consumes, capabilities, self_signals and provenance are all left at their
-    // builder defaults, and every one of them means UNDECLARED rather than
-    // "measured and empty".
+    // consumes, capabilities and self_signals are left at their builder
+    // defaults, and each of those means UNDECLARED rather than "measured and
+    // empty".
     //
     // Engram consumes nothing and has no capability-grammar claims: it provides
     // no capability another module consumes and requires none, since its cloud
@@ -12152,10 +12153,29 @@ fn manifest(module_id: &str) -> ModuleManifest {
     // are descriptor files read from disk. An empty CapabilityDeclarations
     // would assert "I have declared my capabilities, and there are none";
     // absence asserts nothing, which is the honest state until one exists to
-    // name. Same reasoning for provenance (this build carries no CK_BUILD_*
-    // facts) and self_signals (none designed) -- a fabricated value in either
-    // is worse than absence, because the point of both fields is to be trusted.
+    // name. Same reasoning for self_signals (none designed): a fabricated value
+    // is worse than absence, because the point of the field is to be trusted.
+    .provenance(Some(manifest_provenance()))
     .build()
+}
+
+/// Build facts this binary can state without a build pipeline. Every value
+/// comes from the binary itself: `wire_crate_version` is the linked
+/// subc-protocol constant, filled in by the helper, and `store_schema_version`
+/// is the newest migration compiled in, so a supervisor comparing it with the
+/// live store sees a stale binary directly. No build step captures the git
+/// commit or the lock digest, so the commit is declared never derived and the
+/// digest is omitted rather than read from the source tree beside the binary,
+/// which would describe that tree, not this build.
+fn manifest_provenance() -> ManifestProvenance {
+    build_provenance_from_source(
+        BuildGitShaSource::NeverDerived,
+        None,
+        Some(&engram_store::EngramStore::binary_schema_head().to_string()),
+    )
+    // Only the SHA and the lock digest are form-checked, and both are None
+    // here, so this cannot fail.
+    .expect("provenance with no SHA and no lock digest has nothing to reject")
 }
 
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
@@ -12201,6 +12221,46 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest's provenance must carry only facts this binary can vouch
+    /// for. The expected schema version comes from a real store migrated to
+    /// head, not from the migration list the implementation reads, so a
+    /// constructor that reported some other number would be caught.
+    #[test]
+    fn manifest_provenance_declares_wire_version_and_schema_head_and_no_commit() {
+        let wire = serde_json::to_value(manifest("engram")).unwrap();
+        let provenance = &wire["provenance"];
+        assert!(
+            provenance.is_object(),
+            "provenance must be declared: {wire}"
+        );
+        assert_eq!(
+            provenance["wire_crate_version"],
+            json!(subc_protocol::SUBC_PROTOCOL_CRATE_VERSION),
+            "{provenance}"
+        );
+        let (path, state) = ceremony_test_state();
+        let live_head = state.store.as_ref().unwrap().schema_head().unwrap();
+        assert_eq!(
+            provenance["store_schema_version"],
+            json!(live_head.to_string()),
+            "the declared schema must equal a freshly migrated store's head"
+        );
+        // No build step captures the commit or the lock digest, so neither
+        // may appear, and the commit's absence is explained, not silent.
+        assert!(provenance.get("build_git_sha").is_none(), "{provenance}");
+        assert!(
+            provenance.get("build_lock_digest").is_none(),
+            "{provenance}"
+        );
+        assert_eq!(
+            provenance["build_git_sha_absence_reason"],
+            json!("never_derived"),
+            "{provenance}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
 
     /// A /health double that answers a scripted sequence of responses and counts
     /// how many requests it received. The COUNT is the load-bearing part: it is
