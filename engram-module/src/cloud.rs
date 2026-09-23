@@ -444,12 +444,22 @@ const PUBLICATION_RESERVATION_TTL_MS: u64 = 12 * MEASURED_PUBLISH_CEILING_MS;
 /// roughly 160 MB of object PUTs and readbacks).
 const MEASURED_UPLOAD_BATCHES_IN_CEILING: u64 = 19;
 
-/// Claim batches of the 21,126-object publication that was still paging
-/// 54 minutes after reserve: 21,126 closure objects plus the manifest is 21,127
-/// claims, and ceil(21,127 / 256) = 83. Treating the whole ceiling as spent on
-/// those 83 page-sized requests is the conservative reading of that
-/// measurement.
-const MEASURED_PAGE_REQUESTS_IN_CEILING: u64 = 83;
+/// Head-commit requests of the 21,126-object publication that was still paging
+/// 54 minutes after reserve. The head commit pages the WHOLE declaration
+/// (entries + closure + support edges, see `PublicationDeclaration::len`), and
+/// validation requires at least one support edge per closure object, so that
+/// declaration held at least 2 x 21,126 = 42,252 records: ceil(42,252 / 256) =
+/// 166 HeadCasPage requests, plus HeadCasBegin and HeadCasCommit = 168.
+///
+/// This is a conservative BOUND, not a measurement of head paging: no v2
+/// publication has committed in production yet, so no per-page cost has been
+/// observed. It charges the whole ceiling to those 168 requests. If that hour
+/// also covered claims or uploads, the real per-request cost is lower and this
+/// overestimates the commit, which errs toward refusing a replay. The lower
+/// bound on the request count (entries ignored, one edge per object) likewise
+/// raises the per-request figure. The publish loop logs the real commit cost
+/// when a commit lands (`CommitPhaseTiming`) so this can be replaced.
+const MEASURED_PAGE_REQUESTS_IN_CEILING: u64 = 168;
 
 /// Time one not-yet-uploaded claim batch may take: its ClaimBatch request plus
 /// up to 256 object PUTs and readbacks.
@@ -460,7 +470,7 @@ const UPLOAD_BATCH_REPLAY_COST_MS: u64 =
 /// Time one head-commit request may take (HeadCasBegin, each HeadCasPage of up
 /// to 256 declaration records, HeadCasCommit). These carry no object bytes, so
 /// they are costed at the page-request rate, not the upload rate.
-/// 3,600,000 ms / 83 requests = 43,373.5 ms, rounded up to 43,374 ms (~43 s).
+/// 3,600,000 ms / 168 requests = 21,428.6 ms, rounded up to 21,429 ms (~21 s).
 const COMMIT_REQUEST_REPLAY_COST_MS: u64 =
     MEASURED_PUBLISH_CEILING_MS.div_ceil(MEASURED_PAGE_REQUESTS_IN_CEILING);
 
@@ -494,10 +504,11 @@ const fn publication_replay_required_ms(unuploaded_batches: u64, head_pages: u64
 }
 
 /// Batch and page count of the first real v2 generation: 21,676 closure
-/// objects plus the manifest is ceil(21,677 / 256) = 85 claim batches, and the
-/// 21,676-record declaration is ceil(21,676 / 256) = 85 head pages.
+/// objects plus the manifest is ceil(21,677 / 256) = 85 claim batches, and a
+/// declaration of about 19 entries + 21,676 objects + 21,676 support edges =
+/// 43,371 records is ceil(43,371 / 256) = 170 head pages.
 const MEASURED_GENERATION_BATCHES: u64 = 85;
-const MEASURED_GENERATION_PAGES: u64 = 85;
+const MEASURED_GENERATION_PAGES: u64 = 170;
 
 // These relationships are the difference between a publish that lands and one
 // that loops forever, and they are knowable at COMPILE time -- so the BUILD
@@ -510,10 +521,9 @@ const _: () = assert!(
      committed: the publication restarts from zero on every lapse"
 );
 const _: () = assert!(
-    publication_replay_required_ms(
-        MEASURED_UPLOAD_BATCHES_IN_CEILING,
-        MEASURED_UPLOAD_BATCHES_IN_CEILING
-    ) >= MEASURED_PUBLISH_CEILING_MS,
+    UPLOAD_BATCH_REPLAY_COST_MS * MEASURED_UPLOAD_BATCHES_IN_CEILING >= MEASURED_PUBLISH_CEILING_MS
+        && COMMIT_REQUEST_REPLAY_COST_MS * MEASURED_PAGE_REQUESTS_IN_CEILING
+            >= MEASURED_PUBLISH_CEILING_MS,
     "the replay estimate must cover the measurement it was derived from, or a \
      replay is granted less time than the work was observed to take"
 );
@@ -1518,6 +1528,49 @@ struct PublishUploadCounts {
     object_upload_retries: u64,
 }
 
+/// Wall time of one successful head commit, from sending HeadCasBegin to the
+/// HeadCasCommit reply. Logged and returned so the replay rule's per-request
+/// commit cost (`COMMIT_REQUEST_REPLAY_COST_MS`, currently a bound) can be
+/// replaced by a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CommitPhaseTiming {
+    head_pages: u64,
+    elapsed_ms: u64,
+}
+
+impl CommitPhaseTiming {
+    /// HeadCasBegin + every HeadCasPage + HeadCasCommit.
+    fn requests(&self) -> u64 {
+        self.head_pages.saturating_add(2)
+    }
+
+    fn ms_per_request(&self) -> u64 {
+        self.elapsed_ms / self.requests()
+    }
+
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "headPages": self.head_pages,
+            "requests": self.requests(),
+            "elapsedMs": self.elapsed_ms,
+            "msPerRequest": self.ms_per_request(),
+        })
+    }
+}
+
+impl std::fmt::Display for CommitPhaseTiming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "v2 head commit took head_pages={} requests={} elapsed_ms={} ms_per_request={}",
+            self.head_pages,
+            self.requests(),
+            self.elapsed_ms,
+            self.ms_per_request()
+        )
+    }
+}
+
 fn publish_success_response(rank: u64, counts: PublishUploadCounts) -> serde_json::Value {
     serde_json::json!({
         "ok": "head_cas_committed",
@@ -2338,6 +2391,8 @@ impl CloudTarget {
             }
         }
 
+        let commit_started = std::time::Instant::now();
+        let mut head_page_requests = 0u64;
         match post_publish(PublishRequest::HeadCasBegin {
             declaration: p.declaration.clone(),
             pub_id: p.pub_id,
@@ -2368,6 +2423,7 @@ impl CloudTarget {
                 records,
             })? {
                 PublishRouteReply::HeadCasPageReady { next_cursor } => {
+                    head_page_requests = head_page_requests.saturating_add(1);
                     cursor = validate_page_cursor(next_cursor, expected_next)
                         .map_err(CloudError::Http)?;
                 }
@@ -2379,6 +2435,7 @@ impl CloudTarget {
             }
         }
 
+        let mut commit_timing = None;
         let mut commit_error = match post_publish(PublishRequest::HeadCasCommit {
             pub_id: p.pub_id,
             device: p.device_pseudonym,
@@ -2386,7 +2443,15 @@ impl CloudTarget {
             manifest_id: p.new_head.object_id,
             head_hash: p.commit_hash,
         }) {
-            Ok(PublishRouteReply::HeadCasCommitted) => None,
+            Ok(PublishRouteReply::HeadCasCommitted) => {
+                let timing = CommitPhaseTiming {
+                    head_pages: head_page_requests,
+                    elapsed_ms: commit_started.elapsed().as_millis() as u64,
+                };
+                eprintln!("engram: {timing}");
+                commit_timing = Some(timing);
+                None
+            }
             Ok(reply) => Some(CloudError::Http(format!(
                 "unexpected head commit response: {reply:?}"
             ))),
@@ -2443,7 +2508,11 @@ impl CloudTarget {
                         "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
                     );
                 }
-                Ok((publish_success_response(p.rank, counts), p.journal_cursor))
+                let mut response = publish_success_response(p.rank, counts);
+                if let Some(timing) = commit_timing {
+                    response["commitPhase"] = timing.to_json();
+                }
+                Ok((response, p.journal_cursor))
             }
             HeadReadbackClassification::NotLanded => {
                 Err(commit_error.take().unwrap_or(CloudError::CasNotLanded))
@@ -2949,9 +3018,11 @@ mod tests {
     /// Shape of a real production generation whose finished upload was once
     /// discarded because its stored reservation was refused for replay: 29,245 claims
     /// (29,244 closure objects plus the manifest) is ceil(29,245 / 256) = 115
-    /// claim batches, and the 29,244-record declaration is 115 head pages.
+    /// claim batches. The head commit pages the whole declaration: assuming
+    /// 19 entries (the current fleet) and one support edge per object, that is
+    /// 19 + 29,244 + 29,244 = 58,507 records, ceil(58,507 / 256) = 229 pages.
     const PRODUCTION_BATCHES: u64 = 115;
-    const PRODUCTION_PAGES: u64 = 115;
+    const PRODUCTION_PAGES: u64 = 229;
     const HOUR_MS: u64 = 60 * 60 * 1_000;
 
     fn stored_reservation(expires_at: u64) -> engram_store::PublicationReservationRow {
@@ -2978,14 +3049,14 @@ mod tests {
     #[test]
     fn fully_uploaded_publication_with_hours_left_is_replayed_not_condemned() {
         // 2.5 h left and every batch uploaded: only the commit remains, which
-        // needs 117 commit requests x 43,374 ms + 30 min floor = 6,874,758 ms
-        // (about 1 h 55 min). A flat three-hour margin refused this and threw
+        // needs 231 commit requests x 21,429 ms + 30 min floor = 6,750,099 ms
+        // (about 1 h 52 min). A flat three-hour margin refused this and threw
         // away a finished 15 GB upload.
         let now = 1_000;
         let reservation = stored_reservation(now + 5 * HOUR_MS / 2);
         assert_eq!(
             publication_replay_required_ms(0, PRODUCTION_PAGES),
-            6_874_758
+            6_750_099
         );
         assert_eq!(
             replayable_publication_reservation(reservation.clone(), now, 0, PRODUCTION_PAGES)
@@ -3068,6 +3139,378 @@ mod tests {
             PRODUCTION_PAGES
         )
         .is_ok());
+    }
+
+    /// Read one HTTP/1.1 request and return its method, path and body.
+    fn read_http_request_parts(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0u8; 8192];
+            let received = stream.read(&mut chunk).unwrap();
+            assert!(received > 0, "the client closed before a full request");
+            request.extend_from_slice(&chunk[..received]);
+            let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = std::str::from_utf8(&request[..header_end])
+                .unwrap()
+                .to_string();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() < header_end + 4 + length {
+                continue;
+            }
+            let mut request_line = headers.lines().next().unwrap().split(' ');
+            let method = request_line.next().unwrap().to_string();
+            let path = request_line.next().unwrap().to_string();
+            let body = request[header_end + 4..header_end + 4 + length].to_vec();
+            return (method, path, body);
+        }
+    }
+
+    const REPLAY_ACCOUNT: [u8; 16] = [0xA0; 16];
+
+    /// The reservation token the scripted server answers Reserve with. Stored
+    /// claim receipts are built from the same token, so a replay that reaches
+    /// the claim walk finds receipts that verify.
+    fn replay_token(pub_id: [u8; 16], expires_at: u64) -> client_ops::ReservationToken {
+        client_ops::ReservationToken {
+            account_id: REPLAY_ACCOUNT,
+            account_generation: 1,
+            pub_id,
+            expires_at,
+            mac: [7; 32],
+        }
+    }
+
+    /// Just enough of the v2 publish protocol for a replayed publication whose
+    /// batches are already claimed and uploaded: Reserve, the head-CAS trio and
+    /// the /state readback. Every request is recorded by name so a test can
+    /// tell whether the publish ever reached the commit.
+    fn replay_publish_server() -> (
+        CloudTarget,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use client_ops::{PublishEnvelope, PublishRequest, PublishRouteReply};
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_seen, thread_stop) = (seen.clone(), stop.clone());
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut committed: Option<([u8; 16], [u8; 32])> = None;
+            while std::time::Instant::now() < deadline
+                && !thread_stop.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (method, path, body) = read_http_request_parts(&mut stream);
+                let reply = if method == "GET" && path.ends_with("/state") {
+                    thread_seen.lock().unwrap().push("State".into());
+                    let (manifest_id, head_hash) = committed.expect("commit precedes /state");
+                    serde_json::to_vec(&serde_json::json!({
+                        "calling_device_head": {
+                            "manifest_id": hex(&manifest_id),
+                            "head_hash": hex(&head_hash),
+                        }
+                    }))
+                    .unwrap()
+                } else {
+                    assert!(
+                        method == "POST" && path.ends_with("/publish"),
+                        "a replay of a fully uploaded publication sent {method} {path}"
+                    );
+                    let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
+                    let (name, reply) = match envelope.request {
+                        PublishRequest::Reserve {
+                            pub_id, expires_at, ..
+                        } => (
+                            "Reserve",
+                            PublishRouteReply::Reserved {
+                                reservation_token: replay_token(pub_id, expires_at),
+                            },
+                        ),
+                        PublishRequest::HeadCasBegin { .. } => {
+                            ("HeadCasBegin", PublishRouteReply::HeadCasBegun)
+                        }
+                        PublishRequest::HeadCasPage {
+                            cursor, records, ..
+                        } => (
+                            "HeadCasPage",
+                            PublishRouteReply::HeadCasPageReady {
+                                next_cursor: cursor + records.len() as u64,
+                            },
+                        ),
+                        PublishRequest::HeadCasCommit {
+                            manifest_id,
+                            head_hash,
+                            ..
+                        } => {
+                            committed = Some((manifest_id, head_hash));
+                            ("HeadCasCommit", PublishRouteReply::HeadCasCommitted)
+                        }
+                        other => panic!("unexpected publish request on replay: {other:?}"),
+                    };
+                    thread_seen.lock().unwrap().push(name.into());
+                    serde_json::to_vec(&reply).unwrap()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+                .unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+        });
+        (
+            CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None),
+            seen,
+            stop,
+        )
+    }
+
+    type PublishResult = Result<(serde_json::Value, (u64, [u8; 16])), CloudError>;
+
+    /// Drive `publish_blocking` over a stored reservation for a two-batch
+    /// publication (256 closure objects plus the manifest at the 256-claim
+    /// page cap; the declaration is 1 entry + 256 objects + 256 support edges =
+    /// 513 records, which is three head pages). Both claim
+    /// batches are stored with receipts; `mark_uploaded` decides whether their
+    /// upload markers exist. Returns the publish result and the requests the
+    /// server saw.
+    fn publish_over_stored_reservation(
+        remaining_ms: u64,
+        mark_uploaded: bool,
+    ) -> (PublishResult, Vec<String>) {
+        static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "engram-replay-wiring-{}-{}",
+            std::process::id(),
+            FIXTURE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging_dir = dir.join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let store = engram_store::EngramStore::open(&cortexkit_store_types::StorageDescriptor {
+            module_id: "engram-replay-wiring-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: cortexkit_store_types::StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+
+        let pub_id = [0x5E; 16];
+        let manifest_id = [0xAA; 16];
+        let manifest_wire = b"replay manifest".to_vec();
+        std::fs::write(staging_dir.join(hex(&manifest_id)), &manifest_wire).unwrap();
+        let closure: Vec<client_ops::PublishClaim> = (0..256u128)
+            .map(|index| {
+                let wire = format!("object-{index}").into_bytes();
+                client_ops::PublishClaim {
+                    object_id: (index + 1).to_be_bytes(),
+                    object_type: engram_core::envelope::ObjectType::Slab as u8,
+                    wire_len: wire.len() as u64,
+                    wire_b3: *blake3::hash(&wire).as_bytes(),
+                }
+            })
+            .collect();
+        let declaration = client_ops::PublicationDeclaration {
+            entries: vec![client_ops::PublicationEntry {
+                entry_pseudonym: [0xEE; 16],
+                disposition: client_ops::PublicationDisposition::Captured,
+                object_count: 256,
+            }],
+            support: closure
+                .iter()
+                .map(|claim| client_ops::PublicationSupport {
+                    entry_pseudonym: [0xEE; 16],
+                    object_id: claim.object_id,
+                })
+                .collect(),
+            closure: closure.clone(),
+        };
+        let mut claims = closure;
+        claims.push(client_ops::PublishClaim {
+            object_id: manifest_id,
+            object_type: engram_core::envelope::ObjectType::Manifest as u8,
+            wire_len: manifest_wire.len() as u64,
+            wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+        });
+        let batches: Vec<_> = claims.chunks(client_ops::PUBLICATION_PAGE_CAP).collect();
+        assert_eq!(batches.len(), 2, "the fixture is a two-batch publication");
+
+        let expires_at = now_ms() + remaining_ms;
+        store
+            .put_publication_reservation(&engram_store::PublicationReservationRow {
+                pub_id,
+                bytes: claims.iter().map(|claim| claim.wire_len).sum(),
+                expires_at,
+            })
+            .unwrap();
+        let token = replay_token(pub_id, expires_at);
+        for (batch_seq, batch) in batches.iter().enumerate() {
+            let batch_seq = batch_seq as u64;
+            let reply = client_ops::PublishRouteReply::Claimed {
+                classifications: batch
+                    .iter()
+                    .map(|claim| client_ops::ClaimClassification {
+                        object_id: claim.object_id,
+                        upload: true,
+                    })
+                    .collect(),
+                claim_receipt: client_ops::ClaimReceipt {
+                    domain: client_ops::ReceiptDomain::Publish,
+                    account_id: REPLAY_ACCOUNT,
+                    account_generation: 1,
+                    reservation_token_digest: token.digest(),
+                    batch_seq,
+                    claims_b3: client_ops::publish_claims_digest(batch),
+                    expires_at,
+                    mac: [7; 32],
+                },
+            };
+            store
+                .put_publication_claim_batch(&engram_store::PublicationClaimBatchRow {
+                    pub_id,
+                    batch_seq,
+                    claims_json: serde_json::to_vec(batch).unwrap(),
+                    reply_json: serde_json::to_vec(&reply).unwrap(),
+                })
+                .unwrap();
+            if mark_uploaded {
+                store
+                    .mark_publication_claim_batch_uploaded(pub_id, batch_seq, 1)
+                    .unwrap();
+            }
+        }
+
+        let (target, seen, stop) = replay_publish_server();
+        let result = publish_blocking(
+            &target,
+            PublishArgs {
+                account_id: REPLAY_ACCOUNT,
+                journal_cursor: (0, [0; 16]),
+                commit_hash: [0xC0; 32],
+                control_head: [0xC1; 32],
+                device_seed: [0xD0; 32],
+                device_pseudonym: [0xE0; 16],
+                pub_id,
+                rank: 1,
+                declaration,
+                store: &store,
+                staging_dir,
+                expected_head: None,
+                new_head: WireRefOwned {
+                    object_id: manifest_id,
+                },
+                test_expire_after_reserve: false,
+                test_lapse_stored_reservation: false,
+                test_stop_after_first_upload: false,
+                progress: None,
+            },
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let seen = seen.lock().unwrap().clone();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, seen)
+    }
+
+    /// The fixture's commit allowance: nothing to upload, three head pages.
+    /// (3 pages + begin + commit) x 21,429 ms + 30 min floor = 1,907,145 ms.
+    const REPLAY_FIXTURE_COMMIT_ONLY_MS: u64 = 1_907_145;
+    /// One minute over the commit allowance, but 318,948 ms short of what the
+    /// same publication needs with both of its batches still to upload.
+    const REPLAY_FIXTURE_REMAINING_MS: u64 = REPLAY_FIXTURE_COMMIT_ONLY_MS + 60_000;
+
+    #[test]
+    fn publish_replays_a_fully_uploaded_stored_reservation_through_the_commit() {
+        assert_eq!(
+            publication_replay_required_ms(0, 3),
+            REPLAY_FIXTURE_COMMIT_ONLY_MS
+        );
+        let (result, seen) = publish_over_stored_reservation(REPLAY_FIXTURE_REMAINING_MS, true);
+        let (response, _) = result.unwrap_or_else(|error| {
+            panic!("a fully uploaded publication must replay, got {error:?}; server saw {seen:?}")
+        });
+        assert_eq!(response["ok"], serde_json::json!("head_cas_committed"));
+        assert_eq!(
+            seen,
+            [
+                "Reserve",
+                "HeadCasBegin",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasCommit",
+                "State"
+            ],
+            "the replay goes straight from Reserve to the commit, with no claims or uploads"
+        );
+        // The landed commit reports its own cost, and the logged line carries
+        // the same fields.
+        let phase = &response["commitPhase"];
+        assert_eq!(phase["headPages"], serde_json::json!(3), "{response}");
+        assert_eq!(phase["requests"], serde_json::json!(5), "{response}");
+        let timing = CommitPhaseTiming {
+            head_pages: phase["headPages"].as_u64().unwrap(),
+            elapsed_ms: phase["elapsedMs"].as_u64().expect("elapsedMs is reported"),
+        };
+        assert_eq!(
+            phase["msPerRequest"],
+            serde_json::json!(timing.elapsed_ms / 5)
+        );
+        let line = timing.to_string();
+        for field in [
+            "head_pages=3",
+            "requests=5",
+            &format!("elapsed_ms={}", timing.elapsed_ms),
+            &format!("ms_per_request={}", timing.elapsed_ms / 5),
+        ] {
+            assert!(line.contains(field), "{line} lacks {field}");
+        }
+    }
+
+    #[test]
+    fn publish_refuses_the_same_stored_reservation_when_no_batch_is_uploaded() {
+        assert_eq!(
+            publication_replay_required_ms(2, 3),
+            REPLAY_FIXTURE_COMMIT_ONLY_MS + 2 * UPLOAD_BATCH_REPLAY_COST_MS
+        );
+        let (result, seen) = publish_over_stored_reservation(REPLAY_FIXTURE_REMAINING_MS, false);
+        assert_refused_as_expired(result.map(|_| stored_reservation(0)));
+        assert!(
+            seen.is_empty(),
+            "a refused replay must not reach the server at all, let alone HeadCasBegin: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn publish_counts_the_head_pages_when_deciding_a_replay() {
+        // Fully uploaded, but one millisecond short of the commit allowance:
+        // dropping the head page from the estimate would let this replay.
+        let (result, seen) =
+            publish_over_stored_reservation(REPLAY_FIXTURE_COMMIT_ONLY_MS - 1, true);
+        assert_refused_as_expired(result.map(|_| stored_reservation(0)));
+        assert!(seen.is_empty(), "{seen:?}");
     }
 
     #[test]
