@@ -1809,7 +1809,11 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_reservations (pub_id BLOB PRIMARY KEY, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_heads (device BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
-            "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
+            // One row per ordered slice of the serialized declaration: a whole
+            // production declaration exceeds the Durable Object 2 MB value cap.
+            // See `DECLARATION_CHUNK_BYTES`. The retired single-value table
+            // `v2_publication_declarations` is neither created nor read.
+            "CREATE TABLE IF NOT EXISTS v2_publication_declaration_chunks (pub_id BLOB NOT NULL, seq INTEGER NOT NULL, chunk_count INTEGER NOT NULL, total_len INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY(pub_id, seq))",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
             "CREATE INDEX IF NOT EXISTS v2_tasks_due ON v2_tasks(kind, deadline)",
@@ -1905,7 +1909,7 @@ impl<B: SqlBackend> SqlRows<B> {
         {
             self.counting
                 .exec_direct(
-                    "DELETE FROM v2_publication_declarations WHERE pub_id=?",
+                    "DELETE FROM v2_publication_declaration_chunks WHERE pub_id=?",
                     &[SqlParam::Blob(pub_id.to_vec())],
                 )
                 .map_err(RowsError::Storage)?;
@@ -1921,6 +1925,33 @@ impl<B: SqlBackend> SqlRows<B> {
                     ],
                 )
                 .map_err(RowsError::Storage)?;
+        }
+        if let Effect::InsertPublicationDeclaration {
+            pub_id,
+            declaration,
+        } = effect
+        {
+            // Every slice is written inside the caller's atomic batch, so a
+            // declaration is either wholly present or wholly absent.
+            for chunk in engram_core::cloud::rows::declaration_chunks(declaration)? {
+                let written = self
+                    .counting
+                    .exec_direct(
+                        "INSERT OR IGNORE INTO v2_publication_declaration_chunks (pub_id,seq,chunk_count,total_len,chunk) VALUES (?,?,?,?,?)",
+                        &[
+                            SqlParam::Blob(pub_id.to_vec()),
+                            SqlParam::Integer(i64::from(chunk.seq)),
+                            SqlParam::Integer(i64::from(chunk.chunk_count)),
+                            SqlParam::Integer(chunk.total_len as i64),
+                            SqlParam::Blob(chunk.bytes),
+                        ],
+                    )
+                    .map_err(RowsError::Storage)?;
+                if written == 0 {
+                    return Err(RowsError::Conflict("publication_declaration_exists".into()));
+                }
+            }
+            return Ok(());
         }
         if let Effect::UpdateRoster(roster) = effect {
             self.counting
@@ -1977,11 +2008,8 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateReservation { pub_id, state, unspent } => ("UPDATE v2_reservations SET state=?,unspent_allotment=? WHERE pub_id=?", vec![SqlParam::Integer(reservation_state_code(*state)), SqlParam::Integer(*unspent as i64), SqlParam::Blob(pub_id.to_vec())]),
             Effect::UpsertHead(row) => ("INSERT OR REPLACE INTO v2_heads (device,rank,manifest_id,head_hash) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec())]),
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.kind as i64), SqlParam::Blob(row.body_hash.to_vec())]),
-            Effect::InsertPublicationDeclaration { pub_id, declaration } => (
-                "INSERT OR IGNORE INTO v2_publication_declarations (pub_id,declaration) VALUES (?,?)",
-                vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Text(serde_json::to_string(declaration).map_err(|e| RowsError::InvalidInput(e.to_string()))?)],
-            ),
-            Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declarations WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::InsertPublicationDeclaration { .. } => unreachable!("handled above"),
+            Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declaration_chunks WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at) VALUES (?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec()), row.parent_manifest_id.map_or(SqlParam::Null, |id| SqlParam::Blob(id.to_vec())), SqlParam::Integer(row.cursor as i64), SqlParam::Integer(row.staged_at as i64)]),
             Effect::ClearStagedSettlement(id) => ("DELETE FROM v2_staged_settlements WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertPin(row) => ("INSERT OR REPLACE INTO v2_pins (pin_id,device,rank,created_at,expires_at) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.pin_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
@@ -2026,13 +2054,9 @@ impl<B: SqlBackend> SqlRows<B> {
                 ("DELETE FROM v2_tasks WHERE kind=? AND task_key=?", vec![SqlParam::Integer(task_kind_code(*kind)), SqlParam::Text(task_key)])
             }
         };
-        let written = self
-            .counting
+        self.counting
             .exec_direct(sql, &params)
             .map_err(RowsError::Storage)?;
-        if matches!(effect, Effect::InsertPublicationDeclaration { .. }) && written == 0 {
-            return Err(RowsError::Conflict("publication_declaration_exists".into()));
-        }
         Ok(())
     }
 
@@ -2768,23 +2792,37 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         pub_id: &PubId,
     ) -> R<Option<engram_core::client_ops::PublicationDeclaration>> {
         #[derive(Deserialize)]
-        struct StoredDeclaration {
-            declaration: String,
+        struct StoredChunk {
+            seq: i64,
+            chunk_count: i64,
+            total_len: i64,
+            #[serde(with = "serde_bytes")]
+            chunk: Vec<u8>,
         }
         let stored = self
             .counting
-            .query_typed::<StoredDeclaration>(
-                "SELECT declaration FROM v2_publication_declarations WHERE pub_id=?",
+            .query_typed::<StoredChunk>(
+                "SELECT seq,chunk_count,total_len,chunk FROM v2_publication_declaration_chunks WHERE pub_id=? ORDER BY seq",
                 &[SqlParam::Blob(pub_id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
-        let Some(row) = stored.first() else {
+        if stored.is_empty() {
             return Ok(None);
-        };
-        let declaration: engram_core::client_ops::PublicationDeclaration =
-            serde_json::from_str(&row.declaration)
-                .map_err(|e| RowsError::Storage(format!("invalid publication declaration: {e}")))?;
-        // A blob is one SQL row but decoding it materialises every declared member.
+        }
+        let invalid = || RowsError::Storage("invalid publication declaration chunk header".into());
+        let chunks = stored
+            .iter()
+            .map(|row| {
+                Ok(engram_core::cloud::rows::DeclarationChunk {
+                    seq: u32::try_from(row.seq).map_err(|_| invalid())?,
+                    chunk_count: u32::try_from(row.chunk_count).map_err(|_| invalid())?,
+                    total_len: u64::try_from(row.total_len).map_err(|_| invalid())?,
+                    bytes: row.chunk.clone(),
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let declaration = engram_core::cloud::rows::reassemble_declaration(&chunks)?;
+        // A few SQL rows, but decoding them materialises every declared member.
         self.counting
             .counters
             .rows_read
@@ -2800,51 +2838,16 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         pub_id: &PubId,
         cursor: u64,
     ) -> R<Option<Vec<engram_core::client_ops::PublicationRecord>>> {
-        #[derive(Deserialize)]
-        struct Counts {
-            entries: u64,
-            objects: u64,
-            support: u64,
-        }
-        #[derive(Deserialize)]
-        struct Record {
-            record: String,
-        }
-        let counts = self.counting.query_typed::<Counts>(
-            "SELECT json_array_length(declaration,'$.entries') AS entries,json_array_length(declaration,'$.closure') AS objects,json_array_length(declaration,'$.support') AS support FROM v2_publication_declarations WHERE pub_id=?",
-            &[SqlParam::Blob(pub_id.to_vec())],
-        ).map_err(RowsError::Storage)?;
-        let Some(counts) = counts.first() else {
-            return Ok(None);
-        };
-        let length = counts
-            .entries
-            .checked_add(counts.objects)
-            .and_then(|n| n.checked_add(counts.support))
-            .ok_or_else(|| RowsError::Storage("invalid publication declaration length".into()))?;
-        if cursor > length {
-            return Err(RowsError::InvalidInput("invalid_publication_cursor".into()));
-        }
-        let end = cursor
-            .saturating_add(engram_core::client_ops::PUBLICATION_PAGE_CAP as u64)
-            .min(length);
-        if end == cursor {
-            return Ok(Some(Vec::new()));
-        }
-        // Extract only this page in SQLite; decoding the complete blob in Rust
-        // would materialise the entire membership graph on every page request.
-        let records = self.counting.query_typed::<Record>(
-            "WITH RECURSIVE positions(i) AS (SELECT ? UNION ALL SELECT i+1 FROM positions WHERE i+1<?) SELECT CASE WHEN i<? THEN json_object('kind','entry','row',json_extract(declaration,'$.entries['||i||']')) WHEN i<? THEN json_object('kind','object','row',json_extract(declaration,'$.closure['||(i-?)||']')) ELSE json_object('kind','support','row',json_extract(declaration,'$.support['||(i-?)||']')) END AS record FROM v2_publication_declarations,positions WHERE pub_id=? ORDER BY i",
-            &[SqlParam::Integer(cursor as i64), SqlParam::Integer(end as i64), SqlParam::Integer(counts.entries as i64), SqlParam::Integer((counts.entries + counts.objects) as i64), SqlParam::Integer(counts.entries as i64), SqlParam::Integer((counts.entries + counts.objects) as i64), SqlParam::Blob(pub_id.to_vec())],
-        ).map_err(RowsError::Storage)?;
-        records
-            .iter()
-            .map(|row| {
-                serde_json::from_str(&row.record)
-                    .map_err(|e| RowsError::Storage(format!("invalid publication record: {e}")))
+        // The declaration is stored as byte slices of its JSON, which SQLite's
+        // json functions cannot address individually, so the page is cut
+        // from the reassembled declaration exactly as `MemRows` does.
+        self.publication_declaration(pub_id)?
+            .map(|declaration| {
+                declaration
+                    .page(cursor)
+                    .map_err(|message| RowsError::InvalidInput(message.into()))
             })
-            .collect::<R<Vec<_>>>()
-            .map(Some)
+            .transpose()
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {

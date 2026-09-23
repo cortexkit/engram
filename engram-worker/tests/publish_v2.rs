@@ -1791,7 +1791,7 @@ fn declaration_expiry_cleanup_rolls_back_with_the_reservation_batch() {
 }
 
 #[test]
-fn declaration_pages_cross_member_kinds_without_decoding_the_whole_blob() {
+fn declaration_pages_cross_member_kinds_and_match_the_oracle() {
     use engram_core::client_ops::{
         PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
     };
@@ -1864,10 +1864,14 @@ fn declaration_pages_cross_member_kinds_without_decoding_the_whole_blob() {
             fresh.publication_declaration_page(&pub_id, cursor).unwrap(),
             Some(expected.clone())
         );
-        assert_eq!(counters.snapshot().rows_read, expected.len() as u64 + 1);
+        // The declaration is stored as byte slices of its JSON (a whole
+        // production declaration exceeds the Durable Object value cap), so a
+        // page is cut from the reassembled declaration: the read is charged
+        // for its one stored slice plus every declared record it decodes.
+        assert_eq!(counters.snapshot().rows_read, declaration.len() as u64 + 1);
         assert_eq!(
             counters.snapshot().peak_rows_materialised,
-            expected.len() as u64 + 1
+            declaration.len() as u64 + 1
         );
     }
     for cursor in [781, u64::MAX] {
@@ -1883,6 +1887,110 @@ fn declaration_pages_cross_member_kinds_without_decoding_the_whole_blob() {
     assert_eq!(
         rows.publication_declaration_page(&[0xff; 16], 0).unwrap(),
         None
+    );
+}
+
+/// The stored slices of a multi-megabyte declaration are complete or refused:
+/// deleting a middle or the final slice row is named, never decoded as a
+/// shorter declaration, and matches the `MemRows` oracle's refusal.
+#[test]
+fn sql_declaration_chunks_refuse_a_missing_middle_or_last_slice() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    };
+    let object_id = |i: u32| {
+        let mut id = [0x0b; 16];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        id
+    };
+    let entry_id = [0xe0; 16];
+    let members = 8_000u32;
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: entry_id,
+            disposition: PublicationDisposition::Captured,
+            object_count: u64::from(members),
+        }],
+        closure: (0..members)
+            .map(|i| PublishClaim {
+                object_id: object_id(i),
+                object_type: ObjectType::PageMap as u8,
+                wire_len: 4_096 + u64::from(i),
+                wire_b3: [(i % 251) as u8; 32],
+            })
+            .collect(),
+        support: (0..members)
+            .map(|i| PublicationSupport {
+                entry_pseudonym: entry_id,
+                object_id: object_id(i),
+            })
+            .collect(),
+    };
+    declaration.validate().unwrap();
+    let pub_id = [0x3c; 16];
+    let backend = Arc::new(TestSqlBackend::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("declaration-chunks".into())));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    let insert = Effect::InsertPublicationDeclaration {
+        pub_id,
+        declaration: declaration.clone(),
+    };
+    rows.apply(std::slice::from_ref(&insert)).unwrap();
+    let slices = backend
+        .query_values(
+            "SELECT seq FROM v2_publication_declaration_chunks WHERE pub_id=? ORDER BY seq",
+            &[SqlParam::Blob(pub_id.to_vec())],
+        )
+        .unwrap()
+        .0
+        .len() as i64;
+    assert!(slices >= 3, "fixture must span at least three slices");
+    assert_eq!(
+        rows.publication_declaration(&pub_id).unwrap(),
+        Some(declaration.clone())
+    );
+    assert_eq!(
+        rows.apply(std::slice::from_ref(&insert)),
+        Err(RowsError::Conflict("publication_declaration_exists".into()))
+    );
+
+    let delete_slice = |seq: i64| {
+        backend
+            .execute(
+                "DELETE FROM v2_publication_declaration_chunks WHERE pub_id=? AND seq=?",
+                &[SqlParam::Blob(pub_id.to_vec()), SqlParam::Integer(seq)],
+            )
+            .unwrap()
+    };
+    assert_eq!(delete_slice(slices - 1), 1);
+    assert_eq!(
+        rows.publication_declaration(&pub_id),
+        Err(RowsError::Storage(
+            "publication_declaration_incomplete".into()
+        ))
+    );
+    assert_eq!(delete_slice(1), 1);
+    assert_eq!(
+        rows.publication_declaration(&pub_id),
+        Err(RowsError::Storage(
+            "publication_declaration_chunk_gap".into()
+        ))
+    );
+    assert_eq!(
+        rows.publication_declaration_page(&pub_id, 0),
+        Err(RowsError::Storage(
+            "publication_declaration_chunk_gap".into()
+        ))
+    );
+
+    // The deleter removes every remaining slice, after which the id is free.
+    rows.apply(&[Effect::DeletePublicationDeclaration(pub_id)])
+        .unwrap();
+    assert_eq!(rows.publication_declaration(&pub_id).unwrap(), None);
+    rows.apply(&[insert]).unwrap();
+    assert_eq!(
+        rows.publication_declaration(&pub_id).unwrap(),
+        Some(declaration)
     );
 }
 
