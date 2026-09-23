@@ -456,8 +456,18 @@ impl<'a> RunGuard<'a> {
                 .run_slot
                 .lock()
                 .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
-            if slot.is_some() {
-                return Err(("busy".into(), "another engram run is already active".into()));
+            if let Some(holder) = *slot {
+                // Name the holder. A bare "busy" left every refusal in the
+                // log unattributable, so a scheduler drain that lost two
+                // ticks in a row after a restart could only be blamed on a
+                // guess.
+                return Err((
+                    "busy".into(),
+                    format!(
+                        "another engram run is already active: {}",
+                        RunKind::name_for_metric_code(holder.metric_code())
+                    ),
+                ));
             }
             *slot = Some(kind);
             Self {
@@ -19746,6 +19756,10 @@ mod tests {
             Err(refusal) => refusal,
         };
         assert_eq!(refusal.0, "busy");
+        assert_eq!(
+            refusal.1, "another engram run is already active: backup",
+            "a busy refusal must name the run that holds the guard"
+        );
         drop(guard);
         assert!(RunGuard::acquire(&state, RunKind::Restore).is_ok());
     }
