@@ -469,6 +469,34 @@ const _: () = assert!(
      resume while looking healthy"
 );
 
+/// Publication progress at the loop's durable transition points. Each event
+/// is fired AFTER the corresponding durable fact exists (reservation row
+/// written and answered, claim batch row persisted, per-batch upload marker
+/// recorded), so a reader that cross-checks the store never finds the report
+/// ahead of reality. `generation` is the publishing generation's device
+/// sequence (the caller passes it as `rank`), letting a sink ignore events
+/// that arrive after a newer publication has taken over the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishProgress {
+    /// The reservation this publish runs under is live: freshly minted, or
+    /// replayed from the durable row after a restart, or the fresh one after
+    /// a rotation. The batch counters restart at zero here; the batch loop
+    /// re-emits every already-durable batch as it walks past it, so a resumed
+    /// publish rebuilds its prefix counts instead of inheriting a stale run's.
+    Reserved {
+        generation: u64,
+        expires_at_ms: u64,
+        total_batches: u64,
+    },
+    /// Claim batches 0..claimed are durably claimed (rows in SQLite). Fired
+    /// per batch whether this run claimed it or found it from an earlier run.
+    Claimed { generation: u64, claimed: u64 },
+    /// Claim batches 0..uploaded are confirmed uploaded (the durable
+    /// `uploaded_at` marker). Fired only after the marker exists, or when the
+    /// walk passes a batch an earlier run already marked.
+    Uploaded { generation: u64, uploaded: u64 },
+}
+
 pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
     pub journal_cursor: (u64, [u8; 16]),
@@ -489,6 +517,10 @@ pub struct PublishArgs<'a> {
     pub test_lapse_stored_reservation: bool,
     /// Test-only crash seam after one Upload-classified object is durably PUT.
     pub test_stop_after_first_upload: bool,
+    /// Optional sink for durable publish progress. The module wires this to
+    /// its in-memory health snapshot; the publish loop is the only caller,
+    /// so the health probe path itself never touches the store or the wire.
+    pub progress: Option<&'a dyn Fn(PublishProgress)>,
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
@@ -2011,6 +2043,17 @@ impl CloudTarget {
                 "reservation token does not match the durable reservation".into(),
             ));
         }
+        // The reservation is live on both sides (durable row + answered
+        // Reserve), so from here a supervisor cut interrupts real upload work
+        // and the health lane must say so. This one point also covers replay
+        // and rotation: both reach it with the reservation they run under.
+        if let Some(progress) = p.progress {
+            progress(PublishProgress::Reserved {
+                generation: p.rank,
+                expires_at_ms: reservation.expires_at,
+                total_batches: claims.len().div_ceil(PUBLICATION_PAGE_CAP) as u64,
+            });
+        }
 
         if p.test_expire_after_reserve {
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -2031,6 +2074,10 @@ impl CloudTarget {
             .publication_uploaded_claim_batches(p.pub_id)
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let mut counts = PublishUploadCounts::default();
+        // Running count of batches confirmed uploaded (marker present),
+        // rebuilt from zero each walk so a resumed publish re-fires the
+        // prefix an earlier run already confirmed.
+        let mut uploaded_batches_confirmed = 0u64;
         for (batch_index, batch_claims) in claims.chunks(PUBLICATION_PAGE_CAP).enumerate() {
             let batch_seq = batch_index as u64;
             let batch_claims = batch_claims.to_vec();
@@ -2092,6 +2139,15 @@ impl CloudTarget {
                 return Err(CloudError::Http(
                     "claim receipt does not match the durable claim batch".into(),
                 ));
+            }
+            // The batch's durable row exists (found or just written) and its
+            // receipt verified. Batches are walked in order, so the count of
+            // claimed batches is exactly the prefix length.
+            if let Some(progress) = p.progress {
+                progress(PublishProgress::Claimed {
+                    generation: p.rank,
+                    claimed: batch_seq + 1,
+                });
             }
 
             let receipt_header = engram_core::jwt::b64url_encode(
@@ -2179,6 +2235,16 @@ impl CloudTarget {
                 p.store
                     .mark_publication_claim_batch_uploaded(p.pub_id, batch_seq, self::now_ms())
                     .map_err(|error| CloudError::Http(error.to_string()))?;
+            }
+            uploaded_batches_confirmed = uploaded_batches_confirmed.saturating_add(1);
+            // Fired only after the durable marker exists: a resumed publish
+            // skips a marked batch, so this count and the store agree by
+            // construction and a crash between the two cannot overstate it.
+            if let Some(progress) = p.progress {
+                progress(PublishProgress::Uploaded {
+                    generation: p.rank,
+                    uploaded: uploaded_batches_confirmed,
+                });
             }
         }
 

@@ -14,11 +14,13 @@ use engram_worker_harness::{
     proxy::{ProxiedRequest, RecordingProxy},
     runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use subc_protocol::FrameType;
 
-use support::{open_engram_route_with_storage, route_request_with, CLOUD_WORK_TIMEOUT};
+use support::{
+    control_rpc, open_engram_route_with_storage, route_request_with, CLOUD_WORK_TIMEOUT, MODULE_ID,
+};
 
 fn required_runtime() -> Option<std::path::PathBuf> {
     match runtime_availability() {
@@ -1336,4 +1338,207 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
         body["code"], "cloud_plane_version_mismatch",
         "export must not be refused on the worker version: {body}"
     );
+}
+
+/// The 05:28Z cut incident, end to end: a publish interrupted mid-upload
+/// must be visible on the supervisor's health line and on backup.status as
+/// IN_FLIGHT with exactly the claim-batch progress the store holds — the
+/// operator reading the line before a cut is deciding what a restart
+/// interrupts. After the publish resumes and lands, both surfaces must say
+/// publish=idle explicitly, because an absent field and an idle publisher
+/// are different statements about restart safety.
+#[test]
+fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xD9; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+    let enrolled = rpc(
+        &mut consumer,
+        route,
+        10,
+        "engram.enroll",
+        serde_json::json!({
+            "accountJwt": worker_client.account_jwt(),
+            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+        }),
+    )
+    .await;
+    let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+    rpc(
+        &mut consumer,
+        route,
+        11,
+        "engram.recovery_confirm",
+        serde_json::json!({ "recoveryCode": recovery_code }),
+    )
+    .await;
+
+    let source = daemon.temp_dir.join("publish-health-src");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/blob.bin"), vec![0x5Bu8; 300_000]).unwrap();
+    std::fs::write(source.join("tree/notes.txt"), b"publish health fixture\n").unwrap();
+    let descriptor = daemon.temp_dir.join("publish-health-catalog.json");
+    std::fs::write(
+        &descriptor,
+        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+    )
+    .unwrap();
+
+    // Cut the publish after its first durable object upload: the run errors,
+    // but the reservation and the claimed batch it reached stay durable.
+    let mut interrupted_params = serde_json::json!({
+        "descriptorPath": descriptor,
+        "sourceRoot": source,
+        "workerUrl": worker_url,
+        "accountJwt": worker_client.account_jwt(),
+    });
+    interrupted_params["testStopAfterFirstUpload"] = Value::Bool(true);
+    let interrupted = rpc_error(&mut consumer, route, 12, "backup.run", interrupted_params).await;
+    assert_eq!(
+        interrupted["code"], "publish_cloud_publish_failed",
+        "the armed interruption must cut the publish: {interrupted}"
+    );
+
+    // The store is the ground truth the health lane is checked against.
+    let store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
+    let store = rusqlite::Connection::open(&store_path).unwrap();
+    let claimed_store = store
+        .query_row("SELECT COUNT(*) FROM publication_claim_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap() as u64;
+    let uploaded_store = store
+        .query_row(
+            "SELECT COUNT(*) FROM publication_claim_batches WHERE uploaded_at IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as u64;
+    let reservation_expires_store = store
+        .query_row("SELECT expires_at FROM publication_reservations", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap() as u64;
+    drop(store);
+    assert_eq!(
+        claimed_store, 1,
+        "the interruption fires inside the first claim batch"
+    );
+    assert_eq!(
+        uploaded_store, 0,
+        "the batch marker lands only after the whole batch, which the cut preempted"
+    );
+
+    // The supervisor's health line carries the in-flight publish with those
+    // exact counts — answered from the snapshot, with no store read on the
+    // probe path.
+    let probe = control_rpc(
+        &mut consumer,
+        90,
+        serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+    )
+    .await;
+    assert_eq!(
+        probe.header.ty,
+        FrameType::Response,
+        "health probe must answer: {}",
+        String::from_utf8_lossy(&probe.body)
+    );
+    let probe_body: Value = serde_json::from_slice(&probe.body).unwrap();
+    let detail = probe_body["detail"].as_str().expect("health detail text");
+    assert!(
+        detail.contains("publish=IN_FLIGHT gen=1 batches=1/1 uploaded=0"),
+        "the health line must name the publish and its progress: {detail}"
+    );
+    assert!(
+        detail.contains("reservation_expires_in=") && detail.contains("reservation_expires_at="),
+        "the reservation countdown and absolute expiry must be on the line: {detail}"
+    );
+    assert_eq!(probe_body["metrics"]["publish"]["state"], json!("in_flight"));
+    assert_eq!(
+        probe_body["metrics"]["publish"]["claimedBatches"],
+        json!(claimed_store),
+        "the health metric must equal the durable claim-batch count"
+    );
+    assert_eq!(
+        probe_body["metrics"]["publish"]["uploadedBatches"],
+        json!(uploaded_store)
+    );
+    assert_eq!(
+        probe_body["metrics"]["publish"]["reservationExpiresAtUnixMs"],
+        json!(reservation_expires_store)
+    );
+
+    // backup.status derives from the same durable rows and must agree.
+    let status = rpc(
+        &mut consumer,
+        route,
+        13,
+        "backup.status",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status["result"]["publish"]["state"], json!("in_flight"), "{status}");
+    assert_eq!(status["result"]["publish"]["claimedBatches"], json!(claimed_store));
+    assert_eq!(status["result"]["publish"]["uploadedBatches"], json!(uploaded_store));
+    assert_eq!(
+        status["result"]["publish"]["reservationExpiresAtUnixMs"],
+        json!(reservation_expires_store)
+    );
+
+    // Resume: the interrupted publish lands, the reservation is consumed,
+    // and both surfaces must then say idle in as many words.
+    let resumed = rpc(
+        &mut consumer,
+        route,
+        14,
+        "backup.publish",
+        serde_json::json!({
+            "workerUrl": worker_url,
+            "accountJwt": worker_client.account_jwt(),
+        }),
+    )
+    .await;
+    assert_eq!(resumed["result"]["generation"], json!(1), "{resumed}");
+
+    let probe = control_rpc(
+        &mut consumer,
+        91,
+        serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+    )
+    .await;
+    let probe_body: Value = serde_json::from_slice(&probe.body).unwrap();
+    let detail = probe_body["detail"].as_str().expect("health detail text");
+    assert!(
+        detail.contains("publish=idle"),
+        "a landed publish must read idle explicitly: {detail}"
+    );
+    assert!(
+        !detail.contains("IN_FLIGHT"),
+        "nothing remains in flight after the publish lands: {detail}"
+    );
+    assert_eq!(probe_body["metrics"]["publish"]["state"], json!("idle"));
+    let status = rpc(
+        &mut consumer,
+        route,
+        15,
+        "backup.status",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status["result"]["publish"]["state"], json!("idle"), "{status}");
+    });
 }
