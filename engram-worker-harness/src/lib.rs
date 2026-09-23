@@ -1026,6 +1026,22 @@ impl WorkerHarness {
 
 impl Drop for WorkerHarness {
     fn drop(&mut self) {
+        // Cleanup below deletes the only record of why the runtime failed. A
+        // test that panics because the Worker stopped answering would
+        // otherwise report just "error sending request", with the Worker's
+        // own exit status and log gone. So when unwinding, print both first.
+        if std::thread::panicking() {
+            let exited = self.worker.as_mut().map(|worker| worker.child.try_wait());
+            let log = self.logs();
+            let tail: Vec<&str> = log.lines().rev().take(60).collect();
+            eprintln!(
+                "real Worker on port {} at test failure: process {:?}\n--- last {} lines of the Wrangler log ---\n{}",
+                self.port,
+                exited,
+                tail.len(),
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
+        }
         self.stop_worker();
         drop(self.jwks.take());
         let _ = fs::remove_dir_all(&self.root);
