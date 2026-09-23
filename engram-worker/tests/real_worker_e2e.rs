@@ -120,6 +120,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         device_auth_cold_backfill_does_not_hydrate_populated_objects,
         &["auth"],
     ),
+    (
+        "production_sized_declaration_is_stored_and_validates_head_pages",
+        production_sized_declaration_is_stored_and_validates_head_pages,
+        &["publish"],
+    ),
 ];
 
 enum SuiteFixture {
@@ -2147,6 +2152,165 @@ fn assert_bounded(
         ));
     }
     Ok(())
+}
+
+/// Require a status and, for a refusal, the reason the route named in its body.
+fn assert_reply(
+    response: &real_worker::HttpResponse,
+    status: u16,
+    body_contains: &str,
+    label: &str,
+) -> Result<(), String> {
+    let body = response.text();
+    if response.status != status || !body.contains(body_contains) {
+        return Err(format!(
+            "{label}: expected HTTP {status} naming {body_contains:?}, got {} {body:?}",
+            response.status
+        ));
+    }
+    Ok(())
+}
+
+/// A declaration in the shape of a production generation (~30k closure
+/// members, one support edge each) is far larger than the Durable Object's
+/// 2 MB per-value SQL cap, which is the `SQLITE_TOOBIG` production hit on
+/// HeadCasBegin. Begin must store it, and later page and commit requests must
+/// read it back and validate against it.
+///
+/// Long skipped-entry reasons push the entry records past the first 512 KiB
+/// stored slice, so the accepted entry pages are checked against bytes that
+/// only a correct reassembly of more than one slice can produce.
+fn production_sized_declaration_is_stored_and_validates_head_pages(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    const MEMBERS: u32 = 30_000;
+    const CAPTURED_ENTRIES: u32 = 256;
+    const SKIPPED_ENTRIES: u32 = 1_024;
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x7a, 1_000_000)?;
+    let pub_id = [0x7b; 16];
+    let manifest_id = [0x7c; 16];
+    let manifest = object_wire(account.id, manifest_id, 0x7d, ObjectType::Manifest);
+    let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&manifest_id),
+        &manifest,
+        Some((&receipt, &claims)),
+    )?;
+    assert_status(stored.status, 200, "production-sized manifest PUT")?;
+
+    let id_with = |tag: u8, index: u32| {
+        let mut id = [tag; 16];
+        id[..4].copy_from_slice(&index.to_be_bytes());
+        id
+    };
+    let skipped = (0..SKIPPED_ENTRIES).map(|index| PublicationEntry {
+        entry_pseudonym: id_with(0x5e, index),
+        disposition: PublicationDisposition::Skipped(format!("{index:04} {}", "s".repeat(700))),
+        object_count: 0,
+    });
+    let captured = (0..CAPTURED_ENTRIES).map(|index| PublicationEntry {
+        entry_pseudonym: id_with(0xce, index),
+        disposition: PublicationDisposition::Captured,
+        object_count: u64::from(MEMBERS / CAPTURED_ENTRIES)
+            + u64::from(index < MEMBERS % CAPTURED_ENTRIES),
+    });
+    let declaration = PublicationDeclaration {
+        entries: skipped.chain(captured).collect(),
+        closure: (0..MEMBERS)
+            .map(|index| PublishClaim {
+                object_id: id_with(0x0b, index),
+                object_type: ObjectType::Chunk as u8,
+                wire_len: 4_096 + u64::from(index),
+                wire_b3: *blake3::hash(&index.to_be_bytes()).as_bytes(),
+            })
+            .collect(),
+        support: (0..MEMBERS)
+            .map(|index| PublicationSupport {
+                entry_pseudonym: id_with(0xce, index % CAPTURED_ENTRIES),
+                object_id: id_with(0x0b, index),
+            })
+            .collect(),
+    };
+    declaration.validate().map_err(str::to_owned)?;
+    let serialized = serde_json::to_vec(&declaration)
+        .map_err(|error| error.to_string())?
+        .len();
+    if serialized <= 2 * 1024 * 1024 {
+        return Err(format!(
+            "fixture must exceed the 2 MB SQL value cap, serialized {serialized} bytes"
+        ));
+    }
+
+    let head_hash = [0x7e; 32];
+    let begun = account.publish(&PublishRequest::HeadCasBegin {
+        declaration: declaration.clone(),
+        pub_id,
+        device: account.pseudonym,
+        rank: 1,
+        manifest_id,
+        expected_manifest_id: None,
+        head_hash,
+    })?;
+    assert_reply(&begun, 200, "", "production-sized head CAS begin")?;
+
+    // Every entry page is compared with the stored declaration's records at
+    // that cursor: a copy whose last record is altered is refused as a
+    // mismatch, and only the genuine page is accepted and advances staging.
+    // Object pages are not driven because the route first requires every
+    // named object to be uploaded, which this fixture deliberately skips.
+    let mut cursor = 0u64;
+    while cursor < declaration.entries.len() as u64 {
+        let genuine = declaration.page(cursor).map_err(str::to_owned)?;
+        let page_len = genuine.len() as u64;
+        let mut altered = genuine.clone();
+        match altered.last_mut() {
+            Some(engram_core::client_ops::PublicationRecord::Entry(entry)) => {
+                entry.object_count += 1
+            }
+            other => return Err(format!("expected an entry record, got {other:?}")),
+        }
+        let refused = account.publish(&PublishRequest::HeadCasPage {
+            pub_id,
+            cursor,
+            records: altered,
+        })?;
+        assert_reply(
+            &refused,
+            409,
+            "publication_page_mismatch",
+            &format!("altered entry page at cursor {cursor}"),
+        )?;
+        let paged = account.publish(&PublishRequest::HeadCasPage {
+            pub_id,
+            cursor,
+            records: genuine,
+        })?;
+        assert_reply(
+            &paged,
+            200,
+            "",
+            &format!("genuine entry page at cursor {cursor}"),
+        )?;
+        cursor += page_len;
+    }
+
+    // Commit reads the stored declaration's length and sees staging stopped short.
+    let commit = account.publish(&PublishRequest::HeadCasCommit {
+        pub_id,
+        device: account.pseudonym,
+        rank: 1,
+        manifest_id,
+        head_hash,
+    })?;
+    assert_reply(
+        &commit,
+        409,
+        "publication_incomplete",
+        "commit of a partially staged declaration",
+    )
 }
 
 fn assert_status(actual: u16, expected: u16, label: &str) -> Result<(), String> {
