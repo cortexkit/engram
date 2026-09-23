@@ -876,9 +876,77 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             object_id: page_map_id,
         }],
     };
-    for request in [
-        PublishRequest::HeadCasBegin {
+    let begin = PublishRequest::HeadCasBegin {
+        declaration: declaration.clone(),
+        pub_id: publication,
+        device: pseudonym,
+        rank: 1,
+        manifest_id,
+        expected_manifest_id: None,
+        head_hash: [0x7c; 32],
+    };
+    let page = PublishRequest::HeadCasPage {
+        pub_id: publication,
+        cursor: 0,
+        records: declaration.page(0).unwrap(),
+    };
+    // Each step is sent twice. The second send is the retry a client makes
+    // when the first reply is lost after the step committed, which is how a
+    // fully uploaded publication once wedged in production. Both steps must
+    // answer a retry exactly as they answered the original.
+    use engram_core::client_ops::PublishRouteReply;
+    for (label, request, expected) in [
+        ("begin", &begin, PublishRouteReply::HeadCasBegun),
+        ("begin retry", &begin, PublishRouteReply::HeadCasBegun),
+        (
+            "page",
+            &page,
+            PublishRouteReply::HeadCasPageReady { next_cursor: 3 },
+        ),
+        (
+            "page retry",
+            &page,
+            PublishRouteReply::HeadCasPageReady { next_cursor: 3 },
+        ),
+    ] {
+        let (status, body) = post_publish(&base_url, account_id, &token, control_head, request);
+        assert_eq!(status, 200, "{label} failed: {body}");
+        let reply: PublishRouteReply = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply, expected, "{label}");
+    }
+    // The same id with anything the first begin fixed changed is a different
+    // publication, not a retry, and stays refused.
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &token,
+        control_head,
+        &PublishRequest::HeadCasBegin {
             declaration: declaration.clone(),
+            pub_id: publication,
+            device: pseudonym,
+            rank: 1,
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [0x7d; 32],
+        },
+    );
+    assert_eq!(
+        status, 409,
+        "a different begin under the same id was accepted: {body}"
+    );
+    assert_eq!(body, "publication_declaration_exists");
+    // Same staged fields, different declaration: also a different publication.
+    let mut other_declaration = declaration.clone();
+    other_declaration.entries[0].entry_pseudonym = [0x7a; 16];
+    other_declaration.support[0].entry_pseudonym = [0x7a; 16];
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &token,
+        control_head,
+        &PublishRequest::HeadCasBegin {
+            declaration: other_declaration,
             pub_id: publication,
             device: pseudonym,
             rank: 1,
@@ -886,22 +954,26 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             expected_manifest_id: None,
             head_hash: [0x7c; 32],
         },
-        PublishRequest::HeadCasPage {
-            pub_id: publication,
-            cursor: 0,
-            records: declaration.page(0).unwrap(),
-        },
-        PublishRequest::HeadCasCommit {
+    );
+    assert_eq!(
+        status, 409,
+        "a begin with a different declaration under the same id was accepted: {body}"
+    );
+    assert_eq!(body, "publication_declaration_exists");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &token,
+        control_head,
+        &PublishRequest::HeadCasCommit {
             pub_id: publication,
             device: pseudonym,
             rank: 1,
             manifest_id,
             head_hash: [0x7c; 32],
         },
-    ] {
-        let (status, body) = post_publish(&base_url, account_id, &token, control_head, &request);
-        assert_eq!(status, 200, "publish settlement failed: {body}");
-    }
+    );
+    assert_eq!(status, 200, "publish settlement failed: {body}");
 
     let mismatched_pub = [0x7d; 16];
     let mismatched_len = bad_size_wire.len() as u64 + 1;
@@ -2166,10 +2238,30 @@ fn begin_stores_the_complete_declaration_and_refuses_manifest_support() {
         process_publish(rows, request.clone(), 2).unwrap();
         assert_eq!(
             rows.publication_declaration(&pub_id).unwrap(),
-            Some(declaration)
+            Some(declaration.clone())
         );
+        // An identical begin is a retry after a lost reply and is answered
+        // as the original was; the same id under any other declaration is not.
         assert_eq!(
             process_publish(rows, request, 3),
+            Ok(PublishReply::HeadCasBegun)
+        );
+        let mut other = declaration;
+        other.entries[0].entry_pseudonym = [0xb7; 16];
+        assert_eq!(
+            process_publish(
+                rows,
+                PublishRequest::HeadCasBegin {
+                    pub_id,
+                    declaration: other,
+                    device: [0xb3; 16],
+                    rank: 1,
+                    manifest_id: [0xb4; 16],
+                    expected_manifest_id: None,
+                    head_hash: [0xb5; 32],
+                },
+                3
+            ),
             Err(RowsError::Conflict("publication_declaration_exists".into()))
         );
         let invalid_pub = [0xb6; 16];

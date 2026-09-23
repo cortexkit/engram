@@ -954,7 +954,28 @@ pub fn process_publish<S: AccountRows>(
             }) {
                 return Err(publish_invalid("publication_manifest_in_closure"));
             }
-            if rows.publication_declaration(&pub_id)?.is_some() {
+            if let Some(existing) = rows.publication_declaration(&pub_id)? {
+                // A begin whose reply was lost has already installed its
+                // declaration, generation and staged row, so the client's retry
+                // arrives here. Refusing it wedged a fully uploaded publication
+                // in production: the first begin committed as the Durable Object
+                // went away, and every retry then got
+                // publication_declaration_exists until the reservation expired
+                // and the whole upload was discarded. The retry is the same
+                // request, so answer it the same way, but only when everything
+                // the first begin fixed matches exactly. Any difference is a
+                // different publication reusing the id, and stays refused.
+                let replay = existing == declaration
+                    && rows.staged_settlement(&pub_id)?.is_some_and(|staged| {
+                        staged.device == device
+                            && staged.rank == rank
+                            && staged.manifest_id == manifest_id
+                            && staged.head_hash == head_hash
+                            && staged.parent_manifest_id == expected_manifest_id
+                    });
+                if replay {
+                    return Ok(PublishReply::HeadCasBegun);
+                }
                 return Err(publish_conflict("publication_declaration_exists"));
             }
             if rows.generation(&device, rank)?.is_some() {
@@ -1029,6 +1050,26 @@ pub fn process_publish<S: AccountRows>(
             let mut staged = rows
                 .staged_settlement(&pub_id)?
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
+            let replayed_end = cursor.saturating_add(records.len() as u64);
+            if replayed_end <= staged.cursor {
+                // A page already installed, retried because its reply was lost
+                // (or because a replayed begin restarted the client at zero).
+                // Answer it as it was answered the first time, without installing
+                // anything, but only if it is exactly the declared slice.
+                let reservation = rows
+                    .reservation(&pub_id)?
+                    .ok_or_else(|| publish_conflict("reservation_missing"))?;
+                if reservation.state != ReservationState::Open || reservation.expires_at <= now {
+                    return Err(publish_conflict("reservation_expired"));
+                }
+                rows.publication_declaration(&pub_id)?
+                    .ok_or_else(|| publish_conflict("publication_declaration_missing"))?
+                    .verify_page(cursor, &records)
+                    .map_err(publish_conflict)?;
+                return Ok(PublishReply::HeadCasPageReady {
+                    next_cursor: replayed_end,
+                });
+            }
             if staged.cursor != cursor {
                 return Err(publish_conflict("publication_cursor_mismatch"));
             }
