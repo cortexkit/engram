@@ -1240,7 +1240,7 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
         // field must say idle in as many words — an absent field and an idle
         // publisher answer "is a restart safe" as different statements.
         assert!(
-            body.contains("publish=idle"),
+            body.contains("publishing=idle"),
             "probe {i} must state the publisher is idle: {body}"
         );
     }

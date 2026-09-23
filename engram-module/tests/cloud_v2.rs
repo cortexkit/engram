@@ -1345,7 +1345,7 @@ async fn rb1_export_is_not_gated_by_the_cloud_plane_version_preflight() {
 /// IN_FLIGHT with exactly the claim-batch progress the store holds — the
 /// operator reading the line before a cut is deciding what a restart
 /// interrupts. After the publish resumes and lands, both surfaces must say
-/// publish=idle explicitly, because an absent field and an idle publisher
+/// publishing=idle explicitly, because an absent field and an idle publisher
 /// are different statements about restart safety.
 #[test]
 fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
@@ -1460,25 +1460,25 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     let probe_body: Value = serde_json::from_slice(&probe.body).unwrap();
     let detail = probe_body["detail"].as_str().expect("health detail text");
     assert!(
-        detail.contains("publish=IN_FLIGHT gen=1 batches=1/1 uploaded=0"),
+        detail.contains("publishing=IN_FLIGHT gen=1 batches=1/1 uploaded=0"),
         "the health line must name the publish and its progress: {detail}"
     );
     assert!(
         detail.contains("reservation_expires_in=") && detail.contains("reservation_expires_at="),
         "the reservation countdown and absolute expiry must be on the line: {detail}"
     );
-    assert_eq!(probe_body["metrics"]["publish"]["state"], json!("in_flight"));
+    assert_eq!(probe_body["metrics"]["publishing"]["state"], json!("in_flight"));
     assert_eq!(
-        probe_body["metrics"]["publish"]["claimedBatches"],
+        probe_body["metrics"]["publishing"]["claimedBatches"],
         json!(claimed_store),
         "the health metric must equal the durable claim-batch count"
     );
     assert_eq!(
-        probe_body["metrics"]["publish"]["uploadedBatches"],
+        probe_body["metrics"]["publishing"]["uploadedBatches"],
         json!(uploaded_store)
     );
     assert_eq!(
-        probe_body["metrics"]["publish"]["reservationExpiresAtUnixMs"],
+        probe_body["metrics"]["publishing"]["reservationExpiresAtUnixMs"],
         json!(reservation_expires_store)
     );
 
@@ -1491,11 +1491,11 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
         serde_json::json!({}),
     )
     .await;
-    assert_eq!(status["result"]["publish"]["state"], json!("in_flight"), "{status}");
-    assert_eq!(status["result"]["publish"]["claimedBatches"], json!(claimed_store));
-    assert_eq!(status["result"]["publish"]["uploadedBatches"], json!(uploaded_store));
+    assert_eq!(status["result"]["publishing"]["state"], json!("in_flight"), "{status}");
+    assert_eq!(status["result"]["publishing"]["claimedBatches"], json!(claimed_store));
+    assert_eq!(status["result"]["publishing"]["uploadedBatches"], json!(uploaded_store));
     assert_eq!(
-        status["result"]["publish"]["reservationExpiresAtUnixMs"],
+        status["result"]["publishing"]["reservationExpiresAtUnixMs"],
         json!(reservation_expires_store)
     );
 
@@ -1523,14 +1523,14 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     let probe_body: Value = serde_json::from_slice(&probe.body).unwrap();
     let detail = probe_body["detail"].as_str().expect("health detail text");
     assert!(
-        detail.contains("publish=idle"),
+        detail.contains("publishing=idle"),
         "a landed publish must read idle explicitly: {detail}"
     );
     assert!(
         !detail.contains("IN_FLIGHT"),
         "nothing remains in flight after the publish lands: {detail}"
     );
-    assert_eq!(probe_body["metrics"]["publish"]["state"], json!("idle"));
+    assert_eq!(probe_body["metrics"]["publishing"]["state"], json!("idle"));
     let status = rpc(
         &mut consumer,
         route,
@@ -1539,6 +1539,6 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
         serde_json::json!({}),
     )
     .await;
-    assert_eq!(status["result"]["publish"]["state"], json!("idle"), "{status}");
+    assert_eq!(status["result"]["publishing"]["state"], json!("idle"), "{status}");
     });
 }
