@@ -193,7 +193,7 @@ pub trait AccountRows {
 
 | Route | Operations | Credential |
 |---|---|---|
-| `POST /a/:id/lifecycle` | GenesisCreate, Reseed, ReseedConfirm/Override, PurgeRequest, QuotaSet, RetentionPolicySet, ReleaseEntryFloor, ReclaimUnknown | account JWT only (human) |
+| `POST /a/:id/lifecycle` | GenesisCreate (carries a device-signed genesis record); raising QuotaSet (JWT alone); every destructive act (PurgeRequest, RetentionPolicySet, ReleaseEntryFloors, ReclaimUnknown, Reseed, ReseedConfirm, ReseedOverride, QuotaLower) as a signed `Lifecycle` control record | account JWT, plus a record signed by a roster device (ReseedOverride: the recovery authority) for every destructive act; see `DESTRUCTIVE_AUTH.md` |
 | `POST /a/:id/roster` | ControlHeadCas (add/revoke/rekey/recovery-reset) | device token, exact-head fenced |
 | `POST /a/:id/publish` | Reserve, ClaimBatch, HeadCas{Begin,Page,Commit}, JournalAppend, ReattestGenerations, ReattestEntries | device token, exact-head fenced (Reattest ops admitted under the reconstruction freeze) |
 | `POST /a/:id/restore` | PinSet, PinRenew, PinRelease | device token |
