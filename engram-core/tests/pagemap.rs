@@ -204,7 +204,7 @@ fn fixed_width_page_map_rows_have_expected_encoded_size() {
         .map(|index| PageMapRow {
             page_index: index as u32,
             page_digest: *blake3::hash(&(index as u64).to_le_bytes()).as_bytes(),
-            slab: Some(slab.clone()),
+            slab: Some(std::sync::Arc::new(slab.clone())),
             offset: (index % 256) as u16,
         })
         .collect::<Vec<_>>();
@@ -792,7 +792,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                         PageMapRow {
                             page_index: page_idx,
                             page_digest: [(page_idx % 250) as u8; 32],
-                            slab: Some(slab_ref.clone()),
+                            slab: Some(std::sync::Arc::new(slab_ref.clone())),
                             offset: off as u16,
                         },
                     );
@@ -852,7 +852,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                         PageMapRow {
                             page_index: page_idx,
                             page_digest: [(page_idx % 250) as u8; 32],
-                            slab: Some(slab_ref.clone()),
+                            slab: Some(std::sync::Arc::new(slab_ref.clone())),
                             offset: off as u16,
                         },
                     );
@@ -879,7 +879,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                         PageMapRow {
                             page_index: page_idx,
                             page_digest: [(page_idx % 250) as u8; 32],
-                            slab: Some(slab_ref.clone()),
+                            slab: Some(std::sync::Arc::new(slab_ref.clone())),
                             offset: off as u16,
                         },
                     );
@@ -902,7 +902,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                 PageMapRow {
                     page_index: page_idx,
                     page_digest: [(page_idx % 250) as u8; 32],
-                    slab: Some(slab_ref),
+                    slab: Some(std::sync::Arc::new(slab_ref)),
                     offset: 0,
                 },
             );
@@ -947,7 +947,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                 PageMapRow {
                     page_index: p,
                     page_digest: [p as u8; 32],
-                    slab: Some(SlabRef {
+                    slab: Some(std::sync::Arc::new(SlabRef {
                         object_id: slab_id,
                         digest: [0; 32],
                         encoding_id: 1,
@@ -955,7 +955,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
                         raw_len: 4096 * 50,
                         wire_len: 4096 * 50 + 43,
                         wire_b3: [0; 32],
-                    }),
+                    })),
                     offset: (p % 50) as u16,
                 },
             );
@@ -1053,7 +1053,7 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
         PageMapRow {
             page_index: 0,
             page_digest: [1; 32],
-            slab: Some(SlabRef {
+            slab: Some(std::sync::Arc::new(SlabRef {
                 object_id: slab_a,
                 digest: [1; 32],
                 encoding_id: 1,
@@ -1061,13 +1061,13 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
                 raw_len: 4096,
                 wire_len: 4139,
                 wire_b3: [1; 32],
-            }),
+            })),
             offset: 0,
         },
         PageMapRow {
             page_index: 1,
             page_digest: [2; 32],
-            slab: Some(SlabRef {
+            slab: Some(std::sync::Arc::new(SlabRef {
                 object_id: slab_b,
                 digest: [2; 32],
                 encoding_id: 1,
@@ -1075,7 +1075,7 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
                 raw_len: 4096,
                 wire_len: 4139,
                 wire_b3: [2; 32],
-            }),
+            })),
             offset: 0,
         },
     ];
@@ -1147,7 +1147,7 @@ fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
         rows: vec![PageMapRow {
             page_index: 0,
             page_digest: [3; 32],
-            slab: Some(SlabRef {
+            slab: Some(std::sync::Arc::new(SlabRef {
                 object_id: [0x51; 16],
                 digest: [3; 32],
                 encoding_id: 1,
@@ -1155,7 +1155,7 @@ fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
                 raw_len: 4096,
                 wire_len: 4139,
                 wire_b3: [3; 32],
-            }),
+            })),
             offset: 0,
         }],
     };
@@ -1249,7 +1249,7 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
         rows: vec![PageMapRow {
             page_index: 0,
             page_digest: [0xaa; 32], // planted wrong digest
-            slab: Some(SlabRef {
+            slab: Some(std::sync::Arc::new(SlabRef {
                 object_id: slab_id,
                 digest: [0; 32],
                 encoding_id: 1,
@@ -1257,7 +1257,7 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
                 raw_len: 4096,
                 wire_len: 4139,
                 wire_b3: [0; 32],
-            }),
+            })),
             offset: 0,
         }],
     };
@@ -1489,7 +1489,7 @@ fn test_pagemap_shrink_tombstones_and_totality() {
             PageMapRow {
                 page_index: 0,
                 page_digest: [1; 32],
-                slab: Some(SlabRef {
+                slab: Some(std::sync::Arc::new(SlabRef {
                     object_id: [1; 16],
                     digest: [1; 32],
                     encoding_id: 1,
@@ -1497,13 +1497,13 @@ fn test_pagemap_shrink_tombstones_and_totality() {
                     raw_len: 4096,
                     wire_len: 4139,
                     wire_b3: [1; 32],
-                }),
+                })),
                 offset: 0,
             },
             PageMapRow {
                 page_index: 2,
                 page_digest: [2; 32],
-                slab: Some(SlabRef {
+                slab: Some(std::sync::Arc::new(SlabRef {
                     object_id: [2; 16],
                     digest: [2; 32],
                     encoding_id: 1,
@@ -1511,7 +1511,7 @@ fn test_pagemap_shrink_tombstones_and_totality() {
                     raw_len: 4096,
                     wire_len: 4139,
                     wire_b3: [2; 32],
-                }),
+                })),
                 offset: 0,
             },
         ],
@@ -1545,7 +1545,7 @@ fn test_pagemap_repack_cap_escalation() {
             PageMapRow {
                 page_index: p,
                 page_digest: [p as u8; 32],
-                slab: Some(SlabRef {
+                slab: Some(std::sync::Arc::new(SlabRef {
                     object_id: slab_id,
                     digest: [0; 32],
                     encoding_id: 1,
@@ -1553,7 +1553,7 @@ fn test_pagemap_repack_cap_escalation() {
                     raw_len: 4096 * 50,
                     wire_len: 4096 * 50 + 43,
                     wire_b3: [0; 32],
-                }),
+                })),
                 offset: (p % 50) as u16,
             },
         );
@@ -1856,7 +1856,7 @@ fn synthetic_head_map(entry_id: &str, pages: u32) -> MaterializedPageMap {
             PageMapRow {
                 page_index,
                 page_digest,
-                slab: Some(current.clone()),
+                slab: Some(std::sync::Arc::new(current.clone())),
                 offset: (page_index % 256) as u16,
             },
         );
@@ -1935,5 +1935,57 @@ fn a_production_sized_head_map_is_cached_and_reloaded_without_fetching_map_objec
             .expect("the cached map answers for its own tip");
     assert_eq!(fetches.get(), 0, "a cache hit must fetch no map object");
     assert_eq!(head.rows.len(), PAGES as usize);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every cache write leaves an outcome record a status surface can read: a
+/// failure names its error and counts up while failures repeat, and a success
+/// resets the count.
+#[test]
+fn every_cache_write_records_its_outcome() {
+    use engram_core::capture_db::{PageMapCache, PageMapCacheKey};
+    let map = synthetic_head_map("outcome_entry", 600);
+    let cache_bmk = [0x32; 32];
+    let dir = tempdir("cache-outcome");
+    let cache = PageMapCache {
+        dir: dir.join("cache"),
+        bmk: &cache_bmk,
+        account_id: [1; 16],
+        keyset_id: [2; 16],
+    };
+    let key = PageMapCacheKey {
+        entry_id: "outcome_entry".into(),
+        head_manifest_id: [4; 16],
+        tip_digest: map.tip_ref.digest,
+    };
+    assert_eq!(
+        PageMapCache::last_write_outcome(&cache.dir, "outcome_entry"),
+        None
+    );
+
+    // A key naming another tip is refused; the refusal is recorded twice over.
+    let wrong = PageMapCacheKey {
+        tip_digest: [0xAB; 32],
+        ..key.clone()
+    };
+    for attempt in 1..=2 {
+        let error = cache.store(&wrong, &map).unwrap_err();
+        let outcome = PageMapCache::last_write_outcome(&cache.dir, "outcome_entry").unwrap();
+        assert!(!outcome.written);
+        assert_eq!(outcome.error.as_deref(), Some(error.as_str()));
+        assert_eq!(outcome.consecutive_failures, attempt);
+    }
+
+    cache.store(&key, &map).unwrap();
+    let outcome = PageMapCache::last_write_outcome(&cache.dir, "outcome_entry").unwrap();
+    assert!(outcome.written, "{outcome:?}");
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.consecutive_failures, 0);
+    assert!(outcome.at_unix > 0);
+    // The record is per entry.
+    assert_eq!(
+        PageMapCache::last_write_outcome(&cache.dir, "another_entry"),
+        None
+    );
     fs::remove_dir_all(dir).unwrap();
 }
