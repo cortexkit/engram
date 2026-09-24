@@ -40,6 +40,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_restore_request")),
     };
+    // A pin must never coexist with an executing delete of an object it
+    // covers: the executor awaits R2 between its last check and the delete.
+    if let RestoreRequest::Set { device, rank, .. } = &request {
+        if let Err(error) = rows_sql::reclamation_tasks::pin_set_admission(rows, device, *rank) {
+            return Some(match error {
+                RowsError::Conflict(code) => typed_error(409, &code),
+                other => Response::error(other.to_string(), 500),
+            });
+        }
+    }
     let effects = match restore_effects(rows, request) {
         Ok(effects) => effects,
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {

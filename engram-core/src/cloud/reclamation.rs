@@ -142,6 +142,32 @@ pub fn demote_entry<S: AccountRows>(
     Ok(effects)
 }
 
+/// §7.2 `grace_days = 21`: an unreferenced object is claimable for deletion
+/// only this long after `unreferenced_since`, on the server clock.
+pub const RECLAMATION_GRACE_MS: u64 = 21 * 24 * 60 * 60 * 1000;
+
+/// Whether a restore pin covers any generation referencing the object.
+/// Walks EVERY page of `object_generations` (each at most 256 rows): a pin on
+/// a generation past the first page protects the object just the same.
+pub fn any_referencing_generation_pinned<S: AccountRows>(
+    rows: &S,
+    object_id: &ObjectId,
+) -> Result<bool, RowsError> {
+    let mut after = None;
+    loop {
+        let page = rows.object_generations(object_id, after)?;
+        for (device, rank) in &page.rows {
+            if !rows.pins_on(device, *rank, None)?.rows.is_empty() {
+                return Ok(true);
+            }
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(false),
+        }
+    }
+}
+
 pub fn claim_delete<S: AccountRows>(
     rows: &S,
     object_id: ObjectId,
@@ -186,10 +212,8 @@ pub fn claim_delete<S: AccountRows>(
     if !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_has_open_hold".into()));
     }
-    for (device, rank) in rows.object_generations(&object_id, None)?.rows {
-        if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
-            return Err(RowsError::Conflict("object_generation_pinned".into()));
-        }
+    if any_referencing_generation_pinned(rows, &object_id)? {
+        return Err(RowsError::Conflict("object_generation_pinned".into()));
     }
     // Refcount counts only Retained entries, so a Quarantined (or otherwise
     // transitional) entry still referencing the object is invisible to it.
@@ -197,6 +221,15 @@ pub fn claim_delete<S: AccountRows>(
     // left the protective set.
     if rows.protective_reference(&object_id)? {
         return Err(RowsError::Conflict("object_protectively_referenced".into()));
+    }
+    // §7.3: only past grace. Session rows are the spec's one exception: they
+    // are eligible once their claim expiry has passed (checked above).
+    if object.session_provenance.is_none()
+        && object
+            .unreferenced_since
+            .is_none_or(|since| since.saturating_add(RECLAMATION_GRACE_MS) > now_ms)
+    {
+        return Err(RowsError::Conflict("delete_grace_not_elapsed".into()));
     }
     let mut registers = rows.registers()?;
     registers.delete_episode_seq = registers
@@ -254,16 +287,13 @@ pub fn confirm_delete<S: AccountRows>(
     if object.refcount != 0 || !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_regained_protection".into()));
     }
-    let generations = rows.object_generations(&object_id, None)?;
-    if generations.next.is_some() {
-        return Err(RowsError::Conflict(
-            "delete_protection_page_required".into(),
-        ));
+    // The same predicate as the claim (§7.3), session roots included: a
+    // session attesting the object as a root after the claim protects it.
+    if rows.session_root_protected(&object_id)? {
+        return Err(RowsError::Conflict("session_root_protected".into()));
     }
-    for (device, rank) in generations.rows {
-        if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
-            return Err(RowsError::Conflict("object_generation_pinned".into()));
-        }
+    if any_referencing_generation_pinned(rows, &object_id)? {
+        return Err(RowsError::Conflict("object_generation_pinned".into()));
     }
     if rows.protective_reference(&object_id)? {
         return Err(RowsError::Conflict("object_protectively_referenced".into()));

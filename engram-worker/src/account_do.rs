@@ -452,14 +452,10 @@ impl EngramAccountDo {
                 })
                 .await;
             let result = outcome.borrow_mut().take();
-            result.unwrap_or_else(|| {
-                Err(rows_sql::RowsError::Storage(
-                    transaction
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_else(|| "reclamation transaction produced no outcome".into()),
-                ))
-            })
+            rows_sql::reclamation_tasks::transaction_outcome(
+                transaction.map_err(|error| error.to_string()),
+                result,
+            )
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -468,98 +464,33 @@ impl EngramAccountDo {
         }
     }
 
-    /// One `delete_execute` page (§7.3, §7.5): for each token, write the
-    /// delete intent, re-validate the token against the rows immediately
-    /// before the R2 delete, delete, head (deleting again if a late write
-    /// landed), and only then confirm `Deleted` with the `used_bytes`
-    /// decrement.
+    /// One `delete_execute` page: the shared executor
+    /// (`reclamation_tasks::execute_delete_page`) over this object's bucket.
     async fn delete_execute_page<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &mut rows_sql::SqlRows<B>,
         now: u64,
     ) -> rows_sql::R<rows_sql::reclamation_tasks::PageReport> {
-        use rows_sql::reclamation_tasks::{self as tasks, ExecuteDecision};
-        let r2 = |error: Error| rows_sql::RowsError::Storage(format!("R2: {error}"));
-        let mut report = tasks::PageReport::default();
+        use rows_sql::reclamation_tasks::{self as tasks, TokenOutcome};
         let Some(account) = rows.account_identity()? else {
             // No request has named this account yet, so its R2 prefix is
             // unknown; wait for one rather than guess.
             tasks::defer_failed_task(rows, rows_sql::TaskKind::DeleteExecute, now)?;
-            return Ok(report);
+            return Ok(tasks::PageReport::default());
         };
-        let after = rows
-            .task(rows_sql::TaskKind::DeleteExecute)?
-            .and_then(|task| task.cursor);
-        let page = tasks::delete_execute_candidates(rows, after)?;
-        let full = page.len() == tasks::EXECUTE_PAGE_ROWS;
-        let bucket = self.env.bucket("ENGRAM_OBJECTS").map_err(r2)?;
-        let mut last = None;
-        for row in page {
-            report.examined += 1;
-            last = Some(row.object_id);
-            let token = row.token;
-            let intent = engram_core::cloud::reconstruction::DeleteIntent {
-                object_id: token.object_id,
-                wire_b3: token.wire_b3,
-                episode_seq: token.episode_seq,
-            };
-            let intent_body = serde_json::to_vec(&intent)
-                .map_err(|error| rows_sql::RowsError::InvalidInput(error.to_string()))?;
-            bucket
-                .put(tasks::intent_key(&account, &token), intent_body)
-                .execute()
-                .await
-                .map_err(r2)?;
-            match tasks::delete_execute_decision(&*rows, &token, now) {
-                ExecuteDecision::Delete => {}
-                ExecuteDecision::Wait => continue,
-                ExecuteDecision::Frozen => break,
-                ExecuteDecision::Void(reason) => {
-                    console_log!("delete token voided: {reason}");
-                    let account = account.clone();
-                    self.in_row_transaction(rows, move |page| {
-                        tasks::delete_execute_void(page, &account, &token, now)
-                    })
-                    .await?;
-                    continue;
+        let io = DoDeleteIo::new(self)?;
+        let (report, outcomes) = tasks::execute_delete_page(&io, rows, &account, now).await?;
+        for outcome in outcomes {
+            match outcome {
+                TokenOutcome::Voided(reason) => console_log!("delete token voided: {reason}"),
+                TokenOutcome::ConfirmRefused(reason) => {
+                    console_error!("delete confirm refused after the R2 delete: {reason}")
                 }
-            }
-            let key = crate::objects::object_key(&account, &token.object_id);
-            bucket.delete(&key).await.map_err(r2)?;
-            if bucket.head(&key).await.map_err(r2)?.is_some() {
-                // A payload that landed after the first delete (§7.3): delete
-                // it again, and confirm only once R2 no longer has it.
-                bucket.delete(&key).await.map_err(r2)?;
-                if bucket.head(&key).await.map_err(r2)?.is_some() {
-                    continue;
-                }
-            }
-            // One object whose confirm is refused (for example a used_bytes
-            // ledger that would underflow) must not stall every token after
-            // it: log it, leave its row DeletePending for an operator to see
-            // in /state, and carry on with the page.
-            match self
-                .in_row_transaction(rows, move |page| {
-                    tasks::delete_execute_confirm(page, &token, now)
-                })
-                .await
-            {
-                Ok(true) => report.changed += 1,
-                Ok(false) => {}
-                Err(error @ rows_sql::RowsError::Conflict(_)) => {
-                    console_error!("delete confirm refused after the R2 delete: {error}");
-                }
-                Err(error) => return Err(error),
+                _ => {}
             }
         }
-        report.complete = !full;
-        self.in_row_transaction(rows, move |page| {
-            tasks::delete_execute_finish(page, last, full, now)
-        })
-        .await?;
         Ok(report)
     }
-
     /// One `intent_revoke` page (§7.3): R2-delete queued intent keys, each
     /// idempotent by key, then drop them from `pending_revokes`.
     async fn intent_revoke_page<B: rows_sql::SqlBackend + 'static>(
@@ -617,6 +548,57 @@ impl EngramAccountDo {
             headers.set(rows_sql::HEADER_INSTANCE_NONCE, &snapshot.instance_nonce)?;
         }
         Ok(response)
+    }
+}
+
+/// The delete executor's R2 and transaction side for this Durable Object.
+pub(crate) struct DoDeleteIo<'a> {
+    account_do: &'a EngramAccountDo,
+    bucket: Bucket,
+}
+
+impl<'a> DoDeleteIo<'a> {
+    pub(crate) fn new(account_do: &'a EngramAccountDo) -> rows_sql::R<Self> {
+        Ok(Self {
+            account_do,
+            bucket: account_do
+                .env
+                .bucket("ENGRAM_OBJECTS")
+                .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?,
+        })
+    }
+}
+
+fn r2_error(error: Error) -> rows_sql::RowsError {
+    rows_sql::RowsError::Storage(format!("R2: {error}"))
+}
+
+impl<B: rows_sql::SqlBackend + 'static> rows_sql::reclamation_tasks::DeleteExecutorIo<B>
+    for DoDeleteIo<'_>
+{
+    async fn put(&self, key: &str, body: Vec<u8>) -> rows_sql::R<()> {
+        self.bucket
+            .put(key, body)
+            .execute()
+            .await
+            .map(|_| ())
+            .map_err(r2_error)
+    }
+
+    async fn delete(&self, key: &str) -> rows_sql::R<()> {
+        self.bucket.delete(key).await.map_err(r2_error)
+    }
+
+    async fn exists(&self, key: &str) -> rows_sql::R<bool> {
+        Ok(self.bucket.head(key).await.map_err(r2_error)?.is_some())
+    }
+
+    async fn transact<T, F>(&self, rows: &rows_sql::SqlRows<B>, work: F) -> rows_sql::R<T>
+    where
+        T: 'static,
+        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
+    {
+        self.account_do.in_row_transaction(rows, work).await
     }
 }
 

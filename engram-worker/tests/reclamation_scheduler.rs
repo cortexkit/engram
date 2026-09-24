@@ -670,3 +670,420 @@ fn state_counts_track_every_object_state_write() {
     );
     assert_eq!(counts["pending_deletion"], 1);
 }
+
+// ---------------------------------------------------------------------------
+// Concurrency fences around the delete executor. The Durable Object admits
+// other requests while the executor awaits R2, so these tests run the real
+// executor (`execute_delete_page`) over a fake R2 whose every await first runs
+// an injected request against the same rows.
+
+use rows_sql::reclamation_tasks::{DeleteExecutorIo, TokenOutcome};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+type Hook = Box<dyn FnMut(&str)>;
+type Guard = Box<dyn Fn(&str) -> Option<String>>;
+
+struct FakeR2 {
+    objects: RefCell<BTreeMap<String, usize>>,
+    deletes: RefCell<Vec<String>>,
+    awaits: Cell<usize>,
+    inject_at: usize,
+    hook: RefCell<Hook>,
+    /// Checked as each payload delete executes; `Some` is a violation.
+    guard: Guard,
+    violations: RefCell<Vec<String>>,
+    /// The next head of a payload reports it present once (a late write).
+    late_landing: Cell<bool>,
+}
+
+impl FakeR2 {
+    fn new(inject_at: usize, hook: Hook, guard: Guard) -> Self {
+        Self {
+            objects: RefCell::new(BTreeMap::new()),
+            deletes: RefCell::new(Vec::new()),
+            awaits: Cell::new(0),
+            inject_at,
+            hook: RefCell::new(hook),
+            guard,
+            violations: RefCell::new(Vec::new()),
+            late_landing: Cell::new(false),
+        }
+    }
+
+    /// Every await is a point where another request may run.
+    fn tick(&self, label: &str) {
+        let count = self.awaits.get() + 1;
+        self.awaits.set(count);
+        if count == self.inject_at {
+            (self.hook.borrow_mut())(label);
+        }
+    }
+}
+
+impl DeleteExecutorIo<Sqlite> for FakeR2 {
+    async fn put(&self, key: &str, body: Vec<u8>) -> R<()> {
+        self.tick("put");
+        self.objects.borrow_mut().insert(key.to_owned(), body.len());
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str) -> R<()> {
+        self.tick("delete");
+        if let Some(violation) = (self.guard)(key) {
+            self.violations.borrow_mut().push(violation);
+        }
+        self.deletes.borrow_mut().push(key.to_owned());
+        self.objects.borrow_mut().remove(key);
+        Ok(())
+    }
+
+    async fn exists(&self, key: &str) -> R<bool> {
+        self.tick("exists");
+        if !key.contains("/retired/") && self.late_landing.replace(false) {
+            return Ok(true);
+        }
+        Ok(self.objects.borrow().contains_key(key))
+    }
+
+    async fn transact<T, F>(&self, rows: &SqlRows<Sqlite>, work: F) -> R<T>
+    where
+        T: 'static,
+        F: FnOnce(&mut SqlRows<Sqlite>) -> R<T> + 'static,
+    {
+        self.tick("transact");
+        let mut page = rows.fork();
+        work(&mut page)
+    }
+}
+
+/// An account whose generation 1 is fully retired and whose only object in
+/// it, `victim`, carries a live delete claim; generation 2 is the head.
+fn claimed_retired_object() -> (SqlRows<Sqlite>, PublishClaim, u64) {
+    let mut rows = account_rows();
+    let entry = [0xf1; 16];
+    let captured = PublicationDisposition::Captured;
+    let victim = chunk(0x70, 1, 40);
+    let first = publish(
+        &mut rows,
+        1,
+        None,
+        vec![(entry, captured.clone(), vec![victim.clone()])],
+        T0,
+    );
+    publish(
+        &mut rows,
+        2,
+        Some(first.object_id),
+        vec![(entry, captured, vec![chunk(0x70, 2, 40)])],
+        T0,
+    );
+    set_retention(&mut rows, 1, T0);
+    drive(&mut rows, T0);
+    let now = T0 + PAST_GRACE;
+    tasks::retirement_page(&mut rows, now).unwrap();
+    tasks::delete_claim_page(&mut rows, now).unwrap();
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_some());
+    (rows, victim, now)
+}
+
+fn payload_key(object: &PublishClaim) -> String {
+    tasks::payload_key(ACCOUNT, &object.object_id)
+}
+
+/// Run one executor page with an injection at await number `inject_at`.
+fn execute_with(rows: &SqlRows<Sqlite>, io: &FakeR2, now: u64) -> Vec<TokenOutcome> {
+    futures_executor::block_on(tasks::execute_delete_page(io, rows, ACCOUNT, now))
+        .unwrap()
+        .1
+}
+
+/// How many awaits one executor page makes for the claimed object.
+fn awaits_in_one_page() -> usize {
+    let (rows, victim, now) = claimed_retired_object();
+    let io = FakeR2::new(0, Box::new(|_| {}), Box::new(|_| None));
+    io.objects.borrow_mut().insert(payload_key(&victim), 40);
+    execute_with(&rows, &io, now);
+    io.awaits.get()
+}
+
+#[test]
+fn a_pin_set_at_any_executor_await_never_coexists_with_the_delete() {
+    let total = awaits_in_one_page();
+    assert!(total >= 4, "the executor made only {total} awaits");
+    for inject_at in 1..=total {
+        let (rows, victim, now) = claimed_retired_object();
+        let pin_rows = RefCell::new(rows.fork());
+        let guard_rows = rows.fork();
+        let admitted = std::rc::Rc::new(Cell::new(false));
+        let admitted_in_hook = std::rc::Rc::clone(&admitted);
+        let io = FakeR2::new(
+            inject_at,
+            Box::new(move |_| {
+                // The restore route: admission check, then the pin row.
+                let mut pin_rows = pin_rows.borrow_mut();
+                if tasks::pin_set_admission(&pin_rows, &DEVICE, 1).is_ok() {
+                    pin_rows
+                        .apply(&[Effect::InsertPin(PinRow {
+                            pin_id: [0x5a; 16],
+                            device: DEVICE,
+                            rank: 1,
+                            created_at: now,
+                            expires_at: now + PAST_GRACE,
+                        })])
+                        .unwrap();
+                    admitted_in_hook.set(true);
+                }
+            }),
+            {
+                let victim_key = payload_key(&victim);
+                Box::new(move |key| {
+                    (key == victim_key
+                        && !guard_rows
+                            .pins_on(&DEVICE, 1, None)
+                            .unwrap()
+                            .rows
+                            .is_empty())
+                    .then(|| "payload deleted while a pin covered its generation".to_owned())
+                })
+            },
+        );
+        io.objects.borrow_mut().insert(payload_key(&victim), 40);
+        execute_with(&rows, &io, now);
+        assert_eq!(
+            io.violations.borrow().clone(),
+            Vec::<String>::new(),
+            "injection at await {inject_at}"
+        );
+        if admitted.get() {
+            // Only once the delete has settled may a pin be admitted.
+            assert_eq!(
+                state_of(&rows, &victim),
+                ObjectState::Deleted,
+                "injection at await {inject_at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_session_root_attestation_at_any_executor_await_never_coexists_with_the_delete() {
+    let session_ref = [0x5e; 16];
+    let object_id = [0x77; 16];
+    let setup = || {
+        let mut rows = account_rows();
+        let mut registers = rows.registers().unwrap();
+        registers.used_bytes = 40;
+        rows.apply(&[
+            Effect::UpdateRegisters(registers),
+            Effect::InsertObject(ObjectRow {
+                object_id,
+                object_type: engram_core::envelope::ObjectType::Chunk as u8,
+                state: ObjectState::DeletePending,
+                wire_len: 40,
+                wire_b3: [0x77; 32],
+                upload_seq: 1,
+                refcount: 0,
+                unreferenced_since: Some(T0),
+                session_provenance: Some(SessionProvenance {
+                    session_ref,
+                    claim_seq: 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    account_generation: 1,
+                    key_epoch: 0,
+                }),
+                claim_expiry: Some(T0),
+            }),
+        ])
+        .unwrap();
+        let now = T0 + PAST_GRACE;
+        tasks::delete_claim_page(&mut rows, now).unwrap();
+        assert!(rows.delete_claim(&object_id).unwrap().is_some());
+        (rows, now)
+    };
+    let key = tasks::payload_key(ACCOUNT, &object_id);
+    let total = {
+        let (rows, now) = setup();
+        let io = FakeR2::new(0, Box::new(|_| {}), Box::new(|_| None));
+        io.objects.borrow_mut().insert(key.clone(), 40);
+        execute_with(&rows, &io, now);
+        io.awaits.get()
+    };
+    for inject_at in 1..=total {
+        let (rows, now) = setup();
+        let attest_rows = RefCell::new(rows.fork());
+        let guard_rows = rows.fork();
+        let attested = std::rc::Rc::new(Cell::new(false));
+        let attested_in_hook = std::rc::Rc::clone(&attested);
+        let guarded_key = key.clone();
+        let io = FakeR2::new(
+            inject_at,
+            Box::new(move |_| {
+                // The SessionRootsAttest route's transaction.
+                let mut attest_rows = attest_rows.borrow_mut();
+                if let Ok(effects) = tasks::session_roots_attest_effects(
+                    &*attest_rows,
+                    &session_ref,
+                    &DEVICE,
+                    &[object_id],
+                ) {
+                    attest_rows.apply(&effects).unwrap();
+                    attested_in_hook.set(true);
+                }
+            }),
+            Box::new(move |deleted| {
+                (deleted == guarded_key && guard_rows.session_root_protected(&object_id).unwrap())
+                    .then(|| "payload deleted while attested as a session root".to_owned())
+            }),
+        );
+        io.objects.borrow_mut().insert(key.clone(), 40);
+        execute_with(&rows, &io, now);
+        assert_eq!(
+            io.violations.borrow().clone(),
+            Vec::<String>::new(),
+            "injection at await {inject_at}"
+        );
+        assert!(
+            !attested.get(),
+            "attestation of a claimed or deleted root was admitted at await {inject_at}"
+        );
+    }
+}
+
+#[test]
+fn a_late_payload_is_deleted_again_only_after_revalidation() {
+    let (rows, victim, now) = claimed_retired_object();
+    let reseed_rows = RefCell::new(rows.fork());
+    // Await 3 is the head after the first delete (put, delete, exists).
+    let io = FakeR2::new(
+        3,
+        Box::new(move |label| {
+            assert_eq!(label, "exists");
+            // A reseed during the head: the token's episode is now stale.
+            let mut reseed_rows = reseed_rows.borrow_mut();
+            let mut registers = reseed_rows.registers().unwrap();
+            registers.account_generation += 1;
+            reseed_rows
+                .apply(&[Effect::UpdateRegisters(registers)])
+                .unwrap();
+        }),
+        Box::new(|_| None),
+    );
+    io.objects.borrow_mut().insert(payload_key(&victim), 40);
+    io.late_landing.set(true);
+    let outcomes = execute_with(&rows, &io, now);
+    assert!(
+        matches!(outcomes.as_slice(), [TokenOutcome::Voided(_)]),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        io.deletes
+            .borrow()
+            .iter()
+            .filter(|key| **key == payload_key(&victim))
+            .count(),
+        1,
+        "no second delete under a token that failed re-validation"
+    );
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+}
+
+#[test]
+fn delete_confirm_reads_registers_after_the_r2_awaits() {
+    let (rows, victim, now) = claimed_retired_object();
+    let before = rows.registers().unwrap().used_bytes;
+    let reserve_rows = RefCell::new(rows.fork());
+    // Await 2 is the payload delete: a reservation lands meanwhile.
+    let io = FakeR2::new(
+        2,
+        Box::new(move |label| {
+            assert_eq!(label, "delete");
+            let mut reserve_rows = reserve_rows.borrow_mut();
+            let mut registers = reserve_rows.registers().unwrap();
+            registers.used_bytes += 1_000;
+            registers.delete_episode_seq += 5;
+            reserve_rows
+                .apply(&[Effect::UpdateRegisters(registers)])
+                .unwrap();
+        }),
+        Box::new(|_| None),
+    );
+    io.objects.borrow_mut().insert(payload_key(&victim), 40);
+    let episode_before = rows.registers().unwrap().delete_episode_seq;
+    assert_eq!(execute_with(&rows, &io, now), vec![TokenOutcome::Deleted]);
+    let after = rows.registers().unwrap();
+    assert_eq!(after.used_bytes, before + 1_000 - victim.wire_len);
+    assert_eq!(after.delete_episode_seq, episode_before + 5);
+}
+
+#[test]
+fn a_pin_past_the_first_object_generations_page_blocks_the_claim() {
+    let mut rows = account_rows();
+    let object_id = [0x99; 16];
+    let first_device = [0xa0; 16];
+    let second_device = [0xb0; 16];
+    let mut effects = vec![Effect::InsertObject(ObjectRow {
+        object_id,
+        object_type: engram_core::envelope::ObjectType::Chunk as u8,
+        state: ObjectState::Live,
+        wire_len: 10,
+        wire_b3: [0x99; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: Some(T0),
+        session_provenance: None,
+        claim_expiry: None,
+    })];
+    // 250 generations on one device and 60 on another: the first 256-row
+    // page ends inside the second device's ranks.
+    for (device, ranks) in [(first_device, 1..=250u64), (second_device, 1..=60u64)] {
+        for rank in ranks {
+            let mut manifest_id = device;
+            manifest_id[14] = (rank >> 8) as u8;
+            manifest_id[15] = rank as u8;
+            effects.push(Effect::InsertGeneration(GenerationRow {
+                device,
+                rank,
+                manifest_id,
+                commit_hash: [0; 32],
+                parent_manifest_id: None,
+                published_at: T0,
+                key_epoch: 0,
+                state: GenerationState::Retained,
+                retire_after: None,
+            }));
+            effects.push(Effect::InsertSupport(SupportRow {
+                device,
+                rank,
+                object_id,
+                active_entries: 0,
+            }));
+        }
+    }
+    effects.push(Effect::InsertPin(PinRow {
+        pin_id: [0x31; 16],
+        device: second_device,
+        rank: 30,
+        created_at: T0,
+        expires_at: T0 + 10 * PAST_GRACE,
+    }));
+    rows.apply(&effects).unwrap();
+    assert_eq!(
+        engram_core::cloud::reclamation::claim_delete(&rows, object_id, T0 + PAST_GRACE),
+        Err(RowsError::Conflict("object_generation_pinned".into()))
+    );
+}
+
+#[test]
+fn a_failed_commit_is_not_reported_as_success() {
+    assert_eq!(tasks::transaction_outcome(Ok(()), Some(Ok(7))), Ok(7));
+    assert!(tasks::transaction_outcome(Err("commit failed".into()), Some(Ok(7))).is_err());
+    assert_eq!(
+        tasks::transaction_outcome::<u8>(
+            Err("rolled back".into()),
+            Some(Err(RowsError::Conflict("x".into())))
+        ),
+        Err(RowsError::Conflict("x".into()))
+    );
+}

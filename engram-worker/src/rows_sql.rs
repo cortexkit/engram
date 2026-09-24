@@ -2690,9 +2690,11 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         id: &ObjectId,
         after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        let after = cursor_blob::<16>(after)?;
+        // The cursor is the full (device, rank) key: paging by device alone
+        // would skip the remaining ranks of the device a page ended on.
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
         let (sql, params) = match after {
-            Some(device) => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) WHERE device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec())]),
+            Some((device, rank)) => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) WHERE (device,rank)>(?,?) ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Integer(rank as i64)]),
             None => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec())]),
         };
         let rows = self
@@ -2703,8 +2705,10 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .iter()
             .map(|row| Ok((fixed(row.device.clone(), "device")?, row.rank as u64)))
             .collect::<R<Vec<_>>>()?;
-        let next =
-            (decoded.len() == PAGE_CAP).then(|| hex_cursor(&decoded.last().expect("full page").0));
+        let next = (decoded.len() == PAGE_CAP).then(|| {
+            let (device, rank) = decoded.last().expect("full page");
+            engram_core::cloud::rows::generation_key_cursor(device, *rank)
+        });
         Page::new(decoded, next)
     }
 

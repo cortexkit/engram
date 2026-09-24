@@ -22,6 +22,9 @@ use engram_core::cloud::reconstruction::{DeleteIntent, ReconstructionState, Surv
 use rows_sql::*;
 use std::sync::{Arc, Mutex};
 
+/// Grace window every non-session delete claim must be past.
+const G: u64 = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
+
 struct C9SqlEnvironment {
     connection: Mutex<rusqlite::Connection>,
 }
@@ -309,7 +312,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     // claimable only once it is Retired (§4, §7.3).
     for id in old_ids {
         assert_eq!(
-            claim_delete(rows, id, 10),
+            claim_delete(rows, id, G + 10),
             Err(RowsError::Conflict("object_protectively_referenced".into()))
         );
     }
@@ -321,7 +324,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     }])
     .unwrap();
     for id in old_ids {
-        let effects = claim_delete(rows, id, 10).unwrap();
+        let effects = claim_delete(rows, id, G + 10).unwrap();
         rows.apply(&effects).unwrap();
         checkpoints.push(("delete_claim", rows.registers().unwrap().used_bytes));
     }
@@ -336,7 +339,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
                 .unwrap()
                 .unwrap()
                 .token,
-            200_011,
+            G + 200_011,
         )
         .unwrap(),
     )
@@ -352,7 +355,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
                 .unwrap()
                 .unwrap()
                 .token,
-            200_012,
+            G + 200_012,
         )
         .unwrap(),
     )
@@ -485,7 +488,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
         } else if action == 1 && !claimable.is_empty() {
             let index = random as usize % claimable.len();
             let object_id = claimable.swap_remove(index);
-            rows.apply(&claim_delete(rows, object_id, step + 100).unwrap())
+            rows.apply(&claim_delete(rows, object_id, G + step + 100).unwrap())
                 .unwrap();
             claimed.push(object_id);
         } else if !claimed.is_empty() {
@@ -496,7 +499,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
                 &confirm_delete(
                     rows,
                     &rows.delete_claim(&object_id).unwrap().unwrap().token,
-                    step + 100,
+                    G + step + 100,
                 )
                 .unwrap(),
             )
@@ -505,7 +508,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
         } else if !claimable.is_empty() {
             let index = random as usize % claimable.len();
             let object_id = claimable.swap_remove(index);
-            rows.apply(&claim_delete(rows, object_id, step + 100).unwrap())
+            rows.apply(&claim_delete(rows, object_id, G + step + 100).unwrap())
                 .unwrap();
             claimed.push(object_id);
         }

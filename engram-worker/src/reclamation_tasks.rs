@@ -21,8 +21,9 @@
 use super::*;
 use engram_core::cloud::reclamation::{claim_delete, confirm_delete, confirmed_delete_effects};
 
-/// §7.2 `grace_days = 21`, on the server clock.
-pub const RECLAMATION_GRACE_MS: u64 = 21 * 24 * 60 * 60 * 1000;
+/// §7.2 `grace_days = 21`, on the server clock. Defined in the core so that
+/// `claim_delete` itself enforces it on every path.
+pub use engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
 /// How long a finished walk waits before looking again for work that no event
 /// announces: a `keep_days` window moving with the clock, a pin that lapsed,
 /// a candidate refused earlier because it was still protected.
@@ -914,7 +915,8 @@ pub fn delete_claim_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Pa
             }
             Err(RowsError::Conflict(code))
                 if code == "object_generation_pinned"
-                    || code == "object_protectively_referenced" =>
+                    || code == "object_protectively_referenced"
+                    || code == "session_root_protected" =>
             {
                 let Some(object) = rows.object(&object_id)? else {
                     continue;
@@ -922,11 +924,14 @@ pub fn delete_claim_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Pa
                 if object.state != ObjectState::DeletePending {
                     continue;
                 }
-                let state = if rows.protective_reference(&object_id)? {
-                    ObjectState::Live
-                } else {
-                    ObjectState::ProtectedUnknown
-                };
+                // A session root is referenced as surely as a protective
+                // entry: it goes back to Live and stays reusable.
+                let state =
+                    if code == "session_root_protected" || rows.protective_reference(&object_id)? {
+                        ObjectState::Live
+                    } else {
+                        ObjectState::ProtectedUnknown
+                    };
                 let mut effects = vec![Effect::UpdateObjectState {
                     id: object_id,
                     state,
@@ -1065,6 +1070,15 @@ pub fn delete_execute_void<S: AccountRows>(
     token: &DeleteToken,
     now: u64,
 ) -> R<()> {
+    // Only the claim this token names is voided. A token that no longer
+    // matches the stored claim (a stale or forged one offered to the route)
+    // must not cancel the claim that is actually in force.
+    if rows
+        .delete_claim(&token.object_id)?
+        .is_none_or(|row| row.token != *token)
+    {
+        return Ok(());
+    }
     let mut effects = vec![
         Effect::RemoveDelete(token.object_id),
         Effect::QueueIntentRevoke(intent_key(account, token)),
@@ -1121,6 +1135,250 @@ pub fn delete_execute_finish<S: AccountRows>(
         }
     };
     rows.apply(&[effect])
+}
+
+/// Combine a storage transaction's own result with the result its work
+/// captured. Work that succeeded is reported as success only when the
+/// transaction also committed: if the commit failed, the work's writes are
+/// gone and reporting its captured success would hide that.
+pub fn transaction_outcome<T>(committed: Result<(), String>, captured: Option<R<T>>) -> R<T> {
+    match (committed, captured) {
+        (_, Some(Err(error))) => Err(error),
+        (Ok(()), Some(Ok(value))) => Ok(value),
+        (Err(error), Some(Ok(_))) => Err(RowsError::Storage(format!(
+            "row transaction failed to commit: {error}"
+        ))),
+        (Err(error), None) => Err(RowsError::Storage(error)),
+        (Ok(()), None) => Err(RowsError::Storage(
+            "row transaction produced no outcome".into(),
+        )),
+    }
+}
+
+/// R2 key of an object payload, as `objects::object_key` writes it.
+pub fn payload_key(account: &str, object_id: &ObjectId) -> String {
+    format!("{account}/{}", hex_of(object_id))
+}
+
+/// The R2 and transaction side of the delete executor. The Durable Object
+/// implements it over its bucket and storage transactions; host tests
+/// implement it over a map and use its awaits to inject concurrent requests.
+#[allow(async_fn_in_trait)]
+pub trait DeleteExecutorIo<B: SqlBackend> {
+    async fn put(&self, key: &str, body: Vec<u8>) -> R<()>;
+    async fn delete(&self, key: &str) -> R<()>;
+    async fn exists(&self, key: &str) -> R<bool>;
+    /// Run synchronous row work as one storage transaction.
+    async fn transact<T, F>(&self, rows: &SqlRows<B>, work: F) -> R<T>
+    where
+        T: 'static,
+        F: FnOnce(&mut SqlRows<B>) -> R<T> + 'static;
+}
+
+/// What the executor did with one token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenOutcome {
+    /// Gone from R2, row `Deleted`, `used_bytes` settled.
+    Deleted,
+    /// Kept for a later page (edge window open, or R2 still shows a payload).
+    Waiting,
+    /// Reclamation is frozen; the page stops.
+    Frozen,
+    /// Re-validation failed; the token was voided and R2 was not touched
+    /// under it.
+    Voided(String),
+    /// The payload is gone but the confirm was refused; the row is left
+    /// `DeletePending` for an operator to see in `/state`.
+    ConfirmRefused(String),
+    /// The row no longer carries this token.
+    NotConfirmed,
+}
+
+/// Validate and act on one decision; `Some` ends the token's execution.
+async fn settle_decision<B: SqlBackend, Io: DeleteExecutorIo<B>>(
+    io: &Io,
+    rows: &SqlRows<B>,
+    account: &str,
+    token: &DeleteToken,
+    now: u64,
+) -> R<Option<TokenOutcome>> {
+    Ok(match delete_execute_decision(rows, token, now) {
+        ExecuteDecision::Delete => None,
+        ExecuteDecision::Wait => Some(TokenOutcome::Waiting),
+        ExecuteDecision::Frozen => Some(TokenOutcome::Frozen),
+        ExecuteDecision::Void(reason) => {
+            let (account, token) = (account.to_owned(), token.clone());
+            io.transact(rows, move |page| {
+                delete_execute_void(page, &account, &token, now)
+            })
+            .await?;
+            Some(TokenOutcome::Voided(reason))
+        }
+    })
+}
+
+/// Execute one delete token (§7.3, §7.5): write the delete intent, then
+/// re-validate the token against the rows as the LAST step before each R2
+/// delete, with no await between the check and the delete call, head R2
+/// (deleting again, after another re-validation, if a late write landed),
+/// and only then confirm `Deleted` in a fresh transaction.
+///
+/// A restore pin or a session-root attestation that lands during any of
+/// the awaits is therefore either refused (the object carries a delete
+/// claim) or seen by the next re-validation, which voids the token.
+pub async fn execute_delete_token<B: SqlBackend, Io: DeleteExecutorIo<B>>(
+    io: &Io,
+    rows: &SqlRows<B>,
+    account: &str,
+    token: DeleteToken,
+    now: u64,
+) -> R<TokenOutcome> {
+    let intent = engram_core::cloud::reconstruction::DeleteIntent {
+        object_id: token.object_id,
+        wire_b3: token.wire_b3,
+        episode_seq: token.episode_seq,
+    };
+    let body =
+        serde_json::to_vec(&intent).map_err(|error| RowsError::InvalidInput(error.to_string()))?;
+    io.put(&intent_key(account, &token), body).await?;
+    if let Some(outcome) = settle_decision(io, rows, account, &token, now).await? {
+        return Ok(outcome);
+    }
+    let key = payload_key(account, &token.object_id);
+    io.delete(&key).await?;
+    if io.exists(&key).await? {
+        // A payload that landed after the first delete (§7.3). The head was
+        // an await, so re-validate before deleting again.
+        if let Some(outcome) = settle_decision(io, rows, account, &token, now).await? {
+            return Ok(outcome);
+        }
+        io.delete(&key).await?;
+        if io.exists(&key).await? {
+            return Ok(TokenOutcome::Waiting);
+        }
+    }
+    match io
+        .transact(rows, move |page| delete_execute_confirm(page, &token, now))
+        .await
+    {
+        Ok(true) => Ok(TokenOutcome::Deleted),
+        Ok(false) => Ok(TokenOutcome::NotConfirmed),
+        Err(RowsError::Conflict(reason)) => Ok(TokenOutcome::ConfirmRefused(reason)),
+        Err(error) => Err(error),
+    }
+}
+
+/// One `delete_execute` page over the tokens after the task cursor.
+pub async fn execute_delete_page<B: SqlBackend, Io: DeleteExecutorIo<B>>(
+    io: &Io,
+    rows: &SqlRows<B>,
+    account: &str,
+    now: u64,
+) -> R<(PageReport, Vec<TokenOutcome>)> {
+    let after = rows
+        .task(TaskKind::DeleteExecute)?
+        .and_then(|task| task.cursor);
+    let page = delete_execute_candidates(rows, after)?;
+    let full = page.len() == EXECUTE_PAGE_ROWS;
+    let mut report = PageReport::default();
+    let mut outcomes = Vec::with_capacity(page.len());
+    let mut last = None;
+    for row in page {
+        report.examined += 1;
+        last = Some(row.object_id);
+        let outcome = execute_delete_token(io, rows, account, row.token, now).await?;
+        if outcome == TokenOutcome::Deleted {
+            report.changed += 1;
+        }
+        let frozen = outcome == TokenOutcome::Frozen;
+        outcomes.push(outcome);
+        if frozen {
+            break;
+        }
+    }
+    report.complete = !full;
+    io.transact(rows, move |page| {
+        delete_execute_finish(page, last, full, now)
+    })
+    .await?;
+    Ok((report, outcomes))
+}
+
+// ------------------------------------------------------ concurrent admission
+
+/// Admission check for `PinSet`: refuse while any object the generation
+/// supports carries a live delete claim. A pin admitted then could land while
+/// the executor awaits R2 and see its payload deleted anyway; refusing it
+/// keeps a pin and an executing delete of an object it covers from ever
+/// coexisting. The client retries after the delete settles.
+pub fn pin_set_admission<B: SqlBackend>(rows: &SqlRows<B>, device: &Pseudonym, rank: u64) -> R<()> {
+    if rows.exists(
+        "SELECT 1 AS value FROM v2_support s JOIN v2_deletes d ON d.object_id=s.object_id WHERE s.device=? AND s.rank=? LIMIT 1",
+        &[blob(device), int(rank)],
+    )? {
+        return Err(RowsError::Conflict("generation_delete_in_progress".into()));
+    }
+    Ok(())
+}
+
+/// Row effects of `SessionRootsAttest`, computed from the rows as they are
+/// NOW: the route heads R2 first, and the delete executor may have claimed
+/// or deleted a root during those awaits. A root that is `DeletePending`,
+/// `Deleted`, or carries a delete claim is refused rather than set `Live`.
+pub fn session_roots_attest_effects<S: AccountRows>(
+    rows: &S,
+    session_ref: &SessionRef,
+    device: &Pseudonym,
+    roots: &[ObjectId],
+) -> R<Vec<Effect>> {
+    let mut effects = Vec::with_capacity(roots.len().saturating_mul(2));
+    for object_id in roots {
+        let object = rows
+            .object(object_id)?
+            .ok_or_else(|| RowsError::Conflict("session_root_object_missing".into()))?;
+        if object
+            .session_provenance
+            .as_ref()
+            .is_none_or(|provenance| provenance.session_ref != *session_ref)
+        {
+            return Err(RowsError::Conflict(
+                "session_root_provenance_mismatch".into(),
+            ));
+        }
+        if matches!(
+            object.state,
+            ObjectState::DeletePending | ObjectState::Deleted
+        ) || rows.delete_claim(object_id)?.is_some()
+        {
+            return Err(RowsError::Conflict("session_root_delete_pending".into()));
+        }
+        effects.push(Effect::UpdateObjectState {
+            id: *object_id,
+            state: ObjectState::Live,
+        });
+        effects.push(Effect::UpdateObjectUnreferencedSince {
+            id: *object_id,
+            at: Some(rows.request_time()),
+        });
+    }
+    let previous = rows
+        .session_roots(session_ref, device)?
+        .map_or_else(Vec::new, |row| row.roots);
+    for object_id in roots.iter().filter(|root| !previous.contains(root)) {
+        effects.push(Effect::InsertSessionRoot {
+            session_ref: *session_ref,
+            device: *device,
+            object_id: *object_id,
+        });
+    }
+    for object_id in previous.iter().filter(|root| !roots.contains(root)) {
+        effects.push(Effect::RemoveSessionRoot {
+            session_ref: *session_ref,
+            device: *device,
+            object_id: *object_id,
+        });
+    }
+    Ok(effects)
 }
 
 // ------------------------------------------------------------ intent revoke

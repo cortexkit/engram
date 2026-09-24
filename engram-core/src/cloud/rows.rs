@@ -87,6 +87,12 @@ pub fn generation_cursor(row: &GenerationRow) -> Cursor {
     format!("{device}{:016x}", row.rank)
 }
 
+/// The same cursor as [`generation_cursor`], from a bare (device, rank) key.
+pub fn generation_key_cursor(device: &Pseudonym, rank: u64) -> Cursor {
+    let device: String = device.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{device}{rank:016x}")
+}
+
 pub fn decode_generation_cursor(cursor: &str) -> R<(Pseudonym, u64)> {
     if cursor.len() != 48 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(RowsError::InvalidInput("invalid_generation_cursor".into()));
@@ -1073,14 +1079,25 @@ impl AccountRows for MemRows {
     fn object_generations(
         &self,
         id: &ObjectId,
-        _after: Option<Cursor>,
+        after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        let rows = self
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let rows: Vec<(Pseudonym, u64)> = self
             .object_gen_index
             .get(id)
-            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|key| after.is_none_or(|after| *key > after))
+                    .take(PAGE_CAP)
+                    .collect()
+            })
             .unwrap_or_default();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP).then(|| {
+            let (device, rank) = rows.last().expect("full page");
+            generation_key_cursor(device, *rank)
+        });
+        Page::new(rows, next)
     }
 
     fn open_holds_on(&self, id: &ObjectId, _after: Option<Cursor>) -> R<Page<PubId>> {
