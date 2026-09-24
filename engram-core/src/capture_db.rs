@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
@@ -66,11 +67,18 @@ impl SlabRef {
     }
 }
 
+/// One page of a page map.
+///
+/// `slab` is shared: a slab holds up to 256 pages, and every row naming it
+/// points at one allocation instead of carrying its own copy of the 104-byte
+/// reference. At 1.65 million pages that is the difference between about
+/// 150 and 48 bytes a row, and a head map is held (sometimes twice) for the
+/// whole of a capture. Equality still compares the reference's contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageMapRow {
     pub page_index: u32,
     pub page_digest: [u8; 32],
-    pub slab: Option<SlabRef>,
+    pub slab: Option<Arc<SlabRef>>,
     pub offset: u16,
 }
 
@@ -132,7 +140,7 @@ fn collect_page_map_slab_refs(rows: &[PageMapRow]) -> Result<Vec<SlabRef>, PageM
             }
         }
     }
-    Ok(refs.into_values().collect())
+    Ok(refs.into_values().map(Arc::unwrap_or_clone).collect())
 }
 
 fn encode_page_map_rows(rows: &[PageMapRow], slabs: &[SlabRef]) -> Result<Vec<u8>, PageMapError> {
@@ -143,13 +151,26 @@ fn encode_page_map_row_iter<'r>(
     rows: impl ExactSizeIterator<Item = &'r PageMapRow>,
     slabs: &[SlabRef],
 ) -> Result<Vec<u8>, PageMapError> {
+    let mut encoded = Vec::new();
+    encode_page_map_row_iter_into(rows, slabs, &mut encoded)?;
+    Ok(encoded)
+}
+
+/// Append the wire rows to `out`, so a caller that frames them (the cache
+/// body) does not hold a second copy of a map-sized buffer.
+fn encode_page_map_row_iter_into<'r>(
+    rows: impl ExactSizeIterator<Item = &'r PageMapRow>,
+    slabs: &[SlabRef],
+    out: &mut Vec<u8>,
+) -> Result<(), PageMapError> {
     let refs = slab_refs_by_id(slabs)?;
     let encoded_len = rows
         .len()
         .checked_mul(PageMapRowWire::WIDTH)
         .ok_or_else(|| PageMapError::InternalSizeBound("row byte length overflow".into()))?;
-    let mut encoded = vec![0; encoded_len];
-    for (row, wire) in rows.zip(encoded.as_chunks_mut::<{ PageMapRowWire::WIDTH }>().0) {
+    let start = out.len();
+    out.resize(start + encoded_len, 0);
+    for (row, wire) in rows.zip(out[start..].as_chunks_mut::<{ PageMapRowWire::WIDTH }>().0) {
         wire[PageMapRowWire::PAGE_INDEX..PageMapRowWire::PAGE_DIGEST]
             .copy_from_slice(&row.page_index.to_le_bytes());
         wire[PageMapRowWire::PAGE_DIGEST..PageMapRowWire::SLAB_OBJECT_ID]
@@ -163,7 +184,7 @@ fn encode_page_map_row_iter<'r>(
                         hex(&slab.object_id)
                     )));
                 };
-                if **header_slab != *slab {
+                if **header_slab != **slab {
                     return Err(PageMapError::ChainBroken(format!(
                         "row {} disagrees with the map header for slab {}",
                         row.page_index,
@@ -178,7 +199,7 @@ fn encode_page_map_row_iter<'r>(
         };
         wire[PageMapRowWire::OFFSET..PageMapRowWire::WIDTH].copy_from_slice(&offset.to_le_bytes());
     }
-    Ok(encoded)
+    Ok(())
 }
 
 fn decode_page_map_rows(bytes: &[u8], slabs: &[SlabRef]) -> Result<Vec<PageMapRow>, PageMapError> {
@@ -189,7 +210,11 @@ fn decode_page_map_rows(bytes: &[u8], slabs: &[SlabRef]) -> Result<Vec<PageMapRo
             PageMapRowWire::WIDTH
         )));
     }
-    let refs = slab_refs_by_id(slabs)?;
+    // One shared reference per slab, cloned (a pointer copy) into its rows.
+    let refs: HashMap<[u8; 16], Arc<SlabRef>> = slab_refs_by_id(slabs)?
+        .into_iter()
+        .map(|(id, slab)| (id, Arc::new(slab.clone())))
+        .collect();
     let mut rows = Vec::with_capacity(bytes.len() / PageMapRowWire::WIDTH);
     for wire in bytes.as_chunks::<{ PageMapRowWire::WIDTH }>().0 {
         let page_index = u32::from_le_bytes(
@@ -227,7 +252,7 @@ fn decode_page_map_rows(bytes: &[u8], slabs: &[SlabRef]) -> Result<Vec<PageMapRo
                     "row {page_index} slab offset {offset} exceeds u16"
                 ))
             })?;
-            (Some((*slab).clone()), offset)
+            (Some(Arc::clone(slab)), offset)
         };
         rows.push(PageMapRow {
             page_index,
@@ -260,10 +285,33 @@ impl PageMap {
         Ok(encoded)
     }
 
+    /// True when `bytes` begins with a header length that fits the object and
+    /// is followed by a JSON header, i.e. the version-2/3 binary layout.
+    fn has_binary_framing(bytes: &[u8]) -> bool {
+        let Some(len) = bytes.get(..PAGE_MAP_HEADER_LEN_BYTES) else {
+            return false;
+        };
+        let header_len = u32::from_le_bytes(len.try_into().expect("length width is fixed"));
+        (header_len as usize)
+            .checked_add(PAGE_MAP_HEADER_LEN_BYTES)
+            .is_some_and(|end| end <= bytes.len())
+            && bytes.get(PAGE_MAP_HEADER_LEN_BYTES) == Some(&b'{')
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, PageMapError> {
         // Version 1 was all JSON. It was never published, but recognize its
         // header so an old map is refused by version rather than mis-parsed.
-        if bytes.first() == Some(&b'{') {
+        //
+        // A leading `{` alone does not identify it: the binary format starts
+        // with the header length as a little-endian u32, and any header whose
+        // length is 123 mod 256 starts with 0x7B, which is `{`. Header lengths
+        // vary with the digests of the objects a header names, so about one
+        // map object in 256 hit this and was refused as corrupt. The binary
+        // framing is checked first: its JSON header begins right after the
+        // four length bytes and ends inside the object. A version-1 object
+        // cannot pass that check, because its first four bytes (`{"he`) read
+        // as a length of about 1.7 GB.
+        if bytes.first() == Some(&b'{') && !Self::has_binary_framing(bytes) {
             #[derive(serde::Deserialize)]
             struct LegacyMapVersion {
                 header: LegacyHeaderVersion,
@@ -1143,6 +1191,19 @@ pub struct PageMapCache<'a> {
 
 const PAGE_MAP_CACHE_VERSION: u16 = 1;
 
+/// Plaintext bytes sealed per envelope of a cache file.
+///
+/// The cache body is sealed as `ObjectType::PageMap`, and the envelope's
+/// bucket table for that type stops at the edge upload ceiling (about 5 MiB of
+/// ciphertext) even though the type's read-side `wire_cap` is 16 MiB. A piece
+/// sized from `wire_cap` therefore seals only while the whole body is under
+/// about 5 MiB, i.e. maps under roughly 90,000 pages; anything larger fails
+/// with `OverCap` on its first piece. The published map's emission budget is
+/// known to seal (see `emitted_pagemap_budget_stays_below_edge_seal_ceiling`),
+/// so the cache uses the same size. A 1.65-million-page map is about 90 MiB of
+/// rows, or roughly 75 pieces.
+const PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET: usize = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
+
 /// Plaintext prefix of a cache file: the lookup key plus what is needed to
 /// open and check the sealed body that follows it.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1166,11 +1227,76 @@ struct PageMapCacheBodyHeader {
     slabs: Vec<SlabRef>,
 }
 
+/// The outcome of the most recent attempt to write one entry's cached map.
+///
+/// Kept beside the cache file so a cache that never writes is visible on a
+/// status surface, not only in a log line: every capture then rebuilds the
+/// head map from map objects, which is slower and can fetch from the cloud,
+/// and nothing else would show it. `consecutive_failures` counts failed writes
+/// since the last success, so "fails every time" reads as a growing number.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageMapCacheWriteOutcome {
+    pub written: bool,
+    pub at_unix: u64,
+    /// Why the write failed; `None` when it succeeded.
+    pub error: Option<String>,
+    pub consecutive_failures: u64,
+}
+
+fn page_map_cache_file_stem(entry_id: &str) -> String {
+    hex(&blake3::hash(entry_id.as_bytes()).as_bytes()[..16])
+}
+
 impl PageMapCache<'_> {
     fn path(&self, entry_id: &str) -> PathBuf {
-        let name = blake3::hash(entry_id.as_bytes());
         self.dir
-            .join(format!("{}.pagemap", hex(&name.as_bytes()[..16])))
+            .join(format!("{}.pagemap", page_map_cache_file_stem(entry_id)))
+    }
+
+    fn outcome_path(dir: &Path, entry_id: &str) -> PathBuf {
+        dir.join(format!(
+            "{}.outcome.json",
+            page_map_cache_file_stem(entry_id)
+        ))
+    }
+
+    /// The last recorded write outcome for `entry_id` in the cache directory
+    /// `dir`, or `None` if no write was ever attempted there. Needs no key:
+    /// the record holds no map content.
+    pub fn last_write_outcome(dir: &Path, entry_id: &str) -> Option<PageMapCacheWriteOutcome> {
+        serde_json::from_slice(&fs::read(Self::outcome_path(dir, entry_id)).ok()?).ok()
+    }
+
+    /// Record the outcome of a write. Best effort: failing to record must not
+    /// turn a successful cache write into an error, and a failed write is
+    /// already being reported to the caller.
+    fn record_write_outcome(&self, entry_id: &str, result: &Result<(), String>) {
+        let previous_failures = Self::last_write_outcome(&self.dir, entry_id)
+            .filter(|outcome| !outcome.written)
+            .map_or(0, |outcome| outcome.consecutive_failures);
+        let outcome = PageMapCacheWriteOutcome {
+            written: result.is_ok(),
+            at_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs()),
+            error: result.as_ref().err().cloned(),
+            consecutive_failures: if result.is_ok() {
+                0
+            } else {
+                previous_failures + 1
+            },
+        };
+        let Ok(bytes) = serde_json::to_vec(&outcome) else {
+            return;
+        };
+        if fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let path = Self::outcome_path(&self.dir, entry_id);
+        let temporary = path.with_extension("json.tmp");
+        if fs::write(&temporary, bytes).is_err() || fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
     }
 
     fn context(&self, seal_object_id: [u8; 16]) -> crate::envelope::ObjectContext {
@@ -1184,22 +1310,32 @@ impl PageMapCache<'_> {
         }
     }
 
-    fn read_file(&self, entry_id: &str) -> Option<(PageMapCacheFileHeader, Vec<u8>)> {
-        let bytes = fs::read(self.path(entry_id)).ok()?;
-        let header_len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
-        let header_end = 4usize.checked_add(header_len)?;
-        let header: PageMapCacheFileHeader =
-            serde_json::from_slice(bytes.get(4..header_end)?).ok()?;
+    /// The plaintext prefix of the cache file for `entry_id`, and the file
+    /// positioned at the sealed body. Reading only the prefix matters: a
+    /// production-sized body is about 90 MiB, and a key lookup needs none of it.
+    fn read_header(&self, entry_id: &str) -> Option<(PageMapCacheFileHeader, fs::File)> {
+        let mut file = fs::File::open(self.path(entry_id)).ok()?;
+        let mut len = [0u8; 4];
+        file.read_exact(&mut len).ok()?;
+        // The prefix is a small JSON object; a length beyond this is a
+        // corrupt file, not a reason to allocate.
+        let header_len = u32::from_le_bytes(len) as usize;
+        if header_len > 1024 * 1024 {
+            return None;
+        }
+        let mut header = vec![0u8; header_len];
+        file.read_exact(&mut header).ok()?;
+        let header: PageMapCacheFileHeader = serde_json::from_slice(&header).ok()?;
         if header.version != PAGE_MAP_CACHE_VERSION {
             return None;
         }
-        Some((header, bytes[header_end..].to_vec()))
+        Some((header, file))
     }
 
     /// The key of the map currently cached for `entry_id`, read from the
     /// plaintext prefix only.
     pub fn peek_key(&self, entry_id: &str) -> Option<PageMapCacheKey> {
-        let (header, _) = self.read_file(entry_id)?;
+        let (header, _) = self.read_header(entry_id)?;
         Some(PageMapCacheKey {
             entry_id: entry_id.to_string(),
             head_manifest_id: header.head_manifest_id,
@@ -1219,22 +1355,29 @@ impl PageMapCache<'_> {
     /// ancestor by `materialize_page_map_onto`, which checks by object id and
     /// digest that it really is one before using any of its rows.
     pub fn load_any(&self, entry_id: &str) -> Option<(PageMapCacheKey, MaterializedPageMap)> {
-        let (header, sealed) = self.read_file(entry_id)?;
+        let (header, mut file) = self.read_header(entry_id)?;
         let context = self.context(header.seal_object_id);
+        // Open the sealed pieces one at a time straight from the file, so the
+        // whole sealed body is never held beside the opened one.
         let mut body = Vec::new();
-        let mut rest = sealed.as_slice();
+        let mut wire = Vec::new();
         for len in &header.chunk_wire_lens {
-            let len = usize::try_from(*len).ok()?;
-            if len > rest.len() {
+            if *len > crate::envelope::wire_cap(ObjectType::PageMap) {
                 return None;
             }
-            let (wire, tail) = rest.split_at(len);
-            body.extend_from_slice(&crate::envelope::open(self.bmk, &context, wire).ok()?);
-            rest = tail;
+            wire.resize(usize::try_from(*len).ok()?, 0);
+            file.read_exact(&mut wire).ok()?;
+            body.extend_from_slice(&crate::envelope::open(self.bmk, &context, &wire).ok()?);
         }
-        if !rest.is_empty() || *blake3::hash(&body).as_bytes() != header.body_digest {
+        drop(wire);
+        // Trailing bytes after the last piece mean the file is not the one
+        // the prefix describes.
+        if file.read(&mut [0u8; 1]).ok()? != 0
+            || *blake3::hash(&body).as_bytes() != header.body_digest
+        {
             return None;
         }
+        drop(file);
         let body_header_len = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
         let body_header_end = 4usize.checked_add(body_header_len)?;
         let body_header: PageMapCacheBodyHeader =
@@ -1249,6 +1392,7 @@ impl PageMapCache<'_> {
             return None;
         }
         let rows = decode_page_map_rows(&body[body_header_end..], &body_header.slabs).ok()?;
+        drop(body);
         if rows.len() != body_header.header.page_count as usize {
             return None;
         }
@@ -1271,7 +1415,16 @@ impl PageMapCache<'_> {
     /// Replace the cached map for `key.entry_id`. The file is written beside
     /// its final name and renamed over it, so a crash leaves the old map or the
     /// new one, never a torn file that could be mistaken for either.
+    ///
+    /// Every attempt, successful or not, is recorded for
+    /// [`PageMapCache::last_write_outcome`].
     pub fn store(&self, key: &PageMapCacheKey, map: &MaterializedPageMap) -> Result<(), String> {
+        let result = self.store_file(key, map);
+        self.record_write_outcome(&key.entry_id, &result);
+        result
+    }
+
+    fn store_file(&self, key: &PageMapCacheKey, map: &MaterializedPageMap) -> Result<(), String> {
         if map.header.entry_id != key.entry_id || map.tip_ref.digest != key.tip_digest {
             return Err(format!(
                 "refusing to cache a map for {} under a key for {}: the key must name the \
@@ -1282,7 +1435,9 @@ impl PageMapCache<'_> {
         let mut slabs = BTreeMap::new();
         for row in map.rows.values() {
             if let Some(slab) = &row.slab {
-                slabs.entry(slab.object_id).or_insert_with(|| slab.clone());
+                slabs
+                    .entry(slab.object_id)
+                    .or_insert_with(|| SlabRef::clone(slab));
             }
         }
         let slabs: Vec<SlabRef> = slabs.into_values().collect();
@@ -1295,20 +1450,20 @@ impl PageMapCache<'_> {
             slabs: slabs.clone(),
         })
         .map_err(|error| format!("encode cache header: {error}"))?;
-        let rows = encode_page_map_row_iter(map.rows.values(), &slabs)
-            .map_err(|error| format!("encode cache rows: {error}"))?;
-        let mut body = Vec::with_capacity(4 + body_header.len() + rows.len());
+        let mut body = Vec::with_capacity(
+            4 + body_header.len() + map.rows.len().saturating_mul(PAGE_MAP_ROW_BYTES),
+        );
         body.extend_from_slice(&(body_header.len() as u32).to_le_bytes());
         body.extend_from_slice(&body_header);
-        body.extend_from_slice(&rows);
-        drop(rows);
+        encode_page_map_row_iter_into(map.rows.values(), &slabs, &mut body)
+            .map_err(|error| format!("encode cache rows: {error}"))?;
 
         let mut seal_object_id = [0u8; 16];
         getrandom::getrandom(&mut seal_object_id).map_err(|error| error.to_string())?;
         let context = self.context(seal_object_id);
         let mut sealed = Vec::new();
         let mut chunk_wire_lens = Vec::new();
-        for piece in body.chunks(page_map_plaintext_budget()) {
+        for piece in body.chunks(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET) {
             let mut nonce = [0u8; 24];
             getrandom::getrandom(&mut nonce).map_err(|error| error.to_string())?;
             let wire = crate::envelope::seal(self.bmk, &context, &nonce, piece)
@@ -1629,7 +1784,7 @@ impl Staging<'_> {
             })?;
             let read_transaction_hold = hold_started.elapsed();
 
-            let mut digest_index: HashMap<[u8; 32], (SlabRef, u16)> = HashMap::new();
+            let mut digest_index: HashMap<[u8; 32], (Arc<SlabRef>, u16)> = HashMap::new();
             if let Some(head) = head_map {
                 for row in head.rows.values() {
                     if let Some(slab) = &row.slab {
@@ -1673,7 +1828,8 @@ impl Staging<'_> {
                         current_slab_rows.push((idx, offset_in_slab, digest));
 
                         if current_slab_rows.len() == slab_pages {
-                            let slab_ref = self.seal_slab(&current_slab_bytes, mint_object_id)?;
+                            let slab_ref =
+                                Arc::new(self.seal_slab(&current_slab_bytes, mint_object_id)?);
                             for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
                                 verify_page_row(
                                     page_size,
@@ -1692,7 +1848,7 @@ impl Staging<'_> {
                                     offset: p_off,
                                 });
                             }
-                            sealed_slabs.push(slab_ref);
+                            sealed_slabs.push(SlabRef::clone(&slab_ref));
                             current_slab_bytes.clear();
                         }
                     }
@@ -1708,7 +1864,8 @@ impl Staging<'_> {
                         current_slab_rows.push((idx, offset_in_slab, digest));
 
                         if current_slab_rows.len() == slab_pages {
-                            let slab_ref = self.seal_slab(&current_slab_bytes, mint_object_id)?;
+                            let slab_ref =
+                                Arc::new(self.seal_slab(&current_slab_bytes, mint_object_id)?);
                             for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
                                 verify_page_row(
                                     page_size,
@@ -1727,7 +1884,7 @@ impl Staging<'_> {
                                     offset: p_off,
                                 });
                             }
-                            sealed_slabs.push(slab_ref);
+                            sealed_slabs.push(SlabRef::clone(&slab_ref));
                             current_slab_bytes.clear();
                         }
                     } else {
@@ -1744,7 +1901,7 @@ impl Staging<'_> {
             }
 
             if !current_slab_rows.is_empty() {
-                let slab_ref = self.seal_slab(&current_slab_bytes, mint_object_id)?;
+                let slab_ref = Arc::new(self.seal_slab(&current_slab_bytes, mint_object_id)?);
                 for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
                     verify_page_row(
                         page_size,
@@ -1763,7 +1920,7 @@ impl Staging<'_> {
                         offset: p_off,
                     });
                 }
-                sealed_slabs.push(slab_ref);
+                sealed_slabs.push(SlabRef::clone(&slab_ref));
                 current_slab_bytes.clear();
             }
 
@@ -2387,8 +2544,8 @@ mod tests {
         split.entries.extend(files.entries);
         split.closure.extend(files.closure);
         let declaration = crate::publish::publication_declaration(&split, &[0; 32]).unwrap();
-        let head =
-            materialize_page_map(&capture.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        let head = materialize_page_map(&capture.map_tip, &|obj| fetch_staged_map(&st, obj))
+            .unwrap_or_else(|error| panic!("materialize the staged head map: {error}"));
         assert!(head.map_objects.len() > 2);
         assert!(head
             .map_objects
@@ -2509,7 +2666,7 @@ mod tests {
                 PageMapRow {
                     page_index: index,
                     page_digest: *blake3::hash(&index.to_le_bytes()).as_bytes(),
-                    slab: Some(SlabRef {
+                    slab: Some(std::sync::Arc::new(SlabRef {
                         object_id,
                         digest: [255; 32],
                         encoding_id: u8::MAX,
@@ -2517,7 +2674,7 @@ mod tests {
                         raw_len: u64::MAX,
                         wire_len: u64::MAX,
                         wire_b3: [255; 32],
-                    }),
+                    })),
                     offset: (index % 256) as u16,
                 }
             })
@@ -2541,7 +2698,7 @@ mod tests {
     #[test]
     fn legacy_production_projection_size_breakdown() {
         let mut map = shape_map(1);
-        let mut slab = map.rows[0].slab.clone().unwrap();
+        let mut slab = SlabRef::clone(map.rows[0].slab.as_ref().unwrap());
         slab.object_id = [255; 16];
         map.rows.clear();
         map.header.kind = PageMapKind::Patch;
@@ -2594,7 +2751,7 @@ mod tests {
             let mut expected_id = [255; 16];
             expected_id[..4].copy_from_slice(&(index / 256).to_le_bytes());
             assert_eq!(
-                row.slab.unwrap(),
+                *row.slab.unwrap(),
                 SlabRef {
                     object_id: expected_id,
                     digest: [255; 32],
@@ -2756,7 +2913,7 @@ mod tests {
         let row = PageMapRow {
             page_index: 0,
             page_digest: *blake3::hash(&[0; 512]).as_bytes(),
-            slab: Some(slab.clone()),
+            slab: Some(Arc::new(slab.clone())),
             offset: 0,
         };
         let chunk_bytes =

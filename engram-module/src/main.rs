@@ -1384,6 +1384,25 @@ fn page_map_cache<'a>(
     }
 }
 
+/// The last page-map cache write for `entry_id`, as reported on
+/// `backup.status`. A cache that fails on every write makes every capture
+/// rebuild the head map from map objects; `consecutiveFailures` and the error
+/// say so here instead of only in the module's log.
+fn page_map_cache_write_status(kf: &keystore::KeystoreFile, entry_id: &str) -> serde_json::Value {
+    match engram_core::capture_db::PageMapCache::last_write_outcome(
+        &kf.data_dir().join(PAGE_MAP_CACHE_DIR),
+        entry_id,
+    ) {
+        None => json!({ "lastWrite": "none" }),
+        Some(outcome) => json!({
+            "lastWrite": if outcome.written { "written" } else { "failed" },
+            "atUnix": outcome.at_unix,
+            "error": outcome.error,
+            "consecutiveFailures": outcome.consecutive_failures,
+        }),
+    }
+}
+
 /// Reads page-map objects (and the head manifest that names their tips) for
 /// materialising a published head's map: local staging first, the cloud last.
 /// It never reads a slab.
@@ -2489,6 +2508,7 @@ impl EngramState {
                                 // the database each day; name it plainly.
                                 "capture": if status.is_base { "base" } else { "patch" },
                                 "headMapSource": status.head_map_source.map(|source| source.as_str()),
+                                "pageMapCache": page_map_cache_write_status(kf, &entry_id),
                             })).collect::<Vec<_>>(),
                         }),
                         Err(error) => json!({
@@ -17595,6 +17615,61 @@ mod tests {
         assert_eq!(observed["capture"], json!("patch"), "{status}");
         assert_eq!(observed["headMapSource"], json!("cache"));
         assert_eq!(observed["slabsReused"], third["pageDb"][0]["slabsReused"]);
+
+        drop(connection);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn backup_status_reports_the_last_page_map_cache_write_per_entry() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let (connection, params) = page_db_fixture(&data_home);
+        capture_and_mark_published(&state, &params);
+        let cache_status = |state: &EngramState| {
+            let status = state.status(&json!({}));
+            status["pageDbFragmentation"]["entries"][0]["pageMapCache"].clone()
+        };
+
+        // The head map is rebuilt and cached by the next capture.
+        touch_a_few_pages(&connection, 0xD4);
+        let mut capture_cost = None;
+        state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let written = cache_status(&state);
+        assert_eq!(written["lastWrite"], json!("written"), "{written}");
+        assert_eq!(written["consecutiveFailures"], json!(0));
+        assert_eq!(written["error"], json!(null));
+
+        // Put a directory where the cache file goes: the cached map no longer
+        // loads, the capture rebuilds it again, and this time the write fails.
+        let cache_dir = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join(PAGE_MAP_CACHE_DIR);
+        let cache_file = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "pagemap"))
+            .expect("the successful write left a cache file");
+        std::fs::remove_file(&cache_file).unwrap();
+        std::fs::create_dir_all(cache_file.join("blocker")).unwrap();
+        for (attempt, marker) in [(1, 0xE5), (2, 0xF6)] {
+            touch_a_few_pages(&connection, marker);
+            let run = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+            assert_eq!(run["pageDb"][0]["headMapSource"], json!("staging"), "{run}");
+            let failed = cache_status(&state);
+            assert_eq!(failed["lastWrite"], json!("failed"), "{failed}");
+            assert_eq!(failed["consecutiveFailures"], json!(attempt), "{failed}");
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("write cache file")),
+                "{failed}"
+            );
+        }
 
         drop(connection);
         drop(state);
