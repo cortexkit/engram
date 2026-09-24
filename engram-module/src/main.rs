@@ -5837,29 +5837,42 @@ impl EngramState {
     }
 
     fn session_scheduler_tick(&self) {
+        self.session_scheduler_tick_with_target(|| {
+            let path = config::default_path()?;
+            let cfg = config::load(&path).ok()??;
+            let (Some(worker_url), Some(jwt_path)) = (cfg.worker_url, cfg.jwt_path) else {
+                return None;
+            };
+            let jwt = config::read_jwt(&jwt_path).ok()?;
+            Some(cloud::CloudTarget::new(worker_url, jwt, None))
+        });
+    }
+
+    fn session_scheduler_tick_with_target(
+        &self,
+        target: impl FnOnce() -> Option<cloud::CloudTarget>,
+    ) {
         let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        let Ok(_guard) = RunGuard::acquire(self, RunKind::Backup) else {
             return;
         };
         let rows = match store.lease_states() {
             Ok(rows) => rows,
             Err(_) => return,
         };
-        let Some(path) = config::default_path() else {
+        if !rows.iter().any(|row| {
+            matches!(
+                row.state,
+                engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
+            )
+        }) {
+            return;
+        }
+        let Ok(_guard) = RunGuard::acquire(self, RunKind::Backup) else {
             return;
         };
-        let Ok(Some(cfg)) = config::load(&path) else {
+        let Some(target) = target() else {
             return;
         };
-        let (Some(worker_url), Some(jwt_path)) = (cfg.worker_url, cfg.jwt_path) else {
-            return;
-        };
-        let Ok(jwt) = config::read_jwt(&jwt_path) else {
-            return;
-        };
-        let target = cloud::CloudTarget::new(worker_url, jwt, None);
         self.drive_session_scheduler_tick(store, rows, &target);
     }
 
@@ -19379,7 +19392,7 @@ mod tests {
     }
 
     #[test]
-    fn session_scheduler_tick_uses_narrow_reseed_status_with_zero_sessions() {
+    fn session_scheduler_tick_with_no_renewable_leases_skips_guard_config_and_cloud() {
         let (path, state) = ceremony_test_state();
         assert!(state
             .store
@@ -19388,14 +19401,89 @@ mod tests {
             .lease_states()
             .unwrap()
             .is_empty());
-        state.session_scheduler_tick();
-        assert!(state
-            .store
-            .as_ref()
-            .unwrap()
-            .lease_states()
-            .unwrap()
-            .is_empty());
+        let (url, requests) = health_double(vec![(500, String::new())]);
+        let target = cloud::CloudTarget::new(url, "test-jwt".into(), None);
+        let mut target_built = false;
+        state.session_scheduler_tick_with_target(|| {
+            target_built = true;
+            Some(target)
+        });
+        assert!(!target_built, "idle tick must not read cloud configuration");
+        assert!(state.run_acquisitions.lock().unwrap().is_empty());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let publish = RunGuard::acquire(&state, RunKind::Publish)
+            .expect("idle session tick must leave the publish slot free");
+        drop(publish);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_scheduler_tick_with_active_lease_enters_guarded_cloud_path() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref: [0xA1; 16],
+                state: engram_store::LeaseState::Active,
+                classification_blob: None,
+                classification_term: Some(1),
+                classification_token_hash: None,
+                classification_cloud_durable: None,
+                pub_ok: engram_store::LeasePubOk::QuotaBlocked,
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: Some(0),
+            })
+            .unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let mut operations = Vec::new();
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                let (method, route, body) = mock_read_request(&mut stream);
+                operations.push(format!("{method} {route}"));
+                if method == "POST" {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        if let Some(operation) = value["operation"].as_str() {
+                            operations.push(operation.to_string());
+                        }
+                    }
+                }
+                mock_respond(
+                    &mut stream,
+                    "application/json",
+                    if method == "GET" {
+                        br#"{"account_generation":0}"#
+                    } else {
+                        br#"{}"#
+                    },
+                );
+            }
+            operations
+        });
+        state.session_scheduler_tick_with_target(|| {
+            Some(cloud::CloudTarget::new(url, "test-jwt".into(), None))
+        });
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let operations = server.join().unwrap();
+        assert!(
+            operations.iter().any(|op| op.contains("/sync-challenge")),
+            "{operations:?}"
+        );
+        assert_eq!(
+            state.run_acquisitions.lock().unwrap().as_slice(),
+            &[RunKind::Backup]
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
