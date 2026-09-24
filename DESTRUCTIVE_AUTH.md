@@ -1,129 +1,180 @@
 # Device co-signature for destructive lifecycle operations
 
-Status: design draft, not implemented. Decision owner: Ufuk, who ruled on
-2026-09-23 that destroying cloud backups must require a signature from an
+Status: design, draft 2, not implemented. Decision owner: Ufuk. His ruling on
+2026-09-23: destroying cloud backups must require a signature from an
 enrolled device, not a GitHub login alone.
+
+Draft 2 folds in an adversarial review (three models) and checks each of its
+load-bearing claims against the code. Two defects it found were live
+regardless of this design and are already fixed (see "Shipped alongside").
 
 ## The gap, at source
 
 `POST /a/<account>/lifecycle` (`engram-worker/src/lifecycle_routes.rs`)
-accepts a plain JSON body under an account JWT. The edge refuses worker
-tokens on this route (`account_route_credential_denial`, `lib.rs`), and the
-handler refuses any request carrying a device pseudonym header. So every
-lifecycle operation runs on the 900 s account JWT alone, with no
-device signature and no replay protection beyond the JWT's own lifetime:
+accepts a plain JSON body under an account JWT. The edge refuses worker tokens
+on this route (`account_route_credential_denial`, `lib.rs`), and the handler
+refuses any request carrying the device pseudonym header. So every lifecycle
+operation runs on the 900 s account JWT alone, with no device signature and no
+replay protection beyond the JWT's lifetime:
 
-| Operation | Effect | Destructive or authority-reducing? |
+| Operation | Effect | Needs a device signature? |
 |---|---|---|
-| `GenesisCreate` | first control record, roster, quota | No: already carries a device-signed genesis control record, verified against the chain. Refused once genesis exists. |
-| `PurgeRequest` | sets `purging`; every mutation is then refused and the device-token sweep deletes every object | Yes: destroys the account. |
-| `RetentionPolicySet` | sets `keep_generations` / `keep_days` | Yes when it shrinks: it is the bound retirement destroys to. |
-| `ReleaseEntryFloor` | releases the "never retire the last object-complete copy" floor for one entry | Yes: removes the last-copy safeguard. |
-| `ReclaimUnknown` | moves a `ProtectedUnknown` object to `DeletePending` | Yes: queues an object for deletion. |
-| `Reseed` | advances `account_generation`, sets `session_reseed_unacked` | Yes: invalidates every device's worker tokens (they carry the generation) and freezes session writes. |
-| `ReseedConfirm`, `ReseedOverride` | clear `session_reseed_unacked` | Override is authority: it reopens writes over devices that never confirmed. |
-| `QuotaSet` | sets `quota_bytes`, floored at `used_bytes` | Lowering it to `used_bytes` stops every publish (availability, not data loss). Raising it is harmless. |
+| `GenesisCreate` | first control record, roster, quota | No. It already carries a device-signed genesis record, verified against the chain, and is refused once genesis exists. |
+| `PurgeRequest` | sets `purging`; the device-token sweep then deletes every object | Yes. It destroys the account. |
+| `RetentionPolicySet` | sets `keep_generations` / `keep_days` | Yes, in both directions (see below). |
+| `ReleaseEntryFloor` | releases the "never retire the last object-complete copy" floor for one entry | Yes. It removes the last-copy safeguard. |
+| `ReclaimUnknown` | moves a `ProtectedUnknown` object to `DeletePending` | Yes. It queues an object for deletion. |
+| `Reseed` | advances `account_generation`, sets `session_reseed_unacked` | Yes. It invalidates every device's tokens and freezes session writes. |
+| `ReseedConfirm` | today: clears `session_reseed_unacked` | Yes, per device (see "Reseed family"). |
+| `ReseedOverride` | today: the same effect as Confirm | Yes, by the recovery authority. |
+| `QuotaSet` | sets `quota_bytes`, floored at `used_bytes` | Only when lowering: lowering to `used_bytes` stops every publish. Raising stays JWT-only. |
 
-`DELETE /purge` (the sweep) is admitted only to device worker tokens, but it
-only continues a `PurgeRequest`; the decision itself is JWT-only.
+Every other route that can destroy or loosen anything is already
+device-credential gated, and was checked for this draft: restore, session and
+roster check the device pseudonym in the DO as well as at the edge;
+reclamation and `DELETE /purge` refuse account JWTs at the edge (reclamation
+now checks in the DO too); `DELETE /purge` only continues a `PurgeRequest`.
+`PUT /wrapper` is account-JWT reachable, but cannot replace an existing
+wrapper: both the R2 write and the DO bind refuse a locator already bound to
+different bytes, and which locator counts is set only by device-signed
+`Genesis` / `KeyRotate` records. `POST test-retain-row` is edge-classified but
+does nothing in production: the DO serves it only when the test-only
+`TEST_ROW_COUNTERS` binding exists, and otherwise returns 404.
 
-Threat this closes: whoever holds a valid account JWT (a stolen 15-minute
-token, a compromised GitHub account, or a compromised account service that
-mints JWTs) can destroy every backup, or strip the protections that make
-destruction slow, without ever touching an enrolled device. The zero-knowledge
-design protects backup *contents* from such a party; it does not today protect
-their *existence*.
+Threat closed: whoever holds a valid account JWT (a stolen 15-minute token, a
+compromised GitHub account, a compromised account service) can destroy every
+backup, or strip the protections that make destruction slow, without touching
+an enrolled device. Zero-knowledge encryption protects backup contents from
+that party; nothing today protects their existence.
 
 Out of scope: an operator with Cloudflare API access can delete R2 objects
-directly. That is infrastructure break-glass and is not an application
-credential.
+directly. That is infrastructure break-glass, not an application credential.
 
-## Requirement
+## Design: lifecycle acts become typed control-chain records
 
-Each destructive operation above needs BOTH:
-1. the account JWT (a human proved account ownership), and
-2. an Ed25519 signature by a key currently in the account's roster, over the
-   exact operation, bound so it cannot be replayed or reused for a different
-   operation or account.
+Each signed operation becomes a control record,
+`RecordBody::Lifecycle(LifecycleAct)`, whose `parent` is the current control
+head. The act carries its arguments as typed, fixed-order fields in the
+existing `encode_record` style. There is no JSON digest: the DO derives the
+effect from the decoded record, so there is nothing to canonicalize and no gap
+between what was signed and what is applied. Every device replaying the chain
+can read what was done, with which arguments, by which key.
 
-Recovery when every device is lost: the user first runs recovery (the
-recovery code re-enrols a new device through `RecoveryReset`), then signs with
-that device. The two reseed-reopen operations are the exception: `ReseedOverride`
-exists for devices that will never return, so it is signed by the recovery
-authority key recorded in genesis / the latest `KeyRotate`, not by a roster
-device.
+    LifecycleAct::PurgeRequest
+    LifecycleAct::RetentionPolicySet { keep_generations: u64, keep_days: Option<u32> }
+    LifecycleAct::ReleaseEntryFloors { floors: Vec<(device [16], entry [16], rank u64)> }   // batched
+    LifecycleAct::ReclaimUnknown { objects: Vec<[u8; 16]> }                                  // batched
+    LifecycleAct::Reseed { account_generation: u32 }
+    LifecycleAct::ReseedConfirm { account_generation: u32 }
+    LifecycleAct::ReseedOverride { account_generation: u32, devices: Vec<[u8; 16]> }
+    LifecycleAct::QuotaLower { quota_bytes: u64 }
 
-Raising quota stays JWT-only (it destroys nothing); lowering needs the device
-signature. `GenesisCreate` is unchanged.
+The two per-object acts are batched because every record counts against the
+chain's 4,096-record cap.
 
-## Two mechanisms
+The request to `/lifecycle` carries the account JWT (proof that a human owns
+the account) and the record wire (proof that an enrolled device or the recovery
+authority agreed). The DO, in ONE storage transaction:
 
-### A. Lifecycle acts become control-chain records
+1. decodes the record and verifies it with the existing chain verifier: signer
+   authorised for this act, `parent` equals the current head, `seq` is next;
+2. re-checks the head inside the transaction (not before an await);
+3. applies the effect derived from the record;
+4. appends the record and moves the head.
 
-Add `RecordBody::Lifecycle { operation: u8, body_digest: [u8; 32], ts }`.
-The client signs a record whose `parent` is the current control head and whose
-`body_digest` is BLAKE3 over a canonical encoding of the operation's
-arguments. The DO verifies it with the existing chain verifier (signer in
-roster, or the recovery authority for `ReseedOverride`; parent equals head;
-seq is next), checks the digest against the JSON arguments it is about to
-apply, and appends the record and applies the effect in one transaction.
+Replay is impossible by construction: a record's parent is the head it moves.
 
-- Replay: impossible by construction; the record's parent is the head it
-  moves.
-- Audit: the account keeps a signed, ordered record of who destroyed or
-  loosened what, readable by every device.
-- Cost: every destructive act moves the control head. The worker-token mint
-  (`auth_routes.rs:75`) and every publish (`routes_v2.rs:295`) fence on head
-  EQUALITY, so each other device is refused until it syncs. Sealed sync is
-  JWT-less, so a stale device can recover on its own, but a head move on
-  a live multi-device account is a real event. Purge is terminal anyway.
+Signer rules:
+- `Reseed`, `PurgeRequest`, `RetentionPolicySet`, `ReleaseEntryFloors`,
+  `ReclaimUnknown`, `QuotaLower`: any device in the roster.
+- `ReseedConfirm`: the confirming device itself. It confirms only itself.
+- `ReseedOverride`: the current recovery authority key, as projected from the
+  chain (Genesis, updated by `KeyRotate` and `RecoveryReset`). The chain
+  verifier already enforces this signer rule for `RecoveryReset`.
 
-### B. Signed request envelope, head unchanged
+`RetentionPolicySet` is signed in both directions. "Widening" is a partial
+order over two fields (with `keep_days: None` meaning unbounded) that is easy
+to get wrong in the DO, and a very large window starves quota, the same
+availability harm as lowering quota. It is a rare act, so one signature costs
+nothing.
 
-The request carries `{operation, args, lifecycle_seq, control_head, ts,
-signer_pubkey, sig}` where the signature covers a domain-separated encoding
-of account id and every other field. The DO checks the signer is in the roster
-(or is the recovery authority, for `ReseedOverride`), `control_head` equals the
-current head, `ts` is within `MAX_ENVELOPE_WINDOW_MS`, and `lifecycle_seq`
-equals a new register plus one, then increments the register in the same
-transaction as the effect.
+### Reseed family
 
-- Replay: the monotonic `lifecycle_seq` register makes each signature
-  single-use without a nonce table.
-- Audit: none unless we also write a row. Nothing a second device can
-  verify later.
-- Cost: no head movement, so no other device is disturbed.
+Today `ReseedConfirm` and `ReseedOverride` are the same match arm: either one
+clears a single global flag. So one account-JWT call named "confirm" reopens
+writes over every device that never confirmed, which is the full override
+authority. The design replaces the flag with state:
 
-### Recommendation
+- `Reseed` records the new generation and the set of devices that must
+  confirm (every unrevoked roster device except the signer).
+- `ReseedConfirm { generation }` removes its own signer from that set, and only
+  for the current generation.
+- Writes reopen when the set is empty.
+- `ReseedOverride { generation, devices }` removes named devices without their
+  signature. Only the recovery authority can sign it.
 
-A. The operations in question are rare, deliberate and user-initiated, and
-"who deleted my backups, signed by which device" is exactly what a user needs
-to be able to answer afterwards. The head move is the same event a roster
-change already causes, and sealed sync is the designed recovery. B's
-advantage (no head move) matters for frequent operations, and these are not
-frequent.
+Human cost, stated plainly: the recovery private key exists only inside the
+sealed recovery wrapper, so an Override needs the user's recovery code. That is
+deliberate: overriding a device that never came back is the step a thief most
+wants.
+
+## Shipped alongside (independent of this design)
+
+- `Reseed` accepted any generation greater than the current one, but token mint
+  and verification narrow the generation to u32 and no operation can lower it.
+  One account-JWT request with 2^32 would have stopped every device minting a
+  token for good, including the device-token purge sweep. Fixed in `e2485c8`:
+  the DO requires exactly current+1, within u32.
+- Reclamation relied only on the edge deny table. The DO now also requires
+  the device pseudonym header (`e2485c8`).
+- Recovery must work before any of this can be enforced, because "lost every
+  device" is recovered by re-enrolling one through `RecoveryReset` and then
+  signing with it. The review found the module's `control_append` computes the
+  new head as BLAKE3 of the record wire, while the Worker requires
+  `control::record_hash`. If that holds, every control append (second-device
+  enroll, revoke, key rotation, recovery) is refused today. A fix with a
+  real-Worker recovery trial is in progress. This design ships only after that
+  trial passes.
+
+## Rollout conditions
+
+1. Recovery works end to end against the real Worker (the item above).
+2. Every enrolled device runs a module that decodes `RecordBody::Lifecycle`
+   before the DO accepts the first one. An unknown record tag fails closed in
+   every chain reader, so an old module could not sync past it and could never
+   mint again. On the single-device account today this is one placement; it
+   must be a checked gate before there is a second device.
+3. The roster CAS route (`ControlHeadCas`) refuses `Lifecycle` records. They
+   enter only through the lifecycle executor, so a signed record can never
+   exist without its effect.
+4. Publish re-checks the control head inside its commit transaction. Today the
+   head is compared before awaited R2 checks, so a head move during those awaits
+   is not seen. Roster changes already open this window, and every lifecycle
+   act would add another.
+
+## What a head move costs other devices, checked at source
+
+Every publish begins with a sealed sync (`publish_generation`, `main.rs`,
+around line 9181), which is JWT-free and moves the local head forward. A
+device whose publish is refused mid-commit with `control_head_mismatch`
+therefore recovers on its next scheduler tick: it syncs, re-mints, and resumes
+the publish from its stored reservation, with uploaded batches preserved. The
+cost is one failed attempt. The purge flow syncs before minting too, and the
+mint is exempt from the purge fence, so a device can still run the purge sweep
+after its own `PurgeRequest` moves the head.
 
 ## Client side
 
-The module already holds the device key. The management ops that send these
-(`engram.retention_set`, `engram.purge`, `engram.quota_set`, and the cutover
-tooling that sends `Reseed*`) build and sign the record and send it with the
-JWT they already require. There are no new human steps: the tap that produces
-the JWT is still the only human act.
+The module already holds the device key, so the management operations that
+send these acts (`engram.retention_set`, `engram.purge`, `engram.quota_set`,
+and the cutover tooling for reseed) build and sign the record and send it with
+the JWT they already require. There is no new human step, except the
+recovery code for `ReseedOverride`.
 
-## Questions for review
+## Open item not settled here
 
-1. Is the operation classification complete? Is there any other
-   JWT-only path to destruction (for example `/wrapper` PUT replacing the
-   recovery wrapper, `/restore`, or `/reclamation`)?
-2. A vs B: does the head move in A create a stranding or ordering hazard
-   the sealed-sync recovery does not cover? Consider a destructive record
-   landing while another device's publish is mid-commit.
-3. Is canonicalising the JSON arguments into `body_digest` sound, or should
-   the arguments move into the record body itself?
-4. Should `RetentionPolicySet` that only widens the window stay JWT-only, like
-   raising quota?
-5. `ReseedOverride` signed by the recovery authority: is that key reachable
-   on the path where it is needed, and is anything else in the reseed family
-   exploitable by a JWT holder today (for example `Reseed` alone, which
-   invalidates every device's tokens)?
+Reclamation requests carry a client-supplied `now_ms`
+(`reclamation_routes.rs`: `Demote`, `ReconstructionReclaim`). A device could
+supply a future time. Whether grace windows are enforced against the DO clock
+or this value needs checking. It is device-gated, so it is outside this design's
+threat model (a JWT holder), but a compromised device is the next one.
