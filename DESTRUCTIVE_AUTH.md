@@ -1,8 +1,19 @@
 # Device co-signature for destructive lifecycle operations
 
-Status: design, draft 2, not implemented. Decision owner: Ufuk. His ruling on
-2026-09-23: destroying cloud backups must require a signature from an
-enrolled device, not a GitHub login alone.
+Status: draft 2, implemented (mechanism below). Shipped: `RecordBody::Lifecycle`
+(record tag 7) with the eight acts and signer rules below, batches capped at
+`LIFECYCLE_BATCH_MAX` (1,024) and refused when empty or repeating an entry;
+the lifecycle route's `signed_act` operation, which verifies, applies and
+appends in one transaction and refuses the old JSON operations with
+`lifecycle_record_required`; per-device reseed confirmation
+(`v2_reseed_pending`); the roster CAS refusing lifecycle records; the publish
+head re-check inside its commit transaction; and the module's
+`engram.retention_set`, `engram.purge` and `engram.quota_set` (when lowering)
+signing their records. No module operation sends `Reseed`, `ReseedConfirm`,
+`ReseedOverride`, `ReleaseEntryFloors` or `ReclaimUnknown`; those are left to
+tooling. Rollout condition 2 below is not enforced by code. Decision owner:
+Ufuk. His ruling on 2026-09-23: destroying cloud backups must require a
+signature from an enrolled device, not a GitHub login alone.
 
 Draft 2 folds in an adversarial review (three models) and checks each of its
 load-bearing claims against the code. Two defects it found were live

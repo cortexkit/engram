@@ -76,6 +76,18 @@ fn roster_effects(
             }
             let candidate = engram_core::control::record_from_bytes(&record)
                 .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+            // A lifecycle record enters the chain only through the lifecycle
+            // route, which applies its effect in the same transaction. Taking
+            // one here would put a signed "purge" or "retention" on the chain
+            // that was never carried out.
+            if matches!(
+                candidate.body,
+                engram_core::control::RecordBody::Lifecycle(_)
+            ) {
+                return Err(RowsError::Conflict(
+                    "lifecycle_record_requires_lifecycle_route".into(),
+                ));
+            }
             if candidate.parent != expected_head
                 || candidate.seq != seq
                 || engram_core::control::record_hash(&candidate) != new_head
@@ -202,5 +214,63 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    /// A well-formed, correctly signed lifecycle record on the right parent
+    /// and seq is still refused by the roster CAS: its effect is applied only
+    /// by the lifecycle route.
+    #[test]
+    fn control_head_cas_refuses_lifecycle_records() {
+        let mut rows = MemRows::new();
+        let first = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let genesis = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &first,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [2; 16],
+                recovery_authority_pubkey: [0x33; 32],
+                bmk_commitment: [0x44; 32],
+                wrapper_locator: [0x55; 32],
+                ts: 1,
+            },
+        );
+        let expected_head = engram_core::control::record_hash(&genesis);
+        rows.apply(&[
+            Effect::SetControlHead(expected_head),
+            Effect::InsertChain(super::rows_sql::ChainRow {
+                seq: 0,
+                wire: engram_core::control::record_to_bytes(&genesis),
+            }),
+            Effect::UpdateRoster(RosterState {
+                devices: vec![[2; 16]],
+            }),
+        ])
+        .unwrap();
+        let record = engram_core::control::sign_record(
+            expected_head,
+            1,
+            &first,
+            engram_core::control::RecordBody::Lifecycle(
+                engram_core::control::LifecycleAct::PurgeRequest,
+            ),
+        );
+        let refused = roster_effects(
+            &rows,
+            RosterRequest::ControlHeadCas {
+                expected_head,
+                new_head: engram_core::control::record_hash(&record),
+                seq: 1,
+                record: engram_core::control::record_to_bytes(&record),
+                devices: vec![[2; 16]],
+            },
+        );
+        assert!(
+            matches!(&refused, Err(super::RowsError::Conflict(code)) if code == "lifecycle_record_requires_lifecycle_route"),
+            "{refused:?}"
+        );
+        assert_eq!(rows.control_head().unwrap(), expected_head);
     }
 }

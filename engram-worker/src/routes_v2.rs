@@ -265,6 +265,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         if control_head != envelope.control_head {
             return Some(Response::error("control_head_mismatch", 409));
         }
+        let expected_head = envelope.control_head;
         let request = envelope.request;
         // Only the Reserve and ClaimBatch replies read the request back (to sign
         // their tokens), so only those are kept. Cloning every request would
@@ -339,10 +340,47 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
         }
         let now = rows.request_time();
+        // The real-Worker suite needs to move the control head between the
+        // check above and the commit below, which in production only happens
+        // when another request (a roster change, a lifecycle act) lands while
+        // this one awaits R2. Only a Worker started with the test binding
+        // honours the query parameter.
+        if account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+        {
+            let injected = req.url().ok().and_then(|url| {
+                url.query_pairs()
+                    .find(|(name, _)| name == "test_move_control_head")
+                    .and_then(|(_, value)| hex_to_array::<32>(&value))
+            });
+            if let Some(head) = injected {
+                if let Err(error) = apply_effects(
+                    rows,
+                    account_do,
+                    vec![rows_sql::Effect::SetControlHead(head)],
+                )
+                .await
+                {
+                    return Some(Response::error(error.to_string(), 500));
+                }
+            }
+        }
         // One storage transaction; a failed commit is reported as a failure,
-        // never as the reply the work computed before the commit.
+        // never as the reply the work computed before the commit. The control
+        // head is checked again inside it: the check above ran before the
+        // awaited R2 reads, and a head that moved meanwhile (a roster change or
+        // a lifecycle act) must refuse this publish rather than commit it
+        // against a roster it no longer matches. The refusal is the same typed
+        // `control_head_mismatch` a client already recovers from by syncing.
         let result = account_do
             .in_row_transaction(rows, move |publish_rows| {
+                if publish_rows.control_head()? != expected_head {
+                    return Err(rows_sql::RowsError::Conflict(
+                        "control_head_mismatch".into(),
+                    ));
+                }
                 rows_sql::process_publish(publish_rows, request, now)
             })
             .await;
@@ -420,6 +458,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         .map(|head| hex(&head))
         .unwrap_or_default();
     let session_reseed_unacked = rows.session_reseed_unacked().unwrap_or(true);
+    let reseed_pending = match rows.reseed_pending() {
+        Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
     let payload = serde_json::json!({
         "account_generation": registers.account_generation,
         "used_bytes": registers.used_bytes,
@@ -432,6 +474,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "roster": roster.devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
         "calling_device_head": calling_head,
         "session_reseed_unacked": session_reseed_unacked,
+        // The devices that must still confirm the latest reseed.
+        "reseed_pending": reseed_pending,
         "pending_deletion": state_counts["pending_deletion"],
         // Per-state object count and bytes from maintained counters: the
         // reclamation backlog an operator watches drain.

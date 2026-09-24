@@ -155,6 +155,31 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         pinned_generation_and_last_entry_copy_survive_retention,
         &["publish", "restore", "lifecycle", "object"],
     ),
+    (
+        "destructive_lifecycle_acts_need_a_device_signature",
+        destructive_lifecycle_acts_need_a_device_signature,
+        &["lifecycle", "chain", "state"],
+    ),
+    (
+        "signed_retention_applies_the_record_not_the_request",
+        signed_retention_applies_the_record_not_the_request,
+        &["lifecycle", "state"],
+    ),
+    (
+        "reseed_needs_every_other_device_or_the_recovery_authority",
+        reseed_needs_every_other_device_or_the_recovery_authority,
+        &["lifecycle", "roster", "auth"],
+    ),
+    (
+        "roster_cas_refuses_a_lifecycle_record",
+        roster_cas_refuses_a_lifecycle_record,
+        &["roster", "chain"],
+    ),
+    (
+        "publish_commit_rechecks_the_control_head_inside_its_transaction",
+        publish_commit_rechecks_the_control_head_inside_its_transaction,
+        &["publish", "state"],
+    ),
 ];
 
 enum SuiteFixture {
@@ -263,6 +288,16 @@ struct V2Account {
 
 impl V2Account {
     fn create(harness: &WorkerHarness, marker: u8, quota_bytes: u64) -> Result<Self, String> {
+        Self::create_with_recovery(harness, marker, quota_bytes, [marker.wrapping_add(3); 32])
+    }
+
+    /// `create` with a chosen recovery authority, for trials that sign as it.
+    fn create_with_recovery(
+        harness: &WorkerHarness,
+        marker: u8,
+        quota_bytes: u64,
+        recovery_authority_pubkey: [u8; 32],
+    ) -> Result<Self, String> {
         let id = [marker; 16];
         let device = SigningKey::from_bytes(&[marker.wrapping_add(1); 32]);
         let pseudonym =
@@ -275,7 +310,7 @@ impl V2Account {
                 account_id: id,
                 keyset_id: [marker.wrapping_add(2); 16],
                 device_pseudonym: pseudonym,
-                recovery_authority_pubkey: [marker.wrapping_add(3); 32],
+                recovery_authority_pubkey,
                 bmk_commitment: [marker.wrapping_add(4); 32],
                 wrapper_locator: [marker.wrapping_add(5); 32],
                 ts: 1,
@@ -306,6 +341,21 @@ impl V2Account {
             control_head,
             client,
         })
+    }
+
+    /// Sign `act` with this account's device at the Worker's current chain tip
+    /// and send it to the lifecycle route under the account JWT. On success
+    /// the local control head follows the record, as a device's sync would.
+    fn lifecycle_act(
+        &mut self,
+        act: engram_core::control::LifecycleAct,
+    ) -> Result<real_worker::HttpResponse, String> {
+        let wire = signed_lifecycle(&self.client, self.id, &self.device, act)?;
+        let response = send_signed_act(&self.client, self.id, &wire, None)?;
+        if response.status == 200 {
+            self.control_head = record_head(&wire)?;
+        }
+        Ok(response)
     }
 
     fn publish(&mut self, request: &PublishRequest) -> Result<real_worker::HttpResponse, String> {
@@ -1548,6 +1598,699 @@ fn roster_append(
     )
 }
 
+/// Read and verify the whole chain from the Worker under the account JWT.
+fn read_chain(
+    client: &real_worker::WorkerClient,
+    account: [u8; 16],
+) -> Result<Vec<engram_core::control::ControlRecord>, String> {
+    let chain = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
+    assert_status(chain.status, 200, "chain read")?;
+    let records = decode_chain(&chain.body)?
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire).ok_or("malformed chain record"))
+        .collect::<Result<Vec<_>, _>>()?;
+    engram_core::control::verify_chain(&records)
+        .map_err(|error| format!("chain read back from the Worker does not verify: {error:?}"))?;
+    Ok(records)
+}
+
+/// Sign `act` with `key` at the Worker's current chain tip.
+fn signed_lifecycle(
+    client: &real_worker::WorkerClient,
+    account: [u8; 16],
+    key: &SigningKey,
+    act: engram_core::control::LifecycleAct,
+) -> Result<Vec<u8>, String> {
+    let chain = read_chain(client, account)?;
+    let tail = chain.last().ok_or("chain is empty")?;
+    Ok(engram_core::control::record_to_bytes(
+        &engram_core::control::sign_record(
+            engram_core::control::record_hash(tail),
+            chain.len() as u64,
+            key,
+            engram_core::control::RecordBody::Lifecycle(act),
+        ),
+    ))
+}
+
+/// Send a signed lifecycle record under the account JWT. `distractors` adds
+/// request fields that name different arguments than the record, so a trial
+/// can show the Worker applies the record's arguments and nothing else.
+fn send_signed_act(
+    client: &real_worker::WorkerClient,
+    account: [u8; 16],
+    wire: &[u8],
+    distractors: Option<serde_json::Value>,
+) -> Result<real_worker::HttpResponse, String> {
+    let mut body = serde_json::json!({"operation": "signed_act", "record": wire});
+    if let Some(serde_json::Value::Object(extra)) = distractors {
+        for (name, value) in extra {
+            body[name] = value;
+        }
+    }
+    client.post_v2(account, "lifecycle", &body, V2Credential::AccountJwt)
+}
+
+fn record_head(wire: &[u8]) -> Result<[u8; 32], String> {
+    engram_core::control::record_from_bytes(wire)
+        .map(|record| engram_core::control::record_hash(&record))
+        .ok_or_else(|| "record did not decode".into())
+}
+
+/// The chain tail read back from the Worker must be exactly `wire`: the act
+/// that was applied is the act on the chain.
+fn assert_chain_tail(
+    client: &real_worker::WorkerClient,
+    account: [u8; 16],
+    wire: &[u8],
+    label: &str,
+) -> Result<engram_core::control::LifecycleAct, String> {
+    let chain = read_chain(client, account)?;
+    let tail = chain.last().ok_or("chain is empty")?;
+    if engram_core::control::record_to_bytes(tail) != wire {
+        return Err(format!(
+            "{label}: the chain tail is not the accepted record"
+        ));
+    }
+    match &tail.body {
+        engram_core::control::RecordBody::Lifecycle(act) => Ok(act.clone()),
+        other => Err(format!(
+            "{label}: chain tail is not a lifecycle record: {other:?}"
+        )),
+    }
+}
+
+/// Every destructive lifecycle act against the real Worker: refused on the
+/// account JWT alone (the pre-signature JSON operation), refused when a key
+/// outside the roster signed it, refused on a stale parent, and accepted with
+/// the JWT plus a record the roster device signed. After acceptance the chain
+/// read back from the Worker ends with that exact record, and the registers
+/// equal the record's arguments.
+fn destructive_lifecycle_acts_need_a_device_signature(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::control::{EntryFloor, LifecycleAct};
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0xE1, 1_000_000)?;
+    let unknown_object = [0xE9; 16];
+    harness.seed_v2_protected_unknown_object(account.id, unknown_object)?;
+    let outsider = SigningKey::from_bytes(&[0xEF; 32]);
+    let genesis_head = account.control_head;
+    // Reads state on the account JWT: the reseed below retires the
+    // generation the account's worker token was minted for.
+    let observer = harness.client_for_account(account.id)?;
+
+    let acts: Vec<(&str, serde_json::Value, LifecycleAct)> = vec![
+        (
+            "retention",
+            serde_json::json!({"operation": "retention_policy_set", "keep_generations": 9, "keep_days": null}),
+            LifecycleAct::RetentionPolicySet {
+                keep_generations: 4,
+                keep_days: Some(21),
+            },
+        ),
+        (
+            "floor release",
+            serde_json::json!({"operation": "release_entry_floor", "device": account.pseudonym, "entry": vec![7u8; 16], "rank": 1}),
+            LifecycleAct::ReleaseEntryFloors {
+                floors: vec![EntryFloor {
+                    device: account.pseudonym,
+                    entry: [7; 16],
+                    rank: 1,
+                }],
+            },
+        ),
+        (
+            "unknown reclaim",
+            serde_json::json!({"operation": "reclaim_unknown", "object_id": unknown_object}),
+            LifecycleAct::ReclaimUnknown {
+                objects: vec![unknown_object],
+            },
+        ),
+        (
+            "quota lower",
+            serde_json::json!({"operation": "quota_set", "quota_bytes": 500_000}),
+            LifecycleAct::QuotaLower {
+                quota_bytes: 600_000,
+            },
+        ),
+        (
+            "reseed",
+            serde_json::json!({"operation": "reseed", "account_generation": 2}),
+            LifecycleAct::Reseed {
+                account_generation: 2,
+            },
+        ),
+        (
+            "purge",
+            serde_json::json!({"operation": "purge_request"}),
+            LifecycleAct::PurgeRequest,
+        ),
+    ];
+    for (label, jwt_only, act) in acts {
+        let before = observer.state(account.id)?.json()?;
+        let refused =
+            account
+                .client
+                .post_v2(account.id, "lifecycle", &jwt_only, V2Credential::AccountJwt)?;
+        assert_refusal(
+            &refused,
+            403,
+            "lifecycle_record_required",
+            &format!("{label} on the JWT alone"),
+        )?;
+
+        let foreign = signed_lifecycle(&account.client, account.id, &outsider, act.clone())?;
+        let refused = send_signed_act(&account.client, account.id, &foreign, None)?;
+        assert_refusal(
+            &refused,
+            403,
+            "lifecycle_signer_unauthorized",
+            &format!("{label} signed outside the roster"),
+        )?;
+
+        let stale = engram_core::control::record_to_bytes(&engram_core::control::sign_record(
+            genesis_head,
+            1,
+            &account.device,
+            engram_core::control::RecordBody::Lifecycle(act.clone()),
+        ));
+        if account.control_head != genesis_head {
+            let refused = send_signed_act(&account.client, account.id, &stale, None)?;
+            assert_refusal(
+                &refused,
+                409,
+                "control_head_mismatch",
+                &format!("{label} on a stale parent"),
+            )?;
+        }
+        assert_equal(
+            observer.state(account.id)?.json()?,
+            before.clone(),
+            &format!("{label}: refusals left the account unchanged"),
+        )?;
+
+        let wire = signed_lifecycle(&account.client, account.id, &account.device, act.clone())?;
+        let accepted = send_signed_act(&account.client, account.id, &wire, None)?;
+        assert_status(
+            accepted.status,
+            200,
+            &format!("{label} with JWT and device record"),
+        )?;
+        account.control_head = record_head(&wire)?;
+        let on_chain = assert_chain_tail(&account.client, account.id, &wire, label)?;
+        assert_equal(
+            on_chain.clone(),
+            act.clone(),
+            &format!("{label}: chain act"),
+        )?;
+        let after = observer.state(account.id)?.json()?;
+        assert_equal(
+            after["control_head"].as_str(),
+            Some(real_worker::hex(&account.control_head).as_str()),
+            &format!("{label}: the record is the new head"),
+        )?;
+        match on_chain {
+            LifecycleAct::RetentionPolicySet {
+                keep_generations,
+                keep_days,
+            } => {
+                assert_equal(
+                    after["retention_keep_generations"].as_u64(),
+                    Some(keep_generations),
+                    "retention generations equal the chain",
+                )?;
+                assert_equal(
+                    after["retention_keep_days"].as_u64(),
+                    keep_days.map(u64::from),
+                    "retention days equal the chain",
+                )?;
+            }
+            LifecycleAct::QuotaLower { quota_bytes } => {
+                assert_equal(
+                    after["quota_bytes"].as_u64(),
+                    Some(quota_bytes),
+                    "quota equals the chain",
+                )?;
+            }
+            LifecycleAct::Reseed { account_generation } => {
+                assert_equal(
+                    after["account_generation"].as_u64(),
+                    Some(u64::from(account_generation)),
+                    "generation equals the chain",
+                )?;
+                // The only roster device signed it, so nobody is left to confirm.
+                assert_equal(
+                    after["session_reseed_unacked"].as_bool(),
+                    Some(false),
+                    "single-device reseed stays open",
+                )?;
+            }
+            LifecycleAct::PurgeRequest => {
+                assert_equal(
+                    after["purging"].as_bool(),
+                    Some(true),
+                    "purging after the purge record",
+                )?;
+            }
+            _ => {}
+        }
+        if label == "unknown reclaim" {
+            let state = harness.v2_object_state(account.id, unknown_object)?;
+            assert_equal(state, Some(2), "reclaimed object is delete-pending")?;
+        }
+        // The same record sent again is refused: its parent is no longer the
+        // head, so a captured record cannot be replayed.
+        let replayed = send_signed_act(&account.client, account.id, &wire, None)?;
+        assert_refusal(
+            &replayed,
+            409,
+            "control_head_mismatch",
+            &format!("{label} replayed"),
+        )?;
+    }
+    Ok(())
+}
+
+/// The Worker applies the record's arguments, never arguments beside it in
+/// the request: a request naming other retention values, and old-style
+/// operation fields, leaves the registers equal to the signed record.
+fn signed_retention_applies_the_record_not_the_request(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0xE2, 1_000_000)?;
+    let wire = signed_lifecycle(
+        &account.client,
+        account.id,
+        &account.device,
+        engram_core::control::LifecycleAct::RetentionPolicySet {
+            keep_generations: 4,
+            keep_days: None,
+        },
+    )?;
+    let accepted = send_signed_act(
+        &account.client,
+        account.id,
+        &wire,
+        Some(serde_json::json!({"keep_generations": 9, "keep_days": 1, "quota_bytes": 5})),
+    )?;
+    assert_status(accepted.status, 200, "signed retention with distractors")?;
+    let state = account.client.state(account.id)?.json()?;
+    assert_equal(
+        state["retention_keep_generations"].as_u64(),
+        Some(4),
+        "generations from the record",
+    )?;
+    assert_equal(
+        state["retention_keep_days"].as_u64(),
+        None,
+        "days from the record",
+    )?;
+    assert_equal(
+        state["quota_bytes"].as_u64(),
+        Some(1_000_000),
+        "quota untouched",
+    )?;
+    // A record of another type on the lifecycle route is refused.
+    let gc = engram_core::control::record_to_bytes(&engram_core::control::sign_record(
+        record_head(&wire)?,
+        2,
+        &account.device,
+        engram_core::control::RecordBody::GcPlan {
+            plan_digest: [1; 32],
+            sweep_epoch: 1,
+            ts: 1,
+        },
+    ));
+    let refused = send_signed_act(&account.client, account.id, &gc, None)?;
+    assert_refusal(
+        &refused,
+        409,
+        "lifecycle_record_expected",
+        "non-lifecycle record",
+    )?;
+    // Raising quota stays a plain account-JWT request.
+    let raised = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation": "quota_set", "quota_bytes": 2_000_000}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(raised.status, 200, "quota raise on the JWT alone")
+}
+
+/// Per-device reseed confirmation on the real Worker. Three roster devices:
+/// A signs the reseed, so B and C must confirm. B's confirmation alone keeps
+/// writes frozen (no device can mint); C's reopens them. On a second reseed,
+/// an override signed by roster device A is refused, and the same override
+/// signed by the recovery authority reopens writes.
+fn reseed_needs_every_other_device_or_the_recovery_authority(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::control::{LifecycleAct, RecordBody};
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let recovery = SigningKey::from_bytes(&[0xE7; 32]);
+    let mut account = V2Account::create_with_recovery(
+        &harness,
+        0xE3,
+        1_000_000,
+        recovery.verifying_key().to_bytes(),
+    )?;
+    let b = SigningKey::from_bytes(&[0xF4; 32]);
+    let c = SigningKey::from_bytes(&[0xF5; 32]);
+    let b_device = engram_core::cloud::sync::device_pseudonym(&b.verifying_key().to_bytes());
+    let c_device = engram_core::cloud::sync::device_pseudonym(&c.verifying_key().to_bytes());
+    let mut roster = vec![account.pseudonym];
+    for (seq, (key, device)) in [(&b, b_device), (&c, c_device)].into_iter().enumerate() {
+        let record = engram_core::control::sign_record(
+            account.control_head,
+            seq as u64 + 1,
+            &account.device,
+            RecordBody::RosterAdd {
+                new_pubkey: key.verifying_key().to_bytes(),
+                device_pseudonym: device,
+                ts: 2,
+            },
+        );
+        roster.push(device);
+        assert_status(
+            roster_append(&account, &record, &roster)?.status,
+            200,
+            "roster add",
+        )?;
+        account.control_head = engram_core::control::record_hash(&record);
+    }
+    // Reads state on the account JWT: each reseed retires the generation the
+    // account's worker token was minted for.
+    let observer = harness.client_for_account(account.id)?;
+    let mint = |key: &SigningKey, generation: u32| -> Result<(), String> {
+        let mut client = harness.client_for_account(account.id)?;
+        let head = read_chain(&client, account.id)?
+            .last()
+            .map(engram_core::control::record_hash)
+            .ok_or("empty chain")?;
+        client.mint_worker_token(account.id, key, head, generation)
+    };
+    let frozen = |label: &str| -> Result<bool, String> {
+        let state = observer.state(account.id)?.json()?;
+        state["session_reseed_unacked"]
+            .as_bool()
+            .ok_or_else(|| format!("{label}: state has no reseed flag"))
+    };
+    let act = |key: &SigningKey, act: LifecycleAct| -> Result<real_worker::HttpResponse, String> {
+        let wire = signed_lifecycle(&account.client, account.id, key, act)?;
+        send_signed_act(&account.client, account.id, &wire, None)
+    };
+
+    let refused = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation": "reseed_confirm"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_refusal(
+        &refused,
+        403,
+        "lifecycle_record_required",
+        "confirm on the JWT alone",
+    )?;
+    assert_status(
+        act(
+            &account.device,
+            LifecycleAct::Reseed {
+                account_generation: 2,
+            },
+        )?
+        .status,
+        200,
+        "reseed signed by A",
+    )?;
+    assert_equal(frozen("after reseed")?, true, "reseed freezes writes")?;
+    let mut pending = vec![real_worker::hex(&b_device), real_worker::hex(&c_device)];
+    pending.sort();
+    assert_equal(
+        observer.state(account.id)?.json()?["reseed_pending"].clone(),
+        serde_json::json!(pending),
+        "B and C must confirm",
+    )?;
+    if mint(&b, 2).is_ok() {
+        return Err("a device minted while the reseed was unconfirmed".into());
+    }
+    assert_refusal(
+        &act(
+            &account.device,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 2,
+            },
+        )?,
+        409,
+        "reseed_confirm_not_pending",
+        "the reseed signer confirming again",
+    )?;
+    let outsider = SigningKey::from_bytes(&[0xEF; 32]);
+    assert_refusal(
+        &act(
+            &outsider,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 2,
+            },
+        )?,
+        403,
+        "lifecycle_signer_unauthorized",
+        "confirm signed outside the roster",
+    )?;
+    assert_refusal(
+        &act(
+            &outsider,
+            LifecycleAct::ReseedOverride {
+                account_generation: 2,
+                devices: vec![b_device],
+            },
+        )?,
+        403,
+        "lifecycle_signer_unauthorized",
+        "override signed outside the roster",
+    )?;
+    let stale_confirm = engram_core::control::record_to_bytes(&engram_core::control::sign_record(
+        account.control_head,
+        3,
+        &b,
+        RecordBody::Lifecycle(LifecycleAct::ReseedConfirm {
+            account_generation: 2,
+        }),
+    ));
+    assert_refusal(
+        &send_signed_act(&account.client, account.id, &stale_confirm, None)?,
+        409,
+        "control_head_mismatch",
+        "confirm on a stale parent",
+    )?;
+    let stale_override = engram_core::control::record_to_bytes(&engram_core::control::sign_record(
+        account.control_head,
+        3,
+        &recovery,
+        RecordBody::Lifecycle(LifecycleAct::ReseedOverride {
+            account_generation: 2,
+            devices: vec![b_device],
+        }),
+    ));
+    assert_refusal(
+        &send_signed_act(&account.client, account.id, &stale_override, None)?,
+        409,
+        "control_head_mismatch",
+        "override on a stale parent",
+    )?;
+    assert_status(
+        act(
+            &b,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 2,
+            },
+        )?
+        .status,
+        200,
+        "B confirms",
+    )?;
+    assert_equal(
+        frozen("after B")?,
+        true,
+        "one of two confirmations keeps writes frozen",
+    )?;
+    if mint(&b, 2).is_ok() {
+        return Err("B minted before C confirmed".into());
+    }
+    assert_status(
+        act(
+            &c,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 2,
+            },
+        )?
+        .status,
+        200,
+        "C confirms",
+    )?;
+    assert_equal(
+        frozen("after C")?,
+        false,
+        "both confirmations reopen writes",
+    )?;
+    mint(&b, 2)?;
+
+    assert_status(
+        act(
+            &account.device,
+            LifecycleAct::Reseed {
+                account_generation: 3,
+            },
+        )?
+        .status,
+        200,
+        "second reseed",
+    )?;
+    assert_status(
+        act(
+            &b,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 3,
+            },
+        )?
+        .status,
+        200,
+        "B confirms the second reseed",
+    )?;
+    let override_act = LifecycleAct::ReseedOverride {
+        account_generation: 3,
+        devices: vec![c_device],
+    };
+    assert_refusal(
+        &act(&account.device, override_act.clone())?,
+        403,
+        "lifecycle_signer_unauthorized",
+        "override signed by a roster device",
+    )?;
+    assert_equal(
+        frozen("after refused override")?,
+        true,
+        "refused override keeps writes frozen",
+    )?;
+    let wire = signed_lifecycle(&account.client, account.id, &recovery, override_act.clone())?;
+    assert_status(
+        send_signed_act(&account.client, account.id, &wire, None)?.status,
+        200,
+        "override signed by the recovery authority",
+    )?;
+    assert_equal(
+        assert_chain_tail(&account.client, account.id, &wire, "override")?,
+        override_act,
+        "override on the chain",
+    )?;
+    assert_equal(
+        frozen("after override")?,
+        false,
+        "recovery override reopens writes",
+    )?;
+    mint(&c, 3)
+}
+
+/// The roster CAS route refuses a correctly signed lifecycle record on the
+/// right parent and seq: such a record enters the chain only through the
+/// lifecycle route, which applies it.
+fn roster_cas_refuses_a_lifecycle_record(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0xE6, 1_000_000)?;
+    let record = engram_core::control::sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        engram_core::control::RecordBody::Lifecycle(
+            engram_core::control::LifecycleAct::PurgeRequest,
+        ),
+    );
+    let refused = roster_append(&account, &record, &[account.pseudonym])?;
+    assert_refusal(
+        &refused,
+        409,
+        "lifecycle_record_requires_lifecycle_route",
+        "roster CAS with a lifecycle record",
+    )?;
+    let state = account.client.state(account.id)?.json()?;
+    assert_equal(state["purging"].as_bool(), Some(false), "no purge")?;
+    assert_equal(
+        state["control_head"].as_str(),
+        Some(real_worker::hex(&account.control_head).as_str()),
+        "head unmoved",
+    )?;
+    assert_equal(
+        read_chain(&account.client, account.id)?.len(),
+        1,
+        "chain unchanged",
+    )
+}
+
+/// A control-head move that lands after the publish commit's pre-check (the
+/// test binding injects it at the point where the commit awaits R2) refuses
+/// the commit with the typed `control_head_mismatch`, not a commit against
+/// the stale head.
+fn publish_commit_rechecks_the_control_head_inside_its_transaction(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0xE8, 1_000_000)?;
+    let pub_id = [0xEA; 16];
+    let manifest_id = [0xEB; 16];
+    let manifest = object_wire(account.id, manifest_id, 0xEC, ObjectType::Manifest);
+    let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&manifest_id),
+        &manifest,
+        Some((&receipt, &claims)),
+    )?;
+    assert_status(stored.status, 200, "manifest PUT")?;
+    let moved_head = [0xED; 32];
+    let wire = serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
+        control_head: account.control_head,
+        request: PublishRequest::HeadCasBegin {
+            declaration: PublicationDeclaration {
+                entries: Vec::new(),
+                closure: Vec::new(),
+                support: Vec::new(),
+            },
+            pub_id,
+            device: account.pseudonym,
+            rank: 1,
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [0xEE; 32],
+        },
+    })
+    .map_err(|error| error.to_string())?;
+    let begun = account.client.post_v2_bytes(
+        account.id,
+        &format!(
+            "publish?test_move_control_head={}",
+            real_worker::hex(&moved_head)
+        ),
+        wire,
+        V2Credential::WorkerToken,
+    )?;
+    if begun.status != 409 || !begun.text().contains("control_head_mismatch") {
+        return Err(format!(
+            "a head move after the pre-check must refuse the commit typed; got {} {}",
+            begun.status,
+            begun.text()
+        ));
+    }
+    assert_equal(
+        account.client.state(account.id)?.json()?["control_head"].clone(),
+        serde_json::json!(real_worker::hex(&moved_head)),
+        "the injected head landed between the pre-check and the commit",
+    )
+}
+
 /// The recovery route: a RECOVERY_RESET under the account JWT from a caller
 /// that is not on the roster. Every refusal names its reason, nothing moves
 /// until the genuine reset lands, and the recovered key then identifies as the
@@ -2197,12 +2940,7 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
         200,
         "purge fixture PUT",
     )?;
-    let requested = account.client.post_v2(
-        account.id,
-        "lifecycle",
-        &serde_json::json!({"operation": "purge_request"}),
-        V2Credential::AccountJwt,
-    )?;
+    let requested = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
     assert_status(requested.status, 200, "account purge request")?;
     let denied = account
         .client
@@ -2259,12 +2997,7 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
             "fixture did not populate enough row families to make the residue check meaningful: {populated:?}"
         ));
     }
-    let requested = account.client.post_v2(
-        account.id,
-        "lifecycle",
-        &serde_json::json!({"operation": "purge_request"}),
-        V2Credential::AccountJwt,
-    )?;
+    let requested = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
     assert_status(requested.status, 200, "purge request")?;
     loop {
         let executed = account
@@ -2605,12 +3338,7 @@ fn grade_row_families(
     assert_status(wrapper_put.status, 200, "graded wrapper")?;
     graded.insert("wrapper", require_counters(&wrapper_put, "wrapper")?);
 
-    let purge_request = account.client.post_v2(
-        account.id,
-        "lifecycle",
-        &serde_json::json!({"operation": "purge_request"}),
-        V2Credential::AccountJwt,
-    )?;
+    let purge_request = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
     assert_status(purge_request.status, 200, "graded purge request")?;
     let purge = account
         .client
@@ -3117,20 +3845,14 @@ impl V2Account {
     }
 
     fn set_retention(&mut self, keep_generations: u64) -> Result<(), String> {
-        let set = self.client.post_v2(
-            self.id,
-            "lifecycle",
-            &serde_json::json!({
-                "operation": "retention_policy_set",
-                "keep_generations": keep_generations,
-                "keep_days": null,
-            }),
-            V2Credential::AccountJwt,
-        )?;
+        let set = self.lifecycle_act(engram_core::control::LifecycleAct::RetentionPolicySet {
+            keep_generations,
+            keep_days: None,
+        })?;
         assert_status(
             set.status,
             200,
-            "retention policy set under the account JWT",
+            "device-signed retention policy set under the account JWT",
         )
     }
 

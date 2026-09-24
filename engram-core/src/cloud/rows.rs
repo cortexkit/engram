@@ -589,7 +589,10 @@ pub enum Effect {
     SetControlHead([u8; 32]),
     InsertChain(ChainRow),
     UpdateRoster(RosterState),
-    SetSessionReseedUnacked(bool),
+    /// Replace the set of devices that must still confirm the latest reseed.
+    /// Writes are frozen (`session_reseed_unacked`) exactly while it is
+    /// non-empty.
+    SetReseedPending(Vec<Pseudonym>),
     UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
     RemoveSessionRoot {
@@ -781,6 +784,8 @@ pub trait AccountRows {
     fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
     fn session_reseed_unacked(&self) -> R<bool>;
+    /// The devices that must still confirm the latest reseed, sorted.
+    fn reseed_pending(&self) -> R<Vec<Pseudonym>>;
     fn wrapper(&self, _locator: &[u8; 32]) -> R<Option<WrapperRow>> {
         Err(RowsError::Unimplemented("wrapper"))
     }
@@ -913,6 +918,7 @@ pub struct MemRows {
     pub control_head: [u8; 32],
     pub roster_state: RosterState,
     pub session_reseed_unacknowledged: bool,
+    pub reseed_pending: Vec<Pseudonym>,
     pub wrappers: BTreeMap<[u8; 32], WrapperRow>,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
     pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
@@ -1196,6 +1202,10 @@ impl AccountRows for MemRows {
 
     fn session_reseed_unacked(&self) -> R<bool> {
         Ok(self.session_reseed_unacknowledged)
+    }
+
+    fn reseed_pending(&self) -> R<Vec<Pseudonym>> {
+        Ok(self.reseed_pending.clone())
     }
 
     fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
@@ -1720,8 +1730,12 @@ impl AccountRows for MemRows {
                 Effect::UpsertWrapper(row) => {
                     self.wrappers.insert(row.locator, row.clone());
                 }
-                Effect::SetSessionReseedUnacked(value) => {
-                    self.session_reseed_unacknowledged = *value;
+                Effect::SetReseedPending(devices) => {
+                    let mut devices = devices.clone();
+                    devices.sort_unstable();
+                    devices.dedup();
+                    self.session_reseed_unacknowledged = !devices.is_empty();
+                    self.reseed_pending = devices;
                 }
                 Effect::UpsertSessionWatermark(watermark) => {
                     self.session_watermarks

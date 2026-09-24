@@ -1,4 +1,23 @@
+//! Account lifecycle: `POST /a/:id/lifecycle`, account JWT only.
+//!
+//! Two operations run on the account JWT alone: `genesis_create` (which
+//! already carries a device-signed genesis record) and `quota_set` when it
+//! does not lower the quota. Everything that destroys backups or loosens a
+//! protection (purge, retention, floor release, unknown-object reclaim, the
+//! reseed family, lowering quota) arrives as `signed_act`: a control-chain
+//! record whose body is `RecordBody::Lifecycle`, signed by a roster device or,
+//! for `ReseedOverride`, by the recovery authority. A stolen login alone can
+//! therefore no longer destroy an account.
+//!
+//! A signed act is verified, applied and appended in ONE storage transaction:
+//! the record's parent must be the current head and its seq the next one, the
+//! chain fold checks the signer, the effect is derived from the decoded record
+//! (the request carries no other arguments), and the record becomes the new
+//! head. A record can be applied once: after it lands, its parent is no longer
+//! the head.
+
 use super::*;
+use engram_core::control::{ChainError, LifecycleAct, RecordBody, RosterState};
 use rows_sql::{AccountRows, Effect, ObjectState, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
@@ -13,28 +32,32 @@ enum LifecycleRequest {
         control_record: Vec<u8>,
         device: [u8; 16],
     },
-    Reseed {
-        account_generation: u64,
-    },
-    ReseedConfirm,
-    ReseedOverride,
-    PurgeRequest,
-    QuotaSet {
-        quota_bytes: u64,
-    },
-    RetentionPolicySet {
-        keep_generations: u64,
-        keep_days: Option<u32>,
-    },
-    ReleaseEntryFloor {
-        device: [u8; 16],
-        entry: [u8; 16],
-        rank: u64,
-    },
-    ReclaimUnknown {
-        object_id: [u8; 16],
-    },
+    /// Raise (or keep) the quota. Lowering needs a signed `QuotaLower`.
+    QuotaSet { quota_bytes: u64 },
+    /// A device-signed lifecycle record (control-record wire form). Nothing
+    /// else in the request is read: the effect comes from the record.
+    SignedAct { record: Vec<u8> },
 }
+
+/// Operations that used to run on the account JWT alone and now need a signed
+/// record. Named so a caller still sending them gets a refusal that says what
+/// is missing rather than a parse error.
+const RECORD_REQUIRED_OPERATIONS: &[&str] = &[
+    "purge_request",
+    "retention_policy_set",
+    "release_entry_floor",
+    "release_entry_floors",
+    "reclaim_unknown",
+    "reseed",
+    "reseed_confirm",
+    "reseed_override",
+    "quota_lower",
+];
+
+/// The refusal code for a destructive operation sent without a signed record.
+pub(crate) const RECORD_REQUIRED: &str = "lifecycle_record_required";
+/// The refusal code for a record whose signer may not sign that act.
+pub(crate) const SIGNER_UNAUTHORIZED: &str = "lifecycle_signer_unauthorized";
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -64,7 +87,18 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(response);
         }
     }
-    let request = match req.json::<LifecycleRequest>().await {
+    let body = match req.json::<serde_json::Value>().await {
+        Ok(body) => body,
+        Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
+    };
+    if body
+        .get("operation")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|operation| RECORD_REQUIRED_OPERATIONS.contains(&operation))
+    {
+        return Some(typed_error(403, RECORD_REQUIRED));
+    }
+    let request = match serde_json::from_value::<LifecycleRequest>(body) {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
     };
@@ -72,6 +106,24 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let Some(account_id) = account_id else {
         return Some(typed_error(400, "bad_account_id"));
     };
+    if let LifecycleRequest::SignedAct { record } = request {
+        // Verify, derive, apply and append inside one transaction, so the
+        // head the record was checked against is the head it moves.
+        let applied = account_do
+            .in_row_transaction(rows, move |write_rows| {
+                let (effects, new_head) = signed_act_effects(&*write_rows, &record)?;
+                write_rows.apply(&effects)?;
+                Ok(new_head)
+            })
+            .await;
+        return Some(match applied {
+            Ok(new_head) => Response::from_json(&serde_json::json!({
+                "applied": true,
+                "control_head": hex(&new_head),
+            })),
+            Err(error) => refusal(error),
+        });
+    }
     let bindings = match &request {
         LifecycleRequest::GenesisCreate { control_record, .. } => {
             Some(genesis_bindings(control_record))
@@ -80,10 +132,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     let effects = match lifecycle_effects(rows, account_id, request) {
         Ok(effects) => effects,
-        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
-            return Some(typed_error(409, &code));
-        }
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(refusal(error)),
     };
     let applied = match bindings {
         Some(bindings) => apply_control_append(rows, account_do, effects, bindings).await,
@@ -93,6 +142,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
         Err(error) => Response::error(error.to_string(), 500),
     })
+}
+
+/// Render a refusal as `{"code": ...}`: 403 when the credential or signer is
+/// not enough, 409 for every other typed refusal, 500 for storage failures.
+fn refusal(error: RowsError) -> Result<Response> {
+    match error {
+        RowsError::Conflict(code) | RowsError::InvalidInput(code) | RowsError::NotFound(code) => {
+            let status = if code == RECORD_REQUIRED || code == SIGNER_UNAUTHORIZED {
+                403
+            } else {
+                409
+            };
+            typed_error(status, &code)
+        }
+        error => Response::error(error.to_string(), 500),
+    }
 }
 
 /// The key binding a genesis record establishes: its signer, under the
@@ -147,52 +212,104 @@ fn lifecycle_effects(
                 }),
             ])
         }
-        LifecycleRequest::Reseed { account_generation } => {
-            // The generation must advance by exactly one and fit in u32.
-            // Worker-token mint, token verification and the module's sync all
-            // narrow it to u32 and refuse anything larger, and a reseed can
-            // never move it back down. Accepting any larger value would let a
-            // single request (for example 2^32) stop every device minting a
-            // token again, and with it the device-token purge sweep, with no
-            // operation able to repair the account.
-            let next = registers.account_generation.checked_add(1);
-            if next != Some(account_generation) || u32::try_from(account_generation).is_err() {
-                return Err(RowsError::Conflict(
-                    "account_generation_must_advance_by_one".into(),
-                ));
-            }
-            registers.account_generation = account_generation;
-            Ok(vec![
-                Effect::UpdateRegisters(registers),
-                Effect::SetSessionReseedUnacked(true),
-            ])
-        }
-        LifecycleRequest::ReseedConfirm | LifecycleRequest::ReseedOverride => {
-            Ok(vec![Effect::SetSessionReseedUnacked(false)])
-        }
-        LifecycleRequest::PurgeRequest => {
-            registers.purging = true;
-            Ok(vec![Effect::UpdateRegisters(registers)])
-        }
         LifecycleRequest::QuotaSet { quota_bytes } => {
-            if quota_bytes < registers.used_bytes {
-                return Err(RowsError::Conflict("quota_below_used_bytes".into()));
+            // Lowering the quota to `used_bytes` stops every publish, so it
+            // needs a device signature (`QuotaLower`). Raising does not.
+            if quota_bytes < registers.quota_bytes {
+                return Err(RowsError::Conflict(RECORD_REQUIRED.into()));
             }
             registers.quota_bytes = quota_bytes;
             Ok(vec![Effect::UpdateRegisters(registers)])
         }
-        LifecycleRequest::RetentionPolicySet {
+        LifecycleRequest::SignedAct { .. } => Err(RowsError::InvalidInput(
+            "signed_act_outside_transaction".into(),
+        )),
+    }
+}
+
+/// Verify a signed lifecycle record against the stored chain and return the
+/// effects that apply it and append it, plus the new control head.
+///
+/// Refusals: `control_record_malformed`, `lifecycle_record_expected` (a
+/// control record of another type), `control_head_mismatch` (stale parent,
+/// including a replay of a record that already landed),
+/// `control_sequence_conflict`, `lifecycle_signer_unauthorized`,
+/// `control_record_invalid`, and the per-act refusals in `act_effects`.
+fn signed_act_effects(
+    rows: &impl AccountRows,
+    wire: &[u8],
+) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
+    let record = engram_core::control::record_from_bytes(wire)
+        .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+    let RecordBody::Lifecycle(act) = &record.body else {
+        return Err(RowsError::InvalidInput("lifecycle_record_expected".into()));
+    };
+    let head = rows.control_head()?;
+    if head == [0; 32] {
+        return Err(RowsError::Conflict("genesis_missing".into()));
+    }
+    if record.parent != head {
+        return Err(RowsError::Conflict("control_head_mismatch".into()));
+    }
+    let chain = rows_sql::stored_control_chain(rows)?;
+    if record.seq != chain.len() as u64 {
+        return Err(RowsError::Conflict("control_sequence_conflict".into()));
+    }
+    let mut fold = engram_core::control::RosterFold::default();
+    for stored in &chain {
+        fold.push(stored)
+            .map_err(|_| RowsError::InvalidInput("stored_control_chain_invalid".into()))?;
+    }
+    let roster = fold.state().clone();
+    // The fold is the signer check: roster device for every act, the current
+    // recovery authority for `ReseedOverride`.
+    fold.push(&record).map_err(|error| match error {
+        ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
+            RowsError::Conflict(SIGNER_UNAUTHORIZED.into())
+        }
+        ChainError::ParentMismatch { .. } => RowsError::Conflict("control_head_mismatch".into()),
+        ChainError::SeqGap { .. } => RowsError::Conflict("control_sequence_conflict".into()),
+        _ => RowsError::InvalidInput("control_record_invalid".into()),
+    })?;
+    let new_head = fold.state().head;
+    let mut effects = act_effects(rows, act, &roster, &record.signer_pubkey)?;
+    effects.push(Effect::SetControlHead(new_head));
+    effects.push(Effect::InsertChain(rows_sql::ChainRow {
+        seq: record.seq,
+        wire: wire.to_vec(),
+    }));
+    Ok((effects, new_head))
+}
+
+/// The state change one verified act makes, derived only from its fields.
+/// `roster` is the chain's roster before the act; `signer` has already been
+/// authorised by the chain fold.
+fn act_effects(
+    rows: &impl AccountRows,
+    act: &LifecycleAct,
+    roster: &RosterState,
+    signer: &[u8; 32],
+) -> std::result::Result<Vec<Effect>, RowsError> {
+    let mut registers = rows.registers()?;
+    let current_generation = registers.account_generation;
+    let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
+    match act {
+        LifecycleAct::PurgeRequest => {
+            registers.purging = true;
+            Ok(vec![Effect::UpdateRegisters(registers)])
+        }
+        LifecycleAct::RetentionPolicySet {
             keep_generations,
             keep_days,
         } => {
-            if keep_generations == 0 {
-                return Err(RowsError::InvalidInput("keep_generations_zero".into()));
+            if *keep_generations == 0 {
+                return refuse("keep_generations_zero");
             }
-            if keep_days == Some(0) {
-                return Err(RowsError::InvalidInput("keep_days_zero".into()));
+            if *keep_days == Some(0) {
+                return refuse("keep_days_zero");
             }
-            registers.retention_keep_generations = keep_generations;
-            registers.retention_keep_days = keep_days;
+            registers.retention_keep_generations = *keep_generations;
+            registers.retention_keep_days = *keep_days;
             // Apply the new policy on the next alarm rather than at the next
             // periodic demotion walk (CLOUD_PLANE_V2_RECLAMATION.md §7.4).
             Ok(vec![
@@ -204,35 +321,104 @@ fn lifecycle_effects(
                 }),
             ])
         }
-        LifecycleRequest::ReleaseEntryFloor {
-            device,
-            entry,
-            rank,
-        } => Ok(vec![Effect::SetFloorRelease {
-            dev: device,
-            entry,
-            release: rows_sql::FloorRelease {
-                rank,
-                at: rows.request_time(),
-            },
-        }]),
-        LifecycleRequest::ReclaimUnknown { object_id } => {
-            let object = rows
-                .object(&object_id)?
-                .ok_or_else(|| RowsError::NotFound("object".into()))?;
-            if object.state != ObjectState::ProtectedUnknown || object.refcount != 0 {
-                return Err(RowsError::Conflict("object_not_unknown_candidate".into()));
-            }
-            Ok(vec![
-                Effect::UpdateObjectState {
-                    id: object_id,
+        LifecycleAct::ReleaseEntryFloors { floors } => Ok(floors
+            .iter()
+            .map(|floor| Effect::SetFloorRelease {
+                dev: floor.device,
+                entry: floor.entry,
+                release: rows_sql::FloorRelease {
+                    rank: floor.rank,
+                    at: rows.request_time(),
+                },
+            })
+            .collect()),
+        LifecycleAct::ReclaimUnknown { objects } => {
+            // All or nothing: one ineligible object refuses the whole batch.
+            let mut effects = Vec::with_capacity(objects.len() * 2);
+            for object_id in objects {
+                let object = rows
+                    .object(object_id)?
+                    .ok_or_else(|| RowsError::NotFound("object_not_found".into()))?;
+                if object.state != ObjectState::ProtectedUnknown || object.refcount != 0 {
+                    return refuse("object_not_unknown_candidate");
+                }
+                effects.push(Effect::UpdateObjectState {
+                    id: *object_id,
                     state: ObjectState::DeletePending,
-                },
-                Effect::UpdateObjectUnreferencedSince {
-                    id: object_id,
+                });
+                effects.push(Effect::UpdateObjectUnreferencedSince {
+                    id: *object_id,
                     at: Some(rows.request_time()),
-                },
+                });
+            }
+            Ok(effects)
+        }
+        LifecycleAct::Reseed { account_generation } => {
+            // The generation must advance by exactly one. Worker-token mint,
+            // token verification and the module's sync all narrow it to u32
+            // (the act's field type), and a reseed can never move it back
+            // down, so a larger jump could never be undone.
+            if current_generation.checked_add(1) != Some(u64::from(*account_generation)) {
+                return refuse("account_generation_must_advance_by_one");
+            }
+            registers.account_generation = u64::from(*account_generation);
+            // Every other unrevoked roster device must confirm before writes
+            // reopen. The signer has, by signing, already confirmed itself.
+            let pending = roster
+                .devices
+                .iter()
+                .filter(|(pubkey, _)| *pubkey != signer)
+                .map(|(_, device)| *device)
+                .collect();
+            Ok(vec![
+                Effect::UpdateRegisters(registers),
+                Effect::SetReseedPending(pending),
             ])
+        }
+        LifecycleAct::ReseedConfirm { account_generation } => {
+            if u64::from(*account_generation) != current_generation {
+                return refuse("reseed_generation_mismatch");
+            }
+            let Some(own) = roster.devices.get(signer) else {
+                return refuse(SIGNER_UNAUTHORIZED);
+            };
+            let mut pending = rows.reseed_pending()?;
+            if pending.is_empty() && rows.session_reseed_unacked()? {
+                // A freeze set before per-device confirmation existed has no
+                // recorded set of devices; any roster device's confirmation
+                // lifts it, as it did then.
+                return Ok(vec![Effect::SetReseedPending(Vec::new())]);
+            }
+            let before = pending.len();
+            pending.retain(|device| device != own);
+            if pending.len() == before {
+                return refuse("reseed_confirm_not_pending");
+            }
+            Ok(vec![Effect::SetReseedPending(pending)])
+        }
+        LifecycleAct::ReseedOverride {
+            account_generation,
+            devices,
+        } => {
+            if u64::from(*account_generation) != current_generation {
+                return refuse("reseed_generation_mismatch");
+            }
+            let mut pending = rows.reseed_pending()?;
+            if devices.iter().any(|device| !pending.contains(device)) {
+                return refuse("reseed_override_not_pending");
+            }
+            pending.retain(|device| !devices.contains(device));
+            Ok(vec![Effect::SetReseedPending(pending)])
+        }
+        LifecycleAct::QuotaLower { quota_bytes } => {
+            if *quota_bytes >= registers.quota_bytes {
+                return refuse("quota_lower_must_lower");
+            }
+            if *quota_bytes < registers.used_bytes {
+                return refuse("quota_below_used_bytes");
+            }
+            registers.quota_bytes = *quota_bytes;
+            Ok(vec![Effect::UpdateRegisters(registers)])
         }
     }
 }
@@ -243,111 +429,410 @@ fn typed_error(status: u16, code: &str) -> Result<Response> {
 
 #[cfg(test)]
 mod tests {
-    use super::rows_sql::{AccountRows, Effect, MemRows, ObjectRow, ObjectState};
-    use super::{genesis_bindings, lifecycle_effects, LifecycleRequest};
+    use super::rows_sql::{AccountRows, Effect, MemRows, ObjectRow, ObjectState, RowsError};
+    use super::{genesis_bindings, lifecycle_effects, signed_act_effects, LifecycleRequest};
+    use ed25519_dalek::SigningKey;
+    use engram_core::control::{
+        record_hash, record_to_bytes, sign_record, EntryFloor, LifecycleAct, RecordBody,
+    };
 
+    const ACCOUNT: [u8; 16] = [0xAA; 16];
+
+    struct Fixture {
+        rows: MemRows,
+        device: SigningKey,
+        second: SigningKey,
+        recovery: SigningKey,
+        seq: u64,
+    }
+
+    fn conflict(result: Result<(Vec<Effect>, [u8; 32]), RowsError>) -> String {
+        match result {
+            Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => code,
+            other => panic!("expected a typed refusal, got {other:?}"),
+        }
+    }
+
+    impl Fixture {
+        /// A genesis account; with `two_devices`, a second roster device.
+        fn new(two_devices: bool) -> Self {
+            let mut rows = MemRows::new();
+            let device = SigningKey::from_bytes(&[0x11; 32]);
+            let second = SigningKey::from_bytes(&[0x12; 32]);
+            let recovery = SigningKey::from_bytes(&[0x13; 32]);
+            let record = sign_record(
+                [0; 32],
+                0,
+                &device,
+                RecordBody::Genesis {
+                    account_id: ACCOUNT,
+                    keyset_id: [0x22; 16],
+                    device_pseudonym: [1; 16],
+                    recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                    bmk_commitment: [0x44; 32],
+                    wrapper_locator: [0x55; 32],
+                    ts: 1,
+                },
+            );
+            let head = record_hash(&record);
+            let wire = record_to_bytes(&record);
+            assert_eq!(genesis_bindings(&wire).len(), 1);
+            let effects = lifecycle_effects(
+                &rows,
+                ACCOUNT,
+                LifecycleRequest::GenesisCreate {
+                    account_generation: 1,
+                    quota_bytes: 100,
+                    control_head: head,
+                    control_record: wire,
+                    device: [1; 16],
+                },
+            )
+            .unwrap();
+            rows.apply(&effects).unwrap();
+            let mut fixture = Self {
+                rows,
+                device,
+                second,
+                recovery,
+                seq: 1,
+            };
+            if two_devices {
+                let add = sign_record(
+                    head,
+                    1,
+                    &fixture.device,
+                    RecordBody::RosterAdd {
+                        new_pubkey: fixture.second.verifying_key().to_bytes(),
+                        device_pseudonym: [2; 16],
+                        ts: 2,
+                    },
+                );
+                fixture
+                    .rows
+                    .apply(&[
+                        Effect::SetControlHead(record_hash(&add)),
+                        Effect::InsertChain(super::rows_sql::ChainRow {
+                            seq: 1,
+                            wire: record_to_bytes(&add),
+                        }),
+                        Effect::UpdateRoster(super::rows_sql::RosterState {
+                            devices: vec![[1; 16], [2; 16]],
+                        }),
+                    ])
+                    .unwrap();
+                fixture.seq = 2;
+            }
+            fixture
+        }
+
+        fn sign(&self, key: &SigningKey, act: LifecycleAct) -> Vec<u8> {
+            record_to_bytes(&sign_record(
+                self.rows.control_head().unwrap(),
+                self.seq,
+                key,
+                RecordBody::Lifecycle(act),
+            ))
+        }
+
+        fn land(&mut self, wire: &[u8]) -> Result<(), String> {
+            let (effects, head) =
+                signed_act_effects(&self.rows, wire).map_err(|error| match error {
+                    RowsError::Conflict(code)
+                    | RowsError::InvalidInput(code)
+                    | RowsError::NotFound(code) => code,
+                    other => other.to_string(),
+                })?;
+            self.rows.apply(&effects).unwrap();
+            assert_eq!(self.rows.control_head().unwrap(), head);
+            self.seq += 1;
+            Ok(())
+        }
+    }
+
+    /// A signed retention act is applied from the record's own fields and the
+    /// record becomes the chain head; the same record sent again is refused
+    /// because its parent is no longer the head.
     #[test]
-    fn lifecycle_rows_cover_genesis_quota_retention_and_unknown_reclaim() {
-        let mut rows = MemRows::new();
-        let account = [0xAA; 16];
-        let device_key = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
-        let record = engram_core::control::sign_record(
-            [0; 32],
-            0,
-            &device_key,
-            engram_core::control::RecordBody::Genesis {
-                account_id: account,
-                keyset_id: [0x22; 16],
-                device_pseudonym: [1; 16],
-                recovery_authority_pubkey: [0x33; 32],
-                bmk_commitment: [0x44; 32],
-                wrapper_locator: [0x55; 32],
-                ts: 1,
-            },
-        );
-        let head = engram_core::control::record_hash(&record);
-        let record = engram_core::control::record_to_bytes(&record);
-        assert_eq!(
-            genesis_bindings(&record),
-            vec![super::rows_sql::RosterKeyBinding {
-                pubkey: device_key.verifying_key().to_bytes(),
-                device: [1; 16],
-            }]
-        );
-        let effects = lifecycle_effects(
-            &rows,
-            account,
-            LifecycleRequest::GenesisCreate {
-                account_generation: 1,
-                quota_bytes: 100,
-                control_head: head,
-                control_record: record,
-                device: [1; 16],
-            },
-        )
-        .unwrap();
-        rows.apply(&effects).unwrap();
-        assert_eq!(rows.control_head().unwrap(), head);
-        assert_eq!(rows.roster().unwrap().devices, vec![[1; 16]]);
-        assert_eq!(rows.chain_page(0, None).unwrap().rows.len(), 1);
-
-        let effects = lifecycle_effects(
-            &rows,
-            account,
-            LifecycleRequest::RetentionPolicySet {
+    fn signed_retention_applies_record_fields_appends_and_refuses_replay() {
+        let mut fixture = Fixture::new(false);
+        let wire = fixture.sign(
+            &fixture.device,
+            LifecycleAct::RetentionPolicySet {
                 keep_generations: 3,
                 keep_days: Some(7),
             },
+        );
+        fixture.land(&wire).unwrap();
+        let registers = fixture.rows.registers().unwrap();
+        assert_eq!(registers.retention_keep_generations, 3);
+        assert_eq!(registers.retention_keep_days, Some(7));
+        let chain = fixture.rows.chain_page(0, None).unwrap().rows;
+        assert_eq!(chain.last().unwrap().wire, wire, "record appended verbatim");
+        assert_eq!(
+            conflict(signed_act_effects(&fixture.rows, &wire)),
+            "control_head_mismatch",
+            "a replayed record must be refused"
+        );
+    }
+
+    /// A record signed by a key outside the roster, a record on a stale
+    /// parent, a non-lifecycle record, and a recovery-authority signature on a
+    /// roster-only act are all refused before any effect exists.
+    #[test]
+    fn signed_act_refusals() {
+        let fixture = Fixture::new(false);
+        let outsider = SigningKey::from_bytes(&[0x77; 32]);
+        let purge = fixture.sign(&outsider, LifecycleAct::PurgeRequest);
+        assert_eq!(
+            conflict(signed_act_effects(&fixture.rows, &purge)),
+            super::SIGNER_UNAUTHORIZED
+        );
+        let purge = fixture.sign(&fixture.recovery, LifecycleAct::PurgeRequest);
+        assert_eq!(
+            conflict(signed_act_effects(&fixture.rows, &purge)),
+            super::SIGNER_UNAUTHORIZED
+        );
+        let stale = record_to_bytes(&sign_record(
+            [0x99; 32],
+            1,
+            &fixture.device,
+            RecordBody::Lifecycle(LifecycleAct::PurgeRequest),
+        ));
+        assert_eq!(
+            conflict(signed_act_effects(&fixture.rows, &stale)),
+            "control_head_mismatch"
+        );
+        let wrong_seq = record_to_bytes(&sign_record(
+            fixture.rows.control_head().unwrap(),
+            5,
+            &fixture.device,
+            RecordBody::Lifecycle(LifecycleAct::PurgeRequest),
+        ));
+        assert_eq!(
+            conflict(signed_act_effects(&fixture.rows, &wrong_seq)),
+            "control_sequence_conflict"
+        );
+        let roster = record_to_bytes(&sign_record(
+            fixture.rows.control_head().unwrap(),
+            1,
+            &fixture.device,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 1,
+            },
+        ));
+        assert_eq!(
+            conflict(signed_act_effects(&fixture.rows, &roster)),
+            "lifecycle_record_expected"
+        );
+        assert!(!fixture.rows.registers().unwrap().purging);
+    }
+
+    /// Lowering the quota on the account JWT alone is refused; raising is
+    /// not. A signed `QuotaLower` lowers, but never below `used_bytes`.
+    #[test]
+    fn quota_lowering_needs_a_signed_record() {
+        let mut fixture = Fixture::new(false);
+        assert!(matches!(
+            lifecycle_effects(
+                &fixture.rows,
+                ACCOUNT,
+                LifecycleRequest::QuotaSet { quota_bytes: 50 }
+            ),
+            Err(RowsError::Conflict(code)) if code == super::RECORD_REQUIRED
+        ));
+        let raised = lifecycle_effects(
+            &fixture.rows,
+            ACCOUNT,
+            LifecycleRequest::QuotaSet { quota_bytes: 200 },
         )
         .unwrap();
-        rows.apply(&effects).unwrap();
-        assert_eq!(rows.registers().unwrap().retention_keep_generations, 3);
+        fixture.rows.apply(&raised).unwrap();
+        let mut registers = fixture.rows.registers().unwrap();
+        registers.used_bytes = 60;
+        fixture
+            .rows
+            .apply(&[Effect::UpdateRegisters(registers)])
+            .unwrap();
+        let below_used = fixture.sign(
+            &fixture.device,
+            LifecycleAct::QuotaLower { quota_bytes: 50 },
+        );
+        assert_eq!(
+            fixture.land(&below_used),
+            Err("quota_below_used_bytes".into())
+        );
+        let lower = fixture.sign(
+            &fixture.device,
+            LifecycleAct::QuotaLower { quota_bytes: 80 },
+        );
+        fixture.land(&lower).unwrap();
+        assert_eq!(fixture.rows.registers().unwrap().quota_bytes, 80);
+    }
 
-        // Reseed advances the generation by exactly one; a jump, a repeat, or
-        // a value past u32 (which would stop every device minting) is refused.
-        let current = rows.registers().unwrap().account_generation;
-        for refused in [current, current + 2, u64::from(u32::MAX) + 1, u64::MAX] {
-            assert!(
-                lifecycle_effects(
-                    &rows,
-                    account,
-                    LifecycleRequest::Reseed {
-                        account_generation: refused
-                    }
-                )
-                .is_err(),
-                "reseed to {refused} from {current} was accepted"
+    /// Reseed advances the generation by exactly one; the device that signed
+    /// it is confirmed, every other roster device must confirm itself for the
+    /// current generation, and only the recovery authority may confirm a
+    /// device on its behalf.
+    #[test]
+    fn reseed_freezes_until_each_other_device_confirms_or_is_overridden() {
+        let mut fixture = Fixture::new(true);
+        for refused in [1, 3, u32::MAX] {
+            let wire = fixture.sign(
+                &fixture.device,
+                LifecycleAct::Reseed {
+                    account_generation: refused,
+                },
+            );
+            assert_eq!(
+                fixture.land(&wire),
+                Err("account_generation_must_advance_by_one".into()),
+                "reseed to {refused} from 1 was accepted"
             );
         }
-        let effects = lifecycle_effects(
-            &rows,
-            account,
-            LifecycleRequest::Reseed {
-                account_generation: current + 1,
+        let reseed = fixture.sign(
+            &fixture.device,
+            LifecycleAct::Reseed {
+                account_generation: 2,
             },
-        )
-        .unwrap();
-        rows.apply(&effects).unwrap();
-        assert_eq!(rows.registers().unwrap().account_generation, current + 1);
-        let mut at_ceiling = rows.registers().unwrap();
-        at_ceiling.account_generation = u64::from(u32::MAX);
-        rows.apply(&[Effect::UpdateRegisters(at_ceiling)]).unwrap();
-        assert!(
-            lifecycle_effects(
-                &rows,
-                account,
-                LifecycleRequest::Reseed {
-                    account_generation: u64::from(u32::MAX) + 1
-                }
-            )
-            .is_err(),
-            "a reseed past u32::MAX was accepted even though it advances by one"
         );
+        fixture.land(&reseed).unwrap();
+        assert_eq!(fixture.rows.registers().unwrap().account_generation, 2);
+        assert!(fixture.rows.session_reseed_unacked().unwrap());
+        assert_eq!(fixture.rows.reseed_pending().unwrap(), vec![[2; 16]]);
 
-        let unknown = ObjectRow {
-            object_id: [2; 16],
+        // The reseed signer is not pending, so its confirmation is refused
+        // and writes stay frozen.
+        let own = fixture.sign(
+            &fixture.device,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 2,
+            },
+        );
+        assert_eq!(fixture.land(&own), Err("reseed_confirm_not_pending".into()));
+        assert!(fixture.rows.session_reseed_unacked().unwrap());
+        // A confirmation for another generation is refused.
+        let stale = fixture.sign(
+            &fixture.second,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 1,
+            },
+        );
+        assert_eq!(
+            fixture.land(&stale),
+            Err("reseed_generation_mismatch".into())
+        );
+        // A roster device cannot override another.
+        let override_by_device = fixture.sign(
+            &fixture.device,
+            LifecycleAct::ReseedOverride {
+                account_generation: 2,
+                devices: vec![[2; 16]],
+            },
+        );
+        assert_eq!(
+            fixture.land(&override_by_device),
+            Err(super::SIGNER_UNAUTHORIZED.into())
+        );
+        assert!(fixture.rows.session_reseed_unacked().unwrap());
+        let confirm = fixture.sign(
+            &fixture.second,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 2,
+            },
+        );
+        fixture.land(&confirm).unwrap();
+        assert!(!fixture.rows.session_reseed_unacked().unwrap());
+
+        // Second round: the recovery authority overrides the second device.
+        let reseed = fixture.sign(
+            &fixture.device,
+            LifecycleAct::Reseed {
+                account_generation: 3,
+            },
+        );
+        fixture.land(&reseed).unwrap();
+        assert!(fixture.rows.session_reseed_unacked().unwrap());
+        let not_pending = fixture.sign(
+            &fixture.recovery,
+            LifecycleAct::ReseedOverride {
+                account_generation: 3,
+                devices: vec![[1; 16]],
+            },
+        );
+        assert_eq!(
+            fixture.land(&not_pending),
+            Err("reseed_override_not_pending".into())
+        );
+        let overridden = fixture.sign(
+            &fixture.recovery,
+            LifecycleAct::ReseedOverride {
+                account_generation: 3,
+                devices: vec![[2; 16]],
+            },
+        );
+        fixture.land(&overridden).unwrap();
+        assert!(!fixture.rows.session_reseed_unacked().unwrap());
+        assert!(fixture.rows.reseed_pending().unwrap().is_empty());
+    }
+
+    /// A freeze recorded before per-device confirmation existed (the flag set,
+    /// no pending set) is lifted by any roster device's confirmation.
+    #[test]
+    fn legacy_reseed_freeze_is_lifted_by_one_confirmation() {
+        let mut fixture = Fixture::new(false);
+        fixture.rows.session_reseed_unacknowledged = true;
+        let confirm = fixture.sign(
+            &fixture.device,
+            LifecycleAct::ReseedConfirm {
+                account_generation: 1,
+            },
+        );
+        fixture.land(&confirm).unwrap();
+        assert!(!fixture.rows.session_reseed_unacked().unwrap());
+    }
+
+    /// Batched acts: every named floor is released and every named unknown
+    /// object is queued; one ineligible object refuses the whole batch.
+    #[test]
+    fn batched_floor_release_and_unknown_reclaim() {
+        let mut fixture = Fixture::new(false);
+        let floors = vec![
+            EntryFloor {
+                device: [1; 16],
+                entry: [5; 16],
+                rank: 4,
+            },
+            EntryFloor {
+                device: [1; 16],
+                entry: [6; 16],
+                rank: 4,
+            },
+        ];
+        let release = fixture.sign(
+            &fixture.device,
+            LifecycleAct::ReleaseEntryFloors {
+                floors: floors.clone(),
+            },
+        );
+        fixture.land(&release).unwrap();
+        for floor in &floors {
+            assert_eq!(
+                fixture
+                    .rows
+                    .floor_release(&floor.device, &floor.entry)
+                    .unwrap()
+                    .map(|release| release.rank),
+                Some(4)
+            );
+        }
+
+        let unknown = |id: u8, state| ObjectRow {
+            object_id: [id; 16],
             object_type: 1,
-            state: ObjectState::ProtectedUnknown,
+            state,
             wire_len: 4,
             wire_b3: [3; 32],
             upload_seq: 0,
@@ -356,17 +841,40 @@ mod tests {
             session_provenance: None,
             claim_expiry: None,
         };
-        rows.apply(&[Effect::InsertObject(unknown)]).unwrap();
-        let effects = lifecycle_effects(
-            &rows,
-            account,
-            LifecycleRequest::ReclaimUnknown { object_id: [2; 16] },
-        )
-        .unwrap();
-        rows.apply(&effects).unwrap();
-        assert_eq!(
-            rows.object(&[2; 16]).unwrap().unwrap().state,
-            ObjectState::DeletePending
+        fixture
+            .rows
+            .apply(&[
+                Effect::InsertObject(unknown(2, ObjectState::ProtectedUnknown)),
+                Effect::InsertObject(unknown(3, ObjectState::ProtectedUnknown)),
+                Effect::InsertObject(unknown(4, ObjectState::Live)),
+            ])
+            .unwrap();
+        let mixed = fixture.sign(
+            &fixture.device,
+            LifecycleAct::ReclaimUnknown {
+                objects: vec![[2; 16], [4; 16]],
+            },
         );
+        assert_eq!(
+            fixture.land(&mixed),
+            Err("object_not_unknown_candidate".into())
+        );
+        assert_eq!(
+            fixture.rows.object(&[2; 16]).unwrap().unwrap().state,
+            ObjectState::ProtectedUnknown
+        );
+        let reclaim = fixture.sign(
+            &fixture.device,
+            LifecycleAct::ReclaimUnknown {
+                objects: vec![[2; 16], [3; 16]],
+            },
+        );
+        fixture.land(&reclaim).unwrap();
+        for id in [2, 3] {
+            assert_eq!(
+                fixture.rows.object(&[id; 16]).unwrap().unwrap().state,
+                ObjectState::DeletePending
+            );
+        }
     }
 }

@@ -2543,3 +2543,160 @@ fn the_recovery_path_refuses_every_record_but_a_recovery_reset() {
         assert_eq!(landed.status, 200, "{}", landed.text());
     });
 }
+
+/// The module's destructive management operations sign lifecycle records.
+///
+/// Against the real Worker, which refuses these operations on the account JWT
+/// alone: `engram.retention_set` lands a `RetentionPolicySet` record signed by
+/// the enrolled device (the chain read back ends with it and `/state` equals
+/// its values), `engram.quota_set` lowers through a signed `QuotaLower` and
+/// raises as a plain request, a later publish still syncs past the new
+/// records, and `engram.purge` lands a signed `PurgeRequest` and completes.
+#[test]
+fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
+    use engram_core::control::{LifecycleAct, RecordBody};
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xEA; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    // The harness client is blocking; inside the async body its calls run
+    // through `block_in_place`.
+    let state = |label: &str| -> Value {
+        let response =
+            tokio::task::block_in_place(|| client.state(account_id)).expect("GET /state");
+        assert_eq!(response.status, 200, "{label}: {}", response.text());
+        response.json().unwrap()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    // The daemon owns a runtime of its own, so it is handed out of `block_on`
+    // and dropped outside any async context.
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (_code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let device = SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed"));
+        let device_pubkey = device.verifying_key().to_bytes();
+        let tail_act = || -> (LifecycleAct, [u8; 32]) {
+            let (_, records) =
+                tokio::task::block_in_place(|| worker_chain(&client, account_id));
+            let tail = records.last().unwrap().clone();
+            match tail.body {
+                RecordBody::Lifecycle(act) => (act, tail.signer_pubkey),
+                other => panic!("chain tail is not a lifecycle record: {other:?}"),
+            }
+        };
+
+        let set = rpc(
+            &mut consumer,
+            route,
+            20,
+            "engram.retention_set",
+            json!({ "retentionN": 3, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(set["result"]["applied"], json!(true), "{set}");
+        assert_eq!(
+            tail_act(),
+            (
+                LifecycleAct::RetentionPolicySet {
+                    keep_generations: 3,
+                    keep_days: None,
+                },
+                device_pubkey
+            ),
+            "the module signed the retention record with its device key"
+        );
+        let after = state("after retention");
+        assert_eq!(after["retention_keep_generations"], json!(3));
+        assert_eq!(after["retention_keep_days"], Value::Null);
+
+        let quota = after["quota_bytes"].as_u64().unwrap();
+        let lowered = rpc(
+            &mut consumer,
+            route,
+            21,
+            "engram.quota_set",
+            json!({ "quotaBytes": quota - 1024, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(lowered["result"]["ok"], json!(true), "{lowered}");
+        assert_eq!(
+            tail_act(),
+            (
+                LifecycleAct::QuotaLower {
+                    quota_bytes: quota - 1024
+                },
+                device_pubkey
+            ),
+            "lowering quota lands a signed record"
+        );
+        assert_eq!(state("after lowering")["quota_bytes"], json!(quota - 1024));
+        let chain_before_raise = tokio::task::block_in_place(|| worker_chain(&client, account_id)).0.len();
+        let raised = rpc(
+            &mut consumer,
+            route,
+            22,
+            "engram.quota_set",
+            json!({ "quotaBytes": quota, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(raised["result"]["ok"], json!(true), "{raised}");
+        assert_eq!(state("after raising")["quota_bytes"], json!(quota));
+        assert_eq!(
+            tokio::task::block_in_place(|| worker_chain(&client, account_id)).0.len(),
+            chain_before_raise,
+            "raising quota needs no record"
+        );
+
+        // A publish after the head moved: the module syncs past the lifecycle
+        // records (which its chain reader must decode) and publishes again.
+        let source = daemon.temp_dir.join("recovery-src");
+        std::fs::write(source.join("tree/notes.txt"), b"changed after retention\n").unwrap();
+        let published = rpc(
+            &mut consumer,
+            route,
+            23,
+            "backup.run",
+            json!({
+                "descriptorPath": daemon.temp_dir.join("recovery-catalog.json"),
+                "sourceRoot": source,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(published["result"]["published"], true, "{published}");
+
+        let purged = rpc(
+            &mut consumer,
+            route,
+            24,
+            "engram.purge",
+            json!({
+                "confirmPhrase": "delete my cloud backups permanently",
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(purged["result"]["purged"], json!(true), "{purged}");
+        daemon
+    });
+}
