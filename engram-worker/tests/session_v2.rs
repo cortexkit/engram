@@ -57,7 +57,7 @@ fn start() -> Option<(WorkerHarness, [u8; 16], SigningKey, [u8; 32])> {
 
 #[test]
 fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
-    let Some((harness, account, device, control_head)) = start_with_quota(1_000_000) else {
+    let Some((mut harness, account, device, control_head)) = start_with_quota(1_000_000) else {
         return;
     };
     let object_id = [0x91u8; 16];
@@ -260,6 +260,13 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
         )
         .unwrap();
     assert_eq!(replaced.status, 200, "{}", replaced.text());
+    // The replaced object becomes claimable once its session claim expires.
+    // The route decides on the Durable Object's clock (a caller-supplied
+    // `now_ms` is ignored), so move the account's stored times past that
+    // expiry instead: 2_000_000_000_000 is about seven years ahead.
+    harness
+        .age_account_clock(account, 8 * 365 * 24 * 60 * 60 * 1000)
+        .unwrap();
     let released = worker
         .post_v2(
             account,
@@ -274,10 +281,24 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
         .unwrap();
     assert_eq!(released.status, 200, "{}", released.text());
 
-    let state = account_client.state(account).unwrap().json().unwrap();
+    // The claim is executed by the account's alarm: once the replaced object
+    // leaves R2, only the replacement's bytes stay charged.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let state = account_client.state(account).unwrap().json().unwrap();
+        if state["used_bytes"] == replacement_wire.len() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "used_bytes never settled to the replacement alone: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     assert_eq!(
-        state["used_bytes"],
-        wire.len().saturating_add(replacement_wire.len())
+        worker.get_object(&hex16(object_id)).unwrap().status,
+        404,
+        "the released session object left R2"
     );
 }
 

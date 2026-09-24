@@ -238,7 +238,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Ok(bucket) => bucket,
                 Err(error) => return Some(Err(error)),
             };
-            let mut materialize = Vec::new();
             for object_id in &roots {
                 let object = match rows.object(object_id) {
                     Ok(Some(object)) => object,
@@ -254,42 +253,30 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 }
                 let key = crate::objects::object_key(account, object_id);
                 match bucket.head(&key).await {
-                    Ok(Some(_)) => materialize.push(*object_id),
+                    Ok(Some(_)) => {}
                     Ok(None) => return Some(typed_error(409, "session_root_bytes_missing")),
                     Err(error) => return Some(Err(error)),
                 }
             }
-            let previous = match rows.session_roots(&session_ref, &device) {
-                Ok(previous) => previous.map_or_else(Vec::new, |row| row.roots),
+            // The heads above were awaits: the delete executor may have claimed
+            // or deleted a root meanwhile. Re-read every root inside the write
+            // transaction and refuse rather than resurrect it.
+            let attest_roots = roots.clone();
+            match account_do
+                .in_row_transaction(rows, move |page| {
+                    let effects = rows_sql::reclamation_tasks::session_roots_attest_effects(
+                        &*page,
+                        &session_ref,
+                        &device,
+                        &attest_roots,
+                    )?;
+                    page.apply(&effects)
+                })
+                .await
+            {
+                Ok(()) => {}
+                Err(RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
                 Err(error) => return Some(Response::error(error.to_string(), 500)),
-            };
-            let mut effects = Vec::with_capacity(materialize.len().saturating_mul(2));
-            for object_id in materialize {
-                effects.push(rows_sql::Effect::UpdateObjectState {
-                    id: object_id,
-                    state: rows_sql::ObjectState::Live,
-                });
-                effects.push(rows_sql::Effect::UpdateObjectUnreferencedSince {
-                    id: object_id,
-                    at: Some(rows.request_time()),
-                });
-            }
-            for object_id in roots.iter().filter(|root| !previous.contains(root)) {
-                effects.push(rows_sql::Effect::InsertSessionRoot {
-                    session_ref,
-                    device,
-                    object_id: *object_id,
-                });
-            }
-            for object_id in previous.iter().filter(|root| !roots.contains(root)) {
-                effects.push(rows_sql::Effect::RemoveSessionRoot {
-                    session_ref,
-                    device,
-                    object_id: *object_id,
-                });
-            }
-            if let Err(error) = super::apply_effects(rows, account_do, effects).await {
-                return Some(Response::error(error.to_string(), 500));
             }
             SessionRouteRequest::SessionRootsAttest {
                 session_ref,
