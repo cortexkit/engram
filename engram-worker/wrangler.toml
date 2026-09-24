@@ -14,6 +14,13 @@ compatibility_date = "2026-07-01"
 # turns a silent lock rewrite into a loud "lock is stale" failure.
 command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml >/dev/null && cargo install -q worker-build && worker-build --release"
 
+# Keep Worker and Durable Object logs, exceptions included, for later reading.
+# Without this the only witness to a failed request is a live `wrangler tail`,
+# and a Durable Object that dies while nobody is tailing leaves nothing but a
+# `scriptThrewException` count in analytics.
+[observability]
+enabled = true
+
 [durable_objects]
 bindings = [
   { name = "ENGRAM_ACCOUNT", class_name = "EngramAccountDo" },

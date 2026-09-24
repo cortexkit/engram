@@ -221,11 +221,17 @@ impl EngramAccountDo {
 
         if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
             let path = req.path();
-            let retain = req
+            let query = req
                 .url()
                 .ok()
-                .and_then(|url| url.query().map(|query| query.contains("test_retain=1")))
-                .unwrap_or(false);
+                .and_then(|url| url.query().map(str::to_string))
+                .unwrap_or_default();
+            // Lets the real-Worker suite prove that a panic inside this object
+            // reaches the log with its message. Only the test binding enables it.
+            if query.contains("test_panic=1") {
+                panic!("deliberate test panic inside the account object");
+            }
+            let retain = query.contains("test_retain=1");
             if path.ends_with("/test-retain-row") || retain {
                 let token = counters.create_token();
                 self.test_retained_rows

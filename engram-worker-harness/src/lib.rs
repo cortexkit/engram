@@ -1479,6 +1479,19 @@ impl WorkerClient {
         ))
     }
 
+    /// Make the account object panic on purpose (the test binding only), so a
+    /// trial can check that the panic's message reaches the runtime log.
+    pub fn panic_test_object(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/a/{}/state?test_panic=1",
+                self.base_url,
+                hex(&account_id)
+            )),
+            false,
+        ))
+    }
+
     pub fn session_reseed_status(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!(

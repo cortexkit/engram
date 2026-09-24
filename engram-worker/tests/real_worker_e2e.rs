@@ -185,6 +185,11 @@ fn main() -> ExitCode {
             negative_trial_retaining_row_fails_residual_assertion,
         ),
         trial(
+            "a_panic_inside_the_account_object_reaches_the_log",
+            Arc::clone(&fixture),
+            a_panic_inside_the_account_object_reaches_the_log,
+        ),
+        trial(
             "negative_trial_forced_restart_fails_with_nonce_mismatch",
             Arc::clone(&fixture),
             negative_trial_forced_restart_fails_with_nonce_mismatch,
@@ -889,6 +894,54 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         return Err("runtime with a live owner was killed by the reaper".into());
     }
     Ok(())
+}
+
+fn a_panic_inside_the_account_object_reaches_the_log(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    // A panic aborts the object: the caller sees only "instance no longer
+    // active" and analytics records a bare `scriptThrewException`. The
+    // runtime logs the panic's message ("Rust panic: ..."), so with
+    // observability enabled in wrangler.toml the cause survives in the
+    // retained logs. This trial pins that the message reaches the log.
+    const MARK: &str = "Rust panic";
+    const MESSAGE: &str = "deliberate test panic inside the account object";
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    // Every trial shares one runtime, so the account seed must be unique.
+    let account = V2Account::create(&harness, 0x7c, 1_000_000)?;
+    if harness.logs().contains(MESSAGE) {
+        return Err("precondition: the log already holds the deliberate panic".into());
+    }
+    // The panic may surface as an error status or as a dropped connection,
+    // depending on how the local runtime tears the object down. Either is a
+    // failed request; only a 200 means the panic never happened.
+    let outcome = match account.client.panic_test_object(account.id) {
+        Ok(response) if response.status == 200 => {
+            return Err("the deliberate panic did not fail the request".into())
+        }
+        Ok(response) => format!("status {}", response.status),
+        Err(error) => format!("transport error: {error}"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let logs = harness.logs();
+        if logs.contains(MARK) && logs.contains(MESSAGE) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let tail: Vec<&str> = logs
+                .lines()
+                .filter(|line| line.contains("panic") || line.contains("deliberate"))
+                .take(30)
+                .collect();
+            return Err(format!(
+                "a panic in the account object did not log '{MARK}' with its message \
+                 ({outcome}); log lines mentioning a panic:\n{}",
+                tail.join("\n")
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 fn negative_trial_retaining_row_fails_residual_assertion(

@@ -124,7 +124,7 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
     account_id: [u8; 16],
-    request: &rows_sql::PublishRequest,
+    request: Option<&rows_sql::PublishRequest>,
     reply: rows_sql::PublishReply,
 ) -> Result<Response> {
     use engram_core::client_ops::{
@@ -133,7 +133,10 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
     };
 
     match (request, reply) {
-        (rows_sql::PublishRequest::Reserve { pub_id, .. }, rows_sql::PublishReply::Reserved) => {
+        (
+            Some(rows_sql::PublishRequest::Reserve { pub_id, .. }),
+            rows_sql::PublishReply::Reserved,
+        ) => {
             let reservation = rows
                 .reservation(pub_id)
                 .map_err(|error| Error::RustError(error.to_string()))?
@@ -154,11 +157,11 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
             })
         }
         (
-            rows_sql::PublishRequest::ClaimBatch {
+            Some(rows_sql::PublishRequest::ClaimBatch {
                 pub_id,
                 batch_seq,
                 claims,
-            },
+            }),
             rows_sql::PublishReply::Claimed { classifications },
         ) => {
             let reservation = rows
@@ -293,7 +296,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(Response::error("control_head_mismatch", 409));
         }
         let request = envelope.request;
-        let receipt_request = request.clone();
+        // Only the Reserve and ClaimBatch replies read the request back (to sign
+        // their tokens), so only those are kept. Cloning every request would
+        // also copy a HeadCasBegin declaration: tens of megabytes of records at
+        // production scale, held for the whole commit inside a memory-limited
+        // Durable Object.
+        let receipt_request = matches!(
+            request,
+            rows_sql::PublishRequest::Reserve { .. } | rows_sql::PublishRequest::ClaimBatch { .. }
+        )
+        .then(|| request.clone());
         let publication_uploads = match &request {
             rows_sql::PublishRequest::HeadCasBegin {
                 pub_id,
@@ -399,7 +411,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let Some(account_id) = hex_to_array::<16>(account) else {
                     return Some(Response::error("malformed account id", 400));
                 };
-                publish_response(rows, account_do, account_id, &receipt_request, reply)
+                publish_response(
+                    rows,
+                    account_do,
+                    account_id,
+                    receipt_request.as_ref(),
+                    reply,
+                )
             }
             Err(
                 error @ (rows_sql::RowsError::CapacityExceeded { .. }
