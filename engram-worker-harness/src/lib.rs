@@ -861,6 +861,44 @@ impl WorkerHarness {
         result.and(restart)
     }
 
+    /// Insert a refcount-zero `ProtectedUnknown` object row (state code 3):
+    /// the only kind of object an unknown-object reclaim may queue for
+    /// deletion. The maintained per-state totals are not adjusted, so use a
+    /// dedicated account.
+    pub fn seed_v2_protected_unknown_object(
+        &mut self,
+        account_id: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<(), String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            connection
+                .execute(
+                    "INSERT INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry) VALUES (?1,1,3,4,?2,0,0,NULL,NULL,NULL)",
+                    params![object_id.to_vec(), vec![0u8; 32]],
+                )
+                .map(|_| ())
+                .map_err(|error| format!("seed protected-unknown object: {error}"))
+        })
+    }
+
+    /// The stored state code of one `v2_objects` row, if the row exists.
+    pub fn v2_object_state(
+        &mut self,
+        account_id: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<Option<i64>, String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            connection
+                .query_row(
+                    "SELECT state FROM v2_objects WHERE object_id=?1",
+                    params![object_id.to_vec()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("read object state: {error}"))
+        })
+    }
+
     pub fn append_control_record_leaving_roster_projection_stale(
         &mut self,
         account_id: [u8; 16],
