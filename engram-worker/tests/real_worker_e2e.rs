@@ -3356,6 +3356,24 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
     if account.r2_object(&upload.id)?.is_none() {
         return Err("the upload left R2 before its grace window closed".into());
     }
+    // A device cannot skip the grace window by sending its own clock: the
+    // route decides on the Durable Object's time.
+    let early = account.client.post_v2(
+        account.id,
+        "reclamation",
+        &serde_json::json!({
+            "operation": "delete_claim",
+            "object_id": upload.id,
+            "now_ms": now_ms().saturating_add(2 * PAST_GRACE_MS),
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(early.status, 409, "delete claim inside grace")?;
+    assert_equal(
+        early.json()?["code"].as_str().map(str::to_owned),
+        Some("delete_grace_not_elapsed".to_owned()),
+        "a caller-supplied clock does not open the grace window",
+    )?;
 
     harness.age_account_clock(account.id, PAST_GRACE_MS)?;
     wait_for(&account, "the abandoned upload to leave R2", |account| {
