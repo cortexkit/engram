@@ -1023,7 +1023,11 @@ impl CloudTarget {
         let record = engram_core::control::record_from_bytes(&record_wire)
             .ok_or_else(|| CloudError::Http("control record is malformed".into()))?;
         let expected_head = record.parent;
-        let new_head = *blake3::hash(&record_wire).as_bytes();
+        // The control head is the record's chain hash: the domain-separated
+        // digest of its canonical bytes, signature excluded. The Worker's roster
+        // CAS recomputes exactly this and refuses any other value, and the next
+        // record names it as its parent.
+        let new_head = engram_core::control::record_hash(&record);
         let mut chain = self
             .get_chain(&account_id, 0)?
             .into_iter()

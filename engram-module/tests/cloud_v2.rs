@@ -1574,3 +1574,200 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     assert_eq!(status["result"]["publishing"]["state"], json!("idle"), "{status}");
     });
 }
+
+/// Decode the length-prefixed record stream `GET /a/:id/chain` serves.
+fn decode_chain_body(body: &[u8]) -> Vec<Vec<u8>> {
+    let mut records = Vec::new();
+    let mut at = 0usize;
+    while at + 4 <= body.len() {
+        let len = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        records.push(body[at..at + len].to_vec());
+        at += len;
+    }
+    assert_eq!(at, body.len(), "trailing bytes in the served chain");
+    records
+}
+
+/// Approving a second device, driven against the real Worker. Approval is a
+/// control-chain append: the enrolled device signs a ROSTER_ADD and lands it
+/// through the Worker's roster CAS (`POST /a/:id/roster`, `control_head_cas`).
+/// The Worker accepts an append only when the claimed new head equals
+/// `control::record_hash` of the record, a domain-separated hash of the
+/// canonical bytes with the signature excluded. A client that names the head
+/// any other way has every append refused with `control_record_hash_mismatch`,
+/// and approval, revocation, key rotation and recovery all append the same way.
+///
+/// The assertions read the effects back from the Worker instead of trusting
+/// the RPC reply: the ROSTER_ADD must be on the served chain, the Worker's
+/// control head must be its hash, the Worker's roster must list both devices,
+/// and the approving device's keystore must hold the same head as the Worker.
+///
+/// Total-loss recovery is not the path driven here because it cannot reach its
+/// append against this Worker: the recovering machine has no device token yet,
+/// and the Worker refuses the account JWT on `GET /chain`, the first call
+/// `engram.recover` makes.
+#[test]
+fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xE4; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The approving device: enroll, confirm the code, and publish once so
+        // the genesis record exists cloud-side and the device can mint tokens.
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            serde_json::json!({
+                "accountJwt": worker_client.account_jwt(),
+                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            serde_json::json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+        let source = daemon.temp_dir.join("approve-src");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/notes.txt"), b"approval fixture\n").unwrap();
+        let descriptor = daemon.temp_dir.join("approve-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        let published = rpc(
+            &mut consumer,
+            route,
+            12,
+            "backup.run",
+            serde_json::json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "workerUrl": worker_url,
+                "accountJwt": worker_client.account_jwt(),
+            }),
+        )
+        .await;
+        assert_eq!(published["result"]["published"], true, "{published}");
+        let approver_keystore_path = daemon.temp_dir.join("data/cortexkit/engram/keystore.json");
+        let before: Value =
+            serde_json::from_slice(&std::fs::read(&approver_keystore_path).unwrap()).unwrap();
+        let approver_pseudonym = bytes::<16>(&before, "device_pseudonym");
+        assert_eq!(before["control_seq"], 0, "{before}");
+
+        // The new device asks; the enrolled device challenges and approves.
+        let (_daemon2, _module2, mut consumer2, route2) = open_engram_route_with_storage().await;
+        let requested = rpc(
+            &mut consumer2,
+            route2,
+            20,
+            "engram.enroll_request",
+            serde_json::json!({ "accountId": hex(&account_id) }),
+        )
+        .await;
+        let challenged = rpc(
+            &mut consumer,
+            route,
+            21,
+            "engram.enroll_challenge",
+            serde_json::json!({ "requestBlob": requested["result"]["requestBlob"] }),
+        )
+        .await;
+        let approved = rpc(
+            &mut consumer,
+            route,
+            22,
+            "engram.enroll_approve",
+            serde_json::json!({
+                "challengeId": challenged["result"]["challengeId"],
+                "confirm": true,
+                "workerUrl": worker_url,
+                "accountJwt": worker_client.account_jwt(),
+            }),
+        )
+        .await;
+        let new_pseudonym: [u8; 16] =
+            fixed_hex(approved["result"]["devicePseudonym"].as_str().unwrap());
+
+        let keystore: Value =
+            serde_json::from_slice(&std::fs::read(&approver_keystore_path).unwrap()).unwrap();
+        let local_head = bytes::<32>(&keystore, "control_head");
+        assert_eq!(keystore["control_seq"], 1, "{keystore}");
+
+        let (chain, state) = tokio::task::block_in_place(|| {
+            let mut reader = worker
+                .client_for_account(account_id)
+                .expect("account client");
+            reader
+                .mint_worker_token(
+                    account_id,
+                    &SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed")),
+                    local_head,
+                    keystore["account_generation"].as_u64().unwrap() as u32,
+                )
+                .expect("mint a read token against the new head");
+            let chain = reader
+                .get_v2_with_header(
+                    account_id,
+                    "chain?from=0",
+                    V2Credential::WorkerToken,
+                    "x-engram-device-pseudonym",
+                    &hex(&approver_pseudonym),
+                )
+                .expect("GET /chain");
+            let state = reader
+                .get_v2(account_id, "state", V2Credential::AccountJwt)
+                .expect("GET /state");
+            (chain, state)
+        });
+        assert_eq!(chain.status, 200, "{}", chain.text());
+        assert_eq!(state.status, 200, "{}", state.text());
+        let chain: Vec<_> = decode_chain_body(&chain.body)
+            .iter()
+            .map(|wire| engram_core::control::record_from_bytes(wire).expect("served record"))
+            .collect();
+        assert_eq!(chain.len(), 2, "genesis and the ROSTER_ADD: {chain:?}");
+        match &chain[1].body {
+            engram_core::control::RecordBody::RosterAdd {
+                device_pseudonym, ..
+            } => assert_eq!(device_pseudonym, &new_pseudonym),
+            other => panic!("seq 1 must be ROSTER_ADD, found {other:?}"),
+        }
+        engram_core::control::verify_chain(&chain).expect("served chain verifies");
+
+        let state = state.json().unwrap();
+        let worker_head = engram_core::control::record_hash(&chain[1]);
+        assert_eq!(state["control_head"], hex(&worker_head), "{state}");
+        assert_eq!(
+            local_head, worker_head,
+            "the approving keystore must hold the Worker's control head"
+        );
+        let mut roster: Vec<String> = serde_json::from_value(state["roster"].clone()).unwrap();
+        roster.sort();
+        let mut expected = vec![hex(&approver_pseudonym), hex(&new_pseudonym)];
+        expected.sort();
+        assert_eq!(roster, expected, "{state}");
+    });
+}
