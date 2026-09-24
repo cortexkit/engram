@@ -126,13 +126,16 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
         Ok(false) => {}
         Err(error) => return Response::error(error.to_string(), 500),
     }
-    let roster = match rows.roster() {
-        Ok(roster) => roster.devices.into_iter().collect::<BTreeSet<_>>(),
+    // Enrollment is decided here, by the key's chain binding. The shared
+    // verifier below still expresses membership as "the key's derived
+    // pseudonym is in this set", so it is handed a set holding exactly that
+    // value once the binding lookup has admitted the key. It carries this
+    // decision and nothing else: the derivation grants nothing by itself.
+    let roster = match rows.resolve_bound_device(&request.device_public) {
+        Ok(Some(_)) => BTreeSet::from([device_pseudonym(&request.device_public)]),
+        Ok(None) => return typed_error(403, "device_not_enrolled"),
         Err(error) => return Response::error(error.to_string(), 500),
     };
-    if !roster.contains(&device_pseudonym(&request.device_public)) {
-        return typed_error(403, "device_not_enrolled");
-    }
     let account_generation = match rows.registers() {
         Ok(registers) => registers.account_generation,
         Err(error) => return Response::error(error.to_string(), 500),

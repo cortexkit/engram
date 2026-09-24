@@ -72,6 +72,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let Some(account_id) = account_id else {
         return Some(typed_error(400, "bad_account_id"));
     };
+    let bindings = match &request {
+        LifecycleRequest::GenesisCreate { control_record, .. } => {
+            Some(genesis_bindings(control_record))
+        }
+        _ => None,
+    };
     let effects = match lifecycle_effects(rows, account_id, request) {
         Ok(effects) => effects,
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
@@ -79,10 +85,24 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         Err(error) => return Some(Response::error(error.to_string(), 500)),
     };
-    Some(match apply_effects(rows, account_do, effects).await {
+    let applied = match bindings {
+        Some(bindings) => apply_control_append(rows, account_do, effects, bindings).await,
+        None => apply_effects(rows, account_do, effects).await,
+    };
+    Some(match applied {
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
         Err(error) => Response::error(error.to_string(), 500),
     })
+}
+
+/// The key binding a genesis record establishes: its signer, under the
+/// pseudonym it names. Empty for a record that does not verify, which
+/// `lifecycle_effects` refuses before anything is written.
+fn genesis_bindings(control_record: &[u8]) -> Vec<rows_sql::RosterKeyBinding> {
+    engram_core::control::record_from_bytes(control_record)
+        .and_then(|record| engram_core::control::verify_chain(&[record]).ok())
+        .map(|projection| rows_sql::chain_bindings(&projection))
+        .unwrap_or_default()
 }
 
 fn lifecycle_effects(
@@ -215,7 +235,7 @@ fn typed_error(status: u16, code: &str) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::rows_sql::{AccountRows, Effect, MemRows, ObjectRow, ObjectState};
-    use super::{lifecycle_effects, LifecycleRequest};
+    use super::{genesis_bindings, lifecycle_effects, LifecycleRequest};
 
     #[test]
     fn lifecycle_rows_cover_genesis_quota_retention_and_unknown_reclaim() {
@@ -238,6 +258,13 @@ mod tests {
         );
         let head = engram_core::control::record_hash(&record);
         let record = engram_core::control::record_to_bytes(&record);
+        assert_eq!(
+            genesis_bindings(&record),
+            vec![super::rows_sql::RosterKeyBinding {
+                pubkey: device_key.verifying_key().to_bytes(),
+                device: [1; 16],
+            }]
+        );
         let effects = lifecycle_effects(
             &rows,
             account,

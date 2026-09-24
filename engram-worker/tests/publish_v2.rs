@@ -2091,16 +2091,26 @@ fn signed_publish_framing_is_verified_against_current_rows() {
     rows.reg.account_generation = 4;
     rows.roster_state.devices.push(device);
     let wire = signed_publish_request(&key, &context, &envelope, [0xa5; 24]).unwrap();
-    let (signed, decoded) = verify_signed_publish(&rows, &wire, &context.account_id, 100).unwrap();
+    // The binding the control chain would record for this key.
+    let signer = key.verifying_key().to_bytes();
+    let bound = move |candidate: &[u8; 32]| Ok((*candidate == signer).then_some(device));
+    let (signed, decoded) =
+        verify_signed_publish(&rows, &wire, &context.account_id, 100, bound).unwrap();
     assert_eq!(decoded, envelope);
     assert_eq!(signed.signer_pubkey, key.verifying_key().to_bytes());
     assert!(!rows.nonce_seen(&signed.nonce).unwrap());
     let refuses = |state: &MemRows, wire: &[u8], account: &[u8; 16], now: u64, reason: &str| {
         assert_eq!(
-            verify_signed_publish(state, wire, account, now),
+            verify_signed_publish(state, wire, account, now, bound),
             Err(RowsError::Conflict(reason.into()))
         );
     };
+    // The signer's derived pseudonym is on the roster, but no chain record
+    // bound this key: the derivation alone must not identify a device.
+    assert_eq!(
+        verify_signed_publish(&rows, &wire, &context.account_id, 100, |_| Ok(None)),
+        Err(RowsError::Conflict("device_not_enrolled".into()))
+    );
     refuses(&rows, &wire, &[0; 16], 100, "account_mismatch");
     refuses(
         &rows,

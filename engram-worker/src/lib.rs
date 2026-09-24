@@ -377,6 +377,101 @@ mod guard_tests {
         );
     }
 
+    /// The route-level credential policy, each entry with its reason, written
+    /// from the policy rather than from the `match` it checks. `None` means
+    /// the credential is admitted to the route.
+    const ROUTE_CREDENTIAL_POLICY: &[(CredentialProfile, &str, Option<&str>, &str)] = &[
+        (
+            CredentialProfile::WorkerToken,
+            "gc-delete",
+            Some("worker_token_forbidden"),
+            "irreversible deletion authority",
+        ),
+        (
+            CredentialProfile::WorkerToken,
+            "lifecycle",
+            Some("worker_token_forbidden"),
+            "account lifecycle and bounds are human-gated",
+        ),
+        (
+            CredentialProfile::WorkerToken,
+            "recovery",
+            Some("worker_token_forbidden"),
+            "a roster device appends through roster; recovery is for a machine with no roster key",
+        ),
+        (
+            CredentialProfile::WorkerToken,
+            "chain",
+            None,
+            "every device reads the chain",
+        ),
+        (
+            CredentialProfile::WorkerToken,
+            "roster",
+            None,
+            "roster devices append control records",
+        ),
+        (
+            CredentialProfile::WorkerToken,
+            "purge",
+            None,
+            "the sweep outlives an account JWT",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "chain",
+            None,
+            "total-loss recovery reads the chain before it has a device",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "recovery",
+            None,
+            "total-loss recovery appends its RECOVERY_RESET before it has a device",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "lifecycle",
+            None,
+            "account lifecycle is human-gated",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "roster",
+            Some("device_token_required"),
+            "control appends other than a reset need a roster device",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "generations",
+            Some("device_token_required"),
+            "generation listing is a device read",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "publish",
+            Some("device_token_required"),
+            "publication is device-scoped",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "purge",
+            Some("device_token_required"),
+            "only a device token may continue a recorded purge",
+        ),
+    ];
+
+    #[test]
+    fn account_route_credentials_follow_the_named_policy() {
+        for (profile, route, expected, reason) in ROUTE_CREDENTIAL_POLICY {
+            assert_eq!(
+                account_route_credential_denial(*profile, route),
+                *expected,
+                "{profile:?} on {route}: {reason}"
+            );
+        }
+    }
+
     #[test]
     fn legacy_parameterized_account_routes_are_not_public() {
         let account = "0123456789abcdef0123456789abcdef";
@@ -427,7 +522,15 @@ mod guard_tests {
     #[test]
     fn jwt_bypass_is_exactly_sync_challenge_get_and_sync_post() {
         let methods = [Method::Get, Method::Post, Method::Put, Method::Delete];
-        let routes = ["sync-challenge", "sync", "state", "publish", "reclamation"];
+        let routes = [
+            "sync-challenge",
+            "sync",
+            "state",
+            "publish",
+            "reclamation",
+            "recovery",
+            "chain",
+        ];
         let admitted = methods
             .iter()
             .flat_map(|method| routes.iter().map(move |route| (method, *route)))
@@ -437,6 +540,23 @@ mod guard_tests {
         assert_eq!(
             admitted,
             vec![(Method::Get, "sync-challenge"), (Method::Post, "sync")]
+        );
+    }
+
+    #[test]
+    fn recovery_is_a_post_only_account_route() {
+        let account = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            classify_edge_route(&Method::Post, &["a", account, "recovery"]),
+            EdgeRoute::AccountDo {
+                account_id: account,
+                route: "recovery",
+                trailing_segment: None,
+            }
+        );
+        assert_eq!(
+            classify_edge_route(&Method::Get, &["a", account, "recovery"]),
+            EdgeRoute::NotFound
         );
     }
 
@@ -489,8 +609,8 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         },
         (
             Method::Post,
-            ["a", account_id, route @ ("lifecycle" | "roster" | "publish" | "restore" | "session" | "sync"
-            | "reclamation" | "test-retain-row")],
+            ["a", account_id, route @ ("lifecycle" | "roster" | "recovery" | "publish" | "restore" | "session"
+            | "sync" | "reclamation" | "test-retain-row")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -634,18 +754,29 @@ pub(crate) fn operation_credential_denial(
 /// Therefore neither credential can both request and execute purge by itself.
 /// Typed alias routes also stay admitted because a forbidden operation byte on
 /// them cannot reach the generic signed-operation dispatcher.
+///
+/// Total-loss recovery runs on a machine with no roster key, so the only
+/// credential it has is the account JWT:
+/// - `chain` (GET) is admitted to account JWTs. It is a read of signed control
+///   records the account owner is entitled to see, and the recovering machine
+///   needs it to build its RECOVERY_RESET (parent head, next sequence, current
+///   recovery authority).
+/// - `recovery` (POST) is admitted ONLY to account JWTs. It appends a
+///   RECOVERY_RESET, which the account object verifies is signed by the
+///   current recovery authority. A roster device has no business there; it
+///   appends through `roster`.
 pub(crate) fn account_route_credential_denial(
     profile: auth::CredentialProfile,
     route: &str,
 ) -> Option<&'static str> {
     match (profile, route) {
-        (auth::CredentialProfile::WorkerToken, "gc-delete" | "lifecycle") => {
+        (auth::CredentialProfile::WorkerToken, "gc-delete" | "lifecycle" | "recovery") => {
             Some("worker_token_forbidden")
         }
         (
             auth::CredentialProfile::AccountJwt,
-            "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "chain"
-            | "generations" | "purge",
+            "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "generations"
+            | "purge",
         ) => Some("device_token_required"),
         _ => None,
     }

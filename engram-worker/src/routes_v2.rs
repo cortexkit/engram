@@ -22,6 +22,8 @@ mod purge_routes;
 mod read_routes;
 #[path = "reclamation_routes.rs"]
 mod reclamation_routes;
+#[path = "recovery_routes.rs"]
+mod recovery_routes;
 #[path = "restore_routes.rs"]
 mod restore_routes;
 #[path = "roster_routes.rs"]
@@ -38,6 +40,27 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
     effects: Vec<rows_sql::Effect>,
 ) -> std::result::Result<(), rows_sql::RowsError> {
+    apply_effects_and_bindings(rows, account_do, effects, None).await
+}
+
+/// Apply a control-chain append's effects and replace the roster key
+/// bindings with the chain's new projection, in one storage transaction, so
+/// the Worker never holds a roster whose keys disagree with its chain.
+async fn apply_control_append<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    effects: Vec<rows_sql::Effect>,
+    bindings: Vec<rows_sql::RosterKeyBinding>,
+) -> std::result::Result<(), rows_sql::RowsError> {
+    apply_effects_and_bindings(rows, account_do, effects, Some(bindings)).await
+}
+
+async fn apply_effects_and_bindings<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    effects: Vec<rows_sql::Effect>,
+    bindings: Option<Vec<rows_sql::RosterKeyBinding>>,
+) -> std::result::Result<(), rows_sql::RowsError> {
     #[cfg(target_arch = "wasm32")]
     {
         let outcome = Rc::new(RefCell::new(None));
@@ -47,7 +70,10 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
             .state
             .storage()
             .transaction(move |_txn| async move {
-                let result = write_rows.apply(&effects);
+                let result = write_rows.apply(&effects).and_then(|()| match &bindings {
+                    Some(bindings) => write_rows.replace_roster_bindings(bindings),
+                    None => Ok(()),
+                });
                 let refused = result.is_err();
                 *transaction_outcome.borrow_mut() = Some(result);
                 if refused {
@@ -71,7 +97,11 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     {
         let _ = account_do;
         let mut write_rows = rows.fork();
-        write_rows.apply(&effects)
+        write_rows.apply(&effects)?;
+        match &bindings {
+            Some(bindings) => write_rows.replace_roster_bindings(bindings),
+            None => Ok(()),
+        }
     }
 }
 
@@ -255,6 +285,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     if let Some(response) = roster_routes::dispatch(req, rows, account_do).await {
         return Some(named("roster", response));
+    }
+    if let Some(response) = recovery_routes::dispatch(req, rows, account_do).await {
+        return Some(named("recovery", response));
     }
     if let Some(response) = restore_routes::dispatch(req, rows, account_do).await {
         return Some(named("restore", response));

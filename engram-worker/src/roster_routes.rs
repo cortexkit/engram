@@ -43,23 +43,26 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_roster_request")),
     };
-    let effects = match roster_effects(rows, request) {
-        Ok(effects) => effects,
+    let (effects, bindings) = match roster_effects(rows, request) {
+        Ok(result) => result,
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
             return Some(typed_error(409, &code));
         }
         Err(error) => return Some(Response::error(error.to_string(), 500)),
     };
-    Some(match apply_effects(rows, account_do, effects).await {
-        Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-        Err(error) => Response::error(error.to_string(), 500),
-    })
+    Some(
+        match apply_control_append(rows, account_do, effects, bindings).await {
+            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Err(error) => Response::error(error.to_string(), 500),
+        },
+    )
 }
 
+/// The effects of a roster CAS, and the key bindings of the chain it produces.
 fn roster_effects(
     rows: &impl AccountRows,
     request: RosterRequest,
-) -> std::result::Result<Vec<Effect>, RowsError> {
+) -> std::result::Result<(Vec<Effect>, Vec<rows_sql::RosterKeyBinding>), RowsError> {
     match request {
         RosterRequest::ControlHeadCas {
             expected_head,
@@ -82,30 +85,7 @@ fn roster_effects(
                     "control_record_hash_mismatch".into(),
                 ));
             }
-            let mut chain = Vec::new();
-            let mut cursor = None;
-            loop {
-                let page = rows.chain_page(0, cursor.clone())?;
-                for row in page.rows {
-                    chain.push(
-                        engram_core::control::record_from_bytes(&row.wire).ok_or_else(|| {
-                            RowsError::InvalidInput("stored_control_record_malformed".into())
-                        })?,
-                    );
-                    if chain.len() > 4_096 {
-                        return Err(RowsError::InvalidInput("control_chain_too_long".into()));
-                    }
-                }
-                match page.next {
-                    Some(next) if cursor.as_deref() == Some(next.as_str()) => {
-                        return Err(RowsError::InvalidInput(
-                            "control_chain_cursor_stalled".into(),
-                        ));
-                    }
-                    Some(next) => cursor = Some(next),
-                    None => break,
-                }
-            }
+            let mut chain = rows_sql::stored_control_chain(rows)?;
             if seq == 0 || seq != chain.len() as u64 {
                 return Err(RowsError::Conflict("control_sequence_conflict".into()));
             }
@@ -119,11 +99,14 @@ fn roster_effects(
             if devices.is_empty() || devices != projected {
                 return Err(RowsError::InvalidInput("roster_projection_mismatch".into()));
             }
-            Ok(vec![
-                Effect::SetControlHead(new_head),
-                Effect::InsertChain(rows_sql::ChainRow { seq, wire: record }),
-                Effect::UpdateRoster(rows_sql::RosterState { devices }),
-            ])
+            Ok((
+                vec![
+                    Effect::SetControlHead(new_head),
+                    Effect::InsertChain(rows_sql::ChainRow { seq, wire: record }),
+                    Effect::UpdateRoster(rows_sql::RosterState { devices }),
+                ],
+                rows_sql::chain_bindings(&projection),
+            ))
         }
     }
 }
@@ -180,7 +163,7 @@ mod tests {
         );
         let new_head = engram_core::control::record_hash(&record);
         let record = engram_core::control::record_to_bytes(&record);
-        let effects = roster_effects(
+        let (effects, bindings) = roster_effects(
             &rows,
             RosterRequest::ControlHeadCas {
                 expected_head,
@@ -192,6 +175,19 @@ mod tests {
         )
         .unwrap();
         rows.apply(&effects).unwrap();
+        // The new key is bound to the pseudonym its ROSTER_ADD named, and the
+        // genesis key keeps its own.
+        let mut bound: Vec<_> = bindings
+            .iter()
+            .map(|binding| (binding.pubkey, binding.device))
+            .collect();
+        bound.sort_unstable();
+        let mut expected = vec![
+            (first.verifying_key().to_bytes(), [2; 16]),
+            (second.verifying_key().to_bytes(), [3; 16]),
+        ];
+        expected.sort_unstable();
+        assert_eq!(bound, expected);
         assert_eq!(rows.control_head().unwrap(), new_head);
         assert_eq!(rows.roster().unwrap().devices, vec![[2; 16], [3; 16]]);
         assert_eq!(rows.chain_page(1, None).unwrap().rows[0].seq, 1);

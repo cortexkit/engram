@@ -673,6 +673,56 @@ pub enum PublishReply {
     JournalAppended,
 }
 
+/// A device key and the roster pseudonym the control chain binds it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RosterKeyBinding {
+    pub pubkey: [u8; 32],
+    pub device: [u8; 16],
+}
+
+/// The key bindings a verified chain projection establishes: every currently
+/// authorised device key with the pseudonym the chain gave it.
+pub fn chain_bindings(projection: &engram_core::control::RosterState) -> Vec<RosterKeyBinding> {
+    projection
+        .devices
+        .iter()
+        .map(|(pubkey, device)| RosterKeyBinding {
+            pubkey: *pubkey,
+            device: *device,
+        })
+        .collect()
+}
+
+/// Every stored control record in sequence order, decoded but not verified.
+pub fn stored_control_chain<S: AccountRows>(
+    rows: &S,
+) -> R<Vec<engram_core::control::ControlRecord>> {
+    let mut chain = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = rows.chain_page(0, cursor.clone())?;
+        for row in page.rows {
+            chain.push(
+                engram_core::control::record_from_bytes(&row.wire).ok_or_else(|| {
+                    RowsError::InvalidInput("stored_control_record_malformed".into())
+                })?,
+            );
+            if chain.len() > 4_096 {
+                return Err(RowsError::InvalidInput("control_chain_too_long".into()));
+            }
+        }
+        match page.next {
+            Some(next) if cursor.as_deref() == Some(next.as_str()) => {
+                return Err(RowsError::InvalidInput(
+                    "control_chain_cursor_stalled".into(),
+                ));
+            }
+            Some(next) => cursor = Some(next),
+            None => return Ok(chain),
+        }
+    }
+}
+
 fn publish_conflict(message: impl Into<String>) -> RowsError {
     RowsError::Conflict(message.into())
 }
@@ -684,11 +734,16 @@ fn publish_invalid(message: impl Into<String>) -> RowsError {
 /// Check the signed publication envelope against current account rows.
 /// The caller must perform this check and consume the returned nonce in the
 /// same transaction as settlement; a successful read alone does not reserve it.
+///
+/// `bound_device` maps the signer's key to the roster pseudonym the control
+/// chain bound it to (`SqlRows::resolve_bound_device` in the Worker). The
+/// pseudonym is never derived from the key; see `SqlRows::bound_device`.
 pub fn verify_signed_publish<S: AccountRows>(
     rows: &S,
     wire: &[u8],
     account: &[u8; 16],
     now: u64,
+    bound_device: impl FnOnce(&[u8; 32]) -> R<Option<[u8; 16]>>,
 ) -> R<(engram_core::signed_req::SignedReq, PublishEnvelope)> {
     use engram_core::signed_req::{req_from_bytes, verify_req_by_key};
     let length: [u8; 4] = wire
@@ -721,7 +776,9 @@ pub fn verify_signed_publish<S: AccountRows>(
         .map_err(|_| publish_invalid("account_generation_overflow"))?;
     verify_req_by_key(&signed, body, &signed.signer_pubkey, generation)
         .map_err(|_| publish_conflict("invalid_publish_signature"))?;
-    let device = engram_core::cloud::sync::device_pseudonym(&signed.signer_pubkey);
+    let Some(device) = bound_device(&signed.signer_pubkey)? else {
+        return Err(publish_conflict("device_not_enrolled"));
+    };
     if !rows.roster()?.devices.contains(&device) {
         return Err(publish_conflict("device_not_enrolled"));
     }
@@ -1821,6 +1878,97 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
+    /// The roster pseudonym the control chain binds to `pubkey`, if that
+    /// pseudonym is on the roster now.
+    ///
+    /// This is the Worker's only way to identify a device from its key. A
+    /// pseudonym is NOT a function of the key: genesis and ROSTER_ADD happen to
+    /// use `sync::device_pseudonym(pubkey)`, but RECOVERY_RESET binds a
+    /// pseudonym derived from the recovery seed, and ROSTER_REKEY carries a
+    /// device's pseudonym over to its new key. Deriving the pseudonym from the
+    /// key would refuse every recovered or rekeyed device, and would admit a key
+    /// whose derived pseudonym happens to be on the roster but which the chain
+    /// never bound (a ROSTER_ADD may name any pseudonym).
+    pub fn bound_device(&self, pubkey: &[u8; 32]) -> R<Option<[u8; 16]>> {
+        let rows = self
+            .counting
+            .query_typed::<V2RosterSqlRow>(
+                "SELECT k.device AS device FROM v2_roster_keys k JOIN v2_roster r ON r.device = k.device WHERE k.pubkey = ?",
+                &[SqlParam::Blob(pubkey.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| fixed(row.device.clone(), "bound device"))
+            .transpose()
+    }
+
+    /// `bound_device`, first filling in missing bindings from the stored chain
+    /// when the lookup misses and some roster pseudonym has no key recorded.
+    ///
+    /// Accounts created before bindings were stored have roster rows and no
+    /// binding rows; the first identity check that misses on such an account
+    /// rebuilds the bindings from a fold of its stored chain. That happens
+    /// inside the request making the check, with no await between the delete
+    /// and the inserts, so the Durable Object commits them as one implicit
+    /// transaction. Once every roster pseudonym has a binding, a miss costs one
+    /// count query and no fold.
+    pub fn resolve_bound_device(&self, pubkey: &[u8; 32]) -> R<Option<[u8; 16]>> {
+        if let Some(device) = self.bound_device(pubkey)? {
+            return Ok(Some(device));
+        }
+        if self.backfill_roster_bindings()? {
+            return self.bound_device(pubkey);
+        }
+        Ok(None)
+    }
+
+    /// Rebuild the key bindings from the stored chain when any roster
+    /// pseudonym lacks one. Returns whether it rebuilt them.
+    pub fn backfill_roster_bindings(&self) -> R<bool> {
+        let unbound = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_roster r WHERE NOT EXISTS (SELECT 1 FROM v2_roster_keys k WHERE k.device = r.device)",
+                &[],
+            )
+            .map_err(RowsError::Storage)?
+            .first()
+            .and_then(|row| row.count)
+            .unwrap_or(0);
+        if unbound == 0 {
+            return Ok(false);
+        }
+        let chain = stored_control_chain(self)?;
+        if chain.is_empty() {
+            return Ok(false);
+        }
+        let projection = engram_core::control::verify_chain(&chain)
+            .map_err(|_| RowsError::InvalidInput("stored_control_chain_invalid".into()))?;
+        self.replace_roster_bindings(&chain_bindings(&projection))?;
+        Ok(true)
+    }
+
+    /// Replace every key binding with `bindings`. Callers pass the chain fold's
+    /// projection for the chain as it stands after their write, in the same
+    /// transaction as that write.
+    pub fn replace_roster_bindings(&self, bindings: &[RosterKeyBinding]) -> R<()> {
+        self.counting
+            .exec_direct("DELETE FROM v2_roster_keys", &[])
+            .map_err(RowsError::Storage)?;
+        for binding in bindings {
+            self.counting
+                .exec_direct(
+                    "INSERT INTO v2_roster_keys (device, pubkey) VALUES (?, ?)",
+                    &[
+                        SqlParam::Blob(binding.device.to_vec()),
+                        SqlParam::Blob(binding.pubkey.to_vec()),
+                    ],
+                )
+                .map_err(RowsError::Storage)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare_publish_schema(&self) -> R<()> {
         self.ensure_publish_schema()?;
         self.ensure_publication_task_schema()?;
@@ -1872,6 +2020,9 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_wrappers (locator BLOB PRIMARY KEY, wire_b3 BLOB NOT NULL, wire_len INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
+            // Which device key the control chain binds to each roster
+            // pseudonym. See `SqlRows::bound_device`.
+            "CREATE TABLE IF NOT EXISTS v2_roster_keys (device BLOB PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_roots (session_ref BLOB NOT NULL, device BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,device,object_id))",

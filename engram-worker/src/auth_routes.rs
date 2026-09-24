@@ -88,10 +88,11 @@ fn prepare_auth<B: rows_sql::SqlBackend + 'static>(
         rows.session_reseed_unacked()?,
     )
     .map_err(|error| RowsError::Conflict(format!("device_auth_fence:{error:?}")))?;
-    let pseudonym = engram_core::cloud::sync::device_pseudonym(&signed.signer_pubkey);
-    if !rows.roster()?.devices.contains(&pseudonym) {
+    // The token names the pseudonym the chain bound to this key, so a
+    // recovered or rekeyed device mints under its own roster identity.
+    let Some(pseudonym) = rows.resolve_bound_device(&signed.signer_pubkey)? else {
         return Err(RowsError::Conflict("device_not_enrolled".into()));
-    }
+    };
     let mut roster = engram_core::control::RosterState {
         account_id: signed.account_id,
         head: rows.control_head()?,

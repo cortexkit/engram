@@ -121,6 +121,21 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["auth"],
     ),
     (
+        "recovery_write_is_observed_by_chain_and_has_bidirectional_fences",
+        recovery_write_is_observed_by_chain_and_has_bidirectional_fences,
+        &["recovery", "chain"],
+    ),
+    (
+        "chain_bound_identity_governs_mint_and_sync_across_add_and_rekey",
+        chain_bound_identity_governs_mint_and_sync_across_add_and_rekey,
+        &["auth", "sync"],
+    ),
+    (
+        "roster_key_bindings_backfill_from_the_stored_chain",
+        roster_key_bindings_backfill_from_the_stored_chain,
+        &["auth"],
+    ),
+    (
         "production_sized_declaration_is_stored_and_validates_head_pages",
         production_sized_declaration_is_stored_and_validates_head_pages,
         &["publish"],
@@ -716,10 +731,18 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
     assert_status(updated.status, 200, "worker roster update")?;
     assert_bounded(updated.row_counters(), 32, 128, "roster update")?;
 
-    let chain_denied = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
-    assert_status(chain_denied.status, 403, "account JWT chain denial")?;
+    // The account JWT reads the chain too: total-loss recovery has no device
+    // to mint a worker token with, and must read the chain to build its reset.
+    // Both credentials must see the same records.
+    let account_chain = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
+    assert_status(account_chain.status, 200, "account JWT chain read")?;
     let chain = client.get_v2(account, "chain?from=0", V2Credential::WorkerToken)?;
     assert_status(chain.status, 200, "worker chain read")?;
+    assert_equal(
+        account_chain.body.clone(),
+        chain.body.clone(),
+        "account JWT and worker token read the same chain",
+    )?;
     if chain.body.len() <= 8 {
         return Err("chain read did not expose both committed control records".into());
     }
@@ -1410,6 +1433,464 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     assert_status(minted.status, 200, "cold row-backed DeviceAuth")?;
     let replay = account.client.post_device_auth(account.id, request)?;
     assert_status(replay.status, 409, "cold DeviceAuth nonce replay")
+}
+
+/// A typed refusal: the HTTP status and the `code` the Worker names.
+fn assert_refusal(
+    response: &real_worker::HttpResponse,
+    status: u16,
+    code: &str,
+    label: &str,
+) -> Result<(), String> {
+    let named = response
+        .json()
+        .ok()
+        .and_then(|value| value["code"].as_str().map(str::to_owned));
+    if response.status == status && named.as_deref() == Some(code) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: expected HTTP {status} {code}, got {} {}",
+            response.status,
+            response.text()
+        ))
+    }
+}
+
+/// Decode the length-prefixed record stream `GET /a/:id/chain` serves.
+fn decode_chain(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut records = Vec::new();
+    let mut at = 0usize;
+    while at < body.len() {
+        let len = body
+            .get(at..at + 4)
+            .and_then(|prefix| prefix.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or("malformed chain frame")? as usize;
+        at += 4;
+        records.push(
+            body.get(at..at + len)
+                .ok_or("truncated chain frame")?
+                .to_vec(),
+        );
+        at += len;
+    }
+    Ok(records)
+}
+
+/// Run the sync challenge and signed sync request for `key`, returning the
+/// sync POST's status.
+fn sync_status(
+    client: &real_worker::WorkerClient,
+    account: [u8; 16],
+    key: &SigningKey,
+) -> Result<u16, String> {
+    let challenge = client.get_v2_with_header(
+        account,
+        "sync-challenge",
+        V2Credential::None,
+        "x-engram-device-key",
+        &real_worker::hex(&key.verifying_key().to_bytes()),
+    )?;
+    assert_status(challenge.status, 200, "sync challenge")?;
+    let challenge: engram_core::cloud::sync::SyncChallenge =
+        serde_json::from_slice(&challenge.body).map_err(|error| error.to_string())?;
+    let secret = x25519_dalek::StaticSecret::from([0xA6; 32]);
+    let request = engram_core::cloud::sync::sign_request(
+        key,
+        challenge,
+        now_ms(),
+        x25519_dalek::PublicKey::from(&secret).to_bytes(),
+    );
+    Ok(client
+        .post_v2(
+            account,
+            "sync",
+            &serde_json::to_value(request).map_err(|error| error.to_string())?,
+            V2Credential::None,
+        )?
+        .status)
+}
+
+/// Land `record` through the roster CAS with the client's worker token.
+fn roster_append(
+    account: &V2Account,
+    record: &engram_core::control::ControlRecord,
+    devices: &[[u8; 16]],
+) -> Result<real_worker::HttpResponse, String> {
+    account.client.post_v2(
+        account.id,
+        "roster",
+        &serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": record.parent,
+            "new_head": engram_core::control::record_hash(record),
+            "seq": record.seq,
+            "record": engram_core::control::record_to_bytes(record),
+            "devices": devices,
+        }),
+        V2Credential::WorkerToken,
+    )
+}
+
+/// The recovery route: a RECOVERY_RESET under the account JWT from a caller
+/// that is not on the roster. Every refusal names its reason, nothing moves
+/// until the genuine reset lands, and the recovered key then identifies as the
+/// pseudonym its reset bound, which is not derived from the key.
+fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+    let account = [0xC1; 16];
+    let device = SigningKey::from_bytes(&[0xC2; 32]);
+    let recovery = SigningKey::from_bytes(&[0xC3; 32]);
+    let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        &device,
+        RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [0x64; 16],
+            device_pseudonym: pseudonym,
+            recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+            bmk_commitment: [0x65; 32],
+            wrapper_locator: [0x66; 32],
+            ts: 1,
+        },
+    );
+    let head = record_hash(&genesis);
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut client = harness.client_for_account(account)?;
+    let created = client.post_v2(
+        account,
+        "lifecycle",
+        &serde_json::json!({
+            "operation": "genesis_create",
+            "account_generation": 1,
+            "quota_bytes": 1_000_000,
+            "control_head": head,
+            "control_record": record_to_bytes(&genesis),
+            "device": pseudonym,
+        }),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(created.status, 200, "recovery account genesis")?;
+
+    // The recovered identity, as the recovery derivation produces it: a
+    // pseudonym that is not the key's derived pseudonym.
+    let recovered = SigningKey::from_bytes(&[0x67; 32]);
+    let recovered_pseudonym = [0x68; 16];
+    if recovered_pseudonym
+        == engram_core::cloud::sync::device_pseudonym(&recovered.verifying_key().to_bytes())
+    {
+        return Err("the fixture pseudonym must not be the derived one".into());
+    }
+    let reset_signed_by = |signer: &SigningKey| {
+        record_to_bytes(&sign_record(
+            head,
+            1,
+            signer,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: recovered.verifying_key().to_bytes(),
+                device_pseudonym: recovered_pseudonym,
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                wrapper_epoch: 0,
+                ts: 2,
+            },
+        ))
+    };
+    let reset = reset_signed_by(&recovery);
+    let body = |wire: &[u8]| serde_json::json!({ "record": wire });
+
+    let before = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
+    assert_status(before.status, 200, "account JWT chain read before recovery")?;
+
+    let unauthenticated = client.post_v2(account, "recovery", &body(&reset), V2Credential::None)?;
+    assert_status(unauthenticated.status, 401, "recovery with no credential")?;
+    client.mint_worker_token(account, &device, head, 1)?;
+    let by_token = client.post_v2(
+        account,
+        "recovery",
+        &body(&reset),
+        V2Credential::WorkerToken,
+    )?;
+    assert_refusal(
+        &by_token,
+        403,
+        "worker_token_forbidden",
+        "recovery under a worker token",
+    )?;
+    let forged = client.post_v2(
+        account,
+        "recovery",
+        &body(&reset_signed_by(&device)),
+        V2Credential::AccountJwt,
+    )?;
+    assert_refusal(
+        &forged,
+        403,
+        "recovery_reset_unauthorized",
+        "reset signed by a key that is not the recovery authority",
+    )?;
+    // Valid for the chain fold (the enrolled device may add a device), so only
+    // the record-type restriction can refuse it here.
+    let add = record_to_bytes(&sign_record(
+        head,
+        1,
+        &device,
+        RecordBody::RosterAdd {
+            new_pubkey: SigningKey::from_bytes(&[0x69; 32])
+                .verifying_key()
+                .to_bytes(),
+            device_pseudonym: [0x6a; 16],
+            ts: 2,
+        },
+    ));
+    let wrong_type = client.post_v2(account, "recovery", &body(&add), V2Credential::AccountJwt)?;
+    assert_refusal(
+        &wrong_type,
+        403,
+        "recovery_reset_required",
+        "a ROSTER_ADD on the recovery path",
+    )?;
+    let unchanged = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
+    assert_equal(
+        unchanged.body,
+        before.body,
+        "refused recovery appends leave the chain unchanged",
+    )?;
+
+    let landed = client.post_v2(account, "recovery", &body(&reset), V2Credential::AccountJwt)?;
+    assert_status(landed.status, 200, "genuine RECOVERY_RESET")?;
+    let chain = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
+    assert_status(chain.status, 200, "account JWT chain read after recovery")?;
+    let chain = decode_chain(&chain.body)?;
+    assert_equal(chain.len(), 2, "genesis and the reset")?;
+    assert_equal(
+        chain[1].clone(),
+        reset.clone(),
+        "served chain ends with the reset",
+    )?;
+    let new_head = record_hash(
+        &engram_core::control::record_from_bytes(&reset).ok_or("reset does not decode")?,
+    );
+    let state = client
+        .get_v2(account, "state", V2Credential::AccountJwt)?
+        .json()?;
+    assert_equal(
+        state["control_head"].as_str().map(str::to_owned),
+        Some(real_worker::hex(&new_head)),
+        "Worker head is the reset's record hash",
+    )?;
+    let mut roster: Vec<String> =
+        serde_json::from_value(state["roster"].clone()).map_err(|error| error.to_string())?;
+    roster.sort();
+    let mut expected = vec![
+        real_worker::hex(&pseudonym),
+        real_worker::hex(&recovered_pseudonym),
+    ];
+    expected.sort();
+    assert_equal(roster, expected, "roster holds the recovered device")?;
+
+    let replay = client.post_v2(account, "recovery", &body(&reset), V2Credential::AccountJwt)?;
+    assert_refusal(
+        &replay,
+        409,
+        "control_head_mismatch",
+        "a reset whose parent is no longer the head",
+    )?;
+
+    let context = engram_core::client_ops::OpContext {
+        account_id: account,
+        control_head: new_head,
+        account_generation: 1,
+        expiry_do_ms: now_ms().saturating_add(120_000),
+    };
+    let nonce = client.next_nonce();
+    let minted = client.post_device_auth(
+        account,
+        engram_core::client_ops::device_auth(
+            &recovered,
+            &context,
+            "engram-worker",
+            900,
+            [0x6b; 16],
+            nonce,
+        ),
+    )?;
+    assert_status(minted.status, 200, "recovered key mints a worker token")?;
+    assert_status(
+        sync_status(&client, account, &recovered)?,
+        200,
+        "recovered key syncs",
+    )
+}
+
+/// Identity is the chain's binding, not a derivation from the key. A
+/// ROSTER_ADD may bind a key under any pseudonym; a key whose derived
+/// pseudonym happens to be on the roster, but which no record bound, must be
+/// refused. After a ROSTER_REKEY the pseudonym belongs to the new key and the
+/// old key is refused.
+fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::control::{record_hash, sign_record, RecordBody};
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    // V2Account::create uses the marker for the account and marker+1..=5 for
+    // its own fixtures, so these keys start past that range.
+    let mut account = V2Account::create(&harness, 0xC5, 1_000_000)?;
+    let bound = SigningKey::from_bytes(&[0xD1; 32]);
+    let squatter = SigningKey::from_bytes(&[0xD2; 32]);
+    let squatted = engram_core::cloud::sync::device_pseudonym(&squatter.verifying_key().to_bytes());
+    let add = sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        RecordBody::RosterAdd {
+            new_pubkey: bound.verifying_key().to_bytes(),
+            device_pseudonym: squatted,
+            ts: 2,
+        },
+    );
+    let added = roster_append(&account, &add, &[account.pseudonym, squatted])?;
+    assert_status(
+        added.status,
+        200,
+        "ROSTER_ADD under another key's pseudonym",
+    )?;
+    let added_head = record_hash(&add);
+
+    let request = device_auth_request(&mut account, &squatter, added_head, 0x70);
+    let refused = account.client.post_device_auth(account.id, request)?;
+    assert_refusal(
+        &refused,
+        403,
+        "device_not_enrolled",
+        "a key the chain never bound, whose derived pseudonym is on the roster",
+    )?;
+    assert_status(
+        sync_status(&account.client, account.id, &squatter)?,
+        403,
+        "unbound key sync",
+    )?;
+    let request = device_auth_request(&mut account, &bound, added_head, 0x71);
+    let minted = account.client.post_device_auth(account.id, request)?;
+    assert_status(minted.status, 200, "the bound key mints")?;
+    assert_status(
+        sync_status(&account.client, account.id, &bound)?,
+        200,
+        "the bound key syncs",
+    )?;
+
+    let fresh = SigningKey::from_bytes(&[0xD3; 32]);
+    let rekey = sign_record(
+        added_head,
+        2,
+        &bound,
+        RecordBody::RosterRekey {
+            old_pubkey: bound.verifying_key().to_bytes(),
+            new_pubkey: fresh.verifying_key().to_bytes(),
+            device_pseudonym: squatted,
+            ts: 3,
+        },
+    );
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, added_head, 1)?;
+    let rekeyed = roster_append(&account, &rekey, &[account.pseudonym, squatted])?;
+    assert_status(rekeyed.status, 200, "ROSTER_REKEY")?;
+    let rekey_head = record_hash(&rekey);
+    let request = device_auth_request(&mut account, &bound, rekey_head, 0x72);
+    let retired = account.client.post_device_auth(account.id, request)?;
+    assert_refusal(
+        &retired,
+        403,
+        "device_not_enrolled",
+        "the pre-rekey key after its binding moved",
+    )?;
+    assert_status(
+        sync_status(&account.client, account.id, &bound)?,
+        403,
+        "the pre-rekey key syncs",
+    )?;
+    let request = device_auth_request(&mut account, &fresh, rekey_head, 0x73);
+    let minted = account.client.post_device_auth(account.id, request)?;
+    assert_status(minted.status, 200, "the rekeyed key mints")?;
+    assert_status(
+        sync_status(&account.client, account.id, &fresh)?,
+        200,
+        "the rekeyed key syncs",
+    )
+}
+
+/// An account created before key bindings were stored has roster rows and no
+/// bindings. The first identity lookup that misses rebuilds them from the
+/// stored chain, so enrolled keys keep minting and unbound keys stay refused.
+fn roster_key_bindings_backfill_from_the_stored_chain(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::control::{record_hash, sign_record, RecordBody};
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0xD5, 1_000_000)?;
+    let added = SigningKey::from_bytes(&[0xE1; 32]);
+    let added_pseudonym = [0xE2; 16];
+    let add = sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        RecordBody::RosterAdd {
+            new_pubkey: added.verifying_key().to_bytes(),
+            device_pseudonym: added_pseudonym,
+            ts: 2,
+        },
+    );
+    let appended = roster_append(&account, &add, &[account.pseudonym, added_pseudonym])?;
+    assert_status(appended.status, 200, "ROSTER_ADD before the backfill")?;
+    let head = record_hash(&add);
+    let mut expected = vec![
+        (account.device.verifying_key().to_bytes(), account.pseudonym),
+        (added.verifying_key().to_bytes(), added_pseudonym),
+    ];
+    expected.sort();
+    assert_equal(
+        harness.roster_key_bindings(account.id)?,
+        expected.clone(),
+        "bindings written with the append",
+    )?;
+
+    assert_equal(
+        harness.clear_roster_key_bindings(account.id)?,
+        2,
+        "pre-binding account fixture",
+    )?;
+    let stranger = SigningKey::from_bytes(&[0xE3; 32]);
+    let request = device_auth_request(&mut account, &stranger, head, 0x78);
+    let refused = account.client.post_device_auth(account.id, request)?;
+    assert_refusal(
+        &refused,
+        403,
+        "device_not_enrolled",
+        "an unbound key after the backfill",
+    )?;
+    assert_equal(
+        harness.roster_key_bindings(account.id)?,
+        expected,
+        "the missing lookup rebuilt every binding from the chain",
+    )?;
+
+    assert_equal(
+        harness.clear_roster_key_bindings(account.id)?,
+        2,
+        "pre-binding account fixture again",
+    )?;
+    let request = device_auth_request(&mut account, &added, head, 0x79);
+    let minted = account.client.post_device_auth(account.id, request)?;
+    assert_status(
+        minted.status,
+        200,
+        "an enrolled key mints on a pre-binding account",
+    )
 }
 
 fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
@@ -2174,6 +2655,7 @@ fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), S
         "wrapper",
         "sync",
         "reclamation",
+        "recovery",
     ]);
     let covered = ROUTE_TRIALS
         .iter()

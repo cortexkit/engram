@@ -1603,10 +1603,8 @@ fn decode_chain_body(body: &[u8]) -> Vec<Vec<u8>> {
 /// control head must be its hash, the Worker's roster must list both devices,
 /// and the approving device's keystore must hold the same head as the Worker.
 ///
-/// Total-loss recovery is not the path driven here because it cannot reach its
-/// append against this Worker: the recovering machine has no device token yet,
-/// and the Worker refuses the account JWT on `GET /chain`, the first call
-/// `engram.recover` makes.
+/// Total-loss recovery appends through its own route and is driven by
+/// `total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker`.
 #[test]
 fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
     let _serial = serial();
@@ -1769,5 +1767,568 @@ fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
         let mut expected = vec![hex(&approver_pseudonym), hex(&new_pseudonym)];
         expected.sort();
         assert_eq!(roster, expected, "{state}");
+    });
+}
+
+/// The file device A publishes, which the recovered machine must restore byte
+/// for byte.
+const RECOVERY_NOTES: &[u8] = b"total-loss recovery fixture\n";
+
+/// Enroll device A, confirm its recovery code, and publish one generation so
+/// the genesis record and the generation exist on the Worker. Returns A's
+/// recovery code and its keystore.
+async fn enroll_and_publish_for_recovery(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    temp_dir: &std::path::Path,
+    worker_url: &str,
+    account_jwt: &str,
+) -> (String, Value) {
+    let enrolled = rpc(
+        consumer,
+        route,
+        10,
+        "engram.enroll",
+        serde_json::json!({
+            "accountJwt": account_jwt,
+            "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+        }),
+    )
+    .await;
+    let recovery_code = enrolled["result"]["recoveryCode"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rpc(
+        consumer,
+        route,
+        11,
+        "engram.recovery_confirm",
+        serde_json::json!({ "recoveryCode": recovery_code }),
+    )
+    .await;
+    let source = temp_dir.join("recovery-src");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/notes.txt"), RECOVERY_NOTES).unwrap();
+    let descriptor = temp_dir.join("recovery-catalog.json");
+    std::fs::write(
+        &descriptor,
+        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+    )
+    .unwrap();
+    let published = rpc(
+        consumer,
+        route,
+        12,
+        "backup.run",
+        serde_json::json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        }),
+    )
+    .await;
+    assert_eq!(published["result"]["published"], true, "{published}");
+    let keystore: Value = serde_json::from_slice(
+        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
+    )
+    .unwrap();
+    (recovery_code, keystore)
+}
+
+/// The Worker's chain, read with the account JWT, decoded and verified.
+fn worker_chain(
+    client: &engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+) -> (Vec<Vec<u8>>, Vec<engram_core::control::ControlRecord>) {
+    let response = client
+        .get_v2(account_id, "chain?from=0", V2Credential::AccountJwt)
+        .expect("GET /chain");
+    assert_eq!(response.status, 200, "{}", response.text());
+    let wires = decode_chain_body(&response.body);
+    let records: Vec<_> = wires
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire).expect("served record"))
+        .collect();
+    engram_core::control::verify_chain(&records).expect("served chain verifies");
+    (wires, records)
+}
+
+/// The RECOVERY_RESET the recovery code authorises for the Worker's current
+/// chain, built exactly as `engram.recover` builds it.
+fn correct_recovery_reset(
+    client: &engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+    recovery_code: &str,
+) -> engram_core::control::ControlRecord {
+    let (_, chain) = worker_chain(client, account_id);
+    let roster = engram_core::control::verify_chain(&chain).unwrap();
+    let wrapper = client
+        .get_wrapper(&roster.wrapper_locator, V2Credential::AccountJwt)
+        .expect("GET wrapper");
+    assert_eq!(wrapper.status, 200, "{}", wrapper.text());
+    engram_core::account::recover_account(&chain, &wrapper.body, recovery_code, account_id, None, 1)
+        .expect("the recovery code opens the account")
+        .reset_record
+}
+
+fn post_recovery(
+    client: &engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+    record: &[u8],
+    credential: V2Credential,
+) -> engram_worker_harness::HttpResponse {
+    client
+        .post_v2(
+            account_id,
+            "recovery",
+            &serde_json::json!({ "record": record }),
+            credential,
+        )
+        .expect("POST /recovery")
+}
+
+fn assert_refused(response: &engram_worker_harness::HttpResponse, status: u16, code: &str) {
+    assert_eq!(response.status, status, "{}", response.text());
+    assert_eq!(
+        response.json().unwrap()["code"],
+        code,
+        "{}",
+        response.text()
+    );
+}
+
+/// Run the unauthenticated sync challenge and signed sync request for `key`
+/// and return the status of the sync POST.
+fn sync_status(
+    client: &engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+    key: &SigningKey,
+) -> u16 {
+    let challenge = client
+        .get_v2_with_header(
+            account_id,
+            "sync-challenge",
+            V2Credential::None,
+            "x-engram-device-key",
+            &hex(&key.verifying_key().to_bytes()),
+        )
+        .expect("GET /sync-challenge");
+    assert_eq!(challenge.status, 200, "{}", challenge.text());
+    let challenge: engram_core::cloud::sync::SyncChallenge =
+        serde_json::from_slice(&challenge.body).unwrap();
+    let secret = x25519_dalek::StaticSecret::from([0xA7; 32]);
+    let request = engram_core::cloud::sync::sign_request(
+        key,
+        challenge,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        x25519_dalek::PublicKey::from(&secret).to_bytes(),
+    );
+    client
+        .post_v2(
+            account_id,
+            "sync",
+            &serde_json::to_value(request).unwrap(),
+            V2Credential::None,
+        )
+        .expect("POST /sync")
+        .status
+}
+
+/// A device-auth (worker-token mint) request signed by `key`, and its reply.
+fn device_auth(
+    client: &mut engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+    key: &SigningKey,
+    control_head: [u8; 32],
+    marker: u8,
+) -> engram_worker_harness::HttpResponse {
+    let context = engram_core::client_ops::OpContext {
+        account_id,
+        control_head,
+        account_generation: 0,
+        expiry_do_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 120_000,
+    };
+    let nonce = client.next_nonce();
+    let body = engram_core::client_ops::device_auth(
+        key,
+        &context,
+        "engram-worker",
+        900,
+        [marker; 16],
+        nonce,
+    );
+    client
+        .post_device_auth(account_id, body)
+        .expect("POST /auth")
+}
+
+/// Total-loss recovery against the real Worker: device A enrolls and publishes,
+/// then a SEPARATE fresh module with no keystore recovers with A's recovery
+/// code alone (`engram.recover`, then `engram.recovery_confirm`).
+///
+/// Before the Worker admitted it, this path failed on its first call: the
+/// fresh machine has no device token, and the Worker refused the account JWT
+/// on `GET /chain`. Past that, the RECOVERY_RESET could not land, because the
+/// roster route admits only callers already on the roster. The recovering
+/// machine now reads the chain and appends its reset under the account JWT;
+/// the reset must be signed by the account's recovery authority.
+///
+/// Every assertion about the outcome reads the Worker, not the RPC reply.
+#[test]
+fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xE6; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (recovery_code, device_a) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let a_pseudonym = bytes::<16>(&device_a, "device_pseudonym");
+
+        // The fresh machine: its own module and storage, no keystore.
+        let (fresh, _fresh_module, mut fresh_consumer, fresh_route) =
+            open_engram_route_with_storage().await;
+        let keystore_path = fresh.temp_dir.join("data/cortexkit/engram/keystore.json");
+        assert!(!keystore_path.exists(), "the fresh machine starts empty");
+        let recovered = rpc(
+            &mut fresh_consumer,
+            fresh_route,
+            30,
+            "engram.recover",
+            serde_json::json!({
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+                "accountId": hex(&account_id),
+                "recoveryCode": recovery_code,
+            }),
+        )
+        .await;
+        assert_eq!(
+            recovered["result"]["recoveryConfirmationRequired"], true,
+            "{recovered}"
+        );
+        let bootstrap: Value =
+            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+        let bootstrap_key = SigningKey::from_bytes(&bytes::<32>(&bootstrap, "device_seed"));
+        let recovered_pseudonym = bytes::<16>(&bootstrap, "device_pseudonym");
+        let bootstrap_head = bytes::<32>(&bootstrap, "control_head");
+        assert_ne!(
+            recovered_pseudonym,
+            engram_core::cloud::sync::device_pseudonym(&bootstrap_key.verifying_key().to_bytes()),
+            "the recovered pseudonym comes from the recovery seed, not the key"
+        );
+
+        // Between the reset and the rekey, the bootstrap key is the recovered
+        // device: the Worker must identify it by its chain binding.
+        tokio::task::block_in_place(|| {
+            let mut reader = worker.client_for_account(account_id).unwrap();
+            let minted = device_auth(&mut reader, account_id, &bootstrap_key, bootstrap_head, 0x31);
+            assert_eq!(minted.status, 200, "bootstrap key mints: {}", minted.text());
+            assert_eq!(
+                sync_status(&reader, account_id, &bootstrap_key),
+                200,
+                "bootstrap key syncs"
+            );
+        });
+
+        let confirmed = rpc(
+            &mut fresh_consumer,
+            fresh_route,
+            31,
+            "engram.recovery_confirm",
+            serde_json::json!({
+                "recoveryCode": recovery_code,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(confirmed["result"]["complete"], true, "{confirmed}");
+        let operational: Value =
+            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+        let operational_key = SigningKey::from_bytes(&bytes::<32>(&operational, "device_seed"));
+        let local_head = bytes::<32>(&operational, "control_head");
+        assert_ne!(
+            operational_key.verifying_key(),
+            bootstrap_key.verifying_key(),
+            "confirmation replaces the derived bootstrap key"
+        );
+        assert_eq!(bytes::<16>(&operational, "device_pseudonym"), recovered_pseudonym);
+
+        tokio::task::block_in_place(|| {
+            let mut reader = worker.client_for_account(account_id).unwrap();
+            let (wires, chain) = worker_chain(&reader, account_id);
+            assert_eq!(chain.len(), 3, "genesis, RECOVERY_RESET, ROSTER_REKEY: {chain:?}");
+            match &chain[1].body {
+                engram_core::control::RecordBody::RecoveryReset {
+                    new_device_pubkey,
+                    device_pseudonym,
+                    ..
+                } => {
+                    assert_eq!(new_device_pubkey, &bootstrap_key.verifying_key().to_bytes());
+                    assert_eq!(device_pseudonym, &recovered_pseudonym);
+                }
+                other => panic!("seq 1 must be RECOVERY_RESET, found {other:?}"),
+            }
+            match &chain[2].body {
+                engram_core::control::RecordBody::RosterRekey {
+                    old_pubkey,
+                    new_pubkey,
+                    device_pseudonym,
+                    ..
+                } => {
+                    assert_eq!(old_pubkey, &bootstrap_key.verifying_key().to_bytes());
+                    assert_eq!(new_pubkey, &operational_key.verifying_key().to_bytes());
+                    assert_eq!(device_pseudonym, &recovered_pseudonym);
+                }
+                other => panic!("seq 2 must be ROSTER_REKEY, found {other:?}"),
+            }
+
+            let state = reader
+                .get_v2(account_id, "state", V2Credential::AccountJwt)
+                .expect("GET /state");
+            assert_eq!(state.status, 200, "{}", state.text());
+            let state = state.json().unwrap();
+            let worker_head = engram_core::control::record_hash(&chain[2]);
+            assert_eq!(state["control_head"], hex(&worker_head), "{state}");
+            assert_eq!(
+                local_head, worker_head,
+                "the recovered keystore must hold the Worker's control head"
+            );
+            let mut roster: Vec<String> =
+                serde_json::from_value(state["roster"].clone()).unwrap();
+            roster.sort();
+            let mut expected = vec![hex(&a_pseudonym), hex(&recovered_pseudonym)];
+            expected.sort();
+            assert_eq!(roster, expected, "{state}");
+
+            // The rekey moved the pseudonym to the operational key, so the
+            // bootstrap key is no longer anyone.
+            let retired = device_auth(&mut reader, account_id, &bootstrap_key, worker_head, 0x32);
+            assert_refused(&retired, 403, "device_not_enrolled");
+            assert_eq!(sync_status(&reader, account_id, &bootstrap_key), 403);
+
+            // (d) A RECOVERY_RESET whose parent is no longer the head: the
+            // exact reset that landed, sent again.
+            let stale = post_recovery(&reader, account_id, &wires[1], V2Credential::AccountJwt);
+            assert_refused(&stale, 409, "control_head_mismatch");
+            assert_eq!(worker_chain(&reader, account_id).0, wires, "nothing moved");
+
+            reader
+                .mint_worker_token(account_id, &operational_key, worker_head, 0)
+                .expect("the operational key mints a worker token");
+            assert_eq!(
+                sync_status(&reader, account_id, &operational_key),
+                200,
+                "operational key syncs"
+            );
+        });
+
+        // The recovered machine restores A's generation from the cloud alone.
+        let target = fresh.temp_dir.join("recovered-restore");
+        rpc(
+            &mut fresh_consumer,
+            fresh_route,
+            32,
+            "restore.run",
+            serde_json::json!({
+                "generation": 1,
+                "device": hex(&a_pseudonym),
+                "targetRoot": target,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read(target.join("configs_tree/notes.txt")).unwrap(),
+            RECOVERY_NOTES,
+            "restored bytes differ from what device A published"
+        );
+
+        // And publishes as itself.
+        let source = fresh.temp_dir.join("recovered-src");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/after.txt"), b"published after recovery\n").unwrap();
+        let descriptor = fresh.temp_dir.join("recovered-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        let published = rpc(
+            &mut fresh_consumer,
+            fresh_route,
+            33,
+            "backup.run",
+            serde_json::json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(published["result"]["published"], true, "{published}");
+    });
+}
+
+/// Start a Worker, enroll and publish device A on `account_id`, and hand the
+/// test A's recovery code, A's keystore and an account client.
+fn with_enrolled_account(
+    account_id: [u8; 16],
+    test: impl FnOnce(&WorkerHarness, &mut engram_worker_harness::WorkerClient, &str, &Value),
+) {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let mut client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let (recovery_code, keystore, _daemon) = runtime.block_on(async {
+        let (daemon, module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        drop((module, consumer));
+        (code, keystore, daemon)
+    });
+    test(&worker, &mut client, &recovery_code, &keystore);
+}
+
+/// (a) A RECOVERY_RESET signed by a key that is not the account's recovery
+/// authority is refused, even under a valid account JWT. The forged record
+/// differs from the genuine one only in its signer, and the genuine one lands
+/// afterwards, so the refusal is the signer check and nothing else.
+#[test]
+fn a_recovery_reset_not_signed_by_the_recovery_authority_is_refused() {
+    with_enrolled_account([0xE7; 16], |_worker, client, code, _keystore| {
+        let account_id = [0xE7; 16];
+        let genuine = correct_recovery_reset(client, account_id, code);
+        let impostor = SigningKey::from_bytes(&[0x5A; 32]);
+        let forged = engram_core::control::sign_record(
+            genuine.parent,
+            genuine.seq,
+            &impostor,
+            genuine.body.clone(),
+        );
+        let (before, _) = worker_chain(client, account_id);
+        let refused = post_recovery(
+            client,
+            account_id,
+            &engram_core::control::record_to_bytes(&forged),
+            V2Credential::AccountJwt,
+        );
+        assert_refused(&refused, 403, "recovery_reset_unauthorized");
+        assert_eq!(worker_chain(client, account_id).0, before, "nothing moved");
+        let landed = post_recovery(
+            client,
+            account_id,
+            &engram_core::control::record_to_bytes(&genuine),
+            V2Credential::AccountJwt,
+        );
+        assert_eq!(landed.status, 200, "{}", landed.text());
+    });
+}
+
+/// (b) The genuine RECOVERY_RESET with no account JWT is refused at the edge;
+/// the same bytes under the JWT then land.
+#[test]
+fn a_recovery_reset_without_an_account_jwt_is_refused() {
+    with_enrolled_account([0xE8; 16], |_worker, client, code, _keystore| {
+        let account_id = [0xE8; 16];
+        let genuine = engram_core::control::record_to_bytes(&correct_recovery_reset(
+            client, account_id, code,
+        ));
+        let (before, _) = worker_chain(client, account_id);
+        let refused = post_recovery(client, account_id, &genuine, V2Credential::None);
+        assert_eq!(refused.status, 401, "{}", refused.text());
+        assert_eq!(worker_chain(client, account_id).0, before, "nothing moved");
+        let landed = post_recovery(client, account_id, &genuine, V2Credential::AccountJwt);
+        assert_eq!(landed.status, 200, "{}", landed.text());
+    });
+}
+
+/// (c) Only a RECOVERY_RESET may arrive on the recovery path. A ROSTER_ADD
+/// signed by the enrolled device is a record the chain fold would accept, so
+/// the record-type restriction is the only thing that can refuse it here.
+#[test]
+fn the_recovery_path_refuses_every_record_but_a_recovery_reset() {
+    with_enrolled_account([0xE9; 16], |_worker, client, code, keystore| {
+        let account_id = [0xE9; 16];
+        let (before, chain) = worker_chain(client, account_id);
+        let device = SigningKey::from_bytes(&bytes::<32>(keystore, "device_seed"));
+        let newcomer = SigningKey::from_bytes(&[0x5B; 32]);
+        let add = engram_core::control::sign_record(
+            engram_core::control::record_hash(chain.last().unwrap()),
+            chain.len() as u64,
+            &device,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: newcomer.verifying_key().to_bytes(),
+                device_pseudonym: engram_core::cloud::sync::device_pseudonym(
+                    &newcomer.verifying_key().to_bytes(),
+                ),
+                ts: 2,
+            },
+        );
+        let mut extended = chain.clone();
+        extended.push(add.clone());
+        engram_core::control::verify_chain(&extended)
+            .expect("the ROSTER_ADD is valid for the chain fold");
+        let refused = post_recovery(
+            client,
+            account_id,
+            &engram_core::control::record_to_bytes(&add),
+            V2Credential::AccountJwt,
+        );
+        assert_refused(&refused, 403, "recovery_reset_required");
+        assert_eq!(worker_chain(client, account_id).0, before, "nothing moved");
+        let genuine = engram_core::control::record_to_bytes(&correct_recovery_reset(
+            client, account_id, code,
+        ));
+        let landed = post_recovery(client, account_id, &genuine, V2Credential::AccountJwt);
+        assert_eq!(landed.status, 200, "{}", landed.text());
     });
 }
