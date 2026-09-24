@@ -1362,6 +1362,335 @@ fn persist_dedup_map(
     }
 }
 
+/// Where the materialised head page maps are cached, under engram's data dir.
+///
+/// A file per entry rather than a store table: a `context.db`-sized map is
+/// ~90 MB of rows, which as blobs would bloat the fenced store and its WAL on
+/// every daily rewrite, and the store's one-row-per-map shape already had to be
+/// chunked for the dedup map. A file replaced by rename is atomic on its own,
+/// and losing it is only a cache miss.
+const PAGE_MAP_CACHE_DIR: &str = "page-map-cache";
+
+fn page_map_cache<'a>(
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    bmk_epoch0: &'a [u8; 32],
+) -> engram_core::capture_db::PageMapCache<'a> {
+    engram_core::capture_db::PageMapCache {
+        dir: kf.data_dir().join(PAGE_MAP_CACHE_DIR),
+        bmk: bmk_epoch0,
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+    }
+}
+
+/// Reads page-map objects (and the head manifest that names their tips) for
+/// materialising a published head's map: local staging first, the cloud last.
+/// It never reads a slab.
+///
+/// Local lookup tries the head generation's own staging directory, then every
+/// other one, because a Patch chain spans the generations that wrote it and
+/// each generation staged only its own map objects. Objects are addressed by
+/// the ids the published chain names and opened under the key and id they were
+/// sealed with, so a stray file from an unpublished attempt cannot stand in
+/// for a published one.
+///
+/// The cloud target is built only when an object is missing locally, so a
+/// capture that finds everything on disk holds no cloud credential.
+struct MapObjectReader<'a> {
+    keystore: &'a keystore::Keystore,
+    staging_root: std::path::PathBuf,
+    preferred_dir: Option<std::path::PathBuf>,
+    cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
+    cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
+    used_cloud: std::cell::Cell<bool>,
+}
+
+impl MapObjectReader<'_> {
+    fn wire(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
+        let name = hex16(object_id);
+        if let Some(dir) = &self.preferred_dir {
+            if let Ok(wire) = std::fs::read(dir.join(&name)) {
+                return Ok(wire);
+            }
+        }
+        if let Ok(dirs) = std::fs::read_dir(&self.staging_root) {
+            for dir in dirs.flatten() {
+                if let Ok(wire) = std::fs::read(dir.path().join(&name)) {
+                    return Ok(wire);
+                }
+            }
+        }
+        let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
+            return Err(format!(
+                "{what} {name} is not in local staging and no cloud target is configured"
+            ));
+        };
+        match cloud.get_object(object_id) {
+            Ok(Some(wire)) => {
+                self.used_cloud.set(true);
+                Ok(wire)
+            }
+            Ok(None) => Err(format!(
+                "{what} {name} is in neither local staging nor the cloud"
+            )),
+            Err(error) => Err(format!("{what} {name}: cloud read failed: {error:?}")),
+        }
+    }
+
+    fn open(
+        &self,
+        object_id: [u8; 16],
+        object_type: engram_core::envelope::ObjectType,
+        key_epoch: u32,
+        encoding_id: u8,
+        wire: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let name = hex16(&object_id);
+        let bmk = self
+            .keystore
+            .bmk_for_epoch(key_epoch)
+            .ok_or_else(|| format!("{name}: key epoch {key_epoch} is not held"))?;
+        let encoding = engram_core::envelope::Encoding::from_u8(encoding_id)
+            .ok_or_else(|| format!("{name}: unknown encoding {encoding_id}"))?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: self.keystore.account_id,
+            keyset_id: self.keystore.keyset_id,
+            object_id,
+            object_type,
+            key_epoch,
+            encoding,
+        };
+        engram_core::envelope::open(&bmk, &context, wire)
+            .map_err(|error| format!("{name} does not open: {error:?}"))
+    }
+
+    fn fetch_map(
+        &self,
+        object: &engram_core::commit::ObjRef,
+    ) -> Result<Vec<u8>, engram_core::capture_db::PageMapError> {
+        let broken = engram_core::capture_db::PageMapError::ChainBroken;
+        let wire = self.wire(&object.object_id, "map object").map_err(broken)?;
+        let plaintext = self
+            .open(
+                object.object_id,
+                engram_core::envelope::ObjectType::PageMap,
+                object.key_epoch,
+                object.encoding_id,
+                &wire,
+            )
+            .map_err(broken)?;
+        if *blake3::hash(&plaintext).as_bytes() != object.digest {
+            return Err(broken(format!(
+                "map object {} does not match the digest its reference names",
+                hex16(&object.object_id)
+            )));
+        }
+        Ok(plaintext)
+    }
+
+    /// The PageDb map tip of every entry in one published manifest.
+    fn manifest_tips(
+        &self,
+        manifest_object_id: [u8; 16],
+        key_epoch: u32,
+        encoding_id: u8,
+    ) -> Result<
+        std::collections::BTreeMap<String, engram_core::commit::ObjRef>,
+        engram_core::capture_db::PageMapError,
+    > {
+        let broken = engram_core::capture_db::PageMapError::ChainBroken;
+        let wire = self
+            .wire(&manifest_object_id, "head manifest")
+            .map_err(broken)?;
+        let plaintext = self
+            .open(
+                manifest_object_id,
+                engram_core::envelope::ObjectType::Manifest,
+                key_epoch,
+                encoding_id,
+                &wire,
+            )
+            .map_err(broken)?;
+        let (_, entries) =
+            engram_core::commit::decode_manifest_plaintext(&plaintext).ok_or_else(|| {
+                broken(format!(
+                    "head manifest {} does not decode",
+                    hex16(&manifest_object_id)
+                ))
+            })?;
+        let mut tips = std::collections::BTreeMap::new();
+        for entry in entries {
+            for item in &entry.items {
+                if let (
+                    engram_core::commit::ItemKind::Db,
+                    [engram_core::commit::DataRef::Whole { obj }],
+                ) = (item.kind, item.data.as_slice())
+                {
+                    tips.insert(entry.entry_id.clone(), obj.clone());
+                }
+            }
+        }
+        Ok(tips)
+    }
+}
+
+/// Materialise the map `key` names from map objects and cache it.
+///
+/// Whatever the cache already holds for the entry is offered as a known
+/// ancestor, so a head one Patch past the cached one costs one map object. The
+/// cache is written only with the map of a PUBLISHED tip read from published
+/// map objects; a failed cache write is reported and costs a rebuild later.
+fn materialize_and_cache_head_map(
+    cache: &engram_core::capture_db::PageMapCache<'_>,
+    reader: &MapObjectReader<'_>,
+    key: &engram_core::capture_db::PageMapCacheKey,
+    tip: &engram_core::commit::ObjRef,
+) -> Result<engram_core::capture_db::MaterializedPageMap, engram_core::capture_db::PageMapError> {
+    let known = cache.load_any(&key.entry_id).map(|(_, map)| map);
+    let map = engram_core::capture_db::materialize_page_map_onto(
+        tip,
+        &|object| reader.fetch_map(object),
+        known.as_ref(),
+    )?;
+    drop(known);
+    if let Err(error) = cache.store(key, &map) {
+        eprintln!(
+            "engram: page-map cache for {} not written: {error}; the next capture rebuilds \
+             the head map from map objects",
+            key.entry_id
+        );
+    }
+    Ok(map)
+}
+
+/// Supplies capture with the device's published head maps, entry by entry.
+///
+/// The head is the newest publication head in the local ledger, which is the
+/// head the publish of this capture names as `expected_head`; a Patch's `prev`
+/// is therefore that head's tip, and a head that moved in the meantime is
+/// refused by the cloud's expected-head fence rather than forked.
+struct PublishedHeadMaps<'a> {
+    reader: MapObjectReader<'a>,
+    cache: engram_core::capture_db::PageMapCache<'a>,
+    head_manifest_id: [u8; 16],
+    head_key_epoch: u32,
+    head_encoding_id: u8,
+    tips: Option<std::collections::BTreeMap<String, engram_core::commit::ObjRef>>,
+}
+
+impl engram_core::staging::PageDbHeadMaps for PublishedHeadMaps<'_> {
+    fn head_map(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<
+        Option<(
+            engram_core::capture_db::MaterializedPageMap,
+            engram_core::staging::HeadMapSource,
+        )>,
+        engram_core::capture_db::PageMapError,
+    > {
+        // Read the head manifest on the first PageDb entry only, so a capture
+        // with no PageDb entries never needs it.
+        if self.tips.is_none() {
+            self.tips = Some(self.reader.manifest_tips(
+                self.head_manifest_id,
+                self.head_key_epoch,
+                self.head_encoding_id,
+            )?);
+        }
+        let Some(tip) = self
+            .tips
+            .as_ref()
+            .and_then(|tips| tips.get(entry_id))
+            .cloned()
+        else {
+            // The head has no map for this entry (a new entry): a Base is right.
+            return Ok(None);
+        };
+        let key = engram_core::capture_db::PageMapCacheKey {
+            entry_id: entry_id.to_string(),
+            head_manifest_id: self.head_manifest_id,
+            tip_digest: tip.digest,
+        };
+        if let Some(map) = self.cache.load(&key) {
+            return Ok(Some((map, engram_core::staging::HeadMapSource::Cache)));
+        }
+        self.reader.used_cloud.set(false);
+        let map = materialize_and_cache_head_map(&self.cache, &self.reader, &key, &tip)?;
+        let source = if self.reader.used_cloud.get() {
+            engram_core::staging::HeadMapSource::Cloud
+        } else {
+            engram_core::staging::HeadMapSource::Staging
+        };
+        Ok(Some((map, source)))
+    }
+}
+
+/// After a publish LANDED, cache the new head's page maps from its published
+/// map objects, so the next capture patches against them without a rebuild.
+///
+/// Runs before predecessor staging is swept, while the older links of each
+/// chain are still local; with the previous head's map cached, a Patch on top
+/// of it needs only the new map object. Failures are reported, not raised: the
+/// publish has landed and a missing cache entry is only a rebuild later.
+fn refresh_page_map_cache_after_landing(
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    generation: &engram_store::GenerationRow,
+    target: &cloud::CloudTarget,
+) {
+    let Some(bmk_epoch0) = ks.bmk_for_epoch(0) else {
+        eprintln!("engram: page-map cache not refreshed: the epoch-zero base key is not held");
+        return;
+    };
+    let cache = page_map_cache(kf, ks, &bmk_epoch0);
+    let cloud_factory = || Some(target.clone());
+    let reader = MapObjectReader {
+        keystore: ks,
+        staging_root: kf.data_dir().join("staging"),
+        preferred_dir: Some(
+            kf.data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        ),
+        cloud_factory: &cloud_factory,
+        cloud: std::cell::OnceCell::new(),
+        used_cloud: std::cell::Cell::new(false),
+    };
+    let tips = match reader.manifest_tips(
+        generation.manifest_object_id,
+        generation.key_epoch,
+        engram_core::envelope::Encoding::Zstd as u8,
+    ) {
+        Ok(tips) => tips,
+        Err(error) => {
+            eprintln!(
+                "engram: page-map cache not refreshed for generation {}: {error}",
+                generation.device_seq
+            );
+            return;
+        }
+    };
+    for (entry_id, tip) in tips {
+        let key = engram_core::capture_db::PageMapCacheKey {
+            entry_id,
+            head_manifest_id: generation.manifest_object_id,
+            tip_digest: tip.digest,
+        };
+        if cache.peek_key(&key.entry_id).as_ref() == Some(&key) {
+            continue;
+        }
+        if let Err(error) = materialize_and_cache_head_map(&cache, &reader, &key, &tip) {
+            eprintln!(
+                "engram: page-map cache for {} not refreshed after generation {} landed: \
+                 {error}; the next capture rebuilds it",
+                key.entry_id, generation.device_seq
+            );
+        }
+    }
+}
+
 fn evict_dedup_object_ids(
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
@@ -2147,6 +2476,7 @@ impl EngramState {
                     match staging.resume() {
                         Ok(journal) => json!({
                             "state": "observed",
+                            "generation": row.device_seq,
                             "entries": journal.page_db.into_iter().map(|(entry_id, status)| json!({
                                 "entryId": entry_id,
                                 "pageCount": status.page_count,
@@ -2155,6 +2485,10 @@ impl EngramState {
                                 "slabsWritten": status.slabs_written,
                                 "slabsReused": status.slabs_reused,
                                 "repackedSlabs": status.repacked_slabs,
+                                // A Base on every capture is a full re-upload of
+                                // the database each day; name it plainly.
+                                "capture": if status.is_base { "base" } else { "patch" },
+                                "headMapSource": status.head_map_source.map(|source| source.as_str()),
                             })).collect::<Vec<_>>(),
                         }),
                         Err(error) => json!({
@@ -8630,6 +8964,54 @@ impl EngramState {
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| kf.data_dir().to_path_buf());
         let mut hold = capture_hold::wire_capture_hold(&self.connection_file_path, &fleet_root);
+        // PageDb entries patch against the PUBLISHED head's page map. The head
+        // is read here, before capture, and is the same one the publish below
+        // names as `expected_head`. With no head every PageDb entry is a Base.
+        let publication_head = store.newest_publication_head().map_err(|error| {
+            (
+                "store_unreadable".to_string(),
+                format!(
+                    "cannot read the published head, refusing to capture PageDb entries \
+                     against an unknown one: {error:?}"
+                ),
+            )
+        })?;
+        let head_map_bmk = ks.bmk_for_epoch(0).ok_or((
+            "keystore_corrupt".to_string(),
+            "epoch-zero BMK required for the page-map cache".to_string(),
+        ))?;
+        let head_map_cloud = || {
+            cloud_worker_target(params, &ks)
+                .or_else(|| cloud_target_for_publish(params).ok().flatten())
+        };
+        let mut published_head_maps;
+        let mut no_published_head = engram_core::staging::NoPublishedHead;
+        let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
+            Some(head) => {
+                let head_staging_dir = store
+                    .generation(Some(head.device_seq))
+                    .ok()
+                    .flatten()
+                    .map(|row| kf.data_dir().join("staging").join(hex16(&row.pub_id)));
+                published_head_maps = PublishedHeadMaps {
+                    reader: MapObjectReader {
+                        keystore: &ks,
+                        staging_root: kf.data_dir().join("staging"),
+                        preferred_dir: head_staging_dir,
+                        cloud_factory: &head_map_cloud,
+                        cloud: std::cell::OnceCell::new(),
+                        used_cloud: std::cell::Cell::new(false),
+                    },
+                    cache: page_map_cache(kf, &ks, &head_map_bmk),
+                    head_manifest_id: head.object_id,
+                    head_key_epoch: head.key_epoch,
+                    head_encoding_id: head.encoding_id,
+                    tips: None,
+                };
+                &mut published_head_maps
+            }
+            None => &mut no_published_head,
+        };
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
@@ -8643,12 +9025,26 @@ impl EngramState {
                         hold: &mut hold,
                         capture_id: &capture_id,
                     },
+                    head_maps,
                 )
-                .map_err(|e| {
-                    (
+                .map_err(|e| match e {
+                    // Refused, not downgraded to a Base: a silent Base would
+                    // re-upload the whole database on every capture.
+                    engram_core::staging::StageError::HeadPageMapUnavailable {
+                        entry_id,
+                        error,
+                    } => (
+                        "head_page_map_unavailable".to_string(),
+                        format!(
+                            "capture {module_id}: the published head's page map for {entry_id} \
+                             could not be materialised ({error}); refusing this capture rather \
+                             than taking a full Base, which would re-upload the whole database"
+                        ),
+                    ),
+                    e => (
                         "capture_failed".to_string(),
                         format!("capture {module_id}: {e:?}"),
-                    )
+                    ),
                 })?;
             for (entry_id, items) in one.entries {
                 journal.entries.insert(entry_id, items);
@@ -9079,6 +9475,8 @@ impl EngramState {
                     "slabsWritten": status.slabs_written,
                     "slabsReused": status.slabs_reused,
                     "repackedSlabs": status.repacked_slabs,
+                    "capture": if status.is_base { "base" } else { "patch" },
+                    "headMapSource": status.head_map_source.map(|source| source.as_str()),
                 })
             })
             .collect::<Vec<_>>();
@@ -9439,6 +9837,11 @@ impl EngramState {
         // stale plan starts its bound from zero.
         self.consecutive_stale_dedup_self_heals
             .store(0, std::sync::atomic::Ordering::Release);
+
+        // The head has LANDED (the publish's readback confirmed it), so its page
+        // maps may now be cached. Done before the predecessors' staging below is
+        // swept, while the older links of each chain are still on disk.
+        refresh_page_map_cache_after_landing(kf, &ks, generation, &target);
 
         // A published predecessor no longer needs its local cache. The newest
         // published generation remains warm for restore.
@@ -17043,6 +17446,193 @@ mod tests {
         assert!(closure["used"].as_u64().unwrap() > 0);
         assert_eq!(closure["horizon"], json!("unknown"));
         assert_eq!(closure["topConsumers"][0]["entryId"], json!("page-test/db"));
+
+        drop(connection);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A PageDb source of ~150 pages under a one-entry descriptor.
+    fn page_db_fixture(data_home: &std::path::Path) -> (rusqlite::Connection, serde_json::Value) {
+        let source = data_home.join("page-source");
+        std::fs::create_dir_all(&source).unwrap();
+        let connection = rusqlite::Connection::open(source.join("state.db")).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for id in 0..1_000u32 {
+            transaction
+                .execute("INSERT INTO t (v) VALUES (?1)", [vec![id as u8; 512]])
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let descriptor = data_home.join("page-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"page-test","entries":[
+                {"entry_id":"page-test/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}
+            ]}"#,
+        )
+        .unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        (connection, params)
+    }
+
+    /// Change a few rows, touching only a handful of the ~150 pages.
+    fn touch_a_few_pages(connection: &rusqlite::Connection, byte: u8) {
+        for id in [3, 400, 900] {
+            connection
+                .execute("UPDATE t SET v = ?1 WHERE id = ?2", (vec![byte; 512], id))
+                .unwrap();
+        }
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    /// Capture, then mark the generation published in the local ledger: the
+    /// state a landed publish leaves behind, without a cloud.
+    fn capture_and_mark_published(
+        state: &EngramState,
+        params: &serde_json::Value,
+    ) -> (serde_json::Value, engram_store::GenerationRow) {
+        let mut capture_cost = None;
+        let run = state.backup_run_inner(params, &mut capture_cost).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let seq = run["generation"].as_u64().unwrap();
+        store.complete_publication(seq, 0, 0, 1, [1; 16]).unwrap();
+        (run, store.generation(Some(seq)).unwrap().unwrap())
+    }
+
+    /// The PageDb map tip a generation's manifest names for `entry_id`.
+    fn staged_page_map_tip(
+        state: &EngramState,
+        generation: &engram_store::GenerationRow,
+        entry_id: &str,
+    ) -> engram_core::staging::ChunkRef {
+        let ks = state.enrollment().unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let journal = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        }
+        .resume()
+        .unwrap();
+        journal.entries[entry_id][0].chunks[0].clone()
+    }
+
+    fn cached_head_key(
+        state: &EngramState,
+        entry_id: &str,
+    ) -> Option<engram_core::capture_db::PageMapCacheKey> {
+        let ks = state.enrollment().unwrap();
+        let bmk = ks.bmk_for_epoch(0).unwrap();
+        page_map_cache(state.keystore.as_ref().unwrap(), &ks, &bmk).peek_key(entry_id)
+    }
+
+    #[test]
+    fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let (connection, params) = page_db_fixture(&data_home);
+        let (first, head) = capture_and_mark_published(&state, &params);
+        assert_eq!(first["pageDb"][0]["capture"], json!("base"));
+        assert_eq!(first["pageDb"][0]["headMapSource"], json!(null));
+        let head_tip = staged_page_map_tip(&state, &head, "page-test/db");
+
+        // No cache yet: the head map is rebuilt from the head's staged map
+        // objects, and the capture patches it instead of re-sealing every page.
+        touch_a_few_pages(&connection, 0xA1);
+        let mut capture_cost = None;
+        let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let page = &second["pageDb"][0];
+        assert_eq!(page["capture"], json!("patch"), "{second}");
+        assert_eq!(page["isBase"], json!(false));
+        assert_eq!(page["mapSeq"], json!(1));
+        assert_eq!(page["headMapSource"], json!("staging"));
+        let written = page["slabsWritten"].as_u64().unwrap();
+        assert!(page["slabsReused"].as_u64().unwrap() > 0, "{page}");
+        assert!(
+            written <= 1,
+            "three changed rows fit one fresh slab, got {written}: {page}"
+        );
+
+        // The cache holds the PUBLISHED head's map, keyed by its manifest and
+        // tip; this unpublished capture's own map must not have replaced it.
+        let key = cached_head_key(&state, "page-test/db").expect("rebuild caches the head map");
+        assert_eq!(key.head_manifest_id, head.manifest_object_id);
+        assert_eq!(key.tip_digest, head_tip.digest);
+
+        // The head has not moved (the second capture was never published), so
+        // the next capture patches the same head, now straight from the cache.
+        touch_a_few_pages(&connection, 0xB2);
+        let third = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        assert_eq!(third["pageDb"][0]["capture"], json!("patch"), "{third}");
+        assert_eq!(third["pageDb"][0]["mapSeq"], json!(1));
+        assert_eq!(third["pageDb"][0]["headMapSource"], json!("cache"));
+        assert_eq!(cached_head_key(&state, "page-test/db"), Some(key));
+
+        let status = state.status(&json!({}));
+        let observed = &status["pageDbFragmentation"]["entries"][0];
+        assert_eq!(observed["capture"], json!("patch"), "{status}");
+        assert_eq!(observed["headMapSource"], json!("cache"));
+        assert_eq!(observed["slabsReused"], third["pageDb"][0]["slabsReused"]);
+
+        drop(connection);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn a_pagedb_capture_refuses_when_the_head_map_cannot_be_materialised() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let (connection, params) = page_db_fixture(&data_home);
+        let (_, head) = capture_and_mark_published(&state, &params);
+        // Lose the head's map tip: not in staging, no cache, no cloud.
+        let tip = staged_page_map_tip(&state, &head, "page-test/db");
+        let kf = state.keystore.as_ref().unwrap();
+        std::fs::remove_file(
+            kf.data_dir()
+                .join("staging")
+                .join(hex16(&head.pub_id))
+                .join(hex16(&tip.object_id)),
+        )
+        .unwrap();
+        assert_eq!(cached_head_key(&state, "page-test/db"), None);
+
+        touch_a_few_pages(&connection, 0xC3);
+        let mut capture_cost = None;
+        let (code, message) = state
+            .backup_run_inner(&params, &mut capture_cost)
+            .expect_err("a lost head map must refuse the capture, not take a silent Base");
+        assert_eq!(code, "head_page_map_unavailable", "{message}");
+        assert!(message.contains("page_map_chain_broken"), "{message}");
+        assert!(message.contains("page-test/db"), "{message}");
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            store.generation(None).unwrap().unwrap().device_seq,
+            head.device_seq,
+            "a refused capture records no generation"
+        );
 
         drop(connection);
         drop(state);

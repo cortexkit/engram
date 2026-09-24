@@ -474,6 +474,217 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     });
 }
 
+/// Where the second PageDb capture of the trial below finds the head map.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadMapTrial {
+    /// As a device normally runs: the first publish cached its head map.
+    CachedAfterPublish,
+    /// The cache is deleted and the first generation's staging swept before
+    /// the second capture, so only the cloud holds the head's map objects.
+    RebuiltFromCloud,
+}
+
+/// Enroll, capture and publish a PageDb entry, change a few pages, capture
+/// and publish again. The second generation must PATCH the first one's page
+/// map (reusing its slabs) instead of re-uploading every page, and must
+/// restore byte for byte from the cloud alone.
+fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = match trial {
+        HeadMapTrial::CachedAfterPublish => [0xC6; 16],
+        HeadMapTrial::RebuiltFromCloud => [0xC7; 16],
+    };
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            json!({
+                "accountJwt": worker_client.account_jwt(),
+                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        let source = daemon.temp_dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let db = rusqlite::Connection::open(source.join("pages.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)",
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            // One 400-byte record per 512-byte page: ~20,000 pages, ~80 slabs.
+            let mut insert = tx.prepare("INSERT INTO t VALUES (?1, zeroblob(400))").unwrap();
+            for id in 0..20_000 {
+                insert.execute([id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let descriptor = daemon.temp_dir.join("engram-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"}]}"#,
+        )
+        .unwrap();
+        let cloud_params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": worker_url,
+            "accountJwt": worker_client.account_jwt(),
+        });
+
+        let first = rpc(&mut consumer, route, 12, "backup.run", cloud_params.clone()).await;
+        assert_eq!(first["result"]["published"], true, "{first}");
+        assert_eq!(first["result"]["pageDb"][0]["capture"], "base", "{first}");
+
+        let data_dir = daemon.temp_dir.join("data/cortexkit/engram");
+        let cache_dir = data_dir.join("page-map-cache");
+        let staging_root = data_dir.join("staging");
+        let cached_maps = || {
+            std::fs::read_dir(&cache_dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pagemap"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(cached_maps(), 1, "a landed publish caches its head map");
+        if trial == HeadMapTrial::RebuiltFromCloud {
+            std::fs::remove_dir_all(&cache_dir).unwrap();
+            for dir in std::fs::read_dir(&staging_root).unwrap().flatten() {
+                std::fs::remove_dir_all(dir.path()).unwrap();
+            }
+        }
+
+        // A few scattered rows change: a handful of the ~20,000 pages.
+        for id in [17, 5_003, 12_345, 19_990] {
+            db.execute("UPDATE t SET v = ?1 WHERE id = ?2", (vec![0x5A_u8; 400], id))
+                .unwrap();
+        }
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let expected_db = std::fs::read(source.join("pages.db")).unwrap();
+
+        let second = rpc(&mut consumer, route, 13, "backup.run", cloud_params.clone()).await;
+        assert_eq!(second["result"]["published"], true, "{second}");
+        let reported = &second["result"]["pageDb"][0];
+        assert_eq!(reported["capture"], "patch", "{second}");
+        assert_eq!(
+            reported["headMapSource"],
+            match trial {
+                HeadMapTrial::CachedAfterPublish => "cache",
+                HeadMapTrial::RebuiltFromCloud => "cloud",
+            },
+            "{second}"
+        );
+        assert!(
+            second["result"]["cloud"]["reusedObjects"].as_u64().unwrap() > 0,
+            "{second}"
+        );
+        let second_generation = second["result"]["generation"].as_u64().unwrap();
+
+        // The second generation's own journal is the authority on what it did.
+        let keys: Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+                .unwrap();
+        let bmk = bytes::<32>(&json!({"bmk": keys["bmks"][0][1]}), "bmk");
+        let journals: Vec<_> = std::fs::read_dir(&staging_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("journal.bin").exists())
+            .collect();
+        assert_eq!(
+            journals.len(),
+            1,
+            "only the newest published generation keeps staging"
+        );
+        let journal = engram_core::staging::Staging {
+            dir: journals[0].clone(),
+            bmk: &bmk,
+            account_id,
+            keyset_id: bytes(&keys, "keyset_id"),
+            key_epoch: 0,
+        }
+        .resume()
+        .unwrap();
+        let status = journal.page_db["configs/pages"];
+        assert!(!status.is_base, "{status:?}");
+        assert_eq!(status.seq, 1, "{status:?}");
+        assert!(status.slabs_reused > 0, "{status:?}");
+        let total = status.slabs_written + status.slabs_reused;
+        assert!(
+            status.slabs_written * 20 <= total,
+            "four changed rows must cost a small fraction of the slabs: {status:?}"
+        );
+        eprintln!(
+            "PageDb patch trial ({}): {status:?}",
+            reported["headMapSource"]
+        );
+
+        // Restore the second generation with nothing local to lean on.
+        std::fs::rename(&staging_root, daemon.temp_dir.join("staging-moved-aside")).unwrap();
+        let restored = daemon.temp_dir.join("restored-second");
+        rpc(
+            &mut consumer,
+            route,
+            14,
+            "restore.run",
+            json!({
+                "generation": second_generation,
+                "targetRoot": restored,
+                "workerUrl": worker_url,
+                "accountJwt": worker_client.account_jwt(),
+            }),
+        )
+        .await;
+        assert!(
+            std::fs::read(restored.join("configs_pages/configs/pages")).unwrap() == expected_db,
+            "the restored database differs from the source captured by the second generation"
+        );
+        drop(db);
+    });
+}
+
+#[test]
+fn pagedb_capture_patches_the_head_map_cached_by_the_last_publish() {
+    pagedb_second_capture_patches_the_published_head(HeadMapTrial::CachedAfterPublish);
+}
+
+#[test]
+fn pagedb_capture_patches_a_head_map_rebuilt_from_cloud_map_objects() {
+    pagedb_second_capture_patches_the_published_head(HeadMapTrial::RebuiltFromCloud);
+}
+
 /// Object ids as the module sends them: lowercase hex. A `[u8; 16]` serialises
 /// as a JSON array of numbers; accept a hex string too so a wire change to
 /// either spelling does not silently empty every set below.
