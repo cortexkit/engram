@@ -63,13 +63,29 @@ fn main() {
 
     let mut total = 0usize;
     for (entry, items) in &journal.entries {
-        let refs = engram_core::staging::entry_closure(items)
+        let ids = engram_core::staging::entry_closure(items)
             .map(|reference| reference.object_id)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
+            .collect::<std::collections::BTreeSet<_>>();
+        let refs = ids.len();
+        // An object sealed by this capture is a file in this directory; one
+        // reused from an earlier generation is referenced but absent here.
+        let (mut new, mut new_bytes) = (0usize, 0u64);
+        for id in &ids {
+            let name: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+            if let Ok(meta) = std::fs::metadata(dir.join(&name)) {
+                new += 1;
+                new_bytes += meta.len();
+            }
+        }
         let is_db = items.iter().any(|item| item.is_db);
         total += refs;
-        println!("  {entry}: {refs} refs in journal (is_db={is_db})");
+        println!(
+            "  {entry}: {refs} refs in journal (is_db={is_db}); new {new} ({new_bytes} bytes), reused {}",
+            refs - new
+        );
+    }
+    for (entry, status) in &journal.page_db {
+        println!("  page-db {entry}: {status:?}");
     }
     let on_disk = std::fs::read_dir(&dir)
         .expect("staging dir")
