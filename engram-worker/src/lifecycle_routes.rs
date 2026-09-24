@@ -128,9 +128,17 @@ fn lifecycle_effects(
             ])
         }
         LifecycleRequest::Reseed { account_generation } => {
-            if account_generation <= registers.account_generation {
+            // The generation must advance by exactly one and fit in u32.
+            // Worker-token mint, token verification and the module's sync all
+            // narrow it to u32 and refuse anything larger, and a reseed can
+            // never move it back down. Accepting any larger value would let a
+            // single request (for example 2^32) stop every device minting a
+            // token again, and with it the device-token purge sweep, with no
+            // operation able to repair the account.
+            let next = registers.account_generation.checked_add(1);
+            if next != Some(account_generation) || u32::try_from(account_generation).is_err() {
                 return Err(RowsError::Conflict(
-                    "account_generation_not_advanced".into(),
+                    "account_generation_must_advance_by_one".into(),
                 ));
             }
             registers.account_generation = account_generation;
@@ -258,6 +266,47 @@ mod tests {
         .unwrap();
         rows.apply(&effects).unwrap();
         assert_eq!(rows.registers().unwrap().retention_keep_generations, 3);
+
+        // Reseed advances the generation by exactly one; a jump, a repeat, or
+        // a value past u32 (which would stop every device minting) is refused.
+        let current = rows.registers().unwrap().account_generation;
+        for refused in [current, current + 2, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert!(
+                lifecycle_effects(
+                    &rows,
+                    account,
+                    LifecycleRequest::Reseed {
+                        account_generation: refused
+                    }
+                )
+                .is_err(),
+                "reseed to {refused} from {current} was accepted"
+            );
+        }
+        let effects = lifecycle_effects(
+            &rows,
+            account,
+            LifecycleRequest::Reseed {
+                account_generation: current + 1,
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.registers().unwrap().account_generation, current + 1);
+        let mut at_ceiling = rows.registers().unwrap();
+        at_ceiling.account_generation = u64::from(u32::MAX);
+        rows.apply(&[Effect::UpdateRegisters(at_ceiling)]).unwrap();
+        assert!(
+            lifecycle_effects(
+                &rows,
+                account,
+                LifecycleRequest::Reseed {
+                    account_generation: u64::from(u32::MAX) + 1
+                }
+            )
+            .is_err(),
+            "a reseed past u32::MAX was accepted even though it advances by one"
+        );
 
         let unknown = ObjectRow {
             object_id: [2; 16],

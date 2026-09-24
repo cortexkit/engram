@@ -62,6 +62,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Post || !req.path().ends_with("/reclamation") {
         return None;
     }
+    // Reclamation deletes R2 objects outright. The edge already refuses
+    // account JWTs on this route; checking the device header here as well
+    // (the edge sets it only from a verified worker token) keeps a future
+    // edge routing change from turning it into a JWT-only deletion path, the
+    // same second check restore and roster make.
+    if req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)
+        .ok()
+        .flatten()
+        .and_then(|value| hex_to_array::<16>(&value))
+        .is_none()
+    {
+        return Some(typed_error(403, "device_token_required"));
+    }
     if let Err(error) = rows.prepare_publish_schema() {
         return Some(Response::error(
             format!("reclamation storage unavailable: {error}"),
