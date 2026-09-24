@@ -1656,3 +1656,173 @@ fn capture_heap_is_bounded_by_working_set() {
     drop(conn);
     fs::remove_dir_all(tmp).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Head page-map cache and materialisation onto a cached ancestor
+// ---------------------------------------------------------------------------
+
+/// Open a PageMap object this file's staging sealed, counting every fetch.
+fn counting_map_fetch<'a>(
+    stage_dir: &'a Path,
+    fetches: &'a std::cell::Cell<usize>,
+) -> impl Fn(&ObjRef) -> Result<Vec<u8>, PageMapError> + 'a {
+    move |obj: &ObjRef| {
+        fetches.set(fetches.get() + 1);
+        let ctx = ObjectContext {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            object_id: obj.object_id,
+            object_type: ObjectType::PageMap,
+            key_epoch: 1,
+            encoding: Encoding::Raw,
+        };
+        let wire = fs::read(stage_dir.join(hex(&obj.object_id)))
+            .map_err(|e| PageMapError::ChainBroken(format!("{e}")))?;
+        open(&BMK, &ctx, &wire).map_err(|e| PageMapError::ChainBroken(format!("{e:?}")))
+    }
+}
+
+/// A Base head and the Patch captured on top of it, both materialised.
+fn base_and_patch(label: &str) -> (PathBuf, MaterializedPageMap, MaterializedPageMap) {
+    let tmp = tempdir(label);
+    let db_path = tmp.join("source.db");
+    // Enough rows for a few hundred pages, so a three-row change dirties far
+    // fewer than half of them and the second capture is a Patch.
+    let conn = make_test_db(&db_path, 20_000);
+    let stage_dir = tmp.join("stage");
+    let staging = make_staging(&BMK, stage_dir.clone());
+    let mut minter = seq_minter();
+    let fetches = std::cell::Cell::new(0);
+    let fetch = counting_map_fetch(&stage_dir, &fetches);
+
+    let base = staging
+        .capture_page_db("cache_entry", &db_path, &mut minter, None)
+        .unwrap();
+    let base_map = materialize_page_map(&base.map_tip, &fetch).unwrap();
+    update_random_rows(&conn, 3, 7);
+    let patch = staging
+        .capture_page_db("cache_entry", &db_path, &mut minter, Some(&base_map))
+        .unwrap();
+    assert!(!patch.status.is_base, "a small change on a head must Patch");
+    let patch_map = materialize_page_map(&patch.map_tip, &fetch).unwrap();
+    drop(fetch);
+    (stage_dir, base_map, patch_map)
+}
+
+fn assert_same_map(left: &MaterializedPageMap, right: &MaterializedPageMap) {
+    assert_eq!(left.tip_ref, right.tip_ref);
+    assert_eq!(left.header, right.header);
+    assert_eq!(left.rows, right.rows);
+    assert_eq!(left.map_object_count, right.map_object_count);
+    let ids = |map: &MaterializedPageMap| {
+        map.map_objects
+            .iter()
+            .map(|object| object.object_id)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(ids(left), ids(right));
+}
+
+#[test]
+fn materialising_onto_a_cached_ancestor_fetches_only_the_newer_links() {
+    let (stage_dir, base_map, patch_map) = base_and_patch("onto-ancestor");
+    let fetches = std::cell::Cell::new(0);
+    let fetch = counting_map_fetch(&stage_dir, &fetches);
+
+    let onto = engram_core::capture_db::materialize_page_map_onto(
+        &patch_map.tip_ref,
+        &fetch,
+        Some(&base_map),
+    )
+    .unwrap();
+    assert_same_map(&onto, &patch_map);
+    assert_eq!(
+        fetches.get(),
+        1,
+        "a Patch one step past the known map needs only its own object"
+    );
+
+    // A known map that is not on the chain is ignored, never merged.
+    fetches.set(0);
+    let mut stranger = base_map.clone();
+    stranger.tip_ref.digest = [0xEE; 32];
+    let full = engram_core::capture_db::materialize_page_map_onto(
+        &patch_map.tip_ref,
+        &fetch,
+        Some(&stranger),
+    )
+    .unwrap();
+    assert_same_map(&full, &patch_map);
+    assert!(fetches.get() > 1, "the walk must reach the Base itself");
+}
+
+#[test]
+fn a_cached_head_map_is_returned_only_for_its_exact_key() {
+    use engram_core::capture_db::{PageMapCache, PageMapCacheKey};
+    let (_stage_dir, _base_map, patch_map) = base_and_patch("cache-key");
+    let cache_bmk = [0x24; 32];
+    let cache = PageMapCache {
+        dir: tempdir("cache-key-dir").join("cache"),
+        bmk: &cache_bmk,
+        account_id: [1; 16],
+        keyset_id: [2; 16],
+    };
+    let key = PageMapCacheKey {
+        entry_id: "cache_entry".into(),
+        head_manifest_id: [9; 16],
+        tip_digest: patch_map.tip_ref.digest,
+    };
+    cache.store(&key, &patch_map).unwrap();
+
+    assert_eq!(cache.peek_key("cache_entry"), Some(key.clone()));
+    let loaded = cache.load(&key).expect("the exact key hits");
+    assert_same_map(&loaded, &patch_map);
+
+    // Same entry and head manifest, different tip content: a miss. Keying on
+    // the manifest alone would hand back a map for a tip the head does not name.
+    let other_tip = PageMapCacheKey {
+        tip_digest: [0xAB; 32],
+        ..key.clone()
+    };
+    assert!(cache.load(&other_tip).is_none());
+    let other_head = PageMapCacheKey {
+        head_manifest_id: [8; 16],
+        ..key.clone()
+    };
+    assert!(cache.load(&other_head).is_none());
+    assert!(cache
+        .load(&PageMapCacheKey {
+            entry_id: "other_entry".into(),
+            ..key.clone()
+        })
+        .is_none());
+
+    // A map is never cached under a key naming a different tip.
+    assert!(cache.store(&other_tip, &patch_map).is_err());
+
+    // Rows are sealed: the wrong key opens nothing, and a flipped byte in the
+    // sealed body is a miss, not a partially trusted map.
+    let wrong_bmk = [0x25; 32];
+    let wrong = PageMapCache {
+        dir: cache.dir.clone(),
+        bmk: &wrong_bmk,
+        account_id: [1; 16],
+        keyset_id: [2; 16],
+    };
+    assert!(wrong.load(&key).is_none());
+    let file = fs::read_dir(&cache.dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "pagemap"))
+        .unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    assert!(cache.load(&key).is_none());
+    assert_eq!(
+        cache.peek_key("cache_entry"),
+        Some(key),
+        "the plaintext key alone is not trusted for a hit"
+    );
+}

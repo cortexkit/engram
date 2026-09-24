@@ -207,7 +207,76 @@ pub struct PageDbStatus {
     pub slabs_reused: usize,
     #[serde(default)]
     pub repacked_slabs: usize,
+    /// Where the published head's map for this capture came from. `None` means
+    /// no published head carried this entry, so the capture is a Base by design;
+    /// journals written before this field existed also read as `None`.
+    #[serde(default)]
+    pub head_map_source: Option<HeadMapSource>,
 }
+
+/// Where a capture found the published head's page map it patched against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadMapSource {
+    /// The on-disk cache already held this head's map.
+    Cache,
+    /// Rebuilt from map objects still present in local staging.
+    Staging,
+    /// Rebuilt with at least one map object fetched from the cloud.
+    Cloud,
+}
+
+impl HeadMapSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HeadMapSource::Cache => "cache",
+            HeadMapSource::Staging => "staging",
+            HeadMapSource::Cloud => "cloud",
+        }
+    }
+}
+
+/// Supplies each PageDb entry's published head map to capture.
+///
+/// Capture asks once per PageDb entry, immediately before reading that entry,
+/// so only one materialised map is held at a time. `Ok(None)` means the head
+/// has no map for the entry (no published head yet, or a new entry) and a Base
+/// is correct. An error refuses the capture: falling back to a Base would
+/// silently re-upload the whole database.
+#[cfg(feature = "capture-db")]
+pub trait PageDbHeadMaps {
+    #[allow(clippy::type_complexity)]
+    fn head_map(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<
+        Option<(crate::capture_db::MaterializedPageMap, HeadMapSource)>,
+        crate::capture_db::PageMapError,
+    >;
+}
+
+/// Without the capture-db feature there are no PageDb captures to feed.
+#[cfg(not(feature = "capture-db"))]
+pub trait PageDbHeadMaps {}
+
+/// For captures with no published head: every PageDb entry is a Base.
+pub struct NoPublishedHead;
+
+#[cfg(feature = "capture-db")]
+impl PageDbHeadMaps for NoPublishedHead {
+    fn head_map(
+        &mut self,
+        _entry_id: &str,
+    ) -> Result<
+        Option<(crate::capture_db::MaterializedPageMap, HeadMapSource)>,
+        crate::capture_db::PageMapError,
+    > {
+        Ok(None)
+    }
+}
+
+#[cfg(not(feature = "capture-db"))]
+impl PageDbHeadMaps for NoPublishedHead {}
 
 /// The staging journal: the would-be commit body plus enough state to
 /// resume (§7 STAGED). Serialized, then sealed under the INDEX role.
@@ -428,6 +497,14 @@ pub enum StageError {
     PublicationClosureUnavailable(&'static str),
     #[cfg(feature = "capture-db")]
     PageMap(crate::capture_db::PageMapError),
+    /// The published head's map for a PageDb entry could not be materialised
+    /// (a missing map object, a broken chain). The capture is refused rather
+    /// than taken as a Base, which would re-upload the whole database.
+    #[cfg(feature = "capture-db")]
+    HeadPageMapUnavailable {
+        entry_id: String,
+        error: crate::capture_db::PageMapError,
+    },
 }
 
 impl From<std::io::Error> for StageError {
@@ -559,9 +636,13 @@ impl Staging<'_> {
                 hold: &mut NoCaptureHold,
                 capture_id: "",
             },
+            &mut NoPublishedHead,
         )
     }
 
+    /// Capture with owner holds and the published head's page maps. A caller
+    /// that has a published head MUST supply its maps through `head_maps`;
+    /// `NoPublishedHead` makes every PageDb entry a full Base.
     pub fn capture_filetrees_uncommitted_with_holds(
         &self,
         plan: &CapturePlan,
@@ -569,8 +650,16 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
         holds: CaptureHoldContext<'_>,
+        head_maps: &mut dyn PageDbHeadMaps,
     ) -> Result<Journal, StageError> {
-        self.capture_filetrees_uncommitted_inner(plan, roots, mint_object_id, dedup, holds)
+        self.capture_filetrees_uncommitted_inner(
+            plan,
+            roots,
+            mint_object_id,
+            dedup,
+            holds,
+            head_maps,
+        )
     }
 
     fn capture_filetrees_uncommitted_inner(
@@ -580,6 +669,7 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
         holds: CaptureHoldContext<'_>,
+        head_maps: &mut dyn PageDbHeadMaps,
     ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
         fs::create_dir_all(&self.dir)?;
@@ -640,8 +730,15 @@ impl Staging<'_> {
             } else {
                 None
             };
-            let walked =
-                self.capture_one_entry(entry, roots, mint_object_id, dedup, &gear, &mut journal);
+            let walked = self.capture_one_entry(
+                entry,
+                roots,
+                mint_object_id,
+                dedup,
+                &gear,
+                &mut journal,
+                head_maps,
+            );
             if let Some(hold_id) = held {
                 hold.release(&plan.module_id, &hold_id);
             }
@@ -653,6 +750,7 @@ impl Staging<'_> {
     /// Walk, chunk and seal ONE planned entry into `journal`. Split out so the
     /// hold/release bracket around it has exactly one body to wrap.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "capture-db"), allow(unused_variables))]
     fn capture_one_entry(
         &self,
         entry: &crate::catalog::PlannedEntry,
@@ -661,6 +759,7 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
         gear: &Gear,
         journal: &mut Journal,
+        head_maps: &mut dyn PageDbHeadMaps,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -733,8 +832,21 @@ impl Staging<'_> {
                 #[cfg(feature = "capture-db")]
                 CaptureMechanism::PageDb => {
                     let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
+                    // Patch against the PUBLISHED head's map. Without it every
+                    // capture is a Base that re-uploads the whole database.
+                    let head = head_maps.head_map(&entry.entry_id).map_err(|error| {
+                        StageError::HeadPageMapUnavailable {
+                            entry_id: entry.entry_id.clone(),
+                            error,
+                        }
+                    })?;
                     let capture = self
-                        .capture_page_db(&entry.entry_id, &db_path, mint_object_id, None)
+                        .capture_page_db(
+                            &entry.entry_id,
+                            &db_path,
+                            mint_object_id,
+                            head.as_ref().map(|(map, _)| map),
+                        )
                         .map_err(|e| {
                             StageError::Io(std::io::Error::other(format!(
                                 "{}: page-db capture: {e:?}",
@@ -742,9 +854,9 @@ impl Staging<'_> {
                             )))
                         })?;
                     journal.capture_cost.merge(capture.capture_cost);
-                    journal
-                        .page_db
-                        .insert(entry.entry_id.clone(), capture.status);
+                    let mut status = capture.status;
+                    status.head_map_source = head.as_ref().map(|(_, source)| *source);
+                    journal.page_db.insert(entry.entry_id.clone(), status);
                     journal
                         .entries
                         .insert(entry.entry_id.clone(), capture.items);
@@ -3185,6 +3297,7 @@ mod capture_hold_tests {
                 hold: &mut hold,
                 capture_id: "cap-1",
             },
+            &mut NoPublishedHead,
         );
         let log = log.lock().unwrap().clone();
         (result, log)
@@ -3258,6 +3371,7 @@ mod capture_hold_tests {
                 hold: &mut hold,
                 capture_id: "cap-2",
             },
+            &mut NoPublishedHead,
         );
         result.expect_err("a vanished root fails the walk");
         let log = log.lock().unwrap().clone();
