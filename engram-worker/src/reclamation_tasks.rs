@@ -1058,7 +1058,10 @@ pub fn delete_execute_confirm<S: AccountRows>(
     {
         return Ok(false);
     }
-    let effects = confirmed_delete_effects(rows, &object, now)?;
+    let mut effects = confirmed_delete_effects(&*rows, &object, now)?;
+    // A confirmed delete may be the last thing a retired generation's
+    // deletion was waiting for (§4.2).
+    effects.extend(arm_effect(&*rows, TaskKind::GenerationGc, now)?);
     rows.apply(&effects)?;
     Ok(true)
 }

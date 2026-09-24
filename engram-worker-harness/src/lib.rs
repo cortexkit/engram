@@ -854,6 +854,69 @@ impl WorkerHarness {
         result.and(restart)
     }
 
+    /// Advance one account's server clock by `by_ms` as the reclamation
+    /// scheduler sees it: every stored time the scheduler compares with "now"
+    /// moves `by_ms` into the past, together, while the runtime is stopped.
+    /// Relative order is unchanged, so this is exactly the rows a real clock
+    /// `by_ms` later would read. The runtime cannot fake `Date.now()`, and the
+    /// grace window is three weeks.
+    pub fn age_account_clock(&mut self, account_id: [u8; 16], by_ms: u64) -> Result<(), String> {
+        let by = i64::try_from(by_ms).map_err(|_| "clock shift overflows i64".to_string())?;
+        self.with_restore_pin_sql(account_id, |connection| {
+            for statement in [
+                "UPDATE v2_objects SET unreferenced_since=unreferenced_since-?1 WHERE unreferenced_since IS NOT NULL",
+                "UPDATE v2_objects SET claim_expiry=claim_expiry-?1 WHERE claim_expiry IS NOT NULL",
+                "UPDATE v2_generation_entries SET state_at=state_at-?1 WHERE state_at IS NOT NULL",
+                "UPDATE v2_generations SET published_at=published_at-?1",
+                "UPDATE v2_tasks SET deadline=deadline-?1",
+                "UPDATE v2_reservations SET created_at=created_at-?1, expires_at=expires_at-?1",
+                "UPDATE v2_pins SET created_at=created_at-?1, expires_at=expires_at-?1",
+                "UPDATE v2_deletes SET scheduled_at=scheduled_at-?1",
+            ] {
+                connection
+                    .execute(statement, params![by])
+                    .map_err(|error| format!("age account clock: {statement}: {error}"))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Read rows of one account's Durable Object with the runtime stopped.
+    /// Every column comes back as text (blobs as lowercase hex), which keeps
+    /// assertions independent of SQLite column types.
+    pub fn account_rows(
+        &mut self,
+        account_id: [u8; 16],
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            let mut statement = connection
+                .prepare(sql)
+                .map_err(|error| format!("prepare {sql}: {error}"))?;
+            let width = statement.column_count();
+            let mut rows = statement
+                .query([])
+                .map_err(|error| format!("query {sql}: {error}"))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                let mut values = Vec::with_capacity(width);
+                for index in 0..width {
+                    use rusqlite::types::ValueRef;
+                    let value = row.get_ref(index).map_err(|error| error.to_string())?;
+                    values.push(match value {
+                        ValueRef::Null => None,
+                        ValueRef::Integer(value) => Some(value.to_string()),
+                        ValueRef::Real(value) => Some(value.to_string()),
+                        ValueRef::Text(value) => Some(String::from_utf8_lossy(value).into_owned()),
+                        ValueRef::Blob(value) => Some(hex(value)),
+                    });
+                }
+                out.push(values);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn spawn_worker(&mut self) -> Result<(), String> {
         if self.worker.is_some() {
             return Err("Wrangler process is already running".into());
