@@ -274,11 +274,8 @@ fn publish(
     )
     .unwrap();
     let mut after = None;
-    loop {
-        match materialize_publication_page(rows, pub_id, after, now).unwrap() {
-            Some(next) => after = Some(next),
-            None => break,
-        }
+    while let Some(next) = materialize_publication_page(rows, pub_id, after, now).unwrap() {
+        after = Some(next);
     }
     manifest
 }
