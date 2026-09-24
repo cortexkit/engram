@@ -1,15 +1,14 @@
 # Codebase Structure
 
-A Cargo workspace of five crates. See `ARCHITECTURE.md` for what each piece
-does and how the pieces connect.
+A Cargo workspace of five crates. `ARCHITECTURE.md` explains how they connect.
 
 ```
 engram/
 ├── engram-core/            pure logic, no I/O (built without `client` for wasm)
 │   ├── src/                envelope, control chain, signed requests, capture, restore
 │   ├── src/cloud/          row model (AccountRows/MemRows), reclamation, sync, session
-│   ├── tests/              cross-module suites, golden vectors (tests/vectors, fixtures)
-│   └── examples/           read-only probes and diagnostics
+│   ├── tests/              cross-module suites, golden vectors
+│   └── examples/           probes and diagnostics
 ├── engram-store/src/lib.rs local SQLite store: MIGRATIONS + EngramStore
 ├── engram-module/          ck-engram daemon
 │   ├── src/main.rs         subc handshake, management ops, scheduling
@@ -31,8 +30,8 @@ engram/
 `.cargo/config.toml` enables SQLite's `sqlite_dbpage` for PageDb capture and
 defines the gates: `cargo gate` (tests with `--locked`), `cargo lint`
 (workspace clippy over all targets) and `cargo wasm` (worker clippy on
-`wasm32-unknown-unknown`). Run all three before a merge. A core change can
-pass on the host and fail only on the wasm target.
+`wasm32-unknown-unknown`). Run all three before a merge: a core change can
+fail only on wasm.
 
 ## Where to add new code
 

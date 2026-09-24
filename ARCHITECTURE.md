@@ -11,48 +11,42 @@ accounting as SQL rows.
 
 ## Crates
 
-**engram-core**: pure logic, no I/O. Envelope and key derivation
-(`envelope.rs`), the signed control chain and roster fold (`control.rs`),
-signed requests (`signed_req.rs`), account ceremonies, the recovery wrapper and
-second-device enrollment codec, capture/staging (`staging.rs`, `capture_db.rs`,
-`chunker.rs`, `dedup.rs`), restore (`restore.rs`), the publish wire types
-(`client_ops.rs`), worker-token and JWT handling, and `cloud/`: the
-`AccountRows` trait with its in-memory `MemRows` (`cloud/rows.rs`),
-reclamation and reconstruction decisions, sync, session lease/token logic.
-The client-only modules are behind the `client` feature, and database capture
-is behind `capture-db`. The Worker builds core without them.
+**engram-core**: pure logic, no I/O. It holds the envelope and key
+derivation, the control chain and roster fold, signed requests, account
+ceremonies, the recovery wrapper and enrollment codec, capture and staging,
+the restore engine, and the publish wire types. Under `cloud/` it holds the
+`AccountRows` row model with an in-memory `MemRows`, the reclamation and
+reconstruction decisions, sync, and session lease/token logic. Client-only
+modules sit behind the `client` feature and database capture behind
+`capture-db`; the Worker builds core without either.
 
-**engram-store**: the module's local SQLite store (single file,
-`src/lib.rs`): the `MIGRATIONS` array and `EngramStore`. It holds generations,
-the staging journal, publication reservations, claim batches and receipts, the
-restore journal, and session writer state. It uses `cortexkit-store` for the
-lease and the migration mechanics.
+**engram-store**: the module's local SQLite store (`MIGRATIONS` plus
+`EngramStore` in one file). It holds generations, the staging journal,
+publication reservations with their claim batches and receipts, and the
+restore journal. Lease and migration mechanics come from `cortexkit-store`.
 
-**engram-module**: the daemon binary. It connects to subc, registers a
-management surface (`backup.*`, `restore.*`, `engram.*`, `session.*` ops in
-`main.rs`), discovers catalogs, schedules capture, and drives the cloud HTTP
-client (`cloud.rs`). It also runs the session writer and lease driver
-(`session/`), cross-module unit restore (`restore_unit.rs`) and the keystore.
+**engram-module**: the daemon. It speaks subc and registers the management
+surface (`backup.*`, `restore.*`, `engram.*`, `session.*`). It discovers
+catalogs, schedules capture, drives the cloud client, and runs the session
+writer, unit restore and the keystore.
 
-**engram-worker**: the cloud plane (wasm). The edge (`lib.rs`) authenticates,
-classifies routes, and handles object PUT/GET (`objects.rs`) and wrapper PUT/GET
-itself. It forwards everything else to the account Durable Object
-(`account_do.rs`), which dispatches by route family (`routes_v2.rs` and the
-`*_routes.rs` files) over `SqlRows` (`rows_sql.rs`). The session Durable Object
-(`session_do.rs`, `session_sql_state.rs`) owns session leases, token heads and
-the settlement outbox.
+**engram-worker**: the cloud plane (wasm). The edge authenticates, classifies
+routes, and serves object and wrapper PUT/GET itself. Everything else goes to
+the account Durable Object, which dispatches by route family over `SqlRows`.
+The session Durable Object owns session leases, token heads and the
+settlement outbox.
 
-**engram-worker-harness**: runs the real Worker under local `wrangler`
-(Miniflare) for `engram-worker/tests/real_worker_e2e.rs`. It never addresses a
-deployed Worker.
+**engram-worker-harness**: runs the real Worker under local `wrangler` for
+`real_worker_e2e.rs`. It never addresses a deployed Worker.
 
 ## Rules that bite
 
 - **Every Durable Object read is a narrow SQL read.** State is accessed through
   `AccountRows` methods that are keyed or paged (cursor plus a cap of about 256).
   Variable key sets are chunked at 90 bind parameters (`SQL_BIND_PARAM_CAP`).
-  Nothing loads the whole account. Work that can exceed one page is a resumable
-  task row driven by the account alarm, not a larger transaction.
+  Nothing loads the whole account. Work that can exceed one page is split into
+  pages whose progress lives in a staged or task row, not in a larger
+  transaction.
 - **One row or register per fact.** There are rows for each object, pending
   binding, reservation, reservation hold, generation, generation entry, support
   edge, head, pin, journal record and nonce. The account-wide scalars
@@ -65,8 +59,8 @@ deployed Worker.
   The local `DedupMap` maps a plaintext digest to an id that is already published.
 - **Edge ceilings.** An object PUT buffers at most `EDGE_OBJECT_WIRE_LIMIT`: the
   4 MiB `MAX_CHUNK`, plus a 1 MiB guard bucket, plus the 43-byte header. Page-map
-  objects are emitted at about 1.25 MiB of ciphertext. Publish and other signed
-  bodies are capped at 16 MiB + 64 bytes (`MAX_PUT_BYTES`), sync at 64 KiB, and
+  objects are emitted at about 1.25 MiB of ciphertext. `/publish` bodies
+  are capped at 16 MiB + 64 bytes (`MAX_PUT_BYTES`), sync at 64 KiB, and
   device-auth at 4 KiB. Declared lengths are checked before buffering, and an
   object PUT without `Content-Length` is refused with 411.
 - **Capability is the route.** Account JWTs (human, CortexKit identity) are
@@ -112,8 +106,9 @@ carries the expected control head. A mismatch refuses with
    quota and inserts a reservation row. The reply is a signed reservation
    token.
 2. `ClaimBatch` (≤256 claims of `(id, type, wire_len, wire_b3)`) classifies
-   each claim. **Reuse** means the id is already Live with the same binding. An
-   **Upload** gets a pending row plus a hold row. The reply is a claim receipt
+   each claim. **Reuse** means the id is already Live with the same binding.
+   A Reuse claim gets only a hold row. An **Upload** gets a pending row and a
+   hold row. The reply is a claim receipt
    signed with `RECEIPT_KEY`. The module persists batches and receipts in
    engram-store, so a retry reuses them rather than minting new ids.
 3. `PUT /o/:id` for the Upload set only. Session tails use the same route
@@ -187,29 +182,28 @@ materialization and reservation sweeps.
 
 ## Code map
 
+Paths are relative to each crate's `src/` (core, module, worker).
+
 | Area | Owner |
 |---|---|
-| Object envelope, key derivation, type caps, edge limit | `engram-core/src/envelope.rs` |
-| Control chain, roster fold | `engram-core/src/control.rs` |
-| Signed requests, operation bytes | `engram-core/src/signed_req.rs` |
-| Genesis, recovery wrapper, enrollment | `engram-core/src/{account,wrapper,enrollment}.rs` |
-| Catalog and capture mechanisms | `engram-core/src/catalog.rs`, `staging.rs`, `capture_db.rs` |
-| Dedup map, chunker | `engram-core/src/{dedup,chunker}.rs` |
-| Restore engine | `engram-core/src/restore.rs` |
-| Publish wire types, receipts | `engram-core/src/client_ops.rs` |
-| Row model, `AccountRows`, `MemRows`, effects | `engram-core/src/cloud/rows.rs` |
-| Reclamation, reconstruction | `engram-core/src/cloud/{reclamation,reconstruction}.rs` |
-| Sync, device-auth helpers, worker tokens | `engram-core/src/cloud/{sync,gateway}.rs`, `worker_token.rs`, `jwt.rs` |
-| Session lease and tokens | `engram-core/src/cloud/{session_lease,session_gateway,token}.rs` |
-| Local store and migrations | `engram-store/src/lib.rs` |
-| Daemon, management ops, capture scheduling | `engram-module/src/main.rs`, `fleet.rs`, `config.rs` |
-| Cloud HTTP client, publish driver | `engram-module/src/cloud.rs` |
-| Session writer, lease driver | `engram-module/src/session/` |
-| Edge routing, credential tables, size caps | `engram-worker/src/lib.rs`, `auth.rs` |
-| Object PUT/GET | `engram-worker/src/objects.rs` |
-| Account DO, alarm, route dispatch | `engram-worker/src/account_do.rs`, `routes_v2.rs`, `*_routes.rs` |
-| SQL rows, publish processing, sweeps | `engram-worker/src/rows_sql.rs` |
-| Session DO | `engram-worker/src/session_do.rs`, `session_sql_state.rs` |
+| Envelope, key derivation, type caps, edge limit | core `envelope.rs` |
+| Control chain and roster; signed requests | core `control.rs`, `signed_req.rs` |
+| Genesis, recovery wrapper, enrollment | core `account.rs`, `wrapper.rs`, `enrollment.rs` |
+| Capture mechanisms, chunking, dedup | core `catalog.rs`, `staging.rs`, `capture_db.rs`, `chunker.rs`, `dedup.rs` |
+| Restore engine | core `restore.rs` |
+| Publish wire types, receipts | core `client_ops.rs` |
+| Row model, effects, `MemRows` | core `cloud/rows.rs` |
+| Reclamation, reconstruction | core `cloud/reclamation.rs`, `cloud/reconstruction.rs` |
+| Sync, device auth, worker tokens | core `cloud/sync.rs`, `cloud/gateway.rs`, `worker_token.rs`, `jwt.rs` |
+| Session lease and tokens | core `cloud/session_lease.rs`, `session_gateway.rs`, `token.rs` |
+| Local store, migrations | `engram-store/src/lib.rs` |
+| Daemon, management ops, catalogs | module `main.rs`, `fleet.rs`, `config.rs` |
+| Cloud client, publish driver; session writer | module `cloud.rs`; `session/` |
+| Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |
+| Object PUT/GET | worker `objects.rs` |
+| Account DO, alarm, routes | worker `account_do.rs`, `routes_v2.rs`, `*_routes.rs` |
+| SQL rows, publish, sweeps | worker `rows_sql.rs` |
+| Session DO | worker `session_do.rs`, `session_sql_state.rs` |
 
 ## Deeper documents
 
