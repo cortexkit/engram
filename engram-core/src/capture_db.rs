@@ -285,10 +285,33 @@ impl PageMap {
         Ok(encoded)
     }
 
+    /// True when `bytes` begins with a header length that fits the object and
+    /// is followed by a JSON header, i.e. the version-2/3 binary layout.
+    fn has_binary_framing(bytes: &[u8]) -> bool {
+        let Some(len) = bytes.get(..PAGE_MAP_HEADER_LEN_BYTES) else {
+            return false;
+        };
+        let header_len = u32::from_le_bytes(len.try_into().expect("length width is fixed"));
+        (header_len as usize)
+            .checked_add(PAGE_MAP_HEADER_LEN_BYTES)
+            .is_some_and(|end| end <= bytes.len())
+            && bytes.get(PAGE_MAP_HEADER_LEN_BYTES) == Some(&b'{')
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, PageMapError> {
         // Version 1 was all JSON. It was never published, but recognize its
         // header so an old map is refused by version rather than mis-parsed.
-        if bytes.first() == Some(&b'{') {
+        //
+        // A leading `{` alone does not identify it: the binary format starts
+        // with the header length as a little-endian u32, and any header whose
+        // length is 123 mod 256 starts with 0x7B, which is `{`. Header lengths
+        // vary with the digests of the objects a header names, so about one
+        // map object in 256 hit this and was refused as corrupt. The binary
+        // framing is checked first: its JSON header begins right after the
+        // four length bytes and ends inside the object. A version-1 object
+        // cannot pass that check, because its first four bytes (`{"he`) read
+        // as a length of about 1.7 GB.
+        if bytes.first() == Some(&b'{') && !Self::has_binary_framing(bytes) {
             #[derive(serde::Deserialize)]
             struct LegacyMapVersion {
                 header: LegacyHeaderVersion,
@@ -2521,8 +2544,8 @@ mod tests {
         split.entries.extend(files.entries);
         split.closure.extend(files.closure);
         let declaration = crate::publish::publication_declaration(&split, &[0; 32]).unwrap();
-        let head =
-            materialize_page_map(&capture.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        let head = materialize_page_map(&capture.map_tip, &|obj| fetch_staged_map(&st, obj))
+            .unwrap_or_else(|error| panic!("materialize the staged head map: {error}"));
         assert!(head.map_objects.len() > 2);
         assert!(head
             .map_objects

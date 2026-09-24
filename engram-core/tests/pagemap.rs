@@ -241,6 +241,42 @@ fn fixed_width_page_map_rows_have_expected_encoded_size() {
     );
 }
 
+/// A binary map object whose header length is 123 mod 256 starts with the
+/// byte `{`, which is also the first byte of the all-JSON version-1 format.
+/// Such an object must still decode as the binary map it is. Header lengths
+/// depend on the digests the header names, so in real captures roughly one
+/// map object in 256 has such a length; here the entry id is padded through
+/// every length so both affected lengths in the range are exercised.
+#[test]
+fn a_binary_map_whose_first_byte_is_an_open_brace_decodes() {
+    let mut seen = 0;
+    for pad in 0..512usize {
+        let map = PageMap {
+            header: PageMapHeader {
+                format_version: PAGE_MAP_FORMAT_VERSION,
+                kind: PageMapKind::Base,
+                entry_id: format!("entry-{}", "x".repeat(pad)),
+                page_bytes: 4096,
+                page_count: 0,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+                slabs: Vec::new(),
+            },
+            rows: Vec::new(),
+        };
+        let encoded = map.encode().unwrap();
+        if encoded[0] != b'{' {
+            continue;
+        }
+        seen += 1;
+        let decoded = PageMap::decode(&encoded)
+            .unwrap_or_else(|error| panic!("entry id padded by {pad}: {error}"));
+        assert_eq!(decoded, map);
+    }
+    assert_eq!(seen, 2, "two header lengths in 512 start with `{{`");
+}
+
 #[test]
 fn unknown_page_map_format_version_is_refused_by_name() {
     let legacy = br#"{"header":{"format_version":1}}"#;
