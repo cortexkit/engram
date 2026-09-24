@@ -140,6 +140,21 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         production_sized_declaration_is_stored_and_validates_head_pages,
         &["publish"],
     ),
+    (
+        "retention_scheduler_retires_generations_and_deletes_unshared_objects",
+        retention_scheduler_retires_generations_and_deletes_unshared_objects,
+        &["publish", "lifecycle", "state", "object"],
+    ),
+    (
+        "abandoned_publication_uploads_are_deleted_and_not_charged",
+        abandoned_publication_uploads_are_deleted_and_not_charged,
+        &["publish", "object", "state"],
+    ),
+    (
+        "pinned_generation_and_last_entry_copy_survive_retention",
+        pinned_generation_and_last_entry_copy_survive_retention,
+        &["publish", "restore", "lifecycle", "object"],
+    ),
 ];
 
 enum SuiteFixture {
@@ -2352,6 +2367,27 @@ fn reclamation_write_is_observed_by_delete_claim(
             .client
             .post_v2(account.id, "reclamation", &demote, V2Credential::AccountJwt)?;
     assert_status(denied.status, 403, "account JWT reclamation denial")?;
+    let claim = serde_json::json!({
+        "operation": "delete_claim",
+        "object_id": object_id,
+        "now_ms": now.saturating_add(400_000),
+    });
+    let claim_code = |response: &real_worker::HttpResponse| {
+        response
+            .json()
+            .ok()
+            .and_then(|body| body["code"].as_str().map(str::to_owned))
+    };
+    let before =
+        account
+            .client
+            .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
+    assert_status(before.status, 409, "delete claim before demotion")?;
+    assert_equal(
+        claim_code(&before),
+        Some("object_not_delete_candidate".to_owned()),
+        "a referenced object is not a delete candidate",
+    )?;
     let demoted = account.client.post_v2(
         account.id,
         "reclamation",
@@ -2359,17 +2395,20 @@ fn reclamation_write_is_observed_by_delete_claim(
         V2Credential::WorkerToken,
     )?;
     assert_status(demoted.status, 200, "entry demotion")?;
-    let claimed = account.client.post_v2(
-        account.id,
-        "reclamation",
-        &serde_json::json!({
-            "operation": "delete_claim",
-            "object_id": object_id,
-            "now_ms": now.saturating_add(400_000),
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_status(claimed.status, 200, "delete claim observes demotion")
+    // The claim observes the demotion: refcount is now zero, so the refusal
+    // moves on to the next rule. The entry is Quarantined, which is still in
+    // the protective set (CLOUD_PLANE_V2_RECLAMATION.md §7.3), so the claim is
+    // refused for that reason until the scheduler retires the entry.
+    let after =
+        account
+            .client
+            .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
+    assert_status(after.status, 409, "delete claim after demotion")?;
+    assert_equal(
+        claim_code(&after),
+        Some("object_protectively_referenced".to_owned()),
+        "delete claim observes the demotion and the quarantine",
+    )
 }
 
 fn populate_v2_entries(account: &mut V2Account, total: usize) -> Result<(), String> {
@@ -2914,6 +2953,571 @@ fn reserve_abandon_alarm_refunds_without_head_cas(
                 "abandoned reservation remains charged (backfill={backfill})"
             ));
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reclamation scheduler trials (CLOUD_PLANE_V2_RECLAMATION.md §7.3-7.4).
+//
+// The account Durable Object's alarm must take a generation that falls outside
+// the retention registers, and an abandoned upload, all the way to "R2 object
+// gone, row Deleted" with no client involved. The grace window is 21 days of
+// server clock, which the runtime cannot fake, so the trials advance the
+// account's stored clock with `age_account_clock` and then let the real alarm
+// run.
+
+/// Three weeks of grace plus a day, so every grace window opened before the
+/// shift has closed after it.
+const PAST_GRACE_MS: u64 = 22 * 24 * 60 * 60 * 1000;
+
+struct GenObject {
+    id: [u8; 16],
+    wire: Vec<u8>,
+}
+
+fn gen_object(account: [u8; 16], marker: u8, index: u8) -> GenObject {
+    let mut id = [marker; 16];
+    id[1] = index;
+    id[15] = 0xc0;
+    GenObject {
+        id,
+        wire: object_wire(account, id, marker ^ index, ObjectType::Chunk),
+    }
+}
+
+type RosterEntry<'a> = ([u8; 16], PublicationDisposition, Vec<&'a GenObject>);
+
+impl V2Account {
+    /// Publish and commit one generation whose roster is `entries`. A chunk
+    /// the account already holds Live is claimed as a reuse and not uploaded
+    /// again, exactly as the module does for unchanged content.
+    fn publish_roster_generation(
+        &mut self,
+        rank: u64,
+        expected_manifest_id: Option<[u8; 16]>,
+        marker: u8,
+        entries: &[RosterEntry<'_>],
+    ) -> Result<GenObject, String> {
+        let mut pub_id = [marker; 16];
+        pub_id[1] = 0xbb;
+        let mut manifest_id = [marker; 16];
+        manifest_id[1] = 0xaa;
+        let manifest = GenObject {
+            id: manifest_id,
+            wire: object_wire(self.id, manifest_id, marker, ObjectType::Manifest),
+        };
+        let mut closure: Vec<&GenObject> = Vec::new();
+        for (_, _, objects) in entries {
+            for object in objects {
+                if !closure.iter().any(|known| known.id == object.id) {
+                    closure.push(object);
+                }
+            }
+        }
+        let mut claims = vec![claim_for(manifest.id, ObjectType::Manifest, &manifest.wire)];
+        claims.extend(
+            closure
+                .iter()
+                .map(|object| claim_for(object.id, ObjectType::Chunk, &object.wire)),
+        );
+        let reserve = self.publish(&PublishRequest::Reserve {
+            pub_id,
+            bytes: claims.iter().map(|claim| claim.wire_len).sum(),
+            expires_at: now_ms().saturating_add(600_000),
+        })?;
+        assert_status(reserve.status, 200, "roster generation reserve")?;
+        let claimed = self.publish(&PublishRequest::ClaimBatch {
+            batch_seq: 0,
+            pub_id,
+            claims: claims.clone(),
+        })?;
+        assert_status(claimed.status, 200, "roster generation claim")?;
+        let (classifications, receipt) =
+            match serde_json::from_slice::<PublishRouteReply>(&claimed.body)
+                .map_err(|error| format!("decode roster claim reply: {error}"))?
+            {
+                PublishRouteReply::Claimed {
+                    classifications,
+                    claim_receipt,
+                } => (classifications, claim_receipt),
+                other => return Err(format!("unexpected roster claim reply: {other:?}")),
+            };
+        let mut wires: Vec<(&[u8; 16], &[u8])> = vec![(&manifest.id, &manifest.wire)];
+        wires.extend(
+            closure
+                .iter()
+                .map(|object| (&object.id, object.wire.as_slice())),
+        );
+        for classification in classifications.iter().filter(|item| item.upload) {
+            let (id, wire) = wires
+                .iter()
+                .find(|(id, _)| **id == classification.object_id)
+                .ok_or("claim reply named an object that was not claimed")?;
+            let stored =
+                self.client
+                    .put_object(&real_worker::hex(*id), wire, Some((&receipt, &claims)))?;
+            assert_status(stored.status, 200, "roster generation PUT")?;
+        }
+        let declaration = PublicationDeclaration {
+            entries: entries
+                .iter()
+                .map(|(entry, disposition, objects)| PublicationEntry {
+                    entry_pseudonym: *entry,
+                    disposition: disposition.clone(),
+                    object_count: objects.len() as u64,
+                })
+                .collect(),
+            closure: closure
+                .iter()
+                .map(|object| claim_for(object.id, ObjectType::Chunk, &object.wire))
+                .collect(),
+            support: entries
+                .iter()
+                .flat_map(|(entry, _, objects)| {
+                    objects.iter().map(move |object| PublicationSupport {
+                        entry_pseudonym: *entry,
+                        object_id: object.id,
+                    })
+                })
+                .collect(),
+        };
+        let head_hash = [marker.wrapping_add(0x40); 32];
+        let begun = self.publish(&PublishRequest::HeadCasBegin {
+            declaration: declaration.clone(),
+            pub_id,
+            device: self.pseudonym,
+            rank,
+            manifest_id,
+            expected_manifest_id,
+            head_hash,
+        })?;
+        assert_status(begun.status, 200, "roster generation begin")?;
+        let mut cursor = 0u64;
+        while cursor < declaration.len() as u64 {
+            let records = declaration.page(cursor).map_err(str::to_owned)?;
+            let page_len = records.len() as u64;
+            let paged = self.publish(&PublishRequest::HeadCasPage {
+                pub_id,
+                cursor,
+                records,
+            })?;
+            assert_status(paged.status, 200, "roster generation page")?;
+            cursor = cursor.saturating_add(page_len);
+        }
+        let committed = self.publish(&PublishRequest::HeadCasCommit {
+            pub_id,
+            device: self.pseudonym,
+            rank,
+            manifest_id,
+            head_hash,
+        })?;
+        assert_status(committed.status, 200, "roster generation commit")?;
+        Ok(manifest)
+    }
+
+    fn set_retention(&mut self, keep_generations: u64) -> Result<(), String> {
+        let set = self.client.post_v2(
+            self.id,
+            "lifecycle",
+            &serde_json::json!({
+                "operation": "retention_policy_set",
+                "keep_generations": keep_generations,
+                "keep_days": null,
+            }),
+            V2Credential::AccountJwt,
+        )?;
+        assert_status(
+            set.status,
+            200,
+            "retention policy set under the account JWT",
+        )
+    }
+
+    fn used_bytes(&self) -> Result<u64, String> {
+        self.client.state(self.id)?.json()?["used_bytes"]
+            .as_u64()
+            .ok_or_else(|| "state carries no used_bytes".to_string())
+    }
+
+    /// `Some(bytes)` when R2 still holds the object, `None` when it is gone.
+    fn r2_object(&self, id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+        let response = self.client.get_object(&real_worker::hex(id))?;
+        match response.status {
+            200 => Ok(Some(response.body)),
+            404 => Ok(None),
+            other => Err(format!("object GET returned HTTP {other}")),
+        }
+    }
+}
+
+/// Poll the account until `done` holds, sending a request each time so the
+/// Durable Object re-arms its alarm after a restart. The alarm itself does the
+/// work; the requests only observe it.
+fn wait_for(
+    account: &V2Account,
+    label: &str,
+    mut done: impl FnMut(&V2Account) -> Result<bool, String>,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while std::time::Instant::now() < deadline {
+        if done(account)? {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let state = account.client.state(account.id)?.text();
+    Err(format!("timed out waiting for {label}; state: {state}"))
+}
+
+/// The demotion walk the retention policy armed has finished: its task is
+/// parked a period ahead with no cursor.
+fn demotion_walk_finished(account: &V2Account) -> Result<bool, String> {
+    let state = account.client.state(account.id)?.json()?;
+    let task = &state["reclamation_tasks"]["Demotion"];
+    Ok(task["cursor"].is_null()
+        && task["deadline"]
+            .as_u64()
+            .is_some_and(|deadline| deadline > now_ms().saturating_add(60 * 60 * 1000)))
+}
+
+fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x81, 10_000_000)?;
+    let entry = [0x81; 16];
+    let shared = gen_object(account.id, 0x81, 1);
+    let only_first = gen_object(account.id, 0x81, 2);
+    let only_second = gen_object(account.id, 0x81, 3);
+    let only_third = gen_object(account.id, 0x81, 4);
+    let captured = PublicationDisposition::Captured;
+    let first = account.publish_roster_generation(
+        1,
+        None,
+        0x91,
+        &[(entry, captured.clone(), vec![&shared, &only_first])],
+    )?;
+    let second = account.publish_roster_generation(
+        2,
+        Some(first.id),
+        0x92,
+        &[(entry, captured.clone(), vec![&shared, &only_second])],
+    )?;
+    let third = account.publish_roster_generation(
+        3,
+        Some(second.id),
+        0x93,
+        &[(entry, captured, vec![&shared, &only_third])],
+    )?;
+    let before = account.used_bytes()?;
+    let reclaimed = [&only_first, &only_second, &first, &second]
+        .iter()
+        .map(|object| object.wire.len() as u64)
+        .sum::<u64>();
+
+    account.set_retention(1)?;
+    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
+    // Demotion only quarantines: nothing may be deleted inside the grace window.
+    for object in [&only_first, &only_second, &first, &second] {
+        if account.r2_object(&object.id)?.is_none() {
+            return Err("an object was deleted inside the grace window".into());
+        }
+    }
+    assert_equal(account.used_bytes()?, before, "used_bytes during grace")?;
+
+    // Past grace: entries retire, their unshared chunks are claimed and deleted,
+    // then the two generations are deleted and hand their manifests over.
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    wait_for(&account, "the retired chunks to leave R2", |account| {
+        Ok(account.r2_object(&only_first.id)?.is_none()
+            && account.r2_object(&only_second.id)?.is_none())
+    })?;
+    wait_for(
+        &account,
+        "the retired generations to be deleted",
+        |account| {
+            let state = account.client.state(account.id)?.json()?;
+            // Two confirmed chunk deletes, and exactly the two manifests pending.
+            Ok(
+                state["object_states"]["Deleted"]["objects"].as_u64() == Some(2)
+                    && state["object_states"]["DeletePending"]["objects"].as_u64() == Some(2),
+            )
+        },
+    )?;
+    // The manifests are unreferenced from generation deletion on: one more
+    // grace window and they go too.
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    wait_for(&account, "the retired manifests to leave R2", |account| {
+        Ok(account.r2_object(&first.id)?.is_none() && account.r2_object(&second.id)?.is_none())
+    })?;
+    wait_for(
+        &account,
+        "the manifest deletes to be confirmed",
+        |account| {
+            let state = account.client.state(account.id)?.json()?;
+            Ok(state["object_states"]["Deleted"]["objects"].as_u64() == Some(4))
+        },
+    )?;
+
+    assert_equal(
+        account.used_bytes()?,
+        before - reclaimed,
+        "used_bytes drops by exactly the deleted bytes",
+    )?;
+    // The newest generation reads back byte-identical, shared chunk included.
+    for object in [&shared, &only_third, &third] {
+        assert_equal(
+            account.r2_object(&object.id)?,
+            Some(object.wire.clone()),
+            "newest generation object bytes",
+        )?;
+    }
+    // One read of the rows (each read stops and restarts the runtime).
+    let rows = harness.account_rows(
+        account.id,
+        "SELECT (SELECT group_concat(lower(hex(object_id)) || ':' || state) FROM v2_objects), \
+                (SELECT group_concat(rank) FROM v2_generations), \
+                (SELECT COUNT(*) FROM v2_support WHERE rank<3) + (SELECT COUNT(*) FROM v2_entry_support WHERE rank<3) \
+                  + (SELECT COUNT(*) FROM v2_generation_entries WHERE rank<3) + (SELECT COUNT(*) FROM v2_deletes), \
+                (SELECT COUNT(*) FROM v2_retired)",
+    )?;
+    let row = rows.first().ok_or("row summary query returned nothing")?;
+    let column = |index: usize| row.get(index).cloned().flatten().unwrap_or_default();
+    let states = column(0)
+        .split(',')
+        .filter_map(|pair| pair.split_once(':'))
+        .map(|(id, state)| (id.to_owned(), state.to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    for (object, expected) in [
+        (&only_first, "4"),
+        (&only_second, "4"),
+        (&first, "4"),
+        (&second, "4"),
+        (&shared, "1"),
+        (&only_third, "1"),
+        (&third, "1"),
+    ] {
+        assert_equal(
+            states
+                .get(&real_worker::hex(&object.id))
+                .map(String::as_str),
+            Some(expected),
+            "object row state (1 Live, 4 Deleted)",
+        )?;
+    }
+    assert_equal(
+        column(1),
+        "3".to_string(),
+        "only the newest generation row remains",
+    )?;
+    assert_equal(
+        column(2),
+        "0".to_string(),
+        "support, membership, entry and delete-claim rows of the old generations",
+    )?;
+    assert_equal(
+        column(3),
+        "4".to_string(),
+        "retired-id evidence for every deleted object",
+    )
+}
+
+fn abandoned_publication_uploads_are_deleted_and_not_charged(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x82, 1_000_000)?;
+    let upload = gen_object(account.id, 0x82, 1);
+    let claims = vec![claim_for(upload.id, ObjectType::Chunk, &upload.wire)];
+    // The edge refuses a PUT that could still be writing when the claim
+    // expires (edge upload window, 180 s), so the reservation outlives it.
+    let receipt =
+        account.reserve_and_claim([0x82; 16], now_ms().saturating_add(600_000), claims.clone())?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&upload.id),
+        &upload.wire,
+        Some((&receipt, &claims)),
+    )?;
+    assert_status(stored.status, 200, "abandoned upload PUT")?;
+    assert_equal(
+        account.used_bytes()?,
+        upload.wire.len() as u64,
+        "reservation charge",
+    )?;
+    // Let the reservation lapse unfinished; the existing reservation sweep
+    // refunds the abandoned upload at expiry.
+    harness.age_account_clock(account.id, 700_000)?;
+    wait_for(&account, "the reservation refund", |account| {
+        let state = account.client.state(account.id)?.json()?;
+        Ok(state["used_bytes"].as_u64() == Some(0)
+            && state["refunded_uploads"]["objects"].as_u64() == Some(1))
+    })?;
+    if account.r2_object(&upload.id)?.is_none() {
+        return Err("the upload left R2 before its grace window closed".into());
+    }
+
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    wait_for(&account, "the abandoned upload to leave R2", |account| {
+        Ok(account.r2_object(&upload.id)?.is_none())
+    })?;
+    wait_for(&account, "the delete to be confirmed", |account| {
+        let state = account.client.state(account.id)?.json()?;
+        Ok(state["object_states"]["Deleted"]["objects"].as_u64() == Some(1))
+    })?;
+    let state = account.client.state(account.id)?.json()?;
+    assert_equal(
+        state["used_bytes"].as_u64(),
+        Some(0),
+        "a refunded upload is not subtracted a second time",
+    )?;
+    assert_equal(
+        state["refunded_uploads"]["objects"].as_u64(),
+        Some(0),
+        "refund marker cleared at delete-confirm",
+    )
+}
+
+fn pinned_generation_and_last_entry_copy_survive_retention(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x83, 10_000_000)?;
+    let stopped_entry = [0x83; 16];
+    let mut kept_entry = [0x83; 16];
+    kept_entry[1] = 0x01;
+    let last_copy = gen_object(account.id, 0x83, 1);
+    let first_kept = gen_object(account.id, 0x83, 2);
+    let second_kept = gen_object(account.id, 0x83, 3);
+    let third_kept = gen_object(account.id, 0x83, 4);
+    let captured = PublicationDisposition::Captured;
+    let stopped = PublicationDisposition::Excluded("module removed".into());
+    let first = account.publish_roster_generation(
+        1,
+        None,
+        0xa1,
+        &[
+            (stopped_entry, captured.clone(), vec![&last_copy]),
+            (kept_entry, captured.clone(), vec![&first_kept]),
+        ],
+    )?;
+    let second = account.publish_roster_generation(
+        2,
+        Some(first.id),
+        0xa2,
+        &[
+            (stopped_entry, stopped.clone(), vec![]),
+            (kept_entry, captured.clone(), vec![&second_kept]),
+        ],
+    )?;
+    account.publish_roster_generation(
+        3,
+        Some(second.id),
+        0xa3,
+        &[
+            (stopped_entry, stopped, vec![]),
+            (kept_entry, captured, vec![&third_kept]),
+        ],
+    )?;
+    let pin_id = [0x83u8; 16];
+    let pinned = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({
+            "operation": "pin_set",
+            "pin_id": pin_id,
+            "device": account.pseudonym,
+            "rank": 2,
+            "expires_at": now_ms().saturating_add(10 * PAST_GRACE_MS),
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(pinned.status, 200, "restore pin on generation 2")?;
+
+    account.set_retention(1)?;
+    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    wait_for(
+        &account,
+        "generation 1's unfloored chunk to leave R2",
+        |account| Ok(account.r2_object(&first_kept.id)?.is_none()),
+    )?;
+    // Let the rest of the chain (generation deletion) have its turn.
+    wait_for(&account, "the scheduler to go idle", |account| {
+        let state = account.client.state(account.id)?.json()?;
+        let tasks = &state["reclamation_tasks"];
+        Ok(["DeleteClaim", "DeleteExecute", "GenerationGc"]
+            .iter()
+            .all(|kind| {
+                tasks[*kind]["deadline"]
+                    .as_u64()
+                    .is_none_or(|deadline| deadline > now_ms())
+            }))
+    })?;
+    // The last copy of the entry the device stopped capturing is kept, so
+    // generation 1 itself (and its manifest) survives too.
+    for (object, label) in [
+        (&last_copy, "the last copy of a stopped entry"),
+        (&first, "generation 1's manifest, held by that floor"),
+        (&second_kept, "a pinned generation's chunk"),
+        (&second, "a pinned generation's manifest"),
+    ] {
+        if account.r2_object(&object.id)?.is_none() {
+            return Err(format!("{label} was deleted"));
+        }
+    }
+    // Releasing the pin lets retention take generation 2 on later walks. The
+    // release changes no entry state, so the rows read in the same runtime
+    // stop as the next clock advance still show what the pin and floor kept.
+    let released = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(released.status, 200, "restore pin release")?;
+    let entry_states = harness.read_then_age_account_clock(
+        account.id,
+        "SELECT rank, lower(hex(entry_pseudonym)), entry_state FROM v2_generation_entries ORDER BY rank, entry_pseudonym",
+        PAST_GRACE_MS,
+    )?;
+    let stopped_hex = real_worker::hex(&stopped_entry);
+    let kept_hex = real_worker::hex(&kept_entry);
+    let expect = |rank: &str, entry: &str, state: &str| {
+        vec![
+            Some(rank.to_string()),
+            Some(entry.to_string()),
+            Some(state.to_string()),
+        ]
+    };
+    assert_equal(
+        entry_states,
+        vec![
+            expect("1", &kept_hex, "4"),
+            expect("1", &stopped_hex, "0"),
+            expect("2", &kept_hex, "0"),
+            expect("2", &stopped_hex, "0"),
+            expect("3", &kept_hex, "0"),
+            expect("3", &stopped_hex, "0"),
+        ],
+        "entry states (0 Retained, 4 Retired): floor and pin hold",
+    )?;
+    wait_for(
+        &account,
+        "the demotion walk after the release",
+        demotion_walk_finished,
+    )?;
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    wait_for(
+        &account,
+        "the formerly pinned chunk to leave R2",
+        |account| Ok(account.r2_object(&second_kept.id)?.is_none()),
+    )?;
+    if account.r2_object(&last_copy.id)?.is_none() {
+        return Err("the last copy of the stopped entry was deleted".into());
+    }
+    if account.r2_object(&third_kept.id)?.is_none() {
+        return Err("the newest generation's chunk was deleted".into());
     }
     Ok(())
 }

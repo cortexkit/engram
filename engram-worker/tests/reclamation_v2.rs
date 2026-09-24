@@ -305,6 +305,21 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     let effects = demote_entry(rows, device, 1, old_entry, 10).unwrap();
     rows.apply(&effects).unwrap();
     checkpoints.push(("quarantine", rows.registers().unwrap().used_bytes));
+    // A Quarantined entry is still in the protective set: its objects become
+    // claimable only once it is Retired (§4, §7.3).
+    for id in old_ids {
+        assert_eq!(
+            claim_delete(rows, id, 10),
+            Err(RowsError::Conflict("object_protectively_referenced".into()))
+        );
+    }
+    rows.apply(&[Effect::UpdateEntryState {
+        dev: device,
+        rank: 1,
+        entry: old_entry,
+        state: EntryState::Retired,
+    }])
+    .unwrap();
     for id in old_ids {
         let effects = claim_delete(rows, id, 10).unwrap();
         rows.apply(&effects).unwrap();

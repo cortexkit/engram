@@ -503,6 +503,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(None) => return Some(Response::error("state_counts_unavailable", 500)),
         Err(error) => return Some(Response::error(error.to_string(), 500)),
     };
+    let reclamation_tasks = match rows_sql::reclamation_tasks::task_summary(rows) {
+        Ok(tasks) => tasks,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
     let control_head = rows
         .control_head()
         .map(|head| hex(&head))
@@ -521,6 +525,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "calling_device_head": calling_head,
         "session_reseed_unacked": session_reseed_unacked,
         "pending_deletion": state_counts["pending_deletion"],
+        // Per-state object count and bytes from maintained counters: the
+        // reclamation backlog an operator watches drain.
+        "object_states": state_counts["object_states"],
+        "refunded_uploads": state_counts["refunded_uploads"],
+        "reclamation_tasks": reclamation_tasks,
         "migration_pending_count": state_counts["migration_pending_count"],
     });
     Some(Response::from_json(&payload))
