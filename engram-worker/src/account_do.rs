@@ -534,13 +534,22 @@ impl EngramAccountDo {
                     continue;
                 }
             }
-            if self
+            // One object whose confirm is refused (for example a used_bytes
+            // ledger that would underflow) must not stall every token after
+            // it: log it, leave its row DeletePending for an operator to see
+            // in /state, and carry on with the page.
+            match self
                 .in_row_transaction(rows, move |page| {
                     tasks::delete_execute_confirm(page, &token, now)
                 })
-                .await?
+                .await
             {
-                report.changed += 1;
+                Ok(true) => report.changed += 1,
+                Ok(false) => {}
+                Err(error @ rows_sql::RowsError::Conflict(_)) => {
+                    console_error!("delete confirm refused after the R2 delete: {error}");
+                }
+                Err(error) => return Err(error),
             }
         }
         report.complete = !full;

@@ -1931,21 +1931,25 @@ impl<B: SqlBackend> SqlRows<B> {
     /// Nothing else could reach `DeletePending` with a claim expiry before the
     /// scheduler existed, since no retirement or generation deletion ran.
     fn backfill_reclamation_counters(&self) -> R<()> {
-        let done = self
-            .counting
-            .query_typed::<V2CountSqlRow>(
-                "SELECT COUNT(*) AS count FROM v2_reclamation_meta WHERE id=1",
-                &[],
-            )
-            .map_err(RowsError::Storage)?;
-        if done.first().and_then(|row| row.count).unwrap_or(0) != 0 {
-            return Ok(());
-        }
         self.counting
             .backend
             .begin_atomic()
             .map_err(RowsError::Storage)?;
         let backfill = (|| {
+            // Claiming the marker row is the test for "not done yet": it writes
+            // only the first time and reads nothing, so every later request
+            // pays one no-op statement and no row reads.
+            let first_time = self
+                .counting
+                .exec_direct(
+                    "INSERT OR IGNORE INTO v2_reclamation_meta(id,counters_backfilled_at) VALUES (1,?)",
+                    &[SqlParam::Integer(self.request_now as i64)],
+                )
+                .map_err(RowsError::Storage)?
+                != 0;
+            if !first_time {
+                return Ok(());
+            }
             for statement in [
                 "INSERT OR IGNORE INTO v2_refunded_objects(object_id) SELECT object_id FROM v2_objects WHERE state=2 AND session_provenance IS NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND unreferenced_since>=claim_expiry AND object_id NOT IN (SELECT object_id FROM v2_deletes)",
                 "DELETE FROM v2_object_totals",
@@ -1961,12 +1965,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     &[SqlParam::Integer(REFUNDED_TOTALS_STATE)],
                 )
                 .map_err(RowsError::Storage)?;
-            self.counting
-                .exec_direct(
-                    "INSERT OR REPLACE INTO v2_reclamation_meta(id,counters_backfilled_at) VALUES (1,?)",
-                    &[SqlParam::Integer(self.request_now as i64)],
-                )
-                .map_err(RowsError::Storage)
+            Ok(())
         })();
         if let Err(error) = backfill {
             let _ = self.counting.backend.rollback_atomic();
@@ -1979,18 +1978,17 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn ensure_publication_task_schema(&self) -> R<()> {
-        let schemas = self
-            .counting
-            .query_typed::<V2SchemaSqlRow>(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='v2_tasks'",
-                &[],
-            )
-            .map_err(RowsError::Storage)?;
-        let Some(schema) = schemas.first() else {
-            return Ok(());
-        };
-        if schema.sql.contains("task_key") {
-            return Ok(());
+        // Probe the column itself rather than reading `sqlite_master`: that
+        // table has no index, so scanning it costs one row read per table and
+        // index in the account on every request. `LIMIT 0` reads no rows and
+        // fails only when the pre-`task_key` schema is still in place.
+        match self.counting.query_typed::<V2CountSqlRow>(
+            "SELECT 0 AS count FROM v2_tasks WHERE task_key IS NULL LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.contains("task_key") => {}
+            Err(error) => return Err(RowsError::Storage(error)),
         }
 
         self.counting

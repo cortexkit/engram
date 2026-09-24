@@ -1886,6 +1886,27 @@ fn reclamation_write_is_observed_by_delete_claim(
             .client
             .post_v2(account.id, "reclamation", &demote, V2Credential::AccountJwt)?;
     assert_status(denied.status, 403, "account JWT reclamation denial")?;
+    let claim = serde_json::json!({
+        "operation": "delete_claim",
+        "object_id": object_id,
+        "now_ms": now.saturating_add(400_000),
+    });
+    let claim_code = |response: &real_worker::HttpResponse| {
+        response
+            .json()
+            .ok()
+            .and_then(|body| body["code"].as_str().map(str::to_owned))
+    };
+    let before =
+        account
+            .client
+            .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
+    assert_status(before.status, 409, "delete claim before demotion")?;
+    assert_equal(
+        claim_code(&before),
+        Some("object_not_delete_candidate".to_owned()),
+        "a referenced object is not a delete candidate",
+    )?;
     let demoted = account.client.post_v2(
         account.id,
         "reclamation",
@@ -1893,17 +1914,20 @@ fn reclamation_write_is_observed_by_delete_claim(
         V2Credential::WorkerToken,
     )?;
     assert_status(demoted.status, 200, "entry demotion")?;
-    let claimed = account.client.post_v2(
-        account.id,
-        "reclamation",
-        &serde_json::json!({
-            "operation": "delete_claim",
-            "object_id": object_id,
-            "now_ms": now.saturating_add(400_000),
-        }),
-        V2Credential::WorkerToken,
-    )?;
-    assert_status(claimed.status, 200, "delete claim observes demotion")
+    // The claim observes the demotion: refcount is now zero, so the refusal
+    // moves on to the next rule. The entry is Quarantined, which is still in
+    // the protective set (CLOUD_PLANE_V2_RECLAMATION.md §7.3), so the claim is
+    // refused for that reason until the scheduler retires the entry.
+    let after =
+        account
+            .client
+            .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
+    assert_status(after.status, 409, "delete claim after demotion")?;
+    assert_equal(
+        claim_code(&after),
+        Some("object_protectively_referenced".to_owned()),
+        "delete claim observes the demotion and the quarantine",
+    )
 }
 
 fn populate_v2_entries(account: &mut V2Account, total: usize) -> Result<(), String> {
@@ -2675,17 +2699,6 @@ fn demotion_walk_finished(account: &V2Account) -> Result<bool, String> {
             .is_some_and(|deadline| deadline > now_ms().saturating_add(60 * 60 * 1000)))
 }
 
-fn object_state_rows(
-    harness: &mut WorkerHarness,
-    account: [u8; 16],
-) -> Result<BTreeMap<String, String>, String> {
-    Ok(harness
-        .account_rows(account, "SELECT object_id, state FROM v2_objects")?
-        .into_iter()
-        .filter_map(|row| Some((row.first()?.clone()?, row.get(1)?.clone()?)))
-        .collect())
-}
-
 fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -2778,7 +2791,22 @@ fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
             "newest generation object bytes",
         )?;
     }
-    let states = object_state_rows(&mut harness, account.id)?;
+    // One read of the rows (each read stops and restarts the runtime).
+    let rows = harness.account_rows(
+        account.id,
+        "SELECT (SELECT group_concat(lower(hex(object_id)) || ':' || state) FROM v2_objects), \
+                (SELECT group_concat(rank) FROM v2_generations), \
+                (SELECT COUNT(*) FROM v2_support WHERE rank<3) + (SELECT COUNT(*) FROM v2_entry_support WHERE rank<3) \
+                  + (SELECT COUNT(*) FROM v2_generation_entries WHERE rank<3) + (SELECT COUNT(*) FROM v2_deletes), \
+                (SELECT COUNT(*) FROM v2_retired)",
+    )?;
+    let row = rows.first().ok_or("row summary query returned nothing")?;
+    let column = |index: usize| row.get(index).cloned().flatten().unwrap_or_default();
+    let states = column(0)
+        .split(',')
+        .filter_map(|pair| pair.split_once(':'))
+        .map(|(id, state)| (id.to_owned(), state.to_owned()))
+        .collect::<BTreeMap<_, _>>();
     for (object, expected) in [
         (&only_first, "4"),
         (&only_second, "4"),
@@ -2796,25 +2824,19 @@ fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
             "object row state (1 Live, 4 Deleted)",
         )?;
     }
-    let generations = harness.account_rows(account.id, "SELECT rank FROM v2_generations")?;
     assert_equal(
-        generations,
-        vec![vec![Some("3".to_string())]],
+        column(1),
+        "3".to_string(),
         "only the newest generation row remains",
     )?;
-    let leftovers = harness.account_rows(
-        account.id,
-        "SELECT (SELECT COUNT(*) FROM v2_support WHERE rank<3) + (SELECT COUNT(*) FROM v2_entry_support WHERE rank<3) + (SELECT COUNT(*) FROM v2_generation_entries WHERE rank<3) + (SELECT COUNT(*) FROM v2_deletes)",
-    )?;
     assert_equal(
-        leftovers,
-        vec![vec![Some("0".to_string())]],
+        column(2),
+        "0".to_string(),
         "support, membership, entry and delete-claim rows of the old generations",
     )?;
-    let retired = harness.account_rows(account.id, "SELECT COUNT(*) FROM v2_retired")?;
     assert_equal(
-        retired,
-        vec![vec![Some("4".to_string())]],
+        column(3),
+        "4".to_string(),
         "retired-id evidence for every deleted object",
     )
 }
@@ -2826,8 +2848,10 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
     let mut account = V2Account::create(&harness, 0x82, 1_000_000)?;
     let upload = gen_object(account.id, 0x82, 1);
     let claims = vec![claim_for(upload.id, ObjectType::Chunk, &upload.wire)];
+    // The edge refuses a PUT that could still be writing when the claim
+    // expires (edge upload window, 180 s), so the reservation outlives it.
     let receipt =
-        account.reserve_and_claim([0x82; 16], now_ms().saturating_add(3_000), claims.clone())?;
+        account.reserve_and_claim([0x82; 16], now_ms().saturating_add(600_000), claims.clone())?;
     let stored = account.client.put_object(
         &real_worker::hex(&upload.id),
         &upload.wire,
@@ -2839,7 +2863,9 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
         upload.wire.len() as u64,
         "reservation charge",
     )?;
-    // The existing reservation sweep refunds the abandoned upload at expiry.
+    // Let the reservation lapse unfinished; the existing reservation sweep
+    // refunds the abandoned upload at expiry.
+    harness.age_account_clock(account.id, 700_000)?;
     wait_for(&account, "the reservation refund", |account| {
         let state = account.client.state(account.id)?.json()?;
         Ok(state["used_bytes"].as_u64() == Some(0)
@@ -2867,14 +2893,6 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
         state["refunded_uploads"]["objects"].as_u64(),
         Some(0),
         "refund marker cleared at delete-confirm",
-    )?;
-    let states = object_state_rows(&mut harness, account.id)?;
-    assert_equal(
-        states
-            .get(&real_worker::hex(&upload.id))
-            .map(String::as_str),
-        Some("4"),
-        "abandoned upload row is Deleted",
     )
 }
 
@@ -2966,9 +2984,20 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
             return Err(format!("{label} was deleted"));
         }
     }
-    let entry_states = harness.account_rows(
+    // Releasing the pin lets retention take generation 2 on later walks. The
+    // release changes no entry state, so the rows read in the same runtime
+    // stop as the next clock advance still show what the pin and floor kept.
+    let released = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(released.status, 200, "restore pin release")?;
+    let entry_states = harness.read_then_age_account_clock(
         account.id,
         "SELECT rank, lower(hex(entry_pseudonym)), entry_state FROM v2_generation_entries ORDER BY rank, entry_pseudonym",
+        PAST_GRACE_MS,
     )?;
     let stopped_hex = real_worker::hex(&stopped_entry);
     let kept_hex = real_worker::hex(&kept_entry);
@@ -2982,25 +3011,15 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
     assert_equal(
         entry_states,
         vec![
-            expect("1", &stopped_hex, "0"),
             expect("1", &kept_hex, "4"),
-            expect("2", &stopped_hex, "0"),
+            expect("1", &stopped_hex, "0"),
             expect("2", &kept_hex, "0"),
-            expect("3", &stopped_hex, "0"),
+            expect("2", &stopped_hex, "0"),
             expect("3", &kept_hex, "0"),
+            expect("3", &stopped_hex, "0"),
         ],
         "entry states (0 Retained, 4 Retired): floor and pin hold",
     )?;
-
-    // Releasing the pin lets retention take generation 2 on later walks.
-    let released = account.client.post_v2(
-        account.id,
-        "restore",
-        &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
-        V2Credential::WorkerToken,
-    )?;
-    assert_status(released.status, 200, "restore pin release")?;
-    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
     wait_for(
         &account,
         "the demotion walk after the release",

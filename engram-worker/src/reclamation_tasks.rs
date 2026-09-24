@@ -306,28 +306,60 @@ pub fn due_reclamation_task<S: AccountRows>(rows: &S, now: u64) -> R<Option<Task
     Ok(None)
 }
 
-/// Earliest deadline among reclamation tasks, for the alarm re-arm.
-pub fn earliest_reclamation_deadline<S: AccountRows>(rows: &S) -> R<Option<u64>> {
-    let mut earliest = None::<u64>;
-    for kind in RECLAMATION_ORDER {
-        if let Some(task) = rows.task(kind)? {
-            earliest = Some(earliest.map_or(task.deadline, |value| value.min(task.deadline)));
-        }
-    }
-    Ok(earliest)
+fn reclamation_kind_list() -> String {
+    RECLAMATION_ORDER
+        .iter()
+        .map(|kind| task_kind_code(*kind).to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Earliest deadline among reclamation tasks, for the alarm re-arm. One
+/// statement over at most six task rows: this runs after every request.
+pub fn earliest_reclamation_deadline<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
+    Ok(rows
+        .scalar(
+            &format!(
+                "SELECT MIN(deadline) AS value FROM v2_tasks WHERE kind IN ({})",
+                reclamation_kind_list()
+            ),
+            &[],
+        )?
+        .map(|deadline| deadline.max(0) as u64))
 }
 
 /// `/state` view of the scheduler: each armed reclamation task and its
 /// deadline, so an operator can tell "nothing to do" from "never woke".
-pub fn task_summary<S: AccountRows>(rows: &S) -> R<serde_json::Value> {
+pub fn task_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Row {
+        kind: i64,
+        cursor: Option<String>,
+        deadline: i64,
+    }
     let mut tasks = serde_json::Map::new();
-    for kind in RECLAMATION_ORDER {
-        if let Some(task) = rows.task(kind)? {
-            tasks.insert(
-                format!("{kind:?}"),
-                serde_json::json!({"deadline": task.deadline, "cursor": task.cursor}),
-            );
-        }
+    for row in rows
+        .counting
+        .query_typed::<Row>(
+            &format!(
+                "SELECT kind, cursor, deadline FROM v2_tasks WHERE kind IN ({})",
+                reclamation_kind_list()
+            ),
+            &[],
+        )
+        .map_err(storage)?
+        .iter()
+    {
+        let Some(kind) = RECLAMATION_ORDER
+            .iter()
+            .find(|kind| task_kind_code(**kind) == row.kind)
+        else {
+            continue;
+        };
+        tasks.insert(
+            format!("{kind:?}"),
+            serde_json::json!({"deadline": row.deadline, "cursor": row.cursor}),
+        );
     }
     Ok(serde_json::Value::Object(tasks))
 }
@@ -834,7 +866,10 @@ pub fn delete_claim_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Pa
     let kind = TaskKind::DeleteClaim;
     let mut report = PageReport::default();
     if rows.task(TaskKind::Freeze)?.is_some() {
-        // Reconstruction froze reclamation (§7.5 step 3); look again later.
+        // Disaster reconstruction (rebuilding the rows from R2 after the
+        // Durable Object's storage was lost, §7.5) pauses reclamation until
+        // every device has re-attested its generations, so nothing is claimed
+        // against half-rebuilt rows. Look again after one period.
         rows.apply(&[finish_effect(
             kind,
             Some(now.saturating_add(RECLAMATION_PERIOD_MS)),
