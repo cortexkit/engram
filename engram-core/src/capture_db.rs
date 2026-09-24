@@ -1143,6 +1143,19 @@ pub struct PageMapCache<'a> {
 
 const PAGE_MAP_CACHE_VERSION: u16 = 1;
 
+/// Plaintext bytes sealed per envelope of a cache file.
+///
+/// The cache body is sealed as `ObjectType::PageMap`, and the envelope's
+/// bucket table for that type stops at the edge upload ceiling (about 5 MiB of
+/// ciphertext) even though the type's read-side `wire_cap` is 16 MiB. A piece
+/// sized from `wire_cap` therefore seals only while the whole body is under
+/// about 5 MiB, i.e. maps under roughly 90,000 pages; anything larger fails
+/// with `OverCap` on its first piece. The published map's emission budget is
+/// known to seal (see `emitted_pagemap_budget_stays_below_edge_seal_ceiling`),
+/// so the cache uses the same size. A 1.65-million-page map is about 90 MiB of
+/// rows, or roughly 75 pieces.
+const PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET: usize = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
+
 /// Plaintext prefix of a cache file: the lookup key plus what is needed to
 /// open and check the sealed body that follows it.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1308,7 +1321,7 @@ impl PageMapCache<'_> {
         let context = self.context(seal_object_id);
         let mut sealed = Vec::new();
         let mut chunk_wire_lens = Vec::new();
-        for piece in body.chunks(page_map_plaintext_budget()) {
+        for piece in body.chunks(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET) {
             let mut nonce = [0u8; 24];
             getrandom::getrandom(&mut nonce).map_err(|error| error.to_string())?;
             let wire = crate::envelope::seal(self.bmk, &context, &nonce, piece)
