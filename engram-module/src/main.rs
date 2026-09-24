@@ -7838,9 +7838,12 @@ impl EngramState {
             ));
         }
 
+        // This machine is not on the roster, so it has no device key to mint a
+        // worker token with. Until its RECOVERY_RESET lands, the account JWT is
+        // its only credential: the chain read and the reset append use it.
         let mut chain = decode_verified_chain(
             &target
-                .get_chain(&account_id, 0)
+                .get_chain_with_account_jwt(&account_id, 0)
                 .map_err(cloud_route_error)?,
         )?;
         let mut roster = engram_core::control::verify_chain(&chain)
@@ -7878,37 +7881,14 @@ impl EngramState {
                 .map_err(store_error)?;
         }
         if !recovered.reset_already_landed {
-            let parsed = engram_core::account::parse_wrapper_payload(
-                &engram_core::wrapper::open_wrapper(
-                    code,
-                    &account_id,
-                    &roster.keyset_id,
-                    &wrapper_wire,
-                )
-                .map_err(|_| {
-                    (
-                        "recovery_rejected".into(),
-                        "recovery wrapper could not be reopened".into(),
-                    )
-                })?
-                .1,
-            )
-            .ok_or((
-                "recovery_rejected".into(),
-                "recovery wrapper payload is invalid".into(),
-            ))?;
-            let recovery_key = ed25519_dalek::SigningKey::from_bytes(&parsed.recovery_seed);
             let append_error = target
-                .control_append(
-                    account_id,
-                    &recovery_key,
-                    recovered.reset_record.parent,
-                    reset_wire.clone(),
-                )
+                .recovery_reset_append(&account_id, &reset_wire)
                 .err()
                 .map(|error| format!("{error:?}"));
 
-            let readback = target.get_chain(&account_id, 0).map_err(|error| {
+            let readback = target
+                .get_chain_with_account_jwt(&account_id, 0)
+                .map_err(|error| {
                 (
                     "recovery_reset_reconcile_failed".into(),
                     match append_error.as_deref() {

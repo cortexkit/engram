@@ -756,6 +756,28 @@ impl CloudTarget {
         account_id: &[u8; 16],
         from_seq: u64,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
+        self.get_chain_as(account_id, from_seq, || self.bearer())
+    }
+
+    /// `get_chain` presenting the account JWT instead of a worker token.
+    ///
+    /// Total-loss recovery reads the chain from a machine that is not on the
+    /// roster, so it has no device key to mint a worker token with. The Worker
+    /// admits the account JWT on this read-only route for that reason.
+    pub fn get_chain_with_account_jwt(
+        &self,
+        account_id: &[u8; 16],
+        from_seq: u64,
+    ) -> Result<Vec<Vec<u8>>, CloudError> {
+        self.get_chain_as(account_id, from_seq, || self.jwt.clone())
+    }
+
+    fn get_chain_as(
+        &self,
+        account_id: &[u8; 16],
+        from_seq: u64,
+        bearer: impl Fn() -> String,
+    ) -> Result<Vec<Vec<u8>>, CloudError> {
         let mut cursor: Option<String> = None;
         let mut records = Vec::new();
         loop {
@@ -771,7 +793,7 @@ impl CloudTarget {
             let response = self
                 .client()
                 .get(url)
-                .bearer_auth(self.bearer())
+                .bearer_auth(bearer())
                 .send()
                 .map_err(|error| CloudError::Http(error.to_string()))?;
             let status = response.status().as_u16();
@@ -1011,6 +1033,40 @@ impl CloudTarget {
         let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
+    }
+
+    /// Append a RECOVERY_RESET through the Worker's recovery route under the
+    /// account JWT.
+    ///
+    /// The recovering machine is not on the roster, so the roster CAS (which
+    /// only admits roster devices) is closed to it. The Worker verifies the
+    /// record is signed by the account's current recovery authority and
+    /// extends the current head. The caller confirms the outcome by reading
+    /// the chain back, since a lost reply leaves the append uncertain.
+    pub fn recovery_reset_append(
+        &self,
+        account_id: &[u8; 16],
+        record_wire: &[u8],
+    ) -> Result<serde_json::Value, CloudError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "record": record_wire }))
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let url = format!("{}/a/{}/recovery", self.base_url, hex(account_id));
+        let response = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
     pub fn control_append(

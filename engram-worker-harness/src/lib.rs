@@ -26,6 +26,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 
+/// A stored roster key binding: (device public key, roster pseudonym).
+pub type RosterKeyBinding = ([u8; 32], [u8; 16]);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseRowCounters {
     pub rows_read: u64,
@@ -401,6 +404,48 @@ impl WorkerHarness {
         let value = result?;
         restart?;
         Ok(value)
+    }
+
+    /// Delete every stored roster key binding, leaving the roster itself
+    /// intact: the state of an account created before the Worker recorded
+    /// which key the chain binds to each roster pseudonym. Returns the number
+    /// of bindings removed.
+    pub fn clear_roster_key_bindings(&mut self, account_id: [u8; 16]) -> Result<usize, String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            connection
+                .execute("DELETE FROM v2_roster_keys", [])
+                .map_err(|error| format!("clear roster key bindings: {error}"))
+        })
+    }
+
+    /// The stored roster key bindings, sorted by device key.
+    pub fn roster_key_bindings(
+        &mut self,
+        account_id: [u8; 16],
+    ) -> Result<Vec<RosterKeyBinding>, String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            let mut statement = connection
+                .prepare("SELECT pubkey, device FROM v2_roster_keys ORDER BY pubkey")
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|error| error.to_string())?;
+            let mut bindings = Vec::new();
+            for row in rows {
+                let (pubkey, device) = row.map_err(|error| error.to_string())?;
+                bindings.push((
+                    pubkey
+                        .try_into()
+                        .map_err(|_| "stored binding key is not 32 bytes".to_string())?,
+                    device
+                        .try_into()
+                        .map_err(|_| "stored binding pseudonym is not 16 bytes".to_string())?,
+                ));
+            }
+            Ok(bindings)
+        })
     }
 
     /// Count rows in every `v2_` table the account Durable Object actually
