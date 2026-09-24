@@ -173,7 +173,16 @@ fn lifecycle_effects(
             }
             registers.retention_keep_generations = keep_generations;
             registers.retention_keep_days = keep_days;
-            Ok(vec![Effect::UpdateRegisters(registers)])
+            // Apply the new policy on the next alarm rather than at the next
+            // periodic demotion walk (CLOUD_PLANE_V2_RECLAMATION.md §7.4).
+            Ok(vec![
+                Effect::UpdateRegisters(registers),
+                Effect::SetTask(rows_sql::TaskRow {
+                    kind: rows_sql::TaskKind::Demotion,
+                    cursor: None,
+                    deadline: rows.request_time(),
+                }),
+            ])
         }
         LifecycleRequest::ReleaseEntryFloor {
             device,

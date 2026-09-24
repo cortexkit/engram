@@ -196,6 +196,24 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         );
     }
 
+    // While the entry is Quarantined it is still in the protective set, so
+    // its objects cannot be claimed yet (§4: claimable only once every entry
+    // holding them has left Quarantined).
+    for id in ids.iter() {
+        assert_eq!(
+            claim_delete(&rows, *id, 10),
+            Err(engram_core::cloud::rows::RowsError::Conflict(
+                "object_protectively_referenced".into()
+            ))
+        );
+    }
+    rows.apply(&[Effect::UpdateEntryState {
+        dev: device,
+        rank: 1,
+        entry,
+        state: EntryState::Retired,
+    }])
+    .unwrap();
     for id in ids.iter() {
         rows.apply(&claim_delete(&rows, *id, 10).unwrap()).unwrap();
     }

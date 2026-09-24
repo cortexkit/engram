@@ -13,6 +13,9 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "reclamation_tasks.rs"]
+pub mod reclamation_tasks;
+
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const HARD_PARAMETER_CAP: usize = 100;
 
@@ -29,6 +32,10 @@ pub const HEADER_RESIDUAL_ROWS: &str = "x-engram-residual-live-rows";
 pub const HEADER_INSTANCE_NONCE: &str = "x-engram-instance-nonce";
 
 pub const TEST_ROW_COUNTERS_BINDING: &str = "TEST_ROW_COUNTERS";
+
+/// Key of the `v2_object_totals` row that counts refunded uploads (a subset of
+/// the `DeletePending` row). Real object states are 0..=4.
+pub const REFUNDED_TOTALS_STATE: i64 = 100;
 
 /// Five response fields crossing the process boundary when TEST_ROW_COUNTERS is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1404,8 +1411,10 @@ struct V2SchemaSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct V2StateCountsSqlRow {
-    pending_deletion: i64,
+struct V2ObjectTotalsSqlRow {
+    state: i64,
+    objects: i64,
+    bytes: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1824,6 +1833,7 @@ impl<B: SqlBackend> SqlRows<B> {
     pub fn prepare_publish_schema(&self) -> R<()> {
         self.ensure_publish_schema()?;
         self.ensure_publication_task_schema()?;
+        self.backfill_reclamation_counters()?;
         self.counting
             .exec_direct(
                 "CREATE INDEX IF NOT EXISTS v2_tasks_due ON v2_tasks(kind,deadline)",
@@ -1880,6 +1890,25 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
             "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL, token TEXT NOT NULL)",
+            // Reclamation scheduler support (CLOUD_PLANE_V2_RECLAMATION.md §7.3-7.4).
+            // Per-state object count and bytes, maintained on every object-state
+            // write so `/state` can show the reclamation backlog without scanning
+            // `v2_objects`. `REFUNDED_TOTALS_STATE` holds the refunded subset.
+            "CREATE TABLE IF NOT EXISTS v2_object_totals (state INTEGER PRIMARY KEY, objects INTEGER NOT NULL, bytes INTEGER NOT NULL)",
+            // Uploads whose bytes were refunded when their publication expired;
+            // their delete-confirm must not subtract the bytes again.
+            "CREATE TABLE IF NOT EXISTS v2_refunded_objects (object_id BLOB PRIMARY KEY)",
+            "CREATE TABLE IF NOT EXISTS v2_reclamation_meta (id INTEGER PRIMARY KEY CHECK(id = 1), counters_backfilled_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_pending_revokes (intent_key TEXT PRIMARY KEY, queued_at INTEGER NOT NULL)",
+            // Reverse index of entry membership, for the protective-set check.
+            "CREATE INDEX IF NOT EXISTS v2_entry_support_object ON v2_entry_support(object_id, device, rank, entry_pseudonym)",
+            // Entries by state: the retire walk and the gc readiness probe.
+            "CREATE INDEX IF NOT EXISTS v2_generation_entries_state ON v2_generation_entries(entry_state, device, rank, entry_pseudonym)",
+            "CREATE INDEX IF NOT EXISTS v2_generation_entries_quarantine ON v2_generation_entries(entry_state, state_at, device, rank, entry_pseudonym)",
+            // Per-(device, entry) floor lookups: newest Captured rank of an entry.
+            "CREATE INDEX IF NOT EXISTS v2_generation_entries_entry ON v2_generation_entries(device, entry_pseudonym, rank)",
+            // Delete-claim candidates only: unreferenced rows not yet Deleted.
+            "CREATE INDEX IF NOT EXISTS v2_objects_unreferenced ON v2_objects(unreferenced_since, object_id) WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3)",
         ];
         for statement in SCHEMA {
             self.counting
@@ -1887,6 +1916,66 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map_err(RowsError::Storage)?;
         }
         Ok(())
+    }
+
+    /// Seed the maintained per-state totals and the refund markers once, for
+    /// an account whose objects predate them. This is the only full pass over
+    /// `v2_objects`; afterwards every object-state write keeps the totals
+    /// current. A fresh account runs it against empty tables.
+    ///
+    /// Refund markers for existing rows are inferred: before this change an
+    /// expired publication refunded its uploads' bytes and left them
+    /// `DeletePending` with `unreferenced_since` at or after the reservation
+    /// expiry recorded in `claim_expiry`. Uploads left out of a COMMITTED
+    /// closure were stamped at commit, before that expiry, and stay charged.
+    /// Nothing else could reach `DeletePending` with a claim expiry before the
+    /// scheduler existed, since no retirement or generation deletion ran.
+    fn backfill_reclamation_counters(&self) -> R<()> {
+        let done = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_reclamation_meta WHERE id=1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        if done.first().and_then(|row| row.count).unwrap_or(0) != 0 {
+            return Ok(());
+        }
+        self.counting
+            .backend
+            .begin_atomic()
+            .map_err(RowsError::Storage)?;
+        let backfill = (|| {
+            for statement in [
+                "INSERT OR IGNORE INTO v2_refunded_objects(object_id) SELECT object_id FROM v2_objects WHERE state=2 AND session_provenance IS NULL AND claim_expiry IS NOT NULL AND unreferenced_since IS NOT NULL AND unreferenced_since>=claim_expiry AND object_id NOT IN (SELECT object_id FROM v2_deletes)",
+                "DELETE FROM v2_object_totals",
+                "INSERT INTO v2_object_totals(state,objects,bytes) SELECT state,COUNT(*),COALESCE(SUM(wire_len),0) FROM v2_objects GROUP BY state",
+            ] {
+                self.counting
+                    .exec_direct(statement, &[])
+                    .map_err(RowsError::Storage)?;
+            }
+            self.counting
+                .exec_direct(
+                    "INSERT INTO v2_object_totals(state,objects,bytes) SELECT ?,COUNT(*),COALESCE(SUM(o.wire_len),0) FROM v2_refunded_objects r JOIN v2_objects o ON o.object_id=r.object_id",
+                    &[SqlParam::Integer(REFUNDED_TOTALS_STATE)],
+                )
+                .map_err(RowsError::Storage)?;
+            self.counting
+                .exec_direct(
+                    "INSERT OR REPLACE INTO v2_reclamation_meta(id,counters_backfilled_at) VALUES (1,?)",
+                    &[SqlParam::Integer(self.request_now as i64)],
+                )
+                .map_err(RowsError::Storage)
+        })();
+        if let Err(error) = backfill {
+            let _ = self.counting.backend.rollback_atomic();
+            return Err(error);
+        }
+        self.counting
+            .backend
+            .commit_atomic()
+            .map_err(RowsError::Storage)
     }
 
     fn ensure_publication_task_schema(&self) -> R<()> {
@@ -1942,6 +2031,57 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
+        // Keep `v2_object_totals` exact: take the row out of its old state's
+        // total before the write and add it to its new state's total after.
+        let totals_object = match effect {
+            Effect::InsertObject(row) => Some(row.object_id),
+            Effect::UpdateObjectState { id, .. } => Some(*id),
+            _ => None,
+        };
+        if let Some(id) = totals_object {
+            self.counting
+                .exec_direct(
+                    "UPDATE v2_object_totals SET objects=objects-1, bytes=bytes-(SELECT wire_len FROM v2_objects WHERE object_id=?) WHERE state=(SELECT state FROM v2_objects WHERE object_id=?)",
+                    &[SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+            self.apply_object_effect(effect)?;
+            self.counting
+                .exec_direct(
+                    "INSERT INTO v2_object_totals(state,objects,bytes) SELECT state,1,wire_len FROM v2_objects WHERE object_id=? ON CONFLICT(state) DO UPDATE SET objects=objects+1, bytes=bytes+excluded.bytes",
+                    &[SqlParam::Blob(id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+            return Ok(());
+        }
+        if let Effect::SetObjectRefunded { id, refunded } = effect {
+            let (sql, sign) = if *refunded {
+                (
+                    "INSERT OR IGNORE INTO v2_refunded_objects(object_id) VALUES (?)",
+                    1,
+                )
+            } else {
+                ("DELETE FROM v2_refunded_objects WHERE object_id=?", -1)
+            };
+            let changed = self
+                .counting
+                .exec_direct(sql, &[SqlParam::Blob(id.to_vec())])
+                .map_err(RowsError::Storage)?;
+            if changed != 0 {
+                self.counting
+                    .exec_direct(
+                        "INSERT INTO v2_object_totals(state,objects,bytes) SELECT ?,?,?*wire_len FROM v2_objects WHERE object_id=? ON CONFLICT(state) DO UPDATE SET objects=objects+excluded.objects, bytes=bytes+excluded.bytes",
+                        &[
+                            SqlParam::Integer(REFUNDED_TOTALS_STATE),
+                            SqlParam::Integer(sign),
+                            SqlParam::Integer(sign),
+                            SqlParam::Blob(id.to_vec()),
+                        ],
+                    )
+                    .map_err(RowsError::Storage)?;
+            }
+            return Ok(());
+        }
         if let Effect::UpdateReservation {
             pub_id,
             state: ReservationState::Expired,
@@ -2009,10 +2149,6 @@ impl<B: SqlBackend> SqlRows<B> {
             return Ok(());
         }
         let (sql, params) = match effect {
-            Effect::InsertObject(row) => (
-                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), row.session_provenance.as_ref().map(|v| serde_json::to_string(v).map(SqlParam::Text)).transpose().map_err(|e| RowsError::Storage(e.to_string()))?.unwrap_or(SqlParam::Null), row.claim_expiry.map_or(SqlParam::Null, |v| SqlParam::Integer(v as i64))],
-            ),
             Effect::InsertPending(row) => (
                 "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
                 vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(i64::from(row.in_closure))],
@@ -2023,7 +2159,6 @@ impl<B: SqlBackend> SqlRows<B> {
                 vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(hold_kind_code(row.kind))],
             ),
             Effect::RemoveReservationHolds(id) => ("DELETE FROM v2_reservation_holds WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
-            Effect::UpdateObjectState { id, state } => ("UPDATE v2_objects SET state=? WHERE object_id=?", vec![SqlParam::Integer(object_state_code(*state)), SqlParam::Blob(id.to_vec())]),
             Effect::UpdateObjectRefcount { id, delta } => ("UPDATE v2_objects SET refcount=max(0,refcount+?) WHERE object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(id.to_vec())]),
             Effect::UpdateObjectUnreferencedSince { id, at } => ("UPDATE v2_objects SET unreferenced_since=? WHERE object_id=?", vec![at.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), SqlParam::Blob(id.to_vec())]),
             Effect::InsertGeneration(row) => {
@@ -2084,6 +2219,11 @@ impl<B: SqlBackend> SqlRows<B> {
                 let task_key = publication_task_key_from_cursor(row.kind, row.cursor.as_deref())?;
                 ("INSERT OR REPLACE INTO v2_tasks (kind,task_key,cursor,deadline) VALUES (?,?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), SqlParam::Text(task_key), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)])
             }
+            Effect::SetObjectRefunded { .. } | Effect::InsertObject(_) | Effect::UpdateObjectState { .. } => {
+                unreachable!("handled above")
+            }
+            Effect::QueueIntentRevoke(key) => ("INSERT OR IGNORE INTO v2_pending_revokes(intent_key,queued_at) VALUES (?,?)", vec![SqlParam::Text(key.clone()), SqlParam::Integer(self.request_now as i64)]),
+            Effect::ClearIntentRevoke(key) => ("DELETE FROM v2_pending_revokes WHERE intent_key=?", vec![SqlParam::Text(key.clone())]),
             Effect::ClearTask(kind) => {
                 let task_key = if is_publication_task_kind(*kind) {
                     publication_task_key
@@ -2094,6 +2234,26 @@ impl<B: SqlBackend> SqlRows<B> {
                 };
                 ("DELETE FROM v2_tasks WHERE kind=? AND task_key=?", vec![SqlParam::Integer(task_kind_code(*kind)), SqlParam::Text(task_key)])
             }
+        };
+        self.counting
+            .exec_direct(sql, &params)
+            .map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
+    /// The two effects that write an object's state or length; the caller
+    /// keeps `v2_object_totals` in step around them.
+    fn apply_object_effect(&self, effect: &Effect) -> R<()> {
+        let (sql, params) = match effect {
+            Effect::InsertObject(row) => (
+                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), row.session_provenance.as_ref().map(|v| serde_json::to_string(v).map(SqlParam::Text)).transpose().map_err(|e| RowsError::Storage(e.to_string()))?.unwrap_or(SqlParam::Null), row.claim_expiry.map_or(SqlParam::Null, |v| SqlParam::Integer(v as i64))],
+            ),
+            Effect::UpdateObjectState { id, state } => (
+                "UPDATE v2_objects SET state=? WHERE object_id=?",
+                vec![SqlParam::Integer(object_state_code(*state)), SqlParam::Blob(id.to_vec())],
+            ),
+            _ => return Err(RowsError::InvalidInput("not an object write".into())),
         };
         self.counting
             .exec_direct(sql, &params)
@@ -2622,19 +2782,72 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
     }
 
+    /// Reads the maintained per-state totals (at most six rows) rather than
+    /// counting `v2_objects`, so the cost does not grow with the account.
     fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
         let rows = self
             .counting
-            .query_typed::<V2StateCountsSqlRow>(
-                "SELECT COUNT(*) AS pending_deletion FROM v2_objects WHERE state=2",
+            .query_typed::<V2ObjectTotalsSqlRow>(
+                "SELECT state,objects,bytes FROM v2_object_totals ORDER BY state",
                 &[],
             )
             .map_err(RowsError::Storage)?;
-        let count = rows.first().map(|row| row.pending_deletion).unwrap_or(0);
+        let mut states = serde_json::Map::new();
+        let mut pending_deletion = 0;
+        let mut refunded = serde_json::json!({"objects": 0, "bytes": 0});
+        for row in rows.iter() {
+            let totals = serde_json::json!({"objects": row.objects, "bytes": row.bytes});
+            if row.state == REFUNDED_TOTALS_STATE {
+                refunded = totals;
+                continue;
+            }
+            if row.state == object_state_code(ObjectState::DeletePending) {
+                pending_deletion = row.objects;
+            }
+            let name = match object_state(row.state) {
+                Ok(state) => format!("{state:?}"),
+                Err(_) => format!("unknown_{}", row.state),
+            };
+            states.insert(name, totals);
+        }
         Ok(Some(serde_json::json!({
-            "pending_deletion": count,
+            "pending_deletion": pending_deletion,
+            "object_states": states,
+            "refunded_uploads": refunded,
             "migration_pending_count": 0,
         })))
+    }
+
+    fn object_refunded(&self, id: &ObjectId) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(
+                "SELECT object_id FROM v2_refunded_objects WHERE object_id=?",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(!rows.is_empty())
+    }
+
+    fn protective_reference(&self, id: &ObjectId) -> R<bool> {
+        let by_entry = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT 1 AS count FROM v2_entry_support es JOIN v2_generation_entries ge ON ge.device=es.device AND ge.rank=es.rank AND ge.entry_pseudonym=es.entry_pseudonym JOIN v2_generations g ON g.device=es.device AND g.rank=es.rank WHERE es.object_id=? AND ge.entry_state IN (0,1,2,3) AND g.state IN (0,1) LIMIT 1",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        if !by_entry.is_empty() {
+            return Ok(true);
+        }
+        let by_manifest = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT 1 AS count FROM v2_generations WHERE manifest_id=? AND state IN (0,1) LIMIT 1",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(!by_manifest.is_empty())
     }
 
     fn registers(&self) -> R<Registers> {
@@ -3204,6 +3417,12 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
                     id: claim.object_id,
                     at: Some(now),
                 });
+                // Its bytes are in `refund` above, so the delete that later
+                // removes it from R2 must not subtract them again.
+                effects.push(Effect::SetObjectRefunded {
+                    id: claim.object_id,
+                    refunded: true,
+                });
             }
             effects.push(Effect::RemovePending(claim.object_id));
         }
@@ -3267,6 +3486,14 @@ pub fn materialize_publication_page<S: AccountRows>(
             effects.push(Effect::UpdateObjectUnreferencedSince {
                 id: claim.object_id,
                 at: Some(now),
+            });
+        }
+        if reservation.state == ReservationState::Expired {
+            // An expired staged publication refunded its whole reservation,
+            // these uploads' bytes included, when it rolled back.
+            effects.push(Effect::SetObjectRefunded {
+                id: claim.object_id,
+                refunded: true,
             });
         }
         effects.push(Effect::RemovePending(claim.object_id));
