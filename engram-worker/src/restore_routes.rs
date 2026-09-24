@@ -42,24 +42,31 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     // A pin must never coexist with an executing delete of an object it
     // covers: the executor awaits R2 between its last check and the delete.
-    if let RestoreRequest::Set { device, rank, .. } = &request {
-        if let Err(error) = rows_sql::reclamation_tasks::pin_set_admission(rows, device, *rank) {
-            return Some(match error {
-                RowsError::Conflict(code) => typed_error(409, &code),
-                other => Response::error(other.to_string(), 500),
-            });
-        }
-    }
-    let effects = match restore_effects(rows, request) {
-        Ok(effects) => effects,
-        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
-            return Some(typed_error(409, &code));
-        }
-        Err(RowsError::NotFound(code)) => return Some(typed_error(404, &code)),
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
-    };
-    Some(match apply_effects(rows, account_do, effects).await {
+    // The admission check, the effects and their write run as ONE storage
+    // transaction, so nothing can land between the check and the insert.
+    let admitted = account_do
+        .in_row_transaction(rows, move |page| {
+            match &request {
+                RestoreRequest::Set { device, rank, .. } => {
+                    rows_sql::reclamation_tasks::pin_set_admission(page, device, *rank)?
+                }
+                RestoreRequest::Renew { pin_id, .. } => {
+                    rows_sql::reclamation_tasks::pin_renew_admission(
+                        page,
+                        pin_id,
+                        page.request_time(),
+                    )?
+                }
+                RestoreRequest::Release { .. } => {}
+            }
+            let effects = restore_effects(&*page, request)?;
+            page.apply(&effects)
+        })
+        .await;
+    Some(match admitted {
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => typed_error(409, &code),
+        Err(RowsError::NotFound(code)) => typed_error(404, &code),
         Err(error) => Response::error(error.to_string(), 500),
     })
 }
@@ -104,6 +111,11 @@ fn restore_effects(
             let mut pin = rows
                 .pin(&pin_id)?
                 .ok_or_else(|| RowsError::NotFound("pin".into()))?;
+            // An expired pin protects nothing any more, so renewing it would
+            // be a new pin in effect; it must be set (and admitted) as one.
+            if pin.expires_at <= rows.request_time() {
+                return Err(RowsError::Conflict("pin_expired_renew_refused".into()));
+            }
             if expires_at <= pin.expires_at {
                 return Err(RowsError::Conflict("pin_expiry_not_advanced".into()));
             }
@@ -167,5 +179,44 @@ mod tests {
         let effects = restore_effects(&rows, RestoreRequest::Release { pin_id: [4; 16] }).unwrap();
         rows.apply(&effects).unwrap();
         assert!(rows.pin(&[4; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn renewing_an_expired_pin_is_refused() {
+        let mut rows = MemRows::new();
+        rows.set_request_time(10);
+        rows.apply(&[
+            Effect::InsertGeneration(GenerationRow {
+                device: [1; 16],
+                rank: 1,
+                manifest_id: [2; 16],
+                commit_hash: [3; 32],
+                parent_manifest_id: None,
+                published_at: 1,
+                key_epoch: 0,
+                state: GenerationState::Retained,
+                retire_after: None,
+            }),
+            Effect::InsertPin(super::PinRow {
+                pin_id: [4; 16],
+                device: [1; 16],
+                rank: 1,
+                created_at: 1,
+                expires_at: 10,
+            }),
+        ])
+        .unwrap();
+        assert_eq!(
+            restore_effects(
+                &rows,
+                RestoreRequest::Renew {
+                    pin_id: [4; 16],
+                    expires_at: 50,
+                },
+            ),
+            Err(super::RowsError::Conflict(
+                "pin_expired_renew_refused".into()
+            ))
+        );
     }
 }

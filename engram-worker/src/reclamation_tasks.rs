@@ -1321,6 +1321,27 @@ pub fn pin_set_admission<B: SqlBackend>(rows: &SqlRows<B>, device: &Pseudonym, r
     Ok(())
 }
 
+/// Admission check for `PinRenew`, the same fence as `PinSet`. Renewing
+/// extends a pin's protection, so it is refused while any object the pinned
+/// generation supports carries a delete claim, and refused outright once the
+/// pin has expired (an expired pin protects nothing; bringing it back is a
+/// new pin in effect and must go through `PinSet`).
+pub fn pin_renew_admission<B: SqlBackend>(rows: &SqlRows<B>, pin_id: &PinId, now: u64) -> R<()> {
+    let pin = rows
+        .pin(pin_id)?
+        .ok_or_else(|| RowsError::NotFound("pin".into()))?;
+    if pin.expires_at <= now {
+        return Err(RowsError::Conflict("pin_expired_renew_refused".into()));
+    }
+    if rows
+        .generation(&pin.device, pin.rank)?
+        .is_some_and(|generation| matches!(generation.state, GenerationState::Deleting(_)))
+    {
+        return Err(RowsError::Conflict("generation_deleting".into()));
+    }
+    pin_set_admission(rows, &pin.device, pin.rank)
+}
+
 /// Row effects of `SessionRootsAttest`, computed from the rows as they are
 /// NOW: the route heads R2 first, and the delete executor may have claimed
 /// or deleted a root during those awaits. A root that is `DeletePending`,

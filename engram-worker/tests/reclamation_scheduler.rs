@@ -1087,3 +1087,128 @@ fn a_failed_commit_is_not_reported_as_success() {
         Err(RowsError::Conflict("x".into()))
     );
 }
+
+#[test]
+fn a_pin_renew_at_any_executor_await_is_refused_while_the_delete_runs() {
+    let total = awaits_in_one_page();
+    for inject_at in 1..=total {
+        for leftover_expired in [true, false] {
+            let (rows, victim, now) = claimed_retired_object();
+            let renew_rows = RefCell::new(rows.fork());
+            let renewed = std::rc::Rc::new(Cell::new(false));
+            let renewed_in_hook = std::rc::Rc::clone(&renewed);
+            let io = FakeR2::new(
+                inject_at,
+                Box::new(move |_| {
+                    let mut renew_rows = renew_rows.borrow_mut();
+                    // A pin row for the generation that some earlier path left
+                    // behind: expired, or (bypassing PinSet) still live.
+                    let pin = PinRow {
+                        pin_id: [0x6b; 16],
+                        device: DEVICE,
+                        rank: 1,
+                        created_at: now - 10,
+                        expires_at: if leftover_expired {
+                            now - 1
+                        } else {
+                            now + 1_000
+                        },
+                    };
+                    renew_rows.apply(&[Effect::InsertPin(pin.clone())]).unwrap();
+                    // The PinRenew route: admission, then the extended pin.
+                    if tasks::pin_renew_admission(&renew_rows, &pin.pin_id, now).is_ok() {
+                        renew_rows
+                            .apply(&[Effect::InsertPin(PinRow {
+                                expires_at: now + PAST_GRACE,
+                                ..pin
+                            })])
+                            .unwrap();
+                        renewed_in_hook.set(true);
+                    }
+                }),
+                Box::new(|_| None),
+            );
+            io.objects.borrow_mut().insert(payload_key(&victim), 40);
+            execute_with(&rows, &io, now);
+            let deleted = state_of(&rows, &victim) == ObjectState::Deleted;
+            assert!(
+                !renewed.get() || deleted && inject_at == total,
+                "renew admitted while the delete was live (await {inject_at}, expired leftover {leftover_expired})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wrong_refund_marker_only_over_charges_and_never_advances_deletion() {
+    // The backfill marks existing DeletePending rows whose
+    // unreferenced_since >= claim_expiry as refunded. A committed upload that
+    // was materialized after its reservation expiry matches that too, and
+    // is still charged: this is the wrong mark.
+    let mut rows = account_rows();
+    let wrongly_marked = [0x88; 16];
+    let unmarked = [0x89; 16];
+    let row = |object_id: [u8; 16]| ObjectRow {
+        object_id,
+        object_type: engram_core::envelope::ObjectType::Chunk as u8,
+        state: ObjectState::DeletePending,
+        wire_len: 25,
+        wire_b3: [object_id[0]; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: Some(T0 + 5),
+        session_provenance: None,
+        claim_expiry: if object_id == wrongly_marked {
+            Some(T0)
+        } else {
+            Some(T0 + 10)
+        },
+    };
+    let mut registers = rows.registers().unwrap();
+    registers.used_bytes = 50; // both are charged
+    rows.apply(&[
+        Effect::UpdateRegisters(registers),
+        Effect::InsertObject(row(wrongly_marked)),
+        Effect::InsertObject(row(unmarked)),
+    ])
+    .unwrap();
+    // Run the one-time backfill as an account that predates it would.
+    rows.counting()
+        .exec_direct("DELETE FROM v2_reclamation_meta", &[])
+        .unwrap();
+    rows.prepare_publish_schema().unwrap();
+    assert!(rows.object_refunded(&wrongly_marked).unwrap());
+    assert!(!rows.object_refunded(&unmarked).unwrap());
+    // The backfill writes only markers and totals: the object rows, and so
+    // every claim input, are untouched.
+    assert_eq!(
+        rows.object(&wrongly_marked).unwrap().unwrap(),
+        row(wrongly_marked)
+    );
+
+    // Claim eligibility ignores the marker: both refused inside grace and
+    // both admitted at the same instant after it.
+    let inside = T0 + 5 + RECLAMATION_GRACE_MS - 1;
+    for id in [wrongly_marked, unmarked] {
+        assert_eq!(
+            engram_core::cloud::reclamation::claim_delete(&rows, id, inside),
+            Err(RowsError::Conflict("delete_grace_not_elapsed".into()))
+        );
+    }
+    let past = T0 + 5 + RECLAMATION_GRACE_MS;
+    for id in [wrongly_marked, unmarked] {
+        let effects = engram_core::cloud::reclamation::claim_delete(&rows, id, past).unwrap();
+        rows.apply(&effects).unwrap();
+    }
+    // Confirm: the unmarked row is subtracted, the wrongly marked one is not,
+    // so the account stays over-charged by exactly its bytes.
+    for id in [wrongly_marked, unmarked] {
+        let token = rows.delete_claim(&id).unwrap().unwrap().token;
+        assert_eq!(
+            tasks::delete_execute_decision(&rows, &token, past + 200_000),
+            ExecuteDecision::Delete
+        );
+        assert!(tasks::delete_execute_confirm(&mut rows, &token, past + 200_000).unwrap());
+    }
+    assert_eq!(rows.registers().unwrap().used_bytes, 25);
+}
