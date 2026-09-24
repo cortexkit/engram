@@ -350,14 +350,37 @@ fn main() -> Result<(), ModuleError> {
         return Ok(());
     }
 
-    tokio::runtime::Builder::new_multi_thread()
+    run_to_completion(async {
+        let config = ModuleConfig::from_env()?;
+        run(config).await
+    })
+}
+
+/// How long a finished module waits for blocking work still running on the
+/// runtime (a publish or capture started on `spawn_blocking`) before exiting.
+const BLOCKING_WORK_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run the module to completion, then exit promptly even if blocking work is
+/// still running.
+///
+/// Dropping a Tokio runtime waits for every `spawn_blocking` task to finish.
+/// A publish runs for hours on that pool, so when the daemon closed the
+/// connection (every daemon restart) the module outlived its own EOF until the
+/// supervisor's 25 s deadline and was killed by SIGTERM, which records as an
+/// unclean exit. Abandoning the blocking work after a short grace is exactly
+/// what that SIGTERM did anyway, and the work is built to survive it: a publish
+/// resumes from its first unconfirmed batch and SQLite writes are atomic.
+fn run_to_completion<F>(future: F) -> Result<(), ModuleError>
+where
+    F: std::future::Future<Output = Result<(), ModuleError>>,
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| ModuleError::Message(format!("runtime: {e}")))?
-        .block_on(async {
-            let config = ModuleConfig::from_env()?;
-            run(config).await
-        })
+        .map_err(|e| ModuleError::Message(format!("runtime: {e}")))?;
+    let result = runtime.block_on(future);
+    runtime.shutdown_timeout(BLOCKING_WORK_EXIT_GRACE);
+    result
 }
 
 struct ModuleConfig {
@@ -12233,6 +12256,28 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module whose connection closed must exit without waiting for blocking
+    /// work still in flight. The blocking task here sleeps far longer than the
+    /// test allows; a runtime that waited for it (a plain drop) fails the bound.
+    /// The control is that the future's own result still comes back.
+    #[test]
+    fn the_module_exits_promptly_while_blocking_work_is_still_running() {
+        let started = std::time::Instant::now();
+        let result = run_to_completion(async {
+            tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(60)));
+            Err(ModuleError::Message("connection closed".into()))
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&result, Err(ModuleError::Message(m)) if m == "connection closed"),
+            "the module's own result must be returned: {result:?}"
+        );
+        assert!(
+            elapsed < BLOCKING_WORK_EXIT_GRACE + std::time::Duration::from_secs(3),
+            "exit waited {elapsed:?} for blocking work"
+        );
+    }
 
     /// The manifest's provenance must carry only facts this binary can vouch
     /// for. The expected schema version comes from a real store migrated to
