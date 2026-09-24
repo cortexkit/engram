@@ -2034,6 +2034,10 @@ impl<B: SqlBackend> SqlRows<B> {
             // pseudonym. See `SqlRows::bound_device`.
             "CREATE TABLE IF NOT EXISTS v2_roster_keys (device BLOB PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
+            // The devices that must still confirm the latest reseed. The
+            // `reseed_unacked` flag above is kept equal to "this table is
+            // non-empty" by the one effect that writes either.
+            "CREATE TABLE IF NOT EXISTS v2_reseed_pending (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_roots (session_ref BLOB NOT NULL, device BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,device,object_id))",
             "CREATE INDEX IF NOT EXISTS v2_session_roots_object ON v2_session_roots(object_id)",
@@ -2297,6 +2301,26 @@ impl<B: SqlBackend> SqlRows<B> {
             }
             return Ok(());
         }
+        if let Effect::SetReseedPending(devices) = effect {
+            self.counting
+                .exec_direct("DELETE FROM v2_reseed_pending", &[])
+                .map_err(RowsError::Storage)?;
+            for device in devices {
+                self.counting
+                    .exec_direct(
+                        "INSERT OR IGNORE INTO v2_reseed_pending (device) VALUES (?)",
+                        &[SqlParam::Blob(device.to_vec())],
+                    )
+                    .map_err(RowsError::Storage)?;
+            }
+            self.counting
+                .exec_direct(
+                    "INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)",
+                    &[SqlParam::Integer(i64::from(!devices.is_empty()))],
+                )
+                .map_err(RowsError::Storage)?;
+            return Ok(());
+        }
         let (sql, params) = match effect {
             Effect::InsertPending(row) => (
                 "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
@@ -2357,7 +2381,7 @@ impl<B: SqlBackend> SqlRows<B> {
             ),
             Effect::InsertChain(row) => ("INSERT OR REPLACE INTO v2_control_chain (seq,wire) VALUES (?,?)", vec![SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.wire.clone())]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
-            Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
+            Effect::SetReseedPending(_) => unreachable!("handled above"),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
             Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
@@ -3087,6 +3111,19 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             )
             .map_err(RowsError::Storage)?;
         Ok(rows.first().is_some_and(|row| row.deref().value != 0))
+    }
+
+    fn reseed_pending(&self) -> R<Vec<Pseudonym>> {
+        let rows = self
+            .counting
+            .query_typed::<V2RosterSqlRow>(
+                "SELECT device FROM v2_reseed_pending ORDER BY device",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.iter()
+            .map(|row| fixed(row.device.clone(), "reseed pending device"))
+            .collect()
     }
 
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {

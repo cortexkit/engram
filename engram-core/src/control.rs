@@ -83,6 +83,231 @@ pub enum RecordBody {
         device_pseudonym: [u8; 16],
         ts: u64,
     },
+    /// A destructive or protection-loosening account operation. The Worker
+    /// applies the effect it derives from these typed fields, in the same
+    /// transaction that appends the record, so what was signed is exactly
+    /// what was done and every device replaying the chain can see it.
+    Lifecycle(LifecycleAct),
+}
+
+/// Most entries one batched lifecycle act may carry. Every list in a
+/// `LifecycleAct` is bounded by this, so the largest record (1,024 floors of
+/// 40 bytes) stays around 40 KiB: far under the 1 MiB control-record cap even
+/// after the lifecycle route's JSON byte-array encoding multiplies it.
+pub const LIFECYCLE_BATCH_MAX: usize = 1_024;
+
+/// One floor a `ReleaseEntryFloors` act releases: the device, the entry
+/// pseudonym, and the rank the release acknowledges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EntryFloor {
+    pub device: [u8; 16],
+    pub entry: [u8; 16],
+    pub rank: u64,
+}
+
+/// The operations that need an enrolled device's (or, for
+/// `ReseedOverride`, the recovery authority's) signature on top of the
+/// account login. Wire order: one act tag byte, then the fields below in
+/// declaration order; lists are a u32 count followed by fixed-size entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleAct {
+    /// Start deleting the whole account.
+    PurgeRequest,
+    /// Set the retention window. `keep_days: None` means no age bound; it is
+    /// encoded as a presence byte (0 or 1) followed by a u32 that is 0 when
+    /// absent, so the encoding stays fixed-length.
+    RetentionPolicySet {
+        keep_generations: u64,
+        keep_days: Option<u32>,
+    },
+    /// Release the "never retire the last object-complete copy" floor for
+    /// each named entry.
+    ReleaseEntryFloors { floors: Vec<EntryFloor> },
+    /// Queue each named `ProtectedUnknown` object for deletion.
+    ReclaimUnknown { objects: Vec<[u8; 16]> },
+    /// Advance the account generation; every other device must confirm.
+    Reseed { account_generation: u32 },
+    /// The signing device confirms itself after a reseed.
+    ReseedConfirm { account_generation: u32 },
+    /// The recovery authority confirms the named devices without their
+    /// signatures (for devices that will never come back).
+    ReseedOverride {
+        account_generation: u32,
+        devices: Vec<[u8; 16]>,
+    },
+    /// Lower the account quota. Raising needs no device signature.
+    QuotaLower { quota_bytes: u64 },
+}
+
+impl LifecycleAct {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::PurgeRequest => 0,
+            Self::RetentionPolicySet { .. } => 1,
+            Self::ReleaseEntryFloors { .. } => 2,
+            Self::ReclaimUnknown { .. } => 3,
+            Self::Reseed { .. } => 4,
+            Self::ReseedConfirm { .. } => 5,
+            Self::ReseedOverride { .. } => 6,
+            Self::QuotaLower { .. } => 7,
+        }
+    }
+
+    fn encode(&self, e: &mut Vec<u8>) {
+        e.push(self.tag());
+        match self {
+            Self::PurgeRequest => {}
+            Self::RetentionPolicySet {
+                keep_generations,
+                keep_days,
+            } => {
+                e.extend_from_slice(&keep_generations.to_le_bytes());
+                e.push(u8::from(keep_days.is_some()));
+                e.extend_from_slice(&keep_days.unwrap_or(0).to_le_bytes());
+            }
+            Self::ReleaseEntryFloors { floors } => {
+                e.extend_from_slice(&(floors.len() as u32).to_le_bytes());
+                for floor in floors {
+                    e.extend_from_slice(&floor.device);
+                    e.extend_from_slice(&floor.entry);
+                    e.extend_from_slice(&floor.rank.to_le_bytes());
+                }
+            }
+            Self::ReclaimUnknown { objects } => {
+                e.extend_from_slice(&(objects.len() as u32).to_le_bytes());
+                for object in objects {
+                    e.extend_from_slice(object);
+                }
+            }
+            Self::Reseed { account_generation } | Self::ReseedConfirm { account_generation } => {
+                e.extend_from_slice(&account_generation.to_le_bytes());
+            }
+            Self::ReseedOverride {
+                account_generation,
+                devices,
+            } => {
+                e.extend_from_slice(&account_generation.to_le_bytes());
+                e.extend_from_slice(&(devices.len() as u32).to_le_bytes());
+                for device in devices {
+                    e.extend_from_slice(device);
+                }
+            }
+            Self::QuotaLower { quota_bytes } => {
+                e.extend_from_slice(&quota_bytes.to_le_bytes());
+            }
+        }
+    }
+
+    /// Decode an act from exactly `b`; trailing bytes, an unknown tag, a
+    /// presence byte other than 0/1, or a list longer than
+    /// `LIFECYCLE_BATCH_MAX` all refuse.
+    fn decode(b: &[u8]) -> Option<Self> {
+        let (&tag, rest) = b.split_first()?;
+        let u32_at = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(rest.get(at..at + 4)?.try_into().ok()?))
+        };
+        let u64_at = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(rest.get(at..at + 8)?.try_into().ok()?))
+        };
+        let b16_at = |at: usize| -> Option<[u8; 16]> { rest.get(at..at + 16)?.try_into().ok() };
+        // A u32 count at `at`, bounded, followed by exactly `count` entries of
+        // `width` bytes that end the act.
+        let list = |at: usize, width: usize| -> Option<usize> {
+            let count = u32_at(at)? as usize;
+            (count <= LIFECYCLE_BATCH_MAX && rest.len() == at + 4 + count * width).then_some(count)
+        };
+        let (act, len) = match tag {
+            0 => (Self::PurgeRequest, 0),
+            1 => {
+                let keep_days = match (*rest.get(8)?, u32_at(9)?) {
+                    (0, 0) => None,
+                    (1, days) => Some(days),
+                    _ => return None,
+                };
+                (
+                    Self::RetentionPolicySet {
+                        keep_generations: u64_at(0)?,
+                        keep_days,
+                    },
+                    13,
+                )
+            }
+            2 => {
+                let count = list(0, 40)?;
+                let floors = (0..count)
+                    .map(|i| {
+                        let at = 4 + i * 40;
+                        Some(EntryFloor {
+                            device: b16_at(at)?,
+                            entry: b16_at(at + 16)?,
+                            rank: u64_at(at + 32)?,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (Self::ReleaseEntryFloors { floors }, 4 + count * 40)
+            }
+            3 => {
+                let count = list(0, 16)?;
+                let objects = (0..count)
+                    .map(|i| b16_at(4 + i * 16))
+                    .collect::<Option<Vec<_>>>()?;
+                (Self::ReclaimUnknown { objects }, 4 + count * 16)
+            }
+            4 => (
+                Self::Reseed {
+                    account_generation: u32_at(0)?,
+                },
+                4,
+            ),
+            5 => (
+                Self::ReseedConfirm {
+                    account_generation: u32_at(0)?,
+                },
+                4,
+            ),
+            6 => {
+                let count = list(4, 16)?;
+                let devices = (0..count)
+                    .map(|i| b16_at(8 + i * 16))
+                    .collect::<Option<Vec<_>>>()?;
+                (
+                    Self::ReseedOverride {
+                        account_generation: u32_at(0)?,
+                        devices,
+                    },
+                    8 + count * 16,
+                )
+            }
+            7 => (
+                Self::QuotaLower {
+                    quota_bytes: u64_at(0)?,
+                },
+                8,
+            ),
+            _ => return None,
+        };
+        (rest.len() == len).then_some(act)
+    }
+
+    /// The act's list entries, as raw bytes, when it carries a batch. Used by
+    /// the verifier to refuse empty, oversized and duplicated batches.
+    fn batch_keys(&self) -> Option<Vec<Vec<u8>>> {
+        match self {
+            Self::ReleaseEntryFloors { floors } => Some(
+                floors
+                    .iter()
+                    .map(|floor| [floor.device.as_slice(), floor.entry.as_slice()].concat())
+                    .collect(),
+            ),
+            Self::ReclaimUnknown { objects } => {
+                Some(objects.iter().map(|object| object.to_vec()).collect())
+            }
+            Self::ReseedOverride { devices, .. } => {
+                Some(devices.iter().map(|device| device.to_vec()).collect())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl RecordBody {
@@ -95,6 +320,7 @@ impl RecordBody {
             Self::RecoveryReset { .. } => 4,
             Self::GcPlan { .. } => 5,
             Self::RosterRekey { .. } => 6,
+            Self::Lifecycle(_) => 7,
         }
     }
 }
@@ -199,6 +425,7 @@ pub fn encode_record(parent: &[u8; 32], seq: u64, signer: &[u8; 32], body: &Reco
             e.extend_from_slice(device_pseudonym);
             e.extend_from_slice(&ts.to_le_bytes());
         }
+        RecordBody::Lifecycle(act) => act.encode(&mut e),
     }
     e
 }
@@ -314,6 +541,7 @@ pub fn record_from_bytes(wire: &[u8]) -> Option<ControlRecord> {
             },
             88,
         ),
+        7 => (RecordBody::Lifecycle(LifecycleAct::decode(b)?), b.len()),
         _ => return None,
     };
     if b.len() != body_len {
@@ -590,6 +818,37 @@ impl RosterFold {
                 }
                 self.state.devices.remove(old_pubkey);
                 self.state.devices.insert(*new_pubkey, *device_pseudonym);
+            }
+            RecordBody::Lifecycle(act) => {
+                // `ReseedOverride` confirms devices WITHOUT their signatures,
+                // so only the current recovery authority (the same key that
+                // may sign `RecoveryReset`) can sign it. Every other act,
+                // including `ReseedConfirm` (which confirms its own signer),
+                // needs a key in the roster at this seq.
+                let authorised = match act {
+                    LifecycleAct::ReseedOverride { .. } => {
+                        r.signer_pubkey == self.state.recovery_authority
+                    }
+                    _ => self.state.devices.contains_key(&r.signer_pubkey),
+                };
+                if !authorised {
+                    return Err(ChainError::UnauthorizedSigner { seq });
+                }
+                if let Some(keys) = act.batch_keys() {
+                    if keys.is_empty() || keys.len() > LIFECYCLE_BATCH_MAX {
+                        return Err(ChainError::Invalid {
+                            seq,
+                            why: "lifecycle batch must hold 1..=LIFECYCLE_BATCH_MAX entries",
+                        });
+                    }
+                    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+                    if distinct.len() != keys.len() {
+                        return Err(ChainError::Invalid {
+                            seq,
+                            why: "lifecycle batch repeats an entry",
+                        });
+                    }
+                }
             }
         }
 
@@ -1201,6 +1460,118 @@ mod tests {
         ));
     }
 
+    /// Lifecycle signer rules: every act needs a roster key at its seq,
+    /// except `ReseedOverride`, which only the current recovery authority may
+    /// sign (a roster device cannot, and a rotated-out authority cannot).
+    #[test]
+    fn lifecycle_signer_rules() {
+        let d1 = key(1);
+        let outsider = key(7);
+        let rec1 = key(9);
+        let rec2 = key(10);
+        for act in super::wire_tests::every_lifecycle_act() {
+            let override_act = matches!(act, LifecycleAct::ReseedOverride { .. });
+            let mut chain = vec![genesis(&d1, &rec1)];
+            extend(&mut chain, &d1, RecordBody::Lifecycle(act.clone()));
+            assert_eq!(
+                verify_chain(&chain).is_ok(),
+                !override_act,
+                "roster device signing {act:?}"
+            );
+            let mut chain = vec![genesis(&d1, &rec1)];
+            extend(&mut chain, &outsider, RecordBody::Lifecycle(act.clone()));
+            assert_eq!(
+                verify_chain(&chain),
+                Err(ChainError::UnauthorizedSigner { seq: 1 }),
+                "non-roster key signing {act:?}"
+            );
+            let mut chain = vec![genesis(&d1, &rec1)];
+            extend(&mut chain, &rec1, RecordBody::Lifecycle(act.clone()));
+            assert_eq!(
+                verify_chain(&chain).is_ok(),
+                override_act,
+                "recovery authority signing {act:?}"
+            );
+        }
+        // After a key rotation the old recovery authority has no override
+        // power; the new one does.
+        let override_act = RecordBody::Lifecycle(LifecycleAct::ReseedOverride {
+            account_generation: 2,
+            devices: vec![[3; 16]],
+        });
+        let mut chain = vec![genesis(&d1, &rec1)];
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0xDD; 32],
+                new_wrapper_ct_hash: [0xEE; 32],
+                new_recovery_authority_pubkey: pk(&rec2),
+                bmk_commitment: [0; 32],
+                ts: 2,
+            },
+        );
+        let mut stale = chain.clone();
+        extend(&mut stale, &rec1, override_act.clone());
+        assert_eq!(
+            verify_chain(&stale),
+            Err(ChainError::UnauthorizedSigner { seq: 2 })
+        );
+        extend(&mut chain, &rec2, override_act);
+        assert!(verify_chain(&chain).is_ok());
+    }
+
+    /// Batched acts must name at least one entry and no entry twice.
+    #[test]
+    fn lifecycle_batches_refuse_empty_and_repeated_entries() {
+        let d1 = key(1);
+        let rec = key(9);
+        for act in [
+            LifecycleAct::ReclaimUnknown { objects: vec![] },
+            LifecycleAct::ReclaimUnknown {
+                objects: vec![[1; 16], [1; 16]],
+            },
+            LifecycleAct::ReleaseEntryFloors {
+                floors: vec![
+                    EntryFloor {
+                        device: [1; 16],
+                        entry: [2; 16],
+                        rank: 1,
+                    },
+                    EntryFloor {
+                        device: [1; 16],
+                        entry: [2; 16],
+                        rank: 2,
+                    },
+                ],
+            },
+        ] {
+            let mut chain = vec![genesis(&d1, &rec)];
+            extend(&mut chain, &d1, RecordBody::Lifecycle(act.clone()));
+            assert!(
+                matches!(
+                    verify_chain(&chain),
+                    Err(ChainError::Invalid { seq: 1, .. })
+                ),
+                "{act:?} was accepted"
+            );
+        }
+        let mut chain = vec![genesis(&d1, &rec)];
+        extend(
+            &mut chain,
+            &rec,
+            RecordBody::Lifecycle(LifecycleAct::ReseedOverride {
+                account_generation: 1,
+                devices: vec![],
+            }),
+        );
+        assert!(matches!(
+            verify_chain(&chain),
+            Err(ChainError::Invalid { seq: 1, .. })
+        ));
+    }
+
     /// The enrollment BMK check (§11): a transferred BMK verifies
     /// against the chain's commitment; a MITM-substituted one fails.
     #[test]
@@ -1271,6 +1642,9 @@ mod wire_tests {
                 ts: 28,
             },
         ];
+        let bodies = bodies
+            .into_iter()
+            .chain(every_lifecycle_act().into_iter().map(RecordBody::Lifecycle));
         for body in bodies {
             let r = sign_record([0x42; 32], 9, &d, body);
             let wire = record_to_bytes(&r);
@@ -1303,5 +1677,140 @@ mod wire_tests {
         let mut bad_tag = wire.clone();
         bad_tag[0] = 9;
         assert!(record_from_bytes(&bad_tag).is_none(), "unknown type");
+    }
+
+    pub(super) fn every_lifecycle_act() -> Vec<LifecycleAct> {
+        vec![
+            LifecycleAct::PurgeRequest,
+            LifecycleAct::RetentionPolicySet {
+                keep_generations: 5,
+                keep_days: Some(30),
+            },
+            LifecycleAct::RetentionPolicySet {
+                keep_generations: 2,
+                keep_days: None,
+            },
+            LifecycleAct::ReleaseEntryFloors {
+                floors: vec![
+                    EntryFloor {
+                        device: [1; 16],
+                        entry: [2; 16],
+                        rank: 3,
+                    },
+                    EntryFloor {
+                        device: [4; 16],
+                        entry: [5; 16],
+                        rank: 6,
+                    },
+                ],
+            },
+            LifecycleAct::ReclaimUnknown {
+                objects: vec![[7; 16], [8; 16]],
+            },
+            LifecycleAct::Reseed {
+                account_generation: 9,
+            },
+            LifecycleAct::ReseedConfirm {
+                account_generation: 10,
+            },
+            LifecycleAct::ReseedOverride {
+                account_generation: 11,
+                devices: vec![[12; 16]],
+            },
+            LifecycleAct::QuotaLower { quota_bytes: 13 },
+        ]
+    }
+
+    /// The lifecycle encoding is exact: every field's bytes sit at a fixed,
+    /// documented offset, so the Worker and every chain reader derive the same
+    /// arguments from the signed bytes.
+    #[test]
+    fn lifecycle_encoding_is_fixed_order_little_endian() {
+        let body = |act: LifecycleAct| {
+            let canonical = encode_record(&[0; 32], 1, &[0; 32], &RecordBody::Lifecycle(act));
+            canonical[73..].to_vec()
+        };
+        let canonical = encode_record(
+            &[0; 32],
+            1,
+            &[0; 32],
+            &RecordBody::Lifecycle(LifecycleAct::PurgeRequest),
+        );
+        assert_eq!(canonical[0], 7, "lifecycle record type tag");
+        assert_eq!(body(LifecycleAct::PurgeRequest), vec![0]);
+        let mut expected = vec![1];
+        expected.extend_from_slice(&5u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&30u32.to_le_bytes());
+        assert_eq!(
+            body(LifecycleAct::RetentionPolicySet {
+                keep_generations: 5,
+                keep_days: Some(30)
+            }),
+            expected
+        );
+        let mut expected = vec![6];
+        expected.extend_from_slice(&11u32.to_le_bytes());
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&[12; 16]);
+        assert_eq!(
+            body(LifecycleAct::ReseedOverride {
+                account_generation: 11,
+                devices: vec![[12; 16]]
+            }),
+            expected
+        );
+        let mut expected = vec![7];
+        expected.extend_from_slice(&13u64.to_le_bytes());
+        assert_eq!(body(LifecycleAct::QuotaLower { quota_bytes: 13 }), expected);
+    }
+
+    /// Malformed lifecycle bodies refuse to decode: a non-canonical
+    /// `keep_days` presence byte, a list count that disagrees with the bytes
+    /// present, a list longer than the batch cap, and an unknown act tag.
+    #[test]
+    fn lifecycle_decode_is_strict() {
+        let d = SigningKey::from_bytes(&[1; 32]);
+        let wire = |act: LifecycleAct| {
+            record_to_bytes(&sign_record([0; 32], 1, &d, RecordBody::Lifecycle(act)))
+        };
+        // Body starts at 73; the signature is the last 64 bytes (never
+        // re-verified by the decoder, so byte edits exercise decoding alone).
+        let mut presence = wire(LifecycleAct::RetentionPolicySet {
+            keep_generations: 1,
+            keep_days: None,
+        });
+        presence[73 + 1 + 8] = 2;
+        assert!(record_from_bytes(&presence).is_none(), "presence byte 2");
+        let mut hidden_days = wire(LifecycleAct::RetentionPolicySet {
+            keep_generations: 1,
+            keep_days: None,
+        });
+        hidden_days[73 + 1 + 9] = 4;
+        assert!(
+            record_from_bytes(&hidden_days).is_none(),
+            "absent keep_days must encode as zero"
+        );
+        let mut count = wire(LifecycleAct::ReclaimUnknown {
+            objects: vec![[1; 16], [2; 16]],
+        });
+        count[73 + 1] = 3;
+        assert!(record_from_bytes(&count).is_none(), "count past the bytes");
+        let oversized = wire(LifecycleAct::ReclaimUnknown {
+            objects: (0..=LIFECYCLE_BATCH_MAX as u32)
+                .map(|i| {
+                    let mut id = [0; 16];
+                    id[..4].copy_from_slice(&i.to_le_bytes());
+                    id
+                })
+                .collect(),
+        });
+        assert!(
+            record_from_bytes(&oversized).is_none(),
+            "batch over the cap"
+        );
+        let mut unknown = wire(LifecycleAct::PurgeRequest);
+        unknown[73] = 8;
+        assert!(record_from_bytes(&unknown).is_none(), "unknown act tag");
     }
 }
