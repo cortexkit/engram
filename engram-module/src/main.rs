@@ -3194,7 +3194,6 @@ impl EngramState {
             target.retention_set(
                 current.account_id,
                 current.device_seed,
-                current.control_head,
                 u64::from(retention_n),
             )
         })

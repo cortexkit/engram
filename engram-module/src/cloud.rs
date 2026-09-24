@@ -703,11 +703,54 @@ impl CloudTarget {
         nonce
     }
 
+    /// Sign a lifecycle act with the device key at the account's current
+    /// chain tip and send it to the lifecycle route under the account JWT.
+    ///
+    /// The Worker refuses destructive lifecycle operations on the account JWT
+    /// alone: each must arrive as a control record signed by a roster device,
+    /// whose parent is the current head. The tip is read from the Worker's own
+    /// chain (verified from genesis here) rather than the local head, because
+    /// another device may have moved it since this one last synced; a record
+    /// signed on any other parent is refused, never applied.
+    fn post_lifecycle_act(
+        &self,
+        account_id: &[u8; 16],
+        signer: &ed25519_dalek::SigningKey,
+        act: engram_core::control::LifecycleAct,
+    ) -> Result<serde_json::Value, CloudError> {
+        let records = self
+            .get_chain_with_account_jwt(account_id, 0)?
+            .iter()
+            .map(|wire| {
+                engram_core::control::record_from_bytes(wire)
+                    .ok_or_else(|| CloudError::Http("malformed control record in chain".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let roster = engram_core::control::verify_chain(&records)
+            .map_err(|error| CloudError::Http(format!("control chain invalid: {error:?}")))?;
+        if roster.account_id != *account_id {
+            return Err(CloudError::Http(
+                "control chain belongs to another account".into(),
+            ));
+        }
+        let record = engram_core::control::sign_record(
+            roster.head,
+            roster.head_seq + 1,
+            signer,
+            engram_core::control::RecordBody::Lifecycle(act),
+        );
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "signed_act",
+            "record": engram_core::control::record_to_bytes(&record),
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        self.post_family_with_account_jwt(account_id, "lifecycle", body, None)
+    }
+
     pub fn retention_set(
         &self,
         account_id: [u8; 16],
-        _device_seed: [u8; 32],
-        _control_head: [u8; 32],
+        device_seed: [u8; 32],
         keep_last_n: u64,
     ) -> Result<serde_json::Value, CloudError> {
         if keep_last_n == 0 {
@@ -715,13 +758,14 @@ impl CloudTarget {
                 "retention policy requires keepLastN >= 1".into(),
             ));
         }
-        let body = serde_json::to_vec(&serde_json::json!({
-            "operation": "retention_policy_set",
-            "keep_generations": keep_last_n,
-            "keep_days": null,
-        }))
-        .map_err(|error| CloudError::Http(error.to_string()))?;
-        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let mutation = self.post_lifecycle_act(
+            &account_id,
+            &ed25519_dalek::SigningKey::from_bytes(&device_seed),
+            engram_core::control::LifecycleAct::RetentionPolicySet {
+                keep_generations: keep_last_n,
+                keep_days: None,
+            },
+        );
         let state = self.get_state(&account_id);
         match state {
             Ok(state)
@@ -930,13 +974,13 @@ impl CloudTarget {
     pub fn purge_request(
         &self,
         account_id: [u8; 16],
-        _signer: &ed25519_dalek::SigningKey,
+        signer: &ed25519_dalek::SigningKey,
     ) -> Result<serde_json::Value, CloudError> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "operation": "purge_request",
-        }))
-        .map_err(|error| CloudError::Http(error.to_string()))?;
-        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let mutation = self.post_lifecycle_act(
+            &account_id,
+            signer,
+            engram_core::control::LifecycleAct::PurgeRequest,
+        );
         let state = self.get_state(&account_id);
         match state {
             Ok(state)
@@ -960,15 +1004,33 @@ impl CloudTarget {
     pub fn quota_adjust(
         &self,
         account_id: [u8; 16],
-        _signer: &ed25519_dalek::SigningKey,
+        signer: &ed25519_dalek::SigningKey,
         new_quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "operation": "quota_set",
-            "quota_bytes": new_quota_bytes,
-        }))
-        .map_err(|error| CloudError::Http(error.to_string()))?;
-        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        // Raising the quota is a plain account-JWT request. Lowering it can
+        // stop every publish, so the Worker takes it only as a device-signed
+        // `QuotaLower` record.
+        let current = self
+            .get_state(&account_id)?
+            .get("quota_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| CloudError::Http("state response has no quota_bytes".into()))?;
+        let mutation = if new_quota_bytes < current {
+            self.post_lifecycle_act(
+                &account_id,
+                signer,
+                engram_core::control::LifecycleAct::QuotaLower {
+                    quota_bytes: new_quota_bytes,
+                },
+            )
+        } else {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "operation": "quota_set",
+                "quota_bytes": new_quota_bytes,
+            }))
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+            self.post_family_with_account_jwt(&account_id, "lifecycle", body, None)
+        };
         let state = self.get_state(&account_id);
         match state {
             Ok(state)
