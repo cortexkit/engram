@@ -123,6 +123,11 @@ impl EngramAccountDo {
         };
         rows.backfill_reservation_alarm()
             .map_err(|error| Error::RustError(error.to_string()))?;
+        // Arm every reclamation task whose work exists, so an account that has
+        // never had one (every account before the scheduler shipped) starts
+        // draining on its next request without any client action.
+        rows_sql::reclamation_tasks::ensure_reclamation_tasks(rows, Date::now().as_millis())
+            .map_err(|error| Error::RustError(error.to_string()))?;
         // Say out loud whether an obligation now exists. Without this line the
         // only observable is used_bytes, and a FLAT used_bytes cannot separate
         // "this object never woke, so nothing ran" from "the sweep ran and found
@@ -157,6 +162,10 @@ impl EngramAccountDo {
         .into_iter()
         .flatten()
         .map(|task| task.deadline)
+        .chain(
+            rows_sql::reclamation_tasks::earliest_reclamation_deadline(rows)
+                .map_err(|error| Error::RustError(error.to_string()))?,
+        )
         .min()
         {
             // workers-rs interprets integer alarm times as delays, not Unix timestamps.
@@ -249,6 +258,12 @@ impl EngramAccountDo {
             Some(response) => response,
             None => Response::error("not found", 404),
         };
+        // The alarm has no request path, yet the delete executor needs the
+        // account's R2 prefix; keep the id the first request names.
+        if let Some(account) = req.path().split('/').nth(2).and_then(hex_to_array::<16>) {
+            rows.record_account_identity(&hex(&account))
+                .map_err(|error| Error::RustError(error.to_string()))?;
+        }
         self.rearm_publish_alarm(&rows).await?;
         self.attach_test_counters(response?, &counters)
     }
@@ -265,6 +280,33 @@ impl EngramAccountDo {
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
 
+        let due = rows_sql::reclamation_tasks::due_reclamation_task(&rows, now)
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        // §7.4 priority: `retire` runs before the `expiry_sweep` slot (the
+        // publish machinery below), which runs before every other reclamation
+        // kind. One page per alarm; the re-arm sets the next wake.
+        let message = if due == Some(rows_sql::TaskKind::Retirement) {
+            self.run_reclamation_page(&mut rows, rows_sql::TaskKind::Retirement, now)
+                .await?
+        } else if let Some(message) = self.publish_page(&mut rows, now)? {
+            message.to_owned()
+        } else if let Some(kind) = due {
+            self.run_reclamation_page(&mut rows, kind, now).await?
+        } else {
+            "no row task due".to_owned()
+        };
+        self.rearm_publish_alarm(&rows).await?;
+        Response::ok(message)
+    }
+
+    /// One page of the publish machinery, which owns the `expiry_sweep` slot
+    /// of the §7.4 order: staged-publication rollback, HeadCas expiry,
+    /// publication materialization, then the reservation sweep.
+    fn publish_page<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> Result<Option<&'static str>> {
         if let Some(task) = rows
             .task(rows_sql::TaskKind::ExpirySweep)
             .map_err(|error| Error::RustError(error.to_string()))?
@@ -275,16 +317,9 @@ impl EngramAccountDo {
                     .ok_or_else(|| Error::RustError("invalid expiry task".into()))?;
                 let pub_id = hex_to_array::<16>(publication)
                     .ok_or_else(|| Error::RustError("invalid expiry publication".into()))?;
-                let next = rows_sql::expire_staged_publication_page(
-                    &mut rows,
-                    pub_id,
-                    Some(phase.to_owned()),
-                    now,
-                )
-                .map_err(|error| Error::RustError(error.to_string()))?;
-                let _ = next;
-                self.rearm_publish_alarm(&rows).await?;
-                return Response::ok("publication expiry advanced");
+                rows_sql::expire_staged_publication_page(rows, pub_id, Some(phase.to_owned()), now)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                return Ok(Some("publication expiry advanced"));
             }
         }
         if let Some(task) = rows
@@ -300,10 +335,9 @@ impl EngramAccountDo {
                     .ok_or_else(|| Error::RustError("invalid head CAS task".into()))?;
                 let pub_id = hex_to_array::<16>(publication)
                     .ok_or_else(|| Error::RustError("invalid head CAS publication".into()))?;
-                rows_sql::expire_staged_publication_page(&mut rows, pub_id, None, now)
+                rows_sql::expire_staged_publication_page(rows, pub_id, None, now)
                     .map_err(|error| Error::RustError(error.to_string()))?;
-                self.rearm_publish_alarm(&rows).await?;
-                return Response::ok("publication expiry started");
+                return Ok(Some("publication expiry started"));
             }
         }
         if let Some(task) = rows
@@ -314,26 +348,178 @@ impl EngramAccountDo {
                 let (publication, after) = cursor.split_once(':').unwrap_or((&cursor, ""));
                 let pub_id = hex_to_array::<16>(publication)
                     .ok_or_else(|| Error::RustError("invalid materialization task".into()))?;
-                let next = rows_sql::materialize_publication_page(
-                    &mut rows,
+                rows_sql::materialize_publication_page(
+                    rows,
                     pub_id,
                     (!after.is_empty()).then(|| after.to_owned()),
                     now,
                 )
                 .map_err(|error| Error::RustError(error.to_string()))?;
-                let _ = next;
-                self.rearm_publish_alarm(&rows).await?;
-                return Response::ok("publication materialization advanced");
+                return Ok(Some("publication materialization advanced"));
             }
         }
-        let advanced = rows_sql::sweep_reservations_page(&mut rows, now)
+        let advanced = rows_sql::sweep_reservations_page(rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
-        self.rearm_publish_alarm(&rows).await?;
-        Response::ok(if advanced {
-            "reservation expiry advanced"
-        } else {
-            "no row task due"
+        Ok(advanced.then_some("reservation expiry advanced"))
+    }
+
+    /// Run one page of a reclamation task. A failing page is logged and its
+    /// task pushed out by one period, so one poisoned task cannot starve the
+    /// tasks below it; its rows were rolled back with the page transaction.
+    async fn run_reclamation_page<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        kind: rows_sql::TaskKind,
+        now: u64,
+    ) -> Result<String> {
+        use rows_sql::reclamation_tasks as tasks;
+        let outcome = match kind {
+            rows_sql::TaskKind::Retirement => {
+                self.in_row_transaction(rows, move |page| tasks::retirement_page(page, now))
+                    .await
+            }
+            rows_sql::TaskKind::Demotion => {
+                self.in_row_transaction(rows, move |page| tasks::demotion_page(page, now))
+                    .await
+            }
+            rows_sql::TaskKind::DeleteClaim => {
+                self.in_row_transaction(rows, move |page| tasks::delete_claim_page(page, now))
+                    .await
+            }
+            rows_sql::TaskKind::GenerationGc => {
+                self.in_row_transaction(rows, move |page| tasks::generation_gc_page(page, now))
+                    .await
+            }
+            rows_sql::TaskKind::DeleteExecute => self.delete_execute_page(rows, now).await,
+            rows_sql::TaskKind::IntentRevoke => self.intent_revoke_page(rows, now).await,
+            _ => {
+                return Ok(format!(
+                    "{kind:?} is not driven by the reclamation scheduler"
+                ))
+            }
+        };
+        match outcome {
+            Ok(report) => {
+                console_log!(
+                    "reclamation {kind:?}: examined {} changed {} complete {}",
+                    report.examined,
+                    report.changed,
+                    report.complete
+                );
+                Ok(format!(
+                    "{kind:?} page: examined {} changed {}",
+                    report.examined, report.changed
+                ))
+            }
+            Err(error) => {
+                console_error!("reclamation {kind:?} page failed: {error}");
+                tasks::defer_failed_task(rows, kind, now)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                Ok(format!("{kind:?} page deferred: {error}"))
+            }
+        }
+    }
+
+    /// Run synchronous row work inside one storage transaction, so a page
+    /// that applies several effect batches commits all of them or none.
+    async fn in_row_transaction<B, T, F>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        work: F,
+    ) -> rows_sql::R<T>
+    where
+        B: rows_sql::SqlBackend + 'static,
+        T: 'static,
+        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let outcome = std::rc::Rc::new(RefCell::new(None));
+            let captured = std::rc::Rc::clone(&outcome);
+            let mut write_rows = rows.fork();
+            let transaction = self
+                .state
+                .storage()
+                .transaction(move |_txn| async move {
+                    let result = work(&mut write_rows);
+                    let refused = result.is_err();
+                    *captured.borrow_mut() = Some(result);
+                    if refused {
+                        Err(Error::RustError("reclamation page refused".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            let result = outcome.borrow_mut().take();
+            rows_sql::reclamation_tasks::transaction_outcome(
+                transaction.map_err(|error| error.to_string()),
+                result,
+            )
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut write_rows = rows.fork();
+            work(&mut write_rows)
+        }
+    }
+
+    /// One `delete_execute` page: the shared executor
+    /// (`reclamation_tasks::execute_delete_page`) over this object's bucket.
+    async fn delete_execute_page<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> rows_sql::R<rows_sql::reclamation_tasks::PageReport> {
+        use rows_sql::reclamation_tasks::{self as tasks, TokenOutcome};
+        let Some(account) = rows.account_identity()? else {
+            // No request has named this account yet, so its R2 prefix is
+            // unknown; wait for one rather than guess.
+            tasks::defer_failed_task(rows, rows_sql::TaskKind::DeleteExecute, now)?;
+            return Ok(tasks::PageReport::default());
+        };
+        let io = DoDeleteIo::new(self)?;
+        let (report, outcomes) = tasks::execute_delete_page(&io, rows, &account, now).await?;
+        for outcome in outcomes {
+            match outcome {
+                TokenOutcome::Voided(reason) => console_log!("delete token voided: {reason}"),
+                TokenOutcome::ConfirmRefused(reason) => {
+                    console_error!("delete confirm refused after the R2 delete: {reason}")
+                }
+                _ => {}
+            }
+        }
+        Ok(report)
+    }
+    /// One `intent_revoke` page (§7.3): R2-delete queued intent keys, each
+    /// idempotent by key, then drop them from `pending_revokes`.
+    async fn intent_revoke_page<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> rows_sql::R<rows_sql::reclamation_tasks::PageReport> {
+        use rows_sql::reclamation_tasks as tasks;
+        let keys = tasks::intent_revoke_candidates(rows)?;
+        let bucket = self
+            .env
+            .bucket("ENGRAM_OBJECTS")
+            .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?;
+        for key in &keys {
+            bucket
+                .delete(key)
+                .await
+                .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?;
+        }
+        let report = tasks::PageReport {
+            examined: keys.len(),
+            changed: keys.len(),
+            complete: keys.len() < tasks::REVOKE_PAGE_ROWS,
+        };
+        self.in_row_transaction(rows, move |page| {
+            tasks::intent_revoke_done(page, &keys, now)
         })
+        .await?;
+        Ok(report)
     }
 }
 
@@ -362,6 +548,57 @@ impl EngramAccountDo {
             headers.set(rows_sql::HEADER_INSTANCE_NONCE, &snapshot.instance_nonce)?;
         }
         Ok(response)
+    }
+}
+
+/// The delete executor's R2 and transaction side for this Durable Object.
+pub(crate) struct DoDeleteIo<'a> {
+    account_do: &'a EngramAccountDo,
+    bucket: Bucket,
+}
+
+impl<'a> DoDeleteIo<'a> {
+    pub(crate) fn new(account_do: &'a EngramAccountDo) -> rows_sql::R<Self> {
+        Ok(Self {
+            account_do,
+            bucket: account_do
+                .env
+                .bucket("ENGRAM_OBJECTS")
+                .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?,
+        })
+    }
+}
+
+fn r2_error(error: Error) -> rows_sql::RowsError {
+    rows_sql::RowsError::Storage(format!("R2: {error}"))
+}
+
+impl<B: rows_sql::SqlBackend + 'static> rows_sql::reclamation_tasks::DeleteExecutorIo<B>
+    for DoDeleteIo<'_>
+{
+    async fn put(&self, key: &str, body: Vec<u8>) -> rows_sql::R<()> {
+        self.bucket
+            .put(key, body)
+            .execute()
+            .await
+            .map(|_| ())
+            .map_err(r2_error)
+    }
+
+    async fn delete(&self, key: &str) -> rows_sql::R<()> {
+        self.bucket.delete(key).await.map_err(r2_error)
+    }
+
+    async fn exists(&self, key: &str) -> rows_sql::R<bool> {
+        Ok(self.bucket.head(key).await.map_err(r2_error)?.is_some())
+    }
+
+    async fn transact<T, F>(&self, rows: &rows_sql::SqlRows<B>, work: F) -> rows_sql::R<T>
+    where
+        T: 'static,
+        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
+    {
+        self.account_do.in_row_transaction(rows, work).await
     }
 }
 

@@ -87,6 +87,12 @@ pub fn generation_cursor(row: &GenerationRow) -> Cursor {
     format!("{device}{:016x}", row.rank)
 }
 
+/// The same cursor as [`generation_cursor`], from a bare (device, rank) key.
+pub fn generation_key_cursor(device: &Pseudonym, rank: u64) -> Cursor {
+    let device: String = device.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{device}{rank:016x}")
+}
+
 pub fn decode_generation_cursor(cursor: &str) -> R<(Pseudonym, u64)> {
     if cursor.len() != 48 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(RowsError::InvalidInput("invalid_generation_cursor".into()));
@@ -601,6 +607,18 @@ pub enum Effect {
     RecordRetired(RetiredRow),
     SetTask(TaskRow),
     ClearTask(TaskKind),
+    /// Record whether an object's bytes were already returned to `used_bytes`
+    /// when its publication expired. Expiry refunds an abandoned upload's bytes
+    /// immediately, so its later delete-confirm must not subtract them again.
+    SetObjectRefunded {
+        id: ObjectId,
+        refunded: bool,
+    },
+    /// Queue an R2 delete of a delete-intent object (`pending_revokes`, §7.3),
+    /// keyed by its full R2 key. Drained by the `intent_revoke` task.
+    QueueIntentRevoke(String),
+    /// Remove a drained entry from `pending_revokes`.
+    ClearIntentRevoke(String),
 }
 
 /// Largest slice of a serialized publication declaration stored in one row.
@@ -706,6 +724,18 @@ pub fn reassemble_declaration(
         .map_err(|e| RowsError::Storage(format!("invalid publication declaration: {e}")))
 }
 
+/// Entry states in the protective set (CLOUD_PLANE_V2.md §2). `Retired` and
+/// `Lost` entries no longer protect the objects they reference.
+pub fn entry_state_is_protective(state: &EntryState) -> bool {
+    matches!(
+        state,
+        EntryState::Retained
+            | EntryState::Quarantined(_)
+            | EntryState::Retiring(_)
+            | EntryState::Rescuing(_)
+    )
+}
+
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
     fn set_request_time(&mut self, now: u64);
@@ -804,6 +834,19 @@ pub trait AccountRows {
     ) -> R<Page<GenerationEntryRow>>;
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
     fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>>;
+    /// True when the object's bytes were refunded at publication expiry and so
+    /// are no longer counted in `used_bytes` (see [`Effect::SetObjectRefunded`]).
+    fn object_refunded(&self, _id: &ObjectId) -> R<bool> {
+        Err(RowsError::Unimplemented("object_refunded"))
+    }
+    /// True when a row in the PROTECTIVE SET (CLOUD_PLANE_V2.md §2) references
+    /// the object: an entry in {Retained, Quarantined, Retiring, Rescuing} of a
+    /// generation in {Staged, Retained} that lists it in `entry_support`, or a
+    /// generation in {Staged, Retained} whose manifest it is. The delete claim
+    /// and the delete executor both refuse such an object (§7.3).
+    fn protective_reference(&self, _id: &ObjectId) -> R<bool> {
+        Err(RowsError::Unimplemented("protective_reference"))
+    }
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>>;
     fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>>;
 
@@ -881,6 +924,10 @@ pub struct MemRows {
     pub staged_settlements: BTreeMap<PubId, StagedRow>,
     pub tasks: BTreeMap<TaskKind, TaskRow>,
     pub deletes: BTreeMap<ObjectId, DeleteRow>,
+    /// Objects whose bytes were refunded when their publication expired; see
+    /// [`Effect::SetObjectRefunded`].
+    pub refunded_objects: BTreeSet<ObjectId>,
+    pub pending_revokes: BTreeSet<String>,
 }
 
 impl MemRows {
@@ -1032,14 +1079,25 @@ impl AccountRows for MemRows {
     fn object_generations(
         &self,
         id: &ObjectId,
-        _after: Option<Cursor>,
+        after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        let rows = self
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let rows: Vec<(Pseudonym, u64)> = self
             .object_gen_index
             .get(id)
-            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|key| after.is_none_or(|after| *key > after))
+                    .take(PAGE_CAP)
+                    .collect()
+            })
             .unwrap_or_default();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP).then(|| {
+            let (device, rank) = rows.last().expect("full page");
+            generation_key_cursor(device, *rank)
+        });
+        Page::new(rows, next)
     }
 
     fn open_holds_on(&self, id: &ObjectId, _after: Option<Cursor>) -> R<Page<PubId>> {
@@ -1334,6 +1392,37 @@ impl AccountRows for MemRows {
             .take(PAGE_CAP)
             .collect();
         Page::new(rows, None)
+    }
+
+    fn object_refunded(&self, id: &ObjectId) -> R<bool> {
+        Ok(self.refunded_objects.contains(id))
+    }
+
+    fn protective_reference(&self, id: &ObjectId) -> R<bool> {
+        let generation_protective = |dev: &Pseudonym, rank: u64| {
+            self.generations.get(&(*dev, rank)).is_some_and(|row| {
+                matches!(
+                    row.state,
+                    GenerationState::Staged | GenerationState::Retained
+                )
+            })
+        };
+        let by_entry = self.entry_supports.iter().any(|((dev, rank, entry), ids)| {
+            ids.contains(id)
+                && generation_protective(dev, *rank)
+                && self
+                    .generation_entries
+                    .get(&(*dev, *rank, *entry))
+                    .is_some_and(|row| entry_state_is_protective(&row.entry_state))
+        });
+        let by_manifest = self.generations.values().any(|row| {
+            row.manifest_id == *id
+                && matches!(
+                    row.state,
+                    GenerationState::Staged | GenerationState::Retained
+                )
+        });
+        Ok(by_entry || by_manifest)
     }
 
     fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
@@ -1686,6 +1775,19 @@ impl AccountRows for MemRows {
                 }
                 Effect::ClearTask(kind) => {
                     self.tasks.remove(kind);
+                }
+                Effect::SetObjectRefunded { id, refunded } => {
+                    if *refunded {
+                        self.refunded_objects.insert(*id);
+                    } else {
+                        self.refunded_objects.remove(id);
+                    }
+                }
+                Effect::QueueIntentRevoke(key) => {
+                    self.pending_revokes.insert(key.clone());
+                }
+                Effect::ClearIntentRevoke(key) => {
+                    self.pending_revokes.remove(key);
                 }
             }
         }

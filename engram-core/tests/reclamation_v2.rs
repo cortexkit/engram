@@ -2,6 +2,9 @@ use engram_core::cloud::reclamation::{
     assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
     next_phase, SchedulerPhase, PAGE_MAP_OBJECT_TYPE,
 };
+
+/// Grace window every non-session delete claim must be past (section 7.3 of CLOUD_PLANE_V2_RECLAMATION.md).
+const G: u64 = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
 use engram_core::cloud::rows::{
     AccountRows, DeleteRow, Effect, EntryState, GenerationEntryRow, GenerationRow, GenerationState,
     IdSet, MemRows, ObjectRow, ObjectState, PinRow, Registers, SupportRow,
@@ -196,8 +199,27 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         );
     }
 
+    // While the entry is Quarantined it is still in the protective set, so
+    // its objects cannot be claimed yet (§4: claimable only once every entry
+    // holding them has left Quarantined).
     for id in ids.iter() {
-        rows.apply(&claim_delete(&rows, *id, 10).unwrap()).unwrap();
+        assert_eq!(
+            claim_delete(&rows, *id, G + 10),
+            Err(engram_core::cloud::rows::RowsError::Conflict(
+                "object_protectively_referenced".into()
+            ))
+        );
+    }
+    rows.apply(&[Effect::UpdateEntryState {
+        dev: device,
+        rank: 1,
+        entry,
+        state: EntryState::Retired,
+    }])
+    .unwrap();
+    for id in ids.iter() {
+        rows.apply(&claim_delete(&rows, *id, G + 10).unwrap())
+            .unwrap();
     }
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
     // R2 delete execution is external I/O and deliberately has no row/quota effect.
@@ -205,7 +227,12 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
 
     for id in ids.iter() {
         rows.apply(
-            &confirm_delete(&rows, &rows.delete_claim(id).unwrap().unwrap().token, 11).unwrap(),
+            &confirm_delete(
+                &rows,
+                &rows.delete_claim(id).unwrap().unwrap().token,
+                G + 11,
+            )
+            .unwrap(),
         )
         .unwrap();
     }
@@ -293,28 +320,45 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
     assert!(claim_delete(
         &delete_candidate(ObjectState::Claimed, 0, Some(0)),
         [41; 16],
-        10
+        G + 10
     )
     .is_err());
     assert!(claim_delete(
         &delete_candidate(ObjectState::Live, 1, Some(0)),
         [41; 16],
-        10
+        G + 10
     )
     .is_err());
-    assert!(claim_delete(&delete_candidate(ObjectState::Live, 0, None), [41; 16], 10).is_err());
+    assert!(claim_delete(
+        &delete_candidate(ObjectState::Live, 0, None),
+        [41; 16],
+        G + 10
+    )
+    .is_err());
     assert!(claim_delete(
         &delete_candidate(ObjectState::Live, 0, Some(11)),
         [41; 16],
-        10
+        G + 10
     )
     .is_err());
     assert!(claim_delete(
         &delete_candidate(ObjectState::Live, 0, Some(9)),
         [41; 16],
-        10
+        G + 10
     )
     .is_ok());
+    // Inside the grace window the claim is refused whatever time a caller
+    // passes that is not yet `unreferenced_since + grace`.
+    assert_eq!(
+        claim_delete(
+            &delete_candidate(ObjectState::Live, 0, Some(9)),
+            [41; 16],
+            G + 8
+        ),
+        Err(engram_core::cloud::rows::RowsError::Conflict(
+            "delete_grace_not_elapsed".into()
+        ))
+    );
 
     let mut wrong_state = delete_candidate(ObjectState::Live, 0, Some(0));
     wrong_state
@@ -363,20 +407,20 @@ fn demotion_uses_strict_pin_expiry_and_decrements_support() {
 #[test]
 fn delete_episodes_reject_stale_reused_and_cross_account_tokens() {
     let mut rows = delete_candidate(ObjectState::Live, 0, Some(0));
-    rows.apply(&claim_delete(&rows, [41; 16], 10).unwrap())
+    rows.apply(&claim_delete(&rows, [41; 16], G + 10).unwrap())
         .unwrap();
     let first = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
     assert_eq!(first.episode_seq, 1);
-    assert!(claim_delete(&rows, [41; 16], 10).is_err());
+    assert!(claim_delete(&rows, [41; 16], G + 10).is_err());
     let mut forged = first.clone();
     forged.account_generation += 1;
-    assert!(confirm_delete(&rows, &forged, 11).is_err());
+    assert!(confirm_delete(&rows, &forged, G + 11).is_err());
     forged = first.clone();
     forged.wire_b3[0] ^= 1;
-    assert!(confirm_delete(&rows, &forged, 11).is_err());
-    rows.apply(&confirm_delete(&rows, &first, 11).unwrap())
+    assert!(confirm_delete(&rows, &forged, G + 11).is_err());
+    rows.apply(&confirm_delete(&rows, &first, G + 11).unwrap())
         .unwrap();
-    assert!(confirm_delete(&rows, &first, 12).is_err());
+    assert!(confirm_delete(&rows, &first, G + 12).is_err());
     rows.apply(&[
         Effect::UpdateObjectState {
             id: [41; 16],
@@ -388,12 +432,12 @@ fn delete_episodes_reject_stale_reused_and_cross_account_tokens() {
         }),
     ])
     .unwrap();
-    rows.apply(&claim_delete(&rows, [41; 16], 12).unwrap())
+    rows.apply(&claim_delete(&rows, [41; 16], G + 12).unwrap())
         .unwrap();
     let second = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
     assert_eq!(second.episode_seq, 2);
-    assert!(confirm_delete(&rows, &first, 13).is_err());
-    assert!(confirm_delete(&rows, &second, 13).is_ok());
+    assert!(confirm_delete(&rows, &first, G + 13).is_err());
+    assert!(confirm_delete(&rows, &second, G + 13).is_ok());
 }
 
 #[test]
@@ -477,7 +521,7 @@ fn manifest_is_not_an_entry_reclamation_candidate() {
         manifest.refcount = 0;
         rows.apply(&[Effect::InsertObject(manifest)]).unwrap();
         assert_eq!(
-            claim_delete(&rows, [91; 16], 100),
+            claim_delete(&rows, [91; 16], G + 100),
             Err(engram_core::cloud::rows::RowsError::Conflict(
                 "manifest_requires_generation_delete".into()
             ))
@@ -491,7 +535,28 @@ fn manifest_is_not_an_entry_reclamation_candidate() {
     manifest.state = ObjectState::DeletePending;
     manifest.refcount = 0;
     rows.apply(&[Effect::InsertObject(manifest)]).unwrap();
-    rows.apply(&claim_delete(&rows, [91; 16], 100).unwrap())
+    rows.apply(&claim_delete(&rows, [91; 16], G + 100).unwrap())
         .unwrap();
     assert!(rows.delete_claim(&[91; 16]).unwrap().is_some());
+}
+
+#[test]
+fn delete_confirm_refuses_an_object_attested_as_a_session_root_after_its_claim() {
+    let mut rows = delete_candidate(ObjectState::Live, 0, Some(0));
+    rows.apply(&claim_delete(&rows, [41; 16], G + 10).unwrap())
+        .unwrap();
+    let token = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
+    // A session attests the object as one of its roots after the claim.
+    rows.apply(&[Effect::InsertSessionRoot {
+        session_ref: [7; 16],
+        device: [8; 16],
+        object_id: [41; 16],
+    }])
+    .unwrap();
+    assert_eq!(
+        confirm_delete(&rows, &token, G + 11),
+        Err(engram_core::cloud::rows::RowsError::Conflict(
+            "session_root_protected".into()
+        ))
+    );
 }

@@ -8,8 +8,6 @@
 
 use super::*;
 use rows_sql::AccountRows;
-#[cfg(target_arch = "wasm32")]
-use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
 #[path = "auth_routes.rs"]
@@ -55,54 +53,24 @@ async fn apply_control_append<B: rows_sql::SqlBackend + 'static>(
     apply_effects_and_bindings(rows, account_do, effects, Some(bindings)).await
 }
 
+/// Every route write goes through `EngramAccountDo::in_row_transaction`,
+/// which reports a failed commit as a failure (`transaction_outcome`) rather
+/// than the success its work closure captured before the commit.
 async fn apply_effects_and_bindings<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
     effects: Vec<rows_sql::Effect>,
     bindings: Option<Vec<rows_sql::RosterKeyBinding>>,
 ) -> std::result::Result<(), rows_sql::RowsError> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let outcome = Rc::new(RefCell::new(None));
-        let transaction_outcome = Rc::clone(&outcome);
-        let mut write_rows = rows.fork();
-        let transaction = account_do
-            .state
-            .storage()
-            .transaction(move |_txn| async move {
-                let result = write_rows.apply(&effects).and_then(|()| match &bindings {
-                    Some(bindings) => write_rows.replace_roster_bindings(bindings),
-                    None => Ok(()),
-                });
-                let refused = result.is_err();
-                *transaction_outcome.borrow_mut() = Some(result);
-                if refused {
-                    Err(worker::Error::RustError("row effect batch refused".into()))
-                } else {
-                    Ok(())
-                }
-            })
-            .await;
-        let captured = outcome.borrow_mut().take();
-        captured.unwrap_or_else(|| {
-            Err(rows_sql::RowsError::Storage(
-                transaction
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "row transaction produced no outcome".into()),
-            ))
+    account_do
+        .in_row_transaction(rows, move |write_rows| {
+            write_rows.apply(&effects)?;
+            match &bindings {
+                Some(bindings) => write_rows.replace_roster_bindings(bindings),
+                None => Ok(()),
+            }
         })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = account_do;
-        let mut write_rows = rows.fork();
-        write_rows.apply(&effects)?;
-        match &bindings {
-            Some(bindings) => write_rows.replace_roster_bindings(bindings),
-            None => Ok(()),
-        }
-    }
+        .await
 }
 
 async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
@@ -111,43 +79,12 @@ async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
     claim: rows_sql::ObjectRow,
     now: u64,
 ) -> std::result::Result<(), rows_sql::RowsError> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let outcome = Rc::new(RefCell::new(None));
-        let transaction_outcome = Rc::clone(&outcome);
-        let mut write_rows = rows.fork();
-        let transaction = account_do
-            .state
-            .storage()
-            .transaction(move |_txn| async move {
-                let result = rows_sql::session_claim(&write_rows, claim, now)
-                    .and_then(|effects| write_rows.apply(&effects));
-                let refused = result.is_err();
-                *transaction_outcome.borrow_mut() = Some(result);
-                if refused {
-                    Err(worker::Error::RustError("session claim refused".into()))
-                } else {
-                    Ok(())
-                }
-            })
-            .await;
-        let captured = outcome.borrow_mut().take();
-        captured.unwrap_or_else(|| {
-            Err(rows_sql::RowsError::Storage(
-                transaction
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "session claim transaction produced no outcome".into()),
-            ))
+    account_do
+        .in_row_transaction(rows, move |write_rows| {
+            let effects = rows_sql::session_claim(&*write_rows, claim, now)?;
+            write_rows.apply(&effects)
         })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = account_do;
-        let mut write_rows = rows.fork();
-        let effects = rows_sql::session_claim(&write_rows, claim, now)?;
-        write_rows.apply(&effects)
-    }
+        .await
 }
 
 fn publish_response<B: rows_sql::SqlBackend + 'static>(
@@ -402,42 +339,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
         }
         let now = rows.request_time();
-        #[cfg(target_arch = "wasm32")]
-        let result = {
-            let outcome = Rc::new(RefCell::new(None));
-            let transaction_outcome = Rc::clone(&outcome);
-            let mut publish_rows = rows.fork();
-            let transaction = account_do
-                .state
-                .storage()
-                .transaction(move |_txn| async move {
-                    let result = rows_sql::process_publish(&mut publish_rows, request, now);
-                    let refused = result.is_err();
-                    *transaction_outcome.borrow_mut() = Some(result);
-                    if refused {
-                        Err(worker::Error::RustError(
-                            "publish effect batch refused".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                })
-                .await;
-            let captured = outcome.borrow_mut().take();
-            captured.unwrap_or_else(|| {
-                Err(rows_sql::RowsError::Storage(
-                    transaction
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_else(|| "publish transaction produced no outcome".into()),
-                ))
+        // One storage transaction; a failed commit is reported as a failure,
+        // never as the reply the work computed before the commit.
+        let result = account_do
+            .in_row_transaction(rows, move |publish_rows| {
+                rows_sql::process_publish(publish_rows, request, now)
             })
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = {
-            let mut publish_rows = rows.fork();
-            rows_sql::process_publish(&mut publish_rows, request, now)
-        };
+            .await;
         return Some(match result {
             Ok(reply) => {
                 let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
@@ -503,6 +411,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(None) => return Some(Response::error("state_counts_unavailable", 500)),
         Err(error) => return Some(Response::error(error.to_string(), 500)),
     };
+    let reclamation_tasks = match rows_sql::reclamation_tasks::task_summary(rows) {
+        Ok(tasks) => tasks,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
     let control_head = rows
         .control_head()
         .map(|head| hex(&head))
@@ -521,6 +433,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "calling_device_head": calling_head,
         "session_reseed_unacked": session_reseed_unacked,
         "pending_deletion": state_counts["pending_deletion"],
+        // Per-state object count and bytes from maintained counters: the
+        // reclamation backlog an operator watches drain.
+        "object_states": state_counts["object_states"],
+        "refunded_uploads": state_counts["refunded_uploads"],
+        "reclamation_tasks": reclamation_tasks,
         "migration_pending_count": state_counts["migration_pending_count"],
     });
     Some(Response::from_json(&payload))
