@@ -103,6 +103,16 @@ pub enum RestoreError {
         live_path: PathBuf,
         undo_path: PathBuf,
     },
+    /// A path restore was about to create, write into, or rename through is a
+    /// symbolic link, or one of the directories between that path and the
+    /// directory the caller handed restore is one. Following the link would put
+    /// restored or pre-restore data outside the tree restore owns, so nothing is
+    /// written. `link_target` is what the link points at, when it could be read,
+    /// so the operator can decide whether to re-run against the resolved path.
+    SymlinkInPath {
+        path: PathBuf,
+        link_target: Option<PathBuf>,
+    },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
     #[cfg(feature = "capture-db")]
@@ -203,6 +213,66 @@ fn one_child_beneath(root: &Path, child: &str) -> Option<PathBuf> {
         (Some(Component::Normal(_)), None) => Some(root.join(relative)),
         _ => None,
     }
+}
+
+/// Refuse when `base`, or any existing path from `base` down to `path`, is a
+/// symbolic link. `path` is always computed by joining onto `base`. `symlink_metadata` is used so the check sees the link itself;
+/// `metadata` would follow it and report the directory it points at.
+///
+/// `base` is the directory the caller handed restore (the work directory, a
+/// backup directory, a materialization destination, or a live target). Its own
+/// ancestors are not examined: they belong to the caller, and on macOS even
+/// `/tmp` and `/var` are links. The walk stops at the first missing component,
+/// or at one beneath a non-directory, because nothing there exists to be a
+/// link; the later create reports that failure with its own error.
+///
+/// Both restore entrances (`materialize_selected` and `RestoreRun`) call this
+/// before their first create or write beneath `base`, so they enforce one rule.
+/// It narrows but does not close the race with a process that plants a link
+/// between this check and the write.
+fn refuse_symlinks_beneath(base: &Path, path: &Path) -> Result<(), RestoreError> {
+    let rel = path
+        .strip_prefix(base)
+        .expect("restore computes every checked path beneath its base");
+    let mut path = base.to_path_buf();
+    let mut components = rel.components();
+    loop {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(RestoreError::SymlinkInPath {
+                    link_target: fs::read_link(&path).ok(),
+                    path,
+                });
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(source) => return Err(RestoreError::TargetRead { path, source }),
+        }
+        match components.next() {
+            Some(component) => path.push(component),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Check one manifest item's destination beneath `root` for links, then create
+/// its private parent directories. Returns the destination path. Shared by both
+/// entrances so an item can never be written through a link by either.
+fn prepare_item_destination(root: &Path, item_path: &str) -> Result<PathBuf, RestoreError> {
+    let dest = root.join(item_path);
+    refuse_symlinks_beneath(root, &dest)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+        set_private_dir(parent)?;
+    }
+    Ok(dest)
 }
 
 fn entry_child_root(root: &Path, entry_id: &str) -> Result<PathBuf, RestoreError> {
@@ -380,10 +450,18 @@ pub fn materialize_selected(
     source: &dyn ChunkSource,
     destination: &Path,
 ) -> Result<Vec<String>, RestoreError> {
-    if destination.exists() {
-        let metadata = fs::symlink_metadata(destination)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    refuse_symlinks_beneath(destination, destination)?;
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if !metadata.is_dir() => {
             return Err(RestoreError::HostilePath(destination.display().to_string()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(RestoreError::TargetRead {
+                path: destination.to_path_buf(),
+                source,
+            })
         }
     }
     fs::create_dir_all(destination)?;
@@ -415,11 +493,7 @@ pub fn materialize_selected(
             {
                 continue;
             }
-            let dest = destination.join(&item.path);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-                set_private_dir(parent)?;
-            }
+            let dest = prepare_item_destination(destination, &item.path)?;
             match fs::metadata(&dest) {
                 Ok(_) => {
                     return Err(RestoreError::ValidationFailed(format!(
@@ -766,6 +840,7 @@ impl RestoreRun<'_> {
         let mut report = Vec::new();
         for entry in entries {
             let tmp = self.temp_root(&entry.entry_id)?;
+            refuse_symlinks_beneath(&self.work_dir, &tmp)?;
             fs::create_dir_all(&tmp)?;
             // Decrypted content lands here, and this tree is later renamed into
             // the retained pre-restore backup, so its modes outlive the run.
@@ -775,11 +850,9 @@ impl RestoreRun<'_> {
             // simply never given the same treatment.
             set_private_dir(&tmp)?;
             for item in &entry.items {
-                let dest = tmp.join(&item.path);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                    set_private_dir(parent)?;
-                }
+                // Checked per item, not once up front: an earlier symlink item of
+                // this same manifest may have just created a link on this path.
+                let dest = prepare_item_destination(&tmp, &item.path)?;
                 if item.kind == crate::commit::ItemKind::Symlink {
                     let target = &item.symlink_target;
                     let escapes = target.starts_with('/')
@@ -911,6 +984,12 @@ impl RestoreRun<'_> {
                 consequences,
             });
         }
+        // Every path the install, commit, and rollback steps below create,
+        // write, or rename into is checked for links here, while the journal
+        // still says Prepared. A refusal at this point leaves the live tree
+        // untouched and nothing for crash recovery to act on; a refusal after
+        // Installing would leave recovery to repair a half-done swap.
+        self.refuse_symlinks_on_install_paths(entry_id, &live)?;
         before_installing();
 
         // INTENT BEFORE MUTATION (§9): record Installing while the
@@ -1063,6 +1142,10 @@ impl RestoreRun<'_> {
         }
         if let Some(dir) = &self.retain_backup_dir {
             let kept = entry_child_root(dir, entry_id)?;
+            // Install already checked this before Installing, but recovery
+            // reaches here without install. A refusal leaves the undo tree
+            // parked in the work directory, where it is never deleted.
+            refuse_symlinks_beneath(dir, &kept)?;
             if let Some(parent) = kept.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1082,6 +1165,7 @@ impl RestoreRun<'_> {
 
         let retained = if let Some(dir) = &self.unconsented_backup_dir {
             let kept = entry_child_root(dir, entry_id)?;
+            refuse_symlinks_beneath(dir, &kept)?;
             if kept.exists() {
                 // Never make room by deleting one safety copy for another. The
                 // still-journaled undo path remains durable and reportable.
@@ -1127,6 +1211,12 @@ impl RestoreRun<'_> {
             .targets
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
+        // A linked live target would be read through here and then replaced by
+        // a real directory at install, silently changing the owner's layout. A
+        // linked prepared tree would report someone else's files as restored
+        // content and later be swapped in as the live tree.
+        refuse_symlinks_beneath(live, live)?;
+        refuse_symlinks_beneath(&self.work_dir, &tmp)?;
         let mut plan = Vec::new();
         let mut prepared_paths = BTreeSet::new();
         let mut stack = vec![tmp.clone()];
@@ -1377,6 +1467,28 @@ impl RestoreRun<'_> {
 
     fn temp_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
         entry_temp_root(&self.work_dir, entry_id)
+    }
+
+    /// Refuse links on every path one entry's install can write or rename into:
+    /// the prepared tree it swaps in, the undo tree and its absence-marker
+    /// staging sibling, each configured backup directory's per-entry child, and
+    /// the live target itself. The live target's parent is the caller's chosen
+    /// target root and is not examined.
+    fn refuse_symlinks_on_install_paths(
+        &self,
+        entry_id: &str,
+        live: &Path,
+    ) -> Result<(), RestoreError> {
+        refuse_symlinks_beneath(&self.work_dir, &self.temp_root(entry_id)?)?;
+        refuse_symlinks_beneath(&self.work_dir, &self.undo_root(entry_id)?)?;
+        refuse_symlinks_beneath(&self.work_dir, &self.incomplete_absent_undo_root(entry_id)?)?;
+        for dir in [&self.retain_backup_dir, &self.unconsented_backup_dir]
+            .into_iter()
+            .flatten()
+        {
+            refuse_symlinks_beneath(dir, &entry_child_root(dir, entry_id)?)?;
+        }
+        refuse_symlinks_beneath(live, live)
     }
     fn undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
         entry_child_root(&self.work_dir.join("undo"), entry_id)
@@ -2729,15 +2841,17 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_duplicate_destination_metadata_refuses_materialization() {
-        let original = b"existing destination bytes";
-        let (source, entries) = fixture(b"replacement");
+        // The destination's presence is made unknowable by an unsearchable
+        // parent directory. A symlink cannot be used for this: a link at an
+        // item destination is refused as `SymlinkInPath` before any metadata
+        // read, which `symlink_refusal_tests` covers.
+        let (item, (oid, bytes)) = item_for("blocked/f", b"replacement", [1; 16]);
+        let source = MemSource(HashMap::from([(oid, bytes)]));
+        let entries = vec![entry("e", vec![item])];
         let destination = tempdir("duplicate-destination").join("selected");
-        fs::create_dir_all(&destination).unwrap();
-        let blocked_parent = tempdir("duplicate-destination-target");
-        let target = blocked_parent.join("target");
-        fs::write(&target, original).unwrap();
-        let duplicate = destination.join("f");
-        std::os::unix::fs::symlink(&target, &duplicate).unwrap();
+        let blocked_parent = destination.join("blocked");
+        fs::create_dir_all(&blocked_parent).unwrap();
+        let duplicate = blocked_parent.join("f");
         let mut unreadable = UnreadablePathGuard::new(&blocked_parent);
 
         let error = materialize_selected(&entries, None, &source, &destination)
@@ -2745,10 +2859,9 @@ mod safety_tests {
         unreadable.restore();
 
         assert_target_read_permission_denied(error, &duplicate);
-        assert_eq!(
-            fs::read(&target).unwrap(),
-            original,
-            "the destination target must not be overwritten when its presence is unknown"
+        assert!(
+            fs::read_dir(&blocked_parent).unwrap().next().is_none(),
+            "nothing may be written where the destination's presence is unknown"
         );
     }
 
@@ -2779,7 +2892,10 @@ mod safety_tests {
             .expect_err("unknown live metadata must refuse before the original is parked");
         unreadable.restore();
 
-        assert_target_read_permission_denied(error, &live.join("f"));
+        // Planning first checks that the live target itself is not a symlink,
+        // so the unreadable parent is reported at the live root rather than at
+        // the first file beneath it.
+        assert_target_read_permission_denied(error, &live);
         assert_eq!(fs::read(live.join("f")).unwrap(), original);
         assert_eq!(journal.0["e"], RestoreState::Prepared);
         assert!(run
@@ -3253,4 +3369,389 @@ mod safety_tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].action, PlannedAction::Add);
     }
+}
+
+/// Every path restore computes and then creates, writes, or renames into is
+/// probed with a link to a directory and a link to a file, because the two
+/// escape through different calls: a directory link is followed by
+/// `create_dir_all` and `rename`, a file link by `File::create` and `fs::write`.
+/// Each case asserts the typed refusal naming the link and that the directory
+/// the link points into is byte-for-byte unchanged.
+#[cfg(all(test, unix))]
+mod symlink_refusal_tests {
+    use super::tests::{entry, item_for, MemJournal, MemSource};
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::unix::fs::symlink;
+
+    /// `tests::tempdir` names directories by process and clock, and this
+    /// clock's resolution lets parallel tests collide; a counter keeps every
+    /// directory in this module distinct.
+    fn tempdir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::tests::tempdir(&format!("{label}-{n}"))
+    }
+
+    const ENTRY: &str = "configs/tree";
+    const KEY: &str = "configs_tree";
+    const ITEM: &str = "sub/a.toml";
+    const LIVE_BYTES: &[u8] = b"original live bytes";
+
+    #[derive(Clone, Copy)]
+    enum Link {
+        Dir,
+        File,
+    }
+
+    /// A directory outside every restore tree, with the recorded state that
+    /// must survive a refused restore.
+    struct Victim {
+        dir: PathBuf,
+        link_target: PathBuf,
+        before: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    }
+
+    /// Directories map to `None`, files to their bytes, links to their target
+    /// text. Links are never followed, so the walk stays inside `dir`.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let metadata = fs::symlink_metadata(&current).unwrap();
+            let rel = current.strip_prefix(dir).unwrap().to_path_buf();
+            if metadata.file_type().is_symlink() {
+                let target = fs::read_link(&current).unwrap();
+                out.insert(rel, Some(target.into_os_string().into_encoded_bytes()));
+            } else if metadata.is_dir() {
+                out.insert(rel, None);
+                for child in fs::read_dir(&current).unwrap() {
+                    stack.push(child.unwrap().path());
+                }
+            } else {
+                out.insert(rel, Some(fs::read(&current).unwrap()));
+            }
+        }
+        out
+    }
+
+    /// Replace whatever is at `link` with a link into a fresh victim directory.
+    fn plant(link: &Path, kind: Link) -> Victim {
+        let dir = tempdir("symlink-victim");
+        fs::write(dir.join("sentinel"), b"victim bytes").unwrap();
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("nested/inner"), b"inner bytes").unwrap();
+        match fs::symlink_metadata(link) {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(link).unwrap(),
+            Ok(_) => fs::remove_file(link).unwrap(),
+            Err(_) => fs::create_dir_all(link.parent().unwrap()).unwrap(),
+        }
+        let link_target = match kind {
+            Link::Dir => dir.clone(),
+            Link::File => dir.join("sentinel"),
+        };
+        symlink(&link_target, link).unwrap();
+        Victim {
+            before: snapshot(&dir),
+            dir,
+            link_target,
+        }
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(
+        result: Result<T, RestoreError>,
+        link: &Path,
+        victim: &Victim,
+    ) {
+        match result {
+            Err(RestoreError::SymlinkInPath { path, link_target }) => {
+                assert_eq!(path, link, "the refusal must name the planted link");
+                assert_eq!(link_target.as_deref(), Some(victim.link_target.as_path()));
+            }
+            other => panic!(
+                "expected SymlinkInPath at {}, got {other:?}",
+                link.display()
+            ),
+        }
+        assert_eq!(
+            snapshot(&victim.dir),
+            victim.before,
+            "nothing may be written through the link"
+        );
+    }
+
+    fn fixture() -> (MemSource, Vec<Entry>) {
+        let (item, (oid, bytes)) = item_for(ITEM, b"restored plaintext", [7; 16]);
+        (
+            MemSource(HashMap::from([(oid, bytes)])),
+            vec![entry(ENTRY, vec![item])],
+        )
+    }
+
+    fn prepare_refuses(kind: Link, position: impl Fn(&Path) -> PathBuf) {
+        let work = tempdir("symlink-prepare-work");
+        let live = tempdir("symlink-prepare-live").join("configs");
+        let (source, entries) = fixture();
+        let link = position(&work);
+        let victim = plant(&link, kind);
+        let run = RestoreRun {
+            targets: BTreeMap::from([(ENTRY.to_string(), live)]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        assert_refused(run.prepare(&entries, &mut journal), &link, &victim);
+        assert!(journal.0.is_empty(), "a refused prepare journals nothing");
+    }
+
+    fn materialize_refuses(kind: Link, position: impl Fn(&Path) -> PathBuf) {
+        let destination = tempdir("symlink-materialize").join("participant-0");
+        let (source, entries) = fixture();
+        let link = position(&destination);
+        let victim = plant(&link, kind);
+        assert_refused(
+            materialize_selected(&entries, None, &source, &destination),
+            &link,
+            &victim,
+        );
+    }
+
+    struct Paths {
+        work: PathBuf,
+        live: PathBuf,
+        backups: PathBuf,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Setup {
+        live_present: bool,
+        retain: bool,
+        unconsented: bool,
+    }
+
+    const LIVE: Setup = Setup {
+        live_present: true,
+        retain: false,
+        unconsented: false,
+    };
+
+    /// Prepare and plan normally, then plant the link and install. The refusal
+    /// must come before `Installing` is journaled, so the live tree is intact
+    /// and crash recovery has nothing to act on.
+    fn install_refuses(kind: Link, setup: Setup, position: impl Fn(&Paths) -> PathBuf) {
+        let paths = Paths {
+            work: tempdir("symlink-install-work"),
+            live: tempdir("symlink-install-live").join("configs"),
+            backups: tempdir("symlink-install-data").join("restore-backups"),
+        };
+        if setup.live_present {
+            fs::create_dir_all(paths.live.join("sub")).unwrap();
+            fs::write(paths.live.join(ITEM), LIVE_BYTES).unwrap();
+        }
+        let (source, entries) = fixture();
+        let run = RestoreRun {
+            targets: BTreeMap::from([(ENTRY.to_string(), paths.live.clone())]),
+            work_dir: paths.work.clone(),
+            source: &source,
+            retain_backup_dir: setup.retain.then(|| paths.backups.clone()),
+            unconsented_backup_dir: setup.unconsented.then(|| paths.backups.clone()),
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry(ENTRY).unwrap();
+
+        let link = position(&paths);
+        let victim = plant(&link, kind);
+        assert_refused(
+            run.install_entry(ENTRY, &plan, &mut journal, &|_| Ok(())),
+            &link,
+            &victim,
+        );
+        assert_eq!(
+            journal.0.get(ENTRY),
+            Some(&RestoreState::Prepared),
+            "the refusal must precede the Installing record"
+        );
+        if setup.live_present && link != paths.live {
+            assert_eq!(fs::read(paths.live.join(ITEM)).unwrap(), LIVE_BYTES);
+        }
+    }
+
+    /// A Committed row whose undo tree is still parked: recovery finishes the
+    /// commit by moving the undo tree into the backup directory. A link there
+    /// is refused and the undo tree stays where it is.
+    fn recovery_refuses(kind: Link, retain: bool) {
+        let work = tempdir("symlink-recover-work");
+        let live = tempdir("symlink-recover-live").join("configs");
+        let backups = tempdir("symlink-recover-data").join("restore-backups");
+        let undo_file = work.join("undo").join(KEY).join("parked");
+        fs::create_dir_all(undo_file.parent().unwrap()).unwrap();
+        fs::write(&undo_file, b"only pre-restore copy").unwrap();
+        let (source, _) = fixture();
+        let run = RestoreRun {
+            targets: BTreeMap::from([(ENTRY.to_string(), live)]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: retain.then(|| backups.clone()),
+            unconsented_backup_dir: (!retain).then(|| backups.clone()),
+        };
+        let victim = plant(&backups, kind);
+        let mut journal = MemJournal(BTreeMap::from([(
+            ENTRY.to_string(),
+            RestoreState::Committed,
+        )]));
+        assert_refused(run.recover(&[], &mut journal), &backups, &victim);
+        assert_eq!(fs::read(&undo_file).unwrap(), b"only pre-restore copy");
+    }
+
+    macro_rules! both_link_kinds {
+        ($dir_test:ident, $file_test:ident, $scenario:expr) => {
+            #[test]
+            fn $dir_test() {
+                ($scenario)(Link::Dir)
+            }
+            #[test]
+            fn $file_test() {
+                ($scenario)(Link::File)
+            }
+        };
+    }
+
+    // RestoreRun::prepare: the work directory's temp tree and every item path.
+    both_link_kinds!(
+        prepare_refuses_dir_link_at_work_tmp,
+        prepare_refuses_file_link_at_work_tmp,
+        |kind| prepare_refuses(kind, |work| work.join("tmp"))
+    );
+    both_link_kinds!(
+        prepare_refuses_dir_link_at_entry_temp_root,
+        prepare_refuses_file_link_at_entry_temp_root,
+        |kind| prepare_refuses(kind, |work| work.join("tmp").join(KEY))
+    );
+    both_link_kinds!(
+        prepare_refuses_dir_link_at_item_parent,
+        prepare_refuses_file_link_at_item_parent,
+        |kind| prepare_refuses(kind, |work| work.join("tmp").join(KEY).join("sub"))
+    );
+    both_link_kinds!(
+        prepare_refuses_dir_link_at_item_file,
+        prepare_refuses_file_link_at_item_file,
+        |kind| prepare_refuses(kind, |work| work.join("tmp").join(KEY).join(ITEM))
+    );
+
+    // materialize_selected: the destination root and every item path.
+    both_link_kinds!(
+        materialize_refuses_dir_link_at_destination_root,
+        materialize_refuses_file_link_at_destination_root,
+        |kind| materialize_refuses(kind, |dest| dest.to_path_buf())
+    );
+    both_link_kinds!(
+        materialize_refuses_dir_link_at_item_parent,
+        materialize_refuses_file_link_at_item_parent,
+        |kind| materialize_refuses(kind, |dest| dest.join("sub"))
+    );
+    both_link_kinds!(
+        materialize_refuses_dir_link_at_item_file,
+        materialize_refuses_file_link_at_item_file,
+        |kind| materialize_refuses(kind, |dest| dest.join(ITEM))
+    );
+
+    // RestoreRun::install_entry: every path the swap, commit, and rollback use.
+    both_link_kinds!(
+        install_refuses_dir_link_at_work_undo,
+        install_refuses_file_link_at_work_undo,
+        |kind| install_refuses(kind, LIVE, |p| p.work.join("undo"))
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_entry_undo_root,
+        install_refuses_file_link_at_entry_undo_root,
+        |kind| install_refuses(kind, LIVE, |p| p.work.join("undo").join(KEY))
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_absent_marker_staging,
+        install_refuses_file_link_at_absent_marker_staging,
+        |kind| install_refuses(
+            kind,
+            Setup {
+                live_present: false,
+                ..LIVE
+            },
+            |p| p
+                .work
+                .join("undo")
+                .join(format!("{KEY}{INCOMPLETE_ABSENT_UNDO_SUFFIX}"))
+        )
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_prepared_temp_root,
+        install_refuses_file_link_at_prepared_temp_root,
+        |kind| install_refuses(kind, LIVE, |p| p.work.join("tmp").join(KEY))
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_live_target,
+        install_refuses_file_link_at_live_target,
+        |kind| install_refuses(kind, LIVE, |p| p.live.clone())
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_retained_backup_dir,
+        install_refuses_file_link_at_retained_backup_dir,
+        |kind| install_refuses(
+            kind,
+            Setup {
+                retain: true,
+                ..LIVE
+            },
+            |p| p.backups.clone()
+        )
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_retained_backup_entry,
+        install_refuses_file_link_at_retained_backup_entry,
+        |kind| install_refuses(
+            kind,
+            Setup {
+                retain: true,
+                ..LIVE
+            },
+            |p| p.backups.join(KEY)
+        )
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_unconsented_backup_dir,
+        install_refuses_file_link_at_unconsented_backup_dir,
+        |kind| install_refuses(
+            kind,
+            Setup {
+                unconsented: true,
+                ..LIVE
+            },
+            |p| p.backups.clone()
+        )
+    );
+    both_link_kinds!(
+        install_refuses_dir_link_at_unconsented_backup_entry,
+        install_refuses_file_link_at_unconsented_backup_entry,
+        |kind| install_refuses(
+            kind,
+            Setup {
+                unconsented: true,
+                ..LIVE
+            },
+            |p| p.backups.join(KEY)
+        )
+    );
+
+    // Recovery completing an interrupted commit into a backup directory.
+    both_link_kinds!(
+        recovery_refuses_dir_link_at_retained_backup_dir,
+        recovery_refuses_file_link_at_retained_backup_dir,
+        |kind| recovery_refuses(kind, true)
+    );
+    both_link_kinds!(
+        recovery_refuses_dir_link_at_unconsented_backup_dir,
+        recovery_refuses_file_link_at_unconsented_backup_dir,
+        |kind| recovery_refuses(kind, false)
+    );
 }
