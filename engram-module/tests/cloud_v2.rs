@@ -48,7 +48,10 @@ fn required_runtime() -> Option<std::path::PathBuf> {
     match runtime_availability() {
         RuntimeAvailability::Available(path) => Some(path),
         RuntimeAvailability::Missing(reason) => {
-            let required = std::env::var("ENGRAM_REAL_WORKER_REQUIRED")
+            // The same variable the Worker suites and CI use; a second name here
+            // meant CI's required-runtime setting never reached this suite, so a
+            // missing runtime would have skipped it green.
+            let required = std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME")
                 .ok()
                 .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
             if required {
