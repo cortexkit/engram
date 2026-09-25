@@ -3134,6 +3134,7 @@ impl EngramState {
             "cloudPurged": cloud_purged,
             "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
+            "roster": enrollment.as_ref().map(roster_status),
             "lastGeneration": last_generation,
             "staleness": staleness,
             "lastPublishUnix": last_publish_unix,
@@ -4870,6 +4871,8 @@ impl EngramState {
             "keyEpoch": key_epoch,
             "controlSeq": roster.head_seq,
             "detail": "recovery confirmed; the derived bootstrap key was replaced by a fresh operational key",
+            "otherDevices": other_enrolled_devices(&chain, &roster, &pseudonym),
+            "otherDevicesNotice": OTHER_DEVICES_NOTICE,
         }))
     }
 
@@ -6765,6 +6768,98 @@ fn degraded_rotation_blocker(
     }))
 }
 
+/// `backup.status.roster`: how many devices are enrolled on the account, read
+/// from the roster the keystore saved from the last verified control chain this
+/// device read. It makes no cloud call, so it can lag a change another device
+/// made since; `controlSeq` names the chain position it describes.
+///
+/// `onlyDevice` is true when this device is the sole enrolled one. After a
+/// total-loss recovery it stays false until every lost device is revoked,
+/// which is the signal an app uses to keep prompting for that.
+fn roster_status(ks: &keystore::Keystore) -> serde_json::Value {
+    let pseudonyms: std::collections::BTreeSet<[u8; 16]> = ks
+        .roster_devices
+        .iter()
+        .map(|(_, pseudonym)| *pseudonym)
+        .collect();
+    json!({
+        "enrolledDevices": pseudonyms.len(),
+        "onlyDevice": pseudonyms.len() == 1 && pseudonyms.contains(&ks.device_pseudonym),
+        "controlSeq": ks.control_seq,
+    })
+}
+
+/// The plain-language warning that accompanies [`other_enrolled_devices`] in a
+/// recovery reply. It is part of the reply contract, so an app can show it
+/// verbatim next to the device list.
+const OTHER_DEVICES_NOTICE: &str = "these devices are still enrolled on the account and can still back up, restore and change it until they are revoked with engram.revoke; revoke every device you no longer control";
+
+/// Every device OTHER than `own_pseudonym` that the verified chain still
+/// authorises, for the reply of total-loss recovery (`engram.recover` and the
+/// `engram.recovery_confirm` that completes it).
+///
+/// Recovery adds the recovering machine and leaves every earlier device
+/// enrolled. Which of those were destroyed and which were stolen is the user's
+/// call, so nothing is revoked automatically; the reply lists them so a desktop
+/// or phone app can ask. The wire shape is a stable contract, one object per
+/// device, sorted by pseudonym:
+///
+/// - `devicePseudonym`: 32 hex chars, the value `engram.revoke` takes.
+/// - `addedSeq`: the control-chain sequence of the record that enrolled the
+///   pseudonym (GENESIS, ROSTER_ADD or RECOVERY_RESET), or null if the chain
+///   has no such record.
+/// - `addedAtMicros`: that record's signed timestamp, in microseconds since the
+///   Unix epoch, or null alongside a null `addedSeq`.
+/// - `addedBy`: `"genesis"`, `"roster_add"` or `"recovery_reset"`, or null.
+///
+/// A device whose key was replaced by ROSTER_REKEY keeps its original
+/// enrolment record: the rekey changes its key, not when it joined.
+fn other_enrolled_devices(
+    chain: &[engram_core::control::ControlRecord],
+    roster: &engram_core::control::RosterState,
+    own_pseudonym: &[u8; 16],
+) -> serde_json::Value {
+    let pseudonyms: std::collections::BTreeSet<[u8; 16]> = roster
+        .devices
+        .values()
+        .filter(|pseudonym| *pseudonym != own_pseudonym)
+        .copied()
+        .collect();
+    let devices = pseudonyms
+        .iter()
+        .map(|pseudonym| {
+            let added = chain.iter().find_map(|record| {
+                use engram_core::control::RecordBody;
+                match &record.body {
+                    RecordBody::Genesis {
+                        device_pseudonym,
+                        ts,
+                        ..
+                    } if device_pseudonym == pseudonym => Some((record.seq, *ts, "genesis")),
+                    RecordBody::RosterAdd {
+                        device_pseudonym,
+                        ts,
+                        ..
+                    } if device_pseudonym == pseudonym => Some((record.seq, *ts, "roster_add")),
+                    RecordBody::RecoveryReset {
+                        device_pseudonym,
+                        ts,
+                        ..
+                    } if device_pseudonym == pseudonym => Some((record.seq, *ts, "recovery_reset")),
+                    _ => None,
+                }
+            });
+            json!({
+                "devicePseudonym": hex16(pseudonym),
+                "addedSeq": added.map(|(seq, _, _)| seq),
+                "addedAtMicros": added.map(|(_, ts, _)| ts),
+                "addedBy": added.map(|(_, _, kind)| kind),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!(devices)
+}
+
 fn decode_blob(params: &serde_json::Value, field: &str) -> Result<Vec<u8>, (String, String)> {
     let value = params[field].as_str().ok_or((
         "invalid_request".into(),
@@ -8380,6 +8475,8 @@ impl EngramState {
             "complete": false,
             "recoveryConfirmationRequired": true,
             "detail": "recovered with a derived bootstrap key; re-enter the recovery code with cloud parameters in engram.recovery_confirm to install a fresh operational key",
+            "otherDevices": other_enrolled_devices(&chain, &recovered.roster_after, &recovered.device_pseudonym),
+            "otherDevicesNotice": OTHER_DEVICES_NOTICE,
         }))
     }
 

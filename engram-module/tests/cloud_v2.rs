@@ -2412,6 +2412,610 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
     });
 }
 
+/// The keystore the module under `temp_dir` holds right now.
+fn read_keystore(temp_dir: &std::path::Path) -> Value {
+    serde_json::from_slice(
+        &std::fs::read(temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Recover on the fresh machine behind `consumer` with A's recovery code:
+/// `engram.recover`, then `engram.recovery_confirm`. Returns both replies.
+async fn recover_on_fresh_machine(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    worker_url: &str,
+    account_jwt: &str,
+    account_id: [u8; 16],
+    recovery_code: &str,
+) -> (Value, Value) {
+    let recovered = rpc(
+        consumer,
+        route,
+        30,
+        "engram.recover",
+        serde_json::json!({
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+            "accountId": hex(&account_id),
+            "recoveryCode": recovery_code,
+        }),
+    )
+    .await;
+    assert_eq!(
+        recovered["result"]["recoveryConfirmationRequired"], true,
+        "{recovered}"
+    );
+    let confirmed = rpc(
+        consumer,
+        route,
+        31,
+        "engram.recovery_confirm",
+        serde_json::json!({
+            "recoveryCode": recovery_code,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        }),
+    )
+    .await;
+    assert_eq!(confirmed["result"]["complete"], true, "{confirmed}");
+    (recovered, confirmed)
+}
+
+/// `backup.status.roster` on the module behind `consumer`.
+async fn roster_status(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    corr: u64,
+) -> Value {
+    let status = rpc(
+        consumer,
+        route,
+        corr,
+        "backup.status",
+        serde_json::json!({}),
+    )
+    .await;
+    status["result"]["roster"].clone()
+}
+
+/// The control chain a clean revocation of A after recovery leaves on the
+/// Worker: A's genesis, the recovering machine's RECOVERY_RESET and
+/// ROSTER_REKEY, then ROSTER_REVOKE naming A's key and the KEY_ROTATE that
+/// moves the account to epoch 1. Both the uninterrupted and the crash-resumed
+/// revocation must end exactly here.
+fn assert_chain_ends_in_revoke_then_rotation(
+    chain: &[engram_core::control::ControlRecord],
+    a_pubkey: [u8; 32],
+) {
+    use engram_core::control::RecordBody;
+    let kinds: Vec<&str> = chain
+        .iter()
+        .map(|record| match &record.body {
+            RecordBody::Genesis { .. } => "GENESIS",
+            RecordBody::RecoveryReset { .. } => "RECOVERY_RESET",
+            RecordBody::RosterRekey { .. } => "ROSTER_REKEY",
+            RecordBody::RosterRevoke { .. } => "ROSTER_REVOKE",
+            RecordBody::KeyRotate { .. } => "KEY_ROTATE",
+            RecordBody::RosterAdd { .. } => "ROSTER_ADD",
+            _ => "OTHER",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "GENESIS",
+            "RECOVERY_RESET",
+            "ROSTER_REKEY",
+            "ROSTER_REVOKE",
+            "KEY_ROTATE"
+        ],
+        "one revocation followed by exactly one key rotation: {chain:?}"
+    );
+    match &chain[3].body {
+        RecordBody::RosterRevoke { revoked_pubkey, .. } => assert_eq!(
+            revoked_pubkey, &a_pubkey,
+            "the ROSTER_REVOKE must name the lost device's key"
+        ),
+        _ => unreachable!(),
+    }
+    match &chain[4].body {
+        RecordBody::KeyRotate { new_key_epoch, .. } => assert_eq!(*new_key_epoch, 1),
+        _ => unreachable!(),
+    }
+}
+
+/// Read the Worker after A was revoked from B and check every effect there,
+/// not in an RPC reply: the chain shape, the Worker's roster (B alone), B's
+/// keystore head against the Worker's head, A's key refused a worker token,
+/// B's key still minting one, and `new_recovery_code` opening the wrapper the
+/// KEY_ROTATE names, as the recovery authority a later total-loss recovery
+/// would need. Returns the served chain.
+fn assert_revocation_on_worker(
+    worker: &WorkerHarness,
+    account_id: [u8; 16],
+    a_seed: [u8; 32],
+    b_keystore: &Value,
+    new_recovery_code: &str,
+) -> Vec<engram_core::control::ControlRecord> {
+    let a_key = SigningKey::from_bytes(&a_seed);
+    let b_key = SigningKey::from_bytes(&bytes::<32>(b_keystore, "device_seed"));
+    let b_pseudonym = bytes::<16>(b_keystore, "device_pseudonym");
+    tokio::task::block_in_place(|| {
+        let mut reader = worker.client_for_account(account_id).unwrap();
+        let (_, chain) = worker_chain(&reader, account_id);
+        assert_chain_ends_in_revoke_then_rotation(&chain, a_key.verifying_key().to_bytes());
+
+        let state = reader
+            .get_v2(account_id, "state", V2Credential::AccountJwt)
+            .expect("GET /state");
+        assert_eq!(state.status, 200, "{}", state.text());
+        let state = state.json().unwrap();
+        let worker_head = engram_core::control::record_hash(chain.last().unwrap());
+        assert_eq!(state["control_head"], hex(&worker_head), "{state}");
+        assert_eq!(
+            bytes::<32>(b_keystore, "control_head"),
+            worker_head,
+            "B's keystore must hold the Worker's control head"
+        );
+        assert_eq!(b_keystore["control_seq"], 4, "{b_keystore}");
+        let roster: Vec<String> = serde_json::from_value(state["roster"].clone()).unwrap();
+        assert_eq!(
+            roster,
+            vec![hex(&b_pseudonym)],
+            "A is off the roster: {state}"
+        );
+
+        let refused = device_auth(&mut reader, account_id, &a_key, worker_head, 0x41);
+        assert_refused(&refused, 403, "device_not_enrolled");
+        assert_eq!(
+            sync_status(&reader, account_id, &a_key),
+            403,
+            "the revoked key cannot sync"
+        );
+        reader
+            .mint_worker_token(account_id, &b_key, worker_head, 0)
+            .expect("B still mints a worker token");
+
+        let roster = engram_core::control::verify_chain(&chain).unwrap();
+        let wrapper = reader
+            .get_wrapper(&roster.wrapper_locator, V2Credential::AccountJwt)
+            .expect("GET wrapper");
+        assert_eq!(wrapper.status, 200, "{}", wrapper.text());
+        engram_core::account::recover_account(
+            &chain,
+            &wrapper.body,
+            new_recovery_code,
+            account_id,
+            None,
+            1,
+        )
+        .expect("the recovery code shown after rotation opens the rotated wrapper");
+        chain
+    })
+}
+
+/// B backs up a file after the rotation and restores it from the cloud byte
+/// for byte, and still restores A's pre-rotation generation.
+#[allow(clippy::too_many_arguments)]
+async fn back_up_and_restore_after_rotation(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    temp_dir: &std::path::Path,
+    worker_url: &str,
+    account_jwt: &str,
+    a_pseudonym: [u8; 16],
+    b_pseudonym: [u8; 16],
+    corr: u64,
+) {
+    const AFTER_ROTATION: &[u8] = b"published after the lost device was revoked\n";
+    // A's generation is restored before B publishes: `restore.run` resolves
+    // `generation` against this machine's own ledger first, so once B has a
+    // local generation 1 it restores that one even when `device` names A.
+    let old = temp_dir.join("pre-rotation-restore");
+    rpc(
+        consumer,
+        route,
+        corr,
+        "restore.run",
+        serde_json::json!({
+            "generation": 1,
+            "device": hex(&a_pseudonym),
+            "targetRoot": old,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        }),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(old.join("configs_tree/notes.txt")).unwrap(),
+        RECOVERY_NOTES,
+        "the lost device's pre-rotation generation must still restore"
+    );
+
+    let source = temp_dir.join("post-rotation-src");
+    std::fs::create_dir_all(source.join("tree")).unwrap();
+    std::fs::write(source.join("tree/after.txt"), AFTER_ROTATION).unwrap();
+    let descriptor = temp_dir.join("post-rotation-catalog.json");
+    std::fs::write(
+        &descriptor,
+        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+    )
+    .unwrap();
+    let published = rpc(
+        consumer,
+        route,
+        corr + 1,
+        "backup.run",
+        serde_json::json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        }),
+    )
+    .await;
+    assert_eq!(published["result"]["published"], true, "{published}");
+    let generation = published["result"]["generation"].as_u64().unwrap();
+    // Restore from the cloud, not from what this machine staged.
+    let _ = std::fs::remove_dir_all(temp_dir.join("data/cortexkit/engram/staging"));
+
+    let target = temp_dir.join("post-rotation-restore");
+    rpc(
+        consumer,
+        route,
+        corr + 2,
+        "restore.run",
+        serde_json::json!({
+            "generation": generation,
+            "device": hex(&b_pseudonym),
+            "targetRoot": target,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        }),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(target.join("configs_tree/after.txt")).unwrap(),
+        AFTER_ROTATION,
+        "a generation captured after the rotation must restore byte-identical"
+    );
+}
+
+/// The second half of total-loss recovery, against the real Worker. Device A
+/// enrolls and publishes; a fresh machine B recovers with A's recovery code.
+/// Recovery leaves A enrolled, so a stolen A could still act on the account:
+/// `engram.recovery_confirm` must say so by listing A in `otherDevices`, and
+/// `backup.status` must count two devices. B then revokes A with
+/// `engram.revoke`, which appends ROSTER_REVOKE through `control_append` and
+/// rotates the account key.
+///
+/// Every assertion about the revocation reads the Worker: the chain ends in
+/// ROSTER_REVOKE for A and one KEY_ROTATE, the Worker's roster is B alone,
+/// B's keystore holds the Worker's head, A's key is refused a worker token,
+/// the new recovery code opens the rotated wrapper, and B still backs up and
+/// restores.
+#[test]
+fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xEB; 16];
+    let account_jwt = worker
+        .client_for_account(account_id)
+        .expect("account client")
+        .account_jwt()
+        .to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon_a, module_a, mut consumer_a, route_a) = open_engram_route_with_storage().await;
+        let (recovery_code, device_a) = enroll_and_publish_for_recovery(
+            &mut consumer_a,
+            route_a,
+            &daemon_a.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        drop((module_a, consumer_a));
+        let a_pseudonym = bytes::<16>(&device_a, "device_pseudonym");
+        let a_seed = bytes::<32>(&device_a, "device_seed");
+        let genesis_ts = tokio::task::block_in_place(|| {
+            let reader = worker.client_for_account(account_id).unwrap();
+            match worker_chain(&reader, account_id).1[0].body {
+                engram_core::control::RecordBody::Genesis { ts, .. } => ts,
+                ref other => panic!("seq 0 must be GENESIS, found {other:?}"),
+            }
+        });
+
+        let (b, _b_module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (recovered, confirmed) = recover_on_fresh_machine(
+            &mut consumer,
+            route,
+            &worker_url,
+            &account_jwt,
+            account_id,
+            &recovery_code,
+        )
+        .await;
+        let lost = serde_json::json!([{
+            "devicePseudonym": hex(&a_pseudonym),
+            "addedSeq": 0,
+            "addedAtMicros": genesis_ts,
+            "addedBy": "genesis",
+        }]);
+        assert_eq!(
+            confirmed["result"]["otherDevices"], lost,
+            "recovery_confirm must list the device still enrolled: {confirmed}"
+        );
+        assert!(
+            confirmed["result"]["otherDevicesNotice"]
+                .as_str()
+                .is_some_and(|notice| notice.contains("until they are revoked")),
+            "{confirmed}"
+        );
+        assert_eq!(recovered["result"]["otherDevices"], lost, "{recovered}");
+        assert_eq!(
+            roster_status(&mut consumer, route, 32).await,
+            serde_json::json!({ "enrolledDevices": 2, "onlyDevice": false, "controlSeq": 2 }),
+        );
+
+        let revoked = rpc(
+            &mut consumer,
+            route,
+            33,
+            "engram.revoke",
+            serde_json::json!({
+                "devicePseudonym": hex(&a_pseudonym),
+                "confirm": true,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        // The Worker's chain is the authority on what the revoke did; the
+        // reply is only read afterwards, for the recovery code it shows.
+        tokio::task::block_in_place(|| {
+            let reader = worker.client_for_account(account_id).unwrap();
+            let (_, chain) = worker_chain(&reader, account_id);
+            assert_chain_ends_in_revoke_then_rotation(
+                &chain,
+                SigningKey::from_bytes(&a_seed).verifying_key().to_bytes(),
+            );
+        });
+        assert_eq!(revoked["result"]["rotation"], "landed", "{revoked}");
+        let new_code = revoked["result"]["recoveryCode"]
+            .as_str()
+            .expect("rotation shows a new recovery code")
+            .to_string();
+        assert_ne!(new_code, recovery_code);
+        let confirmed_rotation = rpc(
+            &mut consumer,
+            route,
+            34,
+            "engram.recovery_confirm",
+            serde_json::json!({ "recoveryCode": new_code }),
+        )
+        .await;
+        assert_eq!(
+            confirmed_rotation["result"]["keyEpoch"], 1,
+            "{confirmed_rotation}"
+        );
+
+        let b_keystore = read_keystore(&b.temp_dir);
+        assert_revocation_on_worker(&worker, account_id, a_seed, &b_keystore, &new_code);
+        assert_eq!(
+            roster_status(&mut consumer, route, 35).await,
+            serde_json::json!({ "enrolledDevices": 1, "onlyDevice": true, "controlSeq": 4 }),
+        );
+
+        back_up_and_restore_after_rotation(
+            &mut consumer,
+            route,
+            &b.temp_dir,
+            &worker_url,
+            &account_jwt,
+            a_pseudonym,
+            bytes::<16>(&b_keystore, "device_pseudonym"),
+            40,
+        )
+        .await;
+    });
+}
+
+/// True when `request` is a control append carrying a KEY_ROTATE record.
+fn is_key_rotate_append(request: &ProxiedRequest) -> bool {
+    let Some(record) = request
+        .json_body
+        .as_ref()
+        .and_then(|body| body["record"].as_array())
+    else {
+        return false;
+    };
+    let wire: Vec<u8> = record
+        .iter()
+        .filter_map(|byte| byte.as_u64().map(|byte| byte as u8))
+        .collect();
+    engram_core::control::record_from_bytes(&wire).is_some_and(|record| {
+        matches!(
+            record.body,
+            engram_core::control::RecordBody::KeyRotate { .. }
+        )
+    })
+}
+
+/// The same revocation, interrupted after the KEY_ROTATE reached the Worker
+/// but before B applied it locally.
+///
+/// There is no crash hook in the module, so the crash is made from outside:
+/// B talks to the Worker through a recording proxy that forwards the
+/// KEY_ROTATE append and refuses every request after it. B's revoke then fails
+/// on its chain readback, which returns before anything local is written, so
+/// B is left exactly as a crash at that point would leave it: rotation WAL
+/// prepared, keystore still at the pre-revocation head, rotation landed on the
+/// Worker. The module is then killed with SIGKILL and a new process started on
+/// the same storage.
+///
+/// `engram.revoke` on the restarted B must finish through `resume_rotation`
+/// without sending a second KEY_ROTATE or re-uploading the wrapper, and the
+/// recovery code it shows must open the wrapper the crashed process uploaded:
+/// the rotation material is re-derived from the WAL's seed, not rolled again.
+/// The Worker must end in the same state the uninterrupted revocation leaves.
+#[test]
+fn a_revocation_interrupted_after_the_key_rotation_landed_resumes_on_the_real_worker() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xEC; 16];
+    let account_jwt = worker
+        .client_for_account(account_id)
+        .expect("account client")
+        .account_jwt()
+        .to_string();
+    let worker_url = worker.base_url();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon_a, module_a, mut consumer_a, route_a) = open_engram_route_with_storage().await;
+        let (recovery_code, device_a) = enroll_and_publish_for_recovery(
+            &mut consumer_a,
+            route_a,
+            &daemon_a.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        drop((module_a, consumer_a));
+        let a_pseudonym = bytes::<16>(&device_a, "device_pseudonym");
+        let a_seed = bytes::<32>(&device_a, "device_seed");
+
+        let (b, b_module, mut consumer, route) = open_engram_route_with_storage().await;
+        recover_on_fresh_machine(
+            &mut consumer,
+            route,
+            &proxy_url,
+            &account_jwt,
+            account_id,
+            &recovery_code,
+        )
+        .await;
+        let revoke_params = serde_json::json!({
+            "devicePseudonym": hex(&a_pseudonym),
+            "confirm": true,
+            "workerUrl": proxy_url,
+            "accountJwt": account_jwt,
+        });
+
+        let mut rotation_forwarded = false;
+        proxy.take_requests();
+        proxy.set_refusal(Some(Box::new(move |request| {
+            if rotation_forwarded {
+                return true;
+            }
+            rotation_forwarded = is_key_rotate_append(request);
+            false
+        })));
+        let interrupted = rpc_error(
+            &mut consumer,
+            route,
+            33,
+            "engram.revoke",
+            revoke_params.clone(),
+        )
+        .await;
+        assert_eq!(
+            interrupted["code"], "rotation_reconcile_failed",
+            "{interrupted}"
+        );
+        let crashed_run = proxy.take_requests();
+        assert!(
+            crashed_run
+                .iter()
+                .any(|request| !request.refused && is_key_rotate_append(request)),
+            "the KEY_ROTATE append must have reached the Worker"
+        );
+        assert!(
+            crashed_run.iter().any(|request| request.refused),
+            "the interruption must be a refused request after the append"
+        );
+        let stalled = read_keystore(&b.temp_dir);
+        assert_eq!(
+            stalled["control_seq"], 2,
+            "the interrupted run must not have applied anything locally: {stalled}"
+        );
+        tokio::task::block_in_place(|| {
+            let reader = worker.client_for_account(account_id).unwrap();
+            let (_, chain) = worker_chain(&reader, account_id);
+            assert_chain_ends_in_revoke_then_rotation(
+                &chain,
+                SigningKey::from_bytes(&a_seed).verifying_key().to_bytes(),
+            );
+        });
+
+        proxy.set_refusal(None);
+        let (_b_module, mut consumer, route) =
+            support::crash_and_restart_engram_route(&b, b_module).await;
+        let resumed = rpc(&mut consumer, route, 34, "engram.revoke", revoke_params).await;
+        assert_eq!(resumed["result"]["rotation"], "landed", "{resumed}");
+        let new_code = resumed["result"]["recoveryCode"]
+            .as_str()
+            .expect("the resumed rotation shows the recovery code")
+            .to_string();
+        let resumed_run = proxy.take_requests();
+        assert!(
+            !resumed_run.iter().any(is_key_rotate_append),
+            "the resumed run must not send a second KEY_ROTATE"
+        );
+        assert!(
+            !resumed_run
+                .iter()
+                .any(|request| request.method == "PUT" && request.path.contains("/wrapper/")),
+            "the resumed run must reuse the wrapper the interrupted run uploaded"
+        );
+        rpc(
+            &mut consumer,
+            route,
+            35,
+            "engram.recovery_confirm",
+            serde_json::json!({ "recoveryCode": new_code }),
+        )
+        .await;
+
+        let b_keystore = read_keystore(&b.temp_dir);
+        assert_revocation_on_worker(&worker, account_id, a_seed, &b_keystore, &new_code);
+        assert_eq!(
+            roster_status(&mut consumer, route, 36).await,
+            serde_json::json!({ "enrolledDevices": 1, "onlyDevice": true, "controlSeq": 4 }),
+        );
+        back_up_and_restore_after_rotation(
+            &mut consumer,
+            route,
+            &b.temp_dir,
+            &proxy_url,
+            &account_jwt,
+            a_pseudonym,
+            bytes::<16>(&b_keystore, "device_pseudonym"),
+            40,
+        )
+        .await;
+    });
+}
+
 /// Start a Worker, enroll and publish device A on `account_id`, and hand the
 /// test A's recovery code, A's keystore and an account client.
 fn with_enrolled_account(
