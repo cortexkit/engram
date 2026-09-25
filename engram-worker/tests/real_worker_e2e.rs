@@ -161,6 +161,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["publish", "restore", "lifecycle", "object"],
     ),
     (
+        "lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object",
+        lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object,
+        &["publish", "restore", "lifecycle", "object", "state"],
+    ),
+    (
         "destructive_lifecycle_acts_need_a_device_signature",
         destructive_lifecycle_acts_need_a_device_signature,
         &["lifecycle", "chain", "state"],
@@ -4277,6 +4282,137 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
         return Err("the last copy of the stopped entry was deleted".into());
     }
     if account.r2_object(&third_kept.id)?.is_none() {
+        return Err("the newest generation's chunk was deleted".into());
+    }
+    Ok(())
+}
+
+/// A restore pin nobody releases (its machine went away) must not keep its
+/// generation's objects forever: once it lapses the alarm removes it, and the
+/// object it alone protected is reclaimed under the usual grace rules. Live
+/// pins, and a pin renewed before it lapsed, are left alone.
+fn lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x86, 10_000_000)?;
+    let entry = [0x86; 16];
+    let victim = gen_object(account.id, 0x86, 1);
+    let newest = gen_object(account.id, 0x86, 2);
+    let captured = PublicationDisposition::Captured;
+    let first = account.publish_roster_generation(
+        1,
+        None,
+        0xb1,
+        &[(entry, captured.clone(), vec![&victim])],
+    )?;
+    account.publish_roster_generation(
+        2,
+        Some(first.id),
+        0xb2,
+        &[(entry, captured, vec![&newest])],
+    )?;
+    // Generation 1 leaves retention now, so `victim` is unreferenced from here.
+    account.set_retention(1)?;
+    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
+
+    let restore = |account: &V2Account, body: serde_json::Value| {
+        account
+            .client
+            .post_v2(account.id, "restore", &body, V2Credential::WorkerToken)
+    };
+    let start = now_ms();
+    let lapsing = [0xa1u8; 16];
+    let live = [0xa2u8; 16];
+    let renewed = [0xa3u8; 16];
+    let lapsing_expiry = start + 60 * 60 * 1000;
+    let renewed_expiry = start + 30 * 24 * 60 * 60 * 1000;
+    let live_expiry = start + 10 * PAST_GRACE_MS;
+    // The lapsing pin covers generation 1, the machine that set it never
+    // comes back; the other two cover generation 2 and must survive.
+    for (pin_id, rank, expires_at) in [
+        (lapsing, 1, lapsing_expiry),
+        (live, 2, live_expiry),
+        (renewed, 2, lapsing_expiry),
+    ] {
+        let set = restore(
+            &account,
+            serde_json::json!({
+                "operation": "pin_set",
+                "pin_id": pin_id,
+                "device": account.pseudonym,
+                "rank": rank,
+                "expires_at": expires_at,
+            }),
+        )?;
+        assert_status(set.status, 200, "restore pin set")?;
+    }
+    let renew = restore(
+        &account,
+        serde_json::json!({"operation": "pin_renew", "pin_id": renewed, "expires_at": renewed_expiry}),
+    )?;
+    assert_status(renew.status, 200, "renewing a live pin")?;
+    let state = account.client.state(account.id)?.json()?;
+    let sweep = &state["reclamation_tasks"]["PinSweep"];
+    assert_equal(
+        sweep["deadline"].as_u64(),
+        Some(lapsing_expiry),
+        "setting a pin arms the sweep for its expiry",
+    )?;
+    assert_equal(
+        sweep["expired_unswept"].as_u64(),
+        Some(0),
+        "no pin has lapsed yet",
+    )?;
+    // Before the lapse nothing is swept and nothing is reclaimed.
+    let pins = harness.account_rows(
+        account.id,
+        "SELECT lower(hex(pin_id)) FROM v2_pins ORDER BY pin_id",
+    )?;
+    assert_equal(pins.len(), 3, "every pin stands before its expiry")?;
+    if account.r2_object(&victim.id)?.is_none() {
+        return Err("the pinned object was deleted before its pin lapsed".into());
+    }
+
+    // Three weeks and a day on: the lapsing pin has expired, grace has closed.
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    // Whether or not the sweep has reached it yet, a lapsed pin cannot be
+    // renewed back to life: refused as expired, or gone.
+    let late = restore(
+        &account,
+        serde_json::json!({"operation": "pin_renew", "pin_id": lapsing, "expires_at": now_ms() + 60 * 60 * 1000}),
+    )?;
+    let code = late.json()?["code"].as_str().map(str::to_owned);
+    match (late.status, code.as_deref()) {
+        (409, Some("pin_expired_renew_refused")) | (404, Some("pin")) => {}
+        other => return Err(format!("renewing a lapsed pin answered {other:?}")),
+    }
+    wait_for(&account, "the lapsed pin's object to leave R2", |account| {
+        Ok(account.r2_object(&victim.id)?.is_none())
+    })?;
+    wait_for(
+        &account,
+        "the sweep to re-arm for the next pin",
+        |account| {
+            let state = account.client.state(account.id)?.json()?;
+            let sweep = &state["reclamation_tasks"]["PinSweep"];
+            Ok(sweep["expired_unswept"].as_u64() == Some(0)
+                && sweep["deadline"].as_u64() == Some(renewed_expiry - PAST_GRACE_MS))
+        },
+    )?;
+    let pins = harness.account_rows(
+        account.id,
+        "SELECT lower(hex(pin_id)) FROM v2_pins ORDER BY pin_id",
+    )?;
+    assert_equal(
+        pins,
+        vec![
+            vec![Some(real_worker::hex(&live))],
+            vec![Some(real_worker::hex(&renewed))],
+        ],
+        "only the lapsed pin was swept",
+    )?;
+    if account.r2_object(&newest.id)?.is_none() {
         return Err("the newest generation's chunk was deleted".into());
     }
     Ok(())
