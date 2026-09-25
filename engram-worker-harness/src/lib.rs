@@ -43,9 +43,84 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+thread_local! {
+    static SCENARIO: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Associates locks acquired by a scenario with its name, including during unwinding.
+pub fn in_scenario<T>(name: &'static str, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<&'static str>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCENARIO.set(self.0);
+        }
+    }
+    let previous = SCENARIO.replace(Some(name));
+    let _reset = Reset(previous);
+    run()
+}
+
+/// A poisoned live fixture cannot safely be reused after a scenario panics.
+pub struct ScenarioMutex<T> {
+    inner: Mutex<T>,
+    poisoned_by: Mutex<Option<&'static str>>,
+}
+
+impl<T> ScenarioMutex<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            inner: Mutex::new(value),
+            poisoned_by: Mutex::new(None),
+        }
+    }
+
+    pub fn lock(&self) -> Result<ScenarioGuard<'_, T>, String> {
+        let guard = self.inner.lock().map_err(|_| {
+            let cause = self.poisoned_by.lock().unwrap_or_else(|p| p.into_inner());
+            format!(
+                "harness unusable: poisoned by a panic in {}",
+                cause.unwrap_or("unknown scenario")
+            )
+        })?;
+        Ok(ScenarioGuard {
+            guard,
+            poisoned_by: &self.poisoned_by,
+        })
+    }
+}
+
+pub struct ScenarioGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+    poisoned_by: &'a Mutex<Option<&'static str>>,
+}
+
+impl<T> std::ops::Deref for ScenarioGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for ScenarioGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ScenarioGuard<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut cause = self.poisoned_by.lock().unwrap_or_else(|p| p.into_inner());
+            if cause.is_none() {
+                *cause = Some(SCENARIO.get().unwrap_or("unknown scenario"));
+            }
+        }
+    }
+}
 
 const WRANGLER_VERSION: &str = "4.120.0";
 const JWT_KID: &str = "engram-real-worker-e2e";
@@ -728,7 +803,14 @@ impl WorkerHarness {
     }
 
     pub fn client_for_account(&self, account_id: [u8; 16]) -> Result<WorkerClient, String> {
-        WorkerClient::new(self.base_url(), mint_account_jwt(account_id))
+        WorkerClient::new(
+            self.base_url(),
+            mint_account_jwt(account_id),
+            self.worker
+                .as_ref()
+                .map(|worker| Arc::downgrade(&worker.child)),
+            self.log_path.clone(),
+        )
     }
 
     pub fn base_url(&self) -> String {
@@ -1446,7 +1528,9 @@ impl WorkerHarness {
             .to_string(),
         )
         .map_err(|error| format!("write harness owner record: {error}"))?;
-        self.worker = Some(WorkerProcess { child });
+        self.worker = Some(WorkerProcess {
+            child: Arc::new(Mutex::new(child)),
+        });
         self.wait_until_ready()
     }
 
@@ -1464,6 +1548,8 @@ impl WorkerHarness {
                 .as_mut()
                 .ok_or_else(|| "Wrangler process disappeared".to_string())?
                 .child
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
                 .try_wait()
                 .map_err(|error| format!("poll Wrangler process: {error}"))?;
             if let Some(status) = exited {
@@ -1557,7 +1643,13 @@ impl Drop for WorkerHarness {
         // otherwise report just "error sending request", with the Worker's
         // own exit status and log gone. So when unwinding, print both first.
         if std::thread::panicking() {
-            let exited = self.worker.as_mut().map(|worker| worker.child.try_wait());
+            let exited = self.worker.as_mut().map(|worker| {
+                worker
+                    .child
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .try_wait()
+            });
             let log = self.logs();
             let tail: Vec<&str> = log.lines().rev().take(60).collect();
             eprintln!(
@@ -1575,22 +1667,23 @@ impl Drop for WorkerHarness {
 }
 
 struct WorkerProcess {
-    child: Child,
+    child: Arc<Mutex<Child>>,
 }
 
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(unix)]
         unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
+            libc::kill(-(child.id() as i32), libc::SIGTERM);
         }
         #[cfg(not(unix))]
         {
-            let _ = self.child.kill();
+            let _ = child.kill();
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
                 Err(_) => break,
@@ -1598,10 +1691,10 @@ impl Drop for WorkerProcess {
         }
         #[cfg(unix)]
         unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -1678,6 +1771,8 @@ pub struct WorkerClient {
     account_jwt: String,
     worker_token: Option<String>,
     nonce_counter: u64,
+    worker: Option<Weak<Mutex<Child>>>,
+    log_path: PathBuf,
 }
 
 pub enum V2Credential {
@@ -1687,7 +1782,12 @@ pub enum V2Credential {
 }
 
 impl WorkerClient {
-    fn new(base_url: String, account_jwt: String) -> Result<Self, String> {
+    fn new(
+        base_url: String,
+        account_jwt: String,
+        worker: Option<Weak<Mutex<Child>>>,
+        log_path: PathBuf,
+    ) -> Result<Self, String> {
         let http = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(15))
@@ -1699,6 +1799,8 @@ impl WorkerClient {
             account_jwt,
             worker_token: None,
             nonce_counter: 0,
+            worker,
+            log_path,
         })
     }
 
@@ -2223,9 +2325,19 @@ impl WorkerClient {
     }
 
     fn send(&self, request: RequestBuilder) -> Result<HttpResponse, String> {
-        let response = request
-            .send()
-            .map_err(|error| format!("Worker request failed: {error}"))?;
+        let response = request.send().map_err(|error| {
+            if let Some(worker) = self.worker.as_ref().and_then(Weak::upgrade) {
+                if let Ok(Some(status)) = worker.lock().unwrap_or_else(|p| p.into_inner()).try_wait() {
+                    let log = fs::read_to_string(&self.log_path).unwrap_or_default();
+                    let tail: Vec<_> = log.lines().rev().take(60).collect();
+                    let thread = thread::current();
+                    let scenario = SCENARIO.get().or_else(|| thread.name()).unwrap_or("unknown scenario");
+                    return format!("local Worker runtime exited ({status}) during {scenario}\n--- last {} lines of the Wrangler log ---\n{}",
+                        tail.len(), tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+                }
+            }
+            format!("Worker request failed: {error}")
+        })?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let body = response
@@ -3417,5 +3529,86 @@ mod worker_build_tests {
         // Clearing an absent directory is not an error.
         clear_build_output(&root.join("never-built")).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod cascade_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_scenario_names_original_panic() {
+        let harness = ScenarioMutex::new(());
+        let panic = std::panic::catch_unwind(|| {
+            in_scenario("first_scenario", || {
+                let _guard = harness.lock().unwrap();
+                panic!("deliberate scenario panic");
+            })
+        });
+        assert!(panic.is_err());
+        let error = in_scenario("later_scenario", || harness.lock().err().unwrap());
+        assert_eq!(
+            error,
+            "harness unusable: poisoned by a panic in first_scenario"
+        );
+    }
+
+    #[test]
+    fn exited_child_request_names_scenario_and_logs_without_runtime() {
+        let root = unique_temp_dir().unwrap();
+        let log_path = root.join("wrangler.log");
+        fs::write(&log_path, "runtime crashed\n").unwrap();
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let worker = WorkerProcess {
+            child: Arc::new(Mutex::new(child)),
+        };
+        let client = WorkerClient::new(
+            "http://127.0.0.1:1".into(),
+            "token".into(),
+            Some(Arc::downgrade(&worker.child)),
+            log_path,
+        )
+        .unwrap();
+        worker.child.lock().unwrap().kill().unwrap();
+        worker.child.lock().unwrap().wait().unwrap();
+        let error = in_scenario("killed_worker_scenario", || {
+            client.state([0x99; 16]).unwrap_err()
+        });
+        assert!(error.contains("local Worker runtime exited ("), "{error}");
+        assert!(error.contains("during killed_worker_scenario"), "{error}");
+        assert!(error.contains("runtime crashed"), "{error}");
+        assert!(!error.contains("error sending request"), "{error}");
+        drop(worker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exited_runtime_request_names_scenario_and_logs() {
+        let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
+            if std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").is_ok() {
+                panic!("required runtime missing");
+            }
+            return;
+        };
+        let harness = WorkerHarness::start(wrangler, &[]).unwrap();
+        let client = harness.client_for_account([0x99; 16]).unwrap();
+        let worker = harness.worker.as_ref().unwrap();
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(worker.child.lock().unwrap().id() as i32), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        worker.child.lock().unwrap().kill().unwrap();
+        worker.child.lock().unwrap().wait().unwrap();
+        let error = in_scenario("killed_worker_scenario", || {
+            client.state([0x99; 16]).unwrap_err()
+        });
+        assert!(error.contains("local Worker runtime exited ("), "{error}");
+        assert!(error.contains("during killed_worker_scenario"), "{error}");
+        assert!(
+            error.contains("last ") && error.contains("lines of the Wrangler log"),
+            "{error}"
+        );
+        assert!(!error.contains("error sending request"), "{error}");
     }
 }
