@@ -411,8 +411,32 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let staging = daemon.temp_dir.join("data/cortexkit/engram/staging");
     std::fs::remove_dir_all(&staging).expect("published staging exists");
 
-    // "local-ledger-control" is deliberately not a hexadecimal device id.
-    // Restore must skip that cloud-only selector while the generation row is local.
+    // A `device` selector that is not a device pseudonym is refused, even
+    // though generation 1 is in this machine's ledger: generation numbers are
+    // per device, so a selector that cannot be read cannot be proven to name
+    // this device, and ignoring it would restore this device's generation 1
+    // whatever the caller meant.
+    let malformed_restore = daemon.temp_dir.join("restored-malformed-device");
+    let refused = rpc_error(
+        &mut consumer,
+        route,
+        20,
+        "restore.run",
+        serde_json::json!({
+            "generation": 1,
+            "device": "local-ledger-control",
+            "targetRoot": malformed_restore,
+            "workerUrl": worker_url,
+            "accountJwt": worker_client.account_jwt(),
+        }),
+    )
+    .await;
+    assert_eq!(refused["code"], "invalid_params", "{refused}");
+    assert!(!malformed_restore.exists(), "a refused restore writes nothing");
+
+    // Naming this device explicitly reads the local ledger row, with its
+    // staging swept above.
+    let this_device = bytes::<16>(&read_keystore(&daemon.temp_dir), "device_pseudonym");
     let local_restore = daemon.temp_dir.join("restored-local-ledger");
     rpc(
         &mut consumer,
@@ -421,7 +445,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         "restore.run",
         serde_json::json!({
             "generation": 1,
-            "device": "local-ledger-control",
+            "device": hex(&this_device),
             "targetRoot": local_restore,
             "workerUrl": worker_url,
             "accountJwt": worker_client.account_jwt(),
@@ -2412,6 +2436,220 @@ fn total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker() {
     });
 }
 
+/// Every regular file under `root`, keyed by its path relative to `root`.
+fn tree_files(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Generation numbers are counted per device, so two devices on one account
+/// each have a generation 1. Device A publishes its generation 1; device B
+/// recovers the account and publishes its own generation 1 with different
+/// contents. From B, `restore.run {generation: 1, device: A}` must restore A's
+/// bytes and `restore.run {generation: 1}` B's, both while B's local staging
+/// for its generation 1 is present and after it is swept.
+///
+/// The defect this pins: restore used to look the number up in B's local
+/// ledger before looking at `device`, so asking for A's generation 1 silently
+/// restored B's generation 1 and reported success.
+#[test]
+fn restore_run_resolves_the_generation_number_against_the_named_device() {
+    const B_CONTENT: &[u8] = b"device B's own generation 1\n";
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xE7; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (a, _a_module, mut a_consumer, a_route) = open_engram_route_with_storage().await;
+        let (recovery_code, a_keystore) = enroll_and_publish_for_recovery(
+            &mut a_consumer,
+            a_route,
+            &a.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let a_pseudonym = bytes::<16>(&a_keystore, "device_pseudonym");
+        let a_source = tree_files(&a.temp_dir.join("recovery-src/tree"));
+
+        let (b, _b_module, mut b_consumer, b_route) = open_engram_route_with_storage().await;
+        recover_on_fresh_machine(
+            &mut b_consumer,
+            b_route,
+            &worker_url,
+            &account_jwt,
+            account_id,
+            &recovery_code,
+        )
+        .await;
+        let b_pseudonym = bytes::<16>(&read_keystore(&b.temp_dir), "device_pseudonym");
+        assert_ne!(a_pseudonym, b_pseudonym);
+
+        let b_source_root = b.temp_dir.join("b-src");
+        std::fs::create_dir_all(b_source_root.join("tree")).unwrap();
+        std::fs::write(b_source_root.join("tree/after.txt"), B_CONTENT).unwrap();
+        let descriptor = b.temp_dir.join("b-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        let published = rpc(
+            &mut b_consumer,
+            b_route,
+            40,
+            "backup.run",
+            serde_json::json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": b_source_root,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(published["result"]["published"], true, "{published}");
+        assert_eq!(
+            published["result"]["generation"], 1,
+            "B's first generation shares A's number: {published}"
+        );
+        let b_source = tree_files(&b_source_root.join("tree"));
+        assert_ne!(a_source, b_source, "the two generations must differ to tell them apart");
+
+        let staging = b.temp_dir.join("data/cortexkit/engram/staging");
+        assert!(
+            std::fs::read_dir(&staging).unwrap().next().is_some(),
+            "B's staging for its generation 1 is present: the state that triggered the defect"
+        );
+
+        let mut corr = 41;
+        for phase in ["staged", "swept"] {
+            if phase == "swept" {
+                std::fs::remove_dir_all(&staging).unwrap();
+            }
+            let cases = [
+                ("device-a", Some(a_pseudonym), &a_source),
+                ("no-device", None, &b_source),
+                ("device-b", Some(b_pseudonym), &b_source),
+            ];
+            for (label, device, expected) in cases {
+                let target = b.temp_dir.join(format!("restore-{phase}-{label}"));
+                let mut params = serde_json::json!({
+                    "generation": 1,
+                    "targetRoot": target,
+                    "workerUrl": worker_url,
+                    "accountJwt": account_jwt,
+                });
+                if let Some(device) = device {
+                    params["device"] = json!(hex(&device));
+                }
+                rpc(&mut b_consumer, b_route, corr, "restore.run", params).await;
+                corr += 1;
+                assert_eq!(
+                    &tree_files(&target.join("configs_tree")),
+                    expected,
+                    "{phase}/{label}: restored tree differs byte for byte from its source"
+                );
+            }
+        }
+
+        // A device or generation that does not exist is refused by name, and
+        // nothing is written; no other device's generation stands in for it.
+        let unknown_device = [0xAB; 16];
+        for (label, generation, device) in [
+            ("unknown-device", 1_u64, Some(unknown_device)),
+            ("unknown-generation-of-a", 7, Some(a_pseudonym)),
+            ("unknown-generation-of-b", 7, None),
+        ] {
+            let target = b.temp_dir.join(format!("restore-refused-{label}"));
+            let mut params = serde_json::json!({
+                "generation": generation,
+                "targetRoot": target,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            });
+            if let Some(device) = device {
+                params["device"] = json!(hex(&device));
+            }
+            let refused = rpc_error(&mut b_consumer, b_route, corr, "restore.run", params).await;
+            corr += 1;
+            assert_eq!(refused["code"], "not_found", "{label}: {refused}");
+            let message = refused["message"].as_str().unwrap();
+            let named = hex(&device.unwrap_or(b_pseudonym));
+            assert!(
+                message.contains(&named) && message.contains(&generation.to_string()),
+                "{label}: the refusal names the device and generation: {message}"
+            );
+            assert!(!target.exists(), "{label}: a refused restore writes nothing");
+        }
+
+        // The ops that read only this device's ledger refuse another device's
+        // generation instead of answering with this device's.
+        let refused = rpc_error(
+            &mut b_consumer,
+            b_route,
+            corr,
+            "backup.verify",
+            serde_json::json!({
+                "generation": 1,
+                "device": hex(&a_pseudonym),
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(refused["code"], "device_not_local", "{refused}");
+        let export_dir = b.temp_dir.join("export-refused");
+        let refused = rpc_error(
+            &mut b_consumer,
+            b_route,
+            corr + 1,
+            "engram.export_generation",
+            serde_json::json!({
+                "generationSeq": 1,
+                "device": hex(&a_pseudonym),
+                "dir": export_dir,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert_eq!(refused["code"], "device_not_local", "{refused}");
+        assert!(!export_dir.exists(), "a refused export writes nothing");
+    });
+}
+
 /// The keystore the module under `temp_dir` holds right now.
 fn read_keystore(temp_dir: &std::path::Path) -> Value {
     serde_json::from_slice(
@@ -2610,9 +2848,7 @@ async fn back_up_and_restore_after_rotation(
     corr: u64,
 ) {
     const AFTER_ROTATION: &[u8] = b"published after the lost device was revoked\n";
-    // A's generation is restored before B publishes: `restore.run` resolves
-    // `generation` against this machine's own ledger first, so once B has a
-    // local generation 1 it restores that one even when `device` names A.
+    // A's pre-rotation generation, restored from the cloud by naming A.
     let old = temp_dir.join("pre-rotation-restore");
     rpc(
         consumer,
