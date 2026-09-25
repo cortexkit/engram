@@ -1212,3 +1212,180 @@ fn a_wrong_refund_marker_only_over_charges_and_never_advances_deletion() {
     }
     assert_eq!(rows.registers().unwrap().used_bytes, 25);
 }
+
+// ------------------------------------------------------------ pin sweep
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// What the `/restore` route does for `pin_set` and `pin_renew`: write the
+/// pin row and arm the expired-pin sweep for its expiry.
+fn set_pin(rows: &mut SqlRows<Sqlite>, id: u8, rank: u64, expires_at: u64) {
+    rows.apply(&[Effect::InsertPin(PinRow {
+        pin_id: [id; 16],
+        device: DEVICE,
+        rank,
+        created_at: T0,
+        expires_at,
+    })])
+    .unwrap();
+    tasks::arm_pin_sweep(rows, expires_at).unwrap();
+}
+
+fn pin_ids(rows: &SqlRows<Sqlite>) -> Vec<u8> {
+    [0x11u8, 0x12, 0x13]
+        .into_iter()
+        .filter(|id| rows.pin(&[*id; 16]).unwrap().is_some())
+        .collect()
+}
+
+#[test]
+fn pin_sweep_removes_only_expired_pins_and_rearms_for_the_next_expiry() {
+    let mut rows = account_rows();
+    let short = T0 + 1_000;
+    let live = T0 + 10 * DAY;
+    let renewed = T0 + 5 * DAY;
+    set_pin(&mut rows, 0x11, 1, short);
+    set_pin(&mut rows, 0x12, 1, live);
+    set_pin(&mut rows, 0x13, 1, short);
+    // Renewed while still live: admitted, and its row now lapses later.
+    tasks::pin_renew_admission(&rows, &[0x13; 16], short - 1).unwrap();
+    set_pin(&mut rows, 0x13, 1, renewed);
+    assert_eq!(tasks::pin_sweep_deadline(&rows).unwrap(), Some(short));
+
+    // One millisecond before expiry nothing is swept.
+    assert!(!tasks::pin_sweep_due(&rows, short - 1).unwrap());
+    let early = tasks::pin_sweep_page(&mut rows, short - 1).unwrap();
+    assert_eq!(early.changed, 0);
+    assert_eq!(pin_ids(&rows), vec![0x11, 0x12, 0x13]);
+    assert_eq!(tasks::pin_sweep_deadline(&rows).unwrap(), Some(short));
+
+    // Expired but not yet swept: counted, and renewing it is still refused.
+    assert_eq!(tasks::expired_unswept_pins(&rows, short).unwrap(), 1);
+    assert_eq!(
+        tasks::pin_renew_admission(&rows, &[0x11; 16], short),
+        Err(RowsError::Conflict("pin_expired_renew_refused".into()))
+    );
+
+    // At expiry the lapsed pin goes; the live and the renewed pin stay, and
+    // the sweep re-arms for the renewed pin's expiry.
+    assert!(tasks::pin_sweep_due(&rows, short).unwrap());
+    let swept = tasks::pin_sweep_page(&mut rows, short).unwrap();
+    assert_eq!(swept.changed, 1);
+    assert_eq!(pin_ids(&rows), vec![0x12, 0x13]);
+    assert_eq!(tasks::pin_sweep_deadline(&rows).unwrap(), Some(renewed));
+    assert_eq!(tasks::expired_unswept_pins(&rows, short).unwrap(), 0);
+    assert_eq!(
+        tasks::pin_renew_admission(&rows, &[0x11; 16], short),
+        Err(RowsError::NotFound("pin".into())),
+        "a swept pin can never be renewed back to life"
+    );
+
+    tasks::pin_sweep_page(&mut rows, renewed).unwrap();
+    assert_eq!(pin_ids(&rows), vec![0x12]);
+    assert_eq!(tasks::pin_sweep_deadline(&rows).unwrap(), Some(live));
+    tasks::pin_sweep_page(&mut rows, live).unwrap();
+    assert!(pin_ids(&rows).is_empty());
+    assert_eq!(tasks::pin_sweep_deadline(&rows).unwrap(), None);
+}
+
+#[test]
+fn pin_sweep_pages_a_large_backlog_and_rearms_immediately_while_it_lasts() {
+    let mut rows = account_rows();
+    let expiry = T0 + 1_000;
+    let mut effects = Vec::new();
+    for index in 0..300u16 {
+        let mut pin_id = [0x40; 16];
+        pin_id[0..2].copy_from_slice(&index.to_be_bytes());
+        effects.push(Effect::InsertPin(PinRow {
+            pin_id,
+            device: DEVICE,
+            rank: 1,
+            created_at: T0,
+            expires_at: expiry,
+        }));
+    }
+    rows.apply(&effects).unwrap();
+    tasks::arm_pin_sweep(&rows, expiry).unwrap();
+    let now = expiry + 5;
+    let first = tasks::pin_sweep_page(&mut rows, now).unwrap();
+    assert_eq!(first.changed, 256, "one page is at most 256 rows");
+    assert!(!first.complete);
+    assert_eq!(tasks::expired_unswept_pins(&rows, now).unwrap(), 44);
+    assert_eq!(
+        tasks::pin_sweep_deadline(&rows).unwrap(),
+        Some(now),
+        "the rest of the backlog is due at once"
+    );
+    let second = tasks::pin_sweep_page(&mut rows, now).unwrap();
+    assert_eq!(second.changed, 44);
+    assert!(second.complete);
+    assert_eq!(tasks::pin_sweep_deadline(&rows).unwrap(), None);
+}
+
+/// Generation 1 holds `victim` alone; retention 1 quarantines it at `T0`, so
+/// `victim` is unreferenced from `T0`. A restore pin on generation 1 is set
+/// afterwards and lapses at `pin_expiry`, never released.
+fn quarantined_generation_with_lapsing_pin(pin_expiry: u64) -> (SqlRows<Sqlite>, PublishClaim) {
+    let mut rows = account_rows();
+    let entry = [0xf5; 16];
+    let captured = PublicationDisposition::Captured;
+    let victim = chunk(0x75, 1, 40);
+    let first = publish(
+        &mut rows,
+        1,
+        None,
+        vec![(entry, captured.clone(), vec![victim.clone()])],
+        T0,
+    );
+    publish(
+        &mut rows,
+        2,
+        Some(first.object_id),
+        vec![(entry, captured, vec![chunk(0x75, 2, 40)])],
+        T0,
+    );
+    set_retention(&mut rows, 1, T0);
+    drive(&mut rows, T0);
+    assert!(matches!(
+        entry_state(&rows, 1, entry),
+        EntryState::Quarantined(_)
+    ));
+    set_pin(&mut rows, 0x11, 1, pin_expiry);
+    (rows, victim)
+}
+
+#[test]
+fn an_object_held_only_by_a_lapsed_pin_is_claimed_once_the_sweep_removes_it() {
+    let (mut rows, victim) = quarantined_generation_with_lapsing_pin(T0 + DAY);
+    let now = T0 + PAST_GRACE;
+    // Grace has closed and the pin has lapsed, but its row still stands: the
+    // delete claim refuses while any pin row covers a referencing generation.
+    drive(&mut rows, now);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Live);
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+    assert!(rows.generation(&DEVICE, 1).unwrap().is_some());
+
+    // The sweep removes the lapsed pin through the same effects PinRelease
+    // applies, which bring the claim walk forward: the object goes now, not a
+    // scheduler period later.
+    assert!(tasks::pin_sweep_due(&rows, now).unwrap());
+    tasks::pin_sweep_page(&mut rows, now).unwrap();
+    assert!(rows.pin(&[0x11; 16]).unwrap().is_none());
+    drive(&mut rows, now);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Deleted);
+    assert!(rows.generation(&DEVICE, 1).unwrap().is_none());
+}
+
+#[test]
+fn sweeping_a_lapsed_pin_does_not_shorten_the_grace_window() {
+    let pin_expiry = T0 + DAY;
+    let (mut rows, victim) = quarantined_generation_with_lapsing_pin(pin_expiry);
+    tasks::pin_sweep_page(&mut rows, pin_expiry).unwrap();
+    assert!(rows.pin(&[0x11; 16]).unwrap().is_none());
+    drive(&mut rows, pin_expiry);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Live);
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+
+    drive(&mut rows, T0 + PAST_GRACE);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Deleted);
+}

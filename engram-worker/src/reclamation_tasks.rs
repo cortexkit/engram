@@ -294,6 +294,14 @@ pub fn ensure_reclamation_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R
             )
             .map_err(storage)?;
     }
+    // Pins set before the sweep existed never armed it: arm it for the
+    // earliest expiry, one read of the `v2_pins_expiry` index.
+    rows.counting
+        .exec_direct(
+            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT ?,'',NULL,earliest FROM (SELECT MIN(expires_at) AS earliest FROM v2_pins) WHERE earliest IS NOT NULL",
+            &[SqlParam::Integer(PIN_SWEEP_TASK)],
+        )
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -362,6 +370,16 @@ pub fn task_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
             serde_json::json!({"deadline": row.deadline, "cursor": row.cursor}),
         );
     }
+    // Always present, armed or not: `expired_unswept` is the backlog of
+    // lapsed pins still blocking delete claims.
+    tasks.insert(
+        "PinSweep".to_owned(),
+        serde_json::json!({
+            "deadline": pin_sweep_deadline(rows)?,
+            "cursor": null,
+            "expired_unswept": expired_unswept_pins(rows, rows.request_time())?,
+        }),
+    );
     Ok(serde_json::Value::Object(tasks))
 }
 
@@ -374,6 +392,134 @@ pub fn defer_failed_task<S: AccountRows>(rows: &mut S, kind: TaskKind, now: u64)
         cursor,
         deadline: now.saturating_add(RECLAMATION_PERIOD_MS),
     })])
+}
+
+// --------------------------------------------------------------- pin sweep
+
+/// `v2_tasks.kind` of the expired-pin sweep. Like the usage drain it is not a
+/// `TaskKind`: that enum is the schedule shared with `engram-core`, and this
+/// sweep is a Worker-only concern. The code sits above every `TaskKind` code
+/// and the usage drain's.
+pub const PIN_SWEEP_TASK: i64 = 21;
+
+/// The effects of removing restore pins, shared by `PinRelease` and the
+/// expired-pin sweep so both behave the same. Besides deleting each row, the
+/// retirement, delete-claim and generation-deletion walks are pulled forward
+/// to `now`: while any pin row covered a generation, the claim walk refused
+/// that generation's objects and generation deletion skipped it, each parking
+/// itself up to a whole period ahead, so without this nudge whatever the pin
+/// alone protected would wait up to that period to be looked at again. Arming
+/// never pushes a task back.
+pub fn pin_removal_effects<S: AccountRows>(
+    rows: &S,
+    pin_ids: &[PinId],
+    now: u64,
+) -> R<Vec<Effect>> {
+    let mut effects: Vec<Effect> = pin_ids.iter().map(|id| Effect::DeletePin(*id)).collect();
+    if !effects.is_empty() {
+        effects.extend(arm_effect(rows, TaskKind::Retirement, now)?);
+        effects.extend(arm_effect(rows, TaskKind::DeleteClaim, now)?);
+        effects.extend(arm_effect(rows, TaskKind::GenerationGc, now)?);
+    }
+    Ok(effects)
+}
+
+/// Arm the sweep for `deadline` (a pin's expiry), keeping an earlier deadline
+/// if one is already set. Called when a pin is set or renewed.
+pub fn arm_pin_sweep<B: SqlBackend>(rows: &SqlRows<B>, deadline: u64) -> R<()> {
+    rows.counting
+        .exec_direct(
+            "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?) ON CONFLICT(kind,task_key) DO UPDATE SET deadline=MIN(deadline,excluded.deadline)",
+            &[SqlParam::Integer(PIN_SWEEP_TASK), int(deadline)],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// Set the sweep's deadline outright, or clear it when no pin is left.
+fn set_pin_sweep_deadline<B: SqlBackend>(rows: &SqlRows<B>, deadline: Option<u64>) -> R<()> {
+    match deadline {
+        Some(deadline) => rows.counting.exec_direct(
+            "INSERT OR REPLACE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?)",
+            &[SqlParam::Integer(PIN_SWEEP_TASK), int(deadline)],
+        ),
+        None => rows.counting.exec_direct(
+            "DELETE FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[SqlParam::Integer(PIN_SWEEP_TASK)],
+        ),
+    }
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// The sweep's armed deadline, if any. One keyed read.
+pub fn pin_sweep_deadline<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
+    Ok(rows
+        .scalar(
+            "SELECT deadline AS value FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[SqlParam::Integer(PIN_SWEEP_TASK)],
+        )?
+        .map(|deadline| deadline.max(0) as u64))
+}
+
+pub fn pin_sweep_due<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
+    Ok(pin_sweep_deadline(rows)?.is_some_and(|deadline| deadline <= now))
+}
+
+/// Earliest expiry among the remaining pins: one read of the
+/// `v2_pins_expiry` index.
+fn earliest_pin_expiry<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
+    Ok(rows
+        .scalar("SELECT MIN(expires_at) AS value FROM v2_pins", &[])?
+        .map(|expiry| expiry.max(0) as u64))
+}
+
+/// Pins whose expiry has passed but which the sweep has not removed yet, for
+/// `/state`. An indexed count over the expired range only, which the sweep
+/// keeps short; it never walks the live pins.
+pub fn expired_unswept_pins<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<u64> {
+    Ok(rows
+        .scalar(
+            "SELECT COUNT(*) AS value FROM v2_pins WHERE expires_at<=?",
+            &[int(now)],
+        )?
+        .map_or(0, |count| count.max(0) as u64))
+}
+
+/// One expired-pin sweep page: remove up to one page (256 rows) of pins whose
+/// `expires_at` is at or before `now`, then re-arm for the earliest pin left.
+///
+/// A pin that was never released (its restoring machine crashed or went
+/// offline) would otherwise stay forever, and the delete claim refuses while
+/// ANY pin row covers a generation that references an object, so the object
+/// would never be reclaimed. Removing an expired pin changes no restore's
+/// outcome: an expired pin protects nothing and `PinRenew` already refuses it.
+///
+/// Each removed row goes through `pin_removal_effects`, the same effects an
+/// explicit `PinRelease` applies. Removed rows leave the expired range, so
+/// every page starts from the front of it and needs no cursor.
+pub fn pin_sweep_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<PageReport> {
+    rows.set_request_time(now);
+    let page = rows.expired_pins(now, None)?;
+    let ids: Vec<PinId> = page.rows.iter().map(|pin| pin.pin_id).collect();
+    let effects = pin_removal_effects(&*rows, &ids, now)?;
+    rows.apply(&effects)?;
+    // The earliest remaining expiry is `now` or earlier when this page was
+    // full and more expired pins are left, so the next page runs at once;
+    // otherwise the sweep sleeps until the next pin lapses.
+    let next = earliest_pin_expiry(rows)?.map(|expiry| expiry.max(now));
+    set_pin_sweep_deadline(rows, next)?;
+    Ok(PageReport {
+        examined: ids.len(),
+        changed: ids.len(),
+        complete: next.is_none_or(|deadline| deadline > now),
+    })
+}
+
+/// Push a failing sweep out by one period, as `defer_failed_task` does for
+/// the reclamation kinds.
+pub fn defer_pin_sweep<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    set_pin_sweep_deadline(rows, Some(now.saturating_add(RECLAMATION_PERIOD_MS)))
 }
 
 // ---------------------------------------------------------------- demotion

@@ -2159,6 +2159,9 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_floor_releases (device BLOB NOT NULL, entry_pseudonym BLOB NOT NULL, rank INTEGER NOT NULL, released_at INTEGER NOT NULL, PRIMARY KEY(device, entry_pseudonym))",
             "CREATE TABLE IF NOT EXISTS v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pins_generation ON v2_pins(device, rank, pin_id)",
+            // Pins by expiry: the expired-pin sweep's page, its re-arm (the
+            // earliest expiry) and the `/state` count of lapsed pins.
+            "CREATE INDEX IF NOT EXISTS v2_pins_expiry ON v2_pins(expires_at, pin_id)",
             "CREATE TABLE IF NOT EXISTS v2_nonces (nonce BLOB PRIMARY KEY, seen_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_rates (rate_key TEXT NOT NULL, timestamp INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
