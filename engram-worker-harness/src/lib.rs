@@ -85,8 +85,8 @@ const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
 /// body ran. Instead, the first harness start in a process runs the same build
 /// steps once, copies the output into a directory private to this process,
 /// and starts Wrangler from a config derived from the real one with `[build]`
-/// removed. Every build runs the full build steps, so a later `cargo test`
-/// never serves output left by an earlier run of older source.
+/// removed. Each build first clears `engram-worker/build/`, so a later
+/// `cargo test` never serves output left by an earlier run of older source.
 static WORKER_BUILD: OnceLock<Result<WorkerBuild, String>> = OnceLock::new();
 /// Number of times this process has run the Worker build. The harness refuses
 /// to start a Worker if it is anything but 1, and prints it in every Wrangler
@@ -373,9 +373,10 @@ fn build_worker_once() -> Result<WorkerBuild, String> {
         // in place, so building and copying happen under one cross-process
         // lock and this process then reads only its private copy.
         let _lock = BuildLock::acquire(&manifest_dir)?;
-        let not_before = SystemTime::now();
+        let output = manifest_dir.join("build");
+        clear_build_output(&output)?;
         run_worker_build(&manifest_dir)?;
-        copy_build_output(&manifest_dir.join("build"), &dir.join("build"), not_before)?;
+        copy_build_output(&output, &dir.join("build"))?;
     }
     let config = dir.join("wrangler.toml");
     fs::write(
@@ -439,10 +440,34 @@ fn run_build_step(manifest_dir: &Path, program: &str, args: &[&str]) -> Result<(
     ))
 }
 
-/// Copy the Worker build output, refusing any file the build just run did not
-/// write. worker-build rewrites every output file on each run, so an older
-/// file here means the output is not from this build and must not be served.
-fn copy_build_output(source: &Path, target: &Path, not_before: SystemTime) -> Result<(), String> {
+/// Remove the Worker build output before building, so every file present after
+/// the build was written by it and nothing left over from an earlier build of
+/// older source can be served. File times cannot prove this: Linux stamps
+/// mtimes from a coarse clock, so a file written just after a timestamp can
+/// carry an earlier one. A missing directory is already empty.
+fn clear_build_output(output: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(output) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("clear {}: {error}", output.display())),
+    }
+}
+
+/// Copy the Worker build output into this process's snapshot. The entry point
+/// must exist, so a build that produced nothing fails here rather than as a
+/// Wrangler startup error.
+fn copy_build_output(source: &Path, target: &Path) -> Result<(), String> {
+    let shim = source.join("worker/shim.mjs");
+    if !shim.is_file() {
+        return Err(format!(
+            "the Worker build wrote no {}, so there is nothing to serve",
+            shim.display()
+        ));
+    }
+    copy_tree(source, target)
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
     fs::create_dir_all(target).map_err(|error| format!("create {}: {error}", target.display()))?;
     let entries =
         fs::read_dir(source).map_err(|error| format!("read {}: {error}", source.display()))?;
@@ -454,17 +479,8 @@ fn copy_build_output(source: &Path, target: &Path, not_before: SystemTime) -> Re
             .map_err(|error| format!("stat {}: {error}", path.display()))?;
         let destination = target.join(entry.file_name());
         if metadata.is_dir() {
-            copy_build_output(&path, &destination, not_before)?;
+            copy_tree(&path, &destination)?;
             continue;
-        }
-        let modified = metadata
-            .modified()
-            .map_err(|error| format!("read mtime of {}: {error}", path.display()))?;
-        if modified < not_before {
-            return Err(format!(
-                "stale Worker build output: {} predates this build, so it is left over from an earlier build and would not reflect the current source",
-                path.display()
-            ));
         }
         fs::copy(&path, &destination).map_err(|error| {
             format!(
@@ -3376,21 +3392,30 @@ mod worker_build_tests {
     }
 
     #[test]
-    fn build_output_older_than_the_build_is_refused() {
+    fn build_output_from_an_earlier_build_is_never_served() {
         let root = unique_temp_dir().unwrap();
         let source = root.join("build");
+        // Output left by an earlier build, including a file the next build
+        // would not write.
         fs::create_dir_all(source.join("worker")).unwrap();
         fs::write(source.join("worker/shim.mjs"), "old").unwrap();
-        thread::sleep(Duration::from_millis(20));
-        let not_before = SystemTime::now();
-        let error = copy_build_output(&source, &root.join("copy"), not_before).unwrap_err();
-        assert!(error.contains("stale Worker build output"), "{error}");
+        fs::write(source.join("worker/leftover.wasm"), "old").unwrap();
+        clear_build_output(&source).unwrap();
+        assert!(!source.exists());
+        // A build that wrote nothing is refused rather than served empty.
+        let error = copy_build_output(&source, &root.join("empty")).unwrap_err();
+        assert!(error.contains("wrote no"), "{error}");
+        // What the build writes is exactly what gets copied.
+        fs::create_dir_all(source.join("worker")).unwrap();
         fs::write(source.join("worker/shim.mjs"), "new").unwrap();
-        copy_build_output(&source, &root.join("copy"), not_before).unwrap();
+        copy_build_output(&source, &root.join("copy")).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("copy/worker/shim.mjs")).unwrap(),
             "new"
         );
+        assert!(!root.join("copy/worker/leftover.wasm").exists());
+        // Clearing an absent directory is not an error.
+        clear_build_output(&root.join("never-built")).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }
