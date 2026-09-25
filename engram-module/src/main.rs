@@ -238,6 +238,52 @@ impl StagingSource {
     }
 }
 
+/// The optional `device` selector of an op that addresses a generation.
+///
+/// Generation numbers are counted per device, so every device on an account
+/// has its own generation 1. A generation number therefore means nothing until
+/// the device is fixed: `None` (selector omitted) means this device, and a
+/// selector that is present but not a 32-character hex pseudonym is refused
+/// rather than ignored, because ignoring it would silently pick this device.
+fn requested_generation_device(
+    params: &serde_json::Value,
+) -> Result<Option<[u8; 16]>, (String, String)> {
+    match params.get("device") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_str().and_then(hex_to_16).map(Some).ok_or((
+            "invalid_params".to_string(),
+            "device must be 32 lowercase hexadecimal characters".to_string(),
+        )),
+    }
+}
+
+/// Refuse an op that can only read this device's own generation ledger when
+/// the caller named a different device.
+///
+/// The local `generations` table records only the generations this device
+/// captured and has no device column, so its row N is this device's
+/// generation N. Answering a request for another device's generation N from
+/// it would hand back the wrong backup while reporting success.
+fn refuse_other_device_generation(
+    params: &serde_json::Value,
+    this_device: &[u8; 16],
+    op: &str,
+    generation: Option<u64>,
+) -> Result<(), (String, String)> {
+    match requested_generation_device(params)? {
+        Some(device) if device != *this_device => Err((
+            "device_not_local".to_string(),
+            format!(
+                "{op} reads only this device's generations; generation {} of device {} \
+                 cannot be served here",
+                generation.map_or_else(|| "latest".to_string(), |seq| seq.to_string()),
+                hex16(&device),
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn parse_restore_paths(
     params: &serde_json::Value,
 ) -> Result<Option<Vec<String>>, (String, String)> {
@@ -8114,6 +8160,7 @@ impl EngramState {
         };
         let seq = params["generation"].as_u64();
         let sample_per_entry = params["sample"].as_u64(); // None = full
+        refuse_other_device_generation(params, &ks.device_pseudonym, VERIFY_OP, seq)?;
 
         let generation = store
             .generation(seq)
@@ -8623,6 +8670,12 @@ impl EngramState {
         let keystore = self
             .enrollment()
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        refuse_other_device_generation(
+            params,
+            &keystore.device_pseudonym,
+            EXPORT_GENERATION_OP,
+            Some(generation_seq),
+        )?;
         let target = cloud_target_for_publish(params)?.ok_or((
             "export_cloud_not_configured".into(),
             "configure workerUrl/accountJwt or jwtPath before export".into(),
@@ -10527,6 +10580,12 @@ impl EngramState {
         let generation_number = params["generation"]
             .as_u64()
             .ok_or(("invalid_request".into(), "generation required".into()))?;
+        refuse_other_device_generation(
+            params,
+            &ks.device_pseudonym,
+            RESTORE_UNIT_OP,
+            Some(generation_number),
+        )?;
         let generation = store
             .generation(Some(generation_number))
             .map_err(|error| ("store_failed".into(), error.to_string()))?
@@ -10646,8 +10705,16 @@ impl EngramState {
     /// (digest-verified temp tree) → install with undo → offline
     /// validate → commit; every state durable in the store journal.
     /// Params: { "generation": u64 (optional, default latest),
+    /// "device": "<32 hex>" (optional; the device whose generation
+    /// `generation` numbers — omitted means THIS device),
     /// "targetRoot": "...", "paths": ["..."] (optional exact entry filter),
     /// "entry": "..." (legacy optional filter) }.
+    ///
+    /// Generation numbers are per device, so the device is fixed before the
+    /// number is looked up: the local ledger answers only for this device,
+    /// and another device's generation comes from the cloud `/generations`
+    /// listing for that device and rank. A generation the named device does
+    /// not have is refused; it is never replaced by another device's.
     fn restore_run(
         &self,
         params: &serde_json::Value,
@@ -10669,6 +10736,12 @@ impl EngramState {
         ))?;
         let requested_paths = parse_restore_paths(params)?;
         let seq = params["generation"].as_u64();
+        let requested_device = requested_generation_device(params)?;
+        // The local ledger holds only this device's generations (it has no
+        // device column), so it may answer only when the request is for this
+        // device.
+        let for_this_device = requested_device.is_none_or(|device| device == ks.device_pseudonym);
+        let device = requested_device.unwrap_or(ks.device_pseudonym);
         // MINT, not merely construct. Restore reads the chain, the head state
         // and the objects, all bearer-gated; on a device-auth deployment the
         // account JWT on disk is normally absent or long expired, so an
@@ -10688,13 +10761,17 @@ impl EngramState {
             (None, None)
         };
 
-        // Generation source: the local ledger, else the CLOUD HEAD
-        // CELL — recovered machines have no ledger, which is exactly
-        // why head cells carry full CommitRefs (design §6.2): cold
-        // traversal starts from the cell alone.
-        let local = store
-            .generation(seq)
-            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+        // Generation source: the local ledger (this device only), else the
+        // cloud — recovered machines have no ledger, which is exactly why
+        // head cells carry full CommitRefs (design §6.2): cold traversal
+        // starts from the cell alone.
+        let local = if for_this_device {
+            store
+                .generation(seq)
+                .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
+        } else {
+            None
+        };
         let (
             manifest_object_id,
             expected_commit_hash,
@@ -10713,21 +10790,20 @@ impl EngramState {
                 ks.device_pseudonym,
             ),
             None => {
+                let missing = || {
+                    (
+                        "not_found".to_string(),
+                        format!(
+                            "device {} has no generation {}",
+                            hex16(&device),
+                            seq.map_or_else(|| "(latest)".to_string(), |rank| rank.to_string()),
+                        ),
+                    )
+                };
                 let Some(target) = cloud.as_ref() else {
-                    return Err(("not_found".to_string(), "no such generation".to_string()));
+                    return Err(missing());
                 };
                 if let Some(rank) = seq {
-                    let device = params
-                        .get("device")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|value| {
-                            hex_to_16(value).ok_or((
-                                "invalid_params".to_string(),
-                                "device must be 32 lowercase hexadecimal characters".to_string(),
-                            ))
-                        })
-                        .transpose()?
-                        .unwrap_or(ks.device_pseudonym);
                     let row = target
                         .get_generations(&ks.account_id)
                         .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?
@@ -10739,10 +10815,7 @@ impl EngramState {
                                 == Some(device)
                                 && row.get("rank").and_then(serde_json::Value::as_u64) == Some(rank)
                         })
-                        .ok_or((
-                            "not_found".to_string(),
-                            "the requested cloud generation does not exist".to_string(),
-                        ))?;
+                        .ok_or_else(missing)?;
                     let oid = row
                         .get("manifest_id")
                         .and_then(serde_json::Value::as_str)
@@ -10771,13 +10844,15 @@ impl EngramState {
                         "cloud_unreachable".to_string(),
                         "cloud head state is unavailable".to_string(),
                     ))?;
-                    if let Some(device) = params["device"].as_str() {
-                        if hex_to_16(device) != Some(ks.device_pseudonym) {
-                            return Err((
-                                "not_found".to_string(),
-                                "v2 /state exposes only this device's head".to_string(),
-                            ));
-                        }
+                    if !for_this_device {
+                        return Err((
+                            "generation_required".to_string(),
+                            format!(
+                                "v2 /state exposes only this device's head; name the generation \
+                                 of device {} to restore",
+                                hex16(&device)
+                            ),
+                        ));
                     }
                     let head = state
                         .get("calling_device_head")
@@ -12578,7 +12653,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: EXPORT_GENERATION_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Export a generation's complete encrypted closure and keystore to a private directory.".to_string()),
+                    description: Some("Export one of this device's generations, its complete encrypted closure and keystore, to a private directory.".to_string()),
                 },
                 ManagementOperation {
                     name: GENERATION_RETIREMENT_BACKFILL_OP.to_string(),
@@ -12588,12 +12663,12 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: RESTORE_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Restore a generation, or selected paths from it, to a target tree.".to_string()),
+                    description: Some("Restore a generation, or selected paths from it, to a target tree. `generation` numbers are per device: `device` names whose generation to restore, and omitting it means this device.".to_string()),
                 },
                 ManagementOperation {
                     name: RESTORE_UNIT_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Restore one module's unit and hand it to that module's owner for import.".to_string()),
+                    description: Some("Restore one module's unit from one of this device's generations and hand it to that module's owner for import.".to_string()),
                 },
                 ManagementOperation {
                     name: RETENTION_SET_OP.to_string(),
@@ -12653,7 +12728,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: VERIFY_OP.to_string(),
                     kind: ManagementOperationKind::Query,
-                    description: Some("Check that a published generation is fully restorable from the cloud.".to_string()),
+                    description: Some("Check that one of this device's published generations is fully restorable from the cloud.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_ADMIT_OP.to_string(),
