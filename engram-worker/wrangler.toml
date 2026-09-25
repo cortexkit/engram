@@ -12,6 +12,9 @@ compatibility_date = "2026-07-01"
 # rewrites the workspace lock when a path-dependency sibling has moved, even
 # with --locked passed through (measured 2026-09-18). Refusing before the build
 # turns a silent lock rewrite into a loud "lock is stale" failure.
+# The real-Worker test harness (engram-worker-harness, `run_worker_build`)
+# runs these same steps once per test process and starts Wrangler from a copy
+# of this file with [build] removed; keep the two in step.
 command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml >/dev/null && cargo install -q worker-build && worker-build --release"
 
 # Keep Worker and Durable Object logs, exceptions included, for later reading.
