@@ -897,7 +897,13 @@ pub fn verify_signed_publish<S: AccountRows>(
         req_from_bytes(&wire[4..end]).ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
     let body = &wire[end..];
     let envelope: PublishEnvelope =
-        serde_json::from_slice(body).map_err(|_| publish_invalid("malformed_publish_request"))?;
+        serde_json::from_slice(body).map_err(|error: serde_json::Error| {
+            if engram_core::wire_hex::is_legacy_encoding_error(&error.to_string()) {
+                publish_invalid(engram_core::wire_hex::LEGACY_ENCODING)
+            } else {
+                publish_invalid("malformed_publish_request")
+            }
+        })?;
     if signed.account_id != *account {
         return Err(publish_conflict("account_mismatch"));
     }

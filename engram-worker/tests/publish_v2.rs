@@ -890,6 +890,51 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         cursor: 0,
         records: declaration.page(0).unwrap(),
     };
+    // A client still spelling byte fields as number arrays is refused by name
+    // before anything is stored, both on the publish route and on an object
+    // PUT carrying its claim receipt and batch headers in that spelling.
+    let mut legacy_begin = serde_json::to_value(engram_core::client_ops::PublishEnvelope {
+        control_head,
+        request: begin.clone(),
+    })
+    .unwrap();
+    to_number_arrays(&mut legacy_begin);
+    let refused = reqwest::blocking::Client::new()
+        .post(format!("{base_url}/a/{}/publish", hex(&account_id)))
+        .bearer_auth(&token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&legacy_begin).unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(refused.text().unwrap(), "declaration_encoding_unsupported");
+    let legacy_header = |value: serde_json::Value| {
+        let mut value = value;
+        to_number_arrays(&mut value);
+        engram_core::jwt::b64url_encode(&serde_json::to_vec(&value).unwrap())
+    };
+    let refused = reqwest::blocking::Client::new()
+        .put(format!("{base_url}/o/{}", hex(&page_map_id)))
+        .bearer_auth(&token)
+        .header("x-engram-claim-domain", "publish")
+        .header(
+            "x-engram-claim-receipt",
+            legacy_header(serde_json::to_value(&receipt).unwrap()),
+        )
+        .header(
+            "x-engram-claim-batch",
+            legacy_header(serde_json::to_value(&claims).unwrap()),
+        )
+        .body(page_map_wire.clone())
+        .send()
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&refused.text().unwrap()).unwrap()["code"]
+            .as_str(),
+        Some("declaration_encoding_unsupported")
+    );
+
     // Each step is sent twice. The second send is the retry a client makes
     // when the first reply is lost after the step committed, which is how a
     // fully uploaded publication once wedged in production. Both steps must
@@ -1962,6 +2007,90 @@ fn declaration_pages_cross_member_kinds_and_match_the_oracle() {
     assert_eq!(
         rows.publication_declaration_page(&[0xff; 16], 0).unwrap(),
         None
+    );
+}
+
+/// Rewrite every 16- or 32-byte lowercase hex string in `value` into the JSON
+/// number-array spelling serde gave byte fields before the publish wire moved
+/// them to hex, reproducing what an older client sent or stored.
+fn to_number_arrays(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text)
+            if matches!(text.len(), 32 | 64)
+                && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            let bytes = (0..text.len())
+                .step_by(2)
+                .map(|i| serde_json::Value::from(u8::from_str_radix(&text[i..i + 2], 16).unwrap()))
+                .collect();
+            *value = serde_json::Value::Array(bytes);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(to_number_arrays),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(to_number_arrays),
+        _ => {}
+    }
+}
+
+/// A declaration a Worker stored before byte fields moved to hex is refused
+/// by name on every read (Begin's replay comparison, each page, commit), never
+/// reinterpreted and never reported as a generic storage failure.
+#[test]
+fn sql_stored_declaration_in_the_number_array_encoding_is_refused_by_name() {
+    let pub_id = [0x3d; 16];
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: [0xe1; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 1,
+        }],
+        closure: vec![PublishClaim {
+            object_id: [0x0c; 16],
+            object_type: ObjectType::PageMap as u8,
+            wire_len: 4_096,
+            wire_b3: [0x5b; 32],
+        }],
+        support: vec![PublicationSupport {
+            entry_pseudonym: [0xe1; 16],
+            object_id: [0x0c; 16],
+        }],
+    };
+    let backend = Arc::new(TestSqlBackend::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("legacy-declaration".into())));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    rows.apply(&[Effect::InsertPublicationDeclaration {
+        pub_id,
+        declaration: declaration.clone(),
+    }])
+    .unwrap();
+    assert_eq!(
+        rows.publication_declaration(&pub_id).unwrap(),
+        Some(declaration.clone())
+    );
+
+    let mut legacy = serde_json::to_value(&declaration).unwrap();
+    to_number_arrays(&mut legacy);
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    assert!(
+        legacy.windows(13).any(|w| w == b"\"object_id\":["),
+        "fixture must use the number-array spelling"
+    );
+    backend
+        .execute(
+            "UPDATE v2_publication_declaration_chunks SET chunk=?, total_len=? WHERE pub_id=?",
+            &[
+                SqlParam::Blob(legacy.clone()),
+                SqlParam::Integer(legacy.len() as i64),
+                SqlParam::Blob(pub_id.to_vec()),
+            ],
+        )
+        .unwrap();
+    let refusal = Err(RowsError::Conflict(
+        "declaration_encoding_unsupported".into(),
+    ));
+    assert_eq!(rows.publication_declaration(&pub_id), refusal);
+    assert_eq!(
+        rows.publication_declaration_page(&pub_id, 0).map(|_| ()),
+        refusal.map(|_: Option<PublicationDeclaration>| ())
     );
 }
 

@@ -47,6 +47,7 @@ pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;
 pub mod ulid;
+pub mod wire_hex;
 pub mod worker_token;
 pub mod wrapper;
 

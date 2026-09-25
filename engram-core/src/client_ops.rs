@@ -25,19 +25,24 @@ pub struct OpContext {
 /// One binding in a v2 publication claim batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishClaim {
+    #[serde(with = "crate::wire_hex")]
     pub object_id: [u8; 16],
     pub object_type: u8,
     pub wire_len: u64,
+    #[serde(with = "crate::wire_hex")]
     pub wire_b3: [u8; 32],
 }
 
 /// Server-authenticated reservation authority returned by `Reserve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationToken {
+    #[serde(with = "crate::wire_hex")]
     pub account_id: [u8; 16],
     pub account_generation: u64,
+    #[serde(with = "crate::wire_hex")]
     pub pub_id: [u8; 16],
     pub expires_at: u64,
+    #[serde(with = "crate::wire_hex")]
     pub mac: [u8; 32],
 }
 
@@ -52,17 +57,22 @@ pub enum ReceiptDomain {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimReceipt {
     pub domain: ReceiptDomain,
+    #[serde(with = "crate::wire_hex")]
     pub account_id: [u8; 16],
     pub account_generation: u64,
+    #[serde(with = "crate::wire_hex")]
     pub reservation_token_digest: [u8; 32],
     pub batch_seq: u64,
+    #[serde(with = "crate::wire_hex")]
     pub claims_b3: [u8; 32],
     pub expires_at: u64,
+    #[serde(with = "crate::wire_hex")]
     pub mac: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimClassification {
+    #[serde(with = "crate::wire_hex")]
     pub object_id: [u8; 16],
     pub upload: bool,
 }
@@ -253,6 +263,7 @@ pub const PUBLICATION_PAGE_CAP: usize = 256;
 /// so a page of support edges has a bound independent of an entry's object count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationEntry {
+    #[serde(with = "crate::wire_hex")]
     pub entry_pseudonym: [u8; 16],
     pub disposition: PublicationDisposition,
     pub object_count: u64,
@@ -268,7 +279,9 @@ pub enum PublicationDisposition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationSupport {
+    #[serde(with = "crate::wire_hex")]
     pub entry_pseudonym: [u8; 16],
+    #[serde(with = "crate::wire_hex")]
     pub object_id: [u8; 16],
 }
 
@@ -406,41 +419,56 @@ impl PublicationDeclaration {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PublishRequest {
     Reserve {
+        #[serde(with = "crate::wire_hex")]
         pub_id: [u8; 16],
         bytes: u64,
         expires_at: u64,
     },
     ClaimBatch {
+        #[serde(with = "crate::wire_hex")]
         pub_id: [u8; 16],
         batch_seq: u64,
         claims: Vec<PublishClaim>,
     },
     HeadCasBegin {
         declaration: PublicationDeclaration,
+        #[serde(with = "crate::wire_hex")]
         pub_id: [u8; 16],
+        #[serde(with = "crate::wire_hex")]
         device: [u8; 16],
         rank: u64,
+        #[serde(with = "crate::wire_hex")]
         manifest_id: [u8; 16],
+        #[serde(with = "crate::wire_hex::option")]
         expected_manifest_id: Option<[u8; 16]>,
+        #[serde(with = "crate::wire_hex")]
         head_hash: [u8; 32],
     },
     HeadCasPage {
+        #[serde(with = "crate::wire_hex")]
         pub_id: [u8; 16],
         cursor: u64,
         records: Vec<PublicationRecord>,
     },
     HeadCasCommit {
+        #[serde(with = "crate::wire_hex")]
         pub_id: [u8; 16],
+        #[serde(with = "crate::wire_hex")]
         device: [u8; 16],
         rank: u64,
+        #[serde(with = "crate::wire_hex")]
         manifest_id: [u8; 16],
+        #[serde(with = "crate::wire_hex")]
         head_hash: [u8; 32],
     },
     JournalAppend {
+        #[serde(with = "crate::wire_hex")]
         device: [u8; 16],
         seq: u64,
+        #[serde(with = "crate::wire_hex")]
         object_id: [u8; 16],
         kind: u8,
+        #[serde(with = "crate::wire_hex")]
         body_hash: [u8; 32],
     },
 }
@@ -462,6 +490,7 @@ impl PublishRequest {
 /// the device that minted its short-lived Worker token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishEnvelope {
+    #[serde(with = "crate::wire_hex")]
     pub control_head: [u8; 32],
     #[serde(flatten)]
     pub request: PublishRequest,
@@ -600,5 +629,94 @@ mod tests {
         let mut cross_domain = receipt;
         cross_domain.domain = ReceiptDomain::Session;
         assert!(!cross_domain.verify(&key));
+    }
+
+    /// Every fixed-size byte field on the publish wire travels as lowercase
+    /// hex and decodes back to the same bytes, so a receipt MAC or claim
+    /// digest recomputed from the decoded value matches the sender's.
+    #[test]
+    fn publish_wire_byte_fields_are_lowercase_hex_and_round_trip() {
+        let key = [0x41; 32];
+        let claim = PublishClaim {
+            object_id: [0xa1; 16],
+            object_type: 3,
+            wire_len: 9,
+            wire_b3: [0xb2; 32],
+        };
+        let json = serde_json::to_value(&claim).unwrap();
+        assert_eq!(json["object_id"], "a1".repeat(16));
+        assert_eq!(json["wire_b3"], "b2".repeat(32));
+        let decoded: PublishClaim = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, claim);
+        assert_eq!(
+            publish_claims_digest(std::slice::from_ref(&decoded)),
+            publish_claims_digest(std::slice::from_ref(&claim))
+        );
+
+        let token = ReservationToken::sign(&key, [0xc3; 16], 2, [0xd4; 16], 5);
+        let json = serde_json::to_value(&token).unwrap();
+        assert_eq!(json["mac"], hex(&token.mac));
+        let decoded: ReservationToken = serde_json::from_value(json).unwrap();
+        assert!(decoded.verify(&key));
+        assert_eq!(decoded.digest(), token.digest());
+
+        let receipt = ClaimReceipt::sign(
+            &key,
+            ReceiptDomain::Publish,
+            [0xc3; 16],
+            2,
+            token.digest(),
+            0,
+            publish_claims_digest(std::slice::from_ref(&claim)),
+            5,
+        );
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json["claims_b3"], hex(&receipt.claims_b3));
+        assert_eq!(json["reservation_token_digest"], hex(&token.digest()));
+        let decoded: ClaimReceipt = serde_json::from_value(json).unwrap();
+        assert!(decoded.verify(&key));
+
+        let envelope = PublishEnvelope {
+            control_head: [0xe5; 32],
+            request: PublishRequest::HeadCasBegin {
+                declaration: PublicationDeclaration {
+                    entries: vec![PublicationEntry {
+                        entry_pseudonym: [0xf6; 16],
+                        disposition: PublicationDisposition::Captured,
+                        object_count: 1,
+                    }],
+                    closure: vec![claim.clone()],
+                    support: vec![PublicationSupport {
+                        entry_pseudonym: [0xf6; 16],
+                        object_id: claim.object_id,
+                    }],
+                },
+                pub_id: [0x17; 16],
+                device: [0x28; 16],
+                rank: 1,
+                manifest_id: [0x39; 16],
+                expected_manifest_id: None,
+                head_hash: [0x4a; 32],
+            },
+        };
+        let wire = publish_request(&envelope).unwrap();
+        let text = std::str::from_utf8(&wire).unwrap();
+        // No byte field is left in the number-array spelling.
+        assert!(
+            !text
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b'[' && pair[1].is_ascii_digit()),
+            "{text}"
+        );
+        assert!(text.contains(&format!("\"head_hash\":\"{}\"", "4a".repeat(32))));
+        assert_eq!(
+            serde_json::from_slice::<PublishEnvelope>(&wire).unwrap(),
+            envelope
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }

@@ -289,10 +289,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 500,
             ));
         }
-        let envelope = match req.json::<rows_sql::PublishEnvelope>().await {
-            Ok(envelope) => envelope,
+        let body = match req.bytes().await {
+            Ok(body) => body,
             Err(_) => return Some(Response::error("malformed publish request", 400)),
         };
+        let envelope = match serde_json::from_slice::<rows_sql::PublishEnvelope>(&body) {
+            Ok(envelope) => envelope,
+            // A client still sending byte fields as number arrays gets the
+            // named refusal, not the generic one, so the version skew is
+            // visible in its error.
+            Err(error) if engram_core::wire_hex::is_legacy_encoding_error(&error.to_string()) => {
+                return Some(Response::error(engram_core::wire_hex::LEGACY_ENCODING, 400))
+            }
+            Err(_) => return Some(Response::error("malformed publish request", 400)),
+        };
+        drop(body);
         let control_head = match rows.control_head() {
             Ok(control_head) => control_head,
             Err(error) => return Some(Response::error(error.to_string(), 500)),

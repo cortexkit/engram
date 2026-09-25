@@ -723,8 +723,17 @@ pub fn reassemble_declaration(
     if bytes.len() as u64 != total_len {
         return Err(refuse("publication_declaration_length_mismatch"));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| RowsError::Storage(format!("invalid publication declaration: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| {
+        let message = e.to_string();
+        // A declaration stored before byte fields moved to hex (see
+        // `wire_hex`) is refused by name so the operator can tell it from
+        // corruption; it is never reinterpreted.
+        if crate::wire_hex::is_legacy_encoding_error(&message) {
+            RowsError::Conflict(crate::wire_hex::LEGACY_ENCODING.to_owned())
+        } else {
+            RowsError::Storage(format!("invalid publication declaration: {message}"))
+        }
+    })
 }
 
 /// Entry states in the protective set (CLOUD_PLANE_V2.md §2). `Retired` and
@@ -2082,6 +2091,65 @@ mod declaration_chunk_tests {
             Err(refusal("publication_declaration_incomplete"))
         );
         assert_eq!(reassemble_declaration(&chunks).unwrap(), declaration);
+    }
+
+    /// Rewrite every 16- or 32-byte hex string in `value` back into the
+    /// JSON number-array spelling serde used for byte fields before they
+    /// moved to hex, producing a declaration as an older client stored it.
+    fn to_number_arrays(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text)
+                if matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                let bytes = (0..text.len())
+                    .step_by(2)
+                    .map(|i| {
+                        serde_json::Value::from(u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                    })
+                    .collect();
+                *value = serde_json::Value::Array(bytes);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(to_number_arrays),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(to_number_arrays),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn stored_declaration_in_the_number_array_encoding_is_refused_by_name() {
+        let declaration = production_shape(3_000, 16);
+        let mut legacy = serde_json::to_value(&declaration).unwrap();
+        to_number_arrays(&mut legacy);
+        let legacy = serde_json::to_vec(&legacy).unwrap();
+        // The fixture really is the old spelling: an object id as numbers.
+        assert!(legacy.windows(13).any(|w| w == b"\"object_id\":["));
+        let total_len = legacy.len() as u64;
+        let pieces = legacy.chunks(DECLARATION_CHUNK_BYTES).collect::<Vec<_>>();
+        let chunks = pieces
+            .iter()
+            .enumerate()
+            .map(|(seq, piece)| DeclarationChunk {
+                seq: seq as u32,
+                chunk_count: pieces.len() as u32,
+                total_len,
+                bytes: piece.to_vec(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reassemble_declaration(&chunks),
+            Err(RowsError::Conflict(
+                "declaration_encoding_unsupported".into()
+            ))
+        );
+        // Truncated JSON is corruption, not the old encoding, and keeps the
+        // generic storage refusal.
+        let mut corrupt = declaration_chunks(&declaration).unwrap();
+        let last = corrupt.last_mut().unwrap();
+        last.bytes[0] = b'#';
+        assert!(matches!(
+            reassemble_declaration(&corrupt),
+            Err(RowsError::Storage(message)) if message.starts_with("invalid publication declaration")
+        ));
     }
 
     #[test]
