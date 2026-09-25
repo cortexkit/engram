@@ -2781,6 +2781,16 @@ fn revoking_a_lost_device_after_recovery_rotates_the_account_on_the_real_worker(
             }),
         )
         .await;
+        // The Worker's chain is the authority on what the revoke did; the
+        // reply is only read afterwards, for the recovery code it shows.
+        tokio::task::block_in_place(|| {
+            let reader = worker.client_for_account(account_id).unwrap();
+            let (_, chain) = worker_chain(&reader, account_id);
+            assert_chain_ends_in_revoke_then_rotation(
+                &chain,
+                SigningKey::from_bytes(&a_seed).verifying_key().to_bytes(),
+            );
+        });
         assert_eq!(revoked["result"]["rotation"], "landed", "{revoked}");
         let new_code = revoked["result"]["recoveryCode"]
             .as_str()
