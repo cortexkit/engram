@@ -264,6 +264,35 @@ pub(crate) async fn open_engram_route_with_storage(
 }
 
 async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
+    let (module, consumer, route) = start_module_route(&daemon).await;
+    (daemon, module, consumer, route)
+}
+
+/// Kill the module with SIGKILL, as a crash would, and start a new module
+/// process on the SAME daemon, so it finds the dead process's keystore and
+/// SQLite store exactly as they were left. Returns the new process and a fresh
+/// route to it; the old consumer's route died with the old process.
+///
+/// The daemon refuses a second active registration under one module id, so
+/// the new process is started only after the daemon has noticed the old
+/// connection drop and removed its registration.
+pub(crate) async fn crash_and_restart_engram_route(
+    daemon: &TestDaemon,
+    mut module: ModuleProcess,
+) -> (ModuleProcess, TcpStream, (u16, u32)) {
+    module.child.kill().await.expect("kill the module process");
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    while daemon.registry.get_module(MODULE_ID).unwrap().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the killed module's registration did not clear within {SETUP_TIMEOUT:?}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    start_module_route(daemon).await
+}
+
+async fn start_module_route(daemon: &TestDaemon) -> (ModuleProcess, TcpStream, (u16, u32)) {
     let module = spawn_engram_module(&daemon.connection_file_path);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("engram-e2e-project");
@@ -278,5 +307,5 @@ async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStr
     );
     let route = route_open(&mut consumer, &project_root, 2).await;
     let _ = std::fs::remove_dir_all(&project_root);
-    (daemon, module, consumer, route)
+    (module, consumer, route)
 }
