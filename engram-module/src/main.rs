@@ -1070,8 +1070,8 @@ fn iso_utc_from_ms(ms: u64) -> String {
         in_day % 3_600_000 / 60_000,
         in_day % 60_000 / 1000,
     );
-    // Days since the epoch to a proleptic Gregorian date (Howard Hinnant's
-    // civil_from_days).
+    // Convert the day count since the Unix epoch into a proleptic Gregorian
+    // year, month and day (Howard Hinnant's civil_from_days algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

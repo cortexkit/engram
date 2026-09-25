@@ -4961,8 +4961,9 @@ fn state_capture_for_the_module_gc_status_matches_its_fixture(
     // No retention policy yet: how `/state` spells an absent policy.
     let unset_policy = account.client.state(account.id)?.json()?;
 
-    // Usage: two clean drains, then one the ledger refuses `meteredSince`
-    // on, reports a watermark ahead of engram's, and rejects a fact of.
+    // Usage: two clean drains, then a third in which the ledger refuses the
+    // batch's `meteredSince`, reports a watermark ahead of engram's, and
+    // rejects one fact (which stays flagged).
     stub(&account, "reset", serde_json::json!({}))?;
     let first = hour_of(now_ms()) + HOUR_MS + 60_000;
     drain_an_hour(&account, first)?;
