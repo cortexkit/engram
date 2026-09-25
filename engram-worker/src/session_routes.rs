@@ -232,6 +232,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             if roots.is_empty() {
                 return Some(typed_error(409, "session_roots_empty"));
             }
+            // The session object refuses a root set this large too. Refuse it
+            // here as well, before the account rows below record the roots,
+            // so an over-cap attestation leaves no trace on either object.
+            if roots.len() > engram_core::cloud::token::MAX_PROTECTED_UNION {
+                return Some(typed_error(409, "session_attest_roots_cap_exceeded"));
+            }
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
             let bucket = match account_do.env.bucket("ENGRAM_OBJECTS") {

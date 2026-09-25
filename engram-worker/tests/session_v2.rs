@@ -450,3 +450,40 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         refused.text()
     );
 }
+
+#[test]
+fn an_attestation_over_the_root_cap_is_refused_before_any_root_is_looked_up() {
+    let Some((harness, account, device, control_head)) = start() else {
+        return;
+    };
+    let mut client = harness.client_for_account(account).unwrap();
+    client
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    // None of these objects exist. Were the cap checked only after the roots
+    // were looked up, the refusal would name the first missing object
+    // instead of the cap.
+    let roots: Vec<[u8; 16]> = (0..=engram_core::cloud::token::MAX_PROTECTED_UNION as u128)
+        .map(|index| index.to_be_bytes())
+        .collect();
+    let session_ref = [0xC1u8; 16];
+    let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let refused = client
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation": "session_roots_attest",
+                "session_ref": session_ref,
+                "device": pseudonym,
+                "roots": roots,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(
+        refused.json().unwrap()["code"],
+        "session_attest_roots_cap_exceeded"
+    );
+}
