@@ -42,7 +42,52 @@ pub const USAGE_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS v2_usage_facts_pending ON v2_usage_facts(state, period_start, fact_key)",
     "CREATE INDEX IF NOT EXISTS v2_usage_facts_period ON v2_usage_facts(period_start)",
     "CREATE TABLE IF NOT EXISTS v2_usage_meta (id INTEGER PRIMARY KEY CHECK(id = 1), watermark INTEGER NOT NULL, open_floor INTEGER NOT NULL, pending_facts INTEGER NOT NULL, flagged_facts INTEGER NOT NULL, fold_initialized INTEGER NOT NULL, last_fold_hour INTEGER NOT NULL, gauge_at_fold INTEGER NOT NULL, gauge_changed_at INTEGER NOT NULL, pending_byte_ms TEXT NOT NULL)",
+    // Where this account's metering began (`metered_since`, UTC ms), how the
+    // value was chosen, and what became of an operator's fold re-seat. Written
+    // once with INSERT OR IGNORE; the triggers refuse any UPDATE or DELETE, so
+    // the value cannot move once set. (No code path may use INSERT OR REPLACE
+    // here: REPLACE deletes without firing delete triggers.)
+    "CREATE TABLE IF NOT EXISTS v2_usage_origin (id INTEGER PRIMARY KEY CHECK(id = 1), metered_since INTEGER NOT NULL, source TEXT NOT NULL, reseat TEXT, established_at INTEGER NOT NULL)",
+    "CREATE TRIGGER IF NOT EXISTS v2_usage_origin_set_once BEFORE UPDATE ON v2_usage_origin BEGIN SELECT RAISE(ABORT, 'metered_since is set once'); END",
+    "CREATE TRIGGER IF NOT EXISTS v2_usage_origin_kept BEFORE DELETE ON v2_usage_origin BEGIN SELECT RAISE(ABORT, 'metered_since is set once'); END",
+    // The ledger's last acknowledgement of the batch-level fields.
+    "CREATE TABLE IF NOT EXISTS v2_usage_ledger_ack (id INTEGER PRIMARY KEY CHECK(id = 1), since_outcome TEXT, since_stored TEXT, since_at INTEGER, wm_outcome TEXT, wm_stored TEXT, wm_incident INTEGER, wm_at INTEGER)",
+    OPERATOR_TABLE,
 ];
+
+/// Operator input staged from Worker vars (`stage_operator_input`), read only
+/// when `metered_since` is first recorded for an account that was metered
+/// before the value existed.
+const OPERATOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS v2_usage_operator (id INTEGER PRIMARY KEY CHECK(id = 1), metered_since INTEGER NOT NULL, reseat_start_hour INTEGER, reseat_gauge INTEGER)";
+
+/// How `metered_since` was chosen (`v2_usage_origin.source`).
+pub const ORIGIN_FIRST_REQUEST: &str = "first_request";
+pub const ORIGIN_OPERATOR: &str = "operator";
+pub const ORIGIN_EARLIEST_EVIDENCE: &str = "earliest_evidence";
+/// Fact-key suffix of the correction a fold re-seat makes.
+pub const RESEAT_CORRECTION_SUFFIX: &str = "reseat";
+
+/// Where metering began for this account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageOrigin {
+    pub metered_since: i64,
+    pub source: String,
+    pub reseat: Option<String>,
+}
+
+/// The ledger's last acknowledgement of `meteredSince` and of
+/// `watermarkThroughHour`. `None` outcomes mean no batch carried the field
+/// yet; `"absent"` means a reply came without the acknowledgement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerAck {
+    pub since_outcome: Option<String>,
+    pub since_stored: Option<String>,
+    pub since_at: Option<i64>,
+    pub wm_outcome: Option<String>,
+    pub wm_stored: Option<String>,
+    pub wm_incident: bool,
+    pub wm_at: Option<i64>,
+}
 
 /// The usage register row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,10 +100,30 @@ pub struct UsageMeta {
     pub pending_facts: i64,
     pub flagged_facts: i64,
     pub fold: StorageFoldState,
+    /// `None` until the account's first metered request records it.
+    pub origin: Option<UsageOrigin>,
+    pub ack: LedgerAck,
+}
+
+#[derive(Debug, Deserialize)]
+struct OperatorRow {
+    metered_since: i64,
+    reseat_start_hour: Option<i64>,
+    reseat_gauge: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct MetaRow {
+    metered_since: Option<i64>,
+    origin_source: Option<String>,
+    origin_reseat: Option<String>,
+    since_outcome: Option<String>,
+    since_stored: Option<String>,
+    since_at: Option<i64>,
+    wm_outcome: Option<String>,
+    wm_stored: Option<String>,
+    wm_incident: Option<i64>,
+    wm_at: Option<i64>,
     watermark: i64,
     open_floor: i64,
     pending_facts: i64,
@@ -111,6 +176,35 @@ pub struct OutcomeReport {
     pub flagged: usize,
     pub retry: usize,
     pub watermark: i64,
+    /// The ledger's `meteredSince` outcome for this batch (`"absent"` when
+    /// the reply had none), and the value it holds.
+    pub metered_since_outcome: Option<String>,
+    pub metered_since_stored: Option<String>,
+    /// The ledger's `watermark` outcome, likewise, and whether the hour it
+    /// holds is ahead of this producer's own watermark (an incident).
+    pub watermark_outcome: Option<String>,
+    pub watermark_stored: Option<String>,
+    pub watermark_incident: bool,
+}
+
+/// The batch-level fields one batch carried, for reading their
+/// acknowledgements.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchFields {
+    pub metered_since: bool,
+    pub through_hour: Option<i64>,
+}
+
+impl BatchFields {
+    pub fn of(batch: &metering::IngestBatch) -> Self {
+        Self {
+            metered_since: batch.metered_since.is_some(),
+            through_hour: batch
+                .watermark_through_hour
+                .as_deref()
+                .and_then(metering::parse_iso_instant),
+        }
+    }
 }
 
 fn storage(error: String) -> RowsError {
@@ -145,18 +239,36 @@ impl<B: SqlBackend> SqlRows<B> {
             .and_then(|row| row.scalar))
     }
 
-    /// The usage register row; a zeroed row is created the first time.
+    /// The usage register row, or a zeroed one when metering never ran for
+    /// this account. Reading never creates the row, so its presence means
+    /// some usage was recorded (see `usage_meta_at`).
     pub fn usage_meta(&self) -> R<UsageMeta> {
+        Ok(self.load_usage_meta()?.unwrap_or_default())
+    }
+
+    fn load_usage_meta(&self) -> R<Option<UsageMeta>> {
         let rows = self.usage_query::<MetaRow>(
-            "SELECT watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,gauge_at_fold,gauge_changed_at,pending_byte_ms FROM v2_usage_meta WHERE id=1",
+            "SELECT m.watermark,m.open_floor,m.pending_facts,m.flagged_facts,m.fold_initialized,m.last_fold_hour,m.gauge_at_fold,m.gauge_changed_at,m.pending_byte_ms,o.metered_since AS metered_since,o.source AS origin_source,o.reseat AS origin_reseat,a.since_outcome,a.since_stored,a.since_at,a.wm_outcome,a.wm_stored,a.wm_incident,a.wm_at FROM v2_usage_meta m LEFT JOIN v2_usage_origin o ON o.id=1 LEFT JOIN v2_usage_ledger_ack a ON a.id=1 WHERE m.id=1",
             &[],
         )?;
         let Some(row) = rows.first() else {
-            let meta = UsageMeta::default();
-            self.save_usage_meta(&meta)?;
-            return Ok(meta);
+            return Ok(None);
         };
-        Ok(UsageMeta {
+        Ok(Some(UsageMeta {
+            origin: row.metered_since.map(|metered_since| UsageOrigin {
+                metered_since,
+                source: row.origin_source.clone().unwrap_or_default(),
+                reseat: row.origin_reseat.clone(),
+            }),
+            ack: LedgerAck {
+                since_outcome: row.since_outcome.clone(),
+                since_stored: row.since_stored.clone(),
+                since_at: row.since_at,
+                wm_outcome: row.wm_outcome.clone(),
+                wm_stored: row.wm_stored.clone(),
+                wm_incident: row.wm_incident.unwrap_or(0) != 0,
+                wm_at: row.wm_at,
+            },
             watermark: row.watermark,
             open_floor: row.open_floor,
             pending_facts: row.pending_facts,
@@ -172,7 +284,20 @@ impl<B: SqlBackend> SqlRows<B> {
                     RowsError::Storage("usage register pending_byte_ms is not a number".into())
                 })?,
             },
-        })
+        }))
+    }
+
+    /// The usage register for a metered moment at `now`, recording
+    /// `metered_since` first if this account has none yet (`establish_origin`).
+    pub fn usage_meta_at(&self, now: u64) -> R<UsageMeta> {
+        let loaded = self.load_usage_meta()?;
+        let existed = loaded.is_some();
+        let mut meta = loaded.unwrap_or_default();
+        if meta.origin.is_none() {
+            establish_origin(self, &mut meta, existed, now as i64)?;
+            self.save_usage_meta(&meta)?;
+        }
+        Ok(meta)
     }
 
     fn save_usage_meta(&self, meta: &UsageMeta) -> R<()> {
@@ -204,6 +329,7 @@ impl<B: SqlBackend> SqlRows<B> {
         reason: Option<String>,
         now: u64,
     ) -> R<bool> {
+        let reason = origin_reason(meta, period_start, reason);
         let added = self.usage_exec(
             "INSERT OR IGNORE INTO v2_usage_facts(fact_key,resource,period_start,quantity,kind,supersedes,reason,state,outcome,created_at) VALUES (?,?,?,?,'emission',NULL,?,?,NULL,?)",
             &[
@@ -221,6 +347,308 @@ impl<B: SqlBackend> SqlRows<B> {
         }
         Ok(added)
     }
+
+    /// Buffer a correction superseding the emission buffered (and since
+    /// settled) under `supersedes_key`. Its fact key is that key plus
+    /// `#suffix`; the ledger factId is derived from it when it is sent.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_correction(
+        &self,
+        meta: &mut UsageMeta,
+        supersedes_key: &str,
+        suffix: &str,
+        resource: UsageResource,
+        period_start: i64,
+        quantity: String,
+        reason: String,
+        now: u64,
+    ) -> R<bool> {
+        let added = self.usage_exec(
+            "INSERT OR IGNORE INTO v2_usage_facts(fact_key,resource,period_start,quantity,kind,supersedes,reason,state,outcome,created_at) VALUES (?,?,?,?,'correction',?,?,?,NULL,?)",
+            &[
+                SqlParam::Text(format!("{supersedes_key}#{suffix}")),
+                SqlParam::Text(resource.as_str().into()),
+                SqlParam::Integer(period_start),
+                SqlParam::Text(quantity),
+                SqlParam::Text(supersedes_key.into()),
+                SqlParam::Text(reason),
+                SqlParam::Integer(FACT_PENDING),
+                int(now),
+            ],
+        )? != 0;
+        if added {
+            meta.pending_facts += 1;
+        }
+        Ok(added)
+    }
+
+    fn fact_buffered(&self, fact_key: &str) -> R<bool> {
+        Ok(self
+            .usage_scalar(
+                "SELECT 1 AS scalar FROM v2_usage_facts WHERE fact_key=?",
+                &[SqlParam::Text(fact_key.into())],
+            )?
+            .is_some())
+    }
+}
+
+fn emission_key(resource: UsageResource, period_start: i64) -> String {
+    format!("{}@{period_start}", resource.as_str())
+}
+
+/// A fact of the hour containing `metered_since` names the instant in its
+/// reason, whatever the meter: the hour is partial for all of them.
+fn origin_reason(meta: &UsageMeta, period_start: i64, reason: Option<String>) -> Option<String> {
+    let Some(origin) = &meta.origin else {
+        return reason;
+    };
+    if metering::hour_start(origin.metered_since) != period_start {
+        return reason;
+    }
+    let partial = metering::metered_since_reason(origin.metered_since);
+    Some(match reason {
+        Some(reason) => format!("{partial}; {reason}"),
+        None => partial,
+    })
+}
+
+/// Stage operator input from Worker vars: an exact `metered_since` for an
+/// account metered before the value existed, and optionally a fold re-seat
+/// (`(start hour, gauge)`). It is only read when `metered_since` is first
+/// recorded; after that it is inert. The first staged value is kept.
+pub fn stage_operator_input<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    metered_since: i64,
+    reseat: Option<(i64, u64)>,
+) -> R<()> {
+    rows.usage_exec(OPERATOR_TABLE, &[])?;
+    rows.usage_exec(
+        "INSERT OR IGNORE INTO v2_usage_operator(id,metered_since,reseat_start_hour,reseat_gauge) VALUES (1,?,?,?)",
+        &[
+            SqlParam::Integer(metered_since),
+            reseat.map_or(SqlParam::Null, |(hour, _)| SqlParam::Integer(hour)),
+            reseat.map_or(SqlParam::Null, |(_, gauge)| int(gauge)),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Record `metered_since` for an account that has none, and start the
+/// storage fold there.
+///
+/// - Metering never ran for the account (`existed` is false): the instant is
+///   `now`, this first metered request's clock.
+/// - It ran before the value existed: the operator's staged instant, if it
+///   is no later than the earliest hour the buffer or the ledger's watermark
+///   shows was metered; otherwise that earliest hour. Never a later instant
+///   than the evidence.
+///
+/// A fold that has not started yet starts at the instant with the gauge in
+/// force (the gauge cannot have changed since metering began: every change
+/// passes through the fold, which would have started it). A fold that already
+/// started is left alone unless the operator also staged a re-seat; see
+/// `reseat_fold`.
+fn establish_origin<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &mut UsageMeta,
+    existed: bool,
+    now: i64,
+) -> R<()> {
+    let operator = if existed {
+        rows.usage_query::<OperatorRow>(
+            "SELECT metered_since,reseat_start_hour,reseat_gauge FROM v2_usage_operator WHERE id=1",
+            &[],
+        )?
+        .into_iter()
+        .next()
+        .map(Tracked::into_inner)
+    } else {
+        None
+    };
+    let (since, mut source) = if existed {
+        let evidence = earliest_evidence(rows, meta)?;
+        let fallback = evidence.unwrap_or(now).min(now);
+        let fallback_source = if evidence.is_some() {
+            ORIGIN_EARLIEST_EVIDENCE
+        } else {
+            ORIGIN_FIRST_REQUEST
+        };
+        match &operator {
+            Some(op)
+                if op.metered_since <= now
+                    && evidence.is_none_or(|hour| op.metered_since < hour + HOUR_MS) =>
+            {
+                (op.metered_since, ORIGIN_OPERATOR.to_owned())
+            }
+            Some(op) => (
+                fallback,
+                format!(
+                    "{fallback_source}; operator value {} refused: later than the metering evidence",
+                    metering::iso_timestamp(op.metered_since)
+                ),
+            ),
+            None => (fallback, fallback_source.to_owned()),
+        }
+    } else {
+        (now, ORIGIN_FIRST_REQUEST.to_owned())
+    };
+    meta.origin = Some(UsageOrigin {
+        metered_since: since,
+        source: String::new(),
+        reseat: None,
+    });
+    let mut reseat = None;
+    if !meta.fold.initialized {
+        let gauge = rows
+            .usage_scalar(
+                "SELECT used_bytes AS scalar FROM v2_registers WHERE id=1",
+                &[],
+            )?
+            .map_or(0, count);
+        metering::start_fold(&mut meta.fold, gauge, since);
+    } else if let Some(op) = operator.filter(|_| source == ORIGIN_OPERATOR) {
+        if let (Some(hour), Some(gauge)) = (op.reseat_start_hour, op.reseat_gauge) {
+            reseat = Some(
+                match reseat_fold(rows, meta, since, hour, count(gauge), now as u64)? {
+                    Ok(done) => format!("applied: {done}"),
+                    Err(why) => format!("refused: {why}"),
+                },
+            );
+        }
+    }
+    if source.is_empty() {
+        source = ORIGIN_FIRST_REQUEST.to_owned();
+    }
+    rows.usage_exec(
+        "INSERT OR IGNORE INTO v2_usage_origin(id,metered_since,source,reseat,established_at) VALUES (1,?,?,?,?)",
+        &[
+            SqlParam::Integer(since),
+            SqlParam::Text(source.clone()),
+            reseat.clone().map_or(SqlParam::Null, SqlParam::Text),
+            SqlParam::Integer(now),
+        ],
+    )?;
+    meta.origin = Some(UsageOrigin {
+        metered_since: since,
+        source,
+        reseat,
+    });
+    Ok(())
+}
+
+/// The earliest hour this account's usage record shows was metered: its
+/// oldest open counter hour, its oldest buffered fact, the fold's first
+/// incomplete hour, and the hour before the emission watermark (which the
+/// ledger has been told is complete). Every probe is keyed or indexed.
+fn earliest_evidence<B: SqlBackend>(rows: &SqlRows<B>, meta: &UsageMeta) -> R<Option<i64>> {
+    let open = rows.usage_scalar("SELECT MIN(hour) AS scalar FROM v2_usage_open", &[])?;
+    let fact = rows.usage_scalar(
+        "SELECT MIN(period_start) AS scalar FROM v2_usage_facts",
+        &[],
+    )?;
+    let fold = meta.fold.initialized.then_some(meta.fold.last_fold_hour);
+    let claimed = (meta.watermark >= HOUR_MS).then_some(meta.watermark - HOUR_MS);
+    Ok([open, fact, fold, claimed].into_iter().flatten().min())
+}
+
+/// Re-seat a storage fold that started after `metered_since`, on the
+/// operator's word that `used_bytes` was `gauge` from `metered_since` to the
+/// end of `start_hour`, the hour the fold actually started in.
+///
+/// Storage is a derived meter, so under that assertion the gap is known
+/// exactly: every hour from `metered_since`'s hour up to `start_hour` gets a
+/// late emission at `gauge` for the part of the hour after `metered_since`,
+/// and `start_hour`, whose fact was sent covering only the part after the
+/// late start, gets a correction restating it as a full hour at `gauge`.
+///
+/// Refused (nothing written, the reason returned) unless the start hour has
+/// been folded and its fact has left the buffer (the ledger holds it, so a
+/// correction can supersede it), and `gauge` equals the fold's gauge: under
+/// the assertion the gauge never changed, so they must agree.
+fn reseat_fold<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &mut UsageMeta,
+    since: i64,
+    start_hour: i64,
+    gauge: u64,
+    now: u64,
+) -> R<Result<String, String>> {
+    let resource = UsageResource::R2StorageByteHours;
+    let since_hour = metering::hour_start(since);
+    if start_hour < since_hour {
+        return Ok(Err("the fold's start hour is before metered_since".into()));
+    }
+    if start_hour >= meta.fold.last_fold_hour {
+        return Ok(Err("the fold has not completed its start hour yet".into()));
+    }
+    if gauge != meta.fold.gauge_at_fold {
+        return Ok(Err(format!(
+            "supplied gauge {gauge} differs from the fold's gauge {}",
+            meta.fold.gauge_at_fold
+        )));
+    }
+    if gauge == 0 {
+        return Ok(Err(
+            "nothing was stored, so there is nothing to backfill".into()
+        ));
+    }
+    let start_key = emission_key(resource, start_hour);
+    if rows.fact_buffered(&start_key)? {
+        return Ok(Err(
+            "the start hour's storage fact is still buffered; the ledger may not hold it yet"
+                .into(),
+        ));
+    }
+    let late_hours = (start_hour - since_hour) / HOUR_MS;
+    if late_hours as usize > metering::MAX_FOLD_HOURS {
+        return Ok(Err("the gap is longer than one fold may emit".into()));
+    }
+    let restated = format!(
+        "storage fold re-seated to begin at metered_since {}",
+        metering::iso_timestamp(since)
+    );
+    let mut late = 0;
+    for offset in 0..late_hours {
+        let hour = since_hour + offset * HOUR_MS;
+        if rows.fact_buffered(&emission_key(resource, hour))? {
+            continue;
+        }
+        let measured_from = hour.max(since);
+        late += usize::from(rows.insert_emission(
+            meta,
+            resource,
+            hour,
+            metering::byte_hours(gauge, hour + HOUR_MS - measured_from),
+            Some(format!("late fact: {restated}")),
+            now,
+        )?);
+    }
+    // The start hour's quantity is the part after `metered_since` when the
+    // fold started in the same hour, otherwise the whole hour.
+    let measured_from = start_hour.max(since);
+    let reason = origin_reason(
+        meta,
+        start_hour,
+        Some(format!(
+            "correction: {restated}; the superseded fact measured only from the fold's late start"
+        )),
+    )
+    .unwrap_or_default();
+    rows.insert_correction(
+        meta,
+        &start_key,
+        RESEAT_CORRECTION_SUFFIX,
+        resource,
+        start_hour,
+        metering::byte_hours(gauge, start_hour + HOUR_MS - measured_from),
+        reason,
+        now,
+    )?;
+    Ok(Ok(format!(
+        "{late} late hours from {}, correction of {}",
+        metering::iso_hour(since_hour),
+        metering::iso_hour(start_hour)
+    )))
 }
 
 /// Add counted quantities to the open hour. `now` is the request clock; a
@@ -230,7 +658,7 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
     if delta.is_zero() {
         return Ok(());
     }
-    let meta = rows.usage_meta()?;
+    let meta = rows.usage_meta_at(now)?;
     upsert_open_hour(rows, &meta, delta, now)
 }
 
@@ -264,8 +692,11 @@ fn upsert_open_hour<B: SqlBackend>(
 /// This runs once, last. Its own register read and drain-task arm are made
 /// before the totals are taken, so they are included; the single statement
 /// that records the totals is added as one written row.
+///
+/// The first metered request of an account records `metered_since` here, in
+/// the same storage transaction as its counts.
 pub fn flush_request<B: SqlBackend>(rows: &SqlRows<B>, extra: MeterDelta, now: u64) -> R<()> {
-    let meta = rows.usage_meta()?;
+    let meta = rows.usage_meta_at(now)?;
     let hour = metering::hour_start(now as i64).max(meta.open_floor);
     arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
     let mut delta = rows.counting.counters().metered_usage();
@@ -322,7 +753,9 @@ pub fn observe_gauge<B: SqlBackend>(rows: &SqlRows<B>, used_bytes: u64, now: u64
     if now == 0 {
         return Ok(());
     }
-    let mut meta = rows.usage_meta()?;
+    // Called before the register write, so a fold that starts here starts
+    // with the gauge that was in force at `metered_since`.
+    let mut meta = rows.usage_meta_at(now)?;
     if meta.fold.initialized && meta.fold.gauge_at_fold == used_bytes {
         // The gauge is unchanged, so leaving the fold alone is exact: the
         // next fold integrates from the last observation at this same value.
@@ -360,7 +793,7 @@ fn fold_into_buffer<B: SqlBackend>(
 /// Turn every completed hour into pending facts: fold storage up to `now`
 /// and seal the open counter rows of hours before `now`'s hour.
 pub fn seal_and_fold<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealReport> {
-    let mut meta = rows.usage_meta()?;
+    let mut meta = rows.usage_meta_at(now)?;
     let used_bytes = rows
         .usage_scalar(
             "SELECT used_bytes AS scalar FROM v2_registers WHERE id=1",
@@ -433,11 +866,14 @@ pub fn pending_batch<B: SqlBackend>(rows: &SqlRows<B>, limit: usize) -> R<Vec<Pe
 
 /// The ingest batch for `facts`, plus the (factId, fact_key) pairs that map
 /// the ingest's outcome vector back to buffer rows. `account_hex` is the
-/// account id as it appears in request paths.
+/// account id as it appears in request paths. Every batch carries
+/// `meteredSince` once it is recorded; the ledger keeps the first value and
+/// acknowledges the rest, so re-sending it is idempotent.
 pub fn build_batch(
     account_hex: &str,
     facts: &[PendingFact],
     watermark: i64,
+    metered_since: Option<i64>,
     now: u64,
 ) -> R<(metering::IngestBatch, Vec<(String, String)>)> {
     let account = cursor_blob::<16>(Some(account_hex.to_owned()))?
@@ -451,11 +887,16 @@ pub fn build_batch(
         })?;
         let emission_id =
             metering::fact_id(resource, &account, &metering::iso_hour(fact.period_start));
-        // A correction row names the fact it corrects; its own id is its key.
-        let id = if fact.kind == "correction" {
-            format!("{emission_id}:{}", fact.fact_key)
+        // A correction supersedes the emission of its resource and hour; its
+        // own id is that emission's id plus the suffix after `#` in its key.
+        let (id, supersedes) = if fact.kind == "correction" {
+            let suffix = fact
+                .fact_key
+                .rsplit_once('#')
+                .map_or(fact.fact_key.as_str(), |(_, suffix)| suffix);
+            (format!("{emission_id}:{suffix}"), Some(emission_id))
         } else {
-            emission_id
+            (emission_id, None)
         };
         events.push(metering::ingest_event(
             &account,
@@ -465,7 +906,7 @@ pub fn build_batch(
             fact.quantity.clone(),
             fact.period_start,
             now as i64,
-            fact.supersedes.clone(),
+            supersedes,
             fact.reason.clone(),
         ));
         sent.push((id, fact.fact_key.clone()));
@@ -474,8 +915,9 @@ pub fn build_batch(
         metering::IngestBatch {
             schema_version: metering::SCHEMA_VERSION.into(),
             events,
-            watermark_through_hour: (watermark >= HOUR_MS)
-                .then(|| metering::iso_hour(watermark - HOUR_MS)),
+            watermark_through_hour: metering::watermark_through_hour(watermark, metered_since)
+                .map(metering::iso_hour),
+            metered_since: metered_since.map(metering::iso_timestamp),
         },
         sent,
     ))
@@ -487,10 +929,20 @@ pub fn build_batch(
 /// `conflict` or `rejected` fact is flagged with the outcome text and never
 /// selected for sending again. A fact with no usable outcome stays pending.
 /// The watermark is recomputed afterwards and can only pass settled facts.
+///
+/// The ledger's acknowledgements of `meteredSince` and
+/// `watermarkThroughHour` are recorded too, for whichever of them the batch
+/// carried (`fields`). Neither ever affects the facts: a `refused` `meteredSince`
+/// is an incident to surface, not a failed batch, and this producer keeps
+/// its own value. A ledger watermark ahead of this producer's own is an
+/// incident as well: the ledger believes hours are complete that this
+/// producer has not settled.
 pub fn apply_outcomes<B: SqlBackend>(
     rows: &mut SqlRows<B>,
     sent: &[(String, String)],
     response: &metering::IngestResponse,
+    fields: BatchFields,
+    now: u64,
 ) -> R<OutcomeReport> {
     let outcomes: std::collections::HashMap<&str, &metering::IngestOutcome> = response
         .outcomes
@@ -536,7 +988,70 @@ pub fn apply_outcomes<B: SqlBackend>(
     meta.watermark = current_watermark(rows, &meta)?;
     report.watermark = meta.watermark;
     rows.save_usage_meta(&meta)?;
+    record_acknowledgements(rows, &mut meta, &mut report, response, fields, now)?;
     Ok(report)
+}
+
+fn record_acknowledgements<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &mut UsageMeta,
+    report: &mut OutcomeReport,
+    response: &metering::IngestResponse,
+    fields: BatchFields,
+    now: u64,
+) -> R<()> {
+    let read = |ack: &Option<metering::BatchAck>| match ack {
+        Some(ack) => (ack.outcome.clone(), Some(ack.stored.clone())),
+        None => ("absent".to_owned(), None),
+    };
+    let mut ack = meta.ack.clone();
+    if fields.metered_since {
+        let (outcome, stored) = read(&response.metered_since);
+        ack.since_outcome = Some(outcome);
+        ack.since_stored = stored;
+        ack.since_at = Some(now as i64);
+    }
+    if fields.through_hour.is_some() {
+        let (outcome, stored) = read(&response.watermark);
+        // The ledger's hour is ahead when it claims an hour this producer's
+        // own watermark has not passed. An unreadable hour is treated the
+        // same way: nobody can tell what the ledger believes.
+        ack.wm_incident = stored.as_deref().is_some_and(|stored| {
+            metering::parse_iso_instant(stored)
+                .is_none_or(|hour| hour.saturating_add(HOUR_MS) > meta.watermark)
+        });
+        ack.wm_outcome = Some(outcome);
+        ack.wm_stored = stored;
+        ack.wm_at = Some(now as i64);
+    }
+    if !fields.metered_since && fields.through_hour.is_none() {
+        return Ok(());
+    }
+    report.metered_since_outcome = fields
+        .metered_since
+        .then(|| ack.since_outcome.clone())
+        .flatten();
+    report.metered_since_stored = fields
+        .metered_since
+        .then(|| ack.since_stored.clone())
+        .flatten();
+    report.watermark_outcome = fields.through_hour.and(ack.wm_outcome.clone());
+    report.watermark_stored = fields.through_hour.and(ack.wm_stored.clone());
+    report.watermark_incident = fields.through_hour.is_some() && ack.wm_incident;
+    rows.usage_exec(
+        "INSERT OR REPLACE INTO v2_usage_ledger_ack(id,since_outcome,since_stored,since_at,wm_outcome,wm_stored,wm_incident,wm_at) VALUES (1,?,?,?,?,?,?,?)",
+        &[
+            ack.since_outcome.clone().map_or(SqlParam::Null, SqlParam::Text),
+            ack.since_stored.clone().map_or(SqlParam::Null, SqlParam::Text),
+            ack.since_at.map_or(SqlParam::Null, SqlParam::Integer),
+            ack.wm_outcome.clone().map_or(SqlParam::Null, SqlParam::Text),
+            ack.wm_stored.clone().map_or(SqlParam::Null, SqlParam::Text),
+            SqlParam::Integer(i64::from(ack.wm_incident)),
+            ack.wm_at.map_or(SqlParam::Null, SqlParam::Integer),
+        ],
+    )?;
+    meta.ack = ack;
+    Ok(())
 }
 
 /// The watermark the buffer allows now (see `metering::emission_watermark`).
@@ -589,5 +1104,23 @@ pub fn usage_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
         "emitted_watermark_hour": (meta.watermark > 0).then(|| metering::iso_hour(meta.watermark)),
         "open_floor": meta.open_floor,
         "drain_deadline": drain_deadline(rows)?,
+        "metered_since": meta.origin.as_ref().map(|origin| origin.metered_since),
+        "metered_since_iso": meta.origin.as_ref().map(|origin| metering::iso_timestamp(origin.metered_since)),
+        "metered_since_source": meta.origin.as_ref().map(|origin| origin.source.clone()),
+        "fold_reseat": meta.origin.as_ref().and_then(|origin| origin.reseat.clone()),
+        // The ledger's last acknowledgement of each batch-level field: null
+        // before any batch carried it, "absent" when a reply lacked it.
+        "ledger_metered_since": {
+            "outcome": meta.ack.since_outcome,
+            "stored": meta.ack.since_stored,
+            "at": meta.ack.since_at,
+            "incident": meta.ack.since_outcome.as_deref() == Some("refused"),
+        },
+        "ledger_watermark": {
+            "outcome": meta.ack.wm_outcome,
+            "stored": meta.ack.wm_stored,
+            "at": meta.ack.wm_at,
+            "incident": meta.ack.wm_incident,
+        },
     }))
 }

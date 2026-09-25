@@ -81,6 +81,13 @@ All reads are keyed or paged, like every other v2 table.
   (last completed hour, gauge, last observation time, and the byte
   milliseconds of the incomplete hour, stored as text because it can exceed
   an SQLite integer).
+- `v2_usage_origin`: one row holding `metered_since` (UTC ms), how it was
+  chosen (`source`), and the outcome of an operator fold re-seat. Written
+  once with INSERT OR IGNORE; triggers abort any UPDATE or DELETE of it.
+- `v2_usage_ledger_ack`: the ledger's last acknowledgement of each
+  batch-level field (see "The drain").
+- `v2_usage_operator`: operator input staged from Worker vars (see
+  "Accounts metered before `metered_since`").
 - The drain task: a `v2_tasks` row of kind 20, outside the shared `TaskKind`
   enum, scheduled by the same alarm re-arm as every other task.
 
@@ -101,6 +108,63 @@ post, whose purpose is the record, answers 500 (and the edge ignores it).
 Counts are attributed to the hour of the request's clock, or to the open
 floor if the clock reads an hour already sealed, so a sealed hour never
 changes.
+
+### `metered_since`
+
+The watermark says how far the record is complete, not where it starts, so
+without a start the ledger cannot tell "no usage" from "not measured"
+(contract r5-r8). `metered_since` is that start. An account's first metered
+moment (its first request's usage flush, a `used_bytes` change, or a
+drain) records it in the same storage transaction as that moment's usage:
+the request's clock for an account never metered before. It never moves
+afterwards.
+
+The storage fold starts at `metered_since` with the gauge then in force,
+not at its own first call, so the first hour is measured from the instant.
+Every fact of the hour containing `metered_since`, for every meter, carries
+a `reason` naming the instant: the hour is partial.
+
+The batch-level `watermarkThroughHour` never names an hour that ends at or
+before `metered_since` (`metering::watermark_through_hour`), and the
+watermark cannot pass the hour containing it until that hour's facts
+settle (they are buffered facts like any other).
+
+### Accounts metered before `metered_since`
+
+An account with usage state but no `metered_since` gets one on its first
+metered moment after the deploy that introduced it. Without operator input
+it is the earliest hour its record shows was metered: the oldest open
+counter hour, the oldest buffered fact, the fold's first incomplete hour, or
+the hour before the watermark. That is never later than the evidence, but
+it is hour-aligned and can be later than the real start once older facts
+have settled and left the buffer.
+
+The exact value comes from the operator, for one deploy:
+
+- `USAGE_METERED_SINCE_OVERRIDE = "2026-09-25T02:27:16Z"`: the account
+  object stages it (`usage_rows::stage_operator_input`) and uses it when it
+  records `metered_since` for an account that already has usage state. It is
+  refused, and the evidence used instead, if it is later than the evidence
+  allows. New accounts ignore it and take their first request. Once an
+  account has `metered_since`, the var is inert for it.
+- `USAGE_RESEAT_FOLD = "<fold start hour>,<gauge bytes>"`: a separate
+  opt-in, read only with the override. The operator asserts that
+  `used_bytes` was that gauge from `metered_since` to the end of the hour the
+  fold actually started in. Storage is a derived meter, so under that
+  assertion the gap is known exactly (contract r6). The account object then
+  buffers a late `emission` for every hour from `metered_since`'s hour up to
+  the start hour that has no storage fact (the first partial, from
+  `metered_since`), and a `correction` for the start hour restating it as
+  the full hour at the gauge. The correction's factId is the emission's
+  factId plus `:reseat`, and it `supersedes` that emission's factId, as the
+  account service's ingest expects. The re-seat is refused, and nothing is
+  written, unless the fold completed the start hour, that hour's fact has
+  left the buffer (so the ledger holds it: a correction of a fact the ledger
+  does not hold is rejected `unknown_fact`), and the gauge equals the fold's
+  gauge. `/state` shows `usage.fold_reseat`.
+
+Both vars are unset in `wrangler.toml`: set them for one deploy, then
+remove them.
 
 ### The storage fold
 
@@ -126,7 +190,12 @@ run, on the account alarm and at the lowest priority:
 2. Sends at most 500 pending facts, oldest hour first, as one batch to the
    `USAGE_INGEST` service binding (`wrangler.toml`: service
    `cortexkit-account`, entrypoint `EngramUsageIngest`). The batch carries
-   `watermarkThroughHour`, the last hour known complete before this batch.
+   `watermarkThroughHour`, the last hour known complete before this batch,
+   and `meteredSince` (`YYYY-MM-DDTHH:MM:SSZ`, milliseconds truncated; any
+   other form makes the ledger refuse the whole batch). `meteredSince` is
+   sent on every batch: the ledger keeps the first value, so re-sending it
+   is idempotent, and a reply without its acknowledgement means the ledger
+   ignored it.
 3. Applies the per-fact outcome vector:
    - `accepted` or `duplicate`: the ledger holds the event, so the fact is
      deleted;
@@ -134,6 +203,16 @@ run, on the account alarm and at the lowest priority:
      rejection reason), kept for inspection, and never sent again;
    - no outcome for a fact, or one this producer does not know: it stays
      pending and is sent again.
+   And records the ledger's acknowledgement of each batch-level field the
+   batch carried, or `absent` when the reply has none:
+   - `meteredSince`: `recorded` and `unchanged` are normal. `refused` means
+     the ledger holds a different value: an incident, logged with
+     `console_error` and shown on `/state` with the ledger's value. The facts
+     still settle, and engram keeps and keeps sending its own value.
+   - `watermark`: `applied`, or `behind` when the ledger holds a later hour.
+     If the ledger's hour is ahead of engram's own watermark (it believes
+     hours complete that engram has not settled), that is an incident,
+     logged and shown the same way.
 4. Recomputes the watermark and sets the next deadline: immediately if
    pending facts remain and the run made progress, after 15 minutes if it
    made none or the ingest failed as a whole (any non-200 status), at the
@@ -155,7 +234,10 @@ watermark pass a fact only on `accepted` or `duplicate`.
 
 The account `/state` view shows `usage.pending_facts`,
 `usage.flagged_facts`, `usage.emitted_watermark` (and its ISO hour), the open
-floor and the drain deadline.
+floor, the drain deadline, `usage.metered_since` (ms, ISO, and source),
+`usage.fold_reseat`, and `usage.ledger_metered_since` and
+`usage.ledger_watermark`: `{outcome, stored, at, incident}`, where a null
+outcome means no batch carried the field yet.
 
 ## Decimal quantities
 
@@ -191,6 +273,9 @@ Points where the contract, the account service and this worker differ:
 - The contract says facts are deny-unknown-fields; the account service does
   not reject unknown fields. The batch this worker sends has exactly the
   fields `handleUsageIngest` reads.
+- The ingest answers every correction whose superseded fact exists with
+  `accepted`, never `duplicate`, so a correction re-sent after a lost reply
+  is recorded in the ledger's log twice (at the same quantity).
 - The contract registry calls both SQL row resources `approximated`. They
   are now measured from SQLite's own counters and exact for the account
   object, within the limits above.

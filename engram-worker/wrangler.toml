@@ -61,3 +61,9 @@ entrypoint = "EngramUsageIngest"
 # this file rather than hidden in secret storage.
 ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"
 ENGRAM_ENFORCE_ATTESTATION = "1"
+# Usage metering operator inputs, deliberately unset (METERING.md, "Accounts
+# metered before metered_since"). Set for a single deploy only, then remove:
+#   USAGE_METERED_SINCE_OVERRIDE = "YYYY-MM-DDTHH:MM:SSZ"  exact metered_since
+#     for accounts that were metered before the value existed
+#   USAGE_RESEAT_FOLD = "<fold start hour>,<gauge bytes>"  separate opt-in to
+#     backfill and correct a storage fold that started late

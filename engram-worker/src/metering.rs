@@ -240,6 +240,85 @@ fn civil_time(ms: i64) -> (i64, i64, i64, i64, i64) {
     (year, month, day, minute, second)
 }
 
+/// Parse a UTC instant written exactly as `YYYY-MM-DDTHH:MM:SSZ` (the form
+/// `iso_timestamp` writes and the ledger's `meteredSince` accepts) into
+/// milliseconds. Any other spelling is refused rather than guessed at.
+pub fn parse_iso_instant(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let field = |from: usize, to: usize| -> Option<i64> {
+        let digits = &value[from..to];
+        digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let (hour, minute, second) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    // Days from the civil date (the inverse of `civil_time`).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms = days * 24 * HOUR_MS + hour * HOUR_MS + (minute * 60 + second) * 1000;
+    // A day past the end of its month ("02-31") would land in the next month.
+    (iso_timestamp(ms) == value).then_some(ms)
+}
+
+/// The operator's fold re-seat input: `"<start hour>,<gauge bytes>"`, the
+/// hour the storage fold originally started in (an hour boundary) and the
+/// `used_bytes` gauge in force from `metered_since` to the end of that hour.
+pub fn parse_reseat(value: &str) -> Option<(i64, u64)> {
+    let (hour, gauge) = value.split_once(',')?;
+    let hour = parse_iso_instant(hour.trim())?;
+    let gauge = gauge.trim().parse().ok()?;
+    (hour_start(hour) == hour).then_some((hour, gauge))
+}
+
+/// The `reason` every fact of the hour containing `metered_since` carries:
+/// the hour is partial for every meter, and the fact says from when.
+pub fn metered_since_reason(metered_since_ms: i64) -> String {
+    format!(
+        "metering began at {}; this hour is measured from that instant",
+        iso_timestamp(metered_since_ms)
+    )
+}
+
+/// The hour a batch may name as `watermarkThroughHour`: the hour before the
+/// watermark, and only when that hour ends after `metered_since`. An hour
+/// that ends at or before the start of metering was never measured, so it
+/// is never claimed complete; without a recorded start nothing is claimed.
+pub fn watermark_through_hour(watermark: i64, metered_since: Option<i64>) -> Option<i64> {
+    let since = metered_since?;
+    (watermark >= HOUR_MS && watermark > since).then_some(watermark - HOUR_MS)
+}
+
+/// Byte-hours of `gauge` bytes held for `duration_ms`, as a fact quantity.
+pub fn byte_hours(gauge: u64, duration_ms: i64) -> String {
+    quantity_from_byte_ms(gauge as u128 * duration_ms.max(0) as u128)
+}
+
 fn quantity_from_byte_ms(byte_ms: u128) -> String {
     if byte_ms == 0 {
         return "0".to_string();
@@ -261,6 +340,19 @@ fn quantity_from_byte_ms(byte_ms: u128) -> String {
         return whole.to_string();
     }
     format!("{whole}.{fraction}")
+}
+
+/// Start the fold at `metered_since` with the gauge in force at that instant.
+///
+/// The fold must start where metering starts, not at its own first call: a
+/// fold that starts later silently shortens its first hour. The account
+/// object calls this when it records `metered_since`.
+pub fn start_fold(state: &mut StorageFoldState, gauge: u64, metered_since_ms: i64) {
+    state.initialized = true;
+    state.last_fold_hour = hour_start(metered_since_ms);
+    state.gauge_at_fold = gauge;
+    state.gauge_changed_at_ms = metered_since_ms;
+    state.pending_byte_ms = 0;
 }
 
 /// Fold the transactional `used_bytes` gauge through completed UTC hours.
@@ -287,11 +379,9 @@ pub fn fold_storage(
 ) -> Vec<FoldedHour> {
     let now_ms = now_ms.max(0);
     if !state.initialized {
-        state.initialized = true;
-        state.last_fold_hour = hour_start(now_ms);
-        state.gauge_at_fold = current_gauge;
-        state.gauge_changed_at_ms = now_ms;
-        state.pending_byte_ms = 0;
+        // Only reachable when no `metered_since` was recorded first; the
+        // account object always starts the fold there (`start_fold`).
+        start_fold(state, current_gauge, now_ms);
         return Vec::new();
     }
     let now_ms = now_ms.max(state.gauge_changed_at_ms);
@@ -406,6 +496,24 @@ pub struct IngestBatch {
         default
     )]
     pub watermark_through_hour: Option<String>,
+    /// When this account's metering began (`iso_timestamp`, second
+    /// precision). Sent on every batch; the ledger records it once.
+    #[serde(
+        rename = "meteredSince",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub metered_since: Option<String>,
+}
+
+/// The ledger's acknowledgement of one batch-level field: `meteredSince`
+/// (`recorded`, `unchanged`, `refused`) or `watermarkThroughHour`
+/// (`applied`, `behind`), with the value the ledger holds afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAck {
+    pub outcome: String,
+    #[serde(default)]
+    pub stored: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +529,13 @@ pub struct IngestOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestResponse {
     pub outcomes: Vec<IngestOutcome>,
+    /// Absent when the ledger predates the field (it then ignored it).
+    #[serde(rename = "meteredSince", default)]
+    pub metered_since: Option<BatchAck>,
+    /// Absent when the batch carried no watermark or the ledger predates
+    /// the acknowledgement.
+    #[serde(default)]
+    pub watermark: Option<BatchAck>,
 }
 
 /// What the producer does with one fact after the ingest answered.
@@ -589,6 +704,70 @@ mod tests {
     }
 
     #[test]
+    fn a_fold_started_at_metered_since_emits_the_partial_first_hour_and_the_full_second() {
+        let mut state = StorageFoldState::default();
+        // Metering began 20 minutes into hour 9 with 600 bytes stored.
+        let since = 9 * HOUR_MS + 20 * MINUTE_MS;
+        start_fold(&mut state, 600, since);
+        // No gauge change and no drain until two hours later.
+        let facts = fold_storage(&mut state, 600, 11 * HOUR_MS + 5);
+        assert_eq!(
+            facts,
+            vec![
+                FoldedHour {
+                    period_start_ms: 9 * HOUR_MS,
+                    quantity: "400".into(),
+                    reason: None,
+                },
+                FoldedHour {
+                    period_start_ms: 10 * HOUR_MS,
+                    quantity: "600".into(),
+                    reason: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn metered_since_is_written_and_read_at_second_precision() {
+        // 2026-09-25T02:27:16.987Z is written as 02:27:16: milliseconds are
+        // truncated, never rounded up to 02:27:17.
+        let ms = 1_790_303_236_987;
+        assert_eq!(iso_timestamp(ms), "2026-09-25T02:27:16Z");
+        assert_eq!(parse_iso_instant("2026-09-25T02:27:16Z"), Some(ms - 987));
+        for bad in [
+            "2026-09-25T02:27Z",
+            "2026-09-25T02:27:16.000Z",
+            "2026-09-25 02:27:16Z",
+            "2026-02-30T00:00:00Z",
+            "2026-09-25T24:00:00Z",
+        ] {
+            assert_eq!(parse_iso_instant(bad), None, "{bad}");
+        }
+        assert_eq!(parse_iso_instant("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_reseat("2026-09-25T03:00:00Z, 34112121318"),
+            Some((1_790_305_200_000, 34_112_121_318))
+        );
+        // The start hour must be an hour boundary.
+        assert_eq!(parse_reseat("2026-09-25T03:05:00Z,1"), None);
+    }
+
+    #[test]
+    fn the_watermark_never_claims_an_hour_ending_at_or_before_metered_since() {
+        let h = HOUR_MS;
+        let since = 9 * h + 20 * MINUTE_MS;
+        // Hour 9 contains the start: claimable once the watermark passes it.
+        assert_eq!(watermark_through_hour(10 * h, Some(since)), Some(9 * h));
+        assert_eq!(watermark_through_hour(9 * h, Some(since)), None);
+        // A start exactly on a boundary: the hour ending there is not claimed.
+        assert_eq!(watermark_through_hour(9 * h, Some(9 * h)), None);
+        assert_eq!(watermark_through_hour(10 * h, Some(9 * h)), Some(9 * h));
+        // No recorded start, no claim.
+        assert_eq!(watermark_through_hour(10 * h, None), None);
+    }
+
+    #[test]
     fn the_watermark_stops_at_the_earliest_unsettled_fact() {
         let h = HOUR_MS;
         // Everything before hour 5 is settled and hour 5 is still open.
@@ -654,6 +833,7 @@ mod tests {
             schema_version: SCHEMA_VERSION.into(),
             events: vec![event],
             watermark_through_hour: None,
+            metered_since: None,
         })
         .unwrap();
         let event = &value["events"][0];

@@ -15,6 +15,15 @@ use rows_sql::AccountRows;
 const PURGE_DELETE_BATCH_SIZE: u32 = 1_000;
 /// Service binding to the account service's `EngramUsageIngest` entrypoint.
 const USAGE_INGEST_BINDING: &str = "USAGE_INGEST";
+/// Operator var: the exact `metered_since` (`YYYY-MM-DDTHH:MM:SSZ`) for an
+/// account metered before the value existed. Read only when the account's
+/// `metered_since` is first recorded; inert afterwards. Unset in wrangler.toml.
+const METERED_SINCE_OVERRIDE_VAR: &str = "USAGE_METERED_SINCE_OVERRIDE";
+/// Operator var, a separate opt-in read only together with
+/// `USAGE_METERED_SINCE_OVERRIDE`:
+/// `"<fold start hour>,<gauge bytes>"` re-seats a storage fold that started
+/// after `metered_since` (`usage_rows::reseat_fold`). Unset in wrangler.toml.
+const RESEAT_FOLD_VAR: &str = "USAGE_RESEAT_FOLD";
 const PURGE_COMPLETION_PROBE_LIMIT: u32 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,6 +132,40 @@ pub struct EngramAccountDo {
 }
 
 impl EngramAccountDo {
+    /// Stage the operator's `metered_since` override (and fold re-seat, if
+    /// opted into) for this account. Does nothing when the vars are unset.
+    /// A malformed value is logged and not staged, never guessed at.
+    fn stage_metering_override<B: rows_sql::SqlBackend>(&self, rows: &rows_sql::SqlRows<B>) {
+        let Ok(value) = self.env.var(METERED_SINCE_OVERRIDE_VAR) else {
+            return;
+        };
+        let value = value.to_string();
+        let Some(since) = rows_sql::metering::parse_iso_instant(value.trim()) else {
+            console_error!(
+                "{METERED_SINCE_OVERRIDE_VAR}={value:?} is not YYYY-MM-DDTHH:MM:SSZ; ignored"
+            );
+            return;
+        };
+        let reseat = match self.env.var(RESEAT_FOLD_VAR) {
+            Ok(reseat) => {
+                let reseat = reseat.to_string();
+                match rows_sql::metering::parse_reseat(&reseat) {
+                    Some(parsed) => Some(parsed),
+                    None => {
+                        console_error!(
+                            "{RESEAT_FOLD_VAR}={reseat:?} is not \"<start hour>,<gauge bytes>\"; ignored"
+                        );
+                        None
+                    }
+                }
+            }
+            Err(_) => None,
+        };
+        if let Err(error) = rows_sql::usage_rows::stage_operator_input(rows, since, reseat) {
+            console_error!("metered_since override not staged: {error}");
+        }
+    }
+
     async fn rearm_publish_alarm<B: rows_sql::SqlBackend>(
         &self,
         rows: &rows_sql::SqlRows<B>,
@@ -260,6 +303,7 @@ impl EngramAccountDo {
             || req.path().ends_with("/sync-rate");
         let meter_post = req.method() == Method::Post && req.path().ends_with("/meter");
         let mut test_response = None;
+        self.stage_metering_override(&rows);
 
         if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
             let path = req.path();
@@ -378,6 +422,7 @@ impl EngramAccountDo {
             .with_request_time(now);
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
+        self.stage_metering_override(&rows);
 
         let due = rows_sql::reclamation_tasks::due_reclamation_task(&rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
@@ -454,13 +499,17 @@ impl EngramAccountDo {
                 serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "next": deadline}),
             );
         }
-        let watermark = rows.usage_meta().map_err(failed)?.watermark;
-        let (batch, sent) = usage::build_batch(&account, &facts, watermark, now).map_err(failed)?;
+        let meta = rows.usage_meta().map_err(failed)?;
+        let metered_since = meta.origin.as_ref().map(|origin| origin.metered_since);
+        let (batch, sent) =
+            usage::build_batch(&account, &facts, meta.watermark, metered_since, now)
+                .map_err(failed)?;
+        let fields = usage::BatchFields::of(&batch);
         match self.send_usage_batch(&batch).await {
             Ok(response) => {
                 let report = self
                     .in_row_transaction(rows, move |page| {
-                        let report = usage::apply_outcomes(page, &sent, &response)?;
+                        let report = usage::apply_outcomes(page, &sent, &response, fields, now)?;
                         let progressed = report.settled + report.flagged > 0;
                         usage::set_drain_deadline(
                             page,
@@ -476,6 +525,22 @@ impl EngramAccountDo {
                         report.flagged
                     );
                 }
+                // Incidents, not failures: the facts above were applied.
+                // engram never changes its metered_since to match the ledger.
+                if report.metered_since_outcome.as_deref() == Some("refused") {
+                    console_error!(
+                        "USAGE INCIDENT: the ledger refused meteredSince {}; it holds {}. engram keeps its value and keeps sending facts",
+                        batch.metered_since.as_deref().unwrap_or("?"),
+                        report.metered_since_stored.as_deref().unwrap_or("?")
+                    );
+                }
+                if report.watermark_incident {
+                    console_error!(
+                        "USAGE INCIDENT: the ledger's watermark {} is ahead of engram's emitted watermark {}",
+                        report.watermark_stored.as_deref().unwrap_or("?"),
+                        rows_sql::metering::iso_hour(report.watermark)
+                    );
+                }
                 Ok(serde_json::json!({
                     "sealed": sealed.facts_added,
                     "sent": batch.events.len(),
@@ -483,6 +548,9 @@ impl EngramAccountDo {
                     "flagged": report.flagged,
                     "retry": report.retry,
                     "watermark": report.watermark,
+                    "metered_since": report.metered_since_outcome,
+                    "ledger_watermark": report.watermark_outcome,
+                    "ledger_watermark_incident": report.watermark_incident,
                 }))
             }
             Err(error) => {

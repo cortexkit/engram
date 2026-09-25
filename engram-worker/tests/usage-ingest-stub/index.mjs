@@ -10,14 +10,61 @@
 // different quantity -- unless a scripted rule for the event's resource says
 // otherwise. Every batch is recorded verbatim.
 //
+// Batch-level fields, answered like the real ledger (contract r7/r8):
+// `meteredSince` must be a second-precision UTC instant or the whole batch is
+// refused with 400; it is kept once per account and acknowledged as
+// `recorded` (first value), `unchanged` (same value) or `refused` (different
+// value), with the stored value. `watermarkThroughHour` must be an hour or the
+// batch is refused; it is acknowledged as `applied` or `behind` (the stub
+// already held a later hour), with the stored hour.
+//
 // Control (POST /__stub/<op>, reached through the engram test route):
-//   rules    body {"<resource>": "duplicate" | "rejected" | "conflict" | "accepted"}
+//   rules    body {"<resource>": "duplicate" | "rejected" | "conflict" | "accepted",
+//                  "meteredSince": "refused" | "absent",
+//                  "watermark": "behind" | "ahead" | "absent"}
+//            `refused` answers with stored REFUSED_SINCE; `absent` omits the
+//            acknowledgement, as a ledger predating the field does; `behind`
+//            answers with the hour sent plus one hour, `ahead` with the hour
+//            sent plus AHEAD_HOURS.
 //   received returns every batch received so far
 //   reset    forgets batches, rules and the ledger
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], rules: {}, ledger: new Map() };
+const state = { batches: [], rules: {}, ledger: new Map(), since: new Map(), watermarks: new Map() };
+
+const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const HOUR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:00:00Z$/;
+const REFUSED_SINCE = "2020-01-01T00:00:00Z";
+const AHEAD_HOURS = 5;
+const HOUR_MS = 60 * 60 * 1000;
+
+function hourPlus(hour, hours) {
+  return new Date(Date.parse(hour) + hours * HOUR_MS).toISOString().replace(".000Z", "Z");
+}
+
+function meteredSinceAck(accountId, sent) {
+  const rule = state.rules.meteredSince;
+  if (rule === "absent") return undefined;
+  if (rule === "refused") return { outcome: "refused", stored: REFUSED_SINCE };
+  const stored = state.since.get(accountId);
+  if (stored === undefined) {
+    state.since.set(accountId, sent);
+    return { outcome: "recorded", stored: sent };
+  }
+  return { outcome: stored === sent ? "unchanged" : "refused", stored };
+}
+
+function watermarkAck(accountId, sent) {
+  const rule = state.rules.watermark;
+  if (rule === "absent") return undefined;
+  if (rule === "behind") return { outcome: "behind", stored: hourPlus(sent, 1) };
+  if (rule === "ahead") return { outcome: "behind", stored: hourPlus(sent, AHEAD_HOURS) };
+  const stored = state.watermarks.get(accountId);
+  if (stored !== undefined && stored > sent) return { outcome: "behind", stored };
+  state.watermarks.set(accountId, sent);
+  return { outcome: "applied", stored: sent };
+}
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -39,6 +86,8 @@ async function control(op, request) {
     state.batches = [];
     state.rules = {};
     state.ledger = new Map();
+    state.since = new Map();
+    state.watermarks = new Map();
     return json({ status: "reset" });
   }
   return json({ error: "unknown stub op" }, 400);
@@ -74,7 +123,23 @@ async function handle(request) {
   if (!Array.isArray(batch.events) || batch.events.length === 0 || batch.events.length > 500) {
     return json({ error: "bad batch size", code: "bad_request" }, 400);
   }
-  return json({ outcomes: batch.events.map(outcomeFor) });
+  if (batch.meteredSince !== undefined && !INSTANT_RE.test(batch.meteredSince)) {
+    return json({ error: "malformed meteredSince", code: "bad_request" }, 400);
+  }
+  if (batch.watermarkThroughHour && !HOUR_RE.test(batch.watermarkThroughHour)) {
+    return json({ error: "malformed watermark", code: "bad_request" }, 400);
+  }
+  const reply = { outcomes: batch.events.map(outcomeFor) };
+  const accountId = batch.events[0].accountId;
+  if (batch.watermarkThroughHour) {
+    const ack = watermarkAck(accountId, batch.watermarkThroughHour);
+    if (ack) reply.watermark = ack;
+  }
+  if (batch.meteredSince !== undefined) {
+    const ack = meteredSinceAck(accountId, batch.meteredSince);
+    if (ack) reply.meteredSince = ack;
+  }
+  return json(reply);
 }
 
 export class EngramUsageIngest extends WorkerEntrypoint {

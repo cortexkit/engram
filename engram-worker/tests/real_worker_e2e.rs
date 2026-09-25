@@ -191,6 +191,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["publish", "object", "state"],
     ),
     (
+        "usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements",
+        usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements,
+        &["state"],
+    ),
+    (
         "object_get_is_served_when_the_meter_post_fails",
         object_get_is_served_when_the_meter_post_fails,
         &["publish", "object"],
@@ -4539,6 +4544,216 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
             .count(),
         1,
         "a flagged fact is not sent again",
+    )
+}
+
+/// Every batch the stand-in ingest has received for this account, in order.
+fn received_batches(account: &V2Account) -> Result<Vec<serde_json::Value>, String> {
+    let ulid = engram_core::ulid::encode(account.id);
+    let received = stub(account, "received", serde_json::json!({}))?;
+    Ok(received["batches"]
+        .as_array()
+        .ok_or("stub returned no batches")?
+        .iter()
+        .filter(|batch| batch["events"][0]["accountId"] == ulid)
+        .cloned()
+        .collect())
+}
+
+/// Drain one more hour: a request made now counts into the open hour, and
+/// the drain at `drain_at` seals and sends it. Returns the drain report and
+/// the `/state` usage view read afterwards.
+fn drain_an_hour(
+    account: &V2Account,
+    drain_at: u64,
+) -> Result<(serde_json::Value, serde_json::Value), String> {
+    usage_state(account)?;
+    let report = drain_usage(account, drain_at)?;
+    if report["sent"].as_u64().unwrap_or(0) == 0 || report.get("error").is_some() {
+        return Err(format!("the drain sent nothing: {report}"));
+    }
+    Ok((report, usage_state(account)?))
+}
+
+/// The account's first request records `metered_since`; every batch carries
+/// it as `meteredSince` at second precision, and the facts of its hour say
+/// they are partial. The ledger's acknowledgements of `meteredSince`
+/// (`recorded`, `unchanged`, `refused`, absent) and of the watermark
+/// (`applied`, `behind`, ahead of engram, absent) are decoded and shown on
+/// `/state`; a refusal and a ledger ahead of engram are incidents there,
+/// and the facts settle regardless.
+fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0xab, 1_000_000)?;
+    stub(&account, "reset", serde_json::json!({}))?;
+    let usage = usage_state(&account)?;
+    let since = usage["metered_since"]
+        .as_u64()
+        .ok_or("no metered_since on /state")?;
+    let since_iso = metering::iso_timestamp(since as i64);
+    assert_equal(
+        usage["metered_since_iso"].as_str(),
+        Some(since_iso.as_str()),
+        "metered_since_iso",
+    )?;
+    assert_equal(
+        usage["metered_since_source"].as_str(),
+        Some("first_request"),
+        "a new account starts at its first request",
+    )?;
+    let now = now_ms();
+    if since > now || since + 10 * 60_000 < now {
+        return Err(format!(
+            "metered_since {since_iso} is not this account's first request"
+        ));
+    }
+
+    let first = hour_of(now) + HOUR_MS + 60_000;
+    let (report, usage) = drain_an_hour(&account, first)?;
+    assert_equal(
+        report["metered_since"].as_str(),
+        Some("recorded"),
+        "drain report",
+    )?;
+    let batches = received_batches(&account)?;
+    let batch = batches.last().ok_or("no batch received")?;
+    assert_equal(
+        batch["meteredSince"].as_str(),
+        Some(since_iso.as_str()),
+        "the batch carries meteredSince",
+    )?;
+    assert_equal(
+        batch.get("watermarkThroughHour").is_none(),
+        true,
+        "the first batch claims no hour",
+    )?;
+    for event in batch["events"].as_array().ok_or("no events")? {
+        if event["periodStart"] == iso_hour(hour_of(since)) {
+            let reason = event["reason"].as_str().unwrap_or_default();
+            if !reason.contains(&since_iso) {
+                return Err(format!(
+                    "a fact of the first hour does not name {since_iso}: {event}"
+                ));
+            }
+        }
+    }
+    assert_equal(
+        usage["ledger_metered_since"]["outcome"].as_str(),
+        Some("recorded"),
+        "recorded",
+    )?;
+    assert_equal(
+        usage["ledger_metered_since"]["stored"].as_str(),
+        Some(since_iso.as_str()),
+        "recorded value",
+    )?;
+    assert_equal(
+        usage["ledger_watermark"]["outcome"].is_null(),
+        true,
+        "no watermark sent yet",
+    )?;
+
+    // Second batch: the same value again, and the first claimed hour.
+    let (_, usage) = drain_an_hour(&account, first + HOUR_MS)?;
+    assert_equal(
+        usage["ledger_metered_since"]["outcome"].as_str(),
+        Some("unchanged"),
+        "unchanged",
+    )?;
+    assert_equal(
+        usage["ledger_watermark"]["outcome"].as_str(),
+        Some("applied"),
+        "watermark applied",
+    )?;
+    assert_equal(
+        usage["ledger_watermark"]["incident"].as_bool(),
+        Some(false),
+        "applied is no incident",
+    )?;
+
+    // The ledger refuses meteredSince and holds a watermark ahead of engram's.
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"meteredSince": "refused", "watermark": "ahead"}),
+    )?;
+    let (report, usage) = drain_an_hour(&account, first + 2 * HOUR_MS)?;
+    assert_equal(report["flagged"].as_u64(), Some(0), "no fact flagged")?;
+    assert_equal(report["retry"].as_u64(), Some(0), "no fact left to retry")?;
+    assert_equal(
+        usage["pending_facts"].as_i64(),
+        Some(0),
+        "the facts settled",
+    )?;
+    assert_equal(
+        usage["ledger_metered_since"]["outcome"].as_str(),
+        Some("refused"),
+        "refused",
+    )?;
+    assert_equal(
+        usage["ledger_metered_since"]["stored"].as_str(),
+        Some("2020-01-01T00:00:00Z"),
+        "the ledger's value is shown",
+    )?;
+    assert_equal(
+        usage["ledger_metered_since"]["incident"].as_bool(),
+        Some(true),
+        "a refusal is an incident",
+    )?;
+    assert_equal(
+        usage["ledger_watermark"]["incident"].as_bool(),
+        Some(true),
+        "a ledger ahead of engram is an incident",
+    )?;
+    assert_equal(
+        usage["metered_since_iso"].as_str(),
+        Some(since_iso.as_str()),
+        "engram keeps its own value",
+    )?;
+
+    // A ledger that predates the field, and a watermark it already passed.
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"meteredSince": "absent", "watermark": "behind"}),
+    )?;
+    let (_, usage) = drain_an_hour(&account, first + 3 * HOUR_MS)?;
+    assert_equal(
+        usage["ledger_metered_since"]["outcome"].as_str(),
+        Some("absent"),
+        "absent",
+    )?;
+    assert_equal(
+        usage["ledger_watermark"]["outcome"].as_str(),
+        Some("behind"),
+        "behind",
+    )?;
+    assert_equal(
+        usage["ledger_watermark"]["incident"].as_bool(),
+        Some(false),
+        "behind an hour engram passed is no incident",
+    )?;
+    let batches = received_batches(&account)?;
+    assert_equal(
+        batches
+            .last()
+            .and_then(|batch| batch["meteredSince"].as_str()),
+        Some(since_iso.as_str()),
+        "meteredSince is sent until and after it is acknowledged",
+    )?;
+
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"watermark": "absent"}),
+    )?;
+    let (_, usage) = drain_an_hour(&account, first + 4 * HOUR_MS)?;
+    assert_equal(
+        usage["ledger_watermark"]["outcome"].as_str(),
+        Some("absent"),
+        "watermark acknowledgement absent",
     )
 }
 
