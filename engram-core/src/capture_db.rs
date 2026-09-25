@@ -359,19 +359,13 @@ impl PageMap {
     }
 }
 
-// Raw PageMap envelopes add a 16-byte prefix and a 16-byte AEAD tag;
-// the wire cap excludes neither the header nor the bucket padding. At this
-// budget the ciphertext ends exactly at the largest permitted bucket.
-pub(crate) fn page_map_plaintext_budget() -> usize {
-    (crate::envelope::wire_cap(ObjectType::PageMap) - crate::fmt::OBJECT_HEADER_LEN as u64 - 32)
-        as usize
-}
-
 // The production-Worker sweep stored a 1.25 MiB ciphertext object while 6,
 // 12, and 16 MiB objects lost the connection. Emit PageMaps in the largest
 // demonstrated-safe class, retaining 4.75 MiB (79%) below the first failure.
-// The 32 bytes are the raw envelope's plaintext prefix and AEAD tag.
-const PAGE_MAP_CHUNK_PLAINTEXT_BUDGET: usize = 5 * 1024 * 1024 / 4 - 32;
+// The 32 bytes are the raw envelope's plaintext prefix and AEAD tag. Every
+// map object the writer seals is planned within this budget, so sealing
+// refuses anything larger as a writer defect.
+pub(crate) const PAGE_MAP_CHUNK_PLAINTEXT_BUDGET: usize = 5 * 1024 * 1024 / 4 - 32;
 // The emitter stays below the seal ceiling: a 1,310,763-byte upload succeeded
 // in production, while a 6,291,499-byte upload lost the connection.
 const _: () = assert!(
@@ -2879,6 +2873,27 @@ mod tests {
     }
 
     #[test]
+    fn sealing_a_page_map_object_above_the_emission_budget_is_refused() {
+        let tmp = tempdir("seal-budget");
+        fs::create_dir_all(tmp.join("stage")).unwrap();
+        let st = staging(&[0x65; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let at_budget = vec![0u8; PAGE_MAP_CHUNK_PLAINTEXT_BUDGET];
+        st.seal_pagemap(&at_budget, &mut ids)
+            .expect("an object exactly at the emission budget seals");
+        let over = vec![0u8; PAGE_MAP_CHUNK_PLAINTEXT_BUDGET + 1];
+        assert!(
+            matches!(
+                st.seal_pagemap(&over, &mut ids),
+                Err(crate::staging::StageError::PageMap(
+                    PageMapError::InternalSizeBound(_)
+                ))
+            ),
+            "one byte over the emission budget must be refused by name"
+        );
+    }
+
+    #[test]
     fn chunked_map_closure_refuses_before_staging() {
         let tmp = tempdir("chunked-planning");
         let db = tmp.join("live.db");
@@ -2888,7 +2903,7 @@ mod tests {
             .unwrap();
         // The fixed-width rows alone exceed this fixture's single-map capacity,
         // so this assertion does not depend on the projected map count.
-        assert!(pages * PAGE_MAP_ROW_BYTES as u64 > page_map_plaintext_budget() as u64);
+        assert!(pages * PAGE_MAP_ROW_BYTES as u64 > PAGE_MAP_CHUNK_PLAINTEXT_BUDGET as u64);
         let st = staging(&[0x64; 32], &tmp.join("stage"));
         let limit = pages.div_ceil(slab_pages_for(512) as u64) + 1;
         PAGE_MAP_TEST_CLOSURE_LIMIT.with(|l| l.set(limit));

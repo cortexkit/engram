@@ -587,7 +587,7 @@ impl Staging<'_> {
         plaintext: &[u8],
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<crate::commit::ObjRef, StageError> {
-        if plaintext.len() > crate::capture_db::page_map_plaintext_budget() {
+        if plaintext.len() > crate::capture_db::PAGE_MAP_CHUNK_PLAINTEXT_BUDGET {
             return Err(StageError::PageMap(
                 crate::capture_db::PageMapError::InternalSizeBound(
                     "writer exceeded planned plaintext budget".into(),
