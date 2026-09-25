@@ -1,0 +1,7 @@
+# Stand-in for the account service's usage ingest, run by the real-Worker
+# harness beside engram-worker in one `wrangler dev` process. It takes the
+# production service name so engram-worker's USAGE_INGEST binding resolves to
+# it unchanged. See index.mjs.
+name = "cortexkit-account"
+main = "index.mjs"
+compatibility_date = "2026-07-01"

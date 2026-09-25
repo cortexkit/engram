@@ -27,11 +27,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     });
     Some(
         match execute_purge_slice(account_do, &prefix, cursor.as_deref()).await {
-            Ok(progress) => Response::from_json(&serde_json::json!({
-                "objects_deleted": progress.objects_deleted,
-                "complete": progress.complete,
-                "cursor": progress.cursor,
-            })),
+            Ok(progress) => {
+                // A completed purge has already deleted this object's storage,
+                // usage buffer included, so its final slice goes unrecorded.
+                rows.counting()
+                    .counters()
+                    .add_usage(rows_sql::metering::MeterDelta {
+                        r2_class_a_ops: progress.r2_lists,
+                        ..Default::default()
+                    });
+                Response::from_json(&serde_json::json!({
+                    "objects_deleted": progress.objects_deleted,
+                    "complete": progress.complete,
+                    "cursor": progress.cursor,
+                }))
+            }
             Err(error) => Err(error),
         },
     )

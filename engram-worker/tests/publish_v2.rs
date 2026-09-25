@@ -1235,7 +1235,9 @@ fn publish_reserve_and_claim_guards_are_pinned() {
             Effect::InsertObject(exact.clone()),
         ])
         .unwrap();
-    let PublishReply::Claimed { classifications } = process_publish(
+    let PublishReply::Claimed {
+        classifications, ..
+    } = process_publish(
         &mut reuse,
         PublishRequest::ClaimBatch {
             batch_seq: 0,
@@ -1244,7 +1246,8 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         },
         10,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected claim classification")
     };
     assert!(!classifications[0].upload);
@@ -2464,7 +2467,7 @@ fn publication_visibility_waits_for_commit_and_ignores_materialization() {
         .unwrap();
         assert_eq!(rows.object(&claim.object_id).unwrap(), Some(before));
         assert!(
-            matches!(process_publish(rows, PublishRequest::ClaimBatch { batch_seq: 0, pub_id: other, claims: vec![claim] }, 4), Ok(PublishReply::Claimed { classifications }) if !classifications[0].upload)
+            matches!(process_publish(rows, PublishRequest::ClaimBatch { batch_seq: 0, pub_id: other, claims: vec![claim] }, 4), Ok(PublishReply::Claimed { classifications, .. }) if !classifications[0].upload)
         );
     }
     exercise(&mut MemRows::new());

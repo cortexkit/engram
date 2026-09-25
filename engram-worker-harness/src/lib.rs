@@ -1009,6 +1009,14 @@ impl WorkerHarness {
             .arg(&self.persist_dir)
             .arg("--config")
             .arg(config)
+            // A second worker in the same process: the stand-in for the
+            // account service's usage ingest, which the engram Worker's
+            // USAGE_INGEST service binding resolves to by service name.
+            .arg("--config")
+            .arg(
+                self.manifest_dir
+                    .join("tests/usage-ingest-stub/wrangler.toml"),
+            )
             .arg("--var")
             .arg(format!("ACCOUNT_JWKS_URL:{jwks_url}"))
             .arg("--var")

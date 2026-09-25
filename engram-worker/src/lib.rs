@@ -36,12 +36,12 @@ use crate::metering::MeterDelta;
 
 mod account_do;
 mod auth;
-pub mod metering;
 mod objects;
 mod session_do;
 mod session_sql_state;
 mod wrapper_routes;
 
+pub use account_do::rows_sql::metering;
 pub use account_do::EngramAccountDo;
 pub use session_do::EngramSessionDo;
 
@@ -610,7 +610,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Post,
             ["a", account_id, route @ ("lifecycle" | "roster" | "recovery" | "publish" | "restore" | "session"
-            | "sync" | "reclamation" | "test-retain-row")],
+            | "sync" | "reclamation" | "test-retain-row" | "test-usage")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -782,11 +782,12 @@ pub(crate) fn account_route_credential_denial(
     }
 }
 
-/// Route a request to the account's DO instance. The JWT gate runs
-/// HERE (Worker edge) so the DO only ever sees authenticated traffic;
-/// the DO then runs the §2A signed-request verification that actually
-/// authorizes mutations (the JWT is transport-level identity, never
-/// mutation authority).
+/// Post usage the edge incurred without the account Durable Object (an
+/// object or wrapper GET, a wrapper PUT) to that object's buffer.
+///
+/// Callers must treat an error as fail-open: log it and serve the user's
+/// response anyway. A lost post undercounts one request; failing the request
+/// over it would make metering an availability dependency of every read.
 pub(crate) async fn record_edge_meter(
     env: &Env,
     account_id: &str,
@@ -825,6 +826,11 @@ fn account_do_url(
     }
 }
 
+/// Route a request to the account's DO instance. The JWT gate runs
+/// HERE (Worker edge) so the DO only ever sees authenticated traffic;
+/// the DO then runs the §2A signed-request verification that actually
+/// authorizes mutations (the JWT is transport-level identity, never
+/// mutation authority).
 async fn forward_to_account_do(
     mut req: Request,
     env: &Env,

@@ -129,7 +129,9 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
                 batch_seq,
                 claims,
             }),
-            rows_sql::PublishReply::Claimed { classifications },
+            rows_sql::PublishReply::Claimed {
+                classifications, ..
+            },
         ) => {
             let reservation = rows
                 .reservation(pub_id)
@@ -202,6 +204,36 @@ fn named(route: &str, response: Result<Response>) -> Result<Response> {
     }
 }
 
+/// The edge's meter post for work it does without the Durable Object (object
+/// and wrapper GETs, wrapper PUTs). The quantities join this request's usage
+/// and are recorded by the one flush at the end of the request
+/// (`EngramAccountDo::fetch_inner`), which answers 500 instead of this 200 if
+/// recording fails. The edge treats any failure as fail-open: it logs and
+/// serves the user's response regardless.
+async fn record_edge_meter<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Result<Response> {
+    if account_do.test_refuse_meter.get() {
+        return Response::error("meter refused for the test", 503);
+    }
+    let Ok(delta) = req.json::<rows_sql::metering::MeterDelta>().await else {
+        return Response::error("malformed meter delta", 400);
+    };
+    // The post itself is a Durable Object request; the flush counts it. Only
+    // edge work is taken from the body.
+    rows.counting()
+        .counters()
+        .add_usage(rows_sql::metering::MeterDelta {
+            do_requests: 0,
+            do_sql_rows_read: 0,
+            do_sql_rows_written: 0,
+            ..delta
+        });
+    Response::from_json(&serde_json::json!({"status": "metered"}))
+}
+
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
@@ -213,6 +245,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             format!("v2 row storage unavailable: {error}"),
             500,
         ));
+    }
+    if req.method() == Method::Post && path.ends_with("/meter") {
+        return Some(record_edge_meter(req, rows, account_do).await);
     }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
         return Some(named("auth", response));
@@ -323,7 +358,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
                     return Some(Response::error("upload_unverified", 409));
                 };
-                match crate::objects::publication_head_matches(
+                let matched = crate::objects::publication_head_matches(
                     &account_do.env,
                     account,
                     object_id,
@@ -331,8 +366,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     binding.wire_len,
                     &binding.wire_b3,
                 )
-                .await
-                {
+                .await;
+                // One R2 HEAD (class B) whatever it found.
+                rows.counting()
+                    .counters()
+                    .add_usage(rows_sql::metering::MeterDelta {
+                        r2_class_b_ops: 1,
+                        ..Default::default()
+                    });
+                match matched {
                     Ok(true) => {}
                     Ok(false) => return Some(Response::error("upload_unverified", 409)),
                     Err(error) => return Some(Err(error)),
@@ -381,7 +423,18 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         "control_head_mismatch".into(),
                     ));
                 }
-                rows_sql::process_publish(publish_rows, request, now)
+                let reply = rows_sql::process_publish(publish_rows, request, now)?;
+                if let rows_sql::PublishReply::Claimed { uploads, .. } = &reply {
+                    // Buffered in the claim's own transaction: a batch that
+                    // commits is counted exactly once, and a replay of it
+                    // creates no new upload claims.
+                    rows_sql::usage_rows::record_counts(
+                        publish_rows,
+                        rows_sql::metering::MeterDelta::for_uploads(*uploads),
+                        now,
+                    )?;
+                }
+                Ok(reply)
             })
             .await;
         return Some(match result {
@@ -453,6 +506,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(tasks) => tasks,
         Err(error) => return Some(Response::error(error.to_string(), 500)),
     };
+    let usage = match rows_sql::usage_rows::usage_summary(rows) {
+        Ok(usage) => usage,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
     let control_head = rows
         .control_head()
         .map(|head| hex(&head))
@@ -482,6 +539,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "object_states": state_counts["object_states"],
         "refunded_uploads": state_counts["refunded_uploads"],
         "reclamation_tasks": reclamation_tasks,
+        // The usage buffer: facts waiting for the ledger, facts it refused
+        // (flagged, kept for inspection), and the hour before which the
+        // ledger holds every fact.
+        "usage": usage,
         "migration_pending_count": state_counts["migration_pending_count"],
     });
     Some(Response::from_json(&payload))

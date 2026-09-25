@@ -1,0 +1,2 @@
+# wrangler dev writes its bundles here while the harness runs this worker.
+.wrangler/

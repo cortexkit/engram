@@ -39,6 +39,16 @@ new_sqlite_classes = ["EngramSessionDo"]
 binding = "ENGRAM_OBJECTS"
 bucket_name = "engram-objects"
 
+# The account service's usage ledger (METERING.md). The entrypoint stamps
+# every batch arriving through this binding as the `engram` service, so this
+# binding is the only way engram facts reach the ledger. The real-Worker
+# harness runs a stand-in worker under the same service name
+# (tests/usage-ingest-stub).
+[[services]]
+binding = "USAGE_INGEST"
+service = "cortexkit-account"
+entrypoint = "EngramUsageIngest"
+
 [vars]
 # Production posture (cutover 2026-07-19): live CKCRED JWKS + genesis
 # attestation enforcement.
