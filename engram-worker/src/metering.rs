@@ -603,6 +603,21 @@ mod tests {
 
     const MINUTE_MS: i64 = 60 * 1000;
 
+    /// meterVersion must name the commit this binary was built from. The
+    /// expected value is read from git at test time, a different author from
+    /// the build script, so a build script that caches an old commit fails here
+    /// as soon as HEAD has moved since the last build.
+    #[test]
+    fn meter_version_names_the_commit_being_built() {
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git is available to the test");
+        assert!(head.status.success(), "git rev-parse HEAD failed");
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
+        assert_eq!(METER_VERSION, format!("engram-worker@{head}"));
+    }
+
     #[test]
     fn fact_id_is_deterministic_and_uses_the_hour() {
         let account = account_ulid([0; 16]);
