@@ -249,6 +249,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
     }
+    if req.method() == Method::Post && path.ends_with("/session-settle") {
+        return Some(named(
+            "session-settle",
+            session_routes::settle(req, rows, account_do).await,
+        ));
+    }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
         return Some(named("auth", response));
     }

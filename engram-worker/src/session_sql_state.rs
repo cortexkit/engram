@@ -36,6 +36,34 @@ pub struct SessionOutboxRow {
     pub payload: Vec<u8>,
 }
 
+/// Which account and session this object serves. A Durable Object cannot
+/// read back the name it was addressed by, and the alarm that delivers the
+/// outbox has no request to learn it from, so the first request that writes
+/// an outbox row records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIdentity {
+    /// The account id exactly as the request path spelled it: the account
+    /// Durable Object is addressed by that string, so the alarm must use
+    /// the same one to reach the same object.
+    pub account: String,
+    pub session_ref: [u8; 16],
+}
+
+/// Why an outbox entry will never settle, kept beside the entry so the lease
+/// readers can show it and the alarm stops delivering it. `object_id` is
+/// absent when the entry itself was unusable rather than one of its claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRefusal {
+    pub object_id: Option<[u8; 16]>,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOutboxRefusalRow {
+    pub seq: u64,
+    pub refusals: Vec<OutboxRefusal>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
     SetLease(Option<SessionLeaseRow>),
@@ -43,6 +71,12 @@ pub enum SessionEffect {
     SetRoots(SessionRootsRow),
     SetOutbox(SessionOutboxRow),
     RemoveOutbox(u64),
+    SetIdentity(SessionIdentity),
+    /// Mark an outbox entry as terminally refused; the entry is kept.
+    SetOutboxRefusal(SessionOutboxRefusalRow),
+    /// Consecutive transient delivery failures, which set the retry delay.
+    /// Zero clears the count.
+    SetDeliveryFailures(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +107,19 @@ pub trait SessionRows {
         device: &[u8; 16],
     ) -> std::result::Result<Option<SessionRootsRow>, SessionRowsError>;
     fn outbox(&self, seq: u64) -> std::result::Result<Option<SessionOutboxRow>, SessionRowsError>;
+    /// The oldest outbox entries not yet refused, at most `limit` of them:
+    /// the entries the alarm still has to deliver.
+    fn pending_outbox(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<SessionOutboxRow>, SessionRowsError>;
+    /// The oldest terminally refused outbox entries, at most `limit`.
+    fn outbox_refusals(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<SessionOutboxRefusalRow>, SessionRowsError>;
+    fn identity(&self) -> std::result::Result<Option<SessionIdentity>, SessionRowsError>;
+    fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError>;
     /// Number of devices that have a stored root set. Bounded by
     /// `SESSION_ATTEST_DEVICE_CAP`, which `SessionRootsAttest` enforces.
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError>;
@@ -86,6 +133,9 @@ pub struct MemSessionRows {
     pub token_head: Option<SessionTokenHeadRow>,
     pub roots: std::collections::BTreeMap<[u8; 16], SessionRootsRow>,
     pub outbox: std::collections::BTreeMap<u64, SessionOutboxRow>,
+    pub outbox_refusals: std::collections::BTreeMap<u64, SessionOutboxRefusalRow>,
+    pub identity: Option<SessionIdentity>,
+    pub delivery_failures: u32,
 }
 
 impl SessionRows for MemSessionRows {
@@ -108,6 +158,34 @@ impl SessionRows for MemSessionRows {
         Ok(self.outbox.get(&seq).cloned())
     }
 
+    fn pending_outbox(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<SessionOutboxRow>, SessionRowsError> {
+        Ok(self
+            .outbox
+            .values()
+            .filter(|row| !self.outbox_refusals.contains_key(&row.seq))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn outbox_refusals(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<SessionOutboxRefusalRow>, SessionRowsError> {
+        Ok(self.outbox_refusals.values().take(limit).cloned().collect())
+    }
+
+    fn identity(&self) -> std::result::Result<Option<SessionIdentity>, SessionRowsError> {
+        Ok(self.identity.clone())
+    }
+
+    fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
+        Ok(self.delivery_failures)
+    }
+
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError> {
         Ok(self.roots.len())
     }
@@ -125,7 +203,13 @@ impl SessionRows for MemSessionRows {
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.outbox.remove(seq);
+                    self.outbox_refusals.remove(seq);
                 }
+                SessionEffect::SetIdentity(identity) => self.identity = Some(identity.clone()),
+                SessionEffect::SetOutboxRefusal(row) => {
+                    self.outbox_refusals.insert(row.seq, row.clone());
+                }
+                SessionEffect::SetDeliveryFailures(count) => self.delivery_failures = *count,
             }
         }
         Ok(())
@@ -170,6 +254,10 @@ pub enum SessionRequest {
     OutboxAck {
         seq: u64,
     },
+    /// Read the lease status together with the settlement outbox's oldest
+    /// undelivered entries. A plain lease read does not include them, so its
+    /// cost stays independent of the outbox.
+    OutboxRead,
 }
 
 pub fn process_session_request(
@@ -209,7 +297,7 @@ pub fn process_session_request(
                 expires_at,
             }))])
         }
-        SessionRequest::LeaseRead { .. } => Ok(Vec::new()),
+        SessionRequest::LeaseRead { .. } | SessionRequest::OutboxRead => Ok(Vec::new()),
         SessionRequest::LeaseRenew {
             holder,
             term,
@@ -307,10 +395,182 @@ pub fn process_session_request(
     }
 }
 
+/// How many refused outbox entries a lease read shows, and how many pending
+/// entries an outbox read shows. Both are the oldest first.
+pub const OUTBOX_STATUS_ROWS: usize = 16;
+
+/// One outbox entry as the account object receives it for settlement: the
+/// token CAS's protected union, which is every tail, archive and folded
+/// commit the token references, plus the lease holder whose root set the
+/// settled tails join. The account object decides each id on its own row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettleDelivery {
+    pub session_ref: [u8; 16],
+    pub seq: u64,
+    pub holder: [u8; 16],
+    pub object_ids: Vec<[u8; 16]>,
+}
+
+/// What one delivery attempt came back with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// The account object committed its decision for every id.
+    Settled(engram_core::cloud::rows::SessionSettleReport),
+    /// Nothing was decided (unreachable account object, R2 error, a full
+    /// root set, ...). The entry is delivered again later.
+    Transient(String),
+}
+
+/// Outbox entries delivered per alarm run. Each is one account request with
+/// up to one R2 head per protected id, so a page stays well inside one
+/// invocation's subrequest budget.
+pub const OUTBOX_DELIVERY_PAGE: usize = 4;
+const DELIVERY_RETRY_BASE_MS: u64 = 1_000;
+const DELIVERY_RETRY_MAX_MS: u64 = 5 * 60 * 1_000;
+
+/// The delay before retrying after `failures` consecutive transient
+/// failures: doubling from one second, capped at five minutes.
+pub fn delivery_retry_delay(failures: u32) -> u64 {
+    DELIVERY_RETRY_BASE_MS
+        .saturating_mul(1u64 << failures.saturating_sub(1).min(20))
+        .min(DELIVERY_RETRY_MAX_MS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedEntry {
+    Deliver(SettleDelivery),
+    /// An entry that can never be delivered, refused without asking the
+    /// account object.
+    Refuse {
+        seq: u64,
+        refusal: OutboxRefusal,
+    },
+}
+
+/// The page of outbox entries one alarm run delivers, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxPlan {
+    pub entries: Vec<PreparedEntry>,
+    pub failures: u32,
+}
+
+pub fn outbox_plan(
+    rows: &impl SessionRows,
+    identity: &SessionIdentity,
+) -> std::result::Result<OutboxPlan, SessionRowsError> {
+    use engram_core::cloud::session_gateway::TokenCasRequest;
+    let entries = rows
+        .pending_outbox(OUTBOX_DELIVERY_PAGE)?
+        .into_iter()
+        .map(|row| {
+            let refuse = |code: &str| PreparedEntry::Refuse {
+                seq: row.seq,
+                refusal: OutboxRefusal {
+                    object_id: None,
+                    code: code.into(),
+                },
+            };
+            // The payload is stored as the writer sent it; this is the first
+            // time anything decodes it.
+            let Ok(request) = TokenCasRequest::decode_with_optional_ack(&row.payload) else {
+                return refuse("outbox_payload_malformed");
+            };
+            let header = &request.ancestry_header.body;
+            if header.session_ref != identity.session_ref {
+                return refuse("outbox_session_mismatch");
+            }
+            PreparedEntry::Deliver(SettleDelivery {
+                session_ref: identity.session_ref,
+                seq: row.seq,
+                holder: header.holder,
+                object_ids: request.protected_union,
+            })
+        })
+        .collect();
+    Ok(OutboxPlan {
+        entries,
+        failures: rows.delivery_failures()?,
+    })
+}
+
+/// What the alarm does after a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmNext {
+    /// Every entry of the page was decided; deliver the next page, if any.
+    PageDone,
+    /// A delivery failed transiently; try again after this many ms.
+    RetryAfter(u64),
+}
+
+/// Deliver a page of outbox entries in order. The outbox row is removed
+/// (acknowledged) only after the account object answered with its committed
+/// decision, and in a transaction of this object's own; until then the row
+/// stays and is delivered again, which the account side answers as a no-op
+/// for whatever it already settled. A terminal refusal is recorded beside
+/// the row, which takes it out of the pending set. A transient failure stops
+/// the page and asks for a retry with backoff, so a failing account object
+/// is never called in a loop.
+pub async fn drain_outbox<D, A>(
+    plan: OutboxPlan,
+    mut deliver: D,
+    mut apply: A,
+) -> std::result::Result<AlarmNext, SessionRowsError>
+where
+    D: AsyncFnMut(&SettleDelivery) -> DeliveryOutcome,
+    A: AsyncFnMut(Vec<SessionEffect>) -> std::result::Result<(), SessionRowsError>,
+{
+    let mut failures = plan.failures;
+    for entry in plan.entries {
+        match entry {
+            PreparedEntry::Refuse { seq, refusal } => {
+                apply(vec![SessionEffect::SetOutboxRefusal(
+                    SessionOutboxRefusalRow {
+                        seq,
+                        refusals: vec![refusal],
+                    },
+                )])
+                .await?;
+            }
+            PreparedEntry::Deliver(delivery) => match deliver(&delivery).await {
+                DeliveryOutcome::Settled(report) => {
+                    let decided = if report.refused.is_empty() {
+                        SessionEffect::RemoveOutbox(delivery.seq)
+                    } else {
+                        SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                            seq: delivery.seq,
+                            refusals: report
+                                .refused
+                                .into_iter()
+                                .map(|refusal| OutboxRefusal {
+                                    object_id: Some(refusal.object_id),
+                                    code: refusal.code,
+                                })
+                                .collect(),
+                        })
+                    };
+                    let mut effects = vec![decided];
+                    if failures != 0 {
+                        failures = 0;
+                        effects.push(SessionEffect::SetDeliveryFailures(0));
+                    }
+                    apply(effects).await?;
+                }
+                DeliveryOutcome::Transient(_) => {
+                    failures = failures.saturating_add(1);
+                    apply(vec![SessionEffect::SetDeliveryFailures(failures)]).await?;
+                    return Ok(AlarmNext::RetryAfter(delivery_retry_delay(failures)));
+                }
+            },
+        }
+    }
+    Ok(AlarmNext::PageDone)
+}
+
 pub fn lease_status(
     rows: &impl SessionRows,
     now: u64,
     roots_device: Option<[u8; 16]>,
+    include_pending_outbox: bool,
 ) -> std::result::Result<serde_json::Value, SessionRowsError> {
     let lease = rows.lease()?;
     let token = rows.token_head()?;
@@ -319,7 +579,23 @@ pub fn lease_status(
         .transpose()?
         .flatten()
         .map(|row| row.roots);
-    Ok(serde_json::json!({
+    // Terminal settlement refusals are shown on every lease read: a refused
+    // entry is never retried, so this is where a writer or operator learns
+    // that some of the session's tails will not become Live.
+    let refused = rows
+        .outbox_refusals(OUTBOX_STATUS_ROWS)?
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "seq": row.seq,
+                "refusals": row.refusals.iter().map(|refusal| serde_json::json!({
+                    "objectId": refusal.object_id.as_ref().map(|id| hex(id)),
+                    "code": refusal.code,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut status = serde_json::json!({
         "currentAcquireId": lease.as_ref().map(|row| hex(&row.acquire_id)),
         "holder": lease.as_ref().map(|row| hex(&row.holder)),
         "term": lease.as_ref().map(|row| row.term),
@@ -330,7 +606,17 @@ pub fn lease_status(
         "currentBlobB3": token.as_ref().map(|row| hex(&row.blob_b3)),
         "currentHeaderHash": token.as_ref().map(|row| hex(&row.header_hash)),
         "attestedRoots": attested_roots,
-    }))
+        "outboxRefused": refused,
+    });
+    if include_pending_outbox {
+        status["outboxPending"] = rows
+            .pending_outbox(OUTBOX_STATUS_ROWS)?
+            .iter()
+            .map(|row| row.seq)
+            .collect::<Vec<_>>()
+            .into();
+    }
+    Ok(status)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -342,9 +628,16 @@ fn hex(bytes: &[u8]) -> String {
 //   kind `token_head`, row_key [0]            -> the token head, as JSON;
 //   kind `roots`,      row_key device (16 B)  -> that device's sorted roots,
 //                                               as concatenated 16-byte ids;
-//   kind `outbox`,     row_key seq (8 B, BE)  -> the raw outbox payload.
-// The only non-point read is the count of `roots` rows, which the device cap
-// bounds. A root row holds at most MAX_PROTECTED_UNION ids (8 KiB), so no
+//   kind `outbox`,     row_key seq (8 B, BE)  -> the raw outbox payload;
+//   kind `outbox_refused`, row_key seq         -> why that entry will never
+//                                               settle, as JSON;
+//   kind `identity`,   row_key [0]            -> account and session_ref;
+//   kind `delivery`,   row_key [0]            -> consecutive transient
+//                                               delivery failures, as JSON.
+// The non-point reads are the count of `roots` rows, which the device cap
+// bounds, and the oldest-first pages of `outbox` and `outbox_refused` rows,
+// which a LIMIT bounds. Sequence keys are big-endian, so key order is
+// sequence order. A root row holds at most MAX_PROTECTED_UNION ids (8 KiB), so no
 // single value approaches the 2 MB Durable Object value limit.
 const V2_SESSION_FACTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_facts (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
 
@@ -358,12 +651,29 @@ const KIND_LEASE: &str = "lease";
 const KIND_TOKEN_HEAD: &str = "token_head";
 const KIND_ROOTS: &str = "roots";
 const KIND_OUTBOX: &str = "outbox";
+const KIND_OUTBOX_REFUSED: &str = "outbox_refused";
+const KIND_IDENTITY: &str = "identity";
+const KIND_DELIVERY: &str = "delivery";
 const SINGLETON_KEY: [u8; 1] = [0];
 
 #[derive(Debug, Deserialize)]
 struct V2SessionValue {
     #[serde(with = "serde_bytes")]
     value: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2SessionKeyedValue {
+    #[serde(with = "serde_bytes")]
+    row_key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    value: Vec<u8>,
+}
+
+fn seq_from_key(key: &[u8]) -> std::result::Result<u64, SessionRowsError> {
+    <[u8; 8]>::try_from(key)
+        .map(u64::from_be_bytes)
+        .map_err(|_| SessionRowsError::Storage("session outbox key is not 8 bytes".into()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -485,6 +795,63 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
             .map(|payload| SessionOutboxRow { seq, payload }))
     }
 
+    fn pending_outbox(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<SessionOutboxRow>, SessionRowsError> {
+        let (rows, _) = self
+            .sql
+            .query_typed::<V2SessionKeyedValue>(
+                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
+                &[
+                    SqlParam::Text(KIND_OUTBOX.into()),
+                    SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
+                    SqlParam::Integer(i64::try_from(limit).map_err(storage_error)?),
+                ],
+            )
+            .map_err(storage_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SessionOutboxRow {
+                    seq: seq_from_key(&row.row_key)?,
+                    payload: row.value,
+                })
+            })
+            .collect()
+    }
+
+    fn outbox_refusals(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<SessionOutboxRefusalRow>, SessionRowsError> {
+        let (rows, _) = self
+            .sql
+            .query_typed::<V2SessionKeyedValue>(
+                "SELECT row_key, value FROM v2_session_facts WHERE kind=? ORDER BY row_key LIMIT ?",
+                &[
+                    SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
+                    SqlParam::Integer(i64::try_from(limit).map_err(storage_error)?),
+                ],
+            )
+            .map_err(storage_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SessionOutboxRefusalRow {
+                    seq: seq_from_key(&row.row_key)?,
+                    refusals: serde_json::from_slice(&row.value).map_err(storage_error)?,
+                })
+            })
+            .collect()
+    }
+
+    fn identity(&self) -> std::result::Result<Option<SessionIdentity>, SessionRowsError> {
+        self.read_json(KIND_IDENTITY)
+    }
+
+    fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
+        Ok(self.read_json(KIND_DELIVERY)?.unwrap_or(0))
+    }
+
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError> {
         let (rows, _) = self
             .sql
@@ -510,7 +877,20 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                     self.write_value(KIND_OUTBOX, &row.seq.to_be_bytes(), row.payload.clone())?
                 }
                 SessionEffect::RemoveOutbox(seq) => {
-                    self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?
+                    self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
+                    self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?
+                }
+                SessionEffect::SetIdentity(identity) => self.write_json(KIND_IDENTITY, identity)?,
+                SessionEffect::SetOutboxRefusal(row) => self.write_value(
+                    KIND_OUTBOX_REFUSED,
+                    &row.seq.to_be_bytes(),
+                    serde_json::to_vec(&row.refusals).map_err(storage_error)?,
+                )?,
+                SessionEffect::SetDeliveryFailures(0) => {
+                    self.delete_value(KIND_DELIVERY, &SINGLETON_KEY)?
+                }
+                SessionEffect::SetDeliveryFailures(count) => {
+                    self.write_json(KIND_DELIVERY, count)?
                 }
             }
         }
@@ -598,8 +978,10 @@ mod v2_row_tests {
 #[cfg(test)]
 mod sql_fact_row_tests {
     use super::{
-        lease_status, process_session_request, MemSessionRows, SessionEffect, SessionOutboxRow,
-        SessionRequest, SessionRows, SessionRowsError, SqlSessionRows,
+        delivery_retry_delay, drain_outbox, lease_status, outbox_plan, process_session_request,
+        AlarmNext, DeliveryOutcome, MemSessionRows, OutboxRefusal, PreparedEntry, SessionEffect,
+        SessionIdentity, SessionOutboxRefusalRow, SessionOutboxRow, SessionRequest, SessionRows,
+        SessionRowsError, SettleDelivery, SqlSessionRows, OUTBOX_DELIVERY_PAGE,
     };
     use crate::account_do::rows_sql::{SqlBackend, SqlParam};
     use engram_core::cloud::gateway::SESSION_ATTEST_DEVICE_CAP;
@@ -893,8 +1275,8 @@ mod sql_fact_row_tests {
                 }
                 for probe in 0..4u8 {
                     assert_eq!(
-                        lease_status(&sql, now, Some([probe; 16])),
-                        lease_status(&mem, now, Some([probe; 16])),
+                        lease_status(&sql, now, Some([probe; 16]), true),
+                        lease_status(&mem, now, Some([probe; 16]), true),
                         "seed {seed} step {index}: status for device {probe}"
                     );
                 }
@@ -1063,7 +1445,7 @@ mod sql_fact_row_tests {
             )
             .unwrap();
             assert!(effects.is_empty());
-            let status = lease_status(rows, 2, Some(device(0))).unwrap();
+            let status = lease_status(rows, 2, Some(device(0)), false).unwrap();
             let after = backend.work();
             (status, after.0 - before.0, after.1 - before.1)
         };
@@ -1083,5 +1465,291 @@ mod sql_fact_row_tests {
         assert_eq!(status_with_outbox, status_without_outbox);
         assert_eq!(steps_with_outbox, steps_without_outbox);
         assert_eq!(bytes_with_outbox, bytes_without_outbox);
+    }
+
+    /// A token CAS body as the writer stores it in the outbox: the encoded
+    /// request plus its acknowledgement trailer.
+    fn token_payload(session_ref: [u8; 16], holder: [u8; 16], union: Vec<[u8; 16]>) -> Vec<u8> {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
+        use engram_core::cloud::token::{
+            AncestryHeader, TokenBlob, TokenBody, TokenHints, TOKEN_FMT,
+        };
+        use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref,
+            term: 1,
+            account_generation: 1,
+            holder,
+            token_seq: 1,
+            predecessor_token_hash: [0; 32],
+            control_head: [4; 32],
+            lineage_id: [5; 16],
+            last_seq: 10,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [6; 16],
+                end_offset: 10,
+                end_hash: [7; 32],
+            },
+        };
+        let signed = body.sign(&key).unwrap();
+        let object_id = [9; 16];
+        let context = ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 1,
+            object_type: ObjectType::Token,
+            object_id,
+            encoding: Encoding::Raw,
+        };
+        let blob = TokenBlob::seal(object_id, &[0; 32], &context, &[8; 24], &signed).unwrap();
+        let header =
+            AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &key).unwrap();
+        TokenCasRequest {
+            expected_term: 1,
+            expected_blob_b3: [0; 32],
+            new_blob: blob,
+            ancestry_header: header,
+            fold_marker: None,
+            protected_union: union,
+        }
+        .encode_with_ack(3)
+        .unwrap()
+    }
+
+    const SESSION: [u8; 16] = [0x5E; 16];
+    const HOLDER: [u8; 16] = [0x40; 16];
+    const TAIL: [u8; 16] = [0x7A; 16];
+
+    fn identity() -> SessionIdentity {
+        SessionIdentity {
+            account: "81".repeat(16),
+            session_ref: SESSION,
+        }
+    }
+
+    fn with_outbox<R: SessionRows>(mut rows: R, seqs: &[u64]) -> R {
+        let mut effects = vec![SessionEffect::SetIdentity(identity())];
+        for seq in seqs {
+            effects.push(SessionEffect::SetOutbox(SessionOutboxRow {
+                seq: *seq,
+                payload: token_payload(SESSION, HOLDER, vec![TAIL]),
+            }));
+        }
+        rows.apply(&effects).unwrap();
+        rows
+    }
+
+    /// Run one alarm page against `rows`, answering every delivery with
+    /// `answer`. The delivery callback also checks the rule the whole outbox
+    /// rests on: while the account object is being asked, the entry is still
+    /// stored, so a failure there loses nothing.
+    fn run_page<R: SessionRows>(
+        rows: &std::cell::RefCell<R>,
+        answer: impl Fn(&SettleDelivery) -> DeliveryOutcome,
+    ) -> AlarmNext {
+        let identity = rows.borrow().identity().unwrap().unwrap();
+        let plan = outbox_plan(&*rows.borrow(), &identity).unwrap();
+        futures_executor::block_on(drain_outbox(
+            plan,
+            async |delivery: &SettleDelivery| {
+                assert!(
+                    rows.borrow().outbox(delivery.seq).unwrap().is_some(),
+                    "outbox entry {} was acknowledged before the account decided",
+                    delivery.seq
+                );
+                answer(delivery)
+            },
+            async |effects: Vec<SessionEffect>| rows.borrow_mut().apply(&effects),
+        ))
+        .unwrap()
+    }
+
+    fn settled() -> DeliveryOutcome {
+        DeliveryOutcome::Settled(engram_core::cloud::rows::SessionSettleReport {
+            settled: vec![TAIL],
+            ..Default::default()
+        })
+    }
+
+    fn a_transient_failure_keeps_the_entry_and_backs_off(rows: impl SessionRows) {
+        let rows = std::cell::RefCell::new(with_outbox(rows, &[0, 1]));
+        let transient = |_: &SettleDelivery| DeliveryOutcome::Transient("503".into());
+        assert_eq!(run_page(&rows, transient), AlarmNext::RetryAfter(1_000));
+        assert_eq!(run_page(&rows, transient), AlarmNext::RetryAfter(2_000));
+        assert_eq!(rows.borrow().delivery_failures(), Ok(2));
+        assert!(rows.borrow().outbox(0).unwrap().is_some());
+        assert_eq!(rows.borrow().pending_outbox(8).unwrap().len(), 2);
+
+        let delivered = std::cell::RefCell::new(Vec::new());
+        let next = run_page(&rows, |delivery| {
+            delivered.borrow_mut().push(delivery.clone());
+            settled()
+        });
+        assert_eq!(next, AlarmNext::PageDone);
+        let delivered = delivered.into_inner();
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|delivery| delivery.seq)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "oldest first"
+        );
+        assert_eq!(delivered[0].holder, HOLDER);
+        assert_eq!(delivered[0].object_ids, vec![TAIL]);
+        assert_eq!(delivered[0].session_ref, SESSION);
+        let rows = rows.into_inner();
+        assert!(rows.pending_outbox(8).unwrap().is_empty());
+        assert_eq!(rows.outbox(0), Ok(None));
+        assert_eq!(rows.delivery_failures(), Ok(0));
+    }
+
+    #[test]
+    fn a_transient_delivery_failure_keeps_the_outbox_entry_and_backs_off() {
+        a_transient_failure_keeps_the_entry_and_backs_off(MemSessionRows::default());
+        a_transient_failure_keeps_the_entry_and_backs_off(sql_rows().1);
+    }
+
+    fn a_refusal_is_recorded_and_not_delivered_again(rows: impl SessionRows) {
+        let rows = std::cell::RefCell::new(with_outbox(rows, &[0, 1]));
+        rows.borrow_mut()
+            .apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                seq: 2,
+                payload: vec![0xFF; 12],
+            })])
+            .unwrap();
+        let next = run_page(&rows, |delivery| {
+            if delivery.seq == 0 {
+                DeliveryOutcome::Settled(engram_core::cloud::rows::SessionSettleReport {
+                    refused: vec![engram_core::cloud::rows::SessionSettleRefusal {
+                        object_id: TAIL,
+                        code: "claim_expired".into(),
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                settled()
+            }
+        });
+        assert_eq!(next, AlarmNext::PageDone);
+        let rows = rows.into_inner();
+        assert!(
+            rows.pending_outbox(8).unwrap().is_empty(),
+            "nothing left to spin on"
+        );
+        assert!(rows.outbox(0).unwrap().is_some(), "a refused entry is kept");
+        assert_eq!(rows.outbox(1), Ok(None));
+        assert_eq!(
+            rows.outbox_refusals(8).unwrap(),
+            vec![
+                SessionOutboxRefusalRow {
+                    seq: 0,
+                    refusals: vec![OutboxRefusal {
+                        object_id: Some(TAIL),
+                        code: "claim_expired".into(),
+                    }],
+                },
+                SessionOutboxRefusalRow {
+                    seq: 2,
+                    refusals: vec![OutboxRefusal {
+                        object_id: None,
+                        code: "outbox_payload_malformed".into(),
+                    }],
+                },
+            ]
+        );
+        let status = lease_status(&rows, 1, None, true).unwrap();
+        assert_eq!(status["outboxRefused"][0]["seq"], 0);
+        assert_eq!(
+            status["outboxRefused"][0]["refusals"][0]["code"],
+            "claim_expired"
+        );
+        assert_eq!(
+            status["outboxRefused"][1]["refusals"][0]["objectId"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["outboxPending"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_refused_entry_is_recorded_shown_and_not_delivered_again() {
+        a_refusal_is_recorded_and_not_delivered_again(MemSessionRows::default());
+        a_refusal_is_recorded_and_not_delivered_again(sql_rows().1);
+    }
+
+    #[test]
+    fn an_entry_for_another_session_is_refused_without_asking_the_account() {
+        let mut rows = with_outbox(MemSessionRows::default(), &[]);
+        rows.apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+            seq: 4,
+            payload: token_payload([0x11; 16], HOLDER, vec![TAIL]),
+        })])
+        .unwrap();
+        let plan = outbox_plan(&rows, &identity()).unwrap();
+        assert_eq!(
+            plan.entries,
+            vec![PreparedEntry::Refuse {
+                seq: 4,
+                refusal: OutboxRefusal {
+                    object_id: None,
+                    code: "outbox_session_mismatch".into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn the_retry_delay_doubles_from_one_second_and_stops_at_five_minutes() {
+        assert_eq!(
+            (1..=10).map(delivery_retry_delay).collect::<Vec<_>>(),
+            vec![1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000]
+        );
+        assert_eq!(delivery_retry_delay(u32::MAX), 300_000);
+    }
+
+    #[test]
+    fn a_page_is_bounded_and_pending_reads_follow_the_oracle() {
+        let seqs: Vec<u64> = (0..10).collect();
+        let mem = with_outbox(MemSessionRows::default(), &seqs);
+        let sql = with_outbox(sql_rows().1, &seqs);
+        let refuse = SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+            seq: 1,
+            refusals: vec![OutboxRefusal {
+                object_id: None,
+                code: "x".into(),
+            }],
+        });
+        let (mut mem, mut sql) = (mem, sql);
+        mem.apply(std::slice::from_ref(&refuse)).unwrap();
+        sql.apply(std::slice::from_ref(&refuse)).unwrap();
+        assert_eq!(
+            sql.pending_outbox(OUTBOX_DELIVERY_PAGE),
+            mem.pending_outbox(OUTBOX_DELIVERY_PAGE)
+        );
+        assert_eq!(
+            mem.pending_outbox(OUTBOX_DELIVERY_PAGE)
+                .unwrap()
+                .iter()
+                .map(|row| row.seq)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 3, 4]
+        );
+        assert_eq!(sql.outbox_refusals(8), mem.outbox_refusals(8));
+        assert_eq!(sql.identity(), mem.identity());
+        assert_eq!(
+            outbox_plan(&sql, &identity()).unwrap().entries.len(),
+            OUTBOX_DELIVERY_PAGE
+        );
+        // Removing a refused entry removes its refusal with it.
+        for rows in [&mut mem as &mut dyn SessionRows, &mut sql] {
+            rows.apply(&[SessionEffect::RemoveOutbox(1)]).unwrap();
+            assert_eq!(rows.outbox_refusals(8), Ok(Vec::new()));
+        }
     }
 }
