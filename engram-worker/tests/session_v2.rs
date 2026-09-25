@@ -487,3 +487,432 @@ fn an_attestation_over_the_root_cap_is_refused_before_any_root_is_looked_up() {
         "session_attest_roots_cap_exceeded"
     );
 }
+
+/// A sealed session tail as the writer uploads it.
+fn tail_wire(account: [u8; 16], object_id: [u8; 16], fill: u8) -> Vec<u8> {
+    engram_core::envelope::seal(
+        &[0x90; 32],
+        &engram_core::envelope::ObjectContext {
+            account_id: account,
+            keyset_id: [0x91; 16],
+            key_epoch: 0,
+            object_type: engram_core::envelope::ObjectType::Slab,
+            object_id,
+            encoding: engram_core::envelope::Encoding::Raw,
+        },
+        &[fill; 24],
+        &[fill; 64],
+    )
+    .unwrap()
+}
+
+/// Claim one tail through `SessionClaimBatch` and, when `upload` is set, PUT
+/// its bytes under the returned session receipt. Returns the wire length.
+fn claim_tail(
+    worker: &real_worker::WorkerClient,
+    account: [u8; 16],
+    session_ref: [u8; 16],
+    object_id: [u8; 16],
+    claim_seq: u64,
+    upload: bool,
+) -> u64 {
+    let wire = tail_wire(account, object_id, object_id[0]);
+    let wire_b3 = *blake3::hash(&wire).as_bytes();
+    let object_type = engram_core::envelope::ObjectType::Slab as u8;
+    let claimed = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation": "session_claim_batch",
+                "claim": {
+                    "object_id": object_id,
+                    "object_type": object_type,
+                    "state": "Claimed",
+                    "wire_len": wire.len(),
+                    "wire_b3": wire_b3,
+                    "upload_seq": claim_seq,
+                    "refcount": 0,
+                    "unreferenced_since": null,
+                    "session_provenance": {
+                        "session_ref": session_ref,
+                        "claim_seq": claim_seq,
+                        "first_seq": claim_seq,
+                        "last_seq": claim_seq,
+                        "account_generation": 1,
+                        "key_epoch": 0
+                    },
+                    // Ten minutes, as the module's writer claims.
+                    "claim_expiry": now_ms() + 10 * 60 * 1000,
+                }
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(claimed.status, 200, "{}", claimed.text());
+    if upload {
+        let receipt: engram_core::client_ops::ClaimReceipt =
+            serde_json::from_value(claimed.json().unwrap()["claim_receipt"].clone()).unwrap();
+        let claims = vec![engram_core::client_ops::PublishClaim {
+            object_id,
+            object_type,
+            wire_len: wire.len() as u64,
+            wire_b3,
+        }];
+        let put = worker
+            .put_object_with_domain(
+                &hex16(object_id),
+                &wire,
+                Some((&receipt, &claims)),
+                Some("session"),
+            )
+            .unwrap();
+        assert_eq!(put.status, 200, "{}", put.text());
+    }
+    wire.len() as u64
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// The outbox payload the writer stores with a token CAS: the encoded
+/// `TokenCasRequest` and its acknowledgement trailer, protecting `union`.
+fn token_cas_payload(
+    account: [u8; 16],
+    session_ref: [u8; 16],
+    holder: [u8; 16],
+    seq: u64,
+    union: Vec<[u8; 16]>,
+) -> (Vec<u8>, [u8; 16], [u8; 32], [u8; 32]) {
+    use engram_core::cloud::session_gateway::TokenCasRequest;
+    use engram_core::cloud::token::{AncestryHeader, TokenBlob, TokenBody, TokenHints, TOKEN_FMT};
+    let key = SigningKey::from_bytes(&[0xA7; 32]);
+    let body = TokenBody {
+        fmt: TOKEN_FMT,
+        account_id: account,
+        session_ref,
+        term: 1,
+        account_generation: 1,
+        holder,
+        token_seq: seq,
+        predecessor_token_hash: [0; 32],
+        control_head: [4; 32],
+        lineage_id: [5; 16],
+        last_seq: 10,
+        fence_epoch: 1,
+        folded_commit: None,
+        tails: Vec::new(),
+        hints: TokenHints {
+            segment_id: [6; 16],
+            end_offset: 10,
+            end_hash: [7; 32],
+        },
+    };
+    let signed = body.sign(&key).unwrap();
+    let mut object_id = [0x3C; 16];
+    object_id[15] = seq as u8;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: account,
+        keyset_id: [0x91; 16],
+        key_epoch: 0,
+        object_type: engram_core::envelope::ObjectType::Token,
+        object_id,
+        encoding: engram_core::envelope::Encoding::Raw,
+    };
+    let blob = TokenBlob::seal(object_id, &[0x90; 32], &context, &[8; 24], &signed).unwrap();
+    let blob_b3 = blob.wire_b3();
+    let header = AncestryHeader::sign(body.header_body().unwrap(), blob_b3, None, &key).unwrap();
+    let header_hash = header.hash().unwrap();
+    let payload = TokenCasRequest {
+        expected_term: 1,
+        expected_blob_b3: [0; 32],
+        new_blob: blob,
+        ancestry_header: header,
+        fold_marker: None,
+        protected_union: union,
+    }
+    .encode_with_ack(0)
+    .unwrap();
+    (payload, object_id, blob_b3, header_hash)
+}
+
+fn acquire_lease(
+    worker: &real_worker::WorkerClient,
+    account: [u8; 16],
+    session_ref: [u8; 16],
+    holder: [u8; 16],
+) {
+    let acquired = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation": "lease_acquire",
+                "session_ref": session_ref,
+                "acquire_id": vec![0xACu8; 16],
+                "holder": holder,
+                "expires_at": now_ms() + 60 * 60 * 1000,
+                "force": false,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(acquired.status, 200, "{}", acquired.text());
+}
+
+/// CAS token `seq` protecting `union`, then wait until the session object's
+/// alarm has delivered every outbox entry (acknowledged or refused). Returns
+/// the final outbox status.
+fn cas_and_await_delivery(
+    worker: &real_worker::WorkerClient,
+    account: [u8; 16],
+    session_ref: [u8; 16],
+    holder: [u8; 16],
+    seq: u64,
+    union: Vec<[u8; 16]>,
+) -> serde_json::Value {
+    let (payload, object_id, blob_b3, header_hash) =
+        token_cas_payload(account, session_ref, holder, seq, union);
+    let cas = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation": "token_head_cas",
+                "session_ref": session_ref,
+                "object_id": object_id,
+                "holder": holder,
+                "term": 1,
+                "expected_seq": seq.checked_sub(1),
+                "seq": seq,
+                "blob_b3": blob_b3,
+                "header_hash": header_hash,
+                "outbox_payload": payload,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(cas.status, 200, "{}", cas.text());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let read = worker
+            .post_v2(
+                account,
+                "session",
+                &serde_json::json!({
+                    "operation": "outbox_read",
+                    "session_ref": session_ref,
+                }),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(read.status, 200, "{}", read.text());
+        let status = read.json().unwrap();
+        if status["outboxPending"] == serde_json::json!([]) {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session alarm never delivered its outbox: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn object_totals(state: &serde_json::Value, name: &str) -> (u64, u64) {
+    let totals = &state["object_states"][name];
+    (
+        totals["objects"].as_u64().unwrap_or(0),
+        totals["bytes"].as_u64().unwrap_or(0),
+    )
+}
+
+#[test]
+fn session_settlement_makes_verified_tails_live_and_empties_the_outbox() {
+    let Some((mut harness, account, device, control_head)) = start_with_quota(1_000_000) else {
+        return;
+    };
+    let mut worker = harness.client_for_account(account).unwrap();
+    worker
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let holder = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let session_ref = [0xC5u8; 16];
+    let (first, second, missing) = ([0xD1u8; 16], [0xD2u8; 16], [0xD3u8; 16]);
+    let first_len = claim_tail(&worker, account, session_ref, first, 1, true);
+    let second_len = claim_tail(&worker, account, session_ref, second, 2, true);
+    // Claimed, but its bytes never reach R2.
+    let missing_len = claim_tail(&worker, account, session_ref, missing, 3, false);
+    let charged = first_len + second_len + missing_len;
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(state["used_bytes"], charged);
+    assert_eq!(object_totals(&state, "Claimed").0, 3);
+
+    // Outsiders cannot reach the settlement route: the edge has no such route.
+    let outside = worker
+        .post_v2(
+            account,
+            "session-settle",
+            &serde_json::json!({}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(outside.status, 404, "{}", outside.text());
+
+    acquire_lease(&worker, account, session_ref, holder);
+    let status = cas_and_await_delivery(
+        &worker,
+        account,
+        session_ref,
+        holder,
+        0,
+        vec![first, second],
+    );
+    assert_eq!(status["outboxRefused"], serde_json::json!([]), "{status}");
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(
+        object_totals(&state, "Live"),
+        (2, first_len + second_len),
+        "{state}"
+    );
+    assert_eq!(object_totals(&state, "Claimed").0, 1, "{state}");
+    assert_eq!(state["used_bytes"], charged, "settlement charges nothing");
+    // The settled tails read back as written.
+    for (object_id, len) in [(first, first_len), (second, second_len)] {
+        let read = worker.get_object(&hex16(object_id)).unwrap();
+        assert_eq!(read.status, 200);
+        assert_eq!(read.body.len() as u64, len);
+        assert_eq!(read.body, tail_wire(account, object_id, object_id[0]));
+    }
+
+    // The next token protects the same tails: the account answers the
+    // delivery as already settled and changes nothing.
+    let status = cas_and_await_delivery(
+        &worker,
+        account,
+        session_ref,
+        holder,
+        1,
+        vec![first, second],
+    );
+    assert_eq!(status["outboxRefused"], serde_json::json!([]), "{status}");
+    let replayed = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(replayed["object_states"], state["object_states"]);
+    assert_eq!(replayed["used_bytes"], charged);
+
+    // A token naming the tail whose bytes are not in R2: that claim is
+    // refused and stays Claimed, the entry is recorded and not retried.
+    let status = cas_and_await_delivery(
+        &worker,
+        account,
+        session_ref,
+        holder,
+        2,
+        vec![first, second, missing],
+    );
+    assert_eq!(
+        status["outboxRefused"],
+        serde_json::json!([{
+            "seq": 2,
+            "refusals": [{"objectId": hex16(missing), "code": "upload_unverified"}],
+        }]),
+        "{status}"
+    );
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(object_totals(&state, "Live").0, 2, "{state}");
+    assert_eq!(
+        object_totals(&state, "Claimed"),
+        (1, missing_len),
+        "{state}"
+    );
+    // The lease read surfaces the refusal too.
+    let lease = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({"operation": "lease_read", "session_ref": session_ref}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(lease["outboxRefused"], status["outboxRefused"]);
+
+    // Settled tails are roots of the holder's set, so the delete claim
+    // refuses them.
+    let roots = harness
+        .account_rows(
+            account,
+            "SELECT object_id, device FROM v2_session_roots ORDER BY object_id",
+        )
+        .unwrap();
+    assert_eq!(
+        roots,
+        vec![
+            vec![Some(hex16(first)), Some(hex16(holder))],
+            vec![Some(hex16(second)), Some(hex16(holder))],
+        ]
+    );
+}
+
+#[test]
+fn an_expired_session_claim_is_refused_at_settlement_and_refunded_only_at_delete() {
+    let Some((mut harness, account, device, control_head)) = start_with_quota(1_000_000) else {
+        return;
+    };
+    let mut worker = harness.client_for_account(account).unwrap();
+    worker
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let holder = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let session_ref = [0xE5u8; 16];
+    let tail = [0xE1u8; 16];
+    let len = claim_tail(&worker, account, session_ref, tail, 1, true);
+    // Past the ten-minute claim expiry, with the edge's upload window closed.
+    harness.age_account_clock(account, 20 * 60 * 1000).unwrap();
+
+    acquire_lease(&worker, account, session_ref, holder);
+    let status = cas_and_await_delivery(&worker, account, session_ref, holder, 0, vec![tail]);
+    assert_eq!(
+        status["outboxRefused"],
+        serde_json::json!([{
+            "seq": 0,
+            "refusals": [{"objectId": hex16(tail), "code": "claim_expired"}],
+        }]),
+        "{status}"
+    );
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(state["used_bytes"], len, "no refund at the refusal");
+    assert_eq!(object_totals(&state, "DeletePending"), (1, len), "{state}");
+    assert_eq!(object_totals(&state, "Live").0, 0, "{state}");
+
+    // The refused claim leaves through the delete executor, which charges
+    // its bytes off exactly once.
+    let claimed = worker
+        .post_v2(
+            account,
+            "reclamation",
+            &serde_json::json!({"operation": "delete_claim", "object_id": tail}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(claimed.status, 200, "{}", claimed.text());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let state = worker.state(account).unwrap().json().unwrap();
+        if object_totals(&state, "Deleted").0 == 1 {
+            assert_eq!(state["used_bytes"], 0, "{state}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refused claim was never deleted: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(worker.get_object(&hex16(tail)).unwrap().status, 404);
+}
