@@ -914,6 +914,7 @@ pub fn build_batch(
     Ok((
         metering::IngestBatch {
             schema_version: metering::SCHEMA_VERSION.into(),
+            account_id: account,
             events,
             watermark_through_hour: metering::watermark_through_hour(watermark, metered_since)
                 .map(metering::iso_hour),
@@ -921,6 +922,16 @@ pub fn build_batch(
         },
         sent,
     ))
+}
+
+/// Remember an older ledger's explicit refusal of a batch without facts.
+/// No facts need retrying; the hourly alarm will try again after an upgrade.
+pub fn record_empty_batch_unsupported<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    rows.usage_exec(
+        "INSERT INTO v2_usage_ledger_ack(id,wm_outcome,wm_incident,wm_at) VALUES (1,'ledger does not accept zero-fact batches yet',0,?) ON CONFLICT(id) DO UPDATE SET wm_outcome=excluded.wm_outcome,wm_stored=NULL,wm_incident=0,wm_at=excluded.wm_at",
+        &[int(now)],
+    )?;
+    Ok(())
 }
 
 /// Apply the ingest's per-fact outcome vector to the facts that were sent.
@@ -1001,7 +1012,7 @@ fn record_acknowledgements<B: SqlBackend>(
     now: u64,
 ) -> R<()> {
     let read = |ack: &Option<metering::BatchAck>| match ack {
-        Some(ack) => (ack.outcome.clone(), Some(ack.stored.clone())),
+        Some(ack) => (ack.outcome.clone(), ack.stored.clone()),
         None => ("absent".to_owned(), None),
     };
     let mut ack = meta.ack.clone();
@@ -1013,13 +1024,14 @@ fn record_acknowledgements<B: SqlBackend>(
     }
     if fields.through_hour.is_some() {
         let (outcome, stored) = read(&response.watermark);
-        // The ledger's hour is ahead when it claims an hour this producer's
-        // own watermark has not passed. An unreadable hour is treated the
-        // same way: nobody can tell what the ledger believes.
-        ack.wm_incident = stored.as_deref().is_some_and(|stored| {
-            metering::parse_iso_instant(stored)
-                .is_none_or(|hour| hour.saturating_add(HOUR_MS) > meta.watermark)
-        });
+        // A refused watermark is an incident even when its stored value is
+        // null. An unreadable or future ledger hour is also unsafe: nobody
+        // can tell which hours the ledger believes are complete.
+        ack.wm_incident = outcome == "not_applied"
+            || stored.as_deref().is_some_and(|stored| {
+                metering::parse_iso_instant(stored)
+                    .is_none_or(|hour| hour.saturating_add(HOUR_MS) > meta.watermark)
+            });
         ack.wm_outcome = Some(outcome);
         ack.wm_stored = stored;
         ack.wm_at = Some(now as i64);
@@ -1068,9 +1080,26 @@ fn current_watermark<B: SqlBackend>(rows: &SqlRows<B>, meta: &UsageMeta) -> R<i6
     ))
 }
 
-/// When the drain should run next: now if pending facts remain and the last
-/// run made progress, after a retry delay if it made none, at the close of
-/// the earliest open hour if only open counters remain, otherwise never.
+/// Whether a batch without facts can advance the ledger's watermark.
+/// A missing or null acknowledgement is not evidence the ledger caught up.
+pub fn watermark_needs_ack(meta: &UsageMeta) -> bool {
+    let Some(through_hour) = metering::watermark_through_hour(
+        meta.watermark,
+        meta.origin.as_ref().map(|origin| origin.metered_since),
+    ) else {
+        return false;
+    };
+    meta.ack
+        .wm_stored
+        .as_deref()
+        .and_then(metering::parse_iso_instant)
+        .is_none_or(|stored| stored < through_hour)
+}
+
+/// When the drain should run next: pending facts use immediate/retry timing;
+/// open counters and an initialized, metered storage fold need the next hour
+/// close plus slack. An idle account must keep sealing even at a zero gauge
+/// so its ledger watermark can advance without another request.
 pub fn next_drain_deadline<B: SqlBackend>(
     rows: &SqlRows<B>,
     now: u64,
@@ -1082,16 +1111,24 @@ pub fn next_drain_deadline<B: SqlBackend>(
             &[SqlParam::Integer(FACT_PENDING)],
         )?
         .is_some();
-    if pending {
-        return Ok(Some(if made_progress {
+    let pending_deadline = pending.then(|| {
+        if made_progress {
             now
         } else {
             now.saturating_add(DRAIN_RETRY_MS)
-        }));
-    }
-    Ok(rows
+        }
+    });
+    let open_deadline = rows
         .usage_scalar("SELECT MIN(hour) AS scalar FROM v2_usage_open", &[])?
-        .map(|hour| count(hour + HOUR_MS) + DRAIN_SLACK_MS))
+        .map(|hour| count(hour + HOUR_MS) + DRAIN_SLACK_MS);
+    let meta = rows.usage_meta()?;
+    let storage_deadline = (meta.fold.initialized
+        && (meta.fold.gauge_at_fold > 0 || meta.origin.is_some()))
+    .then(|| count(metering::hour_start(now as i64) + HOUR_MS) + DRAIN_SLACK_MS);
+    Ok([pending_deadline, open_deadline, storage_deadline]
+        .into_iter()
+        .flatten()
+        .min())
 }
 
 /// The `/state` view of the usage buffer.

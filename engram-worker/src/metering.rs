@@ -488,6 +488,8 @@ pub struct IngestEvent {
 pub struct IngestBatch {
     #[serde(rename = "schemaVersion")]
     pub schema_version: String,
+    #[serde(rename = "accountId")]
+    pub account_id: String,
     pub events: Vec<IngestEvent>,
     /// The last hour, inclusive, whose facts are all durably in the ledger.
     #[serde(
@@ -508,12 +510,12 @@ pub struct IngestBatch {
 
 /// The ledger's acknowledgement of one batch-level field: `meteredSince`
 /// (`recorded`, `unchanged`, `refused`) or `watermarkThroughHour`
-/// (`applied`, `behind`), with the value the ledger holds afterwards.
+/// (`applied`, `behind`, `not_applied`), with the value the ledger holds afterwards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchAck {
     pub outcome: String,
     #[serde(default)]
-    pub stored: String,
+    pub stored: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,6 +848,7 @@ mod tests {
         );
         let value = serde_json::to_value(IngestBatch {
             schema_version: SCHEMA_VERSION.into(),
+            account_id: account.clone(),
             events: vec![event],
             watermark_through_hour: None,
             metered_since: None,
@@ -853,6 +856,8 @@ mod tests {
         .unwrap();
         let event = &value["events"][0];
         assert_eq!(value["schemaVersion"], SCHEMA_VERSION);
+        assert_eq!(value["accountId"], account);
+        assert_eq!(event["accountId"], value["accountId"]);
         assert!(value.get("watermarkThroughHour").is_none());
         assert_eq!(event["factId"], id);
         assert_eq!(event["unit"], "bytes");

@@ -461,6 +461,9 @@ fn the_watermark_advances_through_hours_whose_facts_all_settled() {
     )
     .unwrap();
     assert_eq!(report.watermark, (T0 + H) as i64);
+    // This fixture has no stored bytes: an active storage gauge must keep
+    // the drain armed even after every counter fact has settled.
+    assert_eq!(rows.usage_meta().unwrap().fold.gauge_at_fold, 0);
     // The ledger is told the last complete hour on the next batch.
     let (batch, _) =
         usage::build_batch(ACCOUNT, &facts, report.watermark, since(&rows), T0 + H + 3).unwrap();
@@ -468,10 +471,72 @@ fn the_watermark_advances_through_hours_whose_facts_all_settled() {
         batch.watermark_through_hour.as_deref(),
         Some("2026-01-01T00:00:00Z")
     );
+    // Even with zero storage, future quiet hours need a drain to advance
+    // the ledger watermark once it falls behind.
     assert_eq!(
         usage::next_drain_deadline(&rows, T0 + H + 3, true).unwrap(),
+        Some(T0 + 2 * H + usage::DRAIN_SLACK_MS)
+    );
+}
+
+#[test]
+fn an_uninitialized_zero_gauge_with_no_work_clears_the_drain() {
+    let rows = unmetered_account(0);
+    assert_eq!(
+        usage::next_drain_deadline(&rows, T0 + H, true).unwrap(),
         None
     );
+}
+
+#[test]
+fn settled_storage_keeps_the_drain_armed_without_open_hours() {
+    let mut rows = unmetered_account(600);
+    request(&rows, T0 + 20 * MINUTE);
+    usage::seal_and_fold(&mut rows, T0 + H + usage::DRAIN_SLACK_MS).unwrap();
+    settle_all(&mut rows, T0 + H + usage::DRAIN_SLACK_MS + 1);
+    assert!(usage::pending_batch(&rows, 500).unwrap().is_empty());
+    assert_eq!(
+        usage::next_drain_deadline(&rows, T0 + H + usage::DRAIN_SLACK_MS + 1, true).unwrap(),
+        Some(T0 + 2 * H + usage::DRAIN_SLACK_MS)
+    );
+}
+
+#[test]
+fn quiet_storage_drains_emit_and_advance_the_watermark_every_hour() {
+    let mut rows = unmetered_account(600);
+    request(&rows, T0 + 20 * MINUTE);
+    let first_drain = T0 + H + usage::DRAIN_SLACK_MS;
+    usage::seal_and_fold(&mut rows, first_drain).unwrap();
+    settle_all(&mut rows, first_drain + 1);
+    assert_eq!(rows.usage_meta().unwrap().watermark, (T0 + H) as i64);
+
+    // No further requests touch the account; only scheduled drains fold storage.
+    for hour in 1..=2 {
+        let deadline = T0 + (hour + 1) * H + usage::DRAIN_SLACK_MS;
+        let previous = T0 + hour * H + usage::DRAIN_SLACK_MS + 1;
+        assert_eq!(
+            usage::next_drain_deadline(&rows, previous, true).unwrap(),
+            Some(deadline)
+        );
+        usage::set_drain_deadline(&rows, Some(deadline)).unwrap();
+        assert!(usage::drain_due(&rows, deadline).unwrap());
+        let report = usage::seal_and_fold(&mut rows, deadline).unwrap();
+        assert_eq!(report.facts_added, 1);
+        assert_eq!(
+            fact_keys(&rows),
+            vec![(
+                format!("r2_storage_byte_hours@{}", T0 + hour * H),
+                "600".into(),
+                usage::FACT_PENDING
+            )]
+        );
+        settle_all(&mut rows, deadline + 1);
+        assert!(usage::pending_batch(&rows, 500).unwrap().is_empty());
+        assert_eq!(
+            rows.usage_meta().unwrap().watermark,
+            (T0 + (hour + 1) * H) as i64
+        );
+    }
 }
 
 #[test]
@@ -691,7 +756,7 @@ fn the_watermark_holds_at_the_hour_of_metered_since_until_its_facts_settle() {
 fn ack(outcome: &str, stored: &str) -> Option<metering::BatchAck> {
     Some(metering::BatchAck {
         outcome: outcome.into(),
-        stored: stored.into(),
+        stored: Some(stored.into()),
     })
 }
 
@@ -775,6 +840,99 @@ fn a_refused_metered_since_is_recorded_and_the_facts_still_settle() {
         state["ledger_metered_since"]["stored"],
         serde_json::Value::Null
     );
+}
+
+#[test]
+fn zero_storage_can_send_empty_watermark_batches_without_requests() {
+    let mut rows = unmetered_account(0);
+    request(&rows, T0 + 20 * MINUTE);
+    usage::seal_and_fold(&mut rows, T0 + H + usage::DRAIN_SLACK_MS).unwrap();
+    settle_all(&mut rows, T0 + H + usage::DRAIN_SLACK_MS + 1);
+    for hour in 1..=2 {
+        let now = T0 + (hour + 1) * H + usage::DRAIN_SLACK_MS;
+        assert_eq!(
+            usage::next_drain_deadline(&rows, now - H, true).unwrap(),
+            Some(now)
+        );
+        let sealed = usage::seal_and_fold(&mut rows, now).unwrap();
+        assert_eq!(sealed.facts_added, 0);
+        let meta = rows.usage_meta().unwrap();
+        assert!(usage::watermark_needs_ack(&meta));
+        let (batch, sent) =
+            usage::build_batch(ACCOUNT, &[], meta.watermark, since(&rows), now).unwrap();
+        assert!(batch.events.is_empty());
+        assert!(sent.is_empty());
+        assert_eq!(
+            batch.account_id,
+            metering::account_ulid([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ])
+        );
+        let response = IngestResponse {
+            outcomes: vec![],
+            watermark: ack("applied", &batch.watermark_through_hour.clone().unwrap()),
+            metered_since: ack("unchanged", &batch.metered_since.clone().unwrap()),
+        };
+        usage::apply_outcomes(
+            &mut rows,
+            &sent,
+            &response,
+            usage::BatchFields::of(&batch),
+            now,
+        )
+        .unwrap();
+        assert!(!usage::watermark_needs_ack(&rows.usage_meta().unwrap()));
+    }
+}
+
+#[test]
+fn null_stored_and_not_applied_are_decoded_and_recorded_without_losing_facts() {
+    let response: IngestResponse = serde_json::from_value(serde_json::json!({
+        "outcomes": [],
+        "meteredSince": {"outcome": "recorded", "stored": null},
+        "watermark": {"outcome": "not_applied", "stored": null}
+    }))
+    .unwrap();
+    assert_eq!(response.metered_since.as_ref().unwrap().stored, None);
+    assert_eq!(response.watermark.as_ref().unwrap().stored, None);
+    let mut rows = unmetered_account(0);
+    request(&rows, T0 + 20 * MINUTE);
+    usage::seal_and_fold(&mut rows, T0 + H + 1).unwrap();
+    settle_all(&mut rows, T0 + H + 2);
+    usage::seal_and_fold(&mut rows, T0 + 2 * H + 1).unwrap();
+    let meta = rows.usage_meta().unwrap();
+    let pending = usage::pending_batch(&rows, 500).unwrap();
+    let (batch, sent) = usage::build_batch(
+        ACCOUNT,
+        &pending,
+        meta.watermark,
+        since(&rows),
+        T0 + 2 * H + 1,
+    )
+    .unwrap();
+    let response = IngestResponse {
+        outcomes: sent
+            .iter()
+            .map(|(id, _)| outcome(id, "accepted", None))
+            .collect(),
+        ..response
+    };
+    let report = usage::apply_outcomes(
+        &mut rows,
+        &sent,
+        &response,
+        usage::BatchFields::of(&batch),
+        T0 + 2 * H + 2,
+    )
+    .unwrap();
+    assert_eq!(report.retry, 0);
+    let state = usage::usage_summary(&rows).unwrap();
+    assert_eq!(state["ledger_metered_since"]["outcome"], "recorded");
+    assert!(state["ledger_metered_since"]["stored"].is_null());
+    assert_eq!(state["ledger_watermark"]["outcome"], "not_applied");
+    assert!(state["ledger_watermark"]["stored"].is_null());
+    assert_eq!(state["ledger_watermark"]["incident"], true);
 }
 
 #[test]

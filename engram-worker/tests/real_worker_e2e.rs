@@ -201,6 +201,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["state"],
     ),
     (
+        "quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off",
+        quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off,
+        &["state"],
+    ),
+    (
         "object_get_is_served_when_the_meter_post_fails",
         object_get_is_served_when_the_meter_post_fails,
         &["publish", "object"],
@@ -4688,6 +4693,78 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
     )
 }
 
+/// Quiet drains alone seal zero-storage hours and carry the account's
+/// watermark. An older ledger's empty-batch refusal waits for the next hour.
+fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0xc7, 1_000_000)?;
+    stub(&account, "reset", serde_json::json!({}))?;
+    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
+    quiet_drain(&account, first)?;
+    for hour in 1..=2 {
+        let at = first + hour * HOUR_MS;
+        let report = quiet_drain(&account, at)?;
+        assert_equal(report["sent"].as_u64(), Some(0), "zero-fact drain")?;
+        assert_equal(report.get("error").is_none(), true, "zero-fact accepted")?;
+    }
+    let batches = received_batches(&account)?;
+    let empty: Vec<_> = batches
+        .iter()
+        .filter(|b| b["events"] == serde_json::json!([]))
+        .collect();
+    assert_equal(empty.len(), 2, "one empty batch per quiet hour")?;
+    let ulid = engram_core::ulid::encode(account.id);
+    for (index, batch) in empty.iter().enumerate() {
+        assert_equal(
+            batch["accountId"].as_str(),
+            Some(ulid.as_str()),
+            "batch accountId",
+        )?;
+        assert_equal(
+            batch["watermarkThroughHour"].as_str(),
+            Some(iso_hour(hour_of(first) + index as u64 * HOUR_MS).as_str()),
+            "quiet watermark",
+        )?;
+        assert_equal(
+            batch["meteredSince"].is_string(),
+            true,
+            "quiet meteredSince",
+        )?;
+    }
+    let usage = usage_state(&account)?;
+    assert_equal(
+        usage["ledger_watermark"]["stored"].as_str(),
+        Some(iso_hour(hour_of(first) + HOUR_MS).as_str()),
+        "last acknowledged hour",
+    )?;
+
+    let old = V2Account::create(&harness, 0xc8, 1_000_000)?;
+    stub(&old, "rules", serde_json::json!({"emptyBatch": "reject"}))?;
+    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
+    quiet_drain(&old, first)?;
+    let second = first + HOUR_MS;
+    let report = quiet_drain(&old, second)?;
+    assert_equal(
+        report["error"].as_str(),
+        Some("ledger does not accept zero-fact batches yet"),
+        "old ledger",
+    )?;
+    assert_equal(
+        report["next"].as_u64(),
+        Some(hour_of(second) + HOUR_MS + 5 * 60_000),
+        "hourly backoff",
+    )?;
+    let usage = usage_state(&old)?;
+    assert_equal(
+        usage["ledger_watermark"]["outcome"].as_str(),
+        Some("ledger does not accept zero-fact batches yet"),
+        "old ledger state",
+    )?;
+    Ok(())
+}
+
 /// Every batch the stand-in ingest has received for this account, in order.
 fn received_batches(account: &V2Account) -> Result<Vec<serde_json::Value>, String> {
     let ulid = engram_core::ulid::encode(account.id);
@@ -4696,9 +4773,22 @@ fn received_batches(account: &V2Account) -> Result<Vec<serde_json::Value>, Strin
         .as_array()
         .ok_or("stub returned no batches")?
         .iter()
-        .filter(|batch| batch["events"][0]["accountId"] == ulid)
+        .filter(|batch| batch["accountId"] == ulid)
         .cloned()
         .collect())
+}
+
+/// Invoke the alarm test route without counting the test invocation as a
+/// request; otherwise a synthetic future drain creates its own open hour.
+fn quiet_drain(account: &V2Account, now: u64) -> Result<serde_json::Value, String> {
+    let response = account.client.post_v2(
+        account.id,
+        "test-usage?quiet=1",
+        &serde_json::json!({"op": "drain", "now": now}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(response.status, 200, "quiet usage drain")?;
+    Ok(response.json()?["report"].clone())
 }
 
 /// Drain one more hour: a request made now counts into the open hour, and
