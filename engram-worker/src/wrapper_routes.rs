@@ -167,8 +167,10 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     if let Err(error) = crate::record_edge_meter(
         env,
         &account_hex,
+        // The HEAD that found no existing wrapper, then the PUT.
         crate::metering::MeterDelta {
             r2_class_a_ops: 1,
+            r2_class_b_ops: 1,
             worker_requests: 1,
             ..Default::default()
         },
@@ -220,6 +222,22 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
             }
             Response::from_bytes(body)
         }
-        None => Response::error("not found", 404),
+        None => {
+            // A miss is still a billed R2 GET.
+            if let Err(error) = crate::record_edge_meter(
+                env,
+                &account_hex,
+                crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    worker_requests: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                console_error!("wrapper GET measurement skipped: {error}");
+            }
+            Response::error("not found", 404)
+        }
     }
 }

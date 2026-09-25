@@ -1,5 +1,10 @@
 use engram_worker_harness as real_worker;
 
+// Time formatting of usage facts, shared with the Worker.
+#[path = "../src/metering.rs"]
+#[allow(dead_code, unused_imports)]
+mod metering;
+
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::{
     ClaimReceipt, PublicationDeclaration, PublicationDisposition, PublicationEntry,
@@ -179,6 +184,16 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         "publish_commit_rechecks_the_control_head_inside_its_transaction",
         publish_commit_rechecks_the_control_head_inside_its_transaction,
         &["publish", "state"],
+    ),
+    (
+        "usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact",
+        usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact,
+        &["publish", "object", "state"],
+    ),
+    (
+        "object_get_is_served_when_the_meter_post_fails",
+        object_get_is_served_when_the_meter_post_fails,
+        &["publish", "object"],
     ),
 ];
 
@@ -4260,4 +4275,303 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
         return Err("the newest generation's chunk was deleted".into());
     }
     Ok(())
+}
+
+// ------------------------------------------------------------ usage metering
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+fn hour_of(ms: u64) -> u64 {
+    ms - ms % HOUR_MS
+}
+
+/// Drive the usage test route (`EngramAccountDo::test_usage_route`).
+fn test_usage(account: &V2Account, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    let response =
+        account
+            .client
+            .post_v2(account.id, "test-usage", &body, V2Credential::AccountJwt)?;
+    assert_status(response.status, 200, &format!("test-usage {body}"))?;
+    response.json()
+}
+
+/// Run the account's usage drain, exactly as its alarm does, at `now`.
+fn drain_usage(account: &V2Account, now: u64) -> Result<serde_json::Value, String> {
+    Ok(test_usage(account, serde_json::json!({"op": "drain", "now": now}))?["report"].clone())
+}
+
+fn stub(
+    account: &V2Account,
+    op: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    test_usage(
+        account,
+        serde_json::json!({"op": "stub", "path": format!("/__stub/{op}"), "body": body}),
+    )
+}
+
+/// Every event the stand-in ingest has received for this account, in order.
+fn received_events(account: &V2Account) -> Result<Vec<serde_json::Value>, String> {
+    let ulid = engram_core::ulid::encode(account.id);
+    let received = stub(account, "received", serde_json::json!({}))?;
+    Ok(received["batches"]
+        .as_array()
+        .ok_or("stub returned no batches")?
+        .iter()
+        .flat_map(|batch| batch["events"].as_array().cloned().unwrap_or_default())
+        .filter(|event| event["accountId"] == ulid)
+        .collect())
+}
+
+fn events_for<'a>(
+    events: &'a [serde_json::Value],
+    resource: &str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    let resource = resource.to_owned();
+    events
+        .iter()
+        .filter(move |event| event["resource"] == resource.as_str())
+}
+
+/// Sum of an integer-valued resource over the events.
+fn total(events: &[serde_json::Value], resource: &str) -> Result<u64, String> {
+    events_for(events, resource).try_fold(0u64, |sum, event| {
+        event["quantity"]
+            .as_str()
+            .and_then(|quantity| quantity.parse::<u64>().ok())
+            .map(|quantity| sum + quantity)
+            .ok_or_else(|| format!("{resource} quantity is not an integer: {event}"))
+    })
+}
+
+fn iso_hour(ms: u64) -> String {
+    metering::iso_hour(ms as i64)
+}
+
+fn usage_state(account: &V2Account) -> Result<serde_json::Value, String> {
+    Ok(account.client.state(account.id)?.json()?["usage"].clone())
+}
+
+/// Publish one generation, restore it through the edge, and drain the usage
+/// the account object buffered to the stand-in ingest. The facts received
+/// must match what the trial did; the ingest's per-fact outcomes must settle
+/// (`accepted`, `duplicate`) or flag (`rejected`) each fact, and neither may
+/// be sent again.
+fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0xc1, 1_000_000)?;
+    stub(&account, "reset", serde_json::json!({}))?;
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"worker_requests": "duplicate"}),
+    )?;
+
+    let marker = 0xd0;
+    let manifest_id = [marker + 1; 16];
+    let (_, object_id) = account.publish_captured_generation(1, None, marker)?;
+    // Restore: fetch every object of the generation through the edge.
+    let mut restored_bytes = 0u64;
+    for id in [manifest_id, object_id] {
+        let body = account
+            .r2_object(&id)?
+            .ok_or("restored object is missing")?;
+        restored_bytes += body.len() as u64;
+    }
+    let used_bytes = account.used_bytes()?;
+    if used_bytes == 0 {
+        return Err("publication stored no bytes".into());
+    }
+
+    // Close the publication's hour and the next one: the drain runs with a
+    // clock two hours ahead, so the hour after the publish is a full hour at
+    // the final gauge.
+    let published_hour = hour_of(now_ms());
+    let first_drain = published_hour + 2 * HOUR_MS + 60_000;
+    let report = drain_usage(&account, first_drain)?;
+    assert_equal(
+        report["flagged"].as_u64(),
+        Some(0),
+        "first drain flags nothing",
+    )?;
+    let events = received_events(&account)?;
+    let ulid = engram_core::ulid::encode(account.id);
+    for event in &events {
+        assert_equal(event["service"].as_str(), Some("engram"), "event service")?;
+        assert_equal(event["kind"].as_str(), Some("emission"), "event kind")?;
+        let resource = event["resource"].as_str().unwrap_or_default();
+        let start = event["periodStart"].as_str().unwrap_or_default();
+        assert_equal(
+            event["factId"].as_str().map(str::to_owned),
+            Some(format!("engram:{resource}:{ulid}:{}", &start[..13])),
+            "deterministic factId",
+        )?;
+    }
+    // Two objects were uploaded: one PUT (class A) and one existence HEAD
+    // (class B) each, counted from the claim batch's two upload claims.
+    assert_equal(total(&events, "r2_class_a_ops")?, 2, "class A = uploads")?;
+    // Class B: those two HEADs, the two HEADs the publish route makes to
+    // verify each upload before committing, and the two restore GETs.
+    assert_equal(total(&events, "r2_class_b_ops")?, 6, "class B ops")?;
+    assert_equal(
+        total(&events, "egress_bytes")?,
+        restored_bytes,
+        "egress = restored bytes",
+    )?;
+    if total(&events, "do_requests")? < 10 || total(&events, "worker_requests")? < 9 {
+        return Err(format!(
+            "request counts are implausibly low: {:?}",
+            events
+                .iter()
+                .map(|event| (&event["resource"], &event["quantity"]))
+                .collect::<Vec<_>>()
+        ));
+    }
+    if total(&events, "do_sql_rows_written")? == 0 || total(&events, "do_sql_rows_read")? == 0 {
+        return Err("SQL row facts are missing".into());
+    }
+    let full_hour = events_for(&events, "r2_storage_byte_hours")
+        .find(|event| event["periodStart"] == iso_hour(published_hour + HOUR_MS))
+        .ok_or("no storage fact for the full hour after the publish")?;
+    assert_equal(
+        full_hour["quantity"].as_str().map(str::to_owned),
+        Some(used_bytes.to_string()),
+        "a full hour stores used_bytes byte-hours",
+    )?;
+    if events_for(&events, "worker_cpu_ms").next().is_some() {
+        return Err("worker_cpu_ms must not be emitted".into());
+    }
+
+    // Everything was accepted or (worker_requests) answered duplicate: the
+    // buffer is empty and the watermark is the drain clock's hour.
+    let usage = usage_state(&account)?;
+    assert_equal(
+        usage["pending_facts"].as_i64(),
+        Some(0),
+        "pending after drain",
+    )?;
+    assert_equal(
+        usage["flagged_facts"].as_i64(),
+        Some(0),
+        "flagged after drain",
+    )?;
+    assert_equal(
+        usage["emitted_watermark"].as_u64(),
+        Some(hour_of(first_drain)),
+        "watermark advanced through the settled hours",
+    )?;
+    // A duplicate settles the fact: the next drain sends nothing again.
+    let sent_before = events.len();
+    drain_usage(&account, first_drain + 1_000)?;
+    assert_equal(
+        received_events(&account)?.len(),
+        sent_before,
+        "settled facts are not sent again",
+    )?;
+    if events_for(&events, "worker_requests").next().is_none() {
+        return Err("no worker_requests fact reached the duplicate rule".into());
+    }
+
+    // Second hour: the ingest now rejects do_requests. Requests made now carry
+    // the real clock, earlier than the drain's; they count into the open
+    // floor, the drain clock's hour, never into an hour already sealed.
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"do_requests": "rejected"}),
+    )?;
+    let object = account.r2_object(&object_id)?.ok_or("object vanished")?;
+    let second_hour = hour_of(first_drain);
+    let report = drain_usage(&account, second_hour + HOUR_MS + 60_000)?;
+    assert_equal(report["flagged"].as_u64(), Some(1), "one fact flagged")?;
+    let events = received_events(&account)?;
+    let second: Vec<_> = events
+        .iter()
+        .filter(|event| event["periodStart"] == iso_hour(second_hour))
+        .cloned()
+        .collect();
+    assert_equal(total(&second, "r2_class_b_ops")?, 1, "one GET in the hour")?;
+    assert_equal(
+        total(&second, "egress_bytes")?,
+        object.len() as u64,
+        "egress of the one GET",
+    )?;
+    assert_equal(
+        events_for(&second, "r2_storage_byte_hours")
+            .next()
+            .and_then(|event| event["quantity"].as_str().map(str::to_owned)),
+        Some(used_bytes.to_string()),
+        "storage for the second full hour",
+    )?;
+    assert_equal(
+        events_for(&second, "do_requests").count(),
+        1,
+        "the rejected fact was sent once",
+    )?;
+    let usage = usage_state(&account)?;
+    assert_equal(
+        usage["flagged_facts"].as_i64(),
+        Some(1),
+        "rejected fact flagged",
+    )?;
+    assert_equal(
+        usage["pending_facts"].as_i64(),
+        Some(0),
+        "nothing left pending",
+    )?;
+    assert_equal(
+        usage["emitted_watermark"].as_u64(),
+        Some(second_hour),
+        "the flagged fact holds the watermark at its hour",
+    )?;
+    // Not retried: another drain does not send it again.
+    drain_usage(&account, second_hour + HOUR_MS + 120_000)?;
+    let events = received_events(&account)?;
+    assert_equal(
+        events
+            .iter()
+            .filter(|event| {
+                event["resource"] == "do_requests" && event["periodStart"] == iso_hour(second_hour)
+            })
+            .count(),
+        1,
+        "a flagged fact is not sent again",
+    )
+}
+
+/// The edge's meter post is fail-open: when the account object refuses it,
+/// the object GET is still served, whole, and the refused GET is simply not
+/// counted.
+fn object_get_is_served_when_the_meter_post_fails(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0xc2, 1_000_000)?;
+    let (_, object_id) = account.publish_captured_generation(1, None, 0xd8)?;
+    let expected = account.r2_object(&object_id)?.ok_or("object missing")?;
+
+    test_usage(
+        &account,
+        serde_json::json!({"op": "refuse_meter", "on": true}),
+    )?;
+    let refused = account.client.get_object(&real_worker::hex(&object_id))?;
+    test_usage(
+        &account,
+        serde_json::json!({"op": "refuse_meter", "on": false}),
+    )?;
+    assert_status(refused.status, 200, "GET while the meter post is refused")?;
+    assert_equal(refused.body, expected.clone(), "GET bytes while refused")?;
+
+    // The refusal was real: of the two GETs, only the unrefused one counts.
+    stub(&account, "reset", serde_json::json!({}))?;
+    drain_usage(&account, hour_of(now_ms()) + 2 * HOUR_MS + 60_000)?;
+    let events = received_events(&account)?;
+    assert_equal(
+        total(&events, "egress_bytes")?,
+        expected.len() as u64,
+        "only the unrefused GET is metered",
+    )
 }

@@ -1,6 +1,6 @@
 //! Row-backed ACCOUNT Durable Object for the Cloud Plane v2 route surface.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use worker::*;
@@ -13,6 +13,8 @@ pub mod rows_sql;
 use rows_sql::AccountRows;
 
 const PURGE_DELETE_BATCH_SIZE: u32 = 1_000;
+/// Service binding to the account service's `EngramUsageIngest` entrypoint.
+const USAGE_INGEST_BINDING: &str = "USAGE_INGEST";
 const PURGE_COMPLETION_PROBE_LIMIT: u32 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +29,9 @@ struct PurgeProgress {
     objects_deleted: u64,
     complete: bool,
     cursor: Option<String>,
+    /// R2 list calls this slice made (class A operations). Its deletes are
+    /// free R2 operations and are not counted.
+    r2_lists: u64,
 }
 
 trait PurgeBackend {
@@ -46,10 +51,12 @@ async fn execute_purge_slice<B: PurgeBackend>(
     cursor: Option<&str>,
 ) -> Result<PurgeProgress> {
     let normalized_cursor = cursor.filter(|value| !value.is_empty());
+    let mut r2_lists = 1;
     let mut page = backend
         .list_purge_page(prefix, normalized_cursor, PURGE_DELETE_BATCH_SIZE)
         .await?;
     if page.keys.is_empty() && normalized_cursor.is_some() {
+        r2_lists += 1;
         page = backend
             .list_purge_page(prefix, None, PURGE_DELETE_BATCH_SIZE)
             .await?;
@@ -60,6 +67,7 @@ async fn execute_purge_slice<B: PurgeBackend>(
             objects_deleted: 0,
             complete: true,
             cursor: None,
+            r2_lists,
         });
     }
     if page.keys.len() > PURGE_DELETE_BATCH_SIZE as usize {
@@ -78,8 +86,10 @@ async fn execute_purge_slice<B: PurgeBackend>(
             cursor: Some(resume_cursor.ok_or_else(|| {
                 Error::RustError("truncated R2 purge listing did not return a cursor".into())
             })?),
+            r2_lists,
         });
     }
+    r2_lists += 1;
     let completion = backend
         .list_purge_page(prefix, None, PURGE_COMPLETION_PROBE_LIMIT)
         .await?;
@@ -89,12 +99,14 @@ async fn execute_purge_slice<B: PurgeBackend>(
             objects_deleted,
             complete: true,
             cursor: None,
+            r2_lists,
         })
     } else {
         Ok(PurgeProgress {
             objects_deleted,
             complete: false,
             cursor: Some(String::new()),
+            r2_lists,
         })
     }
 }
@@ -105,6 +117,9 @@ pub struct EngramAccountDo {
     pub(super) env: Env,
     instance_gauge: Arc<rows_sql::InstanceGauge>,
     test_retained_rows: RefCell<Vec<rows_sql::Tracked<Vec<u8>>>>,
+    /// Set only through the test route: the edge meter post is refused, so
+    /// the real-Worker suite can show a GET survives a failed meter post.
+    test_refuse_meter: Cell<bool>,
 }
 
 impl EngramAccountDo {
@@ -166,6 +181,10 @@ impl EngramAccountDo {
             rows_sql::reclamation_tasks::earliest_reclamation_deadline(rows)
                 .map_err(|error| Error::RustError(error.to_string()))?,
         )
+        .chain(
+            rows_sql::usage_rows::drain_deadline(rows)
+                .map_err(|error| Error::RustError(error.to_string()))?,
+        )
         .min()
         {
             // workers-rs interprets integer alarm times as delays, not Unix timestamps.
@@ -188,6 +207,7 @@ impl DurableObject for EngramAccountDo {
             env,
             instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
             test_retained_rows: RefCell::new(Vec::new()),
+            test_refuse_meter: Cell::new(false),
         }
     }
 
@@ -228,8 +248,24 @@ impl EngramAccountDo {
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
             .with_request_time(request_now);
 
+        // A client request the edge forwarded (it marks them), or the first of
+        // the two hops an unauthenticated sync request makes. Internal hops
+        // (the edge's meter post, wrapper-bind) carry their own accounting.
+        let edge_request = req
+            .headers()
+            .get("x-engram-edge-request")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value == "1")
+            || req.path().ends_with("/sync-rate");
+        let meter_post = req.method() == Method::Post && req.path().ends_with("/meter");
+        let mut test_response = None;
+
         if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
             let path = req.path();
+            if path.ends_with("/test-usage") {
+                test_response = Some(self.test_usage_route(&mut req, &rows).await);
+            }
             let query = req
                 .url()
                 .ok()
@@ -254,9 +290,12 @@ impl EngramAccountDo {
             }
         }
 
-        let response = match routes_v2::dispatch(&mut req, &rows, self).await {
+        let mut response = match test_response {
             Some(response) => response,
-            None => Response::error("not found", 404),
+            None => match routes_v2::dispatch(&mut req, &rows, self).await {
+                Some(response) => response,
+                None => Response::error("not found", 404),
+            },
         };
         // The alarm has no request path, yet the delete executor needs the
         // account's R2 prefix; keep the id the first request names.
@@ -264,8 +303,68 @@ impl EngramAccountDo {
             rows.record_account_identity(&hex(&account))
                 .map_err(|error| Error::RustError(error.to_string()))?;
         }
+        // Metering never fails the user's request: an unrecorded request is
+        // logged and served. Only the edge's meter post, whose whole purpose
+        // is the record, reports the failure (and the edge ignores it).
+        let extra = rows_sql::metering::MeterDelta {
+            do_requests: 1,
+            worker_requests: u64::from(edge_request),
+            ..Default::default()
+        };
+        if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, request_now) {
+            console_error!("usage not recorded: {error}");
+            if meter_post {
+                response = Response::error(format!("meter not recorded: {error}"), 500);
+            }
+        }
         self.rearm_publish_alarm(&rows).await?;
         self.attach_test_counters(response?, &counters)
+    }
+
+    /// Test-only controls for the usage drain, reachable only when the
+    /// Worker runs with the test binding. Body `{"op": ...}`:
+    /// - `drain` with `now`: run the drain exactly as the alarm does, at a
+    ///   supplied clock, so a trial can close hours without waiting for them;
+    /// - `refuse_meter` with `on`: refuse the edge's meter posts;
+    /// - `stub` with `path` and `body`: forward to the stand-in ingest
+    ///   service bound as `USAGE_INGEST`, to script it and read what it got.
+    async fn test_usage_route<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        req: &mut Request,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<Response> {
+        rows.prepare_publish_schema()
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        let body = req.json::<serde_json::Value>().await?;
+        match body["op"].as_str() {
+            Some("drain") => {
+                let now = body["now"]
+                    .as_u64()
+                    .ok_or_else(|| Error::RustError("drain needs now".into()))?;
+                let mut drain_rows = rows.fork().with_request_time(now);
+                let report = self.usage_drain(&mut drain_rows, now).await?;
+                Response::from_json(&serde_json::json!({ "report": report }))
+            }
+            Some("refuse_meter") => {
+                self.test_refuse_meter
+                    .set(body["on"].as_bool().unwrap_or(false));
+                Response::from_json(&serde_json::json!({ "status": "set" }))
+            }
+            Some("stub") => {
+                let path = body["path"].as_str().unwrap_or("/__stub/received");
+                let mut init = RequestInit::new();
+                init.with_method(Method::Post);
+                init.with_body(Some(body["body"].to_string().into()));
+                let mut stub = self
+                    .env
+                    .service(USAGE_INGEST_BINDING)?
+                    .fetch(format!("https://usage-ingest{path}"), Some(init))
+                    .await?;
+                let status = stub.status_code();
+                Ok(Response::from_bytes(stub.bytes().await?)?.with_status(status))
+            }
+            _ => Response::error("unknown test usage op", 400),
+        }
     }
 
     async fn alarm_inner(&self) -> Result<Response> {
@@ -285,6 +384,9 @@ impl EngramAccountDo {
         // §7.4 priority: `retire` runs before the `expiry_sweep` slot (the
         // publish machinery below), which runs before every other reclamation
         // kind. One page per alarm; the re-arm sets the next wake.
+        let drain_due = rows_sql::usage_rows::drain_due(&rows, now)
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        let mut drained = false;
         let message = if due == Some(rows_sql::TaskKind::Retirement) {
             self.run_reclamation_page(&mut rows, rows_sql::TaskKind::Retirement, now)
                 .await?
@@ -292,11 +394,137 @@ impl EngramAccountDo {
             message.to_owned()
         } else if let Some(kind) = due {
             self.run_reclamation_page(&mut rows, kind, now).await?
+        } else if drain_due {
+            // Lowest priority: late facts are legal, so the drain yields to
+            // every storage obligation.
+            drained = true;
+            let report = self.usage_drain(&mut rows, now).await?;
+            format!("usage drain: {report}")
         } else {
             "no row task due".to_owned()
         };
+        // An alarm invocation is a billed Durable Object request, so every
+        // page records its usage like a request does. The drain's own wake
+        // does not: recording it would open a counter row for the new hour,
+        // arm the next drain an hour later, and keep an idle account waking
+        // hourly forever. That wake (about one per active hour) and the
+        // drain's own rows are the metering overhead left unmetered.
+        if !drained {
+            let extra = rows_sql::metering::MeterDelta {
+                do_requests: 1,
+                ..Default::default()
+            };
+            if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, now) {
+                console_error!("alarm usage not recorded: {error}");
+            }
+        }
         self.rearm_publish_alarm(&rows).await?;
         Response::ok(message)
+    }
+
+    /// One run of the usage drain: seal completed hours into pending facts,
+    /// send at most `MAX_INGEST_BATCH` of them to the ledger's ingest, apply
+    /// the per-fact outcome vector, and set the next deadline. Returns a
+    /// one-line report.
+    async fn usage_drain<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> Result<serde_json::Value> {
+        use rows_sql::metering::MAX_INGEST_BATCH;
+        use rows_sql::usage_rows as usage;
+        let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        let sealed = self
+            .in_row_transaction(rows, move |page| usage::seal_and_fold(page, now))
+            .await
+            .map_err(failed)?;
+        let Some(account) = rows.account_identity().map_err(failed)? else {
+            // The factId embeds the account id, which no request has named
+            // yet. Wait for one rather than guess.
+            usage::set_drain_deadline(rows, Some(now + usage::DRAIN_RETRY_MS)).map_err(failed)?;
+            return Ok(
+                serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "waiting": "account identity"}),
+            );
+        };
+        let facts = usage::pending_batch(rows, MAX_INGEST_BATCH).map_err(failed)?;
+        if facts.is_empty() {
+            let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
+            usage::set_drain_deadline(rows, deadline).map_err(failed)?;
+            return Ok(
+                serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "next": deadline}),
+            );
+        }
+        let watermark = rows.usage_meta().map_err(failed)?.watermark;
+        let (batch, sent) = usage::build_batch(&account, &facts, watermark, now).map_err(failed)?;
+        match self.send_usage_batch(&batch).await {
+            Ok(response) => {
+                let report = self
+                    .in_row_transaction(rows, move |page| {
+                        let report = usage::apply_outcomes(page, &sent, &response)?;
+                        let progressed = report.settled + report.flagged > 0;
+                        usage::set_drain_deadline(
+                            page,
+                            usage::next_drain_deadline(page, now, progressed)?,
+                        )?;
+                        Ok(report)
+                    })
+                    .await
+                    .map_err(failed)?;
+                if report.flagged > 0 {
+                    console_error!(
+                        "usage ingest refused {} facts; they are flagged in the buffer",
+                        report.flagged
+                    );
+                }
+                Ok(serde_json::json!({
+                    "sealed": sealed.facts_added,
+                    "sent": batch.events.len(),
+                    "settled": report.settled,
+                    "flagged": report.flagged,
+                    "retry": report.retry,
+                    "watermark": report.watermark,
+                }))
+            }
+            Err(error) => {
+                // Nothing was settled: every fact stays pending for the retry.
+                console_error!("usage ingest unavailable: {error}");
+                usage::set_drain_deadline(rows, Some(now + usage::DRAIN_RETRY_MS))
+                    .map_err(failed)?;
+                Ok(serde_json::json!({
+                    "sealed": sealed.facts_added,
+                    "sent": batch.events.len(),
+                    "error": error.to_string(),
+                }))
+            }
+        }
+    }
+
+    /// POST one batch to the ledger's ingest entrypoint. Any status but 200
+    /// is a batch-level failure (malformed batch, inactive account, ledger
+    /// contention): no fact is settled by it.
+    async fn send_usage_batch(
+        &self,
+        batch: &rows_sql::metering::IngestBatch,
+    ) -> Result<rows_sql::metering::IngestResponse> {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        let headers = Headers::new();
+        headers.set("content-type", "application/json")?;
+        init.with_headers(headers);
+        init.with_body(Some(serde_json::to_string(batch)?.into()));
+        let mut response = self
+            .env
+            .service(USAGE_INGEST_BINDING)?
+            .fetch("https://usage-ingest/v1/usage/ingest", Some(init))
+            .await?;
+        let status = response.status_code();
+        if status != 200 {
+            let text = response.text().await.unwrap_or_default();
+            return Err(Error::RustError(format!(
+                "ingest answered {status}: {text}"
+            )));
+        }
+        response.json().await
     }
 
     /// One page of the publish machinery, which owns the `expiry_sweep` slot
@@ -478,7 +706,7 @@ impl EngramAccountDo {
             tasks::defer_failed_task(rows, rows_sql::TaskKind::DeleteExecute, now)?;
             return Ok(tasks::PageReport::default());
         };
-        let io = DoDeleteIo::new(self)?;
+        let io = DoDeleteIo::new(self, rows.counting().counters().clone())?;
         let (report, outcomes) = tasks::execute_delete_page(&io, rows, &account, now).await?;
         for outcome in outcomes {
             match outcome {
@@ -555,16 +783,22 @@ impl EngramAccountDo {
 pub(crate) struct DoDeleteIo<'a> {
     account_do: &'a EngramAccountDo,
     bucket: Bucket,
+    /// The request's counters, for the R2 operations this performs.
+    counters: rows_sql::RequestCounters,
 }
 
 impl<'a> DoDeleteIo<'a> {
-    pub(crate) fn new(account_do: &'a EngramAccountDo) -> rows_sql::R<Self> {
+    pub(crate) fn new(
+        account_do: &'a EngramAccountDo,
+        counters: rows_sql::RequestCounters,
+    ) -> rows_sql::R<Self> {
         Ok(Self {
             account_do,
             bucket: account_do
                 .env
                 .bucket("ENGRAM_OBJECTS")
                 .map_err(|error| rows_sql::RowsError::Storage(format!("R2: {error}")))?,
+            counters,
         })
     }
 }
@@ -577,6 +811,10 @@ impl<B: rows_sql::SqlBackend + 'static> rows_sql::reclamation_tasks::DeleteExecu
     for DoDeleteIo<'_>
 {
     async fn put(&self, key: &str, body: Vec<u8>) -> rows_sql::R<()> {
+        self.counters.add_usage(rows_sql::metering::MeterDelta {
+            r2_class_a_ops: 1,
+            ..Default::default()
+        });
         self.bucket
             .put(key, body)
             .execute()
@@ -585,11 +823,16 @@ impl<B: rows_sql::SqlBackend + 'static> rows_sql::reclamation_tasks::DeleteExecu
             .map_err(r2_error)
     }
 
+    // DeleteObject is a free R2 operation: not counted.
     async fn delete(&self, key: &str) -> rows_sql::R<()> {
         self.bucket.delete(key).await.map_err(r2_error)
     }
 
     async fn exists(&self, key: &str) -> rows_sql::R<bool> {
+        self.counters.add_usage(rows_sql::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            ..Default::default()
+        });
         Ok(self.bucket.head(key).await.map_err(r2_error)?.is_some())
     }
 

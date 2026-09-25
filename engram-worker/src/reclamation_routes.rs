@@ -226,7 +226,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .nth(1)
                 .unwrap_or_default()
                 .to_owned();
-            let io = match DoDeleteIo::new(account_do) {
+            let io = match DoDeleteIo::new(account_do, rows.counting().counters().clone()) {
                 Ok(io) => io,
                 Err(error) => return Some(Response::error(error.to_string(), 500)),
             };

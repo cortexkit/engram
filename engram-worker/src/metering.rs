@@ -1,15 +1,22 @@
-//! Producer-side cloud usage measurement and durable fact construction.
+//! Producer-side cloud usage measurement: the resource registry, the storage
+//! fold, and the wire shapes of the account service's usage ingest.
 //!
-//! This module contains only local measurement. It does not call the account
-//! service; pending facts remain in the account Durable Object SQL database.
+//! This module is pure: no SQL and no I/O. The pending-fact buffer lives in
+//! the account Durable Object's SQL database (`usage_rows.rs`), and the drain
+//! that sends it to the `USAGE_INGEST` service binding lives in the Durable
+//! Object (`account_do.rs`). `METERING.md` describes the whole design.
 
-use engram_core::cloud::gateway::UsageDelta as GatewayUsageDelta;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: &str = "cortexkit-cloud-usage-fact/v1";
 pub const SERVICE: &str = "engram";
 pub const HOUR_MS: i64 = 60 * 60 * 1000;
+/// The most completed hours one fold may emit. An account idle for longer
+/// than this emits only its most recent `MAX_FOLD_HOURS` hours, so a single
+/// wake stays bounded.
 pub const MAX_FOLD_HOURS: usize = 24 * 30;
+/// The ingest refuses larger batches (`batch too large (max 500)`).
+pub const MAX_INGEST_BATCH: usize = 500;
 
 /// The build script supplies the commit that produced the worker binary.
 pub const METER_VERSION: &str = concat!("engram-worker@", env!("ENGRAM_WORKER_GIT_SHA"));
@@ -21,7 +28,6 @@ pub enum UsageResource {
     R2ClassBOps,
     DoSqlRowsWritten,
     DoSqlRowsRead,
-    WorkerCpuMs,
     DoRequests,
     WorkerRequests,
     EgressBytes,
@@ -35,13 +41,14 @@ impl UsageResource {
             Self::R2ClassBOps => "r2_class_b_ops",
             Self::DoSqlRowsWritten => "do_sql_rows_written",
             Self::DoSqlRowsRead => "do_sql_rows_read",
-            Self::WorkerCpuMs => "worker_cpu_ms",
             Self::DoRequests => "do_requests",
             Self::WorkerRequests => "worker_requests",
             Self::EgressBytes => "egress_bytes",
         }
     }
 
+    /// The unit the account service's registry pins for this resource; a
+    /// mismatch is rejected there as `unit_mismatch`.
     pub const fn unit(self) -> &'static str {
         match self {
             Self::R2StorageByteHours => "byte_hours",
@@ -51,20 +58,43 @@ impl UsageResource {
             | Self::DoSqlRowsRead
             | Self::DoRequests
             | Self::WorkerRequests => "count",
-            Self::WorkerCpuMs => "ms",
             Self::EgressBytes => "bytes",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::R2StorageByteHours,
+            Self::R2ClassAOps,
+            Self::R2ClassBOps,
+            Self::DoSqlRowsWritten,
+            Self::DoSqlRowsRead,
+            Self::DoRequests,
+            Self::WorkerRequests,
+            Self::EgressBytes,
+        ]
+        .into_iter()
+        .find(|resource| resource.as_str() == value)
+    }
 }
 
+/// Counted quantities for one request, one edge meter post, or one hour.
+/// This is also the body of the edge's `/meter` post to the account object.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeterDelta {
+    #[serde(default)]
     pub r2_class_a_ops: u64,
+    #[serde(default)]
     pub r2_class_b_ops: u64,
+    #[serde(default)]
     pub do_sql_rows_written: u64,
+    #[serde(default)]
     pub do_sql_rows_read: u64,
+    #[serde(default)]
     pub do_requests: u64,
+    #[serde(default)]
     pub worker_requests: u64,
+    #[serde(default)]
     pub egress_bytes: u64,
 }
 
@@ -81,16 +111,8 @@ impl MeterDelta {
         self.egress_bytes = self.egress_bytes.saturating_add(other.egress_bytes);
     }
 
-    pub fn add_gateway(&mut self, delta: GatewayUsageDelta) {
-        self.r2_class_a_ops = self.r2_class_a_ops.saturating_add(delta.r2_class_a_ops);
-        self.r2_class_b_ops = self.r2_class_b_ops.saturating_add(delta.r2_class_b_ops);
-        self.do_sql_rows_written = self
-            .do_sql_rows_written
-            .saturating_add(delta.do_sql_rows_written);
-        self.do_sql_rows_read = self.do_sql_rows_read.saturating_add(delta.do_sql_rows_read);
-        self.do_requests = self.do_requests.saturating_add(delta.do_requests);
-        self.worker_requests = self.worker_requests.saturating_add(delta.worker_requests);
-        self.egress_bytes = self.egress_bytes.saturating_add(delta.egress_bytes);
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
     }
 
     pub fn values(self) -> [(UsageResource, u64); 7] {
@@ -103,6 +125,23 @@ impl MeterDelta {
             (UsageResource::WorkerRequests, self.worker_requests),
             (UsageResource::EgressBytes, self.egress_bytes),
         ]
+    }
+
+    /// What one edge object PUT costs, for each upload the account object
+    /// admits: the edge checks R2 for the key (one HEAD, class B), writes it
+    /// (one PUT, class A), and served one Worker request. The edge makes no
+    /// Durable Object call on that path by design, so the account object
+    /// counts it when it admits the upload claim; see `upload_claim_count`.
+    pub const fn for_uploads(uploads: u64) -> Self {
+        Self {
+            r2_class_a_ops: uploads,
+            r2_class_b_ops: uploads,
+            do_sql_rows_written: 0,
+            do_sql_rows_read: 0,
+            do_requests: 0,
+            worker_requests: uploads,
+            egress_bytes: 0,
+        }
     }
 }
 
@@ -121,47 +160,16 @@ impl UsageFactKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudUsageFact {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: String,
-    #[serde(rename = "accountId")]
-    pub account_id: String,
-    pub service: String,
-    pub resource: String,
-    pub quantity: String,
-    pub unit: String,
-    #[serde(rename = "periodStart")]
-    pub period_start: String,
-    #[serde(rename = "periodEnd")]
-    pub period_end: String,
-    #[serde(rename = "factId")]
-    pub fact_id: String,
-    #[serde(rename = "emittedAt")]
-    pub emitted_at: String,
-    #[serde(rename = "meterVersion")]
-    pub meter_version: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageFactRow {
-    pub fact: CloudUsageFact,
-    pub kind: UsageFactKind,
-    pub supersedes: Option<String>,
-    pub reason: Option<String>,
-    pub state: String,
-    pub created_at: i64,
-}
-
+/// Storage-fold state, kept in the account object's usage register row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageFoldState {
     #[serde(default)]
     pub initialized: bool,
     /// Start of the earliest hour that is not yet fully folded, in UTC ms.
     pub last_fold_hour: i64,
-    /// Gauge value used for the interval ending at `gauge_changed_at_ms`.
+    /// Gauge value in force since `gauge_changed_at_ms`.
     pub gauge_at_fold: u64,
-    /// The last mutation time at which the gauge value was observed.
+    /// The last time the fold observed the gauge, in UTC ms.
     #[serde(default)]
     pub gauge_changed_at_ms: i64,
     /// Byte milliseconds accumulated in the current, incomplete hour.
@@ -188,40 +196,8 @@ pub fn account_ulid(account_id: [u8; 16]) -> String {
     engram_core::ulid::encode(account_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn fact_for(
-    account_id: [u8; 16],
-    resource: UsageResource,
-    quantity: String,
-    period_start_ms: i64,
-    emitted_at_ms: i64,
-    kind: UsageFactKind,
-    supersedes: Option<String>,
-    reason: Option<String>,
-) -> UsageFactRow {
-    let account_id = account_ulid(account_id);
-    let period_start = iso_hour(period_start_ms);
-    let period_end = iso_hour(period_start_ms.saturating_add(HOUR_MS));
-    UsageFactRow {
-        fact: CloudUsageFact {
-            schema_version: SCHEMA_VERSION.to_string(),
-            fact_id: fact_id(resource, &account_id, &period_start),
-            account_id,
-            service: SERVICE.to_string(),
-            resource: resource.as_str().to_string(),
-            quantity,
-            unit: resource.unit().to_string(),
-            period_start,
-            period_end,
-            emitted_at: iso_timestamp(emitted_at_ms),
-            meter_version: METER_VERSION.to_string(),
-        },
-        kind,
-        supersedes,
-        reason,
-        state: "pending".to_string(),
-        created_at: emitted_at_ms,
-    }
+pub fn hour_start(ms: i64) -> i64 {
+    ms.div_euclid(HOUR_MS) * HOUR_MS
 }
 
 pub fn iso_hour(ms: i64) -> String {
@@ -274,20 +250,36 @@ fn quantity_from_byte_ms(byte_ms: u128) -> String {
     if remainder == 0 {
         return whole.to_string();
     }
-    // Six decimal places are sufficient to represent millisecond wall-clock
-    // observations without floating point. The final digit is truncated so
-    // the producer never claims more byte-hours than it observed.
+    // Six decimal places without floating point. The last digit is truncated
+    // so the producer never claims more byte-hours than it observed.
     let scaled = remainder.saturating_mul(1_000_000) / denominator;
     let mut fraction = format!("{scaled:06}");
     while fraction.ends_with('0') {
         fraction.pop();
     }
+    if fraction.is_empty() {
+        return whole.to_string();
+    }
     format!("{whole}.{fraction}")
 }
 
 /// Fold the transactional `used_bytes` gauge through completed UTC hours.
-/// The returned list is bounded to `MAX_FOLD_HOURS`; older idle time is
-/// represented by current gauge facts and explicitly marked as approximate.
+///
+/// Call it with the gauge's NEW value at the moment the gauge changes (in the
+/// same storage transaction as the change), and with the unchanged value
+/// whenever completed hours should be emitted. Because every change passes
+/// through here, the gauge is constant between two calls, so each completed
+/// hour's byte-hours is the exact time-weighted integral at millisecond
+/// resolution.
+///
+/// A clock that reads earlier than the last observation (two requests whose
+/// start times interleave with their commits) is treated as the last
+/// observation's time: the change is applied, never dropped.
+///
+/// The output is bounded to `MAX_FOLD_HOURS` completed hours. After a longer
+/// idle gap the gauge was constant for the whole gap, so the emitted hours are
+/// still exact; the older hours are not emitted, and each emitted fact says so
+/// in its `reason`.
 pub fn fold_storage(
     state: &mut StorageFoldState,
     current_gauge: u64,
@@ -296,43 +288,40 @@ pub fn fold_storage(
     let now_ms = now_ms.max(0);
     if !state.initialized {
         state.initialized = true;
-        state.last_fold_hour = now_ms.div_euclid(HOUR_MS) * HOUR_MS;
+        state.last_fold_hour = hour_start(now_ms);
         state.gauge_at_fold = current_gauge;
         state.gauge_changed_at_ms = now_ms;
         state.pending_byte_ms = 0;
         return Vec::new();
     }
-    if now_ms < state.gauge_changed_at_ms {
-        return Vec::new();
-    }
-
-    let current_hour = now_ms.div_euclid(HOUR_MS) * HOUR_MS;
+    let now_ms = now_ms.max(state.gauge_changed_at_ms);
+    let gauge = state.gauge_at_fold;
+    let current_hour = hour_start(now_ms);
     let elapsed_hours = current_hour
         .saturating_sub(state.last_fold_hour)
         .div_euclid(HOUR_MS) as usize;
-    if elapsed_hours > MAX_FOLD_HOURS {
-        let first = current_hour.saturating_sub((MAX_FOLD_HOURS as i64) * HOUR_MS);
-        state.last_fold_hour = current_hour;
-        state.gauge_at_fold = current_gauge;
-        state.gauge_changed_at_ms = now_ms;
-        state.pending_byte_ms = 0;
-        return (0..MAX_FOLD_HOURS)
-            .map(|offset| FoldedHour {
-                period_start_ms: first + (offset as i64) * HOUR_MS,
-                quantity: current_gauge.to_string(),
-                reason: Some(format!(
-                    "fold capped at {MAX_FOLD_HOURS} hours; older idle hours use current gauge"
-                )),
-            })
-            .collect();
-    }
 
     let mut out = Vec::new();
+    if elapsed_hours > MAX_FOLD_HOURS {
+        let skipped = elapsed_hours - MAX_FOLD_HOURS;
+        let first = current_hour.saturating_sub((MAX_FOLD_HOURS as i64) * HOUR_MS);
+        let reason = format!(
+            "fold capped at {MAX_FOLD_HOURS} hours; {skipped} earlier idle hours at the same gauge were not emitted"
+        );
+        out.extend((0..MAX_FOLD_HOURS).map(|offset| FoldedHour {
+            period_start_ms: first + (offset as i64) * HOUR_MS,
+            quantity: gauge.to_string(),
+            reason: Some(reason.clone()),
+        }));
+        state.last_fold_hour = current_hour;
+        state.gauge_changed_at_ms = current_hour;
+        state.pending_byte_ms = 0;
+    }
+
     let mut cursor = state.gauge_changed_at_ms;
-    let gauge = state.gauge_at_fold;
     while cursor < now_ms {
-        let hour_start = cursor.div_euclid(HOUR_MS) * HOUR_MS;
-        let hour_end = hour_start.saturating_add(HOUR_MS);
+        let hour_begin = hour_start(cursor);
+        let hour_end = hour_begin.saturating_add(HOUR_MS);
         let end = now_ms.min(hour_end);
         state.pending_byte_ms = state
             .pending_byte_ms
@@ -340,7 +329,7 @@ pub fn fold_storage(
         cursor = end;
         if cursor == hour_end {
             out.push(FoldedHour {
-                period_start_ms: hour_start,
+                period_start_ms: hour_begin,
                 quantity: quantity_from_byte_ms(state.pending_byte_ms),
                 reason: None,
             });
@@ -353,46 +342,215 @@ pub fn fold_storage(
     out
 }
 
+/// The emission watermark: facts for every hour before it are durably held
+/// by the ledger (`accepted` or `duplicate`).
+///
+/// It may not pass any of three things: the first hour whose counters are
+/// still open (`open_floor`), the first hour the storage fold has not yet
+/// completed (`fold_hour`, when the fold has started), and the earliest hour
+/// that still has a buffered fact, pending or flagged (`earliest_unsettled`).
+/// A flagged fact therefore holds the watermark until someone resolves it:
+/// the ledger does not hold that hour's fact, so the hour is not complete.
+/// The watermark never moves backwards.
+pub fn emission_watermark(
+    previous: i64,
+    open_floor: i64,
+    fold_hour: Option<i64>,
+    earliest_unsettled: Option<i64>,
+) -> i64 {
+    let bound = [Some(open_floor), fold_hour, earliest_unsettled]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(open_floor);
+    previous.max(bound)
+}
+
+/// One event of an ingest batch, exactly the `EmissionEvent` shape the
+/// account service's `handleUsageIngest` reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestEvent {
+    pub kind: String,
+    #[serde(rename = "factId")]
+    pub fact_id: String,
+    #[serde(rename = "accountId")]
+    pub account_id: String,
+    pub service: String,
+    pub resource: String,
+    pub quantity: String,
+    pub unit: String,
+    #[serde(rename = "periodStart")]
+    pub period_start: String,
+    #[serde(rename = "periodEnd")]
+    pub period_end: String,
+    #[serde(rename = "emittedAt")]
+    pub emitted_at: String,
+    #[serde(rename = "meterVersion")]
+    pub meter_version: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub supersedes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reason: Option<String>,
+}
+
+/// One per-account ingest batch (`IngestBatch` in the account service).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestBatch {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: String,
+    pub events: Vec<IngestEvent>,
+    /// The last hour, inclusive, whose facts are all durably in the ledger.
+    #[serde(
+        rename = "watermarkThroughHour",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub watermark_through_hour: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestOutcome {
+    #[serde(rename = "factId")]
+    pub fact_id: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The ingest's response body: one outcome per submitted fact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestResponse {
+    pub outcomes: Vec<IngestOutcome>,
+}
+
+/// What the producer does with one fact after the ingest answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settlement {
+    /// `accepted` or `duplicate`: the ledger durably holds the event, so the
+    /// fact leaves the buffer and the watermark may pass it.
+    Settled,
+    /// `conflict` or `rejected`: kept in the buffer, flagged for inspection,
+    /// never sent again automatically. The text is recorded on the row.
+    Flagged(String),
+    /// No usable outcome (missing from the vector, or a value this producer
+    /// does not know): the fact stays pending and is sent again next drain.
+    Retry,
+}
+
+pub fn settlement(outcome: Option<&IngestOutcome>) -> Settlement {
+    match outcome {
+        Some(outcome) => match outcome.outcome.as_str() {
+            "accepted" | "duplicate" => Settlement::Settled,
+            "conflict" => Settlement::Flagged("conflict".into()),
+            "rejected" => Settlement::Flagged(format!(
+                "rejected:{}",
+                outcome.reason.as_deref().unwrap_or("unspecified")
+            )),
+            _ => Settlement::Retry,
+        },
+        None => Settlement::Retry,
+    }
+}
+
+/// Build one ingest event from a buffered fact.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_event(
+    account_ulid: &str,
+    fact_id: String,
+    kind: &str,
+    resource: UsageResource,
+    quantity: String,
+    period_start_ms: i64,
+    emitted_at_ms: i64,
+    supersedes: Option<String>,
+    reason: Option<String>,
+) -> IngestEvent {
+    IngestEvent {
+        kind: kind.to_string(),
+        fact_id,
+        account_id: account_ulid.to_string(),
+        service: SERVICE.to_string(),
+        resource: resource.as_str().to_string(),
+        quantity,
+        unit: resource.unit().to_string(),
+        period_start: iso_hour(period_start_ms),
+        period_end: iso_hour(period_start_ms.saturating_add(HOUR_MS)),
+        emitted_at: iso_timestamp(emitted_at_ms),
+        meter_version: METER_VERSION.to_string(),
+        supersedes,
+        reason,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MINUTE_MS: i64 = 60 * 1000;
+
     #[test]
     fn fact_id_is_deterministic_and_uses_the_hour() {
-        let fact = fact_for(
-            [0; 16],
-            UsageResource::R2ClassAOps,
-            "2".into(),
-            1_750_000_000_000,
-            1_750_000_000_001,
-            UsageFactKind::Emission,
-            None,
-            None,
+        let account = account_ulid([0; 16]);
+        let start = iso_hour(1_750_000_000_000);
+        assert_eq!(
+            fact_id(UsageResource::R2ClassAOps, &account, &start),
+            "engram:r2_class_a_ops:00000000000000000000000000:2025-06-15T15"
         );
-        let again = fact_for(
-            [0; 16],
-            UsageResource::R2ClassAOps,
-            "2".into(),
-            1_750_000_000_000,
-            1_750_000_000_999,
-            UsageFactKind::Emission,
-            None,
-            None,
+        assert_eq!(start, "2025-06-15T15:00:00Z");
+        assert_eq!(
+            iso_hour(1_750_000_000_000 + HOUR_MS),
+            "2025-06-15T16:00:00Z"
         );
-        assert_eq!(fact.fact.fact_id, again.fact.fact_id);
-        assert_eq!(fact.fact.account_id, "00000000000000000000000000");
-        assert!(fact.fact.quantity.is_ascii());
+    }
+
+    #[test]
+    fn fold_emits_a_full_hour_at_the_gauge() {
+        let mut state = StorageFoldState::default();
+        assert!(fold_storage(&mut state, 1_000, 9 * HOUR_MS).is_empty());
+        let facts = fold_storage(&mut state, 1_000, 10 * HOUR_MS + 5);
+        assert_eq!(
+            facts,
+            vec![FoldedHour {
+                period_start_ms: 9 * HOUR_MS,
+                quantity: "1000".into(),
+                reason: None,
+            }]
+        );
+        // The current hour is not complete yet, so nothing more is emitted.
+        assert!(fold_storage(&mut state, 1_000, 10 * HOUR_MS + 20 * MINUTE_MS).is_empty());
     }
 
     #[test]
     fn fold_is_time_weighted_across_a_mid_hour_change() {
         let mut state = StorageFoldState::default();
         fold_storage(&mut state, 10, 9 * HOUR_MS);
-        fold_storage(&mut state, 20, 9 * HOUR_MS + 30 * 60 * 1000);
+        fold_storage(&mut state, 20, 9 * HOUR_MS + 30 * MINUTE_MS);
         let facts = fold_storage(&mut state, 20, 11 * HOUR_MS);
         assert_eq!(facts.len(), 2);
         assert_eq!(facts[0].quantity, "15");
         assert_eq!(facts[1].quantity, "20");
+        // 10 bytes for 20 minutes then 40 bytes for 40 minutes: 10/3 + 80/3.
+        let mut state = StorageFoldState::default();
+        fold_storage(&mut state, 10, 0);
+        fold_storage(&mut state, 40, 20 * MINUTE_MS);
+        let facts = fold_storage(&mut state, 40, HOUR_MS);
+        assert_eq!(facts[0].quantity, "30");
+        // One third of an hour does not terminate in base 10: truncated.
+        let mut state = StorageFoldState::default();
+        fold_storage(&mut state, 1, 0);
+        fold_storage(&mut state, 0, 20 * MINUTE_MS);
+        assert_eq!(fold_storage(&mut state, 0, HOUR_MS)[0].quantity, "0.333333");
+    }
+
+    #[test]
+    fn a_change_observed_with_an_earlier_clock_is_applied_not_dropped() {
+        let mut state = StorageFoldState::default();
+        fold_storage(&mut state, 10, 9 * HOUR_MS + 10 * MINUTE_MS);
+        fold_storage(&mut state, 30, 9 * HOUR_MS + 5 * MINUTE_MS);
+        assert_eq!(state.gauge_at_fold, 30);
+        let facts = fold_storage(&mut state, 30, 10 * HOUR_MS);
+        // 0..10 min before initialisation is not observed; 10..60 at 30 bytes.
+        assert_eq!(facts[0].quantity, "25");
     }
 
     #[test]
@@ -405,12 +563,112 @@ mod tests {
     }
 
     #[test]
-    fn fold_caps_a_long_idle_gap() {
+    fn fold_caps_a_long_idle_gap_and_uses_the_gauge_of_the_gap() {
         let mut state = StorageFoldState::default();
         fold_storage(&mut state, 3, 0);
-        let facts = fold_storage(&mut state, 9, (MAX_FOLD_HOURS as i64 + 4) * HOUR_MS + 1);
+        // The gauge changes to 9 after an idle gap four hours past the cap.
+        let now = (MAX_FOLD_HOURS as i64 + 4) * HOUR_MS + 30 * MINUTE_MS;
+        let facts = fold_storage(&mut state, 9, now);
         assert_eq!(facts.len(), MAX_FOLD_HOURS);
-        assert!(facts.iter().all(|fact| fact.quantity == "9"));
-        assert!(facts.iter().all(|fact| fact.reason.is_some()));
+        assert_eq!(facts[0].period_start_ms, 4 * HOUR_MS);
+        assert_eq!(
+            facts.last().unwrap().period_start_ms,
+            (MAX_FOLD_HOURS as i64 + 3) * HOUR_MS
+        );
+        // The gauge was 3 for the whole gap; 9 only takes effect now.
+        assert!(facts.iter().all(|fact| fact.quantity == "3"));
+        assert!(facts.iter().all(|fact| fact
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("4 earlier"))));
+        // The partial current hour carries 30 minutes at 3, then 30 at 9.
+        let next = fold_storage(&mut state, 9, now + 30 * MINUTE_MS);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].quantity, "6");
+        assert_eq!(next[0].reason, None);
+    }
+
+    #[test]
+    fn the_watermark_stops_at_the_earliest_unsettled_fact() {
+        let h = HOUR_MS;
+        // Everything before hour 5 is settled and hour 5 is still open.
+        assert_eq!(emission_watermark(0, 5 * h, Some(5 * h), None), 5 * h);
+        // A pending or flagged fact at hour 2 holds it at hour 2.
+        assert_eq!(
+            emission_watermark(0, 5 * h, Some(5 * h), Some(2 * h)),
+            2 * h
+        );
+        // The storage fold not yet past hour 3 holds it at hour 3.
+        assert_eq!(emission_watermark(0, 5 * h, Some(3 * h), None), 3 * h);
+        // It never moves backwards.
+        assert_eq!(
+            emission_watermark(4 * h, 5 * h, Some(5 * h), Some(2 * h)),
+            4 * h
+        );
+    }
+
+    #[test]
+    fn outcomes_settle_flag_or_retry() {
+        let outcome = |value: &str, reason: Option<&str>| IngestOutcome {
+            fact_id: "f".into(),
+            outcome: value.into(),
+            reason: reason.map(str::to_owned),
+        };
+        assert_eq!(
+            settlement(Some(&outcome("accepted", None))),
+            Settlement::Settled
+        );
+        assert_eq!(
+            settlement(Some(&outcome("duplicate", None))),
+            Settlement::Settled
+        );
+        assert_eq!(
+            settlement(Some(&outcome("conflict", None))),
+            Settlement::Flagged("conflict".into())
+        );
+        assert_eq!(
+            settlement(Some(&outcome("rejected", Some("unit_mismatch")))),
+            Settlement::Flagged("rejected:unit_mismatch".into())
+        );
+        assert_eq!(settlement(Some(&outcome("later", None))), Settlement::Retry);
+        assert_eq!(settlement(None), Settlement::Retry);
+    }
+
+    #[test]
+    fn an_ingest_event_matches_the_account_service_shape() {
+        let account = account_ulid([1; 16]);
+        let start = 1_750_000_000_000 - 1_750_000_000_000 % HOUR_MS;
+        let id = fact_id(UsageResource::EgressBytes, &account, &iso_hour(start));
+        let event = ingest_event(
+            &account,
+            id.clone(),
+            "emission",
+            UsageResource::EgressBytes,
+            "12".into(),
+            start,
+            start + HOUR_MS + 1_000,
+            None,
+            None,
+        );
+        let value = serde_json::to_value(IngestBatch {
+            schema_version: SCHEMA_VERSION.into(),
+            events: vec![event],
+            watermark_through_hour: None,
+        })
+        .unwrap();
+        let event = &value["events"][0];
+        assert_eq!(value["schemaVersion"], SCHEMA_VERSION);
+        assert!(value.get("watermarkThroughHour").is_none());
+        assert_eq!(event["factId"], id);
+        assert_eq!(event["unit"], "bytes");
+        assert_eq!(event["periodStart"], "2025-06-15T15:00:00Z");
+        assert_eq!(event["periodEnd"], "2025-06-15T16:00:00Z");
+        assert_eq!(event["service"], "engram");
+        assert!(event.get("supersedes").is_none());
+        // The account service recomputes the emission factId this way.
+        assert_eq!(
+            event["factId"].as_str().unwrap(),
+            format!("engram:egress_bytes:{account}:2025-06-15T15")
+        );
     }
 }

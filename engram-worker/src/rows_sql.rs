@@ -13,8 +13,12 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "metering.rs"]
+pub mod metering;
 #[path = "reclamation_tasks.rs"]
 pub mod reclamation_tasks;
+#[path = "usage_rows.rs"]
+pub mod usage_rows;
 
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const HARD_PARAMETER_CAP: usize = 100;
@@ -156,6 +160,22 @@ impl<T: Clone> Clone for Tracked<T> {
     }
 }
 
+/// Usage measured during one request beyond the route's own row counters:
+/// quantities counted in-band (R2 operations the object performs, the
+/// edge's meter post) and SQL rows the route counters deliberately leave
+/// out. `usage_rows::flush_request` records all of it once per request.
+#[derive(Debug, Default)]
+pub struct UsageTally {
+    pub counted: Mutex<metering::MeterDelta>,
+    /// Rows read by write statements (`INSERT ... SELECT`, `UPDATE ...
+    /// WHERE`). SQLite bills them; the route counters count only rows
+    /// written for such statements, and their budgets are declared that way.
+    pub statement_rows_read: AtomicU64,
+    /// Rows the usage buffer itself reads and writes (`usage_rows.rs`).
+    pub bookkeeping_rows_read: AtomicU64,
+    pub bookkeeping_rows_written: AtomicU64,
+}
+
 /// The per-request counter collector.
 #[derive(Debug, Clone)]
 pub struct RequestCounters {
@@ -166,6 +186,7 @@ pub struct RequestCounters {
     pub residual_sampled: u64,
     pub instance_nonce: String,
     pub gauge: Arc<InstanceGauge>,
+    pub usage: Arc<UsageTally>,
 }
 
 impl RequestCounters {
@@ -179,7 +200,37 @@ impl RequestCounters {
             residual_sampled,
             instance_nonce: gauge.nonce.clone(),
             gauge,
+            usage: Arc::new(UsageTally::default()),
         }
+    }
+
+    /// Count usage the object incurred outside SQL during this request.
+    pub fn add_usage(&self, delta: metering::MeterDelta) {
+        self.usage
+            .counted
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .add_assign(delta);
+    }
+
+    /// Everything this request has used so far: the counted quantities plus
+    /// every SQL row read or written, route rows and bookkeeping rows alike.
+    pub fn metered_usage(&self) -> metering::MeterDelta {
+        let mut delta = *self
+            .usage
+            .counted
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        delta.do_sql_rows_read = delta.do_sql_rows_read.saturating_add(
+            self.rows_read.load(Ordering::SeqCst)
+                + self.usage.statement_rows_read.load(Ordering::SeqCst)
+                + self.usage.bookkeeping_rows_read.load(Ordering::SeqCst),
+        );
+        delta.do_sql_rows_written = delta.do_sql_rows_written.saturating_add(
+            self.rows_written.load(Ordering::SeqCst)
+                + self.usage.bookkeeping_rows_written.load(Ordering::SeqCst),
+        );
+        delta
     }
 
     pub fn create_token(&self) -> TrackedToken {
@@ -423,6 +474,11 @@ pub trait SqlBackend: Send + Sync {
     }
 
     fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String>;
+    /// `execute`, also returning the rows the statement read. Backends that
+    /// cannot tell report zero.
+    fn execute_with_reads(&self, sql: &str, params: &[SqlParam]) -> Result<(u64, u64), String> {
+        Ok((self.execute(sql, params)?, 0))
+    }
     fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String>;
     fn query_typed<T: for<'de> Deserialize<'de>>(
         &self,
@@ -450,6 +506,16 @@ impl SqlBackend for worker::SqlStorage {
         let cursor = self.exec(sql, args).map_err(|e| e.to_string())?;
         let written = cursor.rows_written() as u64;
         Ok(written)
+    }
+
+    fn execute_with_reads(&self, sql: &str, params: &[SqlParam]) -> Result<(u64, u64), String> {
+        let args = if params.is_empty() {
+            None
+        } else {
+            Some(params.iter().map(|p| p.to_storage_value()).collect())
+        };
+        let cursor = self.exec(sql, args).map_err(|e| e.to_string())?;
+        Ok((cursor.rows_written() as u64, cursor.rows_read() as u64))
     }
 
     fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
@@ -591,11 +657,45 @@ impl<B: SqlBackend> CountingSql<B> {
 
     /// Direct statement execution outside trait reports rows read/written.
     pub fn exec_direct(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        let affected = self.backend.execute(sql, params)?;
+        let (affected, read) = self.backend.execute_with_reads(sql, params)?;
         self.counters
             .rows_written
             .fetch_add(affected, Ordering::SeqCst);
+        self.counters
+            .usage
+            .statement_rows_read
+            .fetch_add(read, Ordering::SeqCst);
         Ok(affected)
+    }
+
+    /// A usage-buffer write: metered, but outside the route's row counters.
+    pub fn exec_usage(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        let (affected, read) = self.backend.execute_with_reads(sql, params)?;
+        let usage = &self.counters.usage;
+        usage
+            .bookkeeping_rows_written
+            .fetch_add(affected, Ordering::SeqCst);
+        usage
+            .bookkeeping_rows_read
+            .fetch_add(read, Ordering::SeqCst);
+        Ok(affected)
+    }
+
+    /// A usage-buffer read: metered, but outside the route's row counters.
+    pub fn query_usage<T: for<'de> Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<Tracked<T>>, String> {
+        let (rows, count) = self.backend.query_typed::<T>(sql, params)?;
+        self.counters
+            .usage
+            .bookkeeping_rows_read
+            .fetch_add(count as u64, Ordering::SeqCst);
+        Ok(rows
+            .into_iter()
+            .map(|row| Tracked::new(row, self.counters.create_token()))
+            .collect())
     }
 
     /// Direct query outside trait reports non-zero rows read.
@@ -671,6 +771,9 @@ pub enum PublishReply {
     Reserved,
     Claimed {
         classifications: Vec<ClaimClassification>,
+        /// Uploads this batch newly admitted; see `upload_claim_count`.
+        #[serde(default)]
+        uploads: u64,
     },
     HeadCasBegun,
     HeadCasPageReady {
@@ -678,6 +781,35 @@ pub enum PublishReply {
     },
     HeadCasCommitted,
     JournalAppended,
+}
+
+/// The object PUTs a claim batch admits: its NEW `Upload` claims.
+///
+/// Object PUTs run at the edge without any Durable Object call (the edge
+/// checks the claim receipt instead), so the account object meters them
+/// here, one PUT per upload claim it creates. A reused object is not an
+/// upload, and neither is a claim that repeats one this reservation already
+/// holds: the classification reports it as `upload: true` again so the
+/// client may resend it, but it was counted when first claimed.
+///
+/// That makes the count a known undercount, never an overcount: a PUT the
+/// client retries after a lost response, or resends because a batch was
+/// retried, is a real R2 operation this does not see. Only the edge sees
+/// every PUT, and giving it a meter call per PUT is the Durable Object round
+/// trip the upload path is designed to avoid.
+pub fn upload_claim_count(effects: &[Effect]) -> u64 {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                Effect::InsertReservationHold(ReservationHoldRow {
+                    kind: ReservationHoldKind::Upload,
+                    ..
+                })
+            )
+        })
+        .count() as u64
 }
 
 /// A device key and the roster pseudonym the control chain binds it to.
@@ -990,8 +1122,12 @@ pub fn process_publish<S: AccountRows>(
                 state: ReservationState::Open,
                 unspent: reservation.unspent_allotment,
             });
+            let uploads = upload_claim_count(&effects);
             rows.apply(&effects)?;
-            Ok(PublishReply::Claimed { classifications })
+            Ok(PublishReply::Claimed {
+                classifications,
+                uploads,
+            })
         }
         PublishRequest::HeadCasBegin {
             declaration,
@@ -2065,7 +2201,7 @@ impl<B: SqlBackend> SqlRows<B> {
             // Delete-claim candidates only: unreferenced rows not yet Deleted.
             "CREATE INDEX IF NOT EXISTS v2_objects_unreferenced ON v2_objects(unreferenced_since, object_id) WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3)",
         ];
-        for statement in SCHEMA {
+        for statement in SCHEMA.iter().chain(usage_rows::USAGE_SCHEMA) {
             self.counting
                 .exec_direct(statement, &[])
                 .map_err(RowsError::Storage)?;
@@ -2286,6 +2422,12 @@ impl<B: SqlBackend> SqlRows<B> {
                 }
             }
             return Ok(());
+        }
+        if let Effect::UpdateRegisters(row) = effect {
+            // The storage fold sees every change of `used_bytes`, in the same
+            // transaction as the change: that is what makes the byte-hours of
+            // each completed hour exact (see `metering::fold_storage`).
+            usage_rows::observe_gauge(self, row.used_bytes, self.request_now)?;
         }
         if let Effect::UpdateRoster(roster) = effect {
             self.counting

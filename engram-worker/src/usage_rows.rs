@@ -1,0 +1,593 @@
+//! The account object's usage buffer (`METERING.md`): open-hour counters,
+//! pending facts, and the register row holding the storage fold, the open
+//! floor and the emission watermark.
+//!
+//! Every read here is keyed or paged: one register row, one open-hour row,
+//! at most `SEAL_PAGE_HOURS` open rows when sealing, at most
+//! `metering::MAX_INGEST_BATCH` pending facts per drain, and indexed MIN
+//! probes. Pending and flagged totals are maintained counters, so the
+//! `/state` view never counts the buffer.
+//!
+//! Rows this module reads and writes are counted apart from the route's own
+//! rows (`CountingSql::exec_usage`): they are real billed rows and go into the
+//! metered totals, but they are bookkeeping, not route work, so the per-route
+//! row budgets and the row-counter headers do not see them.
+
+use super::metering::{self, MeterDelta, StorageFoldState, UsageResource, HOUR_MS};
+use super::*;
+
+/// `v2_tasks.kind` of the usage drain. It is not a `TaskKind`: that enum is
+/// the shared reclamation-and-publish schedule in `engram-core`, and the drain
+/// is a Worker-only concern. The code sits above every `TaskKind` code.
+pub const USAGE_DRAIN_TASK: i64 = 20;
+/// How long after an hour closes the drain wakes to seal and send it. The
+/// slack lets requests that started just before the boundary finish first.
+pub const DRAIN_SLACK_MS: u64 = 5 * 60 * 1000;
+/// Retry delay after a drain that could not reach the ingest or made no
+/// progress.
+pub const DRAIN_RETRY_MS: u64 = 15 * 60 * 1000;
+/// Open-hour rows sealed per drain run. An account normally has one or two.
+pub const SEAL_PAGE_HOURS: usize = 48;
+
+pub const FACT_PENDING: i64 = 0;
+pub const FACT_FLAGGED: i64 = 1;
+
+pub const USAGE_SCHEMA: &[&str] = &[
+    // One row per UTC hour that is still accepting counts.
+    "CREATE TABLE IF NOT EXISTS v2_usage_open (hour INTEGER PRIMARY KEY, r2_class_a_ops INTEGER NOT NULL, r2_class_b_ops INTEGER NOT NULL, do_sql_rows_written INTEGER NOT NULL, do_sql_rows_read INTEGER NOT NULL, do_requests INTEGER NOT NULL, worker_requests INTEGER NOT NULL, egress_bytes INTEGER NOT NULL)",
+    // One row per (resource, hour) emission, plus correction rows. The
+    // ledger's factId is derived at send time from the account id, which a
+    // brand-new account has not recorded yet when its first facts are made.
+    "CREATE TABLE IF NOT EXISTS v2_usage_facts (fact_key TEXT PRIMARY KEY, resource TEXT NOT NULL, period_start INTEGER NOT NULL, quantity TEXT NOT NULL, kind TEXT NOT NULL, supersedes TEXT, reason TEXT, state INTEGER NOT NULL, outcome TEXT, created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS v2_usage_facts_pending ON v2_usage_facts(state, period_start, fact_key)",
+    "CREATE INDEX IF NOT EXISTS v2_usage_facts_period ON v2_usage_facts(period_start)",
+    "CREATE TABLE IF NOT EXISTS v2_usage_meta (id INTEGER PRIMARY KEY CHECK(id = 1), watermark INTEGER NOT NULL, open_floor INTEGER NOT NULL, pending_facts INTEGER NOT NULL, flagged_facts INTEGER NOT NULL, fold_initialized INTEGER NOT NULL, last_fold_hour INTEGER NOT NULL, gauge_at_fold INTEGER NOT NULL, gauge_changed_at INTEGER NOT NULL, pending_byte_ms TEXT NOT NULL)",
+];
+
+/// The usage register row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageMeta {
+    /// Start of the first hour not yet complete in the ledger (ms, UTC).
+    pub watermark: i64,
+    /// Start of the first hour still accepting counts. Counts that arrive
+    /// with an earlier clock land here, never in an hour already sealed.
+    pub open_floor: i64,
+    pub pending_facts: i64,
+    pub flagged_facts: i64,
+    pub fold: StorageFoldState,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetaRow {
+    watermark: i64,
+    open_floor: i64,
+    pending_facts: i64,
+    flagged_facts: i64,
+    fold_initialized: i64,
+    last_fold_hour: i64,
+    gauge_at_fold: i64,
+    gauge_changed_at: i64,
+    pending_byte_ms: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRow {
+    hour: i64,
+    r2_class_a_ops: i64,
+    r2_class_b_ops: i64,
+    do_sql_rows_written: i64,
+    do_sql_rows_read: i64,
+    do_requests: i64,
+    worker_requests: i64,
+    egress_bytes: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScalarRow {
+    scalar: Option<i64>,
+}
+
+/// One buffered fact waiting to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PendingFact {
+    pub fact_key: String,
+    pub resource: String,
+    pub period_start: i64,
+    pub quantity: String,
+    pub kind: String,
+    pub supersedes: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SealReport {
+    pub hours_sealed: usize,
+    pub facts_added: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OutcomeReport {
+    pub settled: usize,
+    pub flagged: usize,
+    pub retry: usize,
+    pub watermark: i64,
+}
+
+fn storage(error: String) -> RowsError {
+    RowsError::Storage(error)
+}
+
+fn int(value: u64) -> SqlParam {
+    SqlParam::Integer(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn count(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+impl<B: SqlBackend> SqlRows<B> {
+    fn usage_exec(&self, sql: &str, params: &[SqlParam]) -> R<u64> {
+        self.counting.exec_usage(sql, params).map_err(storage)
+    }
+
+    fn usage_query<T: for<'de> Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> R<Vec<Tracked<T>>> {
+        self.counting.query_usage(sql, params).map_err(storage)
+    }
+
+    fn usage_scalar(&self, sql: &str, params: &[SqlParam]) -> R<Option<i64>> {
+        Ok(self
+            .usage_query::<ScalarRow>(sql, params)?
+            .first()
+            .and_then(|row| row.scalar))
+    }
+
+    /// The usage register row; a zeroed row is created the first time.
+    pub fn usage_meta(&self) -> R<UsageMeta> {
+        let rows = self.usage_query::<MetaRow>(
+            "SELECT watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,gauge_at_fold,gauge_changed_at,pending_byte_ms FROM v2_usage_meta WHERE id=1",
+            &[],
+        )?;
+        let Some(row) = rows.first() else {
+            let meta = UsageMeta::default();
+            self.save_usage_meta(&meta)?;
+            return Ok(meta);
+        };
+        Ok(UsageMeta {
+            watermark: row.watermark,
+            open_floor: row.open_floor,
+            pending_facts: row.pending_facts,
+            flagged_facts: row.flagged_facts,
+            fold: StorageFoldState {
+                initialized: row.fold_initialized != 0,
+                last_fold_hour: row.last_fold_hour,
+                gauge_at_fold: count(row.gauge_at_fold),
+                gauge_changed_at_ms: row.gauge_changed_at,
+                // Stored as text: bytes times milliseconds exceeds an SQLite
+                // integer past roughly 2.5 TB held for a full hour.
+                pending_byte_ms: row.pending_byte_ms.parse().map_err(|_| {
+                    RowsError::Storage("usage register pending_byte_ms is not a number".into())
+                })?,
+            },
+        })
+    }
+
+    fn save_usage_meta(&self, meta: &UsageMeta) -> R<()> {
+        self.usage_exec(
+            "INSERT OR REPLACE INTO v2_usage_meta(id,watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,gauge_at_fold,gauge_changed_at,pending_byte_ms) VALUES (1,?,?,?,?,?,?,?,?,?)",
+            &[
+                SqlParam::Integer(meta.watermark),
+                SqlParam::Integer(meta.open_floor),
+                SqlParam::Integer(meta.pending_facts),
+                SqlParam::Integer(meta.flagged_facts),
+                SqlParam::Integer(i64::from(meta.fold.initialized)),
+                SqlParam::Integer(meta.fold.last_fold_hour),
+                int(meta.fold.gauge_at_fold),
+                SqlParam::Integer(meta.fold.gauge_changed_at_ms),
+                SqlParam::Text(meta.fold.pending_byte_ms.to_string()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Buffer one emission. Returns whether a row was added: a fact for the
+    /// same resource and hour already buffered is left as it is.
+    fn insert_emission(
+        &self,
+        meta: &mut UsageMeta,
+        resource: UsageResource,
+        period_start: i64,
+        quantity: String,
+        reason: Option<String>,
+        now: u64,
+    ) -> R<bool> {
+        let added = self.usage_exec(
+            "INSERT OR IGNORE INTO v2_usage_facts(fact_key,resource,period_start,quantity,kind,supersedes,reason,state,outcome,created_at) VALUES (?,?,?,?,'emission',NULL,?,?,NULL,?)",
+            &[
+                SqlParam::Text(format!("{}@{period_start}", resource.as_str())),
+                SqlParam::Text(resource.as_str().into()),
+                SqlParam::Integer(period_start),
+                SqlParam::Text(quantity),
+                reason.map_or(SqlParam::Null, SqlParam::Text),
+                SqlParam::Integer(FACT_PENDING),
+                int(now),
+            ],
+        )? != 0;
+        if added {
+            meta.pending_facts += 1;
+        }
+        Ok(added)
+    }
+}
+
+/// Add counted quantities to the open hour. `now` is the request clock; a
+/// clock earlier than the open floor counts into the floor hour instead, so
+/// an hour is never reopened after it was sealed.
+pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u64) -> R<()> {
+    if delta.is_zero() {
+        return Ok(());
+    }
+    let meta = rows.usage_meta()?;
+    upsert_open_hour(rows, &meta, delta, now)
+}
+
+fn upsert_open_hour<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &UsageMeta,
+    delta: MeterDelta,
+    now: u64,
+) -> R<()> {
+    let hour = metering::hour_start(now as i64).max(meta.open_floor);
+    rows.usage_exec(
+        "INSERT INTO v2_usage_open(hour,r2_class_a_ops,r2_class_b_ops,do_sql_rows_written,do_sql_rows_read,do_requests,worker_requests,egress_bytes) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(hour) DO UPDATE SET r2_class_a_ops=r2_class_a_ops+excluded.r2_class_a_ops, r2_class_b_ops=r2_class_b_ops+excluded.r2_class_b_ops, do_sql_rows_written=do_sql_rows_written+excluded.do_sql_rows_written, do_sql_rows_read=do_sql_rows_read+excluded.do_sql_rows_read, do_requests=do_requests+excluded.do_requests, worker_requests=worker_requests+excluded.worker_requests, egress_bytes=egress_bytes+excluded.egress_bytes",
+        &[
+            SqlParam::Integer(hour),
+            int(delta.r2_class_a_ops),
+            int(delta.r2_class_b_ops),
+            int(delta.do_sql_rows_written),
+            int(delta.do_sql_rows_read),
+            int(delta.do_requests),
+            int(delta.worker_requests),
+            int(delta.egress_bytes),
+        ],
+    )?;
+    arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)
+}
+
+/// Record one request's (or one alarm page's) usage: the quantities counted
+/// during it, `extra` (the request itself), and every SQL row it read or
+/// wrote, bookkeeping included.
+///
+/// This runs once, last. Its own register read and drain-task arm are made
+/// before the totals are taken, so they are included; the single statement
+/// that records the totals is added as one written row.
+pub fn flush_request<B: SqlBackend>(rows: &SqlRows<B>, extra: MeterDelta, now: u64) -> R<()> {
+    let meta = rows.usage_meta()?;
+    let hour = metering::hour_start(now as i64).max(meta.open_floor);
+    arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
+    let mut delta = rows.counting.counters().metered_usage();
+    delta.add_assign(extra);
+    delta.do_sql_rows_written = delta.do_sql_rows_written.saturating_add(1);
+    upsert_open_hour(rows, &meta, delta, now)
+}
+
+/// Arm the drain unless it is already armed (any existing deadline is kept).
+pub fn arm_drain<B: SqlBackend>(rows: &SqlRows<B>, deadline: u64) -> R<()> {
+    rows.usage_exec(
+        "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?)",
+        &[SqlParam::Integer(USAGE_DRAIN_TASK), int(deadline)],
+    )?;
+    Ok(())
+}
+
+/// Set the drain's next deadline, or clear it when there is nothing to drain.
+pub fn set_drain_deadline<B: SqlBackend>(rows: &SqlRows<B>, deadline: Option<u64>) -> R<()> {
+    match deadline {
+        Some(deadline) => rows.usage_exec(
+            "INSERT OR REPLACE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?)",
+            &[SqlParam::Integer(USAGE_DRAIN_TASK), int(deadline)],
+        )?,
+        None => rows.usage_exec(
+            "DELETE FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[SqlParam::Integer(USAGE_DRAIN_TASK)],
+        )?,
+    };
+    Ok(())
+}
+
+pub fn drain_deadline<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
+    Ok(rows
+        .usage_scalar(
+            "SELECT deadline AS scalar FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[SqlParam::Integer(USAGE_DRAIN_TASK)],
+        )?
+        .map(count))
+}
+
+pub fn drain_due<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
+    Ok(drain_deadline(rows)?.is_some_and(|deadline| deadline <= now))
+}
+
+/// Integrate a change of the `used_bytes` register. Called by the effect
+/// that writes the register, inside the same storage transaction, with the
+/// new value; completed hours become pending `r2_storage_byte_hours` facts.
+///
+/// A request clock of zero means no request time was supplied (host tests
+/// that drive the rows directly); production always sets one, and folding at
+/// the epoch would emit a month of meaningless hours, so it is skipped.
+pub fn observe_gauge<B: SqlBackend>(rows: &SqlRows<B>, used_bytes: u64, now: u64) -> R<()> {
+    if now == 0 {
+        return Ok(());
+    }
+    let mut meta = rows.usage_meta()?;
+    if meta.fold.initialized && meta.fold.gauge_at_fold == used_bytes {
+        // The gauge is unchanged, so leaving the fold alone is exact: the
+        // next fold integrates from the last observation at this same value.
+        return Ok(());
+    }
+    fold_into_buffer(rows, &mut meta, used_bytes, now)?;
+    rows.save_usage_meta(&meta)
+}
+
+fn fold_into_buffer<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    meta: &mut UsageMeta,
+    used_bytes: u64,
+    now: u64,
+) -> R<usize> {
+    let mut added = 0;
+    for hour in metering::fold_storage(&mut meta.fold, used_bytes, now as i64) {
+        // An hour with nothing stored is not emitted: below the watermark,
+        // an hour with no fact means zero.
+        if hour.quantity == "0" {
+            continue;
+        }
+        added += usize::from(rows.insert_emission(
+            meta,
+            UsageResource::R2StorageByteHours,
+            hour.period_start_ms,
+            hour.quantity,
+            hour.reason,
+            now,
+        )?);
+    }
+    Ok(added)
+}
+
+/// Turn every completed hour into pending facts: fold storage up to `now`
+/// and seal the open counter rows of hours before `now`'s hour.
+pub fn seal_and_fold<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealReport> {
+    let mut meta = rows.usage_meta()?;
+    let used_bytes = rows
+        .usage_scalar(
+            "SELECT used_bytes AS scalar FROM v2_registers WHERE id=1",
+            &[],
+        )?
+        .map_or(0, count);
+    let mut report = SealReport {
+        facts_added: fold_into_buffer(rows, &mut meta, used_bytes, now)?,
+        ..SealReport::default()
+    };
+    let current_hour = metering::hour_start(now as i64);
+    let open = rows.usage_query::<OpenRow>(
+        "SELECT hour,r2_class_a_ops,r2_class_b_ops,do_sql_rows_written,do_sql_rows_read,do_requests,worker_requests,egress_bytes FROM v2_usage_open WHERE hour<? ORDER BY hour LIMIT ?",
+        &[
+            SqlParam::Integer(current_hour),
+            int(SEAL_PAGE_HOURS as u64),
+        ],
+    )?;
+    let mut next_floor = current_hour;
+    for row in open.iter() {
+        let delta = MeterDelta {
+            r2_class_a_ops: count(row.r2_class_a_ops),
+            r2_class_b_ops: count(row.r2_class_b_ops),
+            do_sql_rows_written: count(row.do_sql_rows_written),
+            do_sql_rows_read: count(row.do_sql_rows_read),
+            do_requests: count(row.do_requests),
+            worker_requests: count(row.worker_requests),
+            egress_bytes: count(row.egress_bytes),
+        };
+        for (resource, quantity) in delta.values() {
+            if quantity == 0 {
+                continue;
+            }
+            report.facts_added += usize::from(rows.insert_emission(
+                &mut meta,
+                resource,
+                row.hour,
+                quantity.to_string(),
+                None,
+                now,
+            )?);
+        }
+        rows.usage_exec(
+            "DELETE FROM v2_usage_open WHERE hour=?",
+            &[SqlParam::Integer(row.hour)],
+        )?;
+        report.hours_sealed += 1;
+        next_floor = row.hour + HOUR_MS;
+    }
+    if open.len() < SEAL_PAGE_HOURS {
+        next_floor = current_hour;
+    }
+    meta.open_floor = meta.open_floor.max(next_floor);
+    meta.watermark = current_watermark(rows, &meta)?;
+    rows.save_usage_meta(&meta)?;
+    Ok(report)
+}
+
+/// Pending facts to send next, oldest hour first.
+pub fn pending_batch<B: SqlBackend>(rows: &SqlRows<B>, limit: usize) -> R<Vec<PendingFact>> {
+    Ok(rows
+        .usage_query::<PendingFact>(
+            "SELECT fact_key,resource,period_start,quantity,kind,supersedes,reason FROM v2_usage_facts WHERE state=? ORDER BY period_start,fact_key LIMIT ?",
+            &[SqlParam::Integer(FACT_PENDING), int(limit as u64)],
+        )?
+        .into_iter()
+        .map(Tracked::into_inner)
+        .collect())
+}
+
+/// The ingest batch for `facts`, plus the (factId, fact_key) pairs that map
+/// the ingest's outcome vector back to buffer rows. `account_hex` is the
+/// account id as it appears in request paths.
+pub fn build_batch(
+    account_hex: &str,
+    facts: &[PendingFact],
+    watermark: i64,
+    now: u64,
+) -> R<(metering::IngestBatch, Vec<(String, String)>)> {
+    let account = cursor_blob::<16>(Some(account_hex.to_owned()))?
+        .ok_or_else(|| RowsError::InvalidInput("empty account identity".into()))?;
+    let account = metering::account_ulid(account);
+    let mut events = Vec::with_capacity(facts.len());
+    let mut sent = Vec::with_capacity(facts.len());
+    for fact in facts {
+        let resource = UsageResource::parse(&fact.resource).ok_or_else(|| {
+            RowsError::InvalidInput(format!("buffered unknown resource {}", fact.resource))
+        })?;
+        let emission_id =
+            metering::fact_id(resource, &account, &metering::iso_hour(fact.period_start));
+        // A correction row names the fact it corrects; its own id is its key.
+        let id = if fact.kind == "correction" {
+            format!("{emission_id}:{}", fact.fact_key)
+        } else {
+            emission_id
+        };
+        events.push(metering::ingest_event(
+            &account,
+            id.clone(),
+            &fact.kind,
+            resource,
+            fact.quantity.clone(),
+            fact.period_start,
+            now as i64,
+            fact.supersedes.clone(),
+            fact.reason.clone(),
+        ));
+        sent.push((id, fact.fact_key.clone()));
+    }
+    Ok((
+        metering::IngestBatch {
+            schema_version: metering::SCHEMA_VERSION.into(),
+            events,
+            watermark_through_hour: (watermark >= HOUR_MS)
+                .then(|| metering::iso_hour(watermark - HOUR_MS)),
+        },
+        sent,
+    ))
+}
+
+/// Apply the ingest's per-fact outcome vector to the facts that were sent.
+///
+/// `accepted` and `duplicate` delete the fact: the ledger holds it. A
+/// `conflict` or `rejected` fact is flagged with the outcome text and never
+/// selected for sending again. A fact with no usable outcome stays pending.
+/// The watermark is recomputed afterwards and can only pass settled facts.
+pub fn apply_outcomes<B: SqlBackend>(
+    rows: &mut SqlRows<B>,
+    sent: &[(String, String)],
+    response: &metering::IngestResponse,
+) -> R<OutcomeReport> {
+    let outcomes: std::collections::HashMap<&str, &metering::IngestOutcome> = response
+        .outcomes
+        .iter()
+        .map(|outcome| (outcome.fact_id.as_str(), outcome))
+        .collect();
+    let mut meta = rows.usage_meta()?;
+    let mut report = OutcomeReport::default();
+    for (fact_id, fact_key) in sent {
+        match metering::settlement(outcomes.get(fact_id.as_str()).copied()) {
+            metering::Settlement::Settled => {
+                let removed = rows.usage_exec(
+                    "DELETE FROM v2_usage_facts WHERE fact_key=? AND state=?",
+                    &[
+                        SqlParam::Text(fact_key.clone()),
+                        SqlParam::Integer(FACT_PENDING),
+                    ],
+                )?;
+                if removed != 0 {
+                    meta.pending_facts -= 1;
+                    report.settled += 1;
+                }
+            }
+            metering::Settlement::Flagged(outcome) => {
+                let flagged = rows.usage_exec(
+                    "UPDATE v2_usage_facts SET state=?, outcome=? WHERE fact_key=? AND state=?",
+                    &[
+                        SqlParam::Integer(FACT_FLAGGED),
+                        SqlParam::Text(outcome),
+                        SqlParam::Text(fact_key.clone()),
+                        SqlParam::Integer(FACT_PENDING),
+                    ],
+                )?;
+                if flagged != 0 {
+                    meta.pending_facts -= 1;
+                    meta.flagged_facts += 1;
+                    report.flagged += 1;
+                }
+            }
+            metering::Settlement::Retry => report.retry += 1,
+        }
+    }
+    meta.watermark = current_watermark(rows, &meta)?;
+    report.watermark = meta.watermark;
+    rows.save_usage_meta(&meta)?;
+    Ok(report)
+}
+
+/// The watermark the buffer allows now (see `metering::emission_watermark`).
+fn current_watermark<B: SqlBackend>(rows: &SqlRows<B>, meta: &UsageMeta) -> R<i64> {
+    let earliest_unsettled = rows.usage_scalar(
+        "SELECT MIN(period_start) AS scalar FROM v2_usage_facts",
+        &[],
+    )?;
+    Ok(metering::emission_watermark(
+        meta.watermark,
+        meta.open_floor,
+        meta.fold.initialized.then_some(meta.fold.last_fold_hour),
+        earliest_unsettled,
+    ))
+}
+
+/// When the drain should run next: now if pending facts remain and the last
+/// run made progress, after a retry delay if it made none, at the close of
+/// the earliest open hour if only open counters remain, otherwise never.
+pub fn next_drain_deadline<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    now: u64,
+    made_progress: bool,
+) -> R<Option<u64>> {
+    let pending = rows
+        .usage_scalar(
+            "SELECT 1 AS scalar FROM v2_usage_facts WHERE state=? LIMIT 1",
+            &[SqlParam::Integer(FACT_PENDING)],
+        )?
+        .is_some();
+    if pending {
+        return Ok(Some(if made_progress {
+            now
+        } else {
+            now.saturating_add(DRAIN_RETRY_MS)
+        }));
+    }
+    Ok(rows
+        .usage_scalar("SELECT MIN(hour) AS scalar FROM v2_usage_open", &[])?
+        .map(|hour| count(hour + HOUR_MS) + DRAIN_SLACK_MS))
+}
+
+/// The `/state` view of the usage buffer.
+pub fn usage_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
+    let meta = rows.usage_meta()?;
+    Ok(serde_json::json!({
+        "pending_facts": meta.pending_facts,
+        "flagged_facts": meta.flagged_facts,
+        "emitted_watermark": meta.watermark,
+        "emitted_watermark_hour": (meta.watermark > 0).then(|| metering::iso_hour(meta.watermark)),
+        "open_floor": meta.open_floor,
+        "drain_deadline": drain_deadline(rows)?,
+    }))
+}
