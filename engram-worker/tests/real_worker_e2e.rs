@@ -12,12 +12,15 @@ use engram_core::client_ops::{
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
-use real_worker::{runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness};
+use real_worker::{
+    in_scenario, runtime_availability, RuntimeAvailability, ScenarioMutex, V2Credential,
+    WorkerHarness,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-type Scenario = fn(&Mutex<WorkerHarness>) -> Result<(), String>;
+type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
@@ -218,7 +221,7 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
 ];
 
 enum SuiteFixture {
-    Available(Box<Mutex<WorkerHarness>>),
+    Available(Box<ScenarioMutex<WorkerHarness>>),
     Missing(String),
     Failed(String),
 }
@@ -251,7 +254,7 @@ fn main() -> ExitCode {
     let fixture = Arc::new(match availability {
         RuntimeAvailability::Missing(reason) => SuiteFixture::Missing(reason),
         RuntimeAvailability::Available(wrangler) => match WorkerHarness::start(wrangler, &[]) {
-            Ok(harness) => SuiteFixture::Available(Box::new(Mutex::new(harness))),
+            Ok(harness) => SuiteFixture::Available(Box::new(ScenarioMutex::new(harness))),
             Err(error) => SuiteFixture::Failed(format!(
                 "real Worker runtime was present but failed to start: {error}"
             )),
@@ -305,7 +308,9 @@ fn main() -> ExitCode {
 
 fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> Trial {
     Trial::test(name, move || match fixture.as_ref() {
-        SuiteFixture::Available(harness) => scenario(harness).map_err(Failed::from),
+        SuiteFixture::Available(harness) => {
+            in_scenario(name, || scenario(harness)).map_err(Failed::from)
+        }
         SuiteFixture::Missing(reason) => Err(Failed::from(format!(
             "real Worker runtime unavailable: {reason}"
         ))),
@@ -701,7 +706,7 @@ fn now_ms() -> u64 {
 }
 
 fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let account = [0x31; 16];
     let device = SigningKey::from_bytes(&[0x32; 32]);
@@ -723,7 +728,7 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     );
     let control_head = engram_core::control::record_hash(&record);
     let record = engram_core::control::record_to_bytes(&record);
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut client = harness.client_for_account(account)?;
     let request = serde_json::json!({
         "operation": "genesis_create",
@@ -758,7 +763,7 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
 }
 
 fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let account = [0x41; 16];
     let device = SigningKey::from_bytes(&[0x42; 32]);
@@ -779,7 +784,7 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
     );
     let genesis_head = engram_core::control::record_hash(&genesis_record);
     let genesis_record = engram_core::control::record_to_bytes(&genesis_record);
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut client = harness.client_for_account(account)?;
     let genesis = serde_json::json!({
         "operation": "genesis_create",
@@ -907,7 +912,7 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
 }
 
 fn required_runtime_mode_missing_exits_nonzero(
-    _harness: &Mutex<WorkerHarness>,
+    _harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let missing = RuntimeAvailability::Missing("SKIPPED: wrangler missing".into());
     if evaluate_runtime_entry(true, &missing).is_ok() {
@@ -925,7 +930,7 @@ fn required_runtime_mode_missing_exits_nonzero(
 /// dead owner is a real pid that has exited, not a made-up number.
 #[cfg(unix)]
 fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
-    _harness: &Mutex<WorkerHarness>,
+    _harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -1020,7 +1025,7 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
 }
 
 fn a_panic_inside_the_account_object_reaches_the_log(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     // A panic aborts the object: the caller sees only "instance no longer
     // active" and analytics records a bare `scriptThrewException`. The
@@ -1029,7 +1034,7 @@ fn a_panic_inside_the_account_object_reaches_the_log(
     // retained logs. This trial pins that the message reaches the log.
     const MARK: &str = "Rust panic";
     const MESSAGE: &str = "deliberate test panic inside the account object";
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     // Every trial shares one runtime, so the account seed must be unique.
     let account = V2Account::create(&harness, 0x7c, 1_000_000)?;
     if harness.logs().contains(MESSAGE) {
@@ -1068,9 +1073,9 @@ fn a_panic_inside_the_account_object_reaches_the_log(
 }
 
 fn negative_trial_retaining_row_fails_residual_assertion(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0x51, 1_000_000)?;
     let retained = account.client.post_v2(
         account.id,
@@ -1090,9 +1095,9 @@ fn negative_trial_retaining_row_fails_residual_assertion(
 }
 
 fn negative_trial_forced_restart_fails_with_nonce_mismatch(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let account = V2Account::create(&harness, 0x52, 1_000_000)?;
     let graded = account.client.state(account.id)?;
     let before = graded
@@ -1110,9 +1115,9 @@ fn negative_trial_forced_restart_fails_with_nonce_mismatch(
 }
 
 fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x53, 1_000_000)?;
     let object_id = [0x21; 16];
     let pub_id = [0x31; 16];
@@ -1154,9 +1159,9 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
 }
 
 fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x54, 1_000_000)?;
     let object_id = [0xAB; 16];
     let pub_id = [0x32; 16];
@@ -1193,9 +1198,9 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
 }
 
 fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x55, 1_000_000)?;
     let pub_id = [0x71; 16];
     let object_id = [0x72; 16];
@@ -1260,9 +1265,9 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
 }
 
 fn concurrent_abandoned_publications_all_release_quota(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x6f, 1_000_000)?;
     let deadline = now_ms().saturating_add(600_000);
     let mut charged = 0usize;
@@ -1330,9 +1335,9 @@ fn concurrent_abandoned_publications_all_release_quota(
 }
 
 fn edge_forwards_the_enable_attestation_header_to_the_account_do(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let account = [0x56; 16];
     let device = SigningKey::from_bytes(&[0x57; 32]);
     let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
@@ -1397,9 +1402,9 @@ fn device_auth_request(
 }
 
 fn auth_nonce_write_is_observed_by_replay_and_bearers_are_refused(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x58, 1_000_000)?;
     let device = account.device.clone();
     let control_head = account.control_head;
@@ -1424,9 +1429,9 @@ fn auth_nonce_write_is_observed_by_replay_and_bearers_are_refused(
 }
 
 fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x59, 1_000_000)?;
     let rotated = SigningKey::from_bytes(&[0x6a; 32]);
     let rotated_pseudonym =
@@ -1506,9 +1511,9 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
 }
 
 fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x5a, 1_000_000)?;
     let pub_id = [0x81; 16];
     let object_id = [0x82; 16];
@@ -1722,10 +1727,10 @@ fn assert_chain_tail(
 /// read back from the Worker ends with that exact record, and the registers
 /// equal the record's arguments.
 fn destructive_lifecycle_acts_need_a_device_signature(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use engram_core::control::{EntryFloor, LifecycleAct};
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0xE1, 1_000_000)?;
     let unknown_object = [0xE9; 16];
     harness.seed_v2_protected_unknown_object(account.id, unknown_object)?;
@@ -1911,9 +1916,9 @@ fn destructive_lifecycle_acts_need_a_device_signature(
 /// the request: a request naming other retention values, and old-style
 /// operation fields, leaves the registers equal to the signed record.
 fn signed_retention_applies_the_record_not_the_request(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xE2, 1_000_000)?;
     let wire = signed_lifecycle(
         &account.client,
@@ -1981,10 +1986,10 @@ fn signed_retention_applies_the_record_not_the_request(
 /// an override signed by roster device A is refused, and the same override
 /// signed by the recovery authority reopens writes.
 fn reseed_needs_every_other_device_or_the_recovery_authority(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use engram_core::control::{LifecycleAct, RecordBody};
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let recovery = SigningKey::from_bytes(&[0xE7; 32]);
     let mut account = V2Account::create_with_recovery(
         &harness,
@@ -2232,8 +2237,10 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
 /// The roster CAS route refuses a correctly signed lifecycle record on the
 /// right parent and seq: such a record enters the chain only through the
 /// lifecycle route, which applies it.
-fn roster_cas_refuses_a_lifecycle_record(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+fn roster_cas_refuses_a_lifecycle_record(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xE6, 1_000_000)?;
     let record = engram_core::control::sign_record(
         account.control_head,
@@ -2269,9 +2276,9 @@ fn roster_cas_refuses_a_lifecycle_record(harness: &Mutex<WorkerHarness>) -> Resu
 /// the commit with the typed `control_head_mismatch`, not a commit against
 /// the stale head.
 fn publish_commit_rechecks_the_control_head_inside_its_transaction(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0xE8, 1_000_000)?;
     let pub_id = [0xEA; 16];
     let manifest_id = [0xEB; 16];
@@ -2331,7 +2338,7 @@ fn publish_commit_rechecks_the_control_head_inside_its_transaction(
 /// until the genuine reset lands, and the recovered key then identifies as the
 /// pseudonym its reset bound, which is not derived from the key.
 fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
     let account = [0xC1; 16];
@@ -2353,7 +2360,7 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
         },
     );
     let head = record_hash(&genesis);
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut client = harness.client_for_account(account)?;
     let created = client.post_v2(
         account,
@@ -2526,10 +2533,10 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
 /// refused. After a ROSTER_REKEY the pseudonym belongs to the new key and the
 /// old key is refused.
 fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use engram_core::control::{record_hash, sign_record, RecordBody};
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     // V2Account::create uses the marker for the account and marker+1..=5 for
     // its own fixtures, so these keys start past that range.
     let mut account = V2Account::create(&harness, 0xC5, 1_000_000)?;
@@ -2621,10 +2628,10 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
 /// bindings. The first identity lookup that misses rebuilds them from the
 /// stored chain, so enrolled keys keep minting and unbound keys stay refused.
 fn roster_key_bindings_backfill_from_the_stored_chain(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     use engram_core::control::{record_hash, sign_record, RecordBody};
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0xD5, 1_000_000)?;
     let added = SigningKey::from_bytes(&[0xE1; 32]);
     let added_pseudonym = [0xE2; 16];
@@ -2687,9 +2694,9 @@ fn roster_key_bindings_backfill_from_the_stored_chain(
 }
 
 fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x5b, 1_000_000)?;
     account.publish_skipped_generation(1, None)?;
     let pin_id = [0x91; 16];
@@ -2729,9 +2736,9 @@ fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
 }
 
 fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whole(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x70, 32 * 1024 * 1024)?;
     let safe_ciphertext_bytes = 5 * 1024 * 1024 / 4;
 
@@ -2812,14 +2819,14 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
 }
 
 fn resent_stored_object_is_answered_without_writing_r2_again(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     // Production evidence this pins: re-sending an object R2 already held, at
     // 1,835,051 bytes, made the conditional put throw "Network connection
     // lost" on every attempt, which blocked a resumed publication. The local
     // runtime does not reproduce that transport failure, so the test asserts
     // the property that removes it: a re-send never reaches the R2 write.
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x75, 32 * 1024 * 1024)?;
     let marker = 0x76;
     let object_id = [marker; 16];
@@ -2868,9 +2875,9 @@ fn resent_stored_object_is_answered_without_writing_r2_again(
 }
 
 fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x5c, 1_000_000)?;
     let pub_id = [0x92; 16];
     let object_id = [0x93; 16];
@@ -2953,9 +2960,9 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
 }
 
 fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x5d, 1_000_000)?;
     let pub_id = [0x95; 16];
     let object_id = [0x96; 16];
@@ -3000,9 +3007,9 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
 /// The second half is what catches a surviving `purging` register, which would
 /// refuse every write on a freshly enrolled account.
 fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x6e, 4_000_000)?;
     populate_v2_entries(&mut account, 26)?;
     let object_id = [0x6f; 16];
@@ -3061,9 +3068,9 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
 }
 
 fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0x5e, 1_000_000)?;
     let locator = [0x98; 32];
     let mut wire = vec![0x99; 96];
@@ -3106,9 +3113,9 @@ fn perform_sync(account: &mut V2Account) -> Result<real_worker::HttpResponse, St
 }
 
 fn sync_write_is_observed_by_challenge_replay(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x63, 1_000_000)?;
     let first = perform_sync(&mut account)?;
     assert_status(first.status, 200, "signed sync")?;
@@ -3117,9 +3124,9 @@ fn sync_write_is_observed_by_challenge_replay(
 }
 
 fn reclamation_write_is_observed_by_delete_claim(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x64, 1_000_000)?;
     let (entry, object_id) = account.publish_captured_generation(1, None, 0xa6)?;
     let now = now_ms().saturating_add(400_000);
@@ -3383,8 +3390,10 @@ fn grade_row_families(
     Ok(graded)
 }
 
-fn a1_grading_at_scale_and_size_invariance(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+fn a1_grading_at_scale_and_size_invariance(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
     let mut small = V2Account::create(&harness, 0x60, 2_000_000)?;
     let mut large = V2Account::create(&harness, 0x61, 2_000_000)?;
     populate_v2_entries(&mut small, 5_000)?;
@@ -3418,8 +3427,8 @@ fn a1_grading_at_scale_and_size_invariance(harness: &Mutex<WorkerHarness>) -> Re
     Ok(())
 }
 
-fn a2a_local_row_proxy_gate_at_scale(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x62, 2_000_000)?;
     populate_v2_entries(&mut account, 50_000)?;
     let response = account.client.state(account.id)?;
@@ -3441,7 +3450,7 @@ fn a2a_local_row_proxy_gate_at_scale(harness: &Mutex<WorkerHarness>) -> Result<(
     assert_equal(sampled.residual_live_rows, 0, "A2a residual rows")
 }
 
-fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let expected = BTreeSet::from([
         "lifecycle",
         "roster",
@@ -3518,12 +3527,12 @@ fn assert_reply(
 /// stored slice, so the accepted entry pages are checked against bytes that
 /// only a correct reassembly of more than one slice can produce.
 fn production_sized_declaration_is_stored_and_validates_head_pages(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     const MEMBERS: u32 = 30_000;
     const CAPTURED_ENTRIES: u32 = 256;
     const SKIPPED_ENTRIES: u32 = 1_024;
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x7a, 1_000_000)?;
     let pub_id = [0x7b; 16];
     let manifest_id = [0x7c; 16];
@@ -3671,9 +3680,9 @@ fn assert_equal<T: std::fmt::Debug + PartialEq>(
 }
 
 fn reserve_abandon_alarm_refunds_without_head_cas(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x48, 1_000_000)?;
     for backfill in [false, true] {
         let pub_id = [if backfill { 0x49 } else { 0x4a }; 16];
@@ -3939,9 +3948,9 @@ fn demotion_walk_finished(account: &V2Account) -> Result<bool, String> {
 }
 
 fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x81, 10_000_000)?;
     let entry = [0x81; 16];
     let shared = gen_object(account.id, 0x81, 1);
@@ -4081,9 +4090,9 @@ fn retention_scheduler_retires_generations_and_deletes_unshared_objects(
 }
 
 fn abandoned_publication_uploads_are_deleted_and_not_charged(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x82, 1_000_000)?;
     let upload = gen_object(account.id, 0x82, 1);
     let claims = vec![claim_for(upload.id, ObjectType::Chunk, &upload.wire)];
@@ -4154,9 +4163,9 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
 }
 
 fn pinned_generation_and_last_entry_copy_survive_retention(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x83, 10_000_000)?;
     let stopped_entry = [0x83; 16];
     let mut kept_entry = [0x83; 16];
@@ -4302,9 +4311,9 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
 /// object it alone protected is reclaimed under the usual grace rules. Live
 /// pins, and a pin renewed before it lapsed, are left alone.
 fn lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x86, 10_000_000)?;
     let entry = [0x86; 16];
     let victim = gen_object(account.id, 0x86, 1);
@@ -4510,9 +4519,9 @@ fn usage_state(account: &V2Account) -> Result<serde_json::Value, String> {
 /// (`accepted`, `duplicate`) or flag (`rejected`) each fact, and neither may
 /// be sent again.
 fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0xa7, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     stub(
@@ -4696,9 +4705,9 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
 /// Quiet drains alone seal zero-storage hours and carry the account's
 /// watermark. An older ledger's empty-batch refusal waits for the next hour.
 fn quiet_zero_storage_advances_the_ledger_and_old_empty_batches_back_off(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xc7, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     let first = hour_of(now_ms()) + HOUR_MS + 60_000;
@@ -4814,9 +4823,9 @@ fn drain_an_hour(
 /// `/state`; a refusal and a ledger ahead of engram are incidents there,
 /// and the facts settle regardless.
 fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xab, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     let usage = usage_state(&account)?;
@@ -5044,9 +5053,9 @@ fn compare_state_shape(
 /// is the module's test double; this trial checks the committed copy still
 /// has the live shape, or rewrites it when [`STATE_FIXTURE_WRITE_ENV`] is set.
 fn state_capture_for_the_module_gc_status_matches_its_fixture(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x8c, 10_000_000)?;
     // No retention policy yet: how `/state` spells an absent policy.
     let unset_policy = account.client.state(account.id)?.json()?;
@@ -5256,9 +5265,9 @@ fn state_capture_for_the_module_gc_status_matches_its_fixture(
 /// the object GET is still served, whole, and the refused GET is simply not
 /// counted.
 fn object_get_is_served_when_the_meter_post_fails(
-    harness: &Mutex<WorkerHarness>,
+    harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0xa9, 1_000_000)?;
     let (_, object_id) = account.publish_captured_generation(1, None, 0xd8)?;
     let expected = account.r2_object(&object_id)?.ok_or("object missing")?;
