@@ -1557,6 +1557,11 @@ struct V2ReservationSqlRow {
     expires_at: i64,
 }
 
+#[derive(Debug, Deserialize)]
+struct ReservationExpirySqlRow {
+    expires_at: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct V2HeadSqlRow {
     #[serde(with = "serde_bytes")]
@@ -3518,6 +3523,19 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, next)
     }
 
+    fn earliest_open_reservation_expiry(&self) -> R<Option<u64>> {
+        // The state/expiry index lets this read stop at the first open row.
+        Ok(self
+            .counting
+            .query_typed::<ReservationExpirySqlRow>(
+                "SELECT expires_at FROM v2_reservations WHERE state=0 ORDER BY expires_at LIMIT 1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?
+            .first()
+            .map(|row| row.expires_at as u64))
+    }
+
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
@@ -3726,6 +3744,10 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 }
 
+/// A staged head commit may still own an expired reservation. Delay retrying
+/// its refund instead of repeatedly firing an alarm for the same past expiry.
+const RESERVATION_SWEEP_STAGED_RETRY_MS: u64 = 15 * 60 * 1_000;
+
 /// Drain one claim page from one expired, unstaged reservation. Removing each
 /// binding in the same transaction as its refund makes retries harmless. Live
 /// objects retain their charge, matching gateway::expired_reservation_refund.
@@ -3796,7 +3818,19 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
         rows.apply(&effects)?;
         return Ok(true);
     }
-    rows.apply(&[Effect::ClearTask(TaskKind::ReservationSweep)])?;
+    let effect = match rows.earliest_open_reservation_expiry()? {
+        Some(deadline) => Effect::SetTask(TaskRow {
+            kind: TaskKind::ReservationSweep,
+            cursor: None,
+            deadline: if deadline <= now {
+                now.saturating_add(RESERVATION_SWEEP_STAGED_RETRY_MS)
+            } else {
+                deadline
+            },
+        }),
+        None => Effect::ClearTask(TaskKind::ReservationSweep),
+    };
+    rows.apply(&[effect])?;
     Ok(false)
 }
 

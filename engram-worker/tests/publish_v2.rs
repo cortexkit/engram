@@ -3288,6 +3288,83 @@ fn reservation_expiry_reserve_arms_refund_and_retry_is_noop() {
 }
 
 #[test]
+fn long_reservation_arms_its_deadline_and_refunds_only_at_expiry() {
+    let mut rows = reservation_expiry_rows();
+    let expiry = 1 + 48 * 60 * 60 * 1_000;
+    reserve_expiry_fixture(&mut rows, [1; 16], 1234, expiry);
+    assert_eq!(
+        rows.task(TaskKind::ReservationSweep)
+            .unwrap()
+            .unwrap()
+            .deadline,
+        expiry
+    );
+    assert!(!sweep_reservations_page(&mut rows, expiry - 1).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 1234);
+    assert!(sweep_reservations_page(&mut rows, expiry).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+}
+
+#[test]
+fn short_reservation_arms_before_existing_long_reservation() {
+    let mut rows = reservation_expiry_rows();
+    let long_expiry = 1 + 48 * 60 * 60 * 1_000;
+    let short_expiry = 1 + 60 * 60 * 1_000;
+    reserve_expiry_fixture(&mut rows, [1; 16], 1234, long_expiry);
+    reserve_expiry_fixture(&mut rows, [2; 16], 100, short_expiry);
+    assert_eq!(
+        rows.task(TaskKind::ReservationSweep)
+            .unwrap()
+            .unwrap()
+            .deadline,
+        short_expiry
+    );
+    assert!(sweep_reservations_page(&mut rows, short_expiry).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 1234);
+    assert_eq!(
+        rows.reservation(&[1; 16]).unwrap().unwrap().state,
+        ReservationState::Open
+    );
+    // An alarm pass with no expired rows must arm the next open deadline;
+    // there is no account request between the two deadlines to backfill it.
+    assert!(!sweep_reservations_page(&mut rows, short_expiry).unwrap());
+    assert_eq!(
+        rows.task(TaskKind::ReservationSweep)
+            .unwrap()
+            .unwrap()
+            .deadline,
+        long_expiry
+    );
+    assert!(sweep_reservations_page(&mut rows, long_expiry).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+    assert!(!sweep_reservations_page(&mut rows, long_expiry).unwrap());
+    assert!(rows.task(TaskKind::ReservationSweep).unwrap().is_none());
+}
+
+#[test]
+fn staged_expired_reservation_retries_in_future_then_refunds_after_settlement_clears() {
+    let mut rows = reservation_expiry_rows();
+    let (pub_id, _, _) = stage_empty_publication(&mut rows, 0xa1, 10, 1);
+    let now = 11;
+    assert!(rows.staged_settlement(&pub_id).unwrap().is_some());
+    assert!(!sweep_reservations_page(&mut rows, now).unwrap());
+    let retry = now + 15 * 60 * 1_000;
+    assert_eq!(
+        rows.task(TaskKind::ReservationSweep)
+            .unwrap()
+            .unwrap()
+            .deadline,
+        retry
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    rows.apply(&[Effect::ClearStagedSettlement(pub_id)])
+        .unwrap();
+    assert!(!sweep_reservations_page(&mut rows, retry - 1).unwrap());
+    assert!(sweep_reservations_page(&mut rows, retry).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+}
+
+#[test]
 fn reservation_expiry_unexpired_is_untouched() {
     let mut rows = reservation_expiry_rows();
     reserve_expiry_fixture(&mut rows, [1; 16], 1234, 100);

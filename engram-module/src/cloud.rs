@@ -412,37 +412,18 @@ pub struct WireRefOwned {
     pub object_id: [u8; 16],
 }
 
-/// The longest a publish has been MEASURED to take before it commits.
-///
-/// Load-bearing, not documentation: the reservation TTL and the per-unit replay
-/// costs below are all derived from it, and the build refuses (const asserts
-/// below) if they stop covering it. A 21,126-object publication was still
-/// paging 54 minutes after reserve, and the first real v2 generation (21,676
-/// objects, 13 GiB) never got further than 19 claim batches inside an hour.
-/// Raise this when a slower publish is measured, and the constants below move
-/// with it.
+/// The 2026-09-20 bound on head pagination: a 21,126-object publication was
+/// still paging 54 minutes after reserve. No completed commit timing was
+/// available, so one hour is charged to the minimum 168 commit requests.
 const MEASURED_PUBLISH_CEILING_MS: u64 = 60 * 60 * 1_000;
 
-/// How long a publication reservation stays open.
-///
-/// THIS MUST EXCEED THE TIME A COLD PUBLISH TAKES, OR A COLD PUBLISH CAN NEVER
-/// COMPLETE. It was exactly the measured ceiling above, so the first real v2
-/// generation lapsed, restarted from zero, and would have looped forever:
-/// observed in production on 2026-09-20, claim batches climbing to 19 and
-/// resetting to 0 under a fresh reservation.
-///
-/// The Worker applies NO ceiling (Reserve rejects only an expiry already in the
-/// past), so this is purely the client's choice, and v1 used 24 hours. The two
-/// failure directions are not symmetric: too short means the publication never
-/// lands at all, while too long only means an abandoned publication holds its
-/// bytes against quota until it lapses. At 13 GiB per generation against a 96
-/// GiB quota that hold is affordable and the loop is not, so this errs long.
-const PUBLICATION_RESERVATION_TTL_MS: u64 = 12 * MEASURED_PUBLISH_CEILING_MS;
-
-/// Claim batches the first real v2 generation claimed AND uploaded within
-/// `MEASURED_PUBLISH_CEILING_MS` (13 GiB over 85 batches, so each batch carried
-/// roughly 160 MB of object PUTs and readbacks).
-const MEASURED_UPLOAD_BATCHES_IN_CEILING: u64 = 19;
+/// Preserve the old twelve-hour minimum for small publications, but never
+/// hold abandoned publication bytes against quota longer than two days.
+const PUBLICATION_RESERVATION_MIN_TTL_MS: u64 = 12 * 60 * 60 * 1_000;
+const PUBLICATION_RESERVATION_MAX_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
+/// Double the whole-publication work estimate to allow for variable upload
+/// throughput without making the resume admission estimate optimistic.
+const PUBLICATION_RESERVATION_SAFETY_FACTOR: u64 = 2;
 
 /// Head-commit requests of the 21,126-object publication that was still paging
 /// 54 minutes after reserve. The head commit pages the WHOLE declaration
@@ -461,16 +442,15 @@ const MEASURED_UPLOAD_BATCHES_IN_CEILING: u64 = 19;
 /// when a commit lands (`CommitPhaseTiming`) so this can be replaced.
 const MEASURED_PAGE_REQUESTS_IN_CEILING: u64 = 168;
 
-/// Time one not-yet-uploaded claim batch may take: its ClaimBatch request plus
-/// up to 256 object PUTs and readbacks.
-/// 3,600,000 ms / 19 batches = 189,473.7 ms, rounded up to 189,474 ms (~3.2 min).
-const UPLOAD_BATCH_REPLAY_COST_MS: u64 =
-    MEASURED_PUBLISH_CEILING_MS.div_ceil(MEASURED_UPLOAD_BATCHES_IN_CEILING);
+/// In production on 2026-09-25, a publication's 256-object claim batches
+/// averaged about 220 seconds each, including PUT readbacks.
+const UPLOAD_BATCH_REPLAY_COST_MS: u64 = 220_000;
 
 /// Time one head-commit request may take (HeadCasBegin, each HeadCasPage of up
 /// to 256 declaration records, HeadCasCommit). These carry no object bytes, so
 /// they are costed at the page-request rate, not the upload rate.
-/// 3,600,000 ms / 168 requests = 21,428.6 ms, rounded up to 21,429 ms (~21 s).
+/// On 2026-09-20 the only bound was one hour / 168 requests, rounded up
+/// to 21,429 ms per request; replace it when commit timing is measured.
 const COMMIT_REQUEST_REPLAY_COST_MS: u64 =
     MEASURED_PUBLISH_CEILING_MS.div_ceil(MEASURED_PAGE_REQUESTS_IN_CEILING);
 
@@ -503,40 +483,37 @@ const fn publication_replay_required_ms(unuploaded_batches: u64, head_pages: u64
         .saturating_add(PUBLICATION_REPLAY_FLOOR_MS)
 }
 
-/// Batch and page count of the first real v2 generation: 21,676 closure
-/// objects plus the manifest is ceil(21,677 / 256) = 85 claim batches, and a
-/// declaration of about 19 entries + 21,676 objects + 21,676 support edges =
-/// 43,371 records is ceil(43,371 / 256) = 170 head pages.
-const MEASURED_GENERATION_BATCHES: u64 = 85;
-const MEASURED_GENERATION_PAGES: u64 = 170;
+/// Budget the whole publication with the same pricing used to admit resume.
+/// Refuse impossible estimates before writing a reservation or claiming bytes.
+fn publication_reservation_lifetime_ms(batches: u64, pages: u64) -> Result<u64, CloudError> {
+    let estimate_ms = publication_replay_required_ms(batches, pages);
+    let lifetime_ms = estimate_ms
+        .saturating_mul(PUBLICATION_RESERVATION_SAFETY_FACTOR)
+        .max(PUBLICATION_RESERVATION_MIN_TTL_MS);
+    if lifetime_ms > PUBLICATION_RESERVATION_MAX_TTL_MS {
+        return Err(CloudError::PublishRefusal(PublishRefusal {
+            kind: PublishRefusalKind::Terminal,
+            status: 400,
+            code: "reservation_lifetime_exceeds_ceiling".into(),
+            detail: format!(
+                "publication requires {estimate_ms}ms for {batches} upload batches and {pages} commit pages; lifetime {lifetime_ms}ms exceeds {}ms ceiling",
+                PUBLICATION_RESERVATION_MAX_TTL_MS
+            ),
+            candidate_object_ids: Vec::new(),
+        }));
+    }
+    Ok(lifetime_ms)
+}
 
-// These relationships are the difference between a publish that lands and one
-// that loops forever, and they are knowable at COMPILE time -- so the BUILD
-// enforces them rather than a test somebody has to remember to run. The
-// production loop on 2026-09-20 happened because the first was false and nothing
-// anywhere said so: the publish simply never landed.
 const _: () = assert!(
-    PUBLICATION_RESERVATION_TTL_MS > MEASURED_PUBLISH_CEILING_MS,
-    "a reservation that expires within a publish's own duration can never be \
-     committed: the publication restarts from zero on every lapse"
-);
-const _: () = assert!(
-    UPLOAD_BATCH_REPLAY_COST_MS * MEASURED_UPLOAD_BATCHES_IN_CEILING >= MEASURED_PUBLISH_CEILING_MS
-        && COMMIT_REQUEST_REPLAY_COST_MS * MEASURED_PAGE_REQUESTS_IN_CEILING
-            >= MEASURED_PUBLISH_CEILING_MS,
-    "the replay estimate must cover the measurement it was derived from, or a \
-     replay is granted less time than the work was observed to take"
+    COMMIT_REQUEST_REPLAY_COST_MS * MEASURED_PAGE_REQUESTS_IN_CEILING
+        >= MEASURED_PUBLISH_CEILING_MS,
+    "the commit estimate must cover the bound it was derived from"
 );
 const _: () = assert!(
     PUBLICATION_REPLAY_FLOOR_MS >= EDGE_UPLOAD_ADMISSION_MARGIN_MS + 2 * CLOUD_REQUEST_TIMEOUT_MS,
     "the floor must outlast the edge's upload admission margin plus the commit \
      and readback requests, or a replay that meets its estimate still lapses"
-);
-const _: () = assert!(
-    publication_replay_required_ms(MEASURED_GENERATION_BATCHES, MEASURED_GENERATION_PAGES)
-        <= PUBLICATION_RESERVATION_TTL_MS,
-    "a freshly reserved publication of the measured size must be replayable, or \
-     resume is unreachable for it while looking healthy"
 );
 
 /// Publication progress at the loop's durable transition points. Each event
@@ -2223,6 +2200,10 @@ impl CloudTarget {
             sum.checked_add(claim.wire_len)
                 .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))
         })?;
+        let total_batches = claims.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
+        let head_pages = p.declaration.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
+        let estimate_ms = publication_replay_required_ms(total_batches, head_pages);
+        let lifetime_ms = publication_reservation_lifetime_ms(total_batches, head_pages)?;
         let stored_reservation = p
             .store
             .publication_reservation(p.pub_id)
@@ -2254,12 +2235,10 @@ impl CloudTarget {
                 // claimed: the batch count comes from the declaration, which
                 // is immutable for this pub_id, so it is known before any
                 // claim is made.
-                let total_batches = claims.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
                 let uploaded = p
                     .store
                     .publication_uploaded_claim_batches(p.pub_id)
                     .map_err(|error| CloudError::Http(error.to_string()))?;
-                let head_pages = p.declaration.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
                 replayable_publication_reservation(
                     reservation,
                     replay_now_ms,
@@ -2274,7 +2253,7 @@ impl CloudTarget {
                     expires_at: now_ms.saturating_add(if p.test_expire_after_reserve {
                         100
                     } else {
-                        PUBLICATION_RESERVATION_TTL_MS
+                        lifetime_ms
                     }),
                 };
                 p.store
@@ -2308,6 +2287,11 @@ impl CloudTarget {
                 "reservation token does not match the durable reservation".into(),
             ));
         }
+        eprintln!(
+            "engram: publication reservation {} batches={total_batches} pages={head_pages} estimate_ms={estimate_ms} lifetime_ms={lifetime_ms} remaining_ms={}",
+            hex(&p.pub_id),
+            reservation.expires_at.saturating_sub(now_ms)
+        );
         // The reservation is live on both sides (durable row + answered
         // Reserve), so from here a supervisor cut interrupts real upload work
         // and the health lane must say so. This one point also covers replay
@@ -3201,8 +3185,8 @@ mod tests {
 
     #[test]
     fn mostly_unuploaded_publication_with_too_little_time_is_refused() {
-        // Same 2.5 h, but 100 of 115 batches still to upload: 100 x 189,474 ms
-        // alone is over 5 h, so a replay would lapse mid-upload.
+        // With 2.5 h left and 100 of 115 batches still to upload, the
+        // remaining batches alone need over 5 h, so replay would lapse.
         let now = 1_000;
         assert_refused_as_expired(replayable_publication_reservation(
             stored_reservation(now + 5 * HOUR_MS / 2),
@@ -3249,18 +3233,46 @@ mod tests {
     }
 
     #[test]
-    fn fresh_reservation_covers_a_whole_production_sized_publish() {
-        // A crash straight after reserve must still be resumable for the
-        // largest generation seen so far: nothing uploaded, 12 h left.
+    fn admission_cap_publication_outlives_its_whole_work_estimate() {
+        // 65,536 closure objects make 256 upload batches and at least one
+        // support edge per object makes 512 declaration pages.
+        let batches = 256;
+        let pages = 512;
+        let estimate = publication_replay_required_ms(batches, pages);
+        let lifetime = publication_reservation_lifetime_ms(batches, pages).unwrap();
+        assert!(estimate > PUBLICATION_RESERVATION_MIN_TTL_MS);
+        assert!(lifetime > estimate);
+        assert!(lifetime <= PUBLICATION_RESERVATION_MAX_TTL_MS);
+        // The manifest adds one more claim batch to the actual publish loop.
+        assert!(publication_reservation_lifetime_ms(257, pages).unwrap() > estimate);
         let now = 1_000;
-        let reservation = stored_reservation(now + PUBLICATION_RESERVATION_TTL_MS);
         assert!(replayable_publication_reservation(
-            reservation,
+            stored_reservation(now + lifetime),
             now,
-            PRODUCTION_BATCHES,
-            PRODUCTION_PAGES
+            batches,
+            pages
         )
         .is_ok());
+        assert_refused_as_expired(replayable_publication_reservation(
+            stored_reservation(now + estimate - 1),
+            now,
+            batches,
+            pages,
+        ));
+    }
+
+    #[test]
+    fn oversized_publication_is_refused_before_reservation() {
+        let error = publication_reservation_lifetime_ms(400, 800).unwrap_err();
+        let CloudError::PublishRefusal(refusal) = error else {
+            panic!("expected named admission refusal");
+        };
+        assert_eq!(refusal.code, "reservation_lifetime_exceeds_ceiling");
+        assert_eq!(refusal.kind, PublishRefusalKind::Terminal);
+        assert_eq!(
+            publication_reservation_lifetime_ms(1, 1).unwrap(),
+            PUBLICATION_RESERVATION_MIN_TTL_MS
+        );
     }
 
     /// Read one HTTP/1.1 request and return its method, path and body.
