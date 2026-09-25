@@ -359,10 +359,16 @@ impl EngramAccountDo {
             worker_requests: u64::from(edge_request),
             ..Default::default()
         };
-        if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, request_now) {
-            console_error!("usage not recorded: {error}");
-            if meter_post {
-                response = Response::error(format!("meter not recorded: {error}"), 500);
+        // The quiet-drain test route invokes the alarm without manufacturing
+        // a metered request in the account hour under test.
+        if !req.path().ends_with("/test-usage")
+            || !req.url()?.query().unwrap_or_default().contains("quiet=1")
+        {
+            if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, request_now) {
+                console_error!("usage not recorded: {error}");
+                if meter_post {
+                    response = Response::error(format!("meter not recorded: {error}"), 500);
+                }
             }
         }
         self.rearm_publish_alarm(&rows).await?;
@@ -502,14 +508,14 @@ impl EngramAccountDo {
             );
         };
         let facts = usage::pending_batch(rows, MAX_INGEST_BATCH).map_err(failed)?;
-        if facts.is_empty() {
+        let meta = rows.usage_meta().map_err(failed)?;
+        if facts.is_empty() && !usage::watermark_needs_ack(&meta) {
             let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
             usage::set_drain_deadline(rows, deadline).map_err(failed)?;
             return Ok(
                 serde_json::json!({"sealed": sealed.facts_added, "sent": 0, "next": deadline}),
             );
         }
-        let meta = rows.usage_meta().map_err(failed)?;
         let metered_since = meta.origin.as_ref().map(|origin| origin.metered_since);
         let (batch, sent) =
             usage::build_batch(&account, &facts, meta.watermark, metered_since, now)
@@ -544,7 +550,15 @@ impl EngramAccountDo {
                         report.metered_since_stored.as_deref().unwrap_or("?")
                     );
                 }
-                if report.watermark_incident {
+                if report.watermark_outcome.as_deref() == Some("not_applied") {
+                    console_error!(
+                        "USAGE INCIDENT: the ledger did not apply watermark {}; all facts in the batch were rejected",
+                        batch.watermark_through_hour.as_deref().unwrap_or("?")
+                    );
+                }
+                if report.watermark_incident
+                    && report.watermark_outcome.as_deref() != Some("not_applied")
+                {
                     console_error!(
                         "USAGE INCIDENT: the ledger's watermark {} is ahead of engram's emitted watermark {}",
                         report.watermark_stored.as_deref().unwrap_or("?"),
@@ -561,6 +575,22 @@ impl EngramAccountDo {
                     "metered_since": report.metered_since_outcome,
                     "ledger_watermark": report.watermark_outcome,
                     "ledger_watermark_incident": report.watermark_incident,
+                }))
+            }
+            Err(error)
+                if batch.events.is_empty()
+                    && error.to_string().contains("ingest answered 400:")
+                    && error.to_string().contains("empty batch") =>
+            {
+                console_error!("USAGE INCIDENT: ledger does not accept zero-fact batches yet");
+                usage::record_empty_batch_unsupported(rows, now).map_err(failed)?;
+                let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
+                usage::set_drain_deadline(rows, deadline).map_err(failed)?;
+                Ok(serde_json::json!({
+                    "sealed": sealed.facts_added,
+                    "sent": 0,
+                    "next": deadline,
+                    "error": "ledger does not accept zero-fact batches yet",
                 }))
             }
             Err(error) => {

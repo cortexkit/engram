@@ -10,7 +10,7 @@
 // different quantity -- unless a scripted rule for the event's resource says
 // otherwise. Every batch is recorded verbatim.
 //
-// Batch-level fields, answered like the real ledger (contract r7/r8):
+// Batch-level fields, answered like the real ledger:
 // `meteredSince` must be a second-precision UTC instant or the whole batch is
 // refused with 400; it is kept once per account and acknowledged as
 // `recorded` (first value), `unchanged` (same value) or `refused` (different
@@ -25,7 +25,8 @@
 //            `refused` answers with stored REFUSED_SINCE; `absent` omits the
 //            acknowledgement, as a ledger predating the field does; `behind`
 //            answers with the hour sent plus one hour, `ahead` with the hour
-//            sent plus AHEAD_HOURS.
+//            sent plus AHEAD_HOURS. `emptyBatch`: `reject` simulates the
+//            older ledger's 400 response for batches with no events.
 //   received returns every batch received so far
 //   reset    forgets batches, rules and the ledger
 
@@ -120,8 +121,16 @@ async function handle(request) {
   if (batch.schemaVersion !== "cortexkit-cloud-usage-fact/v1") {
     return json({ error: "unknown schemaVersion", code: "bad_request" }, 400);
   }
-  if (!Array.isArray(batch.events) || batch.events.length === 0 || batch.events.length > 500) {
+  if (!Array.isArray(batch.events) || batch.events.length > 500) {
     return json({ error: "bad batch size", code: "bad_request" }, 400);
+  }
+  if (batch.events.length === 0 && state.rules.emptyBatch === "reject") {
+    return json({ error: "empty batch", code: "bad_request" }, 400);
+  }
+  const accountId = batch.accountId;
+  if (typeof accountId !== "string" || !accountId ||
+      batch.events.some((event) => event.accountId !== accountId)) {
+    return json({ error: "accountId mismatch", code: "bad_request" }, 400);
   }
   if (batch.meteredSince !== undefined && !INSTANT_RE.test(batch.meteredSince)) {
     return json({ error: "malformed meteredSince", code: "bad_request" }, 400);
@@ -130,9 +139,12 @@ async function handle(request) {
     return json({ error: "malformed watermark", code: "bad_request" }, 400);
   }
   const reply = { outcomes: batch.events.map(outcomeFor) };
-  const accountId = batch.events[0].accountId;
   if (batch.watermarkThroughHour) {
-    const ack = watermarkAck(accountId, batch.watermarkThroughHour);
+    const allRejected = batch.events.length > 0 &&
+      reply.outcomes.every(({ outcome }) => outcome === "rejected" || outcome === "conflict");
+    const ack = allRejected
+      ? { outcome: "not_applied", stored: state.watermarks.get(accountId) ?? null }
+      : watermarkAck(accountId, batch.watermarkThroughHour);
     if (ack) reply.watermark = ack;
   }
   if (batch.meteredSince !== undefined) {
