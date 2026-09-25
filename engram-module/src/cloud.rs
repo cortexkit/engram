@@ -27,16 +27,19 @@ const _: () = assert!(
     "an admitted upload must time out before its claim receipt expires"
 );
 
-/// Eight total attempts make exhausting one object a 1e-8 event when a link
-/// independently drops one transfer in ten. Across 21,676 objects that leaves
-/// less than a 0.022% chance of abandoning the publication, while connect and
-/// request timeouts still bound a wholly unreachable endpoint.
-const OBJECT_UPLOAD_ATTEMPTS: u32 = 8;
+/// Total sends of one request whose connection drops before a verdict. Sized
+/// for object uploads, the most numerous request: eight attempts make
+/// exhausting one object a 1e-8 event when a link independently drops one
+/// transfer in ten. Across 21,676 objects that leaves less than a 0.022% chance
+/// of abandoning the publication, while connect and request timeouts still
+/// bound a wholly unreachable endpoint. Every other retried request shares the
+/// same bound and backoff (`retry_on_transport`).
+const TRANSPORT_ATTEMPTS: u32 = 8;
 #[cfg(not(test))]
-const OBJECT_UPLOAD_BACKOFF_BASE_MS: u64 = 250;
+const TRANSPORT_BACKOFF_BASE_MS: u64 = 250;
 #[cfg(test)]
-const OBJECT_UPLOAD_BACKOFF_BASE_MS: u64 = 1;
-const OBJECT_UPLOAD_BACKOFF_CAP_MS: u64 = 4_000;
+const TRANSPORT_BACKOFF_BASE_MS: u64 = 1;
+const TRANSPORT_BACKOFF_CAP_MS: u64 = 4_000;
 
 /// Build the route code without adding a second static copy: the session
 /// writer's typed-error table is the binary's canonical strings-check entry.
@@ -124,7 +127,11 @@ impl CloudTarget {
             return token;
         }
         if let Some(creds) = creds.as_ref() {
-            if let Ok(token) = self.mint_worker_token(creds) {
+            // One mint attempt only: `bearer()` runs inside each attempt of the
+            // request that needs it, and that request's own retry loop already
+            // covers a lost connection. Retrying here too would multiply the
+            // two bounds against an unreachable host.
+            if let Ok(token) = self.mint_worker_token_attempts(creds, false) {
                 return token;
             }
         }
@@ -208,36 +215,51 @@ impl CloudTarget {
     /// the bearer-less mint route and cache the returned token. Pure
     /// client-side: no JWT involved.
     fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
+        self.mint_worker_token_attempts(creds, true)
+    }
+
+    /// Mint a worker token, retrying a lost connection when `retry` is set.
+    fn mint_worker_token_attempts(
+        &self,
+        creds: &MintCreds,
+        retry: bool,
+    ) -> Result<String, CloudError> {
         let key = ed25519_dalek::SigningKey::from_bytes(&creds.device_seed);
-        let mut idempotency = [0u8; 16];
-        getrandom::getrandom(&mut idempotency)
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let context = OpContext {
-            account_id: creds.account_id,
-            control_head: creds.control_head,
-            account_generation: creds.account_generation,
-            expiry_do_ms: now_ms().saturating_add(120_000),
-        };
-        let body = client_ops::device_auth(
-            &key,
-            &context,
-            "engram-worker",
-            900,
-            idempotency,
-            Self::nonce(),
-        );
         let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
-        let response = self
-            .client()
-            .post(url)
-            .body(body)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
+        // Every attempt signs a fresh request. The Worker records each mint's
+        // nonce and refuses it again (auth_routes.rs:prepare_auth), so an
+        // identical resend could never succeed; minting changes nothing else,
+        // so a new request after a lost reply is harmless.
+        let attempt = || -> Result<HttpReply, AttemptError> {
+            let mut idempotency = [0u8; 16];
+            getrandom::getrandom(&mut idempotency)
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let context = OpContext {
+                account_id: creds.account_id,
+                control_head: creds.control_head,
+                account_generation: creds.account_generation,
+                expiry_do_ms: now_ms().saturating_add(120_000),
+            };
+            let body = client_ops::device_auth(
+                &key,
+                &context,
+                "engram-worker",
+                900,
+                idempotency,
+                Self::nonce(),
+            );
+            let reply = exchange(self.client().post(&url).body(body))?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        };
+        let reply = if retry {
+            retrying("worker token mint", attempt)?
+        } else {
+            attempt().map_err(AttemptError::into_cloud_error)?
+        };
+        let text = reply.text();
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad auth response: {error}")))?;
         let token = value["token"]
@@ -283,49 +305,52 @@ impl CloudTarget {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
         let device_public = signing_key.verifying_key().to_bytes();
         let challenge_url = format!("{}/a/{}/sync-challenge", self.base_url, hex(&account_id));
-        let challenge_response = self
-            .client()
-            .get(challenge_url)
-            .header("x-engram-device-key", hex(&device_public))
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = challenge_response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(challenge_response)));
-        }
-        let challenge_text = challenge_response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let challenge: SyncChallenge = serde_json::from_str(&challenge_text)
-            .map_err(|error| CloudError::Http(format!("bad sync challenge: {error}")))?;
-
-        let mut ephemeral_secret = [0u8; 32];
-        getrandom::getrandom(&mut ephemeral_secret)
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let ephemeral_public = PublicKey::from(&StaticSecret::from(ephemeral_secret)).to_bytes();
-        let request = sign_request(&signing_key, challenge, now_ms(), ephemeral_public);
         let sync_url = format!("{}/a/{}/sync", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .post(sync_url)
-            .header("content-type", "application/json")
-            .body(
-                serde_json::to_vec(&request)
-                    .map_err(|error| CloudError::Http(error.to_string()))?,
-            )
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let response_text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let sealed: SealedSyncResponse = serde_json::from_str(&response_text)
-            .map_err(|error| CloudError::Http(format!("bad sync response: {error}")))?;
-        open_sync_response(&account_id, ephemeral_secret, &sealed).map_err(|error| {
-            CloudError::Http(format!("sync response verification failed: {error:?}"))
+        // The challenge/sync pair is one read, retried as a unit. The Worker
+        // consumes a challenge when it answers /sync and refuses it again as
+        // `challenge_consumed` (sync_routes.rs:sync), so a lost /sync reply is
+        // retried with a fresh challenge and ephemeral key, never resent.
+        retrying("sealed sync read", || {
+            let challenge_reply = exchange(
+                self.client()
+                    .get(&challenge_url)
+                    .header("x-engram-device-key", hex(&device_public)),
+            )?;
+            if challenge_reply.status != 200 {
+                return Err(CloudError::Rejected(
+                    challenge_reply.status,
+                    challenge_reply.error_text(),
+                )
+                .into());
+            }
+            let challenge: SyncChallenge = serde_json::from_slice(&challenge_reply.body)
+                .map_err(|error| CloudError::Http(format!("bad sync challenge: {error}")))?;
+
+            let mut ephemeral_secret = [0u8; 32];
+            getrandom::getrandom(&mut ephemeral_secret)
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let ephemeral_public =
+                PublicKey::from(&StaticSecret::from(ephemeral_secret)).to_bytes();
+            let request = sign_request(&signing_key, challenge, now_ms(), ephemeral_public);
+            let reply = exchange(
+                self.client()
+                    .post(&sync_url)
+                    .header("content-type", "application/json")
+                    .body(
+                        serde_json::to_vec(&request)
+                            .map_err(|error| CloudError::Http(error.to_string()))?,
+                    ),
+            )?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            let sealed: SealedSyncResponse = serde_json::from_slice(&reply.body)
+                .map_err(|error| CloudError::Http(format!("bad sync response: {error}")))?;
+            open_sync_response(&account_id, ephemeral_secret, &sealed)
+                .map_err(|error| {
+                    CloudError::Http(format!("sync response verification failed: {error:?}"))
+                })
+                .map_err(AttemptError::from)
         })
     }
 
@@ -333,19 +358,15 @@ impl CloudTarget {
     /// mutation. `/health` is deliberately unauthenticated, so this check does
     /// not need to mutate cloud state merely to learn whether mutation is safe.
     pub fn ensure_cloud_plane_version(&self) -> Result<u64, CloudError> {
-        let response = self
-            .client()
-            .get(format!("{}/health", self.base_url))
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let body: serde_json::Value = serde_json::from_str(&text)
+        let url = format!("{}/health", self.base_url);
+        let reply = retrying("health read", || {
+            let reply = exchange(self.client().get(&url))?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        })?;
+        let body: serde_json::Value = serde_json::from_slice(&reply.body)
             .map_err(|_| CloudError::CloudPlaneVersionMismatch { found: None })?;
         let found = body.get("version").and_then(serde_json::Value::as_u64);
         match found {
@@ -586,41 +607,37 @@ impl CloudTarget {
     /// back to that credential for normal device operations.
     pub fn put_wrapper(&self, locator: &[u8; 32], wire: &[u8]) -> Result<(), CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
-        let mut req = self
-            .client()
-            .put(&url)
-            .bearer_auth(&self.jwt)
-            .body(wire.to_vec());
-        if let Some(att) = &self.attestation {
-            req = req.header("x-engram-enable-attestation", att);
-        }
-        let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(resp)));
-        }
-        Ok(())
+        // Identical bytes at a bound locator are answered "exists"
+        // (wrapper_routes.rs:put_wrapper), so a lost reply is resent as is.
+        retrying("wrapper PUT", || {
+            let mut req = self
+                .client()
+                .put(&url)
+                .bearer_auth(&self.jwt)
+                .body(wire.to_vec());
+            if let Some(att) = &self.attestation {
+                req = req.header("x-engram-enable-attestation", att);
+            }
+            let reply = exchange(req)?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(())
+        })
     }
 
     /// GET the recovery wrapper (total-loss path: JWT is the only
     /// credential that exists; the code does the real work locally).
     pub fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(&self.jwt)
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        match resp.status().as_u16() {
-            200 => Ok(Some(
-                resp.bytes()
-                    .map_err(|e| CloudError::Http(e.to_string()))?
-                    .to_vec(),
-            )),
-            404 => Ok(None),
-            s => Err(CloudError::Rejected(s, error_body(resp))),
-        }
+        retrying("wrapper read", || {
+            let reply = exchange(self.client().get(&url).bearer_auth(&self.jwt))?;
+            match reply.status {
+                200 => Ok(Some(reply.body)),
+                404 => Ok(None),
+                status => Err(CloudError::Rejected(status, reply.error_text()).into()),
+            }
+        })
     }
 
     /// GET the account state view (heads, control head, quota).
@@ -639,18 +656,6 @@ impl CloudTarget {
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
-        // `/state` is one of the reads the edge admits on an ACCOUNT JWT, and it
-        // is the only such read: a device that cannot mint (not yet enrolled,
-        // or enrolled in a roster the cloud no longer holds) has nothing else
-        // to present. `bearer()` fails closed to an empty credential on purpose
-        // for device-token routes; here the JWT is a legitimate second arm.
-        let device_bearer = self.bearer();
-        let bearer = if device_bearer.is_empty() {
-            self.jwt.clone()
-        } else {
-            device_bearer
-        };
-        let mut request = self.client().get(&url).bearer_auth(bearer);
         let pseudonym = self
             .mint_creds
             .lock()
@@ -658,20 +663,33 @@ impl CloudTarget {
             .as_ref()
             .map(|creds| creds.device_pseudonym)
             .ok_or_else(|| CloudError::Http("/state requires minted device credentials".into()))?;
-        request = request.header("x-engram-device-pseudonym", hex(&pseudonym));
-        let resp = request
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            let text = error_body(resp);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-        let text = resp
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+        let reply = retrying("state read", || {
+            // `/state` is one of the reads the edge admits on an ACCOUNT JWT, and
+            // it is the only such read: a device that cannot mint (not yet
+            // enrolled, or enrolled in a roster the cloud no longer holds) has
+            // nothing else to present. `bearer()` fails closed to an empty
+            // credential on purpose for device-token routes; here the JWT is a
+            // legitimate second arm.
+            let device_bearer = self.bearer();
+            let bearer = if device_bearer.is_empty() {
+                self.jwt.clone()
+            } else {
+                device_bearer
+            };
+            let reply = exchange(
+                self.client()
+                    .get(&url)
+                    .bearer_auth(bearer)
+                    .header("x-engram-device-pseudonym", hex(&pseudonym)),
+            )?;
+            if reply.status != 200 {
+                let text = reply.error_text();
+                self.maybe_discard_stale_token(reply.status, &text);
+                return Err(CloudError::Rejected(reply.status, text).into());
+            }
+            Ok(reply)
+        })?;
+        serde_json::from_slice(&reply.body).map_err(|e| CloudError::Http(format!("bad json: {e}")))
     }
 
     fn nonce() -> [u8; 24] {
@@ -716,12 +734,30 @@ impl CloudTarget {
             signer,
             engram_core::control::RecordBody::Lifecycle(act),
         );
+        let record_wire = engram_core::control::record_to_bytes(&record);
         let body = serde_json::to_vec(&serde_json::json!({
             "operation": "signed_act",
-            "record": engram_core::control::record_to_bytes(&record),
+            "record": record_wire,
         }))
         .map_err(|error| CloudError::Http(error.to_string()))?;
-        self.post_family_with_account_jwt(account_id, "lifecycle", body, None)
+        // Fenced: the record names the current head as its parent, so a resend
+        // after it landed is refused as `control_head_mismatch`
+        // (lifecycle_routes.rs:signed_act_effects). The chain at the record's
+        // sequence says whether it landed.
+        let reply = fenced_write(
+            "lifecycle act",
+            || self.post_family_with_account_jwt_once(account_id, "lifecycle", body.clone(), None),
+            || {
+                control_record_landing(
+                    self.get_chain_with_account_jwt(account_id, record.seq),
+                    &record_wire,
+                )
+            },
+        )?;
+        Ok(match reply {
+            Fenced::Answered(reply) => reply,
+            Fenced::LandedUnanswered => serde_json::json!({ "applied": true }),
+        })
     }
 
     pub fn retention_set(
@@ -811,18 +847,15 @@ impl CloudTarget {
                 url.push_str("&cursor=");
                 url.push_str(value);
             }
-            let response = self
-                .client()
-                .get(url)
-                .bearer_auth(bearer())
-                .send()
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            let status = response.status().as_u16();
-            if status != 200 {
-                return Err(CloudError::Rejected(status, error_body(response)));
-            }
+            let response = retrying("control chain read", || {
+                let reply = exchange(self.client().get(&url).bearer_auth(bearer()))?;
+                if reply.status != 200 {
+                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+                }
+                Ok(reply)
+            })?;
             let next = response
-                .headers()
+                .headers
                 .get("x-engram-next-cursor")
                 .map(|value| {
                     value
@@ -834,9 +867,7 @@ impl CloudTarget {
             if next.is_some() && next == cursor {
                 return Err(CloudError::Http("chain cursor did not advance".into()));
             }
-            let body = response
-                .bytes()
-                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let body = response.body;
             let mut at = 0usize;
             while at + 4 <= body.len() {
                 let len = u32::from_le_bytes(
@@ -870,21 +901,20 @@ impl CloudTarget {
             .as_ref()
             .map(|creds| creds.device_pseudonym)
             .ok_or_else(|| CloudError::Http("/roster requires minted credentials".into()))?;
-        let response = self
-            .client()
-            .get(format!("{}/a/{}/roster", self.base_url, hex(account_id)))
-            .bearer_auth(self.bearer())
-            .header("x-engram-device-pseudonym", hex(&pseudonym))
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        serde_json::from_str(&text)
+        let url = format!("{}/a/{}/roster", self.base_url, hex(account_id));
+        let reply = retrying("roster read", || {
+            let reply = exchange(
+                self.client()
+                    .get(&url)
+                    .bearer_auth(self.bearer())
+                    .header("x-engram-device-pseudonym", hex(&pseudonym)),
+            )?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        })?;
+        serde_json::from_slice(&reply.body)
             .map_err(|error| CloudError::Http(format!("bad roster response: {error}")))
     }
 
@@ -903,23 +933,22 @@ impl CloudTarget {
         let mut rows = Vec::new();
         loop {
             let url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
-            let mut request = self.client().get(url);
-            if let Some(after) = cursor.as_deref() {
-                request = request.query(&[("after", after)]);
-            }
-            let response = request
-                .bearer_auth(self.bearer())
-                .header("x-engram-device-pseudonym", hex(&pseudonym))
-                .send()
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            let status = response.status().as_u16();
-            if status != 200 {
-                return Err(CloudError::Rejected(status, error_body(response)));
-            }
-            let text = response
-                .text()
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            let page: serde_json::Value = serde_json::from_str(&text)
+            let reply = retrying("generations read", || {
+                let mut request = self.client().get(&url);
+                if let Some(after) = cursor.as_deref() {
+                    request = request.query(&[("after", after)]);
+                }
+                let reply = exchange(
+                    request
+                        .bearer_auth(self.bearer())
+                        .header("x-engram-device-pseudonym", hex(&pseudonym)),
+                )?;
+                if reply.status != 200 {
+                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+                }
+                Ok(reply)
+            })?;
+            let page: serde_json::Value = serde_json::from_slice(&reply.body)
                 .map_err(|error| CloudError::Http(format!("bad generations page: {error}")))?;
             let mut page_rows = page
                 .get("rows")
@@ -1006,7 +1035,12 @@ impl CloudTarget {
                 "quota_bytes": new_quota_bytes,
             }))
             .map_err(|error| CloudError::Http(error.to_string()))?;
-            self.post_family_with_account_jwt(&account_id, "lifecycle", body, None)
+            // A replayed raise to the same value is admitted and applied again
+            // (lifecycle_routes.rs:lifecycle_effects refuses only a lower
+            // quota), so a lost reply is resent as is.
+            retrying("quota raise", || {
+                self.post_family_with_account_jwt_once(&account_id, "lifecycle", body.clone(), None)
+            })
         };
         let state = self.get_state(&account_id);
         match state {
@@ -1040,18 +1074,17 @@ impl CloudTarget {
     /// own. `bearer()` still falls back to the JWT when no token is available.
     pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/purge", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .delete(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 && status != 202 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
+        // Each call deletes the next slice of an account already marked
+        // purging and reports progress (purge_routes.rs:dispatch); a resend
+        // after a lost reply just continues the drain.
+        let reply = retrying("purge slice", || {
+            let reply = exchange(self.client().delete(&url).bearer_auth(self.bearer()))?;
+            if reply.status != 200 && reply.status != 202 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        })?;
+        serde_json::from_slice(&reply.body)
             .map_err(|e| CloudError::Http(format!("bad purge response: {e}")))
     }
 
@@ -1059,18 +1092,14 @@ impl CloudTarget {
     /// `purge_execute`: polling spans the whole sweep, which outlives a JWT.
     pub fn purge_status(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/purge/status", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
+        let reply = retrying("purge status read", || {
+            let reply = exchange(self.client().get(&url).bearer_auth(self.bearer()))?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        })?;
+        serde_json::from_slice(&reply.body)
             .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
     }
 
@@ -1087,25 +1116,41 @@ impl CloudTarget {
         account_id: &[u8; 16],
         record_wire: &[u8],
     ) -> Result<serde_json::Value, CloudError> {
+        let record = engram_core::control::record_from_bytes(record_wire)
+            .ok_or_else(|| CloudError::Http("recovery record is malformed".into()))?;
         let body = serde_json::to_vec(&serde_json::json!({ "record": record_wire }))
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let url = format!("{}/a/{}/recovery", self.base_url, hex(account_id));
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(&self.jwt)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
+        // Fenced: a resend after the reset landed is refused as
+        // `control_head_mismatch` (recovery_routes.rs:recovery_effects). The
+        // chain at the record's sequence says whether it landed.
+        let reply = fenced_write(
+            "recovery reset append",
+            || {
+                let reply = exchange(
+                    self.client()
+                        .post(&url)
+                        .bearer_auth(&self.jwt)
+                        .header("content-type", "application/json")
+                        .body(body.clone()),
+                )?;
+                if reply.status != 200 {
+                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+                }
+                serde_json::from_slice(&reply.body)
+                    .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
+            },
+            || {
+                control_record_landing(
+                    self.get_chain_with_account_jwt(account_id, record.seq),
+                    record_wire,
+                )
+            },
+        )?;
+        Ok(match reply {
+            Fenced::Answered(reply) => reply,
+            Fenced::LandedUnanswered => serde_json::json!({ "applied": true }),
+        })
     }
 
     pub fn control_append(
@@ -1153,7 +1198,16 @@ impl CloudTarget {
             "devices": devices,
         }))
         .map_err(|error| CloudError::Http(error.to_string()))?;
-        let mutation = self.post_family(&account_id, "roster", body);
+        // Fenced: the CAS expects the current head, so a resend after it
+        // landed is refused as `control_head_mismatch`
+        // (roster_routes.rs:roster_effects). The chain at the record's
+        // sequence says whether it landed.
+        let record_bytes = engram_core::control::record_to_bytes(&record);
+        let mutation = fenced_write(
+            "control append",
+            || self.post_family_once(&account_id, "roster", body.clone()),
+            || control_record_landing(self.get_chain(&account_id, record.seq), &record_bytes),
+        );
         let readback = self.get_chain(&account_id, record.seq);
         match readback {
             Ok(wires)
@@ -1176,11 +1230,43 @@ impl CloudTarget {
         }
     }
 
+    /// Send one restore pin operation. After a transport loss the identical
+    /// request is resent (`retrying`); what that resend's refusal means depends
+    /// on the operation, so `landed_code` names the one refusal code that, on a
+    /// resend only, proves the lost attempt already applied.
     fn restore_pin_op(
+        &self,
+        what: &str,
+        account_id: [u8; 16],
+        request: &serde_json::Value,
+        landed_code: Option<(u16, &str)>,
+    ) -> Result<(), CloudError> {
+        let mut resent = false;
+        let result = retrying(what, || {
+            let attempt = self.restore_pin_once(account_id, request);
+            if matches!(attempt, Err(AttemptError::Transport(_))) {
+                resent = true;
+            }
+            attempt
+        });
+        match (result, landed_code) {
+            (Err(CloudError::Rejected(status, body)), Some((landed_status, code)))
+                if resent
+                    && status == landed_status
+                    && typed_refusal_code(&body).as_deref() == Some(code) =>
+            {
+                eprintln!("engram: {what} lost its reply; the resend's `{code}` shows it landed");
+                Ok(())
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn restore_pin_once(
         &self,
         account_id: [u8; 16],
         request: &serde_json::Value,
-    ) -> Result<(), CloudError> {
+    ) -> Result<(), AttemptError> {
         let pseudonym = self
             .mint_creds
             .lock()
@@ -1192,18 +1278,16 @@ impl CloudTarget {
             })?;
         let wire =
             serde_json::to_vec(request).map_err(|error| CloudError::Http(error.to_string()))?;
-        let response = self
-            .client()
-            .post(format!("{}/a/{}/restore", self.base_url, hex(&account_id)))
-            .bearer_auth(self.bearer())
-            .header("content-type", "application/json")
-            .header("x-engram-device-pseudonym", hex(&pseudonym))
-            .body(wire)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
+        let reply = exchange(
+            self.client()
+                .post(format!("{}/a/{}/restore", self.base_url, hex(&account_id)))
+                .bearer_auth(self.bearer())
+                .header("content-type", "application/json")
+                .header("x-engram-device-pseudonym", hex(&pseudonym))
+                .body(wire),
+        )?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
         }
         Ok(())
     }
@@ -1216,7 +1300,10 @@ impl CloudTarget {
         rank: u64,
         expires_at: u64,
     ) -> Result<(), CloudError> {
+        // Idempotent: the same pin_id bound to the same generation is written
+        // again (restore_routes.rs:restore_effects, `Set`).
         self.restore_pin_op(
+            "restore pin set",
             account_id,
             &serde_json::json!({
                 "operation": "pin_set",
@@ -1225,6 +1312,7 @@ impl CloudTarget {
                 "rank": rank,
                 "expires_at": expires_at,
             }),
+            None,
         )
     }
 
@@ -1234,13 +1322,19 @@ impl CloudTarget {
         pin_id: [u8; 16],
         expires_at: u64,
     ) -> Result<(), CloudError> {
+        // Fenced: a renewal must advance the expiry, so the resend of one that
+        // landed is refused as `pin_expiry_not_advanced`
+        // (restore_routes.rs:restore_effects, `Renew`). That refusal is itself
+        // the readback: the stored expiry is already at or past this one.
         self.restore_pin_op(
+            "restore pin renew",
             account_id,
             &serde_json::json!({
                 "operation": "pin_renew",
                 "pin_id": pin_id,
                 "expires_at": expires_at,
             }),
+            Some((409, "pin_expiry_not_advanced")),
         )
     }
 
@@ -1249,12 +1343,17 @@ impl CloudTarget {
         account_id: [u8; 16],
         pin_id: [u8; 16],
     ) -> Result<(), CloudError> {
+        // A released pin is gone, so the resend of a release that landed is
+        // refused as 404 `pin` (restore_routes.rs:restore_effects, `Release`),
+        // which is the outcome the release asked for.
         self.restore_pin_op(
+            "restore pin release",
             account_id,
             &serde_json::json!({
                 "operation": "pin_release",
                 "pin_id": pin_id,
             }),
+            Some((404, "pin")),
         )
     }
 
@@ -1281,11 +1380,33 @@ impl CloudTarget {
         )
     }
 
+    /// Send one `/session` operation. Operations whose exact replay the Worker
+    /// answers as success are retried after a transport loss; the rest are sent
+    /// once (see `session_operation_replays`).
     pub fn session_request(
         &self,
         account_id: [u8; 16],
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, CloudError> {
+        let operation = body
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if session_operation_replays(operation) {
+            retrying(&format!("session {operation}"), || {
+                self.session_once(account_id, body)
+            })
+        } else {
+            self.session_once(account_id, body)
+                .map_err(AttemptError::into_cloud_error)
+        }
+    }
+
+    fn session_once(
+        &self,
+        account_id: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, AttemptError> {
         let pseudonym = self
             .mint_creds
             .lock()
@@ -1296,24 +1417,19 @@ impl CloudTarget {
                 CloudError::Http("/session requires minted device credentials".into())
             })?;
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
-        let response = self
-            .client()
-            .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
-            .bearer_auth(self.bearer())
-            .header("content-type", "application/json")
-            .header("x-engram-device-pseudonym", hex(&pseudonym))
-            .body(wire)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
+        let reply = exchange(
+            self.client()
+                .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
+                .bearer_auth(self.bearer())
+                .header("content-type", "application/json")
+                .header("x-engram-device-pseudonym", hex(&pseudonym))
+                .body(wire),
+        )?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
         }
-        let text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad session response: {error}")).into())
     }
 
     pub fn session_status(
@@ -1357,21 +1473,14 @@ impl CloudTarget {
     /// caller distinguishes absent from transport failure.
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        match resp.status().as_u16() {
-            200 => Ok(Some(
-                resp.bytes()
-                    .map_err(|e| CloudError::Http(e.to_string()))?
-                    .to_vec(),
-            )),
-            404 => Ok(None),
-            s => Err(CloudError::Rejected(s, error_body(resp))),
-        }
+        retrying("object read", || {
+            let reply = exchange(self.client().get(&url).bearer_auth(self.bearer()))?;
+            match reply.status {
+                200 => Ok(Some(reply.body)),
+                404 => Ok(None),
+                status => Err(CloudError::Rejected(status, reply.error_text()).into()),
+            }
+        })
     }
 }
 
@@ -1560,35 +1669,331 @@ fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
     }
 }
 
-/// The runtime's text when the connection carrying an edge request body drops.
+/// The runtime's text when a connection inside the edge drops mid-request.
 const EDGE_NETWORK_LOSS: &str = "Error: Network connection lost.";
 
-/// True when the edge reports that the request body's connection dropped.
+/// True when the edge reports that a connection it depended on dropped, which
+/// leaves the request's outcome unknown rather than refused.
 ///
 /// The Worker's top-level handler wraps every uncaught error as
 /// `edge {method} {path} failed: {error}` (engram-worker/src/lib.rs), so the
 /// production body is `edge PUT /o/<id> failed: Error: Network connection
 /// lost.`, not the bare runtime text. An exact-equality match on the bare text
 /// never fired in production, so every dropped upload ended the publication.
-/// Match the suffix so both the wrapped form and an unwrapped one qualify.
-fn edge_reported_upload_transport_failure(status: u16, detail: &str) -> bool {
-    let detail = detail.trim();
-    status == 500
-        && detail.len() >= EDGE_NETWORK_LOSS.len()
-        && detail
-            .get(detail.len() - EDGE_NETWORK_LOSS.len()..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(EDGE_NETWORK_LOSS))
+/// The local runtime instead answers the bare text followed by its stack trace
+/// (`Error: Network connection lost. at async Object.fetch ...`), which is how
+/// a genesis request failed a full gate. Accept the phrase with anything before
+/// it and nothing after it but a stack trace, whose frames start with `at `.
+/// Any other trailing text is a server message that merely mentions the
+/// phrase, and stays an answered refusal.
+fn edge_reported_transport_failure(status: u16, detail: &str) -> bool {
+    if status != 500 {
+        return false;
+    }
+    // ASCII lowercasing keeps byte offsets, so the slice below is safe.
+    let lowered = detail.to_ascii_lowercase();
+    let phrase = EDGE_NETWORK_LOSS.to_ascii_lowercase();
+    let Some(at) = lowered.rfind(&phrase) else {
+        return false;
+    };
+    let rest = lowered[at + phrase.len()..].trim_start();
+    rest.is_empty() || rest.starts_with("at ")
 }
 
-fn object_upload_backoff(retry: u32) -> std::time::Duration {
+fn transport_backoff(retry: u32) -> std::time::Duration {
     let multiplier = 1u64
         .checked_shl(retry.saturating_sub(1))
         .unwrap_or(u64::MAX);
     std::time::Duration::from_millis(
-        OBJECT_UPLOAD_BACKOFF_BASE_MS
+        TRANSPORT_BACKOFF_BASE_MS
             .saturating_mul(multiplier)
-            .min(OBJECT_UPLOAD_BACKOFF_CAP_MS),
+            .min(TRANSPORT_BACKOFF_CAP_MS),
     )
+}
+
+/// Why one send of a cloud request failed.
+///
+/// A dropped connection is an UNKNOWN outcome: the Worker may have applied the
+/// request before the reply was lost. Whether that may be retried depends on
+/// the route, so each caller picks `retrying` (reads, and writes whose exact
+/// replay the Worker answers as success), `fenced_write` (writes whose replay
+/// the Worker refuses once the first attempt landed), or a single attempt.
+#[derive(Debug)]
+enum AttemptError {
+    /// No verdict arrived: the connection failed or dropped before the reply
+    /// was read, or the edge reported that its own connection dropped
+    /// (`edge_reported_transport_failure`).
+    Transport(String),
+    /// The server gave a verdict (any 4xx, any other 5xx), or its reply could
+    /// not be used. Never retried.
+    Answered(CloudError),
+}
+
+impl From<CloudError> for AttemptError {
+    fn from(error: CloudError) -> Self {
+        Self::Answered(error)
+    }
+}
+
+impl AttemptError {
+    /// The error a caller sees when this was the last attempt. A transport
+    /// loss stays `CloudError::Http`, the variant callers already treat as
+    /// "the question was never answered".
+    fn into_cloud_error(self) -> CloudError {
+        match self {
+            Self::Transport(detail) => CloudError::Http(detail),
+            Self::Answered(error) => error,
+        }
+    }
+}
+
+/// How a bounded retry loop ended without a result.
+#[derive(Debug)]
+enum RetryError {
+    Answered(CloudError),
+    Exhausted { attempts: u32, detail: String },
+}
+
+impl RetryError {
+    fn into_cloud_error(self, what: &str) -> CloudError {
+        match self {
+            Self::Answered(error) => error,
+            Self::Exhausted { attempts, detail } => CloudError::Http(format!(
+                "{what} received no server verdict after {attempts} attempts: {detail}"
+            )),
+        }
+    }
+}
+
+/// The one bounded retry loop for transport losses. `attempt` is called up to
+/// `TRANSPORT_ATTEMPTS` times while it reports `AttemptError::Transport`; any
+/// verdict ends the loop at once. Before each backoff sleep, `admit_retry` is
+/// asked whether a retry starting at that time (ms since the epoch) is still
+/// allowed, so a caller with a deadline can stop early with its own error.
+/// Returns the result and how many retries it took.
+fn retry_on_transport<T>(
+    what: &str,
+    mut admit_retry: impl FnMut(u64) -> Result<(), CloudError>,
+    mut attempt: impl FnMut() -> Result<T, AttemptError>,
+) -> Result<(T, u32), RetryError> {
+    let mut last_transport_detail = String::new();
+    for attempt_number in 1..=TRANSPORT_ATTEMPTS {
+        match attempt() {
+            Ok(value) => return Ok((value, attempt_number - 1)),
+            Err(AttemptError::Answered(error)) => return Err(RetryError::Answered(error)),
+            Err(AttemptError::Transport(detail)) => last_transport_detail = detail,
+        }
+        if attempt_number == TRANSPORT_ATTEMPTS {
+            break;
+        }
+        let retry = attempt_number;
+        let backoff = transport_backoff(retry);
+        admit_retry(now_ms().saturating_add(backoff.as_millis() as u64))
+            .map_err(RetryError::Answered)?;
+        eprintln!(
+            "engram: {what} lost transport on attempt {attempt_number}/{TRANSPORT_ATTEMPTS}; retry {retry} in {}ms: {last_transport_detail}",
+            backoff.as_millis()
+        );
+        std::thread::sleep(backoff);
+    }
+    Err(RetryError::Exhausted {
+        attempts: TRANSPORT_ATTEMPTS,
+        detail: last_transport_detail,
+    })
+}
+
+/// Send a read, or a write whose exact replay the Worker answers as success,
+/// retrying transport losses with the shared bound and backoff.
+fn retrying<T>(
+    what: &str,
+    attempt: impl FnMut() -> Result<T, AttemptError>,
+) -> Result<T, CloudError> {
+    retry_on_transport(what, |_| Ok(()), attempt)
+        .map(|(value, _)| value)
+        .map_err(|error| error.into_cloud_error(what))
+}
+
+/// What a readback says about a fenced write whose reply was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Landing {
+    /// The state the write produces is present.
+    Landed,
+    /// The state proves the write did not apply, so sending it again is safe.
+    NotLanded,
+}
+
+/// The result of a fenced write.
+#[derive(Debug)]
+enum Fenced<T> {
+    /// The Worker answered the write.
+    Answered(T),
+    /// The reply was lost, and the readback shows the write applied.
+    LandedUnanswered,
+}
+
+/// Send a write whose replay the Worker refuses once the first attempt has
+/// landed (it is fenced on the state that attempt changes). A transport loss
+/// is never answered by resending: `readback` decides from current state
+/// whether the lost attempt landed. Landed ends the write as applied; a proof
+/// that it did not land allows another send, within the shared bound; a
+/// readback that cannot decide ends the write with the transport error, never
+/// with a blind resend.
+fn fenced_write<T>(
+    what: &str,
+    mut mutate: impl FnMut() -> Result<T, AttemptError>,
+    mut readback: impl FnMut() -> Result<Landing, CloudError>,
+) -> Result<Fenced<T>, CloudError> {
+    let mut attempt_number = 1;
+    loop {
+        let detail = match mutate() {
+            Ok(reply) => return Ok(Fenced::Answered(reply)),
+            Err(AttemptError::Answered(error)) => return Err(error),
+            Err(AttemptError::Transport(detail)) => detail,
+        };
+        match readback() {
+            Ok(Landing::Landed) => {
+                eprintln!(
+                    "engram: {what} lost transport on attempt {attempt_number}, but readback shows it landed: {detail}"
+                );
+                return Ok(Fenced::LandedUnanswered);
+            }
+            Ok(Landing::NotLanded) if attempt_number < TRANSPORT_ATTEMPTS => {
+                let backoff = transport_backoff(attempt_number);
+                eprintln!(
+                    "engram: {what} lost transport on attempt {attempt_number}/{TRANSPORT_ATTEMPTS} and readback shows it did not land; retry in {}ms: {detail}",
+                    backoff.as_millis()
+                );
+                std::thread::sleep(backoff);
+                attempt_number += 1;
+            }
+            Ok(Landing::NotLanded) => {
+                return Err(CloudError::Http(format!(
+                    "{what} received no server verdict after {attempt_number} attempts, and readback shows it did not land: {detail}"
+                )));
+            }
+            Err(error) => {
+                return Err(CloudError::Http(format!(
+                    "{what} received no server verdict ({detail}), and readback could not tell whether it landed: {error:?}"
+                )));
+            }
+        }
+    }
+}
+
+/// A reply read in full, so a connection that drops while the body is still
+/// arriving counts as a transport loss rather than a malformed answer.
+struct HttpReply {
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl HttpReply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// The body as an error detail, bounded like every error body.
+    fn error_text(&self) -> String {
+        bounded_error_text(self.text())
+    }
+}
+
+/// Send one request and read its whole reply, classifying the failure.
+fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, AttemptError> {
+    let response = request
+        .send()
+        .map_err(|error| AttemptError::Transport(error.to_string()))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = match response.bytes() {
+        Ok(body) => body.to_vec(),
+        // An error status is a verdict even when its body is cut off.
+        Err(_) if !(200..300).contains(&status) => Vec::new(),
+        Err(error) => {
+            return Err(AttemptError::Transport(format!(
+                "HTTP {status} reply body was lost: {error}"
+            )))
+        }
+    };
+    let reply = HttpReply {
+        status,
+        headers,
+        body,
+    };
+    if edge_reported_transport_failure(status, &reply.text()) {
+        return Err(AttemptError::Transport(format!(
+            "HTTP {status}: {}",
+            reply.error_text()
+        )));
+    }
+    Ok(reply)
+}
+
+/// A publish request's name for retry log lines.
+fn publish_request_name(request: &client_ops::PublishRequest) -> &'static str {
+    use client_ops::PublishRequest;
+    match request {
+        PublishRequest::Reserve { .. } => "reserve",
+        PublishRequest::ClaimBatch { .. } => "claim batch",
+        PublishRequest::HeadCasBegin { .. } => "head begin",
+        PublishRequest::HeadCasPage { .. } => "head page",
+        PublishRequest::HeadCasCommit { .. } => "head commit",
+        PublishRequest::JournalAppend { .. } => "journal append",
+    }
+}
+
+/// Whether a `/session` operation may be resent unchanged after a lost reply.
+///
+/// Yes for the read and for writes whose exact replay the Worker answers as
+/// success: `lease_read` changes nothing (session_sql_state.rs:
+/// process_session_request); `lease_acquire` with the same acquire_id, holder
+/// and expiry returns no effects; `token_head_cas` whose exact head is already
+/// installed returns no effects; `session_roots_attest` sets the whole root set
+/// (reclamation_tasks.rs:session_roots_attest_effects); `session_claim_batch`
+/// for an object already claimed with the same binding re-inserts it
+/// (engram-core cloud/rows.rs:session_claim).
+///
+/// No for `lease_renew` (a resend is refused `lease_expiry_not_advanced`) and
+/// `lease_release` (a resend finds no lease): both are fenced, and their
+/// callers in session/lease_driver.rs already read the lease back after a
+/// failure. Any operation not named here is sent once.
+fn session_operation_replays(operation: &str) -> bool {
+    matches!(
+        operation,
+        "lease_read"
+            | "lease_acquire"
+            | "token_head_cas"
+            | "session_roots_attest"
+            | "session_claim_batch"
+    )
+}
+
+/// The `code` of a typed Worker refusal (`{"code": ...}`), if the body is one.
+fn typed_refusal_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("code")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Decide from a `/chain` read that starts at a control record's sequence
+/// whether that record, sent without a reply, is on the chain. An empty read
+/// means the chain still ends before that sequence, so the record did not
+/// land; any other record there means the chain moved on without it.
+fn control_record_landing(
+    readback: Result<Vec<Vec<u8>>, CloudError>,
+    record_wire: &[u8],
+) -> Result<Landing, CloudError> {
+    let wires = readback?;
+    match wires.first() {
+        Some(first) if first == record_wire => Ok(Landing::Landed),
+        None => Ok(Landing::NotLanded),
+        Some(_) => Err(CloudError::Http(
+            "another control record holds the sequence this append targeted".into(),
+        )),
+    }
 }
 
 fn claim_receipt_allows_upload(expires_at: u64, at_ms: u64) -> bool {
@@ -1696,12 +2101,9 @@ fn publish_success_response(rank: u64, counts: PublishUploadCounts) -> serde_jso
 /// that starts echoing request fields or serving HTML error pages must
 /// not put kilobytes at rest through the error path. Truncation is
 /// marked so a reader knows the tail is missing rather than absent.
-fn error_body(response: reqwest::blocking::Response) -> String {
+fn bounded_error_text(text: String) -> String {
     const MAX_BYTES: usize = 1024;
 
-    let Ok(text) = response.text() else {
-        return String::new();
-    };
     if text.len() <= MAX_BYTES {
         return text;
     }
@@ -1741,6 +2143,10 @@ fn hex_to_array(s: &str) -> Option<[u8; 16]> {
     }
     Some(result)
 }
+
+/// The calling device's head as `/state` reports it: manifest id and head hash,
+/// each absent when the device has no published head.
+type ObservedHead = (Option<[u8; 16]>, Option<[u8; 32]>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadReadbackClassification {
@@ -1883,77 +2289,67 @@ impl CloudTarget {
         receipt_expires_at: u64,
     ) -> Result<u32, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        let mut last_transport_detail = String::new();
-
-        for attempt in 1..=OBJECT_UPLOAD_ATTEMPTS {
-            let attempt_started_at = now_ms();
-            if !claim_receipt_allows_upload(receipt_expires_at, attempt_started_at) {
-                return Err(expired_upload_receipt(
-                    receipt_expires_at,
-                    attempt_started_at,
-                ));
-            }
-
-            let response = self
-                .client()
-                .put(&url)
-                .bearer_auth(self.bearer())
-                .header("x-engram-claim-receipt", receipt_header)
-                .header("x-engram-claim-domain", "publish")
-                .header("x-engram-claim-batch", batch_header)
-                .body(wire.to_vec())
-                .send();
-            match response {
-                Ok(response) if response.status().as_u16() == 200 => return Ok(attempt - 1),
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    let detail = error_body(response);
-                    self.maybe_discard_stale_token(status, &detail);
-                    if edge_reported_upload_transport_failure(status, &detail) {
-                        last_transport_detail = format!("HTTP {status}: {detail}");
-                    } else {
-                        return Err(CloudError::PublishRefusal(classify_publish_refusal(
-                            status, detail,
-                        )));
-                    }
+        // Idempotent: an object already stored with the same binding is
+        // answered "stored" (objects.rs, the re-sent object check before the
+        // conditional put). Each attempt, and each retry before its backoff,
+        // must still start inside the claim receipt's admission window.
+        retry_on_transport(
+            &format!("object upload {}", hex(object_id)),
+            |retry_at| {
+                if claim_receipt_allows_upload(receipt_expires_at, retry_at) {
+                    Ok(())
+                } else {
+                    Err(expired_upload_receipt(receipt_expires_at, retry_at))
                 }
-                Err(error) => {
-                    last_transport_detail = error.to_string();
+            },
+            || {
+                let attempt_started_at = now_ms();
+                if !claim_receipt_allows_upload(receipt_expires_at, attempt_started_at) {
+                    return Err(
+                        expired_upload_receipt(receipt_expires_at, attempt_started_at).into(),
+                    );
                 }
-            }
-
-            if attempt == OBJECT_UPLOAD_ATTEMPTS {
-                break;
-            }
-            let retry = attempt;
-            let backoff = object_upload_backoff(retry);
-            let retry_at = now_ms().saturating_add(backoff.as_millis() as u64);
-            if !claim_receipt_allows_upload(receipt_expires_at, retry_at) {
-                return Err(expired_upload_receipt(receipt_expires_at, retry_at));
-            }
-            eprintln!(
-                "engram: object upload {} lost transport on attempt {attempt}/{OBJECT_UPLOAD_ATTEMPTS}; retry {retry} in {}ms: {last_transport_detail}",
-                hex(object_id),
-                backoff.as_millis()
-            );
-            std::thread::sleep(backoff);
-        }
-
-        Err(CloudError::UploadTransport {
-            attempts: OBJECT_UPLOAD_ATTEMPTS,
-            detail: format!(
-                "object PUT /o/{} received no server verdict: {last_transport_detail}",
-                hex(object_id)
-            ),
+                let reply = exchange(
+                    self.client()
+                        .put(&url)
+                        .bearer_auth(self.bearer())
+                        .header("x-engram-claim-receipt", receipt_header)
+                        .header("x-engram-claim-domain", "publish")
+                        .header("x-engram-claim-batch", batch_header)
+                        .body(wire.to_vec()),
+                )?;
+                if reply.status == 200 {
+                    return Ok(());
+                }
+                let detail = reply.error_text();
+                self.maybe_discard_stale_token(reply.status, &detail);
+                Err(
+                    CloudError::PublishRefusal(classify_publish_refusal(reply.status, detail))
+                        .into(),
+                )
+            },
+        )
+        .map(|((), retries)| retries)
+        .map_err(|error| match error {
+            RetryError::Answered(error) => error,
+            RetryError::Exhausted { attempts, detail } => CloudError::UploadTransport {
+                attempts,
+                detail: format!(
+                    "object PUT /o/{} received no server verdict: {detail}",
+                    hex(object_id)
+                ),
+            },
         })
     }
 
-    fn post_family(
+    /// One send of a device-token POST to an account route family. The caller
+    /// decides whether a transport loss may be retried.
+    fn post_family_once(
         &self,
         account_id: &[u8; 16],
         family: &str,
         body: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
+    ) -> Result<serde_json::Value, AttemptError> {
         let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
         let pseudonym = self
             .mint_creds
@@ -1962,50 +2358,43 @@ impl CloudTarget {
             .as_ref()
             .map(|creds| creds.device_pseudonym)
             .ok_or_else(|| CloudError::Http("device route requires minted credentials".into()))?;
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(self.bearer())
-            .header("content-type", "application/json")
-            .header("x-engram-device-pseudonym", hex(&pseudonym))
-            .body(body)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            let text = error_body(response);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
+        let reply = exchange(
+            self.client()
+                .post(url)
+                .bearer_auth(self.bearer())
+                .header("content-type", "application/json")
+                .header("x-engram-device-pseudonym", hex(&pseudonym))
+                .body(body),
+        )?;
+        if reply.status != 200 {
+            let text = reply.error_text();
+            self.maybe_discard_stale_token(reply.status, &text);
+            return Err(CloudError::Rejected(reply.status, text).into());
         }
-        let text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
     }
 
-    fn post_family_with_account_jwt(
+    /// One send of an account-JWT POST to an account route family. The caller
+    /// decides whether a transport loss may be retried.
+    fn post_family_with_account_jwt_once(
         &self,
         account_id: &[u8; 16],
         family: &str,
         body: Vec<u8>,
         attestation: Option<&str>,
-    ) -> Result<serde_json::Value, CloudError> {
+    ) -> Result<serde_json::Value, AttemptError> {
         let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
         let mut request = self.client().post(url).bearer_auth(&self.jwt).body(body);
         if let Some(attestation) = attestation {
             request = request.header("x-engram-enable-attestation", attestation);
         }
-        let response = request
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
+        let reply = exchange(request)?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
         }
-        let text = response
-            .text()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
     }
 
     pub fn put_session_tail(
@@ -2095,20 +2484,25 @@ impl CloudTarget {
             &serde_json::to_vec(&claim_batch)
                 .map_err(|error| CloudError::Http(error.to_string()))?,
         );
-        let response = self
-            .client()
-            .put(format!("{}/o/{}", self.base_url, hex(&object_id)))
-            .bearer_auth(self.bearer())
-            .header("x-engram-claim-receipt", receipt_header)
-            .header("x-engram-claim-domain", "session")
-            .header("x-engram-claim-batch", batch_header)
-            .body(bytes.clone())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
+        // Idempotent, like the publish PUT: an object already stored with the
+        // same binding is answered "stored" (objects.rs). A receipt too close
+        // to expiry is refused by the Worker, which ends the retries.
+        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
+        retrying("session tail PUT", || {
+            let reply = exchange(
+                self.client()
+                    .put(&url)
+                    .bearer_auth(self.bearer())
+                    .header("x-engram-claim-receipt", &receipt_header)
+                    .header("x-engram-claim-domain", "session")
+                    .header("x-engram-claim-batch", &batch_header)
+                    .body(bytes.clone()),
+            )?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(())
+        })?;
         let observed = self
             .get_object(&object_id)?
             .ok_or_else(|| CloudError::Http("session tail PUT readback was absent".into()))?;
@@ -2118,6 +2512,42 @@ impl CloudTarget {
             ));
         }
         Ok(())
+    }
+
+    /// Read the calling device's published head (manifest id and head hash)
+    /// from `/state`: the readback that decides whether a head commit landed.
+    fn read_publish_head(
+        &self,
+        account_id: &[u8; 16],
+        device_pseudonym: &[u8; 16],
+    ) -> Result<ObservedHead, CloudError> {
+        let state_url = format!("{}/a/{}/state", self.base_url, hex(account_id));
+        let reply = retrying("publish head readback", || {
+            let reply = exchange(
+                self.client()
+                    .get(&state_url)
+                    .bearer_auth(self.bearer())
+                    .header("x-engram-device-pseudonym", hex(device_pseudonym)),
+            )?;
+            if reply.status != 200 {
+                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+            }
+            Ok(reply)
+        })?;
+        let state: serde_json::Value = serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
+        let observed = state
+            .get("calling_device_head")
+            .filter(|value| !value.is_null());
+        let observed_manifest = observed
+            .and_then(|value| value.get("manifest_id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_array);
+        let observed_hash = observed
+            .and_then(|value| value.get("head_hash"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32);
+        Ok((observed_manifest, observed_hash))
     }
 
     /// Drive the v2 reserve/claim/upload/staged-head-CAS publication protocol.
@@ -2161,35 +2591,43 @@ impl CloudTarget {
         }
         claims.push(manifest_claim);
 
-        let post_publish = |request: PublishRequest| -> Result<PublishRouteReply, CloudError> {
-            let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
-            let response = self
-                .client()
-                .post(url)
-                .bearer_auth(self.bearer())
-                .header("content-type", "application/json")
-                .body(
-                    serde_json::to_vec(&PublishEnvelope {
-                        control_head: p.control_head,
-                        request,
-                    })
-                    .map_err(|error| CloudError::Http(error.to_string()))?,
-                )
-                .send()
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            let status = response.status().as_u16();
-            if status != 200 {
-                let text = error_body(response);
-                self.maybe_discard_stale_token(status, &text);
+        let publish_url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
+        let publish_body = |request: PublishRequest| -> Result<Vec<u8>, CloudError> {
+            serde_json::to_vec(&PublishEnvelope {
+                control_head: p.control_head,
+                request,
+            })
+            .map_err(|error| CloudError::Http(error.to_string()))
+        };
+        let publish_once = |body: &[u8]| -> Result<PublishRouteReply, AttemptError> {
+            let reply = exchange(
+                self.client()
+                    .post(&publish_url)
+                    .bearer_auth(self.bearer())
+                    .header("content-type", "application/json")
+                    .body(body.to_vec()),
+            )?;
+            if reply.status != 200 {
+                let text = reply.error_text();
+                self.maybe_discard_stale_token(reply.status, &text);
                 return Err(CloudError::PublishRefusal(classify_publish_refusal(
-                    status, text,
-                )));
+                    reply.status,
+                    text,
+                ))
+                .into());
             }
-            let text = response
-                .text()
-                .map_err(|error| CloudError::Http(error.to_string()))?;
-            serde_json::from_str::<PublishRouteReply>(&text)
-                .map_err(|error| CloudError::Http(format!("invalid publish response: {error}")))
+            serde_json::from_slice::<PublishRouteReply>(&reply.body).map_err(|error| {
+                CloudError::Http(format!("invalid publish response: {error}")).into()
+            })
+        };
+        // Reserve, ClaimBatch, HeadCasBegin and HeadCasPage: the Worker answers
+        // an exact replay as it answered the first attempt
+        // (rows_sql.rs:process_publish), so a lost reply is resent unchanged.
+        // HeadCasCommit is fenced and is sent through `fenced_write` below.
+        let post_publish = |request: PublishRequest| -> Result<PublishRouteReply, CloudError> {
+            let what = format!("publish {}", publish_request_name(&request));
+            let body = publish_body(request)?;
+            retrying(&what, || publish_once(&body))
         };
 
         let now_ms = std::time::SystemTime::now()
@@ -2541,15 +2979,44 @@ impl CloudTarget {
             }
         }
 
-        let mut commit_timing = None;
-        let mut commit_error = match post_publish(PublishRequest::HeadCasCommit {
+        // Fenced: a landed commit clears its staged row, so a resend is refused
+        // as `head_cas_not_begun` (rows_sql.rs:process_publish, HeadCasCommit).
+        // After a lost reply the calling device's head in /state says whether
+        // the commit landed; only a head still at the expected value allows a
+        // resend.
+        let commit_body = publish_body(PublishRequest::HeadCasCommit {
             pub_id: p.pub_id,
             device: p.device_pseudonym,
             rank: p.rank,
             manifest_id: p.new_head.object_id,
             head_hash: p.commit_hash,
-        }) {
-            Ok(PublishRouteReply::HeadCasCommitted) => {
+        })?;
+        let commit = fenced_write(
+            "publish head commit",
+            || publish_once(&commit_body),
+            || {
+                let (observed_manifest, observed_hash) =
+                    self.read_publish_head(&p.account_id, &p.device_pseudonym)?;
+                match classify_head_readback(
+                    p.expected_head.as_ref().map(|head| head.object_id),
+                    p.new_head.object_id,
+                    p.commit_hash,
+                    observed_manifest,
+                    observed_hash,
+                ) {
+                    HeadReadbackClassification::Landed => Ok(Landing::Landed),
+                    HeadReadbackClassification::NotLanded => Ok(Landing::NotLanded),
+                    HeadReadbackClassification::Equivocation => Err(CloudError::Equivocation(
+                        "v2 head readback after a lost commit reply observed an unexpected head"
+                            .into(),
+                    )),
+                }
+            },
+        );
+        let mut commit_timing = None;
+        let mut commit_error = match commit {
+            Ok(Fenced::Answered(PublishRouteReply::HeadCasCommitted))
+            | Ok(Fenced::LandedUnanswered) => {
                 let timing = CommitPhaseTiming {
                     head_pages: head_page_requests,
                     elapsed_ms: commit_started.elapsed().as_millis() as u64,
@@ -2558,49 +3025,16 @@ impl CloudTarget {
                 commit_timing = Some(timing);
                 None
             }
-            Ok(reply) => Some(CloudError::Http(format!(
+            Ok(Fenced::Answered(reply)) => Some(CloudError::Http(format!(
                 "unexpected head commit response: {reply:?}"
             ))),
             Err(error) => Some(error),
         };
-        let state_url = format!("{}/a/{}/state", self.base_url, hex(&p.account_id));
-        let state_response = match self
-            .client()
-            .get(state_url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-device-pseudonym", hex(&p.device_pseudonym))
-            .send()
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(commit_error
-                    .take()
-                    .unwrap_or_else(|| CloudError::Http(error.to_string())))
-            }
-        };
-        let state_status = state_response.status().as_u16();
-        if state_status != 200 {
-            let text = error_body(state_response);
-            return Err(commit_error
-                .take()
-                .unwrap_or(CloudError::Rejected(state_status, text)));
-        }
-        let state_text = state_response
-            .text()
-            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
-        let state: serde_json::Value = serde_json::from_str(&state_text)
-            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
-        let observed = state
-            .get("calling_device_head")
-            .filter(|value| !value.is_null());
-        let observed_manifest = observed
-            .and_then(|value| value.get("manifest_id"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(hex_to_array);
-        let observed_hash = observed
-            .and_then(|value| value.get("head_hash"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(hex_to_32);
+        let (observed_manifest, observed_hash) =
+            match self.read_publish_head(&p.account_id, &p.device_pseudonym) {
+                Ok(observed) => observed,
+                Err(error) => return Err(commit_error.take().unwrap_or(error)),
+            };
         match classify_head_readback(
             p.expected_head.as_ref().map(|head| head.object_id),
             p.new_head.object_id,
@@ -2674,11 +3108,34 @@ impl CloudTarget {
             "device": device,
         }))
         .map_err(|error| CloudError::Http(error.to_string()))?;
-        let mutation = self.post_family_with_account_jwt(
-            &account_id,
-            "lifecycle",
-            body,
-            self.attestation.as_deref(),
+        // Fenced: a second genesis is refused as `genesis_exists`
+        // (lifecycle_routes.rs:lifecycle_effects). After a lost reply the
+        // sealed sync read decides: the genesis head means it landed, and
+        // `device_not_enrolled` proves it did not, because genesis binds this
+        // device's key and /sync refuses only an unbound key that way
+        // (sync_routes.rs:sync).
+        let mutation = fenced_write(
+            "genesis",
+            || {
+                self.post_family_with_account_jwt_once(
+                    &account_id,
+                    "lifecycle",
+                    body.clone(),
+                    self.attestation.as_deref(),
+                )
+            },
+            || match self.sync_state_for_device(account_id, device_key.to_bytes()) {
+                Ok(state) if state.current_head == control_head => Ok(Landing::Landed),
+                Ok(_) => Err(CloudError::Http(
+                    "sealed sync reports a control head other than this genesis".into(),
+                )),
+                Err(CloudError::Rejected(403, body))
+                    if typed_refusal_code(&body).as_deref() == Some("device_not_enrolled") =>
+                {
+                    Ok(Landing::NotLanded)
+                }
+                Err(error) => Err(error),
+            },
         );
         let readback = self.sync_state_for_device(account_id, device_key.to_bytes());
         match readback {
@@ -2783,6 +3240,12 @@ mod tests {
             b"wire",
             now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
         )
+    }
+
+    /// The reply body as the bounded error text production records, or an
+    /// empty string if the body cannot be read.
+    fn error_body(response: reqwest::blocking::Response) -> String {
+        response.text().map(bounded_error_text).unwrap_or_default()
     }
 
     fn response_with_body(body: &str) -> reqwest::blocking::Response {
@@ -2931,19 +3394,26 @@ mod tests {
     fn edge_network_loss_classifier_accepts_wrapped_and_bare_forms_only_on_500() {
         let wrapped =
             "edge PUT /o/055f99b97876f120890303a620055be8 failed: Error: Network connection lost.";
-        assert!(edge_reported_upload_transport_failure(500, wrapped));
-        assert!(edge_reported_upload_transport_failure(
+        assert!(edge_reported_transport_failure(500, wrapped));
+        assert!(edge_reported_transport_failure(500, EDGE_NETWORK_LOSS));
+        // The local runtime's form, which ended a full gate during genesis:
+        // the bare text followed by its stack trace.
+        assert!(edge_reported_transport_failure(
             500,
-            EDGE_NETWORK_LOSS
+            "Error: Network connection lost. at async Object.fetch (file:///worker/index.js:12:3)"
+        ));
+        assert!(edge_reported_transport_failure(
+            500,
+            "Error: Network connection lost.\n    at async Object.fetch (index.js:1:1)\n    at async jsonError (index.js:2:2)"
         ));
         // Same text on another status is an answered refusal, not a drop.
-        assert!(!edge_reported_upload_transport_failure(502, wrapped));
+        assert!(!edge_reported_transport_failure(502, wrapped));
         // A 500 that merely mentions the phrase mid-message is not a drop.
-        assert!(!edge_reported_upload_transport_failure(
+        assert!(!edge_reported_transport_failure(
             500,
             "Error: Network connection lost. then storage failed"
         ));
-        assert!(!edge_reported_upload_transport_failure(
+        assert!(!edge_reported_transport_failure(
             500,
             "publish storage failed: quota"
         ));
@@ -3326,25 +3796,56 @@ mod tests {
         }
     }
 
+    /// A scripted failure for the first request of one name in
+    /// `replay_publish_server`.
+    #[derive(Clone, Copy)]
+    enum PublishFault {
+        /// Apply the request, then close without replying: the reply is lost
+        /// after the request landed.
+        DropAfterApply,
+        /// Close without applying or replying: the request never landed.
+        DropBeforeApply,
+        /// Answer with this status and typed refusal code instead of applying.
+        Refuse(u16, &'static str),
+    }
+
+    type SeenRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    fn publish_request_label(request: &client_ops::PublishRequest) -> &'static str {
+        use client_ops::PublishRequest;
+        match request {
+            PublishRequest::Reserve { .. } => "Reserve",
+            PublishRequest::HeadCasBegin { .. } => "HeadCasBegin",
+            PublishRequest::HeadCasPage { .. } => "HeadCasPage",
+            PublishRequest::HeadCasCommit { .. } => "HeadCasCommit",
+            _ => "Other",
+        }
+    }
+
     /// Just enough of the v2 publish protocol for a replayed publication whose
     /// batches are already claimed and uploaded: Reserve, the head-CAS trio and
-    /// the /state readback. Every request is recorded by name so a test can
-    /// tell whether the publish ever reached the commit.
-    fn replay_publish_server() -> (
+    /// the /state readback. Every request is recorded by name, with its body,
+    /// so a test can tell whether the publish ever reached the commit and what
+    /// it resent. `faults` replaces the handling of the first request of each
+    /// named kind.
+    fn replay_publish_server(
+        faults: Vec<(&'static str, PublishFault)>,
+    ) -> (
         CloudTarget,
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        SeenRequests,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         use client_ops::{PublishEnvelope, PublishRequest, PublishRouteReply};
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen: SeenRequests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (thread_seen, thread_stop) = (seen.clone(), stop.clone());
         std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut committed: Option<([u8; 16], [u8; 32])> = None;
+            let mut faults = faults;
             while std::time::Instant::now() < deadline
                 && !thread_stop.load(std::sync::atomic::Ordering::SeqCst)
             {
@@ -3355,52 +3856,75 @@ mod tests {
                 stream.set_nonblocking(false).unwrap();
                 let (method, path, body) = read_http_request_parts(&mut stream);
                 let reply = if method == "GET" && path.ends_with("/state") {
-                    thread_seen.lock().unwrap().push("State".into());
-                    let (manifest_id, head_hash) = committed.expect("commit precedes /state");
-                    serde_json::to_vec(&serde_json::json!({
-                        "calling_device_head": {
+                    thread_seen
+                        .lock()
+                        .unwrap()
+                        .push(("State".into(), Vec::new()));
+                    let head = committed.map(|(manifest_id, head_hash)| {
+                        serde_json::json!({
                             "manifest_id": hex(&manifest_id),
                             "head_hash": hex(&head_hash),
-                        }
-                    }))
-                    .unwrap()
+                        })
+                    });
+                    serde_json::to_vec(&serde_json::json!({ "calling_device_head": head })).unwrap()
                 } else {
                     assert!(
                         method == "POST" && path.ends_with("/publish"),
                         "a replay of a fully uploaded publication sent {method} {path}"
                     );
                     let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
-                    let (name, reply) = match envelope.request {
+                    let name = publish_request_label(&envelope.request);
+                    thread_seen
+                        .lock()
+                        .unwrap()
+                        .push((name.into(), body.clone()));
+                    let fault = faults
+                        .iter()
+                        .position(|(faulted, _)| *faulted == name)
+                        .map(|index| faults.remove(index).1);
+                    match fault {
+                        Some(PublishFault::DropBeforeApply) => {
+                            stream.shutdown(std::net::Shutdown::Both).unwrap();
+                            continue;
+                        }
+                        Some(PublishFault::Refuse(status, code)) => {
+                            let refusal = serde_json::json!({ "code": code }).to_string();
+                            write!(
+                                stream,
+                                "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                                refusal.len()
+                            )
+                            .unwrap();
+                            continue;
+                        }
+                        Some(PublishFault::DropAfterApply) | None => {}
+                    }
+                    let reply = match envelope.request {
                         PublishRequest::Reserve {
                             pub_id, expires_at, ..
-                        } => (
-                            "Reserve",
-                            PublishRouteReply::Reserved {
-                                reservation_token: replay_token(pub_id, expires_at),
-                            },
-                        ),
-                        PublishRequest::HeadCasBegin { .. } => {
-                            ("HeadCasBegin", PublishRouteReply::HeadCasBegun)
-                        }
+                        } => PublishRouteReply::Reserved {
+                            reservation_token: replay_token(pub_id, expires_at),
+                        },
+                        PublishRequest::HeadCasBegin { .. } => PublishRouteReply::HeadCasBegun,
                         PublishRequest::HeadCasPage {
                             cursor, records, ..
-                        } => (
-                            "HeadCasPage",
-                            PublishRouteReply::HeadCasPageReady {
-                                next_cursor: cursor + records.len() as u64,
-                            },
-                        ),
+                        } => PublishRouteReply::HeadCasPageReady {
+                            next_cursor: cursor + records.len() as u64,
+                        },
                         PublishRequest::HeadCasCommit {
                             manifest_id,
                             head_hash,
                             ..
                         } => {
                             committed = Some((manifest_id, head_hash));
-                            ("HeadCasCommit", PublishRouteReply::HeadCasCommitted)
+                            PublishRouteReply::HeadCasCommitted
                         }
                         other => panic!("unexpected publish request on replay: {other:?}"),
                     };
-                    thread_seen.lock().unwrap().push(name.into());
+                    if matches!(fault, Some(PublishFault::DropAfterApply)) {
+                        stream.shutdown(std::net::Shutdown::Both).unwrap();
+                        continue;
+                    }
                     serde_json::to_vec(&reply).unwrap()
                 };
                 write!(
@@ -3432,6 +3956,18 @@ mod tests {
         remaining_ms: u64,
         mark_uploaded: bool,
     ) -> (PublishResult, Vec<String>) {
+        let (result, seen) =
+            publish_over_stored_reservation_with_faults(remaining_ms, mark_uploaded, Vec::new());
+        (result, seen.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// `publish_over_stored_reservation` against a server that applies
+    /// `faults`, returning every request's name and body.
+    fn publish_over_stored_reservation_with_faults(
+        remaining_ms: u64,
+        mark_uploaded: bool,
+        faults: Vec<(&'static str, PublishFault)>,
+    ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
         static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "engram-replay-wiring-{}-{}",
@@ -3536,7 +4072,7 @@ mod tests {
             }
         }
 
-        let (target, seen, stop) = replay_publish_server();
+        let (target, seen, stop) = replay_publish_server(faults);
         let result = publish_blocking(
             &target,
             PublishArgs {
@@ -3838,5 +4374,380 @@ mod tests {
         );
         assert!(restore_pin_renew_due(Some(last), monotonic_now));
         assert!(restore_pin_renew_due(None, monotonic_now));
+    }
+
+    /// One scripted answer of `scripted_server`.
+    enum Step {
+        Reply(u16, Vec<u8>),
+        /// Read the whole request, then close without replying: the client
+        /// cannot tell whether the request applied.
+        Drop,
+    }
+
+    fn json_step(status: u16, body: serde_json::Value) -> Step {
+        Step::Reply(status, body.to_string().into_bytes())
+    }
+
+    type SeenRequest = (String, String, Vec<u8>);
+
+    /// A server double that answers each connection with the next step and
+    /// records every request it read as (method, path, body). It stops when the
+    /// script is spent or no request arrives for two seconds, so a test can
+    /// script one step more than it expects and still see a request the
+    /// client should never have sent.
+    fn scripted_server(
+        script: Vec<Step>,
+    ) -> (CloudTarget, std::thread::JoinHandle<Vec<SeenRequest>>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            'script: for step in script {
+                let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if std::time::Instant::now() < wait_until => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break 'script,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                seen.push(read_http_request_parts(&mut stream));
+                match step {
+                    Step::Reply(status, body) => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    Step::Drop => stream.shutdown(std::net::Shutdown::Both).unwrap(),
+                }
+            }
+            seen
+        });
+        (
+            CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None),
+            server,
+        )
+    }
+
+    /// Give the target a cached worker token, so device-token routes send it
+    /// instead of trying to mint one from the double.
+    fn with_cached_worker_token(target: &CloudTarget) {
+        let credentials = MintCreds {
+            device_seed: [1; 32],
+            account_id: [2; 16],
+            control_head: [3; 32],
+            account_generation: 4,
+            device_pseudonym: [5; 16],
+        };
+        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+        *target.token.lock().unwrap() = Some(TokenState {
+            token: "worker-token".into(),
+            exp_unix: u64::MAX,
+            credentials,
+        });
+    }
+
+    #[test]
+    fn transport_retry_read_resends_after_a_dropped_connection() {
+        let (target, server) = scripted_server(vec![
+            Step::Drop,
+            json_step(200, serde_json::json!({ "account_generation": 3 })),
+        ]);
+        with_cached_worker_token(&target);
+
+        assert_eq!(target.current_generation(&[0xAB; 16]).unwrap(), 3);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (method, path, _) in &seen {
+            assert_eq!(method, "GET");
+            assert_eq!(path, &format!("/a/{}/state", hex(&[0xAB; 16])));
+        }
+    }
+
+    #[test]
+    fn transport_retry_read_resends_after_the_edge_reports_its_connection_lost() {
+        // The local runtime's answer when a connection inside the edge drops:
+        // the bare runtime error followed by its stack trace.
+        let (target, server) = scripted_server(vec![
+            Step::Reply(
+                500,
+                b"Error: Network connection lost. at async Object.fetch (index.js:1:1)".to_vec(),
+            ),
+            Step::Reply(200, b"object wire".to_vec()),
+        ]);
+        with_cached_worker_token(&target);
+
+        assert_eq!(
+            target.get_object(&[0x0B; 16]).unwrap().as_deref(),
+            Some(&b"object wire"[..])
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn transport_retry_idempotent_write_resends_the_identical_request() {
+        let (target, server) = scripted_server(vec![
+            Step::Drop,
+            json_step(200, serde_json::json!({ "applied": true })),
+        ]);
+        with_cached_worker_token(&target);
+
+        target
+            .restore_pin_set([0xAB; 16], [0x01; 16], [0x02; 16], 7, u64::MAX / 2)
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0], seen[1], "the resend must be the identical request");
+        assert!(seen[0].1.ends_with("/restore"), "{seen:?}");
+    }
+
+    #[test]
+    fn transport_retry_never_resends_an_answered_refusal() {
+        // The trailing success would be taken by a resend that should never
+        // happen; the double records it if it does.
+        let (target, server) = scripted_server(vec![
+            json_step(409, serde_json::json!({ "code": "pin_bound_differently" })),
+            json_step(200, serde_json::json!({ "applied": true })),
+        ]);
+        with_cached_worker_token(&target);
+
+        let error = target
+            .restore_pin_set([0xAB; 16], [0x01; 16], [0x02; 16], 7, u64::MAX / 2)
+            .unwrap_err();
+        assert!(
+            matches!(&error, CloudError::Rejected(409, body) if body.contains("pin_bound_differently")),
+            "{error:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pin_renewal_resend_refused_as_not_advanced_proves_the_lost_renewal_landed() {
+        let (target, server) = scripted_server(vec![
+            Step::Drop,
+            json_step(
+                409,
+                serde_json::json!({ "code": "pin_expiry_not_advanced" }),
+            ),
+        ]);
+        with_cached_worker_token(&target);
+        target
+            .restore_pin_renew([0xAB; 16], [0x01; 16], u64::MAX / 2)
+            .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // The same refusal on a FIRST attempt is a real refusal: nothing was
+        // lost, so nothing proves an earlier renewal.
+        let (target, server) = scripted_server(vec![json_step(
+            409,
+            serde_json::json!({ "code": "pin_expiry_not_advanced" }),
+        )]);
+        with_cached_worker_token(&target);
+        assert!(matches!(
+            target.restore_pin_renew([0xAB; 16], [0x01; 16], u64::MAX / 2),
+            Err(CloudError::Rejected(409, _))
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    /// A signed control record at `seq`, as the chain returns it.
+    fn control_record_wire(seq: u64, act: engram_core::control::LifecycleAct) -> Vec<u8> {
+        engram_core::control::record_to_bytes(&engram_core::control::sign_record(
+            [0x11; 32],
+            seq,
+            &ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]),
+            engram_core::control::RecordBody::Lifecycle(act),
+        ))
+    }
+
+    /// A `/chain` page body holding `wires`.
+    fn chain_page(wires: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for wire in wires {
+            body.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+            body.extend_from_slice(wire);
+        }
+        body
+    }
+
+    #[test]
+    fn fenced_control_append_lost_after_landing_is_read_back_not_resent() {
+        let record = control_record_wire(3, engram_core::control::LifecycleAct::PurgeRequest);
+        let (target, server) = scripted_server(vec![
+            Step::Drop,
+            Step::Reply(200, chain_page(&[&record])),
+            // The chain read above shows the append landed, so the client must
+            // not resend it; this answer exists only to catch such a resend.
+            json_step(200, serde_json::json!({ "applied": true })),
+        ]);
+
+        let reply = target.recovery_reset_append(&[0xAB; 16], &record).unwrap();
+        assert_eq!(reply, serde_json::json!({ "applied": true }));
+        let seen = server.join().unwrap();
+        let requests: Vec<_> = seen
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect();
+        let account = hex(&[0xAB; 16]);
+        assert_eq!(
+            requests,
+            [
+                format!("POST /a/{account}/recovery"),
+                format!("GET /a/{account}/chain?from=3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn fenced_control_append_proven_not_landed_is_resent() {
+        let record = control_record_wire(3, engram_core::control::LifecycleAct::PurgeRequest);
+        let (target, server) = scripted_server(vec![
+            Step::Drop,
+            Step::Reply(200, chain_page(&[])),
+            json_step(200, serde_json::json!({ "applied": true })),
+        ]);
+
+        target.recovery_reset_append(&[0xAB; 16], &record).unwrap();
+        let seen = server.join().unwrap();
+        let methods: Vec<_> = seen.iter().map(|(method, ..)| method.as_str()).collect();
+        assert_eq!(methods, ["POST", "GET", "POST"]);
+        assert_eq!(seen[0], seen[2], "the resend must be the identical append");
+    }
+
+    #[test]
+    fn fenced_control_append_is_not_resent_when_another_record_holds_its_sequence() {
+        let record = control_record_wire(3, engram_core::control::LifecycleAct::PurgeRequest);
+        let other = control_record_wire(
+            3,
+            engram_core::control::LifecycleAct::QuotaLower { quota_bytes: 1 },
+        );
+        let (target, server) = scripted_server(vec![
+            Step::Drop,
+            Step::Reply(200, chain_page(&[&other])),
+            json_step(200, serde_json::json!({ "applied": true })),
+        ]);
+
+        let error = target
+            .recovery_reset_append(&[0xAB; 16], &record)
+            .unwrap_err();
+        assert!(matches!(error, CloudError::Http(_)), "{error:?}");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    fn request_names(seen: &[(String, Vec<u8>)]) -> Vec<&str> {
+        seen.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    #[test]
+    fn publish_commit_lost_after_landing_is_read_back_not_resent() {
+        let (result, seen) = publish_over_stored_reservation_with_faults(
+            REPLAY_FIXTURE_REMAINING_MS,
+            true,
+            vec![("HeadCasCommit", PublishFault::DropAfterApply)],
+        );
+        let (response, _) = result.unwrap_or_else(|error| {
+            panic!("a landed commit must succeed, got {error:?}; server saw {seen:?}")
+        });
+        assert_eq!(response["ok"], serde_json::json!("head_cas_committed"));
+        assert_eq!(
+            request_names(&seen),
+            [
+                "Reserve",
+                "HeadCasBegin",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasCommit",
+                "State",
+                "State"
+            ],
+            "the lost commit is read back, never sent a second time"
+        );
+    }
+
+    #[test]
+    fn publish_commit_proven_not_landed_is_resent_after_the_readback() {
+        let (result, seen) = publish_over_stored_reservation_with_faults(
+            REPLAY_FIXTURE_REMAINING_MS,
+            true,
+            vec![("HeadCasCommit", PublishFault::DropBeforeApply)],
+        );
+        result.unwrap_or_else(|error| {
+            panic!("a resent commit must succeed, got {error:?}; server saw {seen:?}")
+        });
+        let names = request_names(&seen);
+        assert_eq!(
+            names[5..],
+            ["HeadCasCommit", "State", "HeadCasCommit", "State"],
+            "{names:?}"
+        );
+        assert_eq!(
+            seen[5].1, seen[7].1,
+            "the resend must be the identical commit"
+        );
+    }
+
+    #[test]
+    fn publish_head_page_with_a_lost_reply_is_replayed_identically() {
+        let (result, seen) = publish_over_stored_reservation_with_faults(
+            REPLAY_FIXTURE_REMAINING_MS,
+            true,
+            vec![("HeadCasPage", PublishFault::DropAfterApply)],
+        );
+        result.unwrap_or_else(|error| {
+            panic!("a replayed page must succeed, got {error:?}; server saw {seen:?}")
+        });
+        assert_eq!(
+            request_names(&seen),
+            [
+                "Reserve",
+                "HeadCasBegin",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasPage",
+                "HeadCasCommit",
+                "State"
+            ]
+        );
+        assert_eq!(
+            seen[2].1, seen[3].1,
+            "the replay must be the identical page"
+        );
+    }
+
+    #[test]
+    fn publish_refused_page_is_not_resent() {
+        let (result, seen) = publish_over_stored_reservation_with_faults(
+            REPLAY_FIXTURE_REMAINING_MS,
+            true,
+            vec![(
+                "HeadCasPage",
+                PublishFault::Refuse(409, "publication_cursor_mismatch"),
+            )],
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(CloudError::PublishRefusal(PublishRefusal {
+                    status: 409,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            request_names(&seen),
+            ["Reserve", "HeadCasBegin", "HeadCasPage"],
+            "a refusal is a verdict and is never resent"
+        );
     }
 }
