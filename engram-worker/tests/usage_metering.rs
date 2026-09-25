@@ -346,7 +346,7 @@ fn the_drain_batch_carries_the_ingest_shape_and_deterministic_fact_ids() {
     let rows = sealed_hour();
     let facts = usage::pending_batch(&rows, metering::MAX_INGEST_BATCH).unwrap();
     assert_eq!(facts.len(), 4);
-    let (batch, sent) = usage::build_batch(ACCOUNT, &facts, 0, T0 + H + 2).unwrap();
+    let (batch, sent) = usage::build_batch(ACCOUNT, &facts, 0, since(&rows), T0 + H + 2).unwrap();
     let ulid = metering::account_ulid(
         (0..16)
             .map(|index| u8::from_str_radix(&ACCOUNT[index * 2..index * 2 + 2], 16).unwrap())
@@ -372,7 +372,7 @@ fn the_drain_batch_carries_the_ingest_shape_and_deterministic_fact_ids() {
 fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts() {
     let mut rows = sealed_hour();
     let facts = usage::pending_batch(&rows, metering::MAX_INGEST_BATCH).unwrap();
-    let (_, sent) = usage::build_batch(ACCOUNT, &facts, 0, T0 + H + 2).unwrap();
+    let (_, sent) = usage::build_batch(ACCOUNT, &facts, 0, since(&rows), T0 + H + 2).unwrap();
     let id = |resource: &str| {
         sent.iter()
             .find(|(_, key)| key.starts_with(resource))
@@ -382,13 +382,22 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
     };
     // accepted, duplicate, rejected; worker_requests gets no outcome at all.
     let response = IngestResponse {
+        metered_since: None,
+        watermark: None,
         outcomes: vec![
             outcome(&id("r2_class_a_ops"), "accepted", None),
             outcome(&id("r2_class_b_ops"), "duplicate", None),
             outcome(&id("do_requests"), "rejected", Some("unit_mismatch")),
         ],
     };
-    let report = usage::apply_outcomes(&mut rows, &sent, &response).unwrap();
+    let report = usage::apply_outcomes(
+        &mut rows,
+        &sent,
+        &response,
+        usage::BatchFields::default(),
+        T0 + H + 4,
+    )
+    .unwrap();
     assert_eq!((report.settled, report.flagged, report.retry), (2, 1, 1));
     assert_eq!(
         fact_keys(&rows),
@@ -409,11 +418,20 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
     assert_eq!(report.watermark, T0 as i64);
 
     // Settling the pending fact still leaves the flagged one holding it.
-    let (_, sent) = usage::build_batch(ACCOUNT, &next, 0, T0 + H + 3).unwrap();
+    let (_, sent) = usage::build_batch(ACCOUNT, &next, 0, since(&rows), T0 + H + 3).unwrap();
     let response = IngestResponse {
+        metered_since: None,
+        watermark: None,
         outcomes: vec![outcome(&sent[0].0, "accepted", None)],
     };
-    let report = usage::apply_outcomes(&mut rows, &sent, &response).unwrap();
+    let report = usage::apply_outcomes(
+        &mut rows,
+        &sent,
+        &response,
+        usage::BatchFields::default(),
+        T0 + H + 4,
+    )
+    .unwrap();
     assert_eq!(report.watermark, T0 as i64);
     let meta = rows.usage_meta().unwrap();
     assert_eq!((meta.pending_facts, meta.flagged_facts), (0, 1));
@@ -425,17 +443,27 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
 fn the_watermark_advances_through_hours_whose_facts_all_settled() {
     let mut rows = sealed_hour();
     let facts = usage::pending_batch(&rows, metering::MAX_INGEST_BATCH).unwrap();
-    let (_, sent) = usage::build_batch(ACCOUNT, &facts, 0, T0 + H + 2).unwrap();
+    let (_, sent) = usage::build_batch(ACCOUNT, &facts, 0, since(&rows), T0 + H + 2).unwrap();
     let response = IngestResponse {
+        metered_since: None,
+        watermark: None,
         outcomes: sent
             .iter()
             .map(|(id, _)| outcome(id, "accepted", None))
             .collect(),
     };
-    let report = usage::apply_outcomes(&mut rows, &sent, &response).unwrap();
+    let report = usage::apply_outcomes(
+        &mut rows,
+        &sent,
+        &response,
+        usage::BatchFields::default(),
+        T0 + H + 4,
+    )
+    .unwrap();
     assert_eq!(report.watermark, (T0 + H) as i64);
     // The ledger is told the last complete hour on the next batch.
-    let (batch, _) = usage::build_batch(ACCOUNT, &facts, report.watermark, T0 + H + 3).unwrap();
+    let (batch, _) =
+        usage::build_batch(ACCOUNT, &facts, report.watermark, since(&rows), T0 + H + 3).unwrap();
     assert_eq!(
         batch.watermark_through_hour.as_deref(),
         Some("2026-01-01T00:00:00Z")
@@ -478,4 +506,457 @@ fn usage_bookkeeping_rows_are_metered_but_stay_out_of_the_route_counters() {
     assert_eq!(after.rows_read, before.rows_read);
     let metered = rows.counting().counters().metered_usage();
     assert!(metered.do_sql_rows_written > before.rows_written);
+}
+
+fn since(rows: &SqlRows<Sqlite>) -> Option<i64> {
+    rows.usage_meta()
+        .unwrap()
+        .origin
+        .map(|origin| origin.metered_since)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct FactRow {
+    fact_key: String,
+    quantity: String,
+    kind: String,
+    supersedes: Option<String>,
+    reason: Option<String>,
+}
+
+fn facts(rows: &SqlRows<Sqlite>) -> Vec<FactRow> {
+    rows.counting()
+        .query_typed::<FactRow>(
+            "SELECT fact_key,quantity,kind,supersedes,reason FROM v2_usage_facts ORDER BY fact_key",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(Tracked::into_inner)
+        .collect()
+}
+
+fn fact(rows: &SqlRows<Sqlite>, key: &str) -> Option<FactRow> {
+    facts(rows).into_iter().find(|row| row.fact_key == key)
+}
+
+const MINUTE: u64 = 60 * 1000;
+
+/// An account whose `used_bytes` register holds `used_bytes` and on which
+/// nothing has been metered yet. The register is written with no request
+/// clock, so the storage fold does not see it.
+fn unmetered_account(used_bytes: u64) -> SqlRows<Sqlite> {
+    let mut rows = account_rows(0);
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        used_bytes,
+        quota_bytes: 1_000_000_000,
+        account_generation: 1,
+        ..Registers::default()
+    })])
+    .unwrap();
+    assert_eq!(rows.usage_meta().unwrap(), usage::UsageMeta::default());
+    rows
+}
+
+fn request(rows: &SqlRows<Sqlite>, now: u64) {
+    usage::flush_request(
+        rows,
+        MeterDelta {
+            do_requests: 1,
+            ..MeterDelta::default()
+        },
+        now,
+    )
+    .unwrap();
+}
+
+fn settle_all(rows: &mut SqlRows<Sqlite>, now: u64) -> usage::OutcomeReport {
+    let pending = usage::pending_batch(rows, metering::MAX_INGEST_BATCH).unwrap();
+    let (_, sent) = usage::build_batch(ACCOUNT, &pending, 0, since(rows), now).unwrap();
+    let response = IngestResponse {
+        outcomes: sent
+            .iter()
+            .map(|(id, _)| outcome(id, "accepted", None))
+            .collect(),
+        metered_since: None,
+        watermark: None,
+    };
+    usage::apply_outcomes(rows, &sent, &response, usage::BatchFields::default(), now).unwrap()
+}
+
+#[test]
+fn storage_fold_starts_at_metered_since_not_at_its_first_call() {
+    let mut rows = unmetered_account(600);
+    // The first metered request, 20 minutes into the hour, records the start.
+    let start = T0 + 20 * MINUTE;
+    request(&rows, start);
+    assert_eq!(since(&rows), Some(start as i64));
+    // No used_bytes change and no drain until two hours later.
+    usage::seal_and_fold(&mut rows, T0 + 2 * H + 5).unwrap();
+    let first = fact(&rows, &format!("r2_storage_byte_hours@{T0}"))
+        .expect("the partial first hour is emitted");
+    // 40 minutes at 600 bytes.
+    assert_eq!(first.quantity, "400");
+    assert_eq!(
+        first.reason.as_deref(),
+        Some("metering began at 2026-01-01T00:20:00Z; this hour is measured from that instant")
+    );
+    let second = fact(&rows, &format!("r2_storage_byte_hours@{}", T0 + H)).unwrap();
+    assert_eq!((second.quantity.as_str(), second.reason), ("600", None));
+    // Every meter's fact for that hour says it is partial, not only storage.
+    let requests = fact(&rows, &format!("do_requests@{T0}")).unwrap();
+    assert!(requests
+        .reason
+        .is_some_and(|reason| reason.contains("2026-01-01T00:20:00Z")));
+}
+
+#[test]
+fn metered_since_is_set_once_and_cannot_be_moved() {
+    let rows = unmetered_account(0);
+    request(&rows, T0 + 5 * MINUTE);
+    request(&rows, T0 + 2 * H);
+    assert_eq!(since(&rows), Some((T0 + 5 * MINUTE) as i64));
+    let meta = rows.usage_meta().unwrap();
+    assert_eq!(meta.origin.unwrap().source, usage::ORIGIN_FIRST_REQUEST);
+    // The storage refuses to move or remove it.
+    for statement in [
+        "UPDATE v2_usage_origin SET metered_since=0",
+        "DELETE FROM v2_usage_origin",
+    ] {
+        let error = rows.counting().exec_direct(statement, &[]).unwrap_err();
+        assert!(error.contains("metered_since is set once"), "{error}");
+    }
+    // A staged operator value arriving later is inert.
+    usage::stage_operator_input(&rows, T0 as i64, None).unwrap();
+    request(&rows, T0 + 3 * H);
+    assert_eq!(since(&rows), Some((T0 + 5 * MINUTE) as i64));
+}
+
+#[test]
+fn a_new_account_takes_its_first_request_even_while_an_override_is_staged() {
+    let rows = unmetered_account(0);
+    usage::stage_operator_input(&rows, T0 as i64, Some((T0 as i64, 0))).unwrap();
+    request(&rows, T0 + 7 * MINUTE);
+    let origin = rows.usage_meta().unwrap().origin.unwrap();
+    assert_eq!(origin.metered_since, (T0 + 7 * MINUTE) as i64);
+    assert_eq!(origin.source, usage::ORIGIN_FIRST_REQUEST);
+    assert_eq!(origin.reseat, None);
+}
+
+#[test]
+fn metered_since_is_sent_at_second_precision_truncated() {
+    let mut rows = unmetered_account(0);
+    // 00:20:16.987: the milliseconds are dropped, never rounded up.
+    request(&rows, T0 + 20 * MINUTE + 16_987);
+    usage::seal_and_fold(&mut rows, T0 + H + 1).unwrap();
+    let pending = usage::pending_batch(&rows, 500).unwrap();
+    let (batch, _) = usage::build_batch(ACCOUNT, &pending, 0, since(&rows), T0 + H + 2).unwrap();
+    // Exactly the ledger's instant form (`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`);
+    // anything else rejects the whole batch there.
+    assert_eq!(batch.metered_since.as_deref(), Some("2026-01-01T00:20:16Z"));
+    let wire = serde_json::to_value(&batch).unwrap();
+    assert_eq!(wire["meteredSince"], "2026-01-01T00:20:16Z");
+}
+
+#[test]
+fn the_watermark_holds_at_the_hour_of_metered_since_until_its_facts_settle() {
+    let mut rows = unmetered_account(600);
+    request(&rows, T0 + 20 * MINUTE);
+    usage::seal_and_fold(&mut rows, T0 + H + 1).unwrap();
+    let meta = rows.usage_meta().unwrap();
+    // The hour containing the start still has unsettled facts.
+    assert_eq!(meta.watermark, T0 as i64);
+    let pending = usage::pending_batch(&rows, 500).unwrap();
+    let (batch, _) =
+        usage::build_batch(ACCOUNT, &pending, meta.watermark, since(&rows), T0 + H + 2).unwrap();
+    // Nothing is claimed: the only hour before the watermark ends at T0,
+    // before metering began.
+    assert_eq!(batch.watermark_through_hour, None);
+    let report = settle_all(&mut rows, T0 + H + 3);
+    assert_eq!(report.watermark, (T0 + H) as i64);
+    let (batch, _) = usage::build_batch(
+        ACCOUNT,
+        &pending,
+        report.watermark,
+        since(&rows),
+        T0 + H + 4,
+    )
+    .unwrap();
+    assert_eq!(
+        batch.watermark_through_hour.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+}
+
+fn ack(outcome: &str, stored: &str) -> Option<metering::BatchAck> {
+    Some(metering::BatchAck {
+        outcome: outcome.into(),
+        stored: stored.into(),
+    })
+}
+
+/// Apply one reply to an hour of settled-on-arrival facts, with the given
+/// acknowledgements, and return the report and the `/state` usage view.
+fn reply(
+    rows: &mut SqlRows<Sqlite>,
+    now: u64,
+    metered_since: Option<metering::BatchAck>,
+    watermark: Option<metering::BatchAck>,
+) -> (usage::OutcomeReport, serde_json::Value) {
+    request(rows, now - H);
+    usage::seal_and_fold(rows, now).unwrap();
+    let meta = rows.usage_meta().unwrap();
+    let pending = usage::pending_batch(rows, 500).unwrap();
+    let (batch, sent) =
+        usage::build_batch(ACCOUNT, &pending, meta.watermark, since(rows), now).unwrap();
+    assert!(
+        batch.metered_since.is_some(),
+        "every batch carries meteredSince"
+    );
+    let response = IngestResponse {
+        outcomes: sent
+            .iter()
+            .map(|(id, _)| outcome(id, "accepted", None))
+            .collect(),
+        metered_since,
+        watermark,
+    };
+    let report =
+        usage::apply_outcomes(rows, &sent, &response, usage::BatchFields::of(&batch), now).unwrap();
+    (report, usage::usage_summary(rows).unwrap())
+}
+
+#[test]
+fn a_refused_metered_since_is_recorded_and_the_facts_still_settle() {
+    let mut rows = unmetered_account(0);
+    request(&rows, T0 + 20 * MINUTE);
+    let start = since(&rows);
+    // First batch: recorded.
+    let (report, state) = reply(
+        &mut rows,
+        T0 + H + 1,
+        ack("recorded", "2026-01-01T00:20:00Z"),
+        None,
+    );
+    assert_eq!(report.metered_since_outcome.as_deref(), Some("recorded"));
+    assert_eq!(state["ledger_metered_since"]["outcome"], "recorded");
+    assert_eq!(state["ledger_metered_since"]["incident"], false);
+    // Unchanged is normal.
+    let (_, state) = reply(
+        &mut rows,
+        T0 + 2 * H + 1,
+        ack("unchanged", "2026-01-01T00:20:00Z"),
+        None,
+    );
+    assert_eq!(state["ledger_metered_since"]["outcome"], "unchanged");
+    // Refused: an incident on /state with the ledger's value, but every fact
+    // settles and engram keeps its own value.
+    let (report, state) = reply(
+        &mut rows,
+        T0 + 3 * H + 1,
+        ack("refused", "2025-12-31T23:00:00Z"),
+        None,
+    );
+    assert!(report.settled > 0);
+    assert_eq!((report.flagged, report.retry), (0, 0));
+    assert_eq!(state["pending_facts"], 0);
+    assert_eq!(state["ledger_metered_since"]["outcome"], "refused");
+    assert_eq!(
+        state["ledger_metered_since"]["stored"],
+        "2025-12-31T23:00:00Z"
+    );
+    assert_eq!(state["ledger_metered_since"]["incident"], true);
+    assert_eq!(since(&rows), start);
+    assert_eq!(state["metered_since_iso"], "2026-01-01T00:20:00Z");
+    // A ledger that predates the field answers without it: "absent".
+    let (_, state) = reply(&mut rows, T0 + 4 * H + 1, None, None);
+    assert_eq!(state["ledger_metered_since"]["outcome"], "absent");
+    assert_eq!(
+        state["ledger_metered_since"]["stored"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn ledger_watermark_acknowledgements_flag_a_ledger_ahead_of_the_producer() {
+    let mut rows = unmetered_account(0);
+    request(&rows, T0 + 20 * MINUTE);
+    // The first batch claims no hour, so there is nothing to acknowledge.
+    let (_, state) = reply(&mut rows, T0 + H + 1, None, None);
+    assert_eq!(
+        state["ledger_watermark"]["outcome"],
+        serde_json::Value::Null
+    );
+    assert_eq!(state["emitted_watermark"], (T0 + H) as i64);
+    // Applied: the ledger holds the hour sent (00:00, the hour before
+    // engram's watermark once this batch settles at 02:00).
+    let (report, state) = reply(
+        &mut rows,
+        T0 + 2 * H + 1,
+        None,
+        ack("applied", "2026-01-01T00:00:00Z"),
+    );
+    assert_eq!(report.watermark_outcome.as_deref(), Some("applied"));
+    assert_eq!(state["ledger_watermark"]["incident"], false);
+    assert_eq!(state["emitted_watermark"], (T0 + 2 * H) as i64);
+    // Behind, holding an hour engram has itself passed: normal.
+    let (_, state) = reply(
+        &mut rows,
+        T0 + 3 * H + 1,
+        None,
+        ack("behind", "2026-01-01T02:00:00Z"),
+    );
+    assert_eq!(state["ledger_watermark"]["outcome"], "behind");
+    assert_eq!(state["ledger_watermark"]["incident"], false);
+    // Behind, holding an hour engram has not settled: an incident.
+    let (report, state) = reply(
+        &mut rows,
+        T0 + 4 * H + 1,
+        None,
+        ack("behind", "2026-01-01T09:00:00Z"),
+    );
+    assert!(report.watermark_incident);
+    assert_eq!(state["ledger_watermark"]["stored"], "2026-01-01T09:00:00Z");
+    assert_eq!(state["ledger_watermark"]["incident"], true);
+    assert_eq!(state["pending_facts"], 0);
+    // No acknowledgement at all: "absent", and the incident clears.
+    let (_, state) = reply(&mut rows, T0 + 5 * H + 1, None, None);
+    assert_eq!(state["ledger_watermark"]["outcome"], "absent");
+    assert_eq!(state["ledger_watermark"]["incident"], false);
+}
+
+/// Deploy of the metering Worker in these tests: 00:27:16.
+const DEPLOY: u64 = T0 + 27 * MINUTE + 16_000;
+const GAUGE: u64 = 36_000;
+
+/// An account metered before `metered_since` existed, like the first live
+/// account: the fold started late, at a drain five minutes into hour 1, and
+/// every fact through hour 2 has settled (the buffer is empty).
+fn legacy_account() -> SqlRows<Sqlite> {
+    let rows = unmetered_account(GAUGE);
+    rows.counting()
+        .exec_direct(
+            "INSERT INTO v2_usage_meta(id,watermark,open_floor,pending_facts,flagged_facts,fold_initialized,last_fold_hour,gauge_at_fold,gauge_changed_at,pending_byte_ms) VALUES (1,?,?,0,0,1,?,?,?,'0')",
+            &[
+                SqlParam::Integer((T0 + 3 * H) as i64),
+                SqlParam::Integer((T0 + 3 * H) as i64),
+                SqlParam::Integer((T0 + 3 * H) as i64),
+                SqlParam::Integer(GAUGE as i64),
+                SqlParam::Integer((T0 + 3 * H + 5 * MINUTE) as i64),
+            ],
+        )
+        .unwrap();
+    rows
+}
+
+#[test]
+fn an_existing_account_without_an_override_takes_its_earliest_evidence() {
+    let rows = legacy_account();
+    let fold = rows.usage_meta().unwrap().fold;
+    request(&rows, T0 + 3 * H + 10 * MINUTE);
+    let meta = rows.usage_meta().unwrap();
+    let origin = meta.origin.unwrap();
+    // The ledger was told hour 2 is complete; nothing earlier is known.
+    assert_eq!(origin.metered_since, (T0 + 2 * H) as i64);
+    assert_eq!(origin.source, usage::ORIGIN_EARLIEST_EVIDENCE);
+    assert_eq!(meta.fold, fold, "a started fold is left alone");
+    assert!(facts(&rows).is_empty());
+}
+
+#[test]
+fn an_operator_value_later_than_the_evidence_is_refused() {
+    let rows = legacy_account();
+    usage::stage_operator_input(&rows, (T0 + 3 * H) as i64, None).unwrap();
+    request(&rows, T0 + 3 * H + 10 * MINUTE);
+    let origin = rows.usage_meta().unwrap().origin.unwrap();
+    assert_eq!(origin.metered_since, (T0 + 2 * H) as i64);
+    assert!(origin.source.contains("refused"), "{}", origin.source);
+}
+
+#[test]
+fn without_the_reseat_opt_in_setting_metered_since_reseats_nothing() {
+    let rows = legacy_account();
+    let fold = rows.usage_meta().unwrap().fold;
+    usage::stage_operator_input(&rows, DEPLOY as i64, None).unwrap();
+    request(&rows, T0 + 3 * H + 10 * MINUTE);
+    let meta = rows.usage_meta().unwrap();
+    let origin = meta.origin.unwrap();
+    assert_eq!(origin.metered_since, DEPLOY as i64);
+    assert_eq!(origin.source, usage::ORIGIN_OPERATOR);
+    assert_eq!(origin.reseat, None);
+    assert_eq!(meta.fold, fold);
+    assert!(facts(&rows).is_empty(), "{:?}", facts(&rows));
+}
+
+#[test]
+fn the_reseat_opt_in_backfills_the_gap_and_corrects_the_late_first_hour() {
+    let rows = legacy_account();
+    usage::stage_operator_input(&rows, DEPLOY as i64, Some(((T0 + H) as i64, GAUGE))).unwrap();
+    request(&rows, T0 + 3 * H + 10 * MINUTE);
+    let origin = rows.usage_meta().unwrap().origin.unwrap();
+    assert_eq!(origin.metered_since, DEPLOY as i64);
+    assert!(
+        origin
+            .reseat
+            .as_deref()
+            .is_some_and(|r| r.starts_with("applied")),
+        "{:?}",
+        origin.reseat
+    );
+    let buffered = facts(&rows);
+    assert_eq!(buffered.len(), 2, "{buffered:?}");
+    // Hour 0, from 00:27:16: 32 min 44 s = 1964 s at 36000 bytes.
+    let late = fact(&rows, &format!("r2_storage_byte_hours@{T0}")).unwrap();
+    assert_eq!(late.kind, "emission");
+    assert_eq!(late.quantity, "19640");
+    let reason = late.reason.unwrap();
+    assert!(
+        reason.contains("metering began at 2026-01-01T00:27:16Z"),
+        "{reason}"
+    );
+    assert!(reason.contains("late fact"), "{reason}");
+    // Hour 1 was sent covering only 01:05 to 02:00; restated as a full hour.
+    let supersedes = format!("r2_storage_byte_hours@{}", T0 + H);
+    let correction = fact(&rows, &format!("{supersedes}#reseat")).unwrap();
+    assert_eq!(correction.kind, "correction");
+    assert_eq!(correction.quantity, "36000");
+    assert_eq!(correction.supersedes.as_deref(), Some(supersedes.as_str()));
+    assert!(correction.reason.unwrap().starts_with("correction: "));
+
+    // On the wire: the correction supersedes the emission's factId, and its
+    // own id is that id plus the suffix, as the ledger expects.
+    let pending = usage::pending_batch(&rows, 500).unwrap();
+    let (batch, _) =
+        usage::build_batch(ACCOUNT, &pending, 0, since(&rows), T0 + 3 * H + 11 * MINUTE).unwrap();
+    let wire = batch
+        .events
+        .iter()
+        .find(|event| event.kind == "correction")
+        .unwrap();
+    let emission_id = format!(
+        "engram:r2_storage_byte_hours:{}:2026-01-01T01",
+        batch.events[0].account_id
+    );
+    assert_eq!(wire.supersedes.as_deref(), Some(emission_id.as_str()));
+    assert_eq!(wire.fact_id, format!("{emission_id}:reseat"));
+    assert_eq!(wire.period_start, "2026-01-01T01:00:00Z");
+    assert_eq!(batch.metered_since.as_deref(), Some("2026-01-01T00:27:16Z"));
+}
+
+#[test]
+fn the_reseat_is_refused_when_the_gauge_disagrees_with_the_fold() {
+    let rows = legacy_account();
+    usage::stage_operator_input(&rows, DEPLOY as i64, Some(((T0 + H) as i64, GAUGE + 1))).unwrap();
+    request(&rows, T0 + 3 * H + 10 * MINUTE);
+    let origin = rows.usage_meta().unwrap().origin.unwrap();
+    assert_eq!(origin.metered_since, DEPLOY as i64);
+    assert!(
+        origin
+            .reseat
+            .as_deref()
+            .is_some_and(|r| r.starts_with("refused: supplied gauge")),
+        "{:?}",
+        origin.reseat
+    );
+    assert!(facts(&rows).is_empty());
 }
