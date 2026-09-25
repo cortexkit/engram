@@ -41,9 +41,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +74,37 @@ const PORT_COLLISION_RETRIES: usize = 3;
 /// test run leaves a runtime at full CPU until someone notices.
 const OWNER_RECORD: &str = "owner.json";
 const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
+
+/// The Worker is compiled once per test process, not by `wrangler dev`.
+///
+/// `engram-worker/wrangler.toml` has a `[build]` command (`cargo metadata`,
+/// `cargo install worker-build`, `worker-build --release`) that Wrangler runs
+/// on every start, including the restarts a test performs to cold-start a
+/// Durable Object. Parallel tests then queue on cargo's target-directory lock,
+/// and under host load a start could exceed `STARTUP_TIMEOUT` before the test
+/// body ran. Instead, the first harness start in a process runs the same build
+/// steps once, copies the output into a directory private to this process,
+/// and starts Wrangler from a config derived from the real one with `[build]`
+/// removed. Every build runs the full build steps, so a later `cargo test`
+/// never serves output left by an earlier run of older source.
+static WORKER_BUILD: OnceLock<Result<WorkerBuild, String>> = OnceLock::new();
+/// Number of times this process has run the Worker build. The harness refuses
+/// to start a Worker if it is anything but 1, and prints it in every Wrangler
+/// log header, so a restart that rebuilt would be visible.
+static WORKER_BUILD_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
+/// Prefix of the per-process directory holding a copy of the built Worker and
+/// the derived Wrangler config. The owning process id follows the prefix, so a
+/// later run can remove the directories of processes that have exited.
+const WORKER_SNAPSHOT_PREFIX: &str = "engram-worker-snapshot-";
+
+/// This process's copy of the built Worker and the config that serves it.
+struct WorkerBuild {
+    /// Derived `wrangler.toml` with no `[build]` section and absolute paths.
+    config: PathBuf,
+    /// Directory holding `config` and the copied build output; Wrangler runs
+    /// with it as the working directory.
+    dir: PathBuf,
+}
 
 struct OwnerRecord {
     owner_pid: u32,
@@ -286,6 +317,334 @@ pub fn runtime_availability() -> RuntimeAvailability {
     RuntimeAvailability::Available(binary)
 }
 
+/// How many times this process has run the Worker build: 0 before the first
+/// harness start, 1 after it, however many restarts follow.
+pub fn worker_build_invocations() -> usize {
+    WORKER_BUILD_INVOCATIONS.load(Ordering::SeqCst)
+}
+
+/// The process-wide Worker build, run on first use. A failed build is kept, so
+/// every later start in the process reports the same build output rather than
+/// retrying or starting a Worker from older output.
+fn worker_build() -> Result<&'static WorkerBuild, String> {
+    WORKER_BUILD
+        .get_or_init(build_worker_once)
+        .as_ref()
+        .map_err(|error| format!("Worker build failed, so no Worker was started:\n{error}"))
+}
+
+fn build_worker_once() -> Result<WorkerBuild, String> {
+    let invocation = WORKER_BUILD_INVOCATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+    let started = Instant::now();
+    eprintln!(
+        "real_worker harness: Worker build #{invocation} in process {}",
+        std::process::id()
+    );
+    #[cfg(unix)]
+    reap_orphaned_worker_snapshots();
+    let manifest_dir = worker_manifest_dir();
+    let config_path = manifest_dir.join("wrangler.toml");
+    let config_text = fs::read_to_string(&config_path)
+        .map_err(|error| format!("read {}: {error}", config_path.display()))?;
+    // The usage-ingest stand-in is passed to Wrangler as written. It must stay
+    // build-free, or Wrangler would compile on every start again.
+    let stub_path = manifest_dir.join("tests/usage-ingest-stub/wrangler.toml");
+    let stub_text = fs::read_to_string(&stub_path)
+        .map_err(|error| format!("read {}: {error}", stub_path.display()))?;
+    if declares_build(&stub_text) {
+        return Err(format!(
+            "{} declares a build step; the harness only prebuilds engram-worker, so Wrangler would rebuild on every start",
+            stub_path.display()
+        ));
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "{WORKER_SNAPSHOT_PREFIX}{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("create Worker snapshot {}: {error}", dir.display()))?;
+    {
+        // Test binaries run as separate processes, each with its own build.
+        // They may share `engram-worker/build/`, which worker-build rewrites
+        // in place, so building and copying happen under one cross-process
+        // lock and this process then reads only its private copy.
+        let _lock = BuildLock::acquire(&manifest_dir)?;
+        let not_before = SystemTime::now();
+        run_worker_build(&manifest_dir)?;
+        copy_build_output(&manifest_dir.join("build"), &dir.join("build"), not_before)?;
+    }
+    let config = dir.join("wrangler.toml");
+    fs::write(
+        &config,
+        derive_dev_config(&config_text, &manifest_dir, &dir)?,
+    )
+    .map_err(|error| format!("write {}: {error}", config.display()))?;
+    eprintln!(
+        "real_worker harness: Worker build #{invocation} finished in {} ms; serving {}",
+        started.elapsed().as_millis(),
+        dir.display()
+    );
+    Ok(WorkerBuild { config, dir })
+}
+
+/// The steps of the `[build]` command in `engram-worker/wrangler.toml`, run
+/// directly. worker-build is installed only when it is not already on PATH.
+fn run_worker_build(manifest_dir: &Path) -> Result<(), String> {
+    // Refuse a stale Cargo.lock before building: worker-build's cargo call
+    // would otherwise rewrite it silently (see the comment in wrangler.toml).
+    run_build_step(
+        manifest_dir,
+        "cargo",
+        &[
+            "metadata",
+            "--locked",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            "../Cargo.toml",
+        ],
+    )?;
+    let installed = Command::new("worker-build")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !installed {
+        run_build_step(manifest_dir, "cargo", &["install", "-q", "worker-build"])?;
+    }
+    run_build_step(manifest_dir, "worker-build", &["--release"])
+}
+
+fn run_build_step(manifest_dir: &Path, program: &str, args: &[&str]) -> Result<(), String> {
+    let spelled = format!("{program} {}", args.join(" "));
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(manifest_dir)
+        .output()
+        .map_err(|error| format!("run `{spelled}`: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "`{spelled}` in {} failed with {}\nstdout:\n{}\nstderr:\n{}",
+        manifest_dir.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+/// Copy the Worker build output, refusing any file the build just run did not
+/// write. worker-build rewrites every output file on each run, so an older
+/// file here means the output is not from this build and must not be served.
+fn copy_build_output(source: &Path, target: &Path, not_before: SystemTime) -> Result<(), String> {
+    fs::create_dir_all(target).map_err(|error| format!("create {}: {error}", target.display()))?;
+    let entries =
+        fs::read_dir(source).map_err(|error| format!("read {}: {error}", source.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", source.display()))?;
+        let path = entry.path();
+        let metadata = entry
+            .metadata()
+            .map_err(|error| format!("stat {}: {error}", path.display()))?;
+        let destination = target.join(entry.file_name());
+        if metadata.is_dir() {
+            copy_build_output(&path, &destination, not_before)?;
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .map_err(|error| format!("read mtime of {}: {error}", path.display()))?;
+        if modified < not_before {
+            return Err(format!(
+                "stale Worker build output: {} predates this build, so it is left over from an earlier build and would not reflect the current source",
+                path.display()
+            ));
+        }
+        fs::copy(&path, &destination).map_err(|error| {
+            format!(
+                "copy {} to {}: {error}",
+                path.display(),
+                destination.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// A table header line. Headers start in column 0 in both configs; indented
+/// lines starting with `[` are array continuation lines, not headers.
+fn table_name(line: &str) -> Option<&str> {
+    let header = line.split('#').next().unwrap_or("").trim_end();
+    if !header.starts_with('[') {
+        return None;
+    }
+    Some(header.trim_start_matches('[').trim_end_matches(']').trim())
+}
+
+/// The key of a `key = value` line, if the line is one.
+fn line_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    trimmed
+        .split_once('=')
+        .map(|(key, _)| key.trim())
+        .filter(|key| !key.is_empty() && !key.contains(['{', '"', ' ']))
+}
+
+fn declares_build(text: &str) -> bool {
+    let mut table: Option<&str> = None;
+    text.lines().any(|line| {
+        if let Some(name) = table_name(line) {
+            table = Some(name);
+            return name == "build" || name.starts_with("build.");
+        }
+        table.is_none()
+            && line_key(line).is_some_and(|key| key == "build" || key.starts_with("build."))
+    })
+}
+
+/// Derive the config the harness serves from the real `wrangler.toml` text:
+/// the `[build]` table is dropped and `main` is rewritten to an absolute path,
+/// into `snapshot_dir` when it names build output and into `manifest_dir`
+/// otherwise. Everything else is copied verbatim. A key that holds another
+/// relative path is refused rather than copied, since it would resolve against
+/// the snapshot directory and silently point at nothing.
+fn derive_dev_config(
+    text: &str,
+    manifest_dir: &Path,
+    snapshot_dir: &Path,
+) -> Result<String, String> {
+    const PATH_TABLES: &[&str] = &[
+        "site",
+        "assets",
+        "alias",
+        "rules",
+        "wasm_modules",
+        "text_blobs",
+        "data_blobs",
+    ];
+    const PATH_KEYS: &[&str] = &["base_dir", "tsconfig", "migrations_dir", "directory"];
+    let mut derived = String::with_capacity(text.len());
+    let mut table: Option<&str> = None;
+    let mut rewrote_main = false;
+    for line in text.lines() {
+        if let Some(name) = table_name(line) {
+            table = Some(name);
+            if PATH_TABLES.contains(&name) {
+                return Err(format!(
+                    "engram-worker/wrangler.toml has a `[{name}]` table, whose paths the harness does not rebase; extend derive_dev_config"
+                ));
+            }
+        }
+        let in_build = table.is_some_and(|name| name == "build" || name.starts_with("build."));
+        if in_build {
+            continue;
+        }
+        let key = line_key(line);
+        if table.is_none() && key.is_some_and(|key| key == "build" || key.starts_with("build.")) {
+            return Err("engram-worker/wrangler.toml sets a top-level build key; the harness only removes a `[build]` table".into());
+        }
+        if let Some(key) = key.filter(|key| PATH_KEYS.contains(key)) {
+            return Err(format!(
+                "engram-worker/wrangler.toml sets `{key}`, a path the harness does not rebase; extend derive_dev_config"
+            ));
+        }
+        if table.is_none() && key == Some("main") {
+            let value = line
+                .split_once('=')
+                .map(|(_, value)| value.trim())
+                .and_then(|value| value.strip_prefix('"'))
+                .and_then(|value| value.strip_suffix('"'))
+                .ok_or_else(|| format!("cannot read `main` from `{line}`"))?;
+            let relative = Path::new(value);
+            let absolute = match relative.strip_prefix("build") {
+                Ok(inside_build) => snapshot_dir.join("build").join(inside_build),
+                Err(_) => manifest_dir.join(relative),
+            };
+            let absolute = absolute.to_string_lossy();
+            derived.push_str(&format!(
+                "main = \"{}\"\n",
+                absolute.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+            rewrote_main = true;
+            continue;
+        }
+        derived.push_str(line);
+        derived.push('\n');
+    }
+    if !rewrote_main {
+        return Err("engram-worker/wrangler.toml has no top-level `main`".into());
+    }
+    Ok(derived)
+}
+
+/// Exclusive lock shared by every process building from the same checkout,
+/// held while worker-build rewrites `engram-worker/build/` and the output is
+/// copied out. Released when the file closes, including when the process dies.
+struct BuildLock {
+    _file: fs::File,
+}
+
+impl BuildLock {
+    fn acquire(manifest_dir: &Path) -> Result<Self, String> {
+        // One lock per checkout: separate worktrees have separate build
+        // directories and need not wait on each other.
+        let digest = blake3::hash(manifest_dir.to_string_lossy().as_bytes()).to_hex();
+        let path = std::env::temp_dir().join(format!("engram-worker-build-{}.lock", &digest[..16]));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|error| format!("open build lock {}: {error}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(format!("lock {}: {error}", path.display()));
+                }
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+/// Remove Worker snapshot directories whose owning test process has exited.
+/// Each process leaves its snapshot behind, since statics are never dropped.
+#[cfg(unix)]
+fn reap_orphaned_worker_snapshots() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(owner_pid) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(WORKER_SNAPSHOT_PREFIX))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if owner_pid != std::process::id() && !process_alive(owner_pid) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub struct WorkerHarness {
     wrangler: PathBuf,
     manifest_dir: PathBuf,
@@ -300,6 +659,9 @@ pub struct WorkerHarness {
 
 impl WorkerHarness {
     pub fn start(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
+        // Build before creating any state, so a build failure fails the test
+        // with the build output rather than as a Wrangler startup error.
+        worker_build()?;
         let manifest_dir = worker_manifest_dir();
         let root = unique_temp_dir()?;
         let persist_dir = root.join("state");
@@ -983,20 +1345,30 @@ impl WorkerHarness {
             .as_ref()
             .map(LocalJwks::url)
             .ok_or_else(|| "local JWKS server is not running".to_string())?;
-        let config = self.manifest_dir.join("wrangler.toml");
+        let build = worker_build()?;
+        let builds = worker_build_invocations();
+        if builds != 1 {
+            return Err(format!(
+                "the Worker was built {builds} times in this process; exactly one build per process is expected"
+            ));
+        }
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.log_path)
             .map_err(|error| format!("open Wrangler log: {error}"))?;
-        writeln!(&log, "\n=== starting wrangler on port {} ===", self.port)
-            .map_err(|error| format!("write Wrangler log header: {error}"))?;
+        writeln!(
+            &log,
+            "\n=== starting wrangler on port {} (Worker builds in this process: {builds}) ===",
+            self.port
+        )
+        .map_err(|error| format!("write Wrangler log header: {error}"))?;
         let stderr = log
             .try_clone()
             .map_err(|error| format!("clone Wrangler log handle: {error}"))?;
         let mut command = Command::new(&self.wrangler);
         command
-            .current_dir(&self.manifest_dir)
+            .current_dir(&build.dir)
             .arg("dev")
             .arg("--local")
             .arg("--ip")
@@ -1007,8 +1379,9 @@ impl WorkerHarness {
             .arg(self.inspector_port.to_string())
             .arg("--persist-to")
             .arg(&self.persist_dir)
+            // The derived config: no `[build]`, so this start compiles nothing.
             .arg("--config")
-            .arg(config)
+            .arg(&build.config)
             // A second worker in the same process: the stand-in for the
             // account service's usage ingest, which the engram Worker's
             // USAGE_INGEST service binding resolves to by service name.
@@ -1067,7 +1440,8 @@ impl WorkerHarness {
             .timeout(Duration::from_secs(1))
             .build()
             .map_err(|error| format!("build startup HTTP client: {error}"))?;
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + STARTUP_TIMEOUT;
         while Instant::now() < deadline {
             let exited = self
                 .worker
@@ -1083,12 +1457,20 @@ impl WorkerHarness {
                     self.logs()
                 ));
             }
-            if client
-                .get(format!("{}/health", self.base_url()))
-                .send()
-                .is_ok_and(|response| response.status().as_u16() == 200)
-            {
-                return Ok(());
+            if let Ok(response) = client.get(format!("{}/health", self.base_url())).send() {
+                if response.status().as_u16() == 200 {
+                    // The /health body and the time to healthy are printed so a
+                    // run shows which Worker build answered and how long each
+                    // runtime start took.
+                    let body = response.text().unwrap_or_default();
+                    eprintln!(
+                        "real_worker harness: worker on port {} healthy after {} ms: {}",
+                        self.port,
+                        started.elapsed().as_millis(),
+                        body.trim()
+                    );
+                    return Ok(());
+                }
             }
             thread::sleep(Duration::from_millis(200));
         }
@@ -2924,4 +3306,91 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod worker_build_tests {
+    use super::*;
+
+    #[test]
+    fn derived_config_drops_the_build_table_and_rebases_main() {
+        let manifest_dir = worker_manifest_dir();
+        let text = fs::read_to_string(manifest_dir.join("wrangler.toml")).unwrap();
+        assert!(
+            declares_build(&text),
+            "the real config is expected to build"
+        );
+        let snapshot = Path::new("/snapshot");
+        let derived = derive_dev_config(&text, &manifest_dir, snapshot).unwrap();
+        assert!(!declares_build(&derived), "{derived}");
+        assert!(!derived.contains("worker-build"), "{derived}");
+        let main = snapshot.join("build/worker/shim.mjs");
+        assert!(
+            derived.contains(&format!("main = \"{}\"\n", main.display())),
+            "{derived}"
+        );
+        // Everything outside `[build]` and `main` is carried over unchanged.
+        let lines: Vec<&str> = text.lines().collect();
+        let build_start = lines.iter().position(|line| *line == "[build]").unwrap();
+        let build_end = lines[build_start + 1..]
+            .iter()
+            .position(|line| line.starts_with('['))
+            .map_or(lines.len(), |offset| build_start + 1 + offset);
+        let expected: Vec<&str> = lines[..build_start]
+            .iter()
+            .chain(&lines[build_end..])
+            .copied()
+            .filter(|line| !line.starts_with("main ="))
+            .collect();
+        let kept: Vec<&str> = derived
+            .lines()
+            .filter(|line| !line.starts_with("main ="))
+            .collect();
+        assert_eq!(kept, expected);
+        assert!(derived.contains("[observability]"));
+        assert!(derived.contains("[[migrations]]"));
+    }
+
+    #[test]
+    fn build_detection_covers_tables_and_top_level_keys() {
+        assert!(declares_build(
+            "name = \"x\"\n[build]\ncommand = \"make\"\n"
+        ));
+        assert!(declares_build("[build.upload]\nformat = \"modules\"\n"));
+        assert!(declares_build("build.command = \"make\"\n"));
+        assert!(!declares_build("[vars]\nbuild.command = \"not a build\"\n"));
+        let stub = worker_manifest_dir().join("tests/usage-ingest-stub/wrangler.toml");
+        assert!(!declares_build(&fs::read_to_string(stub).unwrap()));
+    }
+
+    #[test]
+    fn unrebased_relative_paths_are_refused() {
+        let dir = Path::new("/manifest");
+        let snapshot = Path::new("/snapshot");
+        let with_assets = "main = \"build/worker/shim.mjs\"\n[assets]\ndirectory = \"public\"\n";
+        assert!(derive_dev_config(with_assets, dir, snapshot).is_err());
+        let with_tsconfig = "main = \"build/worker/shim.mjs\"\ntsconfig = \"t.json\"\n";
+        assert!(derive_dev_config(with_tsconfig, dir, snapshot).is_err());
+        let without_main = "name = \"x\"\n";
+        assert!(derive_dev_config(without_main, dir, snapshot).is_err());
+    }
+
+    #[test]
+    fn build_output_older_than_the_build_is_refused() {
+        let root = unique_temp_dir().unwrap();
+        let source = root.join("build");
+        fs::create_dir_all(source.join("worker")).unwrap();
+        fs::write(source.join("worker/shim.mjs"), "old").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let not_before = SystemTime::now();
+        let error = copy_build_output(&source, &root.join("copy"), not_before).unwrap_err();
+        assert!(error.contains("stale Worker build output"), "{error}");
+        fs::write(source.join("worker/shim.mjs"), "new").unwrap();
+        copy_build_output(&source, &root.join("copy"), not_before).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("copy/worker/shim.mjs")).unwrap(),
+            "new"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
