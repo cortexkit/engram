@@ -3744,6 +3744,10 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 }
 
+/// A staged head commit may still own an expired reservation. Delay retrying
+/// its refund instead of repeatedly firing an alarm for the same past expiry.
+const RESERVATION_SWEEP_STAGED_RETRY_MS: u64 = 15 * 60 * 1_000;
+
 /// Drain one claim page from one expired, unstaged reservation. Removing each
 /// binding in the same transaction as its refund makes retries harmless. Live
 /// objects retain their charge, matching gateway::expired_reservation_refund.
@@ -3818,7 +3822,11 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
         Some(deadline) => Effect::SetTask(TaskRow {
             kind: TaskKind::ReservationSweep,
             cursor: None,
-            deadline,
+            deadline: if deadline <= now {
+                now.saturating_add(RESERVATION_SWEEP_STAGED_RETRY_MS)
+            } else {
+                deadline
+            },
         }),
         None => Effect::ClearTask(TaskKind::ReservationSweep),
     };

@@ -3342,6 +3342,29 @@ fn short_reservation_arms_before_existing_long_reservation() {
 }
 
 #[test]
+fn staged_expired_reservation_retries_in_future_then_refunds_after_settlement_clears() {
+    let mut rows = reservation_expiry_rows();
+    let (pub_id, _, _) = stage_empty_publication(&mut rows, 0xa1, 10, 1);
+    let now = 11;
+    assert!(rows.staged_settlement(&pub_id).unwrap().is_some());
+    assert!(!sweep_reservations_page(&mut rows, now).unwrap());
+    let retry = now + 15 * 60 * 1_000;
+    assert_eq!(
+        rows.task(TaskKind::ReservationSweep)
+            .unwrap()
+            .unwrap()
+            .deadline,
+        retry
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    rows.apply(&[Effect::ClearStagedSettlement(pub_id)])
+        .unwrap();
+    assert!(!sweep_reservations_page(&mut rows, retry - 1).unwrap());
+    assert!(sweep_reservations_page(&mut rows, retry).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+}
+
+#[test]
 fn reservation_expiry_unexpired_is_untouched() {
     let mut rows = reservation_expiry_rows();
     reserve_expiry_fixture(&mut rows, [1; 16], 1234, 100);
