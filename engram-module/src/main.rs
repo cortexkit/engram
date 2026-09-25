@@ -1059,6 +1059,209 @@ fn generation_closure_by_entry(
     counts
 }
 
+/// `ms` (UTC milliseconds since the Unix epoch) as `YYYY-MM-DDTHH:MM:SSZ`,
+/// the same second-precision form the Worker uses for its own ISO fields.
+fn iso_utc_from_ms(ms: u64) -> String {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    let days = (ms / DAY_MS) as i64;
+    let in_day = ms % DAY_MS;
+    let (hour, minute, second) = (
+        in_day / 3_600_000,
+        in_day % 3_600_000 / 60_000,
+        in_day % 60_000 / 1000,
+    );
+    // Convert the day count since the Unix epoch into a proleptic Gregorian
+    // year, month and day (Howard Hinnant's civil_from_days algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// `backup.status.gc` when no `/state` numbers can be shown: no cloud, no
+/// credential, or a failed or malformed read. Every number is null, never
+/// zero, so an unread account cannot pass for an idle one.
+fn gc_status_unknown(
+    configured: bool,
+    account: Option<String>,
+    error: Option<String>,
+) -> serde_json::Value {
+    json!({
+        "configured": configured,
+        "error": error,
+        "account": account,
+        "retentionKeepGenerations": null,
+        "retentionKeepDays": null,
+        "pendingDeletion": null,
+        "objectStates": null,
+        "refundedPendingDeletion": null,
+        "reclamationTasks": null,
+        "metering": null,
+    })
+}
+
+/// `backup.status.gc` from the account's `/state` reply: the reclamation
+/// backlog per object state, uploads refunded and awaiting deletion, each
+/// reclamation task's next deadline and cursor, the retention policy and the
+/// usage metering summary. Any field missing or of the wrong type turns the
+/// whole section into [`gc_status_unknown`] with the reason, so a partial
+/// reply never shows as a mix of real numbers and made-up zeros.
+///
+/// Every `...Ms` field is UTC milliseconds as the Worker sends it, shown
+/// beside the same instant as an ISO time.
+fn gc_status_from_state(account: String, state: &serde_json::Value) -> serde_json::Value {
+    match render_gc_state(state) {
+        Ok(mut rendered) => {
+            rendered["configured"] = json!(true);
+            rendered["error"] = serde_json::Value::Null;
+            rendered["account"] = json!(account);
+            rendered
+        }
+        Err(error) => gc_status_unknown(true, Some(account), Some(error)),
+    }
+}
+
+fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    fn field<'a>(parent: &'a Value, path: &str, name: &str) -> Result<&'a Value, String> {
+        parent
+            .get(name)
+            .ok_or_else(|| format!("/state omitted {path}{name}"))
+    }
+    fn count(parent: &Value, path: &str, name: &str) -> Result<u64, String> {
+        field(parent, path, name)?
+            .as_u64()
+            .ok_or_else(|| format!("/state returned malformed {path}{name}"))
+    }
+    fn optional_count(parent: &Value, path: &str, name: &str) -> Result<Option<u64>, String> {
+        let value = field(parent, path, name)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("/state returned malformed {path}{name}"))
+    }
+    fn optional_text(parent: &Value, path: &str, name: &str) -> Result<Value, String> {
+        let value = field(parent, path, name)?;
+        if value.is_null() || value.is_string() {
+            Ok(value.clone())
+        } else {
+            Err(format!("/state returned malformed {path}{name}"))
+        }
+    }
+    fn flag(parent: &Value, path: &str, name: &str) -> Result<bool, String> {
+        field(parent, path, name)?
+            .as_bool()
+            .ok_or_else(|| format!("/state returned malformed {path}{name}"))
+    }
+    fn object<'a>(
+        parent: &'a Value,
+        path: &str,
+        name: &str,
+    ) -> Result<&'a serde_json::Map<String, Value>, String> {
+        field(parent, path, name)?
+            .as_object()
+            .ok_or_else(|| format!("/state returned malformed {path}{name}"))
+    }
+    // An instant as both the Worker's milliseconds and an ISO time.
+    fn instant(ms: Option<u64>) -> (Value, Value) {
+        (json!(ms), json!(ms.map(iso_utc_from_ms)))
+    }
+    fn totals(value: &Value, path: &str) -> Result<Value, String> {
+        Ok(json!({
+            "objects": count(value, path, "objects")?,
+            "bytes": count(value, path, "bytes")?,
+        }))
+    }
+    fn ledger_ack(usage: &Value, name: &str) -> Result<Value, String> {
+        let path = format!("usage.{name}.");
+        let ack = field(usage, "usage.", name)?;
+        let (at_ms, at) = instant(optional_count(ack, &path, "at")?);
+        Ok(json!({
+            "outcome": optional_text(ack, &path, "outcome")?,
+            "stored": optional_text(ack, &path, "stored")?,
+            "atMs": at_ms,
+            "at": at,
+            "incident": flag(ack, &path, "incident")?,
+        }))
+    }
+
+    // The Worker stores "no generation-count policy" as 0 (a policy always
+    // keeps at least one generation, so 0 is never a real limit) and "no age
+    // limit" as null. Both are shown as null: a 0 here would read as "keep
+    // nothing".
+    let keep_generations =
+        optional_count(state, "", "retention_keep_generations")?.filter(|keep| *keep > 0);
+    let keep_days = optional_count(state, "", "retention_keep_days")?;
+
+    let mut object_states = serde_json::Map::new();
+    for (name, value) in object(state, "", "object_states")? {
+        object_states.insert(
+            name.clone(),
+            totals(value, &format!("object_states.{name}."))?,
+        );
+    }
+    let refunded = totals(field(state, "", "refunded_uploads")?, "refunded_uploads.")?;
+
+    let mut tasks = serde_json::Map::new();
+    for (kind, task) in object(state, "", "reclamation_tasks")? {
+        let path = format!("reclamation_tasks.{kind}.");
+        let (deadline_ms, deadline) = instant(optional_count(task, &path, "deadline")?);
+        let mut rendered = json!({
+            "deadlineMs": deadline_ms,
+            "deadline": deadline,
+            "cursor": optional_text(task, &path, "cursor")?,
+        });
+        // Only the pin sweep reports a backlog: lapsed restore pins it has
+        // not removed yet, each still blocking the delete claim.
+        if task.get("expired_unswept").is_some() {
+            rendered["expiredUnswept"] = json!(count(task, &path, "expired_unswept")?);
+        }
+        tasks.insert(kind.clone(), rendered);
+    }
+
+    let usage = field(state, "", "usage")?;
+    let (metered_since_ms, metered_since) =
+        instant(optional_count(usage, "usage.", "metered_since")?);
+    // 0 means no hour has been emitted to the ledger yet.
+    let (watermark_ms, watermark_hour) = instant(
+        Some(count(usage, "usage.", "emitted_watermark")?).filter(|watermark| *watermark > 0),
+    );
+    let (drain_deadline_ms, drain_deadline) =
+        instant(optional_count(usage, "usage.", "drain_deadline")?);
+    let metering = json!({
+        "meteredSinceMs": metered_since_ms,
+        "meteredSince": metered_since,
+        "meteredSinceSource": optional_text(usage, "usage.", "metered_since_source")?,
+        "watermarkMs": watermark_ms,
+        "watermarkHour": watermark_hour,
+        "pendingFacts": count(usage, "usage.", "pending_facts")?,
+        "flaggedFacts": count(usage, "usage.", "flagged_facts")?,
+        "drainDeadlineMs": drain_deadline_ms,
+        "drainDeadline": drain_deadline,
+        "ledgerMeteredSince": ledger_ack(usage, "ledger_metered_since")?,
+        "ledgerWatermark": ledger_ack(usage, "ledger_watermark")?,
+    });
+
+    Ok(json!({
+        "retentionKeepGenerations": keep_generations,
+        "retentionKeepDays": keep_days,
+        "pendingDeletion": count(state, "", "pending_deletion")?,
+        "objectStates": object_states,
+        "refundedPendingDeletion": refunded,
+        "reclamationTasks": tasks,
+        "metering": metering,
+    }))
+}
+
 /// Render generation-closure occupancy from the single projection that also
 /// gates capture (`engram-core/src/reference_budget.rs:generation_closure_over_cap`).
 /// Persisted totals are retained only as legacy unknown/measurement witnesses;
@@ -2932,10 +3135,15 @@ impl EngramState {
             Some(Err(WorkerTargetUnavailable::MintFailed(detail))) => Some(detail.clone()),
             _ => None,
         };
-        let account_state = enrollment
+        // The one `/state` read of this status call. The gc section below
+        // renders from it too, and needs the failure reason when it fails.
+        let account_state_read = enrollment
             .as_ref()
             .zip(worker_target.as_ref())
-            .and_then(|(ks, target)| target.get_state(&ks.account_id).ok());
+            .map(|(ks, target)| target.get_state(&ks.account_id));
+        let account_state = account_state_read
+            .as_ref()
+            .and_then(|read| read.as_ref().ok());
         let published_coverage = newest_published.as_ref().map(|row| {
             match (self.keystore.as_ref(), enrollment.as_ref()) {
                 (Some(kf), Some(ks)) => published_manifest_coverage(row, kf, ks, worker_target),
@@ -3048,74 +3256,16 @@ impl EngramState {
             }
         }
 
-        let gc_unknown = |configured: bool, account: Option<String>, error: Option<String>| {
-            json!({
-                "configured": configured,
-                "error": error,
-                "account": account,
-                "retentionKeepGenerations": null,
-                "retentionKeepDays": null,
-                "pendingDeletion": null,
-                "migrationPendingCount": null,
-            })
-        };
-        let gc = match (enrollment.as_ref(), worker_target.as_ref()) {
-            (Some(keystore), Some(target)) => match target.get_state(&keystore.account_id) {
-                Ok(state) => {
-                    let nullable_policy = |name: &str| {
-                        let value = state
-                            .get(name)
-                            .ok_or_else(|| format!("/state omitted {name}"))?;
-                        if value.is_null() || value.as_u64().is_some() {
-                            Ok(value.clone())
-                        } else {
-                            Err(format!("/state returned malformed {name}"))
-                        }
-                    };
-                    let required_count = |name: &str| {
-                        state
-                            .get(name)
-                            .and_then(serde_json::Value::as_u64)
-                            .ok_or_else(|| format!("/state omitted or malformed {name}"))
-                    };
-                    match (
-                        nullable_policy("retention_keep_generations"),
-                        nullable_policy("retention_keep_days"),
-                        required_count("pending_deletion"),
-                        required_count("migration_pending_count"),
-                    ) {
-                        (Ok(keep_generations), Ok(keep_days), Ok(pending), Ok(migration)) => {
-                            json!({
-                                "configured": true,
-                                "error": null,
-                                "account": hex16(&keystore.account_id),
-                                "retentionKeepGenerations": keep_generations,
-                                "retentionKeepDays": keep_days,
-                                "pendingDeletion": pending,
-                                "migrationPendingCount": migration,
-                            })
-                        }
-                        (keep_generations, keep_days, pending, migration) => gc_unknown(
-                            true,
-                            Some(hex16(&keystore.account_id)),
-                            Some(
-                                keep_generations
-                                    .err()
-                                    .or_else(|| keep_days.err())
-                                    .or_else(|| pending.err())
-                                    .or_else(|| migration.err())
-                                    .expect("one required /state field failed"),
-                            ),
-                        ),
-                    }
-                }
-                Err(error) => gc_unknown(
-                    true,
-                    Some(hex16(&keystore.account_id)),
-                    Some(format!("{error:?}")),
-                ),
-            },
-            (Some(keystore), None) if worker_token_failure.is_some() => gc_unknown(
+        let gc = match (enrollment.as_ref(), account_state_read.as_ref()) {
+            (Some(keystore), Some(Ok(state))) => {
+                gc_status_from_state(hex16(&keystore.account_id), state)
+            }
+            (Some(keystore), Some(Err(error))) => gc_status_unknown(
+                true,
+                Some(hex16(&keystore.account_id)),
+                Some(format!("{error:?}")),
+            ),
+            (Some(keystore), None) if worker_token_failure.is_some() => gc_status_unknown(
                 true,
                 Some(hex16(&keystore.account_id)),
                 Some(format!(
@@ -3123,7 +3273,7 @@ impl EngramState {
                     worker_token_failure.as_deref().unwrap_or("unknown")
                 )),
             ),
-            _ => gc_unknown(false, None, None),
+            _ => gc_status_unknown(false, None, None),
         };
 
         // Once a published head exists, this object stays anchored to that head
@@ -15810,6 +15960,261 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Two `/state` replies from a real Worker, captured by the engram-worker
+    /// trial `state_capture_for_the_module_gc_status_matches_its_fixture`
+    /// (which also fails when the Worker's shape drifts from this copy):
+    /// `unset_policy` before any retention policy, `populated` after driving
+    /// the account through every reclamation state.
+    fn captured_state(name: &str) -> serde_json::Value {
+        let capture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/state_reclamation_capture.json"
+        ))
+        .expect("captured /state fixture parses");
+        capture[name].clone()
+    }
+
+    const GC_KEYS: [&str; 10] = [
+        "configured",
+        "error",
+        "account",
+        "retentionKeepGenerations",
+        "retentionKeepDays",
+        "pendingDeletion",
+        "objectStates",
+        "refundedPendingDeletion",
+        "reclamationTasks",
+        "metering",
+    ];
+
+    fn keys(value: &serde_json::Value) -> std::collections::BTreeSet<&str> {
+        value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn iso_utc_from_ms_matches_the_workers_iso_strings() {
+        assert_eq!(iso_utc_from_ms(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc_from_ms(951_782_400_000), "2000-02-29T00:00:00Z");
+        assert_eq!(iso_utc_from_ms(1_700_000_000_999), "2023-11-14T22:13:20Z");
+        // Strings the Worker formatted itself for instants it also sent as
+        // milliseconds: an independent check of the module's formatter.
+        let state = captured_state("populated");
+        let usage = &state["usage"];
+        assert_eq!(
+            iso_utc_from_ms(usage["metered_since"].as_u64().unwrap()),
+            usage["metered_since_iso"].as_str().unwrap()
+        );
+        assert_eq!(
+            iso_utc_from_ms(usage["emitted_watermark"].as_u64().unwrap()),
+            usage["emitted_watermark_hour"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn gc_status_renders_every_reclamation_field_of_a_captured_state() {
+        let state = captured_state("populated");
+        let gc = gc_status_from_state("acct".into(), &state);
+        assert_eq!(keys(&gc), GC_KEYS.into_iter().collect());
+        assert_eq!(gc["configured"], json!(true));
+        assert_eq!(gc["error"], serde_json::Value::Null, "{gc}");
+        assert_eq!(gc["account"], json!("acct"));
+
+        // Retention policy: both limits set in the capture.
+        assert_eq!(gc["retentionKeepGenerations"].as_u64(), Some(1));
+        assert_eq!(gc["retentionKeepDays"].as_u64(), Some(30));
+        assert_eq!(
+            gc["pendingDeletion"].as_u64(),
+            state["pending_deletion"].as_u64()
+        );
+
+        // Objects and bytes per state, every state the Worker reported.
+        let states = state["object_states"].as_object().unwrap();
+        assert!(states.len() >= 3, "the capture holds several states");
+        assert_eq!(keys(&gc["objectStates"]), keys(&state["object_states"]));
+        for (name, totals) in states {
+            for unit in ["objects", "bytes"] {
+                assert_eq!(
+                    gc["objectStates"][name][unit].as_u64(),
+                    Some(totals[unit].as_u64().unwrap()),
+                    "{name} {unit}"
+                );
+            }
+        }
+        assert!(gc["objectStates"]["Deleted"]["bytes"].as_u64().unwrap() > 0);
+
+        // Uploads refunded when their publication lapsed, awaiting deletion.
+        assert_eq!(gc["refundedPendingDeletion"]["objects"].as_u64(), Some(1));
+        assert_eq!(
+            gc["refundedPendingDeletion"]["bytes"].as_u64(),
+            state["refunded_uploads"]["bytes"].as_u64()
+        );
+        assert!(gc["refundedPendingDeletion"]["bytes"].as_u64().unwrap() > 0);
+
+        // Each task: deadline in milliseconds and as an ISO time, and cursor.
+        let tasks = state["reclamation_tasks"].as_object().unwrap();
+        assert_eq!(
+            keys(&gc["reclamationTasks"]),
+            keys(&state["reclamation_tasks"])
+        );
+        for kind in [
+            "Demotion",
+            "Retirement",
+            "DeleteClaim",
+            "GenerationGc",
+            "PinSweep",
+        ] {
+            let task = &tasks[kind];
+            let rendered = &gc["reclamationTasks"][kind];
+            let deadline_ms = task["deadline"].as_u64().expect("armed in the capture");
+            // Milliseconds, not seconds: a 2026 instant is ~1.79e12 ms.
+            assert!(deadline_ms > 1_000_000_000_000, "{kind} deadline unit");
+            assert_eq!(rendered["deadlineMs"].as_u64(), Some(deadline_ms), "{kind}");
+            let iso = rendered["deadline"].as_str().expect("ISO deadline");
+            assert_eq!(iso, iso_utc_from_ms(deadline_ms), "{kind}");
+            assert!(iso.starts_with("20") && iso.ends_with('Z') && iso.len() == 20);
+            assert_eq!(rendered["cursor"], task["cursor"], "{kind} cursor");
+            assert_eq!(
+                rendered.get("expiredUnswept").is_some(),
+                kind == "PinSweep",
+                "{kind}: only the pin sweep has a lapsed-pin backlog"
+            );
+        }
+        assert_eq!(
+            gc["reclamationTasks"]["PinSweep"]["expiredUnswept"].as_u64(),
+            Some(0)
+        );
+
+        // Metering summary.
+        let usage = &state["usage"];
+        let metering = &gc["metering"];
+        assert_eq!(metering["meteredSinceMs"], usage["metered_since"]);
+        assert_eq!(metering["meteredSince"], usage["metered_since_iso"]);
+        assert_eq!(metering["meteredSinceSource"], json!("first_request"));
+        assert_eq!(metering["watermarkMs"], usage["emitted_watermark"]);
+        assert_eq!(metering["watermarkHour"], usage["emitted_watermark_hour"]);
+        assert!(metering["watermarkHour"]
+            .as_str()
+            .unwrap()
+            .ends_with(":00:00Z"));
+        assert_eq!(metering["pendingFacts"].as_u64(), Some(0));
+        assert_eq!(metering["flaggedFacts"].as_u64(), Some(1));
+        let drain_ms = usage["drain_deadline"].as_u64().unwrap();
+        assert_eq!(metering["drainDeadlineMs"].as_u64(), Some(drain_ms));
+        assert_eq!(metering["drainDeadline"], json!(iso_utc_from_ms(drain_ms)));
+        for (rendered, raw) in [
+            ("ledgerMeteredSince", "ledger_metered_since"),
+            ("ledgerWatermark", "ledger_watermark"),
+        ] {
+            let ack = &metering[rendered];
+            let captured = &usage[raw];
+            assert!(captured["outcome"].is_string(), "{raw} outcome captured");
+            assert_eq!(ack["outcome"], captured["outcome"], "{rendered}");
+            assert_eq!(ack["stored"], captured["stored"], "{rendered}");
+            let at_ms = captured["at"].as_u64().unwrap();
+            assert_eq!(ack["atMs"].as_u64(), Some(at_ms), "{rendered}");
+            assert_eq!(ack["at"], json!(iso_utc_from_ms(at_ms)), "{rendered}");
+            assert_eq!(ack["incident"], json!(true), "{rendered}");
+        }
+        assert_eq!(metering["ledgerMeteredSince"]["outcome"], json!("refused"));
+    }
+
+    #[test]
+    fn gc_status_shows_an_unset_retention_policy_as_absent_not_zero() {
+        let state = captured_state("unset_policy");
+        // How the Worker spells "no policy": 0 generations and a null age.
+        assert_eq!(state["retention_keep_generations"], json!(0));
+        assert_eq!(state["retention_keep_days"], serde_json::Value::Null);
+        let gc = gc_status_from_state("acct".into(), &state);
+        assert_eq!(gc["error"], serde_json::Value::Null, "{gc}");
+        assert_eq!(gc["retentionKeepGenerations"], serde_json::Value::Null);
+        assert_eq!(gc["retentionKeepDays"], serde_json::Value::Null);
+        // Nothing emitted or acknowledged yet, no pin sweep armed: absent too.
+        let metering = &gc["metering"];
+        assert_eq!(metering["watermarkMs"], serde_json::Value::Null);
+        assert_eq!(metering["watermarkHour"], serde_json::Value::Null);
+        assert_eq!(
+            metering["ledgerWatermark"]["outcome"],
+            serde_json::Value::Null
+        );
+        assert_eq!(metering["ledgerWatermark"]["atMs"], serde_json::Value::Null);
+        assert_eq!(metering["ledgerWatermark"]["at"], serde_json::Value::Null);
+        let pin_sweep = &gc["reclamationTasks"]["PinSweep"];
+        assert_eq!(pin_sweep["deadlineMs"], serde_json::Value::Null);
+        assert_eq!(pin_sweep["deadline"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn gc_status_reports_no_numbers_when_the_state_read_fails() {
+        // Every key the populated rendering carries must be present and null
+        // in the failure rendering, so a field added to one and not the other
+        // fails here.
+        let populated = gc_status_from_state("acct".into(), &captured_state("populated"));
+        let assert_no_numbers = |gc: &serde_json::Value, expected_error: &str| {
+            assert_eq!(keys(gc), keys(&populated));
+            assert_eq!(gc["configured"], json!(true));
+            assert_eq!(gc["account"], json!("acct"));
+            let error = gc["error"].as_str().expect("an error field");
+            assert!(error.contains(expected_error), "{error}");
+            for key in keys(&populated) {
+                if !["configured", "error", "account"].contains(&key) {
+                    assert_eq!(gc[key], serde_json::Value::Null, "{key} after a failure");
+                }
+            }
+        };
+        // The read itself failed: the status path passes the transport error.
+        assert_no_numbers(
+            &gc_status_unknown(
+                true,
+                Some("acct".into()),
+                Some("Rejected(500, \"x\")".into()),
+            ),
+            "Rejected(500",
+        );
+        // The read answered but a field the section needs is missing or of
+        // the wrong type, at the top level or nested.
+        for (pointer, replacement, expected) in [
+            ("/usage", None, "/state omitted usage"),
+            ("/object_states", Some(json!([])), "malformed object_states"),
+            (
+                "/refunded_uploads/bytes",
+                Some(json!("4139")),
+                "refunded_uploads.bytes",
+            ),
+            (
+                "/reclamation_tasks/PinSweep/expired_unswept",
+                Some(json!(-1)),
+                "expired_unswept",
+            ),
+            (
+                "/usage/ledger_watermark/incident",
+                None,
+                "ledger_watermark.incident",
+            ),
+            (
+                "/retention_keep_days",
+                Some(json!("30")),
+                "retention_keep_days",
+            ),
+        ] {
+            let mut state = captured_state("populated");
+            let (parent, name) = pointer.rsplit_once('/').unwrap();
+            let parent = state.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            match replacement {
+                Some(value) => {
+                    parent.insert(name.into(), value);
+                }
+                None => {
+                    parent.remove(name);
+                }
+            }
+            assert_no_numbers(&gc_status_from_state("acct".into(), &state), expected);
+        }
     }
 
     #[test]

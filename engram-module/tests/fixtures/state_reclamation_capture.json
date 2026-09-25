@@ -1,0 +1,148 @@
+{
+  "populated": {
+    "account_generation": 1,
+    "calling_device_head": {
+      "device": "fe7e641c28462b246984aa4cbe3e1fa0",
+      "head_hash": "0303030303030303030303030303030303030303030303030303030303030303",
+      "manifest_id": "c3aac3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "rank": 3
+    },
+    "control_head": "79364cad5c437863b70d386c0fa923f14b135e325d86a40b0fc11d3ab1c39e74",
+    "current_rank": 3,
+    "migration_pending_count": 0,
+    "object_states": {
+      "Claimed": {
+        "bytes": 0,
+        "objects": 0
+      },
+      "DeletePending": {
+        "bytes": 12417,
+        "objects": 3
+      },
+      "Deleted": {
+        "bytes": 8278,
+        "objects": 2
+      },
+      "Live": {
+        "bytes": 12417,
+        "objects": 3
+      }
+    },
+    "pending_deletion": 3,
+    "purging": false,
+    "quota_bytes": 10000000,
+    "reclamation_tasks": {
+      "DeleteClaim": {
+        "cursor": null,
+        "deadline": 1790344601216
+      },
+      "Demotion": {
+        "cursor": null,
+        "deadline": 1790344601436
+      },
+      "GenerationGc": {
+        "cursor": null,
+        "deadline": 1790344601302
+      },
+      "PinSweep": {
+        "cursor": null,
+        "deadline": 1809331722206,
+        "expired_unswept": 0
+      },
+      "Retirement": {
+        "cursor": null,
+        "deadline": 1790344601198
+      }
+    },
+    "refunded_uploads": {
+      "bytes": 4139,
+      "objects": 1
+    },
+    "reseed_pending": [],
+    "retention_keep_days": 30,
+    "retention_keep_generations": 1,
+    "roster": [
+      "fe7e641c28462b246984aa4cbe3e1fa0"
+    ],
+    "session_reseed_unacked": false,
+    "usage": {
+      "drain_deadline": 1790337200000,
+      "emitted_watermark": 1790330400000,
+      "emitted_watermark_hour": "2026-09-25T10:00:00Z",
+      "flagged_facts": 1,
+      "fold_reseat": null,
+      "ledger_metered_since": {
+        "at": 1790334060000,
+        "incident": true,
+        "outcome": "refused",
+        "stored": "2020-01-01T00:00:00Z"
+      },
+      "ledger_watermark": {
+        "at": 1790334060000,
+        "incident": true,
+        "outcome": "behind",
+        "stored": "2026-09-25T14:00:00Z"
+      },
+      "metered_since": 1790323679148,
+      "metered_since_iso": "2026-09-25T08:07:59Z",
+      "metered_since_source": "first_request",
+      "open_floor": 1790334000000,
+      "pending_facts": 0
+    },
+    "used_bytes": 20695
+  },
+  "unset_policy": {
+    "account_generation": 1,
+    "calling_device_head": null,
+    "control_head": "b128b897360cf6f5798f35d757c01a14cd230a9a511b0f830a4d8045ce0326ff",
+    "current_rank": 0,
+    "migration_pending_count": 0,
+    "object_states": {},
+    "pending_deletion": 0,
+    "purging": false,
+    "quota_bytes": 10000000,
+    "reclamation_tasks": {
+      "PinSweep": {
+        "cursor": null,
+        "deadline": null,
+        "expired_unswept": 0
+      }
+    },
+    "refunded_uploads": {
+      "bytes": 0,
+      "objects": 0
+    },
+    "reseed_pending": [],
+    "retention_keep_days": null,
+    "retention_keep_generations": 0,
+    "roster": [
+      "fe7e641c28462b246984aa4cbe3e1fa0"
+    ],
+    "session_reseed_unacked": false,
+    "usage": {
+      "drain_deadline": 1790327100000,
+      "emitted_watermark": 0,
+      "emitted_watermark_hour": null,
+      "flagged_facts": 0,
+      "fold_reseat": null,
+      "ledger_metered_since": {
+        "at": null,
+        "incident": false,
+        "outcome": null,
+        "stored": null
+      },
+      "ledger_watermark": {
+        "at": null,
+        "incident": false,
+        "outcome": null,
+        "stored": null
+      },
+      "metered_since": 1790323679148,
+      "metered_since_iso": "2026-09-25T08:07:59Z",
+      "metered_since_source": "first_request",
+      "open_floor": 0,
+      "pending_facts": 0
+    },
+    "used_bytes": 0
+  }
+}

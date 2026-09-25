@@ -205,6 +205,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         object_get_is_served_when_the_meter_post_fails,
         &["publish", "object"],
     ),
+    (
+        "state_capture_for_the_module_gc_status_matches_its_fixture",
+        state_capture_for_the_module_gc_status_matches_its_fixture,
+        &["publish", "lifecycle", "restore", "object", "state"],
+    ),
 ];
 
 enum SuiteFixture {
@@ -4891,6 +4896,270 @@ fn usage_batches_carry_metered_since_and_surface_the_ledger_acknowledgements(
         Some("absent"),
         "watermark acknowledgement absent",
     )
+}
+
+// ------------------------------------------- /state fixture for the module
+
+/// The `/state` responses the module's `backup.status.gc` tests render. They
+/// are captured from this Worker by the trial below, never typed by hand, so
+/// the module is tested against the field names, nesting and units the
+/// Worker actually sends.
+const STATE_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../engram-module/tests/fixtures/state_reclamation_capture.json"
+);
+
+/// Set to `1` to rewrite [`STATE_FIXTURE`] from a fresh capture instead of
+/// checking it.
+const STATE_FIXTURE_WRITE_ENV: &str = "ENGRAM_WRITE_STATE_FIXTURE";
+
+/// Objects the module reads by field name. The keys of these must be the same
+/// in the fixture and in a live capture, so a renamed or dropped Worker field
+/// fails here instead of leaving the module tested against a stale shape.
+/// Maps keyed by state or task kind (`object_states`, `reclamation_tasks`)
+/// only have their shared members compared: which states hold objects
+/// depends on timing, the fields of each member do not.
+fn compare_state_shape(
+    path: &str,
+    live: &serde_json::Value,
+    fixture: &serde_json::Value,
+) -> Result<(), String> {
+    let (Some(live), Some(fixture)) = (live.as_object(), fixture.as_object()) else {
+        return Ok(());
+    };
+    let keyed_by_value = path.ends_with("/object_states") || path.ends_with("/reclamation_tasks");
+    if !keyed_by_value {
+        let live_keys = live.keys().collect::<BTreeSet<_>>();
+        let fixture_keys = fixture.keys().collect::<BTreeSet<_>>();
+        if live_keys != fixture_keys {
+            return Err(format!(
+                "{path}: live /state keys {live_keys:?} differ from the fixture's {fixture_keys:?}; \
+                 rerun this trial with {STATE_FIXTURE_WRITE_ENV}=1 and update the module"
+            ));
+        }
+    }
+    for (key, value) in live {
+        if let Some(expected) = fixture.get(key) {
+            compare_state_shape(&format!("{path}/{key}"), value, expected)?;
+        }
+    }
+    Ok(())
+}
+
+/// Drive one account through every reclamation state `/state` reports --
+/// usage drained with ledger acknowledgements and a flagged fact, generations
+/// retired past grace (Deleted and DeletePending objects), a retention policy
+/// with both limits, a refunded abandoned upload and an armed pin sweep --
+/// and capture `/state` before the policy is set and at the end. The capture
+/// is the module's test double; this trial checks the committed copy still
+/// has the live shape, or rewrites it when [`STATE_FIXTURE_WRITE_ENV`] is set.
+fn state_capture_for_the_module_gc_status_matches_its_fixture(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x8c, 10_000_000)?;
+    // No retention policy yet: how `/state` spells an absent policy.
+    let unset_policy = account.client.state(account.id)?.json()?;
+
+    // Usage: two clean drains, then a third in which the ledger refuses the
+    // batch's `meteredSince`, reports a watermark ahead of engram's, and
+    // rejects one fact (which stays flagged).
+    stub(&account, "reset", serde_json::json!({}))?;
+    let first = hour_of(now_ms()) + HOUR_MS + 60_000;
+    drain_an_hour(&account, first)?;
+    drain_an_hour(&account, first + HOUR_MS)?;
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({
+            "do_requests": "rejected",
+            "meteredSince": "refused",
+            "watermark": "ahead",
+        }),
+    )?;
+    drain_an_hour(&account, first + 2 * HOUR_MS)?;
+
+    // Retention: three generations, keep one, and let the first grace window
+    // pass so the two unshared chunks are Deleted and the two old manifests
+    // are DeletePending.
+    let entry = [0x8c; 16];
+    let shared = gen_object(account.id, 0x8c, 1);
+    let only_first = gen_object(account.id, 0x8c, 2);
+    let only_second = gen_object(account.id, 0x8c, 3);
+    let only_third = gen_object(account.id, 0x8c, 4);
+    let captured = PublicationDisposition::Captured;
+    let first_generation = account.publish_roster_generation(
+        1,
+        None,
+        0xc1,
+        &[(entry, captured.clone(), vec![&shared, &only_first])],
+    )?;
+    let second_generation = account.publish_roster_generation(
+        2,
+        Some(first_generation.id),
+        0xc2,
+        &[(entry, captured.clone(), vec![&shared, &only_second])],
+    )?;
+    account.publish_roster_generation(
+        3,
+        Some(second_generation.id),
+        0xc3,
+        &[(entry, captured, vec![&shared, &only_third])],
+    )?;
+    account.set_retention(1)?;
+    wait_for(&account, "the demotion walk", demotion_walk_finished)?;
+    harness.age_account_clock(account.id, PAST_GRACE_MS)?;
+    wait_for(
+        &account,
+        "retired objects to reach Deleted and DeletePending",
+        |account| {
+            let state = account.client.state(account.id)?.json()?;
+            Ok(
+                state["object_states"]["Deleted"]["objects"].as_u64() == Some(2)
+                    && state["object_states"]["DeletePending"]["objects"].as_u64() == Some(2),
+            )
+        },
+    )?;
+    // Both policy limits set, so neither is absent in the capture.
+    let policy = account.lifecycle_act(engram_core::control::LifecycleAct::RetentionPolicySet {
+        keep_generations: 1,
+        keep_days: Some(30),
+    })?;
+    assert_status(policy.status, 200, "retention policy with keep_days")?;
+
+    // An upload whose reservation lapsed: refunded, awaiting deletion.
+    let upload = gen_object(account.id, 0x8c, 5);
+    let claims = vec![claim_for(upload.id, ObjectType::Chunk, &upload.wire)];
+    let receipt =
+        account.reserve_and_claim([0x8d; 16], now_ms().saturating_add(600_000), claims.clone())?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&upload.id),
+        &upload.wire,
+        Some((&receipt, &claims)),
+    )?;
+    assert_status(stored.status, 200, "abandoned upload PUT")?;
+    harness.age_account_clock(account.id, 700_000)?;
+    wait_for(&account, "the reservation refund", |account| {
+        let state = account.client.state(account.id)?.json()?;
+        Ok(state["refunded_uploads"]["objects"].as_u64() == Some(1))
+    })?;
+
+    // A live restore pin arms the pin sweep.
+    let pin_id = [0x8cu8; 16];
+    let pinned = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({
+            "operation": "pin_set",
+            "pin_id": pin_id,
+            "device": account.pseudonym,
+            "rank": 3,
+            "expires_at": now_ms().saturating_add(10 * PAST_GRACE_MS),
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(pinned.status, 200, "restore pin on generation 3")?;
+
+    let populated = account.client.state(account.id)?.json()?;
+    stub(&account, "reset", serde_json::json!({}))?;
+
+    // Every value the module renders is present in the capture.
+    let usage = &populated["usage"];
+    for (label, present) in [
+        (
+            "keep_generations",
+            populated["retention_keep_generations"]
+                .as_u64()
+                .is_some_and(|value| value > 0),
+        ),
+        (
+            "keep_days",
+            populated["retention_keep_days"].as_u64().is_some(),
+        ),
+        (
+            "refunded objects",
+            populated["refunded_uploads"]["objects"].as_u64() == Some(1),
+        ),
+        (
+            "refunded bytes",
+            populated["refunded_uploads"]["bytes"]
+                .as_u64()
+                .is_some_and(|value| value > 0),
+        ),
+        (
+            "Live objects",
+            populated["object_states"]["Live"]["bytes"]
+                .as_u64()
+                .is_some_and(|value| value > 0),
+        ),
+        (
+            "pin sweep deadline",
+            populated["reclamation_tasks"]["PinSweep"]["deadline"]
+                .as_u64()
+                .is_some(),
+        ),
+        (
+            "expired_unswept",
+            populated["reclamation_tasks"]["PinSweep"]["expired_unswept"]
+                .as_u64()
+                .is_some(),
+        ),
+        ("metered_since", usage["metered_since"].as_u64().is_some()),
+        (
+            "watermark hour",
+            usage["emitted_watermark_hour"].as_str().is_some(),
+        ),
+        (
+            "flagged facts",
+            usage["flagged_facts"]
+                .as_u64()
+                .is_some_and(|value| value > 0),
+        ),
+        (
+            "ledger metered_since outcome",
+            usage["ledger_metered_since"]["outcome"].as_str().is_some(),
+        ),
+        (
+            "ledger metered_since at",
+            usage["ledger_metered_since"]["at"].as_u64().is_some(),
+        ),
+        (
+            "ledger watermark outcome",
+            usage["ledger_watermark"]["outcome"].as_str().is_some(),
+        ),
+        (
+            "ledger watermark at",
+            usage["ledger_watermark"]["at"].as_u64().is_some(),
+        ),
+        (
+            "unset keep_generations",
+            unset_policy["retention_keep_generations"].as_u64() == Some(0),
+        ),
+        (
+            "unset keep_days",
+            unset_policy["retention_keep_days"].is_null(),
+        ),
+    ] {
+        if !present {
+            return Err(format!("the capture lacks {label}: {populated}"));
+        }
+    }
+    let capture = serde_json::json!({
+        "unset_policy": unset_policy,
+        "populated": populated,
+    });
+    if std::env::var(STATE_FIXTURE_WRITE_ENV).is_ok_and(|value| value == "1") {
+        let mut text = serde_json::to_string_pretty(&capture).map_err(|error| error.to_string())?;
+        text.push('\n');
+        return std::fs::write(STATE_FIXTURE, text)
+            .map_err(|error| format!("write {STATE_FIXTURE}: {error}"));
+    }
+    let fixture: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(STATE_FIXTURE)
+            .map_err(|error| format!("read {STATE_FIXTURE}: {error}"))?,
+    )
+    .map_err(|error| format!("parse {STATE_FIXTURE}: {error}"))?;
+    compare_state_shape("", &capture, &fixture)
 }
 
 /// The edge's meter post is fail-open: when the account object refuses it,
