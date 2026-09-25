@@ -301,9 +301,10 @@ pub mod state {
         pub audit_ran: bool,
     }
 
-    // Registers are deliberately bounded. The per-device attest projection
-    // is capped by SESSION_ATTEST_DEVICE_CAP × SESSION_LIVE_CAP; larger
-    // cardinality-bearing collections are emitted as table rows.
+    // Registers are deliberately bounded. The session object's attest state
+    // is bounded per session by SESSION_ATTEST_DEVICE_CAP devices of at most
+    // MAX_PROTECTED_UNION roots each; larger cardinality-bearing collections
+    // are emitted as table rows.
 }
 
 pub use state::{
@@ -396,7 +397,6 @@ pub struct SessionTailLedgerRow {
     pub protection: u8,
 }
 
-pub const SESSION_LIVE_CAP: usize = 16;
 pub const SESSION_ATTEST_DEVICE_CAP: usize = 256;
 pub const SESSION_UPLOAD_CLAIMED: u8 = 0;
 pub const SESSION_UPLOAD_FINALIZED: u8 = 1;
