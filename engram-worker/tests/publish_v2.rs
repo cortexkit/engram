@@ -3325,6 +3325,20 @@ fn short_reservation_arms_before_existing_long_reservation() {
         rows.reservation(&[1; 16]).unwrap().unwrap().state,
         ReservationState::Open
     );
+    // An alarm pass with no expired rows must arm the next open deadline;
+    // there is no account request between the two deadlines to backfill it.
+    assert!(!sweep_reservations_page(&mut rows, short_expiry).unwrap());
+    assert_eq!(
+        rows.task(TaskKind::ReservationSweep)
+            .unwrap()
+            .unwrap()
+            .deadline,
+        long_expiry
+    );
+    assert!(sweep_reservations_page(&mut rows, long_expiry).unwrap());
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+    assert!(!sweep_reservations_page(&mut rows, long_expiry).unwrap());
+    assert!(rows.task(TaskKind::ReservationSweep).unwrap().is_none());
 }
 
 #[test]

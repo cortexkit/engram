@@ -782,6 +782,8 @@ pub trait AccountRows {
     fn generation_count(&self, dev: &Pseudonym) -> R<u64>;
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
+    /// Earliest deadline still owed by an open publication reservation.
+    fn earliest_open_reservation_expiry(&self) -> R<Option<u64>>;
     fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>>;
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
     fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
@@ -1314,6 +1316,15 @@ impl AccountRows for MemRows {
         rows.sort_unstable();
         let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().expect("full page")));
         Page::new(rows, next)
+    }
+
+    fn earliest_open_reservation_expiry(&self) -> R<Option<u64>> {
+        Ok(self
+            .reservations
+            .values()
+            .filter(|reservation| reservation.state == ReservationState::Open)
+            .map(|reservation| reservation.expires_at)
+            .min())
     }
 
     fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
