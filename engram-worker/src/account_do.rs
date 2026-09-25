@@ -228,6 +228,10 @@ impl EngramAccountDo {
             rows_sql::usage_rows::drain_deadline(rows)
                 .map_err(|error| Error::RustError(error.to_string()))?,
         )
+        .chain(
+            rows_sql::reclamation_tasks::pin_sweep_deadline(rows)
+                .map_err(|error| Error::RustError(error.to_string()))?,
+        )
         .min()
         {
             // workers-rs interprets integer alarm times as delays, not Unix timestamps.
@@ -431,12 +435,18 @@ impl EngramAccountDo {
         // kind. One page per alarm; the re-arm sets the next wake.
         let drain_due = rows_sql::usage_rows::drain_due(&rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
+        let pin_sweep_due = rows_sql::reclamation_tasks::pin_sweep_due(&rows, now)
+            .map_err(|error| Error::RustError(error.to_string()))?;
         let mut drained = false;
         let message = if due == Some(rows_sql::TaskKind::Retirement) {
             self.run_reclamation_page(&mut rows, rows_sql::TaskKind::Retirement, now)
                 .await?
         } else if let Some(message) = self.publish_page(&mut rows, now)? {
             message.to_owned()
+        } else if pin_sweep_due {
+            // Ahead of the claim walk, so a claim that runs next already sees
+            // the lapsed pins gone.
+            self.pin_sweep_page(&mut rows, now).await?
         } else if let Some(kind) = due {
             self.run_reclamation_page(&mut rows, kind, now).await?
         } else if drain_due {
@@ -712,6 +722,35 @@ impl EngramAccountDo {
                 tasks::defer_failed_task(rows, kind, now)
                     .map_err(|error| Error::RustError(error.to_string()))?;
                 Ok(format!("{kind:?} page deferred: {error}"))
+            }
+        }
+    }
+
+    /// One page of the expired-pin sweep in one storage transaction. A failing
+    /// page is logged and pushed out by one period, like a reclamation page.
+    async fn pin_sweep_page<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &mut rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> Result<String> {
+        use rows_sql::reclamation_tasks as tasks;
+        match self
+            .in_row_transaction(rows, move |page| tasks::pin_sweep_page(page, now))
+            .await
+        {
+            Ok(report) => {
+                console_log!(
+                    "pin sweep: removed {} complete {}",
+                    report.changed,
+                    report.complete
+                );
+                Ok(format!("PinSweep page: removed {}", report.changed))
+            }
+            Err(error) => {
+                console_error!("pin sweep page failed: {error}");
+                tasks::defer_pin_sweep(rows, now)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                Ok(format!("PinSweep page deferred: {error}"))
             }
         }
     }

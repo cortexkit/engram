@@ -44,6 +44,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     // covers: the executor awaits R2 between its last check and the delete.
     // The admission check, the effects and their write run as ONE storage
     // transaction, so nothing can land between the check and the insert.
+    // A set or renewed pin arms the expired-pin sweep for its expiry, so a pin
+    // nobody releases is removed once it lapses.
+    let sweep_at = match &request {
+        RestoreRequest::Set { expires_at, .. } | RestoreRequest::Renew { expires_at, .. } => {
+            Some(*expires_at)
+        }
+        RestoreRequest::Release { .. } => None,
+    };
     let admitted = account_do
         .in_row_transaction(rows, move |page| {
             match &request {
@@ -60,7 +68,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 RestoreRequest::Release { .. } => {}
             }
             let effects = restore_effects(&*page, request)?;
-            page.apply(&effects)
+            page.apply(&effects)?;
+            if let Some(deadline) = sweep_at {
+                rows_sql::reclamation_tasks::arm_pin_sweep(page, deadline)?;
+            }
+            Ok(())
         })
         .await;
     Some(match admitted {
@@ -125,7 +137,7 @@ fn restore_effects(
         RestoreRequest::Release { pin_id } => {
             rows.pin(&pin_id)?
                 .ok_or_else(|| RowsError::NotFound("pin".into()))?;
-            Ok(vec![Effect::DeletePin(pin_id)])
+            rows_sql::reclamation_tasks::pin_removal_effects(rows, &[pin_id], rows.request_time())
         }
     }
 }
