@@ -4362,7 +4362,7 @@ fn usage_facts_of_a_publish_and_restore_drain_to_the_ingest_per_fact(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
-    let mut account = V2Account::create(&harness, 0xc1, 1_000_000)?;
+    let mut account = V2Account::create(&harness, 0xa7, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     stub(
         &account,
@@ -4549,7 +4549,7 @@ fn object_get_is_served_when_the_meter_post_fails(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
-    let mut account = V2Account::create(&harness, 0xc2, 1_000_000)?;
+    let mut account = V2Account::create(&harness, 0xa9, 1_000_000)?;
     let (_, object_id) = account.publish_captured_generation(1, None, 0xd8)?;
     let expected = account.r2_object(&object_id)?.ok_or("object missing")?;
 

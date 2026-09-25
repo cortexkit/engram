@@ -1,9 +1,6 @@
 //! Unit and property tests for Cloud Plane v2 `SqlRows`, `CountingSql`,
 //! statement builder chunking, and counter semantics.
 
-#[allow(dead_code)]
-#[path = "../src/metering.rs"]
-mod metering;
 #[path = "../src/rows_sql.rs"]
 pub mod rows_sql;
 use rows_sql::*;

@@ -2201,9 +2201,16 @@ impl<B: SqlBackend> SqlRows<B> {
             // Delete-claim candidates only: unreferenced rows not yet Deleted.
             "CREATE INDEX IF NOT EXISTS v2_objects_unreferenced ON v2_objects(unreferenced_since, object_id) WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3)",
         ];
-        for statement in SCHEMA.iter().chain(usage_rows::USAGE_SCHEMA) {
+        for statement in SCHEMA {
             self.counting
                 .exec_direct(statement, &[])
+                .map_err(RowsError::Storage)?;
+        }
+        // The usage buffer's schema is metering bookkeeping: metered, but
+        // kept out of the per-route row budgets like the buffer's other rows.
+        for statement in usage_rows::USAGE_SCHEMA {
+            self.counting
+                .exec_usage(statement, &[])
                 .map_err(RowsError::Storage)?;
         }
         Ok(())
