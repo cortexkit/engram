@@ -160,16 +160,20 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         None => return typed_upload_error(400, "claim_domain_required"),
     };
     let receipt = match req.headers().get(crate::CLAIM_RECEIPT_HEADER)? {
-        Some(value) => engram_core::jwt::b64url_decode(&value)
-            .and_then(|wire| serde_json::from_slice::<ClaimReceipt>(&wire).ok()),
+        Some(value) => match decode_publish_header::<ClaimReceipt>(&value) {
+            Ok(receipt) => receipt,
+            Err(code) => return typed_upload_error(400, code),
+        },
         None => None,
     };
     let Some(receipt) = receipt else {
         return typed_upload_error(403, "claim_receipt_required");
     };
     let claim_batch = match req.headers().get(crate::CLAIM_BATCH_HEADER)? {
-        Some(value) => engram_core::jwt::b64url_decode(&value)
-            .and_then(|wire| serde_json::from_slice::<Vec<PublishClaim>>(&wire).ok()),
+        Some(value) => match decode_publish_header::<Vec<PublishClaim>>(&value) {
+            Ok(batch) => batch,
+            Err(code) => return typed_upload_error(400, code),
+        },
         None => None,
     };
     let Some(claim_batch) = claim_batch else {
@@ -396,6 +400,25 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
             }
             Response::error("not found", 404)
         }
+    }
+}
+
+/// Decode a base64url JSON publish header. `Ok(None)` for a value that is not
+/// a publish header at all (the caller's existing "required" refusal), and
+/// `Err` naming the retired number-array byte encoding when a client still
+/// sends it, so version skew is refused by name.
+fn decode_publish_header<T: serde::de::DeserializeOwned>(
+    value: &str,
+) -> std::result::Result<Option<T>, &'static str> {
+    let Some(wire) = engram_core::jwt::b64url_decode(value) else {
+        return Ok(None);
+    };
+    match serde_json::from_slice::<T>(&wire) {
+        Ok(decoded) => Ok(Some(decoded)),
+        Err(error) if engram_core::wire_hex::is_legacy_encoding_error(&error.to_string()) => {
+            Err(engram_core::wire_hex::LEGACY_ENCODING)
+        }
+        Err(_) => Ok(None),
     }
 }
 
