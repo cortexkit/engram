@@ -185,7 +185,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let descriptor = daemon.temp_dir.join("engram-catalog.json");
     std::fs::write(
         &descriptor,
-        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},{"entry_id":"configs/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"}]}"#,
+        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},{"entry_id":"configs/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"},{"entry_id":"configs/omitted","class":"excluded","mechanism":"filetree","path":"omitted","reason":"disposable output"}]}"#,
     )
     .unwrap();
 
@@ -222,6 +222,10 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         .as_array()
         .expect("backup.status.lastGeneration.entries[]");
     assert_eq!(entries.len(), 2, "{status}");
+    assert_eq!(status["result"]["lastGeneration"]["published"], true, "{status}");
+    assert_eq!(status["result"]["lastGeneration"]["skippedEntries"], 1, "{status}");
+    assert_eq!(status["result"]["lastGeneration"]["skips"][0]["entryId"], "configs/omitted");
+    assert_eq!(status["result"]["lastGeneration"]["skips"][0]["cause"], "excluded_path_absent");
     let capture_keys: Value = serde_json::from_slice(&std::fs::read(
         daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
     let bmk = bytes::<32>(&serde_json::json!({"bmk": capture_keys["bmks"][0][1]}), "bmk");

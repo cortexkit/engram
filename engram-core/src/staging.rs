@@ -324,6 +324,7 @@ pub struct Journal {
 #[serde(rename_all = "snake_case")]
 pub enum CaptureSkipCause {
     ExcludedRootSymlink,
+    ExcludedPathAbsent,
     NonRegularFilesystemEntry,
     UnimplementedMechanism,
 }
@@ -451,8 +452,8 @@ impl<'a> CaptureRoots<'a> {
         }
     }
 
-    /// Every portable entry of `plan` whose source is absent, by entry id, with
-    /// the path that was looked for. A stat per entry, no walk: this is the
+    /// Every portable entry whose source is absent, by entry id and path.
+    /// A stat per entry, no walk: this is the
     /// cheap preflight that lets a caller refuse a whole fleet generation
     /// before creating a staging directory, rather than after another entry
     /// has already staged gigabytes.
@@ -469,6 +470,38 @@ impl<'a> CaptureRoots<'a> {
                     absent.push((entry.entry_id.clone(), path));
                 }
                 Err(e) => return Err(StageError::Io(e)),
+            }
+        }
+        Ok(absent)
+    }
+
+    /// Missing paths deliberately excluded from capture. Unlike a missing
+    /// portable source, these are reported as skips rather than refusals.
+    pub fn absent_excluded_sources(
+        self,
+        plan: &CapturePlan,
+    ) -> Result<Vec<(String, PathBuf)>, StageError> {
+        let mut absent = Vec::new();
+        for entry in plan
+            .excluded_filetrees
+            .iter()
+            .filter(|entry| entry.class == crate::catalog::Class::Excluded)
+        {
+            let base = match self.resolve(entry.root) {
+                Ok(base) => base,
+                Err(StageError::RootUnavailable(_)) => {
+                    absent.push((entry.entry_id.clone(), entry.rel_path.clone()));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let path = base.join(&entry.rel_path);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    absent.push((entry.entry_id.clone(), path));
+                }
+                Err(error) => return Err(StageError::Io(error)),
             }
         }
         Ok(absent)
@@ -679,9 +712,20 @@ impl Staging<'_> {
             ..Default::default()
         };
 
+        for (entry_id, path) in roots.absent_excluded_sources(plan)? {
+            journal.record_skip(
+                entry_id,
+                CaptureSkipCause::ExcludedPathAbsent,
+                format!("excluded path '{}' is absent", path.display()),
+            );
+        }
+
         // Excluded filetrees are never walked, but a symlink at their declared
         // root is still an observable skip rather than an unexplained omission.
         for entry in &plan.excluded_filetrees {
+            if entry.mechanism != crate::catalog::CaptureMechanism::Filetree {
+                continue;
+            }
             let Ok(base) = roots.resolve(entry.root) else {
                 continue;
             };
@@ -690,6 +734,7 @@ impl Staging<'_> {
                 let class = match entry.class {
                     crate::catalog::Class::DeviceLocal => "device-local",
                     crate::catalog::Class::Rebuild => "rebuild",
+                    crate::catalog::Class::Excluded => "excluded",
                     crate::catalog::Class::Portable => "excluded portable",
                 };
                 journal.record_skip(
@@ -2309,6 +2354,7 @@ mod sweep_tests {
             include: vec![PlannedEntry {
                 entry_id: "m/file".to_owned(),
                 mechanism: CaptureMechanism::Filetree,
+                reason: None,
                 rel_path: declared_path.clone(),
                 root: EntryRoot::Data,
                 cursor_authority: CursorAuthority::Offset,
@@ -2528,6 +2574,42 @@ mod sweep_tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(captured, vec![b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    #[test]
+    fn excluded_path_absence_is_a_skip_not_a_portable_refusal() {
+        let src = tempdir("excluded-preflight");
+        fs::create_dir_all(src.join("present")).unwrap();
+        let descriptor = r#"{"schema_version":1,"module_id":"m","entries":[
+            {"entry_id":"m/present","class":"excluded","mechanism":"whole-db","path":"present","reason":"not backed up by policy"},
+            {"entry_id":"m/absent","class":"excluded","mechanism":"filetree","path":"missing","reason":"temporary data"},
+            {"entry_id":"m/optional","class":"device-local","mechanism":"filetree","path":"also-missing"}
+        ]}"#;
+        let plan = crate::catalog::plan(descriptor).unwrap();
+        assert!(plan.include.is_empty());
+        let roots = CaptureRoots::data(&src);
+        assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
+        assert_eq!(
+            roots.absent_excluded_sources(&plan).unwrap(),
+            vec![("m/absent".into(), src.join("missing"))]
+        );
+        let bmk = [0x42; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("excluded-absent-stage"),
+        };
+        let journal = staging
+            .capture_filetrees(&plan, roots, &mut || [3; 16], None)
+            .expect("missing excluded source must not refuse capture");
+        assert_eq!(
+            journal.skip_causes["m/absent"],
+            CaptureSkipCause::ExcludedPathAbsent
+        );
+        assert!(journal.skipped["m/absent"].contains("missing"));
+        assert!(!journal.skipped.contains_key("m/present"));
     }
 
     /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
@@ -3249,6 +3331,7 @@ mod capture_hold_tests {
             include: vec![PlannedEntry {
                 entry_id: "owner/tree".to_owned(),
                 mechanism: CaptureMechanism::Filetree,
+                reason: None,
                 rel_path: PathBuf::from("tree"),
                 root: EntryRoot::Data,
                 cursor_authority: CursorAuthority::Offset,

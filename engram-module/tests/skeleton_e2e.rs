@@ -1029,11 +1029,13 @@ async fn fleet_discovery_backup() {
     let alpha = data_home.join("alphamod");
     std::fs::create_dir_all(alpha.join("docs")).unwrap();
     std::fs::write(alpha.join("docs/readme.md"), b"alpha docs\n").unwrap();
+    std::fs::create_dir_all(alpha.join("scratch")).unwrap();
     std::fs::write(
         alpha.join("engram-catalog.json"),
         r#"{"schema_version":1,"module_id":"alphamod","entries":[
             {"entry_id":"alphamod/docs","class":"portable","mechanism":"filetree","path":"docs"},
-            {"entry_id":"alphamod/cache","class":"rebuild","mechanism":"filetree","path":"cache"}
+            {"entry_id":"alphamod/cache","class":"rebuild","mechanism":"filetree","path":"cache"},
+            {"entry_id":"alphamod/scratch","class":"excluded","mechanism":"filetree","path":"scratch","reason":"temporary diagnostics"}
         ]}"#,
     )
     .unwrap();
@@ -1071,6 +1073,66 @@ async fn fleet_discovery_backup() {
         .collect();
     assert!(statuses.contains(&("alphamod".into(), "captured".into())));
     assert!(statuses.contains(&("baremod".into(), "not_enrolled".into())));
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        53,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let status: Value = serde_json::from_slice(&frame.body).unwrap();
+    let excluded = status["result"]["excludedEntries"].as_array().unwrap();
+    assert!(excluded.contains(&serde_json::json!({
+        "entryId": "alphamod/scratch", "class": "Excluded", "reason": "temporary diagnostics",
+        "pathPresent": true
+    })));
+
+    std::fs::remove_dir(alpha.join("scratch")).unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        54,
+        serde_json::json!({ "method": "backup.run", "params": {"captureOnly": true} }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let second: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(second["result"]["entries"], 1, "{second}");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        55,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let status: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert!(status["result"]["excludedEntries"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!({
+            "entryId": "alphamod/scratch", "class": "Excluded", "reason": "temporary diagnostics",
+            "pathPresent": false
+        })));
+    assert_eq!(
+        status["result"]["lastGeneration"]["skippedEntries"], 1,
+        "{status}"
+    );
+    assert_eq!(
+        status["result"]["lastGeneration"]["skips"][0]["entryId"],
+        "alphamod/scratch"
+    );
+    assert_eq!(
+        status["result"]["lastGeneration"]["skips"][0]["cause"],
+        "excluded_path_absent"
+    );
 
     // Restore alpha's entry into a fresh root.
     let restore_root = daemon.temp_dir.join("fleet-restored");
