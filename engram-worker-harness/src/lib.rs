@@ -360,6 +360,27 @@ fn worker_manifest_dir() -> PathBuf {
         .join("engram-worker")
 }
 
+/// The local Worker runtime for a test that can skip when it is absent.
+///
+/// Returns `None` only when the runtime is missing AND the run did not demand
+/// it. With `ENGRAM_REQUIRE_WORKER_RUNTIME` set (CI and the merge gate), a
+/// missing runtime panics, because a real-Worker test that silently returns
+/// early reports a pass it never earned and hides that it did not run.
+pub fn runtime_or_skip() -> Option<PathBuf> {
+    match runtime_availability() {
+        RuntimeAvailability::Available(wrangler) => Some(wrangler),
+        RuntimeAvailability::Missing(reason) => {
+            if std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME")
+                .is_ok_and(|value| !value.is_empty() && value != "0")
+            {
+                panic!("ENGRAM_REQUIRE_WORKER_RUNTIME is set but {reason}");
+            }
+            eprintln!("{reason}");
+            None
+        }
+    }
+}
+
 pub fn runtime_availability() -> RuntimeAvailability {
     let manifest_dir = worker_manifest_dir();
     let binary = if cfg!(windows) {

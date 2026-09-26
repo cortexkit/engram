@@ -18,9 +18,7 @@ fn start_with_fixtures(
     quota_bytes: u64,
     fixtures: &[real_worker::R2Fixture],
 ) -> Option<(WorkerHarness, [u8; 16], SigningKey, [u8; 32])> {
-    let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
-        return None;
-    };
+    let wrangler = real_worker::runtime_or_skip()?;
     let harness = WorkerHarness::start(wrangler, fixtures).unwrap();
     let account = [0x81; 16];
     let device = SigningKey::from_bytes(&[0x82; 32]);

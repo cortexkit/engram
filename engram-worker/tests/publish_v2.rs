@@ -694,11 +694,8 @@ fn sql_publish_writes_only_through_account_rows_apply() {
 
 #[test]
 fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
-    if !matches!(runtime_availability(), RuntimeAvailability::Available(_)) {
+    let Some(wrangler) = real_worker::runtime_or_skip() else {
         return;
-    }
-    let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
-        unreachable!()
     };
     let harness = WorkerHarness::start(wrangler, &[]).unwrap();
     let account_id = [0x61; 16];
