@@ -15251,6 +15251,11 @@ mod tests {
     /// Read one HTTP request head and body from a mock-server connection.
     fn mock_read_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
         use std::io::Read;
+        // Some mock servers poll a non-blocking listener. On macOS an accepted
+        // socket inherits that flag, so a read before the request arrives
+        // returned WouldBlock and panicked the server under load. Reads here
+        // must block, bounded by the timeout below.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();
