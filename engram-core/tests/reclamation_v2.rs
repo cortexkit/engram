@@ -317,30 +317,29 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
         .unwrap();
     assert!(assert_quota_invariant(&wrong_quota, &IdSet::new(vec![[41; 16]]).unwrap()).is_err());
 
-    assert!(claim_delete(
-        &delete_candidate(ObjectState::Claimed, 0, Some(0)),
-        [41; 16],
-        G + 10
-    )
-    .is_err());
-    assert!(claim_delete(
-        &delete_candidate(ObjectState::Live, 1, Some(0)),
-        [41; 16],
-        G + 10
-    )
-    .is_err());
-    assert!(claim_delete(
-        &delete_candidate(ObjectState::Live, 0, None),
-        [41; 16],
-        G + 10
-    )
-    .is_err());
-    assert!(claim_delete(
-        &delete_candidate(ObjectState::Live, 0, Some(11)),
-        [41; 16],
-        G + 10
-    )
-    .is_err());
+    // Each refusal names its code. A never-unreferenced object is refused by
+    // the candidate check and ALSO by the grace check after it, so a bare
+    // `is_err()` stays green with the candidate check's arm deleted.
+    let refused = |rows: &MemRows, now: u64| match claim_delete(rows, [41; 16], now) {
+        Err(engram_core::cloud::rows::RowsError::Conflict(code)) => code,
+        other => panic!("expected a named conflict, got {other:?}"),
+    };
+    assert_eq!(
+        refused(&delete_candidate(ObjectState::Claimed, 0, Some(0)), G + 10),
+        "object_not_delete_candidate"
+    );
+    assert_eq!(
+        refused(&delete_candidate(ObjectState::Live, 1, Some(0)), G + 10),
+        "object_not_delete_candidate"
+    );
+    assert_eq!(
+        refused(&delete_candidate(ObjectState::Live, 0, None), G + 10),
+        "object_not_delete_candidate"
+    );
+    assert_eq!(
+        refused(&delete_candidate(ObjectState::Live, 0, Some(11)), G + 10),
+        "delete_grace_not_elapsed"
+    );
     assert!(claim_delete(
         &delete_candidate(ObjectState::Live, 0, Some(9)),
         [41; 16],
@@ -360,32 +359,47 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
         ))
     );
 
-    let mut wrong_state = delete_candidate(ObjectState::Live, 0, Some(0));
-    wrong_state
-        .apply(&[Effect::InsertDelete(DeleteRow {
+    // The token matches the object's digest and the account's generation, so
+    // the object's state and the presence of the delete row are the only
+    // things that differ between the refused arms and the accepted control.
+    // With a mismatched digest every arm is refused for the digest instead.
+    let token = engram_core::cloud::rows::DeleteToken {
+        object_id: [41; 16],
+        wire_b3: [42; 32],
+        account_generation: 0,
+        episode_seq: 1,
+    };
+    let with_delete_row = |state: ObjectState| {
+        let mut rows = delete_candidate(state, 0, Some(0));
+        rows.apply(&[Effect::InsertDelete(DeleteRow {
             object_id: [41; 16],
             scheduled_at: 10,
-            token: engram_core::cloud::rows::DeleteToken {
-                object_id: [41; 16],
-                wire_b3: [0; 32],
-                account_generation: 0,
-                episode_seq: 1,
-            },
+            token: token.clone(),
         })])
         .unwrap();
-    assert!(confirm_delete(
-        &wrong_state,
-        &wrong_state.delete_claim(&[41; 16]).unwrap().unwrap().token,
-        11
-    )
-    .is_err());
-    let missing_token = delete_candidate(ObjectState::DeletePending, 0, Some(0));
-    assert!(confirm_delete(
-        &missing_token,
-        &wrong_state.delete_claim(&[41; 16]).unwrap().unwrap().token,
-        11
-    )
-    .is_err());
+        rows
+    };
+    assert!(
+        confirm_delete(&with_delete_row(ObjectState::DeletePending), &token, 11).is_ok(),
+        "control: a delete-pending object with its delete row confirms"
+    );
+    let mismatch = Err(engram_core::cloud::rows::RowsError::Conflict(
+        "delete_token_mismatch".into(),
+    ));
+    assert_eq!(
+        confirm_delete(&with_delete_row(ObjectState::Live), &token, 11),
+        mismatch,
+        "an object that is not delete-pending must not confirm"
+    );
+    assert_eq!(
+        confirm_delete(
+            &delete_candidate(ObjectState::DeletePending, 0, Some(0)),
+            &token,
+            11
+        ),
+        mismatch,
+        "a token with no delete row must not confirm"
+    );
 }
 
 #[test]
@@ -418,6 +432,25 @@ fn delete_episodes_reject_stale_reused_and_cross_account_tokens() {
     forged = first.clone();
     forged.wire_b3[0] ^= 1;
     assert!(confirm_delete(&rows, &forged, G + 11).is_err());
+    // The forged tokens above are refused because they differ from the stored
+    // delete row, before the generation fence is consulted. The fence is
+    // reached by the GENUINE token once the account's generation moves on
+    // under it, as a reseed between claim and confirm would.
+    let mut reseeded = rows.clone();
+    reseeded
+        .apply(&[Effect::UpdateRegisters(Registers {
+            account_generation: rows.registers().unwrap().account_generation + 1,
+            ..rows.registers().unwrap()
+        })])
+        .unwrap();
+    assert_eq!(
+        confirm_delete(&reseeded, &first, G + 11),
+        Err(engram_core::cloud::rows::RowsError::Conflict(
+            "delete_token_mismatch".into()
+        )),
+        "a delete token from an earlier account generation must not confirm"
+    );
+    // Control: the same token on the un-reseeded rows confirms.
     rows.apply(&confirm_delete(&rows, &first, G + 11).unwrap())
         .unwrap();
     assert!(confirm_delete(&rows, &first, G + 12).is_err());

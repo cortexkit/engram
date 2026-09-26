@@ -858,6 +858,55 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         refused.json().unwrap()["code"].as_str(),
         Some("claim_receipt_required")
     );
+    // That refusal is for the missing receipt, which any upload without one
+    // gets whatever its type, so it says nothing about the local-only type.
+    // To reach the type admission, send a receipt that passes every earlier
+    // gate: the server's receipt re-signed over a batch that also names the
+    // local-only object. The publish route would never issue such a receipt
+    // (it refuses the claim), so the test signs it with the harness's
+    // receipt secret.
+    let receipt_key = blake3::derive_key("engram/v2/receipt-key", &[0xD9; 32]);
+    let mut local_batch = claims.clone();
+    local_batch.push(PublishClaim {
+        object_id: local_id,
+        object_type: ObjectType::DedupMap as u8,
+        wire_len: local_wire.len() as u64,
+        wire_b3: *blake3::hash(&local_wire).as_bytes(),
+    });
+    let local_receipt = engram_core::client_ops::ClaimReceipt::sign(
+        &receipt_key,
+        receipt.domain,
+        receipt.account_id,
+        receipt.account_generation,
+        receipt.reservation_token_digest,
+        receipt.batch_seq,
+        engram_core::client_ops::publish_claims_digest(&local_batch),
+        receipt.expires_at,
+    );
+    // Control: the same receipt and batch admit the PageMap they also name,
+    // so the receipt passes the MAC, account, batch-digest and expiry gates.
+    let admitted = client
+        .put_object_with_domain(
+            &hex(&page_map_id),
+            &page_map_wire,
+            Some((&local_receipt, &local_batch)),
+            Some("publish"),
+        )
+        .unwrap();
+    assert_eq!(admitted.status, 200, "{}", admitted.text());
+    let refused = client
+        .put_object_with_domain(
+            &hex(&local_id),
+            &local_wire,
+            Some((&local_receipt, &local_batch)),
+            Some("publish"),
+        )
+        .unwrap();
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert_eq!(
+        refused.json().unwrap()["code"].as_str(),
+        Some("object_type_not_admitted_for_receipt_domain")
+    );
 
     let declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {

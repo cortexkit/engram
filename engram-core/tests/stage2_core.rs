@@ -756,26 +756,71 @@ fn gateway_acquire_is_idempotent_under_response_loss_and_term_conflicts() {
     );
     fx.gateway.acquire([9; 16], OTHER, true, 100_000).unwrap();
 
-    let (body, _) = fx.signed_token(1, [9; 16], [0; 32]);
-    let req = sign_req(
-        &fx.other_device,
-        ACCOUNT,
-        Operation::TokenHeadCas,
-        [0; 32],
-        &body,
-        [10; 16],
-        [10; 24],
-        1_000_000_000,
-        [0; 32],
-        1,
-    );
-    let handle = fx.handle_for(&req, &body, OTHER, OP_CLASS_TOKEN_CAS, 10, [10; 16]);
+    /// A first token for the CURRENT term, naming `holder` and signed by
+    /// `signer`. Everything but the holder matches the registers, so the
+    /// only way it can conflict is on who holds the lease. A token built for
+    /// term 1 would conflict on the term first and never reach that check.
+    fn current_term_token(fx: &Fixture, holder: [u8; 16], signer: &SigningKey) -> Vec<u8> {
+        let registers = fx.gateway.snapshot().registers;
+        let mut token = body(1, 1, holder);
+        token.term = registers.term;
+        let (blob, header) = token_fixture_with_predecessor(
+            &token,
+            [9; 16],
+            signer,
+            None,
+            registers.current_header_hash,
+        );
+        TokenCasRequest {
+            expected_term: registers.term,
+            expected_blob_b3: registers.current_blob_b3,
+            new_blob: blob,
+            ancestry_header: header,
+            fold_marker: None,
+            protected_union: Vec::new(),
+        }
+        .encode()
+        .unwrap()
+    }
+    let submit_as_b = |fx: &mut Fixture, body: Vec<u8>, auth: u8| {
+        let req = sign_req(
+            &fx.other_device,
+            ACCOUNT,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &body,
+            [auth; 16],
+            [auth; 24],
+            1_000_000_000,
+            [0; 32],
+            1,
+        );
+        let handle = fx.handle_for(
+            &req,
+            &body,
+            OTHER,
+            OP_CLASS_TOKEN_CAS,
+            auth.into(),
+            [auth; 16],
+        );
+        let key = fx.other_device.verifying_key();
+        fx.gateway.execute(&req, &body, &handle, &key, 0)
+    };
+
     // The header is signed by A but B owns the current term: the DO returns
     // conflict, which the client maps to fork evidence.
+    let forked = current_term_token(&fx, HOLDER, &fx.device);
     assert_eq!(
-        fx.gateway
-            .execute(&req, &body, &handle, &fx.other_device.verifying_key(), 0),
+        submit_as_b(&mut fx, forked, 10),
         Err(SessionError::Conflict)
+    );
+    // Control: the same submission with B named as the header's holder (and
+    // so signed by B's key) is accepted. Without it, the refusal above could
+    // come from any other field of the token.
+    let owned = current_term_token(&fx, OTHER, &fx.other_device);
+    assert_eq!(
+        submit_as_b(&mut fx, owned, 11),
+        Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
     );
     assert_eq!(
         transition(
@@ -946,31 +991,71 @@ fn gateway_retirement_matrix_and_handle_checks_are_fail_closed() {
         Err(SessionError::HandleBurned)
     );
 
+    // Voluntary retirement refuses every defect with the same `Conflict`, so
+    // each refused arm below differs from an accepted request in exactly one
+    // field. A body carrying a wrong root as well would be refused for the
+    // root, and the signer and term checks would never be reached.
+    let voluntary_body = |term: u64, root: [u8; 32], archive: [u8; 16]| {
+        let mut value = vec![TokenHeadCasSubtype::VoluntaryRetire as u8];
+        value.extend_from_slice(&term.to_le_bytes());
+        value.extend_from_slice(&root);
+        value.extend_from_slice(&1u32.to_le_bytes());
+        value.extend_from_slice(&archive);
+        value
+    };
     let mut fx = Fixture::new();
     let archive = fx.fold_first_token();
-    let mut voluntary = vec![TokenHeadCasSubtype::VoluntaryRetire as u8];
-    voluntary.extend_from_slice(&1u64.to_le_bytes());
-    voluntary.extend_from_slice(&[0; 32]);
-    voluntary.extend_from_slice(&1u32.to_le_bytes());
-    voluntary.extend_from_slice(&archive);
+    let root = fx.gateway.snapshot().registers.current_header_hash;
+    let voluntary = voluntary_body(1, root, archive);
+
+    // Control, on a second fixture brought to the same state: the holder's
+    // identical request is accepted.
+    let mut control = Fixture::new();
+    let control_archive = control.fold_first_token();
+    let control_root = control.gateway.snapshot().registers.current_header_hash;
+    assert_eq!(
+        voluntary_body(1, control_root, control_archive),
+        voluntary,
+        "the control must send byte-identical retirement bodies"
+    );
+    let control_auth = control.next_auth;
+    assert_eq!(
+        control.execute_body(voluntary.clone(), HOLDER, control_auth, control_auth - 1),
+        Ok(SessionResult::VoluntaryRetired)
+    );
 
     let other_auth = fx.next_auth;
     fx.next_auth += 1;
     assert_eq!(
         fx.execute_body(voluntary.clone(), OTHER, other_auth, 1),
-        Err(SessionError::Conflict)
+        Err(SessionError::Conflict),
+        "a device that does not hold the lease cannot retire the session"
     );
-    let wrong_term = {
-        let mut value = voluntary.clone();
-        value[1] = 2;
-        value
-    };
     let holder_auth = fx.next_auth;
     fx.next_auth += 1;
     assert_eq!(
-        fx.execute_body(wrong_term, HOLDER, holder_auth, other_auth),
-        Err(SessionError::Conflict)
+        fx.execute_body(
+            voluntary_body(2, root, archive),
+            HOLDER,
+            holder_auth,
+            other_auth
+        ),
+        Err(SessionError::Conflict),
+        "the holder cannot retire under a term it does not hold"
     );
+    let root_auth = fx.next_auth;
+    fx.next_auth += 1;
+    assert_eq!(
+        fx.execute_body(
+            voluntary_body(1, [0; 32], archive),
+            HOLDER,
+            root_auth,
+            holder_auth
+        ),
+        Err(SessionError::Conflict),
+        "the holder cannot retire naming a root other than the current header"
+    );
+    let holder_auth = root_auth;
 
     let forced = vec![TokenHeadCasSubtype::ForcedRetire as u8];
     let forced_auth = fx.next_auth;
