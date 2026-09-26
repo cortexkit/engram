@@ -302,25 +302,73 @@ fn set_private_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The object a non-page-db data reference reads from, the envelope type that
+/// object was sealed under, and the byte range the item takes from it
+/// (`None` length means the whole object). The envelope type is bound into
+/// the AEAD, so fetching an object under the wrong type fails to open.
+pub fn data_ref_parts(data: &DataRef) -> (&ObjRef, ObjectType, u64, Option<u64>) {
+    match data {
+        DataRef::Whole { obj } => (obj, ObjectType::Chunk, 0, None),
+        DataRef::Slice { slab, offset, len } => (slab, ObjectType::Slab, *offset, Some(*len)),
+    }
+}
+
+/// Fetch one object and check its plaintext length and BLAKE3 digest against
+/// the reference that names it. Source errors are returned unchanged so a
+/// caller can report why the object could not be read.
+pub fn fetch_verified_object(
+    source: &dyn ChunkSource,
+    object: &ObjRef,
+    object_type: ObjectType,
+) -> Result<Vec<u8>, RestoreError> {
+    let bytes = source.fetch(object, object_type)?;
+    if bytes.len() as u64 != object.raw_len {
+        return Err(RestoreError::ValidationFailed(format!(
+            "object {}: plaintext is {} bytes, its reference records {}",
+            hex_id(&object.object_id),
+            bytes.len(),
+            object.raw_len
+        )));
+    }
+    if *blake3::hash(&bytes).as_bytes() != object.digest {
+        return Err(RestoreError::ValidationFailed(format!(
+            "object {}: plaintext digest does not match its reference",
+            hex_id(&object.object_id)
+        )));
+    }
+    Ok(bytes)
+}
+
+fn hex_id(id: &[u8; 16]) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn fetch_data_piece(
     source: &dyn ChunkSource,
     data: &DataRef,
     item_path: &str,
 ) -> Result<Vec<u8>, RestoreError> {
-    let (object, object_type, offset, length) = match data {
-        DataRef::Whole { obj } => (obj, ObjectType::Chunk, 0, None),
-        DataRef::Slice { slab, offset, len } => (slab, ObjectType::Slab, *offset, Some(*len)),
-    };
-    let bytes = match source.fetch(object, object_type) {
+    let (object, object_type, offset, length) = data_ref_parts(data);
+    // Restore collapses every unreadable or mismatched object into one error
+    // (design §4.6); only a missing key epoch keeps its own variant.
+    let bytes = match fetch_verified_object(source, object, object_type) {
         Ok(bytes) => bytes,
         Err(RestoreError::KeyUnavailable(epoch)) => {
             return Err(RestoreError::KeyUnavailable(epoch))
         }
         Err(_) => return Err(RestoreError::ObjectCorrupt(object.object_id)),
     };
-    if bytes.len() as u64 != object.raw_len || *blake3::hash(&bytes).as_bytes() != object.digest {
-        return Err(RestoreError::ObjectCorrupt(object.object_id));
-    }
+    Ok(data_piece_range(&bytes, offset, length, item_path)?.to_vec())
+}
+
+/// The bytes an item takes from one object's plaintext, refusing a range that
+/// does not lie inside the object.
+fn data_piece_range<'a>(
+    bytes: &'a [u8],
+    offset: u64,
+    length: Option<u64>,
+    item_path: &str,
+) -> Result<&'a [u8], RestoreError> {
     let start = usize::try_from(offset).map_err(|_| {
         RestoreError::ValidationFailed(format!("{item_path}: slice offset overflows"))
     })?;
@@ -334,20 +382,50 @@ fn fetch_data_piece(
             })?,
         None => bytes.len(),
     };
-    let piece = bytes.get(start..end).ok_or_else(|| {
+    bytes.get(start..end).ok_or_else(|| {
         RestoreError::ValidationFailed(format!("{item_path}: slice range is outside its object"))
-    })?;
-    Ok(piece.to_vec())
+    })
 }
 
 /// Only a single whole reference on a Db item names a page-map tip. Legacy
 /// slab slices continue through the ordinary data-piece materializer.
+///
+/// The tip is sealed as a `PageMap` object, not a `Chunk`, so anything that
+/// reads a manifest's data references must route an item this function
+/// accepts through [`fetch_page_map`] rather than through [`data_ref_parts`].
 #[cfg(feature = "capture-db")]
-fn page_map_tip(item: &crate::commit::Item) -> Option<&ObjRef> {
+pub fn page_map_tip(item: &crate::commit::Item) -> Option<&ObjRef> {
     match (item.kind, item.data.as_slice()) {
         (crate::commit::ItemKind::Db, [DataRef::Whole { obj }]) => Some(obj),
         _ => None,
     }
+}
+
+/// Fetch a page-db map from its tip and materialize it. Materializing walks
+/// the tip's `prev` chain and every row chunk, checking each object's
+/// identity against the reference that names it.
+#[cfg(feature = "capture-db")]
+pub fn fetch_page_map(
+    source: &dyn ChunkSource,
+    tip_ref: &ObjRef,
+) -> Result<crate::capture_db::MaterializedPageMap, RestoreError> {
+    let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, crate::capture_db::PageMapError> {
+        source.fetch(obj, ObjectType::PageMap).map_err(|e| {
+            crate::capture_db::PageMapError::ChainBroken(format!("fetch map object: {e:?}"))
+        })
+    };
+    crate::capture_db::materialize_page_map(tip_ref, &fetch_map).map_err(RestoreError::PageMap)
+}
+
+/// Fetch one page-db slab. Its content is checked page by page against the
+/// digests the map records ([`crate::capture_db::verify_page_row`]), which
+/// covers every byte a restore uses from it.
+#[cfg(feature = "capture-db")]
+pub fn fetch_page_slab(
+    source: &dyn ChunkSource,
+    slab: &crate::capture_db::SlabRef,
+) -> Result<Vec<u8>, RestoreError> {
+    source.fetch(&slab.to_obj_ref(), ObjectType::Slab)
 }
 
 #[cfg(feature = "capture-db")]
@@ -356,13 +434,7 @@ pub fn restore_page_db(
     tip_ref: &ObjRef,
     dest: &Path,
 ) -> Result<(), RestoreError> {
-    let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, crate::capture_db::PageMapError> {
-        source.fetch(obj, ObjectType::PageMap).map_err(|e| {
-            crate::capture_db::PageMapError::ChainBroken(format!("fetch map object: {e:?}"))
-        })
-    };
-    let map = crate::capture_db::materialize_page_map(tip_ref, &fetch_map)
-        .map_err(RestoreError::PageMap)?;
+    let map = fetch_page_map(source, tip_ref)?;
 
     let page_bytes = map.header.page_bytes as usize;
     let page_count = map.header.page_count as usize;
@@ -379,27 +451,16 @@ pub fn restore_page_db(
         std::collections::HashMap::new();
 
     for idx in 0..map.header.page_count {
-        let row = map.rows.get(&idx).ok_or_else(|| {
-            RestoreError::PageMap(crate::capture_db::PageMapError::Incomplete(format!(
-                "missing page {idx}"
-            )))
-        })?;
-        let slab_ref = row.slab.as_ref().ok_or_else(|| {
-            RestoreError::PageMap(crate::capture_db::PageMapError::Incomplete(format!(
-                "tombstone at page {idx} in final map"
-            )))
-        })?;
+        let (row, slab_ref) = page_map_row(&map, idx)?;
 
         let slab_bytes = if let Some(cached) = slab_cache.get(&slab_ref.object_id) {
             cached
         } else {
-            let fetched = source
-                .fetch(&slab_ref.to_obj_ref(), ObjectType::Slab)
-                .map_err(|e| {
-                    RestoreError::PageMap(crate::capture_db::PageMapError::ChainBroken(format!(
-                        "fetch slab: {e:?}"
-                    )))
-                })?;
+            let fetched = fetch_page_slab(source, slab_ref).map_err(|e| {
+                RestoreError::PageMap(crate::capture_db::PageMapError::ChainBroken(format!(
+                    "fetch slab: {e:?}"
+                )))
+            })?;
             slab_cache.insert(slab_ref.object_id, fetched);
             slab_cache.get(&slab_ref.object_id).unwrap()
         };
@@ -417,6 +478,253 @@ pub fn restore_page_db(
     file.sync_all()?;
     verify_page_db(dest)?;
     Ok(())
+}
+
+/// The row for page `idx` of a materialized map and the slab holding it. The
+/// final map of a restorable database names a slab for every page, so a
+/// missing page or a tombstone is refused.
+#[cfg(feature = "capture-db")]
+fn page_map_row(
+    map: &crate::capture_db::MaterializedPageMap,
+    idx: u32,
+) -> Result<
+    (
+        &crate::capture_db::PageMapRow,
+        &std::sync::Arc<crate::capture_db::SlabRef>,
+    ),
+    RestoreError,
+> {
+    let row = map.rows.get(&idx).ok_or_else(|| {
+        RestoreError::PageMap(crate::capture_db::PageMapError::Incomplete(format!(
+            "missing page {idx}"
+        )))
+    })?;
+    let slab = row.slab.as_ref().ok_or_else(|| {
+        RestoreError::PageMap(crate::capture_db::PageMapError::Incomplete(format!(
+            "tombstone at page {idx} in final map"
+        )))
+    })?;
+    Ok((row, slab))
+}
+
+/// One object a verification pass fetches and checks on its own.
+#[derive(Debug, Clone)]
+pub enum VerifyObject {
+    /// A chunk or legacy slab that item bytes are read from directly, with
+    /// every byte range the entry's items take from it.
+    Data {
+        item_path: String,
+        object: ObjRef,
+        object_type: ObjectType,
+        ranges: Vec<(u64, Option<u64>)>,
+    },
+    /// A page-db slab and the page-map rows whose pages it holds.
+    #[cfg(feature = "capture-db")]
+    PageSlab {
+        item_path: String,
+        slab: std::sync::Arc<crate::capture_db::SlabRef>,
+        page_bytes: u32,
+        rows: Vec<crate::capture_db::PageMapRow>,
+    },
+}
+
+impl VerifyObject {
+    pub fn object_id(&self) -> [u8; 16] {
+        match self {
+            Self::Data { object, .. } => object.object_id,
+            #[cfg(feature = "capture-db")]
+            Self::PageSlab { slab, .. } => slab.object_id,
+        }
+    }
+
+    pub fn item_path(&self) -> &str {
+        match self {
+            Self::Data { item_path, .. } => item_path,
+            #[cfg(feature = "capture-db")]
+            Self::PageSlab { item_path, .. } => item_path,
+        }
+    }
+}
+
+/// A problem found while verifying one manifest entry: the item, the object
+/// that could not be verified, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyFailure {
+    pub item_path: String,
+    pub object_id: [u8; 16],
+    pub problem: String,
+}
+
+/// What verifying one manifest entry takes, once the page maps it names have
+/// been fetched and checked.
+#[derive(Debug, Default)]
+pub struct EntryVerifyPlan {
+    /// Every distinct object the entry's bytes are read from, in manifest
+    /// order (page-db slabs in the order of the first page each holds).
+    pub objects: Vec<VerifyObject>,
+    /// Page-map objects (tips, predecessors and row chunks) fetched and
+    /// checked while planning. A page map is always read in full: its rows
+    /// are what name the slabs, so no slab can be checked without it.
+    pub map_objects_checked: u64,
+    /// Problems found while planning, such as a page map that did not
+    /// materialize.
+    pub failures: Vec<VerifyFailure>,
+}
+
+/// Plan the verification of one manifest entry by reading its data
+/// references the same way restore does. A page-db item's single whole
+/// reference is its page-map tip ([`page_map_tip`]); the map is fetched and
+/// materialized here, and each slab it names becomes one object to check
+/// against the page digests the map records for it. Every other reference is
+/// a chunk or slab slice, checked against its own digest and ranges.
+pub fn plan_entry_verification(entry: &Entry, source: &dyn ChunkSource) -> EntryVerifyPlan {
+    let mut plan = EntryVerifyPlan::default();
+    let mut data_positions: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+    for item in &entry.items {
+        #[cfg(feature = "capture-db")]
+        if let Some(tip) = page_map_tip(item) {
+            plan_page_db_item(&mut plan, &item.path, tip, source);
+            continue;
+        }
+        for data in &item.data {
+            let (object, object_type, offset, length) = data_ref_parts(data);
+            match data_positions.get(&object.object_id) {
+                Some(&position) => {
+                    if let VerifyObject::Data { ranges, .. } = &mut plan.objects[position] {
+                        ranges.push((offset, length));
+                    }
+                }
+                None => {
+                    data_positions.insert(object.object_id, plan.objects.len());
+                    plan.objects.push(VerifyObject::Data {
+                        item_path: item.path.clone(),
+                        object: object.clone(),
+                        object_type,
+                        ranges: vec![(offset, length)],
+                    });
+                }
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(feature = "capture-db")]
+fn plan_page_db_item(
+    plan: &mut EntryVerifyPlan,
+    item_path: &str,
+    tip: &ObjRef,
+    source: &dyn ChunkSource,
+) {
+    let map = match fetch_page_map(source, tip) {
+        Ok(map) => map,
+        Err(error) => {
+            plan.failures.push(VerifyFailure {
+                item_path: item_path.to_owned(),
+                object_id: tip.object_id,
+                problem: format!(
+                    "page map did not materialize: {}",
+                    describe_verify_error(&error)
+                ),
+            });
+            return;
+        }
+    };
+    plan.map_objects_checked += map.map_object_count;
+    let mut slab_positions: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+    for idx in 0..map.header.page_count {
+        let (row, slab) = match page_map_row(&map, idx) {
+            Ok(found) => found,
+            Err(error) => {
+                plan.failures.push(VerifyFailure {
+                    item_path: item_path.to_owned(),
+                    object_id: tip.object_id,
+                    problem: describe_verify_error(&error),
+                });
+                return;
+            }
+        };
+        match slab_positions.get(&slab.object_id) {
+            Some(&position) => {
+                if let VerifyObject::PageSlab { rows, .. } = &mut plan.objects[position] {
+                    rows.push(row.clone());
+                }
+            }
+            None => {
+                slab_positions.insert(slab.object_id, plan.objects.len());
+                plan.objects.push(VerifyObject::PageSlab {
+                    item_path: item_path.to_owned(),
+                    slab: std::sync::Arc::clone(slab),
+                    page_bytes: map.header.page_bytes,
+                    rows: vec![row.clone()],
+                });
+            }
+        }
+    }
+}
+
+/// Fetch one planned object and check it: its length and digest against its
+/// reference, then every byte range or page the entry takes from it.
+pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<(), String> {
+    match object {
+        VerifyObject::Data {
+            item_path,
+            object,
+            object_type,
+            ranges,
+        } => {
+            let bytes = fetch_verified_object(source, object, *object_type)
+                .map_err(|error| describe_verify_error(&error))?;
+            for (offset, length) in ranges {
+                data_piece_range(&bytes, *offset, *length, item_path)
+                    .map_err(|error| describe_verify_error(&error))?;
+            }
+            Ok(())
+        }
+        #[cfg(feature = "capture-db")]
+        VerifyObject::PageSlab {
+            slab,
+            page_bytes,
+            rows,
+            ..
+        } => {
+            let bytes =
+                fetch_page_slab(source, slab).map_err(|error| describe_verify_error(&error))?;
+            for row in rows {
+                crate::capture_db::verify_page_row(*page_bytes as usize, &bytes, row)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A verification failure in words an operator can act on.
+pub fn describe_verify_error(error: &RestoreError) -> String {
+    match error {
+        RestoreError::ObjectCorrupt(_) => {
+            "object could not be read or failed authenticated decryption".into()
+        }
+        RestoreError::KeyUnavailable(epoch) => format!("no key is held for key epoch {epoch}"),
+        RestoreError::ValidationFailed(detail) => detail.clone(),
+        RestoreError::Io(error) => error.to_string(),
+        #[cfg(feature = "capture-db")]
+        RestoreError::PageMap(error) => error.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Choose `count` of `len` positions spread evenly across the range: the
+/// midpoint of each of `count` equal strides. The choice is deterministic, so
+/// two runs over the same generation check the same objects, and it reaches
+/// the start, middle and end of an entry rather than only its first objects.
+pub fn spread_sample(len: usize, count: usize) -> Vec<usize> {
+    if count >= len {
+        return (0..len).collect();
+    }
+    (0..count)
+        .map(|index| ((2 * index as u128 + 1) * len as u128 / (2 * count as u128)) as usize)
+        .collect()
 }
 
 fn verify_page_db(path: &Path) -> Result<(), RestoreError> {

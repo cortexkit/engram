@@ -409,6 +409,41 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     );
 
     let staging = daemon.temp_dir.join("data/cortexkit/engram/staging");
+
+    // A cloud-source verify with local staging moved aside: every object,
+    // manifest included, comes through the real Worker, and the page-db entry
+    // is checked through its page map rather than read as a chunk.
+    let staging_aside = daemon.temp_dir.join("staging-moved-aside");
+    std::fs::rename(&staging, &staging_aside).expect("published staging exists");
+    let verified = rpc(
+        &mut consumer,
+        route,
+        21,
+        "backup.verify",
+        serde_json::json!({
+            "generation": recovered_rank,
+            "sample": 4,
+            "source": "cloud",
+            "workerUrl": worker_url,
+            "accountJwt": worker_client.account_jwt(),
+        }),
+    )
+    .await;
+    let verified = &verified["result"];
+    assert_eq!(verified["ok"], true, "{verified}");
+    assert_eq!(verified["source"], "cloud", "{verified}");
+    assert_eq!(verified["reads"]["local"], 0, "{verified}");
+    assert!(verified["reads"]["cloud"].as_u64().unwrap() > 0, "{verified}");
+    assert!(verified["mapObjectsChecked"].as_u64().unwrap() > 0, "{verified}");
+    let pages_entry = verified["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "configs/pages")
+        .expect("the page-db entry is verified");
+    assert_eq!(pages_entry["checked"], 4, "{verified}");
+    std::fs::rename(&staging_aside, &staging).unwrap();
+
     std::fs::remove_dir_all(&staging).expect("published staging exists");
 
     // A `device` selector that is not a device pseudonym is refused, even

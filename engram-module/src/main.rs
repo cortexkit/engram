@@ -210,17 +210,58 @@ struct StagingSource {
     missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
 }
 
+/// Read one sealed object from local staging: the generation's own staging
+/// directory first, then every sibling staging directory, because dedup lets a
+/// manifest reference an object first staged by an earlier publication.
+fn find_staged_wire(
+    staging_dir: &std::path::Path,
+    staging_root: &std::path::Path,
+    name: &str,
+) -> Option<Vec<u8>> {
+    if let Ok(wire) = std::fs::read(staging_dir.join(name)) {
+        return Some(wire);
+    }
+    if let Ok(siblings) = std::fs::read_dir(staging_root) {
+        for dir in siblings.flatten() {
+            if let Ok(wire) = std::fs::read(dir.path().join(name)) {
+                return Some(wire);
+            }
+        }
+    }
+    None
+}
+
+/// Open one sealed object under the context its reference and envelope type
+/// imply. The type is bound into the AEAD, so an object opened under the wrong
+/// type fails here exactly as a corrupted one does.
+fn open_object_wire(
+    keystore: &keystore::Keystore,
+    object: &engram_core::commit::ObjRef,
+    object_type: engram_core::envelope::ObjectType,
+    wire: &[u8],
+) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+    let bmk = keystore.bmk_for_epoch(object.key_epoch).ok_or(
+        engram_core::restore::RestoreError::KeyUnavailable(object.key_epoch),
+    )?;
+    let encoding = engram_core::envelope::Encoding::from_u8(object.encoding_id).ok_or(
+        engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
+    )?;
+    let ctx = engram_core::envelope::ObjectContext {
+        account_id: keystore.account_id,
+        keyset_id: keystore.keyset_id,
+        object_id: object.object_id,
+        object_type,
+        key_epoch: object.key_epoch,
+        encoding,
+    };
+    engram_core::envelope::open(&bmk, &ctx, wire)
+        .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(object.object_id))
+}
+
 impl StagingSource {
     fn find(&self, object_id: &[u8; 16], name: &str) -> Option<Vec<u8>> {
-        if let Ok(wire) = std::fs::read(self.staging_dir.join(name)) {
+        if let Some(wire) = find_staged_wire(&self.staging_dir, &self.staging_root, name) {
             return Some(wire);
-        }
-        if let Ok(siblings) = std::fs::read_dir(&self.staging_root) {
-            for dir in siblings.flatten() {
-                if let Ok(wire) = std::fs::read(dir.path().join(name)) {
-                    return Some(wire);
-                }
-            }
         }
         // Cloud fallback — the AEAD open below authenticates; a
         // malicious/corrupt response cannot slip past it (the object
@@ -366,22 +407,139 @@ impl engram_core::restore::ChunkSource for StagingSource {
         let wire = self.find(&object.object_id, &name).ok_or(
             engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
         )?;
-        let bmk = self.keystore.bmk_for_epoch(object.key_epoch).ok_or(
-            engram_core::restore::RestoreError::KeyUnavailable(object.key_epoch),
-        )?;
-        let encoding = engram_core::envelope::Encoding::from_u8(object.encoding_id).ok_or(
-            engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
-        )?;
-        let ctx = engram_core::envelope::ObjectContext {
-            account_id: self.keystore.account_id,
-            keyset_id: self.keystore.keyset_id,
-            object_id: object.object_id,
-            object_type,
-            key_epoch: object.key_epoch,
-            encoding,
+        open_object_wire(&self.keystore, object, object_type, &wire)
+    }
+}
+
+/// Reads one object's sealed bytes from the cloud. `CloudTarget` is the
+/// production reader; tests substitute an in-memory copy of the cloud so a
+/// cloud-only verification can run, and be corrupted, without a Worker.
+trait CloudObjectReader: Send + Sync {
+    /// `Ok(None)` when the cloud answered that the object does not exist.
+    fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String>;
+}
+
+impl CloudObjectReader for cloud::CloudTarget {
+    fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+        self.get_object(object_id)
+            .map_err(|error| format!("{error:?}"))
+    }
+}
+
+/// Where `backup.verify` reads objects from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyReadSource {
+    /// Local staging first, the cloud for anything staging no longer holds:
+    /// the order restore reads in. A pass says the generation is restorable
+    /// from this machine, not that the cloud copy is readable, because a
+    /// recent generation is served almost entirely from local disk.
+    Local,
+    /// Every object, the manifest included, from the cloud. Local staging is
+    /// never read, so a pass exercises the whole cloud read path.
+    Cloud,
+}
+
+impl VerifyReadSource {
+    fn parse(params: &serde_json::Value) -> Result<Self, (String, String)> {
+        match params.get("source") {
+            None | Some(serde_json::Value::Null) => Ok(Self::Local),
+            Some(value) => match value.as_str() {
+                Some("local") => Ok(Self::Local),
+                Some("cloud") => Ok(Self::Cloud),
+                _ => Err((
+                    "invalid_params".into(),
+                    "source must be \"local\" (the default) or \"cloud\"".into(),
+                )),
+            },
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
+/// The object source `backup.verify` checks a generation through. Unlike
+/// `StagingSource` it reports why an object could not be read, and it counts
+/// where each object came from, so the report can say how much of a pass the
+/// cloud actually served.
+struct VerifySource {
+    read_source: VerifyReadSource,
+    staging_dir: std::path::PathBuf,
+    staging_root: std::path::PathBuf,
+    cloud: Option<Arc<dyn CloudObjectReader>>,
+    keystore: Arc<keystore::Keystore>,
+    local_reads: std::sync::atomic::AtomicU64,
+    cloud_reads: std::sync::atomic::AtomicU64,
+}
+
+impl VerifySource {
+    fn read_wire(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, String> {
+        if self.read_source == VerifyReadSource::Local {
+            if let Some(wire) =
+                find_staged_wire(&self.staging_dir, &self.staging_root, &hex16(object_id))
+            {
+                self.local_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(wire);
+            }
+        }
+        let Some(cloud) = self.cloud.as_ref() else {
+            return Err(match self.read_source {
+                VerifyReadSource::Local => {
+                    "object is not staged locally and no cloud target is configured".into()
+                }
+                VerifyReadSource::Cloud => "no cloud target is configured".into(),
+            });
         };
-        engram_core::envelope::open(&bmk, &ctx, &wire)
-            .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(object.object_id))
+        match cloud.read_object(object_id) {
+            Ok(Some(wire)) => {
+                self.cloud_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(wire)
+            }
+            Ok(None) => Err(match self.read_source {
+                VerifyReadSource::Local => {
+                    "object is neither staged locally nor in the cloud".into()
+                }
+                VerifyReadSource::Cloud => "object is absent from the cloud".into(),
+            }),
+            Err(error) => Err(format!("cloud read failed: {error}")),
+        }
+    }
+
+    fn reads_json(&self) -> serde_json::Value {
+        json!({
+            "local": self.local_reads.load(std::sync::atomic::Ordering::Relaxed),
+            "cloud": self.cloud_reads.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+}
+
+impl engram_core::restore::ChunkSource for VerifySource {
+    fn fetch(
+        &self,
+        object: &engram_core::commit::ObjRef,
+        object_type: engram_core::envelope::ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        let wire = self.read_wire(&object.object_id).map_err(|problem| {
+            engram_core::restore::RestoreError::ValidationFailed(format!(
+                "object {}: {problem}",
+                hex16(&object.object_id)
+            ))
+        })?;
+        open_object_wire(&self.keystore, object, object_type, &wire).map_err(|error| match error {
+            engram_core::restore::RestoreError::ObjectCorrupt(object_id) => {
+                engram_core::restore::RestoreError::ValidationFailed(format!(
+                    "object {}: failed authenticated decryption as a {object_type:?} object",
+                    hex16(&object_id)
+                ))
+            }
+            other => other,
+        })
     }
 }
 const HELLO_CORR: u64 = 1;
@@ -469,6 +627,8 @@ enum RunKind {
     GarbageCollection,
     Rescue,
     WalRecovery,
+    /// The scheduler's periodic cloud-source restorability check.
+    Verify,
 }
 
 impl RunKind {
@@ -480,6 +640,7 @@ impl RunKind {
             Self::GarbageCollection => 4,
             Self::Rescue => 5,
             Self::WalRecovery => 6,
+            Self::Verify => 7,
         }
     }
 
@@ -496,6 +657,7 @@ impl RunKind {
             4 => "garbage-collection",
             5 => "rescue",
             6 => "wal-recovery",
+            7 => "verify",
             _ => "unknown",
         }
     }
@@ -758,6 +920,10 @@ struct HealthSnapshot {
     /// it happens, which is precisely when the pre-run counters are frozen
     /// and the operator asking "is a restart safe" has no other answer.
     publish: PublishHealth,
+    /// The newest scheduled cloud restorability check, of any outcome.
+    last_verify: Option<engram_store::ScheduledVerifyRow>,
+    /// The newest scheduled check that actually ran (not skipped).
+    last_verify_run: Option<engram_store::ScheduledVerifyRow>,
 }
 
 /// The scheduler stops starting new captures once three staged generations
@@ -773,6 +939,120 @@ const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 /// an environment change or a successful staged publication admits recovery
 /// without a timer that would replay a permanent fault forever.
 const CAPTURE_FAILURE_CEILING: u64 = 3;
+
+/// How often the scheduler checks that the newest published generation can be
+/// read back from the cloud: daily, the cadence of a full capture.
+const SCHEDULED_VERIFY_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// How long a skipped scheduled check waits before the next attempt, so a
+/// machine that is offline records one skip an hour rather than one per
+/// five-minute scheduler tick.
+const SCHEDULED_VERIFY_RETRY_SECS: u64 = 60 * 60;
+
+/// Data objects the scheduled check reads per manifest entry, evenly spaced
+/// across the entry. For a fleet of about thirty entries that is about 240
+/// objects a day. Data objects are content-defined chunks (about 1 MiB typical,
+/// 4 MiB at most) and slabs (at most 4 MiB), so the expected egress is roughly
+/// 240 MiB a day and at most about 1 GiB, plus each page-db entry's page map,
+/// which is always read in full because it is what names the slabs.
+const SCHEDULED_VERIFY_SAMPLE_PER_ENTRY: u64 = 8;
+
+/// Failures kept with a recorded scheduled check. The count is kept in full;
+/// the first few name the entries and objects to look at.
+const SCHEDULED_VERIFY_FAILURES_KEPT: usize = 5;
+
+/// A recorded scheduled check as `backup.status` and the health metrics show it.
+fn scheduled_verify_json(row: &engram_store::ScheduledVerifyRow) -> serde_json::Value {
+    json!({
+        "attemptedUnix": row.attempted_at,
+        "outcome": row.outcome.as_str(),
+        "generation": row.generation,
+        "source": row.source,
+        "scope": row.scope,
+        "objectsChecked": row.objects_checked,
+        "failureCount": row.failure_count,
+        "failures": row
+            .failures_json
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok()),
+        "skipReason": row.skip_reason,
+    })
+}
+
+/// `lastVerify`: the newest scheduled check. When that attempt was skipped,
+/// the newest check that actually ran rides along as `lastRun`, so a skip
+/// never hides an earlier failure.
+fn last_verify_json(
+    last_attempt: Option<&engram_store::ScheduledVerifyRow>,
+    last_run: Option<&engram_store::ScheduledVerifyRow>,
+) -> serde_json::Value {
+    let Some(last_attempt) = last_attempt else {
+        return serde_json::Value::Null;
+    };
+    let mut rendered = scheduled_verify_json(last_attempt);
+    if last_attempt.outcome == engram_store::ScheduledVerifyOutcome::Skipped {
+        rendered["lastRun"] = last_run.map_or(serde_json::Value::Null, scheduled_verify_json);
+    }
+    rendered
+}
+
+/// The health line's `verify=` segment and whether the scheduled check makes
+/// the module degraded. A passing check adds nothing to the line. The segment
+/// has its own keys (`verify=`, `verifyGen=`, `verifyFailures=`) and never
+/// shares one with the publish segments, because a duplicated key parses
+/// differently per reader.
+fn scheduled_verify_health(
+    last_attempt: Option<&engram_store::ScheduledVerifyRow>,
+    last_run: Option<&engram_store::ScheduledVerifyRow>,
+) -> (String, bool) {
+    use engram_store::ScheduledVerifyOutcome as Outcome;
+    let generation = |row: &engram_store::ScheduledVerifyRow| {
+        row.generation
+            .map_or_else(|| "?".to_string(), |generation| generation.to_string())
+    };
+    // Only a check that ran can say the backup is unreadable. A skip is
+    // reported, but an offline laptop is not a degraded backup.
+    let degraded = last_run.is_some_and(|row| {
+        matches!(
+            row.outcome,
+            Outcome::Failed | Outcome::Inconclusive | Outcome::Unknown
+        )
+    });
+    let Some(last_attempt) = last_attempt else {
+        return (String::new(), degraded);
+    };
+    let detail = match last_attempt.outcome {
+        Outcome::Ok => String::new(),
+        Outcome::Failed => format!(
+            " verify=FAILED verifyGen={} verifyFailures={}",
+            generation(last_attempt),
+            last_attempt.failure_count
+        ),
+        Outcome::Inconclusive => {
+            format!(
+                " verify=INCONCLUSIVE verifyGen={}",
+                generation(last_attempt)
+            )
+        }
+        Outcome::Unknown => format!(" verify=UNKNOWN verifyGen={}", generation(last_attempt)),
+        Outcome::Skipped => format!(
+            " verify=SKIPPED ({}; last run: {})",
+            last_attempt
+                .skip_reason
+                .as_deref()
+                .unwrap_or("no reason recorded"),
+            last_run.map_or_else(
+                || "never".to_string(),
+                |row| format!(
+                    "{} gen {}",
+                    row.outcome.as_str().to_ascii_uppercase(),
+                    generation(row)
+                )
+            )
+        ),
+    };
+    (detail, degraded)
+}
 
 /// Compact age rendering for the health line — "5d", "7h", "12m": one
 /// unit, no decimals, because the line is scanned at a glance in a fleet
@@ -1354,6 +1634,10 @@ struct EngramState {
     /// return the same bytes, so no assertion on the VALUE can tell them apart.
     #[cfg(test)]
     capture_environment_derivations: std::sync::atomic::AtomicUsize,
+    /// Stands in for the cloud in `backup.verify`, so a cloud-source check can
+    /// run against (and be corrupted in) a copy of the objects without a Worker.
+    #[cfg(test)]
+    verify_cloud_override: std::sync::Mutex<Option<Arc<dyn CloudObjectReader>>>,
     health_cache: std::sync::RwLock<HealthSnapshot>,
     /// Authoritative scheduler evaluation of the capture-failure gate. This is
     /// separate from HealthSnapshot so a just-computed verdict is visible before
@@ -1388,6 +1672,7 @@ impl Default for EngramState {
             active_run: std::sync::atomic::AtomicU8::new(0),
             run_acquisitions: std::sync::Mutex::new(Vec::new()),
             capture_environment_derivations: std::sync::atomic::AtomicUsize::new(0),
+            verify_cloud_override: Default::default(),
             health_cache: std::sync::RwLock::new(HealthSnapshot::default()),
             capture_failure_gate: std::sync::RwLock::new(
                 CaptureFailureGateEvaluation::NotEvaluated,
@@ -2371,11 +2656,14 @@ impl EngramState {
             ));
         }
         let gate_unknown = capture_failure_halted.is_none();
-        let status = if halt_reasons.is_empty() && !gate_unknown && !publish_loud {
-            HealthStatus::Ok
-        } else {
-            HealthStatus::Degraded
-        };
+        let (verify_detail, verify_degraded) =
+            scheduled_verify_health(snap.last_verify.as_ref(), snap.last_verify_run.as_ref());
+        let status =
+            if halt_reasons.is_empty() && !gate_unknown && !publish_loud && !verify_degraded {
+                HealthStatus::Ok
+            } else {
+                HealthStatus::Degraded
+            };
         let halt_detail = if halt_reasons.is_empty() {
             String::new()
         } else {
@@ -2406,7 +2694,7 @@ impl EngramState {
         // captures reads publish-first instead of burying the consequential
         // fact behind its backpressure symptom.
         let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{halt_detail}{gate_detail}{tick_detail}",
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}",
             if snap.enrolled { "yes" } else { "no" },
             snap.staged,
             last_published,
@@ -2462,6 +2750,12 @@ impl EngramState {
                 0 => serde_json::Value::Null,
                 code => json!(RunKind::name_for_metric_code(code)),
             },
+            // The scheduled cloud restorability check, mirroring the verify=
+            // segment of the detail line. Null until the first attempt.
+            "lastVerify": last_verify_json(
+                snap.last_verify.as_ref(),
+                snap.last_verify_run.as_ref(),
+            ),
         });
         if let Some((method, age_ms)) = oldest_op {
             metrics["oldestOpMethod"] = json!(method);
@@ -2681,6 +2975,29 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
+        // A failed read keeps the previous values for the reason the publish
+        // field does: an absent verdict would read as "never checked".
+        let (last_verify, last_verify_run) = match self.store.as_ref() {
+            None => (None, None),
+            Some(store) => match (
+                store.last_scheduled_verify(),
+                store.last_run_scheduled_verify(),
+            ) {
+                (Ok(last), Ok(run)) => (last, run),
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("engram: health refresh kept prior scheduled verify: {error}");
+                    self.health_cache
+                        .read()
+                        .map(|previous| {
+                            (
+                                previous.last_verify.clone(),
+                                previous.last_verify_run.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            },
+        };
         let snapshot = HealthSnapshot {
             enrolled,
             staged: stats.staged,
@@ -2696,6 +3013,8 @@ impl EngramState {
             capture_failure_count,
             computed_at: Some(std::time::Instant::now()),
             publish,
+            last_verify,
+            last_verify_run,
         };
         if let Ok(mut guard) = self.health_cache.write() {
             *guard = snapshot;
@@ -3341,6 +3660,17 @@ impl EngramState {
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
             "captureAttempt": capture_attempt,
+            // The scheduler's daily sampled cloud-source backup.verify. Null
+            // until the first attempt; a read failure reports the error.
+            "lastVerify": match self.store.as_ref().map(|store| {
+                store
+                    .last_scheduled_verify()
+                    .and_then(|last| Ok((last, store.last_run_scheduled_verify()?)))
+            }) {
+                None => serde_json::Value::Null,
+                Some(Ok((last, run))) => last_verify_json(last.as_ref(), run.as_ref()),
+                Some(Err(error)) => json!({ "error": error.to_string() }),
+            },
             "unprotectedModules": unprotected_modules,
             "invalidDescriptors": invalid_descriptor_count,
             "skippedDescriptorCopies": skipped_descriptor_copies,
@@ -8287,13 +8617,26 @@ where
 }
 
 impl EngramState {
-    /// `backup.verify` — §15 restorability check: for the chosen
-    /// generation (latest by default), fetch + AEAD-open + digest-check
-    /// EVERY object the manifest references, without writing anything
-    /// to any target. `sample` limits per-entry chunk verification for
-    /// cheap scheduled runs; the report is labeled with exactly what
-    /// was and wasn't checked (§15's scope-label rule — a sampled
-    /// verify never claims full coverage).
+    /// `backup.verify` — §15 restorability check: for the chosen generation
+    /// (latest by default), fetch, open and check the objects its manifest
+    /// references, without writing anything to any target.
+    ///
+    /// Each entry is read the way restore reads it
+    /// (`engram_core::restore::plan_entry_verification`): a page-db item's
+    /// page map is fetched and materialized in full, and each slab the map
+    /// names is checked against the page digests the map records for it; every
+    /// other reference is checked against its own digest and byte ranges.
+    ///
+    /// `sample: N` checks N objects per ENTRY, evenly spaced across the entry
+    /// (`engram_core::restore::spread_sample`). Page maps are still read in
+    /// full, because they are what name the slabs. Without `sample` every
+    /// object is checked. The scope label states exactly what was and was not
+    /// checked (§15: a sampled verify never claims full coverage).
+    ///
+    /// `source: "cloud"` reads every object, the manifest included, from the
+    /// cloud and never from local staging; the default `"local"` reads staging
+    /// first, as restore does. The result reports the source and how many
+    /// objects each place served.
     fn backup_verify(
         &self,
         params: &serde_json::Value,
@@ -8309,20 +8652,22 @@ impl EngramState {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
         let seq = params["generation"].as_u64();
-        let sample_per_entry = params["sample"].as_u64(); // None = full
+        let sample_per_entry = match params.get("sample") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or((
+                "invalid_params".to_string(),
+                "sample must be a non-negative integer (objects per entry)".to_string(),
+            ))?),
+        };
+        let read_source = VerifyReadSource::parse(params)?;
         refuse_other_device_generation(params, &ks.device_pseudonym, VERIFY_OP, seq)?;
 
         let generation = store
             .generation(seq)
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
             .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
-        let pub_hex: String = generation
-            .pub_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
-        let cloud = cloud_worker_target(params, &ks).or_else(|| cloud_target(params));
+        let staging_root = kf.data_dir().join("staging");
+        let (cloud, cloud_reader) = self.verify_cloud(params, &ks, read_source)?;
         let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
 
         // Match the generation's recorded epoch to its BMK so verification
@@ -8332,33 +8677,29 @@ impl EngramState {
             "keystore_corrupt".to_string(),
             "generation BMK is unavailable".to_string(),
         ))?;
-        let source = StagingSource {
-            staging_dir: staging_dir.clone(),
-            staging_root: kf.data_dir().join("staging"),
-            cloud: cloud.clone(),
-            restore_pin: None,
+        let source = VerifySource {
+            read_source,
+            staging_dir: staging_root.join(hex16(&generation.pub_id)),
+            staging_root,
+            cloud: cloud_reader,
             keystore: Arc::clone(&ks),
-            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeSet::new(),
-            )),
+            local_reads: Default::default(),
+            cloud_reads: Default::default(),
         };
 
         // Manifest: fetch, open, verify signature + body + identity.
-        let manifest_name: String = generation
-            .manifest_object_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
-            Ok(w) => w,
-            Err(_) => cloud
-                .as_ref()
-                .and_then(|c| c.get_object(&generation.manifest_object_id).ok().flatten())
-                .ok_or((
-                    "objects_unavailable".to_string(),
-                    "manifest neither staged locally nor retrievable from the cloud".to_string(),
-                ))?,
-        };
+        let manifest_wire =
+            source
+                .read_wire(&generation.manifest_object_id)
+                .map_err(|problem| {
+                    (
+                        "objects_unavailable".to_string(),
+                        format!(
+                            "manifest {} could not be read: {problem}",
+                            hex16(&generation.manifest_object_id)
+                        ),
+                    )
+                })?;
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -8389,54 +8730,60 @@ impl EngramState {
         )?
         .entries;
 
-        // Chunks: fetch + open + digest-check (ChunkSource::fetch does
-        // the AEAD; digest equality proves content identity, §6.0).
-        use engram_core::restore::ChunkSource;
         let mut referenced = 0u64;
         let mut checked = 0u64;
         let mut skipped = 0u64;
+        let mut map_objects = 0u64;
         let mut failures: Vec<serde_json::Value> = Vec::new();
+        let mut entry_reports = Vec::with_capacity(entries.len());
+        let failure = |entry: &str, path: &str, object_id: &[u8; 16], problem: String| {
+            json!({
+                "entry": entry,
+                "path": path,
+                "object": hex16(object_id),
+                "problem": problem,
+            })
+        };
         for entry in &entries {
-            for item in &entry.items {
-                let mut per_item = 0u64;
-                for data in &item.data {
-                    let (obj, object_type) = match data {
-                        engram_core::commit::DataRef::Whole { obj } => {
-                            (obj, engram_core::envelope::ObjectType::Chunk)
-                        }
-                        engram_core::commit::DataRef::Slice { slab, .. } => {
-                            (slab, engram_core::envelope::ObjectType::Slab)
-                        }
-                    };
-                    referenced += 1;
-                    if let Some(limit) = sample_per_entry {
-                        if per_item >= limit {
-                            skipped += 1;
-                            continue;
-                        }
-                    }
-                    per_item += 1;
-                    match source.fetch(obj, object_type) {
-                        Ok(plain) => {
-                            if *blake3::hash(&plain).as_bytes() != obj.digest {
-                                failures.push(json!({
-                                    "entry": entry.entry_id,
-                                    "path": item.path,
-                                    "object": obj.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                                    "problem": "digest mismatch",
-                                }));
-                            }
-                            checked += 1;
-                        }
-                        Err(_) => failures.push(json!({
-                            "entry": entry.entry_id,
-                            "path": item.path,
-                            "object": obj.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                            "problem": "unfetchable or failed AEAD",
-                        })),
-                    }
+            let plan = engram_core::restore::plan_entry_verification(entry, &source);
+            map_objects += plan.map_objects_checked;
+            for planned in plan.failures {
+                failures.push(failure(
+                    &entry.entry_id,
+                    &planned.item_path,
+                    &planned.object_id,
+                    planned.problem,
+                ));
+            }
+            let chosen: Vec<usize> = match sample_per_entry {
+                None => (0..plan.objects.len()).collect(),
+                Some(count) => engram_core::restore::spread_sample(
+                    plan.objects.len(),
+                    usize::try_from(count).unwrap_or(usize::MAX),
+                ),
+            };
+            referenced += plan.objects.len() as u64;
+            skipped += (plan.objects.len() - chosen.len()) as u64;
+            let mut entry_checked = 0u64;
+            for index in chosen {
+                let object = &plan.objects[index];
+                match engram_core::restore::verify_object(&source, object) {
+                    Ok(()) => entry_checked += 1,
+                    Err(problem) => failures.push(failure(
+                        &entry.entry_id,
+                        object.item_path(),
+                        &object.object_id(),
+                        problem,
+                    )),
                 }
             }
+            checked += entry_checked;
+            entry_reports.push(json!({
+                "entry": entry.entry_id,
+                "objects": plan.objects.len(),
+                "checked": entry_checked,
+                "mapObjectsChecked": plan.map_objects_checked,
+            }));
         }
 
         // A generation with no data references is fully verified, but one with
@@ -8444,24 +8791,233 @@ impl EngramState {
         // failure list would turn a verify that skipped every reference into a false success.
         let has_verification_coverage = referenced == 0 || checked > 0;
         let ok = failures.is_empty() && has_verification_coverage;
-        let scope = if referenced == 0 {
+        let scope = if referenced == 0 && failures.is_empty() {
             "EMPTY: generation contains no data references".to_string()
         } else if checked == 0 && failures.is_empty() {
-            format!("INCONCLUSIVE: {referenced} data references existed, but none were checked")
-        } else if sample_per_entry.is_some() {
-            format!("SAMPLED: {checked} checked, {skipped} skipped — not a full-coverage claim")
+            format!("INCONCLUSIVE: {referenced} data objects existed, but none were checked")
+        } else if let Some(count) = sample_per_entry {
+            format!(
+                "SAMPLED: up to {count} objects per entry, evenly spaced, across {} entries; \
+                 {checked} checked, {skipped} skipped, {map_objects} page-map objects read in \
+                 full — not a full-coverage claim",
+                entries.len()
+            )
         } else {
-            format!("FULL: every referenced object verified ({checked})")
+            format!(
+                "FULL: every referenced object checked ({checked}, plus {map_objects} \
+                 page-map objects)"
+            )
         };
         Ok(json!({
             "generation": generation.device_seq,
             "ok": ok,
+            "source": read_source.as_str(),
+            // How many objects each place served. With source "local" a large
+            // local count means the pass said little about the cloud copy.
+            "reads": source.reads_json(),
             "manifestVerified": true,
+            "samplePerEntry": sample_per_entry,
+            "sampleMethod": sample_per_entry.map(|_| "evenly spaced across each entry"),
+            "objectsReferenced": referenced,
+            // Data objects (chunks and slabs); the names predate page-db.
             "chunksChecked": checked,
             "chunksSkipped": skipped,
+            "mapObjectsChecked": map_objects,
+            "entries": entry_reports,
             "scope": scope,
             "failures": failures,
         }))
+    }
+
+    /// The cloud a verification reads from: the target (for the control chain)
+    /// and the object reader. A cloud-source verify refuses to start without
+    /// one, because reading staging instead would answer a different question.
+    #[allow(clippy::type_complexity)]
+    fn verify_cloud(
+        &self,
+        params: &serde_json::Value,
+        ks: &keystore::Keystore,
+        read_source: VerifyReadSource,
+    ) -> Result<
+        (
+            Option<cloud::CloudTarget>,
+            Option<Arc<dyn CloudObjectReader>>,
+        ),
+        (String, String),
+    > {
+        #[cfg(test)]
+        if let Some(reader) = self
+            .verify_cloud_override
+            .lock()
+            .ok()
+            .and_then(|reader| reader.clone())
+        {
+            return Ok((None, Some(reader)));
+        }
+        let target = match read_source {
+            VerifyReadSource::Local => {
+                cloud_worker_target(params, ks).or_else(|| cloud_target(params))
+            }
+            VerifyReadSource::Cloud => match cloud_worker_target_or_reason(params, ks) {
+                Ok(target) => Some(target),
+                Err(WorkerTargetUnavailable::NotConfigured) => {
+                    return Err((
+                        "cloud_unavailable".into(),
+                        "source \"cloud\" needs a configured cloud target".into(),
+                    ))
+                }
+                Err(WorkerTargetUnavailable::MintFailed(error)) => {
+                    return Err((
+                        "cloud_unreachable".into(),
+                        format!("source \"cloud\": the worker token mint failed: {error}"),
+                    ))
+                }
+            },
+        };
+        let reader = target
+            .clone()
+            .map(|target| Arc::new(target) as Arc<dyn CloudObjectReader>);
+        Ok((target, reader))
+    }
+
+    /// Run the scheduled cloud restorability check when it is due, record the
+    /// outcome, and return it. `None` means nothing was due: no generation has
+    /// been published yet, the last check that ran is younger than
+    /// `SCHEDULED_VERIFY_INTERVAL_SECS`, or the last attempt was skipped less
+    /// than `SCHEDULED_VERIFY_RETRY_SECS` ago.
+    ///
+    /// The check is a sampled `backup.verify` of the newest published
+    /// generation with `source: "cloud"`, the one routine exercise of the whole
+    /// cloud read path (worker token mint, edge, object store, decryption).
+    /// Nobody waits on its reply, so its outcome is persisted and reported on
+    /// `backup.status` and the health line instead.
+    fn scheduled_verify_tick(
+        &self,
+        scheduler_params: &serde_json::Value,
+        now_unix: u64,
+        network_allowed: bool,
+    ) -> Option<engram_store::ScheduledVerifyRow> {
+        let store = self.store.as_ref()?;
+        let generation = match store.generation_stats() {
+            Ok(stats) => stats.last_published?,
+            Err(error) => {
+                eprintln!("engram scheduler: scheduled verify not evaluated: {error}");
+                return None;
+            }
+        };
+        let (last_run, last_attempt) = match (
+            store.last_run_scheduled_verify(),
+            store.last_scheduled_verify(),
+        ) {
+            (Ok(last_run), Ok(last_attempt)) => (last_run, last_attempt),
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!("engram scheduler: scheduled verify not evaluated: {error}");
+                return None;
+            }
+        };
+        let age =
+            |row: &engram_store::ScheduledVerifyRow| now_unix.saturating_sub(row.attempted_at);
+        if last_run
+            .as_ref()
+            .is_some_and(|row| age(row) < SCHEDULED_VERIFY_INTERVAL_SECS)
+        {
+            return None;
+        }
+        if last_attempt.as_ref().is_some_and(|row| {
+            row.outcome == engram_store::ScheduledVerifyOutcome::Skipped
+                && age(row) < SCHEDULED_VERIFY_RETRY_SECS
+        }) {
+            return None;
+        }
+        let row =
+            self.run_scheduled_verify(scheduler_params, generation, now_unix, network_allowed);
+        if let Err(error) = store.record_scheduled_verify(&row) {
+            eprintln!("engram scheduler: scheduled verify outcome not recorded: {error}");
+        }
+        self.refresh_health_cache();
+        Some(row)
+    }
+
+    fn run_scheduled_verify(
+        &self,
+        scheduler_params: &serde_json::Value,
+        generation: u64,
+        now_unix: u64,
+        network_allowed: bool,
+    ) -> engram_store::ScheduledVerifyRow {
+        let row =
+            |outcome: engram_store::ScheduledVerifyOutcome| engram_store::ScheduledVerifyRow {
+                attempted_at: now_unix,
+                outcome,
+                generation: Some(generation),
+                source: Some(VerifyReadSource::Cloud.as_str().to_string()),
+                scope: None,
+                objects_checked: None,
+                failure_count: 0,
+                failures_json: None,
+                skip_reason: None,
+            };
+        // A check that cannot run is recorded as skipped with its reason. It
+        // is never recorded as a pass, and the next attempt comes after the
+        // retry delay rather than a full interval.
+        let skipped = |reason: String| engram_store::ScheduledVerifyRow {
+            skip_reason: Some(reason),
+            ..row(engram_store::ScheduledVerifyOutcome::Skipped)
+        };
+        if !network_allowed {
+            return skipped(
+                "the network is metered and metered transfers are not opted in".to_string(),
+            );
+        }
+        let guard = match RunGuard::acquire(self, RunKind::Verify) {
+            Ok(guard) => guard,
+            Err((code, message)) => return skipped(format!("{code}: {message}")),
+        };
+        let mut params = if scheduler_params.is_object() {
+            scheduler_params.clone()
+        } else {
+            json!({})
+        };
+        params["generation"] = json!(generation);
+        params["sample"] = json!(SCHEDULED_VERIFY_SAMPLE_PER_ENTRY);
+        params["source"] = json!(VerifyReadSource::Cloud.as_str());
+        let result = self.backup_verify(&params);
+        drop(guard);
+        match result {
+            // No cloud to read from, or it could not be reached: the check
+            // did not happen, which says nothing about the backup.
+            Err((code, message))
+                if matches!(
+                    code.as_str(),
+                    "cloud_unavailable" | "cloud_unreachable" | "not_enrolled" | "no_storage"
+                ) =>
+            {
+                skipped(format!("{code}: {message}"))
+            }
+            Err((code, message)) => engram_store::ScheduledVerifyRow {
+                scope: Some(format!("ERROR: {code}: {message}")),
+                ..row(engram_store::ScheduledVerifyOutcome::Inconclusive)
+            },
+            Ok(report) => {
+                let failures = report["failures"].as_array().cloned().unwrap_or_default();
+                let outcome = if report["ok"] == json!(true) {
+                    engram_store::ScheduledVerifyOutcome::Ok
+                } else if failures.is_empty() {
+                    engram_store::ScheduledVerifyOutcome::Inconclusive
+                } else {
+                    engram_store::ScheduledVerifyOutcome::Failed
+                };
+                let kept = &failures[..failures.len().min(SCHEDULED_VERIFY_FAILURES_KEPT)];
+                engram_store::ScheduledVerifyRow {
+                    scope: report["scope"].as_str().map(str::to_string),
+                    objects_checked: report["chunksChecked"].as_u64(),
+                    failure_count: failures.len() as u64,
+                    failures_json: (!kept.is_empty())
+                        .then(|| serde_json::to_vec(kept).expect("JSON values serialize")),
+                    ..row(outcome)
+                }
+            }
+        }
     }
 
     /// `engram.recover` — total-loss recovery (§2.6). The bootstrap device
@@ -11468,6 +12024,8 @@ where
         run_acquisitions: Default::default(),
         #[cfg(test)]
         capture_environment_derivations: Default::default(),
+        #[cfg(test)]
+        verify_cloud_override: Default::default(),
         health_cache: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
@@ -12120,9 +12678,41 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
                 "engram scheduler: {staged_backlog} staged generations await publish; \
                  skipping capture until the backlog drains"
             );
-            continue;
+        } else {
+            capture_scheduler_tick_with_evaluation(Arc::clone(&state), &inputs, prepared_capture)
+                .await;
         }
-        capture_scheduler_tick_with_evaluation(Arc::clone(&state), &inputs, prepared_capture).await;
+        // Last in the tick, so publish and capture always go first: the check
+        // holds the run guard while it reads, and a capture due on this tick
+        // has already run.
+        let network_allowed = matches!(
+            engram_core::scheduler::upload_gate(&inputs),
+            engram_core::scheduler::UploadGate::Upload
+        );
+        let verify_state = Arc::clone(&state);
+        let verify_params = scheduler_params.clone();
+        // Cloud reads use a blocking HTTP client, which must be created and
+        // dropped on the blocking pool.
+        let _ = tokio::task::spawn_blocking(move || {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            if let Some(row) =
+                verify_state.scheduled_verify_tick(&verify_params, now_unix, network_allowed)
+            {
+                eprintln!(
+                    "engram scheduler: scheduled cloud verify of generation {:?}: {} ({})",
+                    row.generation,
+                    row.outcome.as_str(),
+                    row.skip_reason
+                        .as_deref()
+                        .or(row.scope.as_deref())
+                        .unwrap_or("")
+                );
+            }
+        })
+        .await;
     }
 }
 
@@ -19471,6 +20061,506 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// Stands in for the cloud: serves sealed objects from a directory and
+    /// counts every read, so a test can prove how many objects a verify fetched
+    /// and can corrupt the cloud copy without touching local staging.
+    struct DirectoryCloud {
+        dir: std::path::PathBuf,
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl CloudObjectReader for DirectoryCloud {
+        fn read_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match std::fs::read(self.dir.join(hex16(object_id))) {
+                Ok(wire) => Ok(Some(wire)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    }
+
+    impl DirectoryCloud {
+        fn reads(&self) -> u64 {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Deterministic, incompressible bytes, so each file is its own chunks and
+    /// no two files deduplicate.
+    fn noise(seed: u8, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        blake3::Hasher::new()
+            .update(&[seed])
+            .finalize_xof()
+            .fill(&mut out);
+        out
+    }
+
+    const MIXED_TREE_FILES: usize = 6;
+
+    /// One published generation holding a page-db entry, a whole-db entry and
+    /// a filetree entry of several chunk-sized files, plus a copy of its
+    /// objects installed as this state's cloud.
+    struct MixedGeneration {
+        data_home: std::path::PathBuf,
+        state: EngramState,
+        row: engram_store::GenerationRow,
+        cloud: Arc<DirectoryCloud>,
+        _page_source: rusqlite::Connection,
+    }
+
+    impl MixedGeneration {
+        fn new() -> Self {
+            let (data_home, state) = fleet_backup_test_fixture();
+            let source = data_home.join("mixed-source");
+            std::fs::create_dir_all(source.join("tree")).unwrap();
+            // Each file is larger than the minimum chunk, so it is stored as
+            // its own chunk object rather than packed into a shared slab.
+            for index in 0..MIXED_TREE_FILES {
+                std::fs::write(
+                    source.join(format!("tree/file-{index}.bin")),
+                    noise(index as u8, 300 * 1024),
+                )
+                .unwrap();
+            }
+            let whole = rusqlite::Connection::open(source.join("whole.db")).unwrap();
+            whole
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);
+                     INSERT INTO t (v) VALUES (zeroblob(2000)), (zeroblob(3000));",
+                )
+                .unwrap();
+            drop(whole);
+            let pages = rusqlite::Connection::open(source.join("pages.db")).unwrap();
+            pages
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+                )
+                .unwrap();
+            let transaction = pages.unchecked_transaction().unwrap();
+            for id in 0..1_000u32 {
+                transaction
+                    .execute("INSERT INTO t (v) VALUES (?1)", [vec![id as u8; 512]])
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            pages
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            let descriptor = data_home.join("mixed-catalog.json");
+            std::fs::write(
+                &descriptor,
+                r#"{"schema_version":1,"module_id":"mixed","entries":[
+                    {"entry_id":"mixed/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"},
+                    {"entry_id":"mixed/whole","class":"portable","mechanism":"whole-db","path":"whole.db","writer_interaction":"backup-api-live"},
+                    {"entry_id":"mixed/tree","class":"portable","mechanism":"filetree","path":"tree"}
+                ]}"#,
+            )
+            .unwrap();
+            let (_, row) = capture_and_mark_published(
+                &state,
+                &json!({
+                    "descriptorPath": descriptor,
+                    "sourceRoot": source,
+                    "captureOnly": true,
+                }),
+            );
+            // The cloud copy is taken from staging after the capture, which is
+            // exactly what a publish uploads.
+            let cloud_dir = data_home.join("cloud-objects");
+            std::fs::create_dir_all(&cloud_dir).unwrap();
+            for object in std::fs::read_dir(staging_dir_of(&state, &row)).unwrap() {
+                let object = object.unwrap();
+                if object.file_type().unwrap().is_file() {
+                    std::fs::copy(object.path(), cloud_dir.join(object.file_name())).unwrap();
+                }
+            }
+            let cloud = Arc::new(DirectoryCloud {
+                dir: cloud_dir,
+                reads: Default::default(),
+            });
+            *state.verify_cloud_override.lock().unwrap() =
+                Some(Arc::clone(&cloud) as Arc<dyn CloudObjectReader>);
+            Self {
+                data_home,
+                state,
+                row,
+                cloud,
+                _page_source: pages,
+            }
+        }
+
+        /// The objects verification plans for one entry, read from staging.
+        fn planned_objects(&self, entry_id: &str) -> Vec<engram_core::restore::VerifyObject> {
+            let ks = Arc::new(self.state.enrollment().unwrap());
+            let staging_root = self
+                .state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging");
+            let source = VerifySource {
+                read_source: VerifyReadSource::Local,
+                staging_dir: staging_dir_of(&self.state, &self.row),
+                staging_root,
+                cloud: None,
+                keystore: Arc::clone(&ks),
+                local_reads: Default::default(),
+                cloud_reads: Default::default(),
+            };
+            let wire = source.read_wire(&self.row.manifest_object_id).unwrap();
+            let entries = decode_generation_manifest(&self.row, &ks, &wire).unwrap();
+            let entry = entries
+                .iter()
+                .find(|entry| entry.entry_id == entry_id)
+                .expect("entry in manifest");
+            engram_core::restore::plan_entry_verification(entry, &source).objects
+        }
+
+        /// One page-db slab of the page-db entry.
+        fn a_page_slab(&self) -> [u8; 16] {
+            self.planned_objects("mixed/pages")
+                .iter()
+                .find(|object| {
+                    matches!(object, engram_core::restore::VerifyObject::PageSlab { .. })
+                })
+                .expect("the page-db entry plans at least one slab")
+                .object_id()
+        }
+
+        fn verify(&self, extra: serde_json::Value) -> serde_json::Value {
+            let mut params = json!({ "generation": self.row.device_seq });
+            for (key, value) in extra.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            self.state.backup_verify(&params).unwrap()
+        }
+    }
+
+    impl Drop for MixedGeneration {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.data_home);
+        }
+    }
+
+    fn staging_dir_of(
+        state: &EngramState,
+        row: &engram_store::GenerationRow,
+    ) -> std::path::PathBuf {
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&row.pub_id))
+    }
+
+    /// Flip one byte in the middle of a sealed object file.
+    fn corrupt_object_file(path: &std::path::Path) -> Vec<u8> {
+        let original = std::fs::read(path).unwrap();
+        let mut corrupted = original.clone();
+        let middle = corrupted.len() / 2;
+        corrupted[middle] ^= 0x01;
+        std::fs::write(path, corrupted).unwrap();
+        original
+    }
+
+    fn failure_entries(report: &serde_json::Value) -> Vec<String> {
+        report["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure["entry"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn backup_verify_checks_page_db_whole_db_and_filetree_entries_and_names_a_corrupt_slab() {
+        let fixture = MixedGeneration::new();
+
+        // All three mechanisms verify. The page-db entry's single whole
+        // reference is its page-map tip: read as a chunk it fails to open, which
+        // is how every page-db entry used to fail.
+        let full = fixture.verify(json!({}));
+        assert_eq!(full["ok"], json!(true), "{full}");
+        assert_eq!(full["failures"], json!([]));
+        assert!(
+            full["scope"].as_str().unwrap().starts_with("FULL:"),
+            "{full}"
+        );
+        assert!(full["mapObjectsChecked"].as_u64().unwrap() > 0, "{full}");
+        for entry in full["entries"].as_array().unwrap() {
+            assert!(entry["checked"].as_u64().unwrap() > 0, "{full}");
+            assert_eq!(entry["checked"], entry["objects"], "{full}");
+        }
+        assert_eq!(full["source"], json!("local"));
+
+        // One flipped byte in one staged slab: the verify fails and names the
+        // entry and the object.
+        let slab = fixture.a_page_slab();
+        let staged_slab = staging_dir_of(&fixture.state, &fixture.row).join(hex16(&slab));
+        let original = corrupt_object_file(&staged_slab);
+        let corrupt = fixture.verify(json!({}));
+        assert_eq!(corrupt["ok"], json!(false), "{corrupt}");
+        assert_eq!(failure_entries(&corrupt), vec!["mixed/pages"], "{corrupt}");
+        assert_eq!(corrupt["failures"][0]["object"], json!(hex16(&slab)));
+        assert!(
+            corrupt["failures"][0]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("failed authenticated decryption"),
+            "{corrupt}"
+        );
+        std::fs::write(&staged_slab, original).unwrap();
+
+        // The same byte flipped in the cloud copy only. A cloud-source verify
+        // reads nothing from staging, so it must see the corruption; the
+        // default source reads the intact staged copy and passes.
+        corrupt_object_file(&fixture.cloud.dir.join(hex16(&slab)));
+        let cloud = fixture.verify(json!({ "source": "cloud" }));
+        assert_eq!(cloud["ok"], json!(false), "{cloud}");
+        assert_eq!(cloud["source"], json!("cloud"));
+        assert_eq!(cloud["reads"]["local"], json!(0), "{cloud}");
+        assert_eq!(failure_entries(&cloud), vec!["mixed/pages"], "{cloud}");
+        assert_eq!(cloud["failures"][0]["object"], json!(hex16(&slab)));
+        let local = fixture.verify(json!({}));
+        assert_eq!(local["ok"], json!(true), "{local}");
+        assert_eq!(local["reads"]["cloud"], json!(0), "{local}");
+    }
+
+    #[test]
+    fn backup_verify_cloud_source_reads_the_cloud_even_with_staging_moved_aside() {
+        let fixture = MixedGeneration::new();
+        let staging = staging_dir_of(&fixture.state, &fixture.row);
+        let aside = fixture.data_home.join("staging-aside");
+        std::fs::rename(&staging, &aside).unwrap();
+
+        let cloud = fixture.verify(json!({ "source": "cloud" }));
+        assert_eq!(cloud["ok"], json!(true), "{cloud}");
+        assert_eq!(cloud["reads"]["local"], json!(0));
+        assert_eq!(
+            cloud["reads"]["cloud"].as_u64().unwrap(),
+            fixture.cloud.reads(),
+            "every read, the manifest included, came from the cloud"
+        );
+
+        let refused = fixture
+            .state
+            .backup_verify(&json!({ "generation": fixture.row.device_seq, "source": "disk" }))
+            .unwrap_err();
+        assert_eq!(refused.0, "invalid_params");
+    }
+
+    #[test]
+    fn backup_verify_sample_one_fetches_one_data_object_per_entry() {
+        let fixture = MixedGeneration::new();
+        let tree_objects = fixture.planned_objects("mixed/tree").len();
+        assert!(
+            tree_objects >= MIXED_TREE_FILES,
+            "each file is its own chunk: {tree_objects}"
+        );
+
+        let before = fixture.cloud.reads();
+        let sampled = fixture.verify(json!({ "sample": 1, "source": "cloud" }));
+        let fetched = fixture.cloud.reads() - before;
+        assert_eq!(sampled["ok"], json!(true), "{sampled}");
+        assert!(sampled["scope"].as_str().unwrap().starts_with("SAMPLED:"));
+        for entry in sampled["entries"].as_array().unwrap() {
+            assert_eq!(entry["checked"], json!(1), "{sampled}");
+        }
+        let tree = sampled["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["entry"] == "mixed/tree")
+            .unwrap();
+        assert_eq!(tree["objects"], json!(tree_objects));
+        // One manifest, one data object for each of the three entries, and the
+        // page-db entry's page map, which is always read in full.
+        let map_objects = sampled["mapObjectsChecked"].as_u64().unwrap();
+        assert_eq!(fetched, 1 + 3 + map_objects, "{sampled}");
+        assert_eq!(
+            sampled["chunksSkipped"].as_u64().unwrap(),
+            sampled["objectsReferenced"].as_u64().unwrap() - 3
+        );
+    }
+
+    #[test]
+    fn engram_core_spread_sample_is_evenly_spaced_and_distinct() {
+        assert_eq!(engram_core::restore::spread_sample(10, 1), vec![5]);
+        assert_eq!(engram_core::restore::spread_sample(10, 2), vec![2, 7]);
+        assert_eq!(engram_core::restore::spread_sample(3, 8), vec![0, 1, 2]);
+        assert!(engram_core::restore::spread_sample(5, 0).is_empty());
+        let many = engram_core::restore::spread_sample(14_883, 8);
+        assert_eq!(many.len(), 8);
+        assert!(many.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(*many.last().unwrap() < 14_883);
+    }
+
+    #[test]
+    fn scheduled_cloud_verify_runs_once_per_interval_and_reports_a_failure_on_health() {
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        let now = 1_900_000_000u64;
+
+        let first = state
+            .scheduled_verify_tick(&json!({}), now, true)
+            .expect("a published generation with no prior check is due");
+        assert_eq!(
+            first.outcome,
+            engram_store::ScheduledVerifyOutcome::Ok,
+            "{first:?}"
+        );
+        assert_eq!(first.generation, Some(fixture.row.device_seq));
+        assert_eq!(first.source.as_deref(), Some("cloud"));
+        assert!(first.scope.as_deref().unwrap().starts_with("SAMPLED:"));
+        let status = state.status(&json!({}));
+        assert_eq!(status["lastVerify"]["outcome"], json!("ok"), "{status}");
+        assert_eq!(
+            status["lastVerify"]["generation"],
+            json!(fixture.row.device_seq)
+        );
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            !detail.contains("verify="),
+            "a passing check adds nothing: {detail}"
+        );
+        assert_eq!(metrics["lastVerify"]["outcome"], json!("ok"));
+
+        // Not again before the interval: no attempt, no cloud read.
+        let reads = fixture.cloud.reads();
+        assert!(state
+            .scheduled_verify_tick(&json!({}), now + SCHEDULED_VERIFY_INTERVAL_SECS - 1, true)
+            .is_none());
+        assert_eq!(fixture.cloud.reads(), reads);
+
+        // A day later the cloud copy of a slab is corrupt: the check fails,
+        // is recorded, and the health line says so under its own key.
+        let slab = fixture.a_page_slab();
+        corrupt_object_file(&fixture.cloud.dir.join(hex16(&slab)));
+        // A sample of eight per entry can miss one slab among many, so check
+        // that this fixture's page-db entry is small enough to be read whole.
+        assert!(
+            fixture.planned_objects("mixed/pages").len() as u64
+                <= SCHEDULED_VERIFY_SAMPLE_PER_ENTRY
+        );
+        let failed = state
+            .scheduled_verify_tick(&json!({}), now + SCHEDULED_VERIFY_INTERVAL_SECS, true)
+            .expect("due again after the interval");
+        assert_eq!(
+            failed.outcome,
+            engram_store::ScheduledVerifyOutcome::Failed,
+            "{failed:?}"
+        );
+        assert_eq!(failed.failure_count, 1);
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert!(
+            detail.contains(&format!(
+                "verify=FAILED verifyGen={} verifyFailures=1",
+                fixture.row.device_seq
+            )),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("publish="),
+            "never folded into publish=: {detail}"
+        );
+        assert_eq!(metrics["lastVerify"]["outcome"], json!("failed"));
+        let status = state.status(&json!({}));
+        assert_eq!(status["lastVerify"]["outcome"], json!("failed"));
+        assert_eq!(status["lastVerify"]["failureCount"], json!(1));
+        assert_eq!(
+            status["lastVerify"]["failures"][0]["entry"],
+            json!("mixed/pages"),
+            "{status}"
+        );
+        assert_eq!(
+            status["lastVerify"]["failures"][0]["object"],
+            json!(hex16(&slab))
+        );
+    }
+
+    #[test]
+    fn a_scheduled_verify_that_cannot_run_is_recorded_as_skipped_never_ok() {
+        let fixture = MixedGeneration::new();
+        let state = &fixture.state;
+        let now = 1_900_000_000u64;
+
+        // The run guard is held by a capture: the check does not run.
+        let busy = RunGuard::acquire(state, RunKind::Backup).unwrap();
+        let skipped = state
+            .scheduled_verify_tick(&json!({}), now, true)
+            .expect("due, so the attempt is recorded");
+        drop(busy);
+        assert_eq!(
+            skipped.outcome,
+            engram_store::ScheduledVerifyOutcome::Skipped
+        );
+        assert!(
+            skipped.skip_reason.as_deref().unwrap().contains("busy"),
+            "{skipped:?}"
+        );
+        assert_eq!(fixture.cloud.reads(), 0, "a skipped check reads nothing");
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["lastVerify"]["outcome"],
+            json!("skipped"),
+            "{status}"
+        );
+        assert_eq!(status["lastVerify"]["lastRun"], json!(null));
+        let (_, detail, _) = state.health_report();
+        assert!(detail.contains("verify=SKIPPED (busy"), "{detail}");
+
+        // A skip is retried after the retry delay, not after a full interval,
+        // and not on the very next tick.
+        assert!(state
+            .scheduled_verify_tick(&json!({}), now + 300, true)
+            .is_none());
+        let offline = state
+            .scheduled_verify_tick(&json!({}), now + SCHEDULED_VERIFY_RETRY_SECS, false)
+            .expect("retried after the delay");
+        assert_eq!(
+            offline.outcome,
+            engram_store::ScheduledVerifyOutcome::Skipped
+        );
+        assert!(offline.skip_reason.as_deref().unwrap().contains("metered"));
+        let ran = state
+            .scheduled_verify_tick(&json!({}), now + 2 * SCHEDULED_VERIFY_RETRY_SECS, true)
+            .expect("retried after the delay");
+        assert_eq!(
+            ran.outcome,
+            engram_store::ScheduledVerifyOutcome::Ok,
+            "{ran:?}"
+        );
+    }
+
+    #[test]
+    fn a_scheduled_verify_with_no_cloud_is_skipped_with_a_reason() {
+        let fixture = MixedGeneration::new();
+        *fixture.state.verify_cloud_override.lock().unwrap() = None;
+        let skipped = fixture
+            .state
+            .scheduled_verify_tick(&json!({ "captureOnly": true }), 1_900_000_000, true)
+            .expect("due");
+        assert_eq!(
+            skipped.outcome,
+            engram_store::ScheduledVerifyOutcome::Skipped
+        );
+        assert!(
+            skipped
+                .skip_reason
+                .as_deref()
+                .unwrap()
+                .starts_with("cloud_unavailable"),
+            "{skipped:?}"
+        );
+    }
+
     #[test]
     fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
         use engram_core::restore::ChunkSource;
@@ -19683,6 +20773,7 @@ mod tests {
                 active_run: Default::default(),
                 run_acquisitions: Default::default(),
                 capture_environment_derivations: Default::default(),
+                verify_cloud_override: Default::default(),
                 health_cache: Default::default(),
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
