@@ -251,9 +251,6 @@ pub enum SessionRequest {
         device: [u8; 16],
         roots: Vec<[u8; 16]>,
     },
-    OutboxAck {
-        seq: u64,
-    },
     /// Read the lease status together with the settlement outbox's oldest
     /// undelivered entries. A plain lease read does not include them, so its
     /// cost stays independent of the outbox.
@@ -386,11 +383,6 @@ pub fn process_session_request(
                 device,
                 roots,
             })])
-        }
-        SessionRequest::OutboxAck { seq } => {
-            rows.outbox(seq)?
-                .ok_or(SessionRowsError::NotFound("outbox"))?;
-            Ok(vec![SessionEffect::RemoveOutbox(seq)])
         }
     }
 }
@@ -1245,7 +1237,7 @@ mod sql_fact_row_tests {
                     .map(|_| [rng.below(6) as u8; 16])
                     .collect(),
             },
-            _ => SessionRequest::OutboxAck { seq: rng.below(8) },
+            _ => SessionRequest::OutboxRead,
         }
     }
 
@@ -1290,13 +1282,7 @@ mod sql_fact_row_tests {
                 );
             }
         }
-        for kind in [
-            "LeaseAcquire",
-            "LeaseRenew",
-            "LeaseRelease",
-            "TokenHeadCas",
-            "OutboxAck",
-        ] {
+        for kind in ["LeaseAcquire", "LeaseRenew", "LeaseRelease", "TokenHeadCas"] {
             let (accepted, refused) = outcomes.get(kind).copied().unwrap_or_default();
             assert!(
                 accepted > 0 && refused > 0,
@@ -1305,6 +1291,7 @@ mod sql_fact_row_tests {
         }
         assert!(outcomes["SessionRootsAttest"].0 > 0);
         assert!(outcomes["LeaseRead"].0 > 0);
+        assert!(outcomes["OutboxRead"].0 > 0);
     }
 
     fn device_cap_refuses_the_next_new_device(rows: &mut impl SessionRows) {

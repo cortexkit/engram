@@ -784,6 +784,9 @@ pub trait AccountRows {
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
     /// Earliest deadline still owed by an open publication reservation.
     fn earliest_open_reservation_expiry(&self) -> R<Option<u64>>;
+    /// Earliest claim expiry among session objects still `Claimed`: the
+    /// next moment the reservation sweep has a session claim to retire.
+    fn earliest_session_claim_expiry(&self) -> R<Option<u64>>;
     fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>>;
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
     fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
@@ -834,6 +837,10 @@ pub trait AccountRows {
     // Bounded scans: every scan paged, every page call carries an optional cursor
     fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>>;
+    /// Session objects still `Claimed` whose claim expiry is at or before
+    /// `now`, at most one page. Sweeping a row takes it out of this set, so
+    /// the sweep needs no cursor.
+    fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>>;
     fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
     fn retirement_candidates(
         &self,
@@ -1325,6 +1332,32 @@ impl AccountRows for MemRows {
             .filter(|reservation| reservation.state == ReservationState::Open)
             .map(|reservation| reservation.expires_at)
             .min())
+    }
+
+    fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
+        Ok(self
+            .objects
+            .values()
+            .filter(|object| {
+                object.state == ObjectState::Claimed && object.session_provenance.is_some()
+            })
+            .filter_map(|object| object.claim_expiry)
+            .min())
+    }
+
+    fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
+        let rows: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|object| {
+                object.state == ObjectState::Claimed
+                    && object.session_provenance.is_some()
+                    && object.claim_expiry.is_some_and(|expiry| expiry <= now)
+            })
+            .take(PAGE_CAP)
+            .map(|object| object.object_id)
+            .collect();
+        Page::new(rows, None)
     }
 
     fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -1874,7 +1907,13 @@ pub fn session_claim<S: AccountRows>(
             ObjectState::Claimed
         };
         claim.unreferenced_since = None;
-        return Ok(vec![Effect::InsertObject(claim)]);
+        let mut effects = Vec::with_capacity(2);
+        if claim.state == ObjectState::Claimed {
+            // A re-adopted claim carries a fresh expiry the sweep must meet.
+            effects.push(arm_session_claim_sweep(rows, claim.claim_expiry)?);
+        }
+        effects.insert(0, Effect::InsertObject(claim));
+        return Ok(effects);
     }
     if rows
         .session_watermark(&provenance.session_ref)?
@@ -1895,11 +1934,70 @@ pub fn session_claim<S: AccountRows>(
     claim.upload_seq = provenance.claim_seq;
     claim.refcount = 0;
     claim.unreferenced_since = None;
+    let arm = arm_session_claim_sweep(rows, claim.claim_expiry)?;
     Ok(vec![
         Effect::InsertObject(claim),
         Effect::UpdateRegisters(registers),
         Effect::UpsertSessionWatermark(watermark),
+        arm,
     ])
+}
+
+/// Bring the reservation sweep's deadline forward to `expiry` when it is
+/// earlier. Session claims that are never settled are retired by the same
+/// sweep that retires expired publication reservations, on the same alarm,
+/// so a claim arms that task exactly as `Reserve` does.
+fn arm_session_claim_sweep<S: AccountRows>(rows: &S, expiry: Option<u64>) -> R<Effect> {
+    let expiry = expiry.ok_or_else(|| RowsError::InvalidInput("claim_expiry_missing".into()))?;
+    let deadline = rows
+        .task(TaskKind::ReservationSweep)?
+        .map_or(expiry, |task| task.deadline.min(expiry));
+    Ok(Effect::SetTask(TaskRow {
+        kind: TaskKind::ReservationSweep,
+        cursor: None,
+        deadline,
+    }))
+}
+
+/// One page of the sweep of expired, never-settled session claims: every
+/// session object still `Claimed` whose claim expiry has passed takes the
+/// session-expiry transition. That covers a claim whose outbox entry was never
+/// delivered, and one refused `upload_unverified` that no later delivery
+/// settled. Returns the effects, or `None` when nothing is due. The caller
+/// runs this from the reservation sweep's alarm slot and re-arms that task
+/// from [`AccountRows::earliest_session_claim_expiry`].
+pub fn sweep_expired_session_claims<S: AccountRows>(
+    rows: &S,
+    now_ms: u64,
+) -> R<Option<Vec<Effect>>> {
+    let page = rows.expired_session_claims(now_ms)?;
+    if page.rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        page.rows
+            .iter()
+            .flat_map(|object_id| session_claim_expiry_effects(*object_id, now_ms))
+            .collect(),
+    ))
+}
+
+/// The session-expiry transition (§5.8): a session claim that will never be
+/// settled goes from `Claimed` to `DeletePending` and becomes a delete
+/// candidate from now. Its bytes stay counted. There is no refund here and no
+/// refund marker, so delete-confirm charges them off exactly once. Used by
+/// settlement's refusals and by the sweep of expired, unsettled claims.
+pub fn session_claim_expiry_effects(object_id: ObjectId, now_ms: u64) -> [Effect; 2] {
+    [
+        Effect::UpdateObjectState {
+            id: object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: object_id,
+            at: Some(now_ms),
+        },
+    ]
 }
 
 /// One session claim's recorded type, length and digest. The object stored in
@@ -2066,14 +2164,7 @@ pub fn session_settle<S: AccountRows>(
             SettleDecision::NotSessionClaim => report.not_session_claims.push(*object_id),
             SettleDecision::Refuse { code, expire } => {
                 if expire {
-                    effects.push(Effect::UpdateObjectState {
-                        id: *object_id,
-                        state: ObjectState::DeletePending,
-                    });
-                    effects.push(Effect::UpdateObjectUnreferencedSince {
-                        id: *object_id,
-                        at: Some(now_ms),
-                    });
+                    effects.extend(session_claim_expiry_effects(*object_id, now_ms));
                 }
                 report.refused.push(SessionSettleRefusal {
                     object_id: *object_id,
@@ -2318,6 +2409,91 @@ mod session_settle_tests {
 
         delete_through_reclamation(&mut rows);
         assert_eq!(rows.registers().unwrap().used_bytes, used - WIRE_LEN);
+    }
+
+    #[test]
+    fn an_unsettled_claim_past_expiry_is_swept_and_charged_off_once_at_delete() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let used = rows.registers().unwrap().used_bytes;
+        // The claim armed the shared reservation sweep for its expiry.
+        assert_eq!(
+            rows.task(TaskKind::ReservationSweep)
+                .unwrap()
+                .unwrap()
+                .deadline,
+            EXPIRY
+        );
+        assert_eq!(rows.earliest_session_claim_expiry(), Ok(Some(EXPIRY)));
+        assert_eq!(sweep_expired_session_claims(&rows, EXPIRY - 1), Ok(None));
+
+        let effects = sweep_expired_session_claims(&rows, EXPIRY)
+            .unwrap()
+            .unwrap();
+        rows.apply(&effects).unwrap();
+        let object = rows.object(&TAIL).unwrap().unwrap();
+        assert_eq!(object.state, ObjectState::DeletePending);
+        assert_eq!(object.unreferenced_since, Some(EXPIRY));
+        assert_eq!(
+            rows.registers().unwrap().used_bytes,
+            used,
+            "no refund at the sweep"
+        );
+        assert!(!rows.object_refunded(&TAIL).unwrap());
+        assert_eq!(rows.earliest_session_claim_expiry(), Ok(None));
+        assert_eq!(sweep_expired_session_claims(&rows, EXPIRY + 1), Ok(None));
+
+        delete_through_reclamation(&mut rows);
+        assert_eq!(rows.registers().unwrap().used_bytes, used - WIRE_LEN);
+    }
+
+    #[test]
+    fn an_unverified_claim_is_swept_once_it_expires() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let report = settle(&mut rows, &[TAIL], 5, false);
+        assert_eq!(report.refused, refusal("upload_unverified"));
+        let effects = sweep_expired_session_claims(&rows, EXPIRY)
+            .unwrap()
+            .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::DeletePending
+        );
+    }
+
+    #[test]
+    fn a_readopted_claim_rearms_the_sweep_for_its_fresh_expiry() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        rows.apply(
+            &sweep_expired_session_claims(&rows, EXPIRY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        rows.apply(&[Effect::SetTask(TaskRow {
+            kind: TaskKind::ReservationSweep,
+            cursor: None,
+            deadline: 1_000_000,
+        })])
+        .unwrap();
+        let mut again = rows.object(&TAIL).unwrap().unwrap();
+        again.claim_expiry = Some(EXPIRY * 3);
+        rows.apply(&session_claim(&rows, again, EXPIRY + 1).unwrap())
+            .unwrap();
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+        assert_eq!(
+            rows.task(TaskKind::ReservationSweep)
+                .unwrap()
+                .unwrap()
+                .deadline,
+            EXPIRY * 3
+        );
     }
 
     #[test]

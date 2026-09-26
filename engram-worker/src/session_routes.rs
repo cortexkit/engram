@@ -48,10 +48,6 @@ enum SessionRouteRequest {
         device: [u8; 16],
         roots: Vec<[u8; 16]>,
     },
-    OutboxAck {
-        session_ref: [u8; 16],
-        seq: u64,
-    },
     OutboxRead {
         session_ref: [u8; 16],
     },
@@ -130,9 +126,6 @@ impl SessionRouteRequest {
                 session_ref,
                 SessionRequest::SessionRootsAttest { device, roots },
             )),
-            Self::OutboxAck { session_ref, seq } => {
-                Some((session_ref, SessionRequest::OutboxAck { seq }))
-            }
             Self::OutboxRead { session_ref } => Some((session_ref, SessionRequest::OutboxRead)),
         }
     }
@@ -244,10 +237,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
-            let bucket = match account_do.env.bucket("ENGRAM_OBJECTS") {
-                Ok(bucket) => bucket,
-                Err(error) => return Some(Err(error)),
-            };
             for object_id in &roots {
                 let object = match rows.object(object_id) {
                     Ok(Some(object)) => object,
@@ -261,10 +250,32 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 {
                     return Some(typed_error(409, "session_root_provenance_mismatch"));
                 }
-                let key = crate::objects::object_key(account, object_id);
-                match bucket.head(&key).await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Some(typed_error(409, "session_root_bytes_missing")),
+                // Attesting a root makes it `Live` and protects it, so R2 must
+                // hold exactly the claimed bytes: the same size and `b3`
+                // check settlement and publish admission make, not mere
+                // existence. On a mismatch the whole attestation is refused
+                // with a 409 naming the id. Nothing is recorded: the root
+                // stays `Claimed`, gains no protection, and the device's
+                // previous root set stays in force.
+                match crate::objects::r2_object_matches_binding(
+                    &account_do.env,
+                    account,
+                    object_id,
+                    object.wire_len,
+                    &object.wire_b3,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Some(
+                            Response::from_json(&serde_json::json!({
+                                "code": "session_root_bytes_unverified",
+                                "object_id": hex(object_id),
+                            }))
+                            .map(|response| response.with_status(409)),
+                        )
+                    }
                     Err(error) => return Some(Err(error)),
                 }
             }
@@ -423,11 +434,10 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     let checks = needed.into_iter().map(|binding| {
         let account = account.clone();
         async move {
-            let matched = crate::objects::publication_head_matches(
+            let matched = crate::objects::r2_object_matches_binding(
                 &account_do.env,
                 &account,
                 &binding.object_id,
-                binding.object_type,
                 binding.wire_len,
                 &binding.wire_b3,
             )

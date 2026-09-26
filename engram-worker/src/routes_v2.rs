@@ -375,11 +375,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
                     return Some(Response::error("upload_unverified", 409));
                 };
-                let matched = crate::objects::publication_head_matches(
+                let matched = crate::objects::r2_object_matches_binding(
                     &account_do.env,
                     account,
                     object_id,
-                    binding.object_type,
                     binding.wire_len,
                     &binding.wire_b3,
                 )

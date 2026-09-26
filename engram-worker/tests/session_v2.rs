@@ -8,10 +8,20 @@ fn hex16(value: [u8; 16]) -> String {
 }
 
 fn start_with_quota(quota_bytes: u64) -> Option<(WorkerHarness, [u8; 16], SigningKey, [u8; 32])> {
+    start_with_fixtures(quota_bytes, &[])
+}
+
+/// Start a Worker whose local R2 already holds `fixtures`. A fixture is
+/// written without the custom metadata the edge sets at PUT, so it stands for
+/// bytes that did not arrive through a verified PUT.
+fn start_with_fixtures(
+    quota_bytes: u64,
+    fixtures: &[real_worker::R2Fixture],
+) -> Option<(WorkerHarness, [u8; 16], SigningKey, [u8; 32])> {
     let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
         return None;
     };
-    let harness = WorkerHarness::start(wrangler, &[]).unwrap();
+    let harness = WorkerHarness::start(wrangler, fixtures).unwrap();
     let account = [0x81; 16];
     let device = SigningKey::from_bytes(&[0x82; 32]);
     let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
@@ -915,4 +925,131 @@ fn an_expired_session_claim_is_refused_at_settlement_and_refunded_only_at_delete
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     assert_eq!(worker.get_object(&hex16(tail)).unwrap().status, 404);
+}
+
+#[test]
+fn an_unsettled_session_claim_is_swept_by_the_account_alarm_and_charged_off_once() {
+    let Some((mut harness, account, device, control_head)) = start_with_quota(1_000_000) else {
+        return;
+    };
+    let mut worker = harness.client_for_account(account).unwrap();
+    worker
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let session_ref = [0xF5u8; 16];
+    let tail = [0xF1u8; 16];
+    // Claimed and uploaded, but no token CAS ever names it, so no delivery
+    // will settle it.
+    let len = claim_tail(&worker, account, session_ref, tail, 1, true);
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(object_totals(&state, "Claimed"), (1, len), "{state}");
+    assert_eq!(state["used_bytes"], len);
+
+    // Past its ten-minute expiry. The claim armed the account's reservation
+    // sweep, whose deadline ages with the rest of the stored times; the next
+    // request re-arms the alarm, which retires the claim.
+    harness.age_account_clock(account, 20 * 60 * 1000).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let state = worker.state(account).unwrap().json().unwrap();
+        if object_totals(&state, "DeletePending").0 == 1 {
+            assert_eq!(object_totals(&state, "Claimed").0, 0, "{state}");
+            assert_eq!(state["used_bytes"], len, "no refund at the sweep");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the account alarm never swept the expired claim: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let claimed = worker
+        .post_v2(
+            account,
+            "reclamation",
+            &serde_json::json!({"operation": "delete_claim", "object_id": tail}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(claimed.status, 200, "{}", claimed.text());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let state = worker.state(account).unwrap().json().unwrap();
+        if object_totals(&state, "Deleted").0 == 1 {
+            assert_eq!(state["used_bytes"], 0, "charged off exactly once: {state}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the swept claim was never deleted: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_root_whose_r2_bytes_lack_the_claimed_binding_is_refused_and_stays_claimed() {
+    let account = [0x81u8; 16];
+    let planted = [0xB7u8; 16];
+    // The claimed bytes, placed in R2 without the `b3` metadata a verified
+    // PUT writes: the object exists, but nothing proves it is the claim.
+    let fixture = real_worker::R2Fixture {
+        key: format!("{}/{}", hex16(account), hex16(planted)),
+        bytes: tail_wire(account, planted, planted[0]),
+    };
+    let Some((mut harness, account, device, control_head)) =
+        start_with_fixtures(1_000_000, &[fixture])
+    else {
+        return;
+    };
+    let mut worker = harness.client_for_account(account).unwrap();
+    worker
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let device_pseudonym =
+        engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let session_ref = [0xB5u8; 16];
+    claim_tail(&worker, account, session_ref, planted, 1, false);
+    let verified = [0xB8u8; 16];
+    let verified_len = claim_tail(&worker, account, session_ref, verified, 2, true);
+    let attest = |roots: Vec<[u8; 16]>| {
+        worker
+            .post_v2(
+                account,
+                "session",
+                &serde_json::json!({
+                    "operation": "session_roots_attest",
+                    "session_ref": session_ref,
+                    "device": device_pseudonym,
+                    "roots": roots,
+                }),
+                V2Credential::WorkerToken,
+            )
+            .unwrap()
+    };
+
+    let refused = attest(vec![planted, verified]);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(
+        refused.json().unwrap(),
+        serde_json::json!({
+            "code": "session_root_bytes_unverified",
+            "object_id": hex16(planted),
+        })
+    );
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(object_totals(&state, "Claimed").0, 2, "{state}");
+    assert_eq!(object_totals(&state, "Live").0, 0, "{state}");
+
+    // The verified root alone is accepted and protected.
+    let accepted = attest(vec![verified]);
+    assert_eq!(accepted.status, 200, "{}", accepted.text());
+    let state = worker.state(account).unwrap().json().unwrap();
+    assert_eq!(object_totals(&state, "Live"), (1, verified_len), "{state}");
+    assert_eq!(object_totals(&state, "Claimed").0, 1, "{state}");
+    let roots = harness
+        .account_rows(account, "SELECT object_id FROM v2_session_roots")
+        .unwrap();
+    assert_eq!(roots, vec![vec![Some(hex16(verified))]]);
 }

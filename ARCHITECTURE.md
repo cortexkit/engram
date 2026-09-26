@@ -158,9 +158,13 @@ route, which the edge never forwards and which is MAC-checked under a key
 derived from `RECEIPT_KEY`. There, in one transaction, the account object
 makes this session's R2-verified claims `Live` and adds them to the holder's
 session roots. It refuses expired and pre-reseed claims without a refund. The
-session object deletes the entry once the account has answered. A terminal
+session object deletes the entry once the account has answered; devices
+cannot acknowledge entries themselves. A terminal
 refusal is instead recorded on the entry and shown by lease reads. A
-transient failure retries with backoff. `SESSION_WRITER_CONTRACT.md` fixes the
+transient failure retries with backoff. A claim still `Claimed` at its expiry
+is retired to `DeletePending` by the account alarm's reservation sweep, and
+charged off once at delete-confirm. Roots attestation makes the same R2 size
+and `b3` check before a root becomes `Live`. `SESSION_WRITER_CONTRACT.md` fixes the
 writer's closed error set and the settlement refusal codes.
 
 **Reclamation.** Retention and deletion are server-side row policy
@@ -170,7 +174,7 @@ delete claim/execute, generation delete, and reconstruction
 begin/reattest/unfreeze/reclaim. Only row state can authorize a delete; no
 client-authored plan exists. The module does not call this route, and the
 account alarm does not drive it: the alarm handles only publication expiry,
-materialization and reservation sweeps.
+materialization and reservation sweeps (which also retire expired session claims).
 
 **Lifecycle, enrollment, recovery.**
 - **Genesis.** Genesis is `POST /a/:id/lifecycle` `genesis_create` under an

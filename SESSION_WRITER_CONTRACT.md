@@ -48,10 +48,14 @@ After a token CAS, the session object's alarm delivers the CAS to the account ob
 |---|---|---|
 | `claim_expired` | the claim's expiry passed before settlement, or the row already left `Claimed` (`DeletePending`/`Deleted`) | a still-`Claimed` row moves to `DeletePending`; no refund, and delete-confirm charges its bytes off once |
 | `claim_generation_superseded` | the claim was admitted under an earlier account generation; a reseed revoked it | as `claim_expired` |
-| `upload_unverified` | R2 holds no object with the claim's exact size and `b3` | none; the row stays `Claimed` and is never made `Live` |
+| `upload_unverified` | R2 holds no object with the claim's exact size and `b3` | none at once; the row is never made `Live` and stays `Claimed` until its expiry, when the account alarm's sweep moves it to `DeletePending` as for `claim_expired` |
 | `session_claim_missing` | the token protects an id with no account row | none |
 | `outbox_payload_malformed` | the stored CAS body does not decode (`objectId` is null) | none |
 | `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
+
+A claim that no delivery ever settles (for example, the writer stopped before its token CAS) is retired the same way when its claim expiry passes.
+
+`SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
 
 The shipped writer does not read `outboxRefused` yet. What it should do about a refused tail is not yet part of this contract.
 

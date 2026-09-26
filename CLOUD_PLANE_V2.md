@@ -427,7 +427,15 @@ knob is not built until a policy surface exists to set it.
    transaction; settlement only inserts roots, and the next
    `SessionRootsAttest` replaces that set. The delivery route
    (`/account/<id>/session-settle`) is unreachable from the edge and
-   MAC-authenticated under a key derived from `RECEIPT_KEY`. The account
+   MAC-authenticated under a key derived from `RECEIPT_KEY`. Devices have
+   no outbox acknowledgement; only the alarm removes an entry. A session
+   claim still `Claimed` at its expiry (never delivered, or refused
+   `upload_unverified`) takes the session-expiry transition on the account
+   alarm. It shares the reservation sweep's task: a claim arms it, and each
+   page re-arms it from the earliest open reservation or claim expiry.
+   `SessionRootsAttest` makes the same size-and-`b3` R2 check before a root
+   becomes `Live`; a root that fails it refuses the whole attestation
+   (`session_root_bytes_unverified`, naming the id). The account
    scheduler is singular for account work; the session DO's alarm is a
    separate, kept scheduler.
 
