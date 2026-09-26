@@ -257,17 +257,37 @@ mod guard_tests {
         assert_eq!(account_route_content_length_limit("state"), None);
     }
 
+    /// The retirement delivery must not be forwardable under either path
+    /// prefix. The `account` prefix alone is not enough to prove it: the edge
+    /// routes nothing under `account`, so that spelling returns `NotFound`
+    /// whatever the route table says. The `a` prefix is the one the edge
+    /// actually forwards, and the positive control shows a real account route
+    /// under it IS forwarded, so its refusal here is about the route name.
     #[test]
     fn retirement_delivery_route_is_not_public() {
-        let segments = ["account", "0123456789abcdef", "session-retirement"];
+        let account = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            classify_edge_route(&Method::Post, &segments),
-            EdgeRoute::NotFound
+            classify_edge_route(&Method::Post, &["a", account, "session"]),
+            EdgeRoute::AccountDo {
+                account_id: account,
+                route: "session",
+                trailing_segment: None,
+            },
+            "control: a public account route under the same prefix is forwarded"
         );
-        assert_eq!(
-            classify_edge_route(&Method::Get, &segments),
-            EdgeRoute::NotFound
-        );
+        for prefix in ["a", "account"] {
+            let segments = [prefix, account, "session-retirement"];
+            assert_eq!(
+                classify_edge_route(&Method::Post, &segments),
+                EdgeRoute::NotFound,
+                "POST {segments:?}"
+            );
+            assert_eq!(
+                classify_edge_route(&Method::Get, &segments),
+                EdgeRoute::NotFound,
+                "GET {segments:?}"
+            );
+        }
     }
 
     /// The denied set, written from the POLICY rather than from the
@@ -502,6 +522,29 @@ mod guard_tests {
             Some("device_token_required"),
             "only a device token may continue a recorded purge",
         ),
+        // The next three routes also refuse an account JWT inside the account
+        // object, with the same 403 and the same code, because the edge sets
+        // the device header only from a verified worker token. A real-Worker
+        // test therefore cannot tell which of the two refused, and stays green
+        // with either one deleted. These rows are what pin the edge half.
+        (
+            CredentialProfile::AccountJwt,
+            "session",
+            Some("device_token_required"),
+            "session claims and token writes are device-scoped",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "restore",
+            Some("device_token_required"),
+            "restore pins are device-scoped",
+        ),
+        (
+            CredentialProfile::AccountJwt,
+            "reclamation",
+            Some("device_token_required"),
+            "reclamation deletes R2 objects",
+        ),
     ];
 
     #[test]
@@ -545,6 +588,9 @@ mod guard_tests {
         );
     }
 
+    /// Checked under both prefixes. Under `account` alone the refusal proves
+    /// nothing about these routes, because the edge forwards nothing under
+    /// that prefix; `a` is the prefix whose route table could admit them.
     #[test]
     fn parameterized_account_routes_refuse_an_absent_trailing_segment() {
         const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
@@ -553,12 +599,14 @@ mod guard_tests {
             (Method::Put, "gc-plan-preimage"),
             (Method::Put, "manifest-retire-preimage"),
         ] {
-            let segments = ["account", ACCOUNT, route];
-            assert_eq!(
-                classify_edge_route(&method, &segments),
-                EdgeRoute::NotFound,
-                "{route} without its digest must not become a parameterless DO route"
-            );
+            for prefix in ["a", "account"] {
+                let segments = [prefix, ACCOUNT, route];
+                assert_eq!(
+                    classify_edge_route(&method, &segments),
+                    EdgeRoute::NotFound,
+                    "{segments:?} without its digest must not become a parameterless DO route"
+                );
+            }
         }
     }
 

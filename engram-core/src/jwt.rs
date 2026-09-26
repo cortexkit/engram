@@ -684,7 +684,8 @@ mod tests {
             "a token with no iat has no measurable lifetime"
         );
 
-        // Inverted window.
+        // Zero-width window, already past: refused as expired, which is
+        // checked first, so this arm never reaches the window-shape check.
         let mut claims = good_claims();
         claims["iat"] = serde_json::json!(NOW - 1);
         claims["exp"] = serde_json::json!(NOW - 1);
@@ -692,6 +693,19 @@ mod tests {
             verify(&signed(claims), NOW),
             Err(JwtError::Expired),
             "a zero-width window is closed"
+        );
+
+        // Inverted window that has not expired: `exp` is still ahead, so
+        // the expiry check passes and the window-shape check decides. The
+        // issuance time is ahead too, so without that check the token
+        // would be refused for FutureIssued instead.
+        let mut claims = good_claims();
+        claims["iat"] = serde_json::json!(NOW + 10);
+        claims["exp"] = serde_json::json!(NOW + 5);
+        assert_eq!(
+            verify(&signed(claims), NOW),
+            Err(JwtError::Malformed),
+            "a window that closes before it opens is malformed"
         );
     }
 

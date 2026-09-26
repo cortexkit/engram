@@ -758,7 +758,16 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
 
     client.mint_worker_token(account, &device, control_head, 1)?;
     let denied = client.post_v2(account, "lifecycle", &request, V2Credential::WorkerToken)?;
-    assert_status(denied.status, 403, "worker token lifecycle denial")?;
+    // The edge's code, not just its status. Inside the account object a
+    // worker token on this route is refused with the same 403 under
+    // `account_jwt_required`, so a status-only check stays green with the
+    // edge denial deleted.
+    assert_refusal(
+        &denied,
+        403,
+        "worker_token_forbidden",
+        "worker token lifecycle denial",
+    )?;
     Ok(())
 }
 
