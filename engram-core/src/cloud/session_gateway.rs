@@ -391,7 +391,10 @@ impl TokenCasRequest {
         Self::decode_fields(&body[1..])
     }
 
-    fn decode_with_optional_ack(body: &[u8]) -> Result<Self, SessionError> {
+    /// Decode a TokenHeadCas token-CAS body with or without its signer
+    /// acknowledgement trailer: the form the session object keeps in its
+    /// settlement outbox.
+    pub fn decode_with_optional_ack(body: &[u8]) -> Result<Self, SessionError> {
         if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
             return Err(SessionError::Malformed);
         }

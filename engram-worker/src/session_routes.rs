@@ -48,9 +48,8 @@ enum SessionRouteRequest {
         device: [u8; 16],
         roots: Vec<[u8; 16]>,
     },
-    OutboxAck {
+    OutboxRead {
         session_ref: [u8; 16],
-        seq: u64,
     },
 }
 
@@ -127,9 +126,7 @@ impl SessionRouteRequest {
                 session_ref,
                 SessionRequest::SessionRootsAttest { device, roots },
             )),
-            Self::OutboxAck { session_ref, seq } => {
-                Some((session_ref, SessionRequest::OutboxAck { seq }))
-            }
+            Self::OutboxRead { session_ref } => Some((session_ref, SessionRequest::OutboxRead)),
         }
     }
 }
@@ -240,10 +237,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
-            let bucket = match account_do.env.bucket("ENGRAM_OBJECTS") {
-                Ok(bucket) => bucket,
-                Err(error) => return Some(Err(error)),
-            };
             for object_id in &roots {
                 let object = match rows.object(object_id) {
                     Ok(Some(object)) => object,
@@ -257,10 +250,32 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 {
                     return Some(typed_error(409, "session_root_provenance_mismatch"));
                 }
-                let key = crate::objects::object_key(account, object_id);
-                match bucket.head(&key).await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Some(typed_error(409, "session_root_bytes_missing")),
+                // Attesting a root makes it `Live` and protects it, so R2 must
+                // hold exactly the claimed bytes: the same size and `b3`
+                // check settlement and publish admission make, not mere
+                // existence. On a mismatch the whole attestation is refused
+                // with a 409 naming the id. Nothing is recorded: the root
+                // stays `Claimed`, gains no protection, and the device's
+                // previous root set stays in force.
+                match crate::objects::r2_object_matches_binding(
+                    &account_do.env,
+                    account,
+                    object_id,
+                    object.wire_len,
+                    &object.wire_b3,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Some(
+                            Response::from_json(&serde_json::json!({
+                                "code": "session_root_bytes_unverified",
+                                "object_id": hex(object_id),
+                            }))
+                            .map(|response| response.with_status(409)),
+                        )
+                    }
                     Err(error) => return Some(Err(error)),
                 }
             }
@@ -327,7 +342,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(error) => return Some(Err(error.into())),
     };
     init.with_body(Some(body.into()));
-    let forwarded = match Request::new_with_init("https://do/session/rows-op", &init) {
+    // The path names the account and session so the session object can
+    // record them for its alarm, which has no request to read them from.
+    let url = format!("https://do/session/{account}/{}/rows-op", hex(&session_ref));
+    let forwarded = match Request::new_with_init(&url, &init) {
         Ok(request) => request,
         Err(error) => {
             return Some(Response::error(
@@ -352,6 +370,117 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         Err(error) => Response::error(format!("session authority failed: {error}"), 500),
     })
+}
+
+/// The session object's settlement delivery (`CLOUD_PLANE_V2.md` §5, step 7):
+/// R2-head this session's claims named by one outbox entry, then decide and
+/// apply every claim in one account transaction.
+///
+/// Status tells the session object what to do with its outbox row: 200 with
+/// the committed report means decided (acknowledge it, or record its
+/// refusals); anything else means nothing was committed and the entry must be
+/// delivered again later. See `session_settle_url` for how the caller is
+/// authenticated.
+pub async fn settle<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Result<Response> {
+    let path = req.path();
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let ["account", account, "session-settle"] = segments.as_slice() else {
+        return typed_error(404, "not_found");
+    };
+    let account = (*account).to_string();
+    // The edge marks every request it forwards; a settlement never comes
+    // from the edge.
+    let from_edge = req
+        .headers()
+        .get("x-engram-edge-request")
+        .ok()
+        .flatten()
+        .is_some();
+    let presented = req
+        .headers()
+        .get(crate::SESSION_SETTLE_MAC_HEADER)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let body = req.bytes().await?;
+    let receipt_key = crate::receipt_key(&account_do.env)?;
+    if from_edge || !crate::session_settle_mac_valid(&receipt_key, &account, &body, &presented) {
+        return typed_error(403, "session_settle_unauthenticated");
+    }
+    let Ok(delivery) = serde_json::from_slice::<crate::session_sql_state::SettleDelivery>(&body)
+    else {
+        return typed_error(400, "malformed_session_settle");
+    };
+    if let Err(error) = rows.prepare_publish_schema() {
+        return Response::error(format!("session settle storage unavailable: {error}"), 503);
+    }
+    let now = rows.request_time();
+    let needed = match rows_sql::session_settle_heads_needed(
+        rows,
+        &delivery.session_ref,
+        &delivery.object_ids,
+        now,
+    ) {
+        Ok(needed) => needed,
+        Err(error) => return Response::error(error.to_string(), 503),
+    };
+    // R2 is the witness that the bytes landed, read by this object: the same
+    // size and `b3` metadata check publish admission makes. The heads run in
+    // parallel; none of them decides anything until the transaction below.
+    let checks = needed.into_iter().map(|binding| {
+        let account = account.clone();
+        async move {
+            let matched = crate::objects::r2_object_matches_binding(
+                &account_do.env,
+                &account,
+                &binding.object_id,
+                binding.wire_len,
+                &binding.wire_b3,
+            )
+            .await?;
+            Ok::<_, worker::Error>(rows_sql::SessionSettleHead { binding, matched })
+        }
+    });
+    let results = futures_util::future::join_all(checks).await;
+    rows.counting()
+        .counters()
+        .add_usage(rows_sql::metering::MeterDelta {
+            r2_class_b_ops: results.len() as u64,
+            ..Default::default()
+        });
+    let mut heads = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            Ok(head) => heads.push(head),
+            Err(error) => return Response::error(format!("session settle R2 head: {error}"), 503),
+        }
+    }
+    // The heads were awaits: rows may have changed. The decision re-reads
+    // every row inside the transaction and refuses (transiently) a claim
+    // whose binding no longer matches what was headed.
+    let result = account_do
+        .in_row_transaction(rows, move |write_rows| {
+            let (effects, report) = rows_sql::session_settle(
+                &*write_rows,
+                &delivery.session_ref,
+                &delivery.holder,
+                &delivery.object_ids,
+                &heads,
+                now,
+            )?;
+            write_rows.apply(&effects)?;
+            Ok(report)
+        })
+        .await;
+    match result {
+        Ok(report) => Response::from_json(&report),
+        Err(RowsError::Conflict(code)) => typed_error(503, &code),
+        Err(error) => Response::error(error.to_string(), 503),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

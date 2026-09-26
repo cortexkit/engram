@@ -1562,6 +1562,17 @@ struct ReservationExpirySqlRow {
     expires_at: i64,
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionClaimExpirySqlRow {
+    claim_expiry: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionClaimIdSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct V2HeadSqlRow {
     #[serde(with = "serde_bytes")]
@@ -2031,6 +2042,15 @@ impl<B: SqlBackend> SqlRows<B> {
         self.counting.exec_direct(
             "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,expires_at FROM v2_reservations WHERE state=0 ORDER BY expires_at LIMIT 1", &[]
         ).map_err(RowsError::Storage)?;
+        // Session claims share the task. A claim made before claims armed it
+        // must still be met: arm the task if absent, and bring an existing
+        // deadline forward to the earliest claim expiry.
+        self.counting.exec_direct(
+            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1", &[]
+        ).map_err(RowsError::Storage)?;
+        self.counting.exec_direct(
+            "UPDATE v2_tasks SET deadline=(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1) WHERE kind=14 AND task_key='' AND deadline>(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1)", &[]
+        ).map_err(RowsError::Storage)?;
         Ok(())
     }
 
@@ -2214,6 +2234,9 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE INDEX IF NOT EXISTS v2_generation_entries_entry ON v2_generation_entries(device, entry_pseudonym, rank)",
             // Delete-claim candidates only: unreferenced rows not yet Deleted.
             "CREATE INDEX IF NOT EXISTS v2_objects_unreferenced ON v2_objects(unreferenced_since, object_id) WHERE unreferenced_since IS NOT NULL AND state IN (1,2,3)",
+            // Session claims still Claimed, by expiry: the sweep of expired,
+            // never-settled claims and its re-arm (the earliest expiry).
+            "CREATE INDEX IF NOT EXISTS v2_objects_session_claim_expiry ON v2_objects(claim_expiry, object_id) WHERE state=0 AND session_provenance IS NOT NULL",
         ];
         for statement in SCHEMA {
             self.counting
@@ -3536,6 +3559,34 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map(|row| row.expires_at as u64))
     }
 
+    fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
+        Ok(self
+            .counting
+            .query_typed::<SessionClaimExpirySqlRow>(
+                "SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?
+            .first()
+            .and_then(|row| row.claim_expiry)
+            .map(|expiry| expiry as u64))
+    }
+
+    fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
+        let ids = self
+            .counting
+            .query_typed::<SessionClaimIdSqlRow>(
+                "SELECT object_id FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry<=? ORDER BY claim_expiry, object_id LIMIT 256",
+                &[SqlParam::Integer(now as i64)],
+            )
+            .map_err(RowsError::Storage)?;
+        let rows = ids
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        Page::new(rows, None)
+    }
+
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
@@ -3818,7 +3869,23 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
         rows.apply(&effects)?;
         return Ok(true);
     }
-    let effect = match rows.earliest_open_reservation_expiry()? {
+    // Session claims that were never settled leave through the same task:
+    // one page per alarm, like a reservation above.
+    if let Some(effects) = engram_core::cloud::rows::sweep_expired_session_claims(&*rows, now)? {
+        rows.apply(&effects)?;
+        return Ok(true);
+    }
+    let earliest = [
+        rows.earliest_open_reservation_expiry()?,
+        rows.earliest_session_claim_expiry()?,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let effect = match earliest {
+        // A deadline still in the past here belongs to a reservation the
+        // loop skipped because a staged head commit owns it; every expired
+        // session claim was swept above.
         Some(deadline) => Effect::SetTask(TaskRow {
             kind: TaskKind::ReservationSweep,
             cursor: None,

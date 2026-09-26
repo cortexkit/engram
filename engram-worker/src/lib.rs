@@ -86,6 +86,49 @@ pub(crate) fn receipt_key(env: &Env) -> Result<[u8; 32]> {
     })
 }
 
+/// The session object's settlement delivery to the account object.
+///
+/// Only the session Durable Object may call this route, and the account
+/// object checks that in two independent ways:
+/// - the path `/account/<id>/session-settle` is never produced by the edge.
+///   `classify_edge_route` forwards only `/a/<id>/<route>` for a fixed list
+///   of routes, so no outside request reaches it; the session object calls
+///   the account object's stub directly.
+/// - the body carries a MAC under a key derived from the deployment's
+///   `RECEIPT_KEY` secret, bound to the account id, so even a request that
+///   did reach the route cannot be forged without that secret.
+pub(crate) const SESSION_SETTLE_MAC_HEADER: &str = "x-engram-session-settle-mac";
+
+pub(crate) fn session_settle_url(account: &str) -> String {
+    format!("https://do/account/{account}/session-settle")
+}
+
+fn session_settle_mac_bytes(receipt_key: &[u8; 32], account: &str, body: &[u8]) -> blake3::Hash {
+    let key = blake3::derive_key("engram/v2/session-settle-mac", receipt_key);
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    hasher.update(&(account.len() as u64).to_be_bytes());
+    hasher.update(account.as_bytes());
+    hasher.update(body);
+    hasher.finalize()
+}
+
+pub(crate) fn session_settle_mac(receipt_key: &[u8; 32], account: &str, body: &[u8]) -> String {
+    session_settle_mac_bytes(receipt_key, account, body)
+        .to_hex()
+        .to_string()
+}
+
+/// Constant-time check of a settlement delivery's MAC.
+pub(crate) fn session_settle_mac_valid(
+    receipt_key: &[u8; 32],
+    account: &str,
+    body: &[u8],
+    presented: &str,
+) -> bool {
+    blake3::Hash::from_hex(presented)
+        .is_ok_and(|presented| presented == session_settle_mac_bytes(receipt_key, account, body))
+}
+
 /// Signed operations must fit within the same 16 MiB-plus-64-byte request
 /// limit as the largest object PUT. Migration payloads reserve 266 bytes of
 /// that limit for signed-request framing.
@@ -160,8 +203,8 @@ mod guard_tests {
     use super::{
         account_do_url, account_route_content_length_limit, account_route_credential_denial,
         classify_edge_route, content_length_exceeds, is_unauthenticated_sync_route,
-        operation_credential_denial, receipt_key_from_hex, EdgeRoute, MAX_PUT_BYTES,
-        MAX_SIGNED_OP_BYTES,
+        operation_credential_denial, receipt_key_from_hex, session_settle_mac,
+        session_settle_mac_valid, EdgeRoute, MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
     use engram_core::signed_req::Operation;
@@ -558,6 +601,38 @@ mod guard_tests {
             classify_edge_route(&Method::Get, &["a", account, "recovery"]),
             EdgeRoute::NotFound
         );
+    }
+
+    /// Only the session Durable Object may deliver settlements. The edge
+    /// must never forward any spelling of that route to the account object.
+    #[test]
+    fn the_session_settlement_route_is_not_reachable_from_the_edge() {
+        let account = "0123456789abcdef0123456789abcdef";
+        for method in [Method::Get, Method::Post, Method::Put, Method::Delete] {
+            for segments in [
+                &["a", account, "session-settle"][..],
+                &["account", account, "session-settle"][..],
+                &["a", account, "session", "session-settle"][..],
+            ] {
+                assert_eq!(
+                    classify_edge_route(&method, segments),
+                    EdgeRoute::NotFound,
+                    "{method:?} {segments:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_settlement_mac_binds_the_account_and_the_body() {
+        let key = [7u8; 32];
+        let body = br#"{"seq":1}"#;
+        let mac = session_settle_mac(&key, "aa", body);
+        assert!(session_settle_mac_valid(&key, "aa", body, &mac));
+        assert!(!session_settle_mac_valid(&key, "ab", body, &mac));
+        assert!(!session_settle_mac_valid(&key, "aa", br#"{"seq":2}"#, &mac));
+        assert!(!session_settle_mac_valid(&[8u8; 32], "aa", body, &mac));
+        assert!(!session_settle_mac_valid(&key, "aa", body, ""));
     }
 
     #[test]

@@ -82,13 +82,16 @@ async fn existing_r2_binding(
 /// only when the row-counter test binding is present.
 const HEADER_TEST_R2_PUT: &str = "x-engram-test-r2-put";
 
-/// Verify one staged publication upload using R2's own metadata without
-/// materialising the object body in the Durable Object.
-pub(crate) async fn publication_head_matches(
+/// Whether R2 holds `object_id` with exactly this size and `b3` digest
+/// metadata, read with one HEAD so the object body never enters the Durable
+/// Object. The edge writes `b3` at PUT after hashing the body, so a match
+/// means the claimed bytes landed. This is the one check before anything
+/// becomes `Live`: publish admission, session settlement and session roots
+/// attestation all call it.
+pub(crate) async fn r2_object_matches_binding(
     env: &Env,
     account: &str,
     object_id: &[u8; 16],
-    _object_type: u8,
     bytes: u64,
     wire_b3: &[u8; 32],
 ) -> Result<bool> {

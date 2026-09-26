@@ -412,9 +412,32 @@ knob is not built until a policy surface exists to set it.
    delivery to the account DO is an idempotent account transaction keyed by
    `(session_ref, claim_seq, exact binding)` that performs the same R2-head
    verification before `Live`, refuses late settlement of an expired claim
-   (`claim_expired`, no second refund), and acknowledges reseed as today. The
-   account scheduler is singular for account work; the session DO's alarm is
-   a separate, kept scheduler.
+   (`claim_expired`, no second refund), and does not wait on a reseed. A
+   claim admitted under an earlier account generation is refused terminally
+   (`claim_generation_superseded`): reseed revokes the authority it was
+   issued under. Both refusals take a still-`Claimed` row through the
+   session-expiry transition (§5.8) and change no quota. Settlement is
+   protection, not destruction, so it is not frozen while devices confirm a
+   reseed, and it neither reads nor clears `session_reseed_unacked`.
+   As built: the outbox entry carries the token's `protected_union` (tails
+   are encrypted inside the token blob), so the account decides each id on
+   its own row. It requires the row's `session_ref` to be the delivering
+   session's, and R2-heads the row's `(wire_len, wire_b3)`. A settled id
+   also joins the token holder's `v2_session_roots` set in the same
+   transaction; settlement only inserts roots, and the next
+   `SessionRootsAttest` replaces that set. The delivery route
+   (`/account/<id>/session-settle`) is unreachable from the edge and
+   MAC-authenticated under a key derived from `RECEIPT_KEY`. Devices have
+   no outbox acknowledgement; only the alarm removes an entry. A session
+   claim still `Claimed` at its expiry (never delivered, or refused
+   `upload_unverified`) takes the session-expiry transition on the account
+   alarm. It shares the reservation sweep's task: a claim arms it, and each
+   page re-arms it from the earliest open reservation or claim expiry.
+   `SessionRootsAttest` makes the same size-and-`b3` R2 check before a root
+   becomes `Live`; a root that fails it refuses the whole attestation
+   (`session_root_bytes_unverified`, naming the id). The account
+   scheduler is singular for account work; the session DO's alarm is a
+   separate, kept scheduler.
 
 Cost: 2 + ⌈N/256⌉ DO transactions per publish plus one R2 head per uploaded
 member at settlement (parallel, class B). The quota fence is evaluated before

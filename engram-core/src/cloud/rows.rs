@@ -784,6 +784,9 @@ pub trait AccountRows {
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
     /// Earliest deadline still owed by an open publication reservation.
     fn earliest_open_reservation_expiry(&self) -> R<Option<u64>>;
+    /// Earliest claim expiry among session objects still `Claimed`: the
+    /// next moment the reservation sweep has a session claim to retire.
+    fn earliest_session_claim_expiry(&self) -> R<Option<u64>>;
     fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>>;
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
     fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
@@ -834,6 +837,10 @@ pub trait AccountRows {
     // Bounded scans: every scan paged, every page call carries an optional cursor
     fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>>;
+    /// Session objects still `Claimed` whose claim expiry is at or before
+    /// `now`, at most one page. Sweeping a row takes it out of this set, so
+    /// the sweep needs no cursor.
+    fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>>;
     fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
     fn retirement_candidates(
         &self,
@@ -1325,6 +1332,32 @@ impl AccountRows for MemRows {
             .filter(|reservation| reservation.state == ReservationState::Open)
             .map(|reservation| reservation.expires_at)
             .min())
+    }
+
+    fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
+        Ok(self
+            .objects
+            .values()
+            .filter(|object| {
+                object.state == ObjectState::Claimed && object.session_provenance.is_some()
+            })
+            .filter_map(|object| object.claim_expiry)
+            .min())
+    }
+
+    fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
+        let rows: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|object| {
+                object.state == ObjectState::Claimed
+                    && object.session_provenance.is_some()
+                    && object.claim_expiry.is_some_and(|expiry| expiry <= now)
+            })
+            .take(PAGE_CAP)
+            .map(|object| object.object_id)
+            .collect();
+        Page::new(rows, None)
     }
 
     fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -1874,7 +1907,13 @@ pub fn session_claim<S: AccountRows>(
             ObjectState::Claimed
         };
         claim.unreferenced_since = None;
-        return Ok(vec![Effect::InsertObject(claim)]);
+        let mut effects = Vec::with_capacity(2);
+        if claim.state == ObjectState::Claimed {
+            // A re-adopted claim carries a fresh expiry the sweep must meet.
+            effects.push(arm_session_claim_sweep(rows, claim.claim_expiry)?);
+        }
+        effects.insert(0, Effect::InsertObject(claim));
+        return Ok(effects);
     }
     if rows
         .session_watermark(&provenance.session_ref)?
@@ -1895,11 +1934,691 @@ pub fn session_claim<S: AccountRows>(
     claim.upload_seq = provenance.claim_seq;
     claim.refcount = 0;
     claim.unreferenced_since = None;
+    let arm = arm_session_claim_sweep(rows, claim.claim_expiry)?;
     Ok(vec![
         Effect::InsertObject(claim),
         Effect::UpdateRegisters(registers),
         Effect::UpsertSessionWatermark(watermark),
+        arm,
     ])
+}
+
+/// Bring the reservation sweep's deadline forward to `expiry` when it is
+/// earlier. Session claims that are never settled are retired by the same
+/// sweep that retires expired publication reservations, on the same alarm,
+/// so a claim arms that task exactly as `Reserve` does.
+fn arm_session_claim_sweep<S: AccountRows>(rows: &S, expiry: Option<u64>) -> R<Effect> {
+    let expiry = expiry.ok_or_else(|| RowsError::InvalidInput("claim_expiry_missing".into()))?;
+    let deadline = rows
+        .task(TaskKind::ReservationSweep)?
+        .map_or(expiry, |task| task.deadline.min(expiry));
+    Ok(Effect::SetTask(TaskRow {
+        kind: TaskKind::ReservationSweep,
+        cursor: None,
+        deadline,
+    }))
+}
+
+/// One page of the sweep of expired, never-settled session claims: every
+/// session object still `Claimed` whose claim expiry has passed takes the
+/// session-expiry transition. That covers a claim whose outbox entry was never
+/// delivered, and one refused `upload_unverified` that no later delivery
+/// settled. Returns the effects, or `None` when nothing is due. The caller
+/// runs this from the reservation sweep's alarm slot and re-arms that task
+/// from [`AccountRows::earliest_session_claim_expiry`].
+pub fn sweep_expired_session_claims<S: AccountRows>(
+    rows: &S,
+    now_ms: u64,
+) -> R<Option<Vec<Effect>>> {
+    let page = rows.expired_session_claims(now_ms)?;
+    if page.rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        page.rows
+            .iter()
+            .flat_map(|object_id| session_claim_expiry_effects(*object_id, now_ms))
+            .collect(),
+    ))
+}
+
+/// The session-expiry transition (§5.8): a session claim that will never be
+/// settled goes from `Claimed` to `DeletePending` and becomes a delete
+/// candidate from now. Its bytes stay counted. There is no refund here and no
+/// refund marker, so delete-confirm charges them off exactly once. Used by
+/// settlement's refusals and by the sweep of expired, unsettled claims.
+pub fn session_claim_expiry_effects(object_id: ObjectId, now_ms: u64) -> [Effect; 2] {
+    [
+        Effect::UpdateObjectState {
+            id: object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: object_id,
+            at: Some(now_ms),
+        },
+    ]
+}
+
+/// One session claim's recorded type, length and digest. The object stored in
+/// R2 (the object store) must match them before settlement may make the claim
+/// `Live`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSettleBinding {
+    pub object_id: ObjectId,
+    pub object_type: u8,
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+}
+
+/// The result of an R2 HEAD request for one [`SessionSettleBinding`]:
+/// `matched` is true only when the object exists in R2 with exactly that size
+/// and `b3` digest metadata.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSettleHead {
+    pub binding: SessionSettleBinding,
+    pub matched: bool,
+}
+
+/// A claim settlement refused for good. Retrying the same delivery gives the
+/// same answer, so the session object records it instead of retrying.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSettleRefusal {
+    pub object_id: ObjectId,
+    pub code: String,
+}
+
+/// The outcome of one settlement delivery, per object id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSettleReport {
+    /// Claims this delivery moved from `Claimed` to `Live`.
+    pub settled: Vec<ObjectId>,
+    /// This session's claims that were already `Live` (or protected by
+    /// reconstruction): a replayed delivery lands here and changes nothing.
+    pub already_settled: Vec<ObjectId>,
+    /// Ids in the token's protected union that are not this session's
+    /// claims, such as a folded commit the publish plane owns. Settlement
+    /// leaves them alone.
+    pub not_session_claims: Vec<ObjectId>,
+    pub refused: Vec<SessionSettleRefusal>,
+}
+
+enum SettleDecision {
+    AlreadySettled,
+    NotSessionClaim,
+    /// A `Claimed` row that can settle only once an R2 HEAD confirms its bytes.
+    NeedsHead(SessionSettleBinding),
+    /// A terminal refusal; `expire` also retires a still-`Claimed` row.
+    Refuse {
+        code: &'static str,
+        expire: bool,
+    },
+}
+
+fn settle_decision<S: AccountRows>(
+    rows: &S,
+    session_ref: &SessionRef,
+    object_id: &ObjectId,
+    account_generation: u64,
+    now_ms: u64,
+) -> R<SettleDecision> {
+    let Some(object) = rows.object(object_id)? else {
+        return Ok(SettleDecision::Refuse {
+            code: "session_claim_missing",
+            expire: false,
+        });
+    };
+    let Some(provenance) = object
+        .session_provenance
+        .as_ref()
+        .filter(|provenance| provenance.session_ref == *session_ref)
+    else {
+        return Ok(SettleDecision::NotSessionClaim);
+    };
+    Ok(match object.state {
+        ObjectState::Live | ObjectState::ProtectedUnknown => SettleDecision::AlreadySettled,
+        ObjectState::DeletePending | ObjectState::Deleted => SettleDecision::Refuse {
+            code: "claim_expired",
+            expire: false,
+        },
+        // A reseed revokes authority issued under the previous account
+        // generation, so a tail claimed before it is never settled after it.
+        ObjectState::Claimed if provenance.account_generation != account_generation => {
+            SettleDecision::Refuse {
+                code: "claim_generation_superseded",
+                expire: true,
+            }
+        }
+        ObjectState::Claimed if object.claim_expiry.is_none_or(|expiry| expiry <= now_ms) => {
+            SettleDecision::Refuse {
+                code: "claim_expired",
+                expire: true,
+            }
+        }
+        ObjectState::Claimed => SettleDecision::NeedsHead(SessionSettleBinding {
+            object_id: *object_id,
+            object_type: object.object_type,
+            wire_len: object.wire_len,
+            wire_b3: object.wire_b3,
+        }),
+    })
+}
+
+/// The claims whose bytes a settlement delivery must confirm with an R2 HEAD
+/// request before it can decide:
+/// this session's `Claimed`, unexpired, current-generation rows among `ids`.
+/// Read outside the write transaction; [`session_settle`] re-reads every
+/// row inside it, because the heads are awaited in between.
+pub fn session_settle_heads_needed<S: AccountRows>(
+    rows: &S,
+    session_ref: &SessionRef,
+    ids: &[ObjectId],
+    now_ms: u64,
+) -> R<Vec<SessionSettleBinding>> {
+    let generation = rows.registers()?.account_generation;
+    let mut needed = Vec::new();
+    for object_id in ids.iter().collect::<BTreeSet<_>>() {
+        if let SettleDecision::NeedsHead(binding) =
+            settle_decision(rows, session_ref, object_id, generation, now_ms)?
+        {
+            needed.push(binding);
+        }
+    }
+    Ok(needed)
+}
+
+/// Settle a session's tail claims, delivered by its session object from the
+/// outbox row its token CAS wrote (`CLOUD_PLANE_V2.md` §5, step 7).
+///
+/// `ids` is the token's protected union. Each id is decided on its own
+/// account row, keyed by the row's `(session_ref, claim_seq)` and exact
+/// binding `(object_type, wire_len, wire_b3)`: only a row of THIS session is
+/// settled, and only when R2's head for that exact binding matched. The
+/// result is idempotent: a replay finds the rows `Live` and reports them as
+/// already settled, with no effects.
+///
+/// Quota (§5.8): settlement never changes `used_bytes`. The bytes were
+/// charged once at `SessionClaimBatch`, and the only decrement is
+/// delete-confirm. A refused claim that is still `Claimed` (expired, or
+/// claimed under a superseded account generation) takes the session-expiry
+/// transition `Claimed -> DeletePending` and stays counted until the delete
+/// executor confirms it gone; there is no refund here.
+///
+/// An `Err` is transient: nothing is applied and the delivery is retried.
+/// That covers a head result that no longer matches the row (the row
+/// changed while the heads were awaited) and a root set that is full.
+pub fn session_settle<S: AccountRows>(
+    rows: &S,
+    session_ref: &SessionRef,
+    holder: &Pseudonym,
+    ids: &[ObjectId],
+    heads: &[SessionSettleHead],
+    now_ms: u64,
+) -> R<(Vec<Effect>, SessionSettleReport)> {
+    let generation = rows.registers()?.account_generation;
+    let mut effects = Vec::new();
+    let mut report = SessionSettleReport::default();
+    for object_id in ids.iter().collect::<BTreeSet<_>>() {
+        match settle_decision(rows, session_ref, object_id, generation, now_ms)? {
+            SettleDecision::AlreadySettled => report.already_settled.push(*object_id),
+            SettleDecision::NotSessionClaim => report.not_session_claims.push(*object_id),
+            SettleDecision::Refuse { code, expire } => {
+                if expire {
+                    effects.extend(session_claim_expiry_effects(*object_id, now_ms));
+                }
+                report.refused.push(SessionSettleRefusal {
+                    object_id: *object_id,
+                    code: code.into(),
+                });
+            }
+            SettleDecision::NeedsHead(binding) => {
+                let head = heads
+                    .iter()
+                    .find(|head| head.binding == binding)
+                    .ok_or_else(|| RowsError::Conflict("session_settle_head_stale".into()))?;
+                if head.matched {
+                    report.settled.push(*object_id);
+                } else {
+                    // R2 holds no object with this exact size and digest, so
+                    // the claim stays `Claimed`: a pending row is never
+                    // evidence that bytes landed.
+                    report.refused.push(SessionSettleRefusal {
+                        object_id: *object_id,
+                        code: "upload_unverified".into(),
+                    });
+                }
+            }
+        }
+    }
+    if report.settled.is_empty() {
+        return Ok((effects, report));
+    }
+    // Settled objects become roots of the token holder's set in the same
+    // transaction, so protection is continuous from the moment they are
+    // `Live`. Settlement only inserts: the device's next SessionRootsAttest
+    // replaces the whole set and stays authoritative. The cost is that a
+    // delivery arriving after a newer attestation dropped some of these ids
+    // protects them again until the following attestation; that errs toward
+    // keeping data.
+    let existing = rows
+        .session_roots(session_ref, holder)?
+        .map_or_else(Vec::new, |row| row.roots);
+    let added = report
+        .settled
+        .iter()
+        .filter(|id| !existing.contains(id))
+        .count();
+    if existing.len().saturating_add(added) > crate::cloud::token::MAX_PROTECTED_UNION {
+        // Transient, not terminal: the device's next attestation shrinks the
+        // set, and the retried delivery then fits.
+        return Err(RowsError::Conflict(
+            "session_settle_roots_cap_exceeded".into(),
+        ));
+    }
+    for object_id in &report.settled {
+        effects.push(Effect::UpdateObjectState {
+            id: *object_id,
+            state: ObjectState::Live,
+        });
+        effects.push(Effect::UpdateObjectUnreferencedSince {
+            id: *object_id,
+            at: Some(now_ms),
+        });
+        if !existing.contains(object_id) {
+            effects.push(Effect::InsertSessionRoot {
+                session_ref: *session_ref,
+                device: *holder,
+                object_id: *object_id,
+            });
+        }
+    }
+    Ok((effects, report))
+}
+
+#[cfg(test)]
+mod session_settle_tests {
+    use super::*;
+    use crate::cloud::reclamation::{claim_delete, confirm_delete};
+
+    const SESSION: SessionRef = [0x51; 16];
+    const HOLDER: Pseudonym = [0x52; 16];
+    const TAIL: ObjectId = [0x53; 16];
+    const WIRE_LEN: u64 = 40;
+    const EXPIRY: u64 = 10_000;
+
+    fn account() -> MemRows {
+        let mut rows = MemRows::new();
+        rows.apply(&[Effect::UpdateRegisters(Registers {
+            account_generation: 1,
+            quota_bytes: 1_000,
+            ..Registers::default()
+        })])
+        .unwrap();
+        rows
+    }
+
+    fn claim(rows: &mut MemRows, object_id: ObjectId, claim_seq: u64) -> SessionSettleBinding {
+        let row = ObjectRow {
+            object_id,
+            object_type: crate::envelope::ObjectType::Slab as u8,
+            state: ObjectState::Claimed,
+            wire_len: WIRE_LEN,
+            wire_b3: [object_id[0]; 32],
+            upload_seq: 0,
+            refcount: 0,
+            unreferenced_since: None,
+            session_provenance: Some(SessionProvenance {
+                session_ref: SESSION,
+                claim_seq,
+                first_seq: claim_seq,
+                last_seq: claim_seq,
+                account_generation: 1,
+                key_epoch: 0,
+            }),
+            claim_expiry: Some(EXPIRY),
+        };
+        let effects = session_claim(rows, row.clone(), 1).unwrap();
+        rows.apply(&effects).unwrap();
+        SessionSettleBinding {
+            object_id,
+            object_type: row.object_type,
+            wire_len: row.wire_len,
+            wire_b3: row.wire_b3,
+        }
+    }
+
+    fn heads(rows: &MemRows, ids: &[ObjectId], now: u64, matched: bool) -> Vec<SessionSettleHead> {
+        session_settle_heads_needed(rows, &SESSION, ids, now)
+            .unwrap()
+            .into_iter()
+            .map(|binding| SessionSettleHead { binding, matched })
+            .collect()
+    }
+
+    fn settle(
+        rows: &mut MemRows,
+        ids: &[ObjectId],
+        now: u64,
+        matched: bool,
+    ) -> SessionSettleReport {
+        let heads = heads(rows, ids, now, matched);
+        let (effects, report) = session_settle(rows, &SESSION, &HOLDER, ids, &heads, now).unwrap();
+        rows.apply(&effects).unwrap();
+        report
+    }
+
+    fn refusal(code: &str) -> Vec<SessionSettleRefusal> {
+        vec![SessionSettleRefusal {
+            object_id: TAIL,
+            code: code.into(),
+        }]
+    }
+
+    /// Drive a retired claim through the delete executor's claim and confirm,
+    /// the only place its bytes leave `used_bytes`.
+    fn delete_through_reclamation(rows: &mut MemRows) {
+        let now = EXPIRY + 200_000;
+        rows.apply(&claim_delete(rows, TAIL, now).unwrap()).unwrap();
+        let token = rows.delete_claim(&TAIL).unwrap().unwrap().token;
+        rows.apply(&confirm_delete(rows, &token, now).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_verified_claim_becomes_live_and_rooted_and_a_replay_changes_nothing() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let used = rows.registers().unwrap().used_bytes;
+        let report = settle(&mut rows, &[TAIL], 5, true);
+        assert_eq!(report.settled, vec![TAIL]);
+        assert!(report.refused.is_empty());
+        let object = rows.object(&TAIL).unwrap().unwrap();
+        assert_eq!(object.state, ObjectState::Live);
+        assert_eq!(object.unreferenced_since, Some(5));
+        assert!(rows.session_root_protected(&TAIL).unwrap());
+        assert_eq!(
+            rows.session_roots(&SESSION, &HOLDER)
+                .unwrap()
+                .unwrap()
+                .roots,
+            vec![TAIL]
+        );
+        assert_eq!(rows.registers().unwrap().used_bytes, used);
+
+        let heads = heads(&rows, &[TAIL], 6, true);
+        assert!(heads.is_empty(), "a settled claim needs no second head");
+        let (effects, report) =
+            session_settle(&rows, &SESSION, &HOLDER, &[TAIL], &heads, 6).unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(report.already_settled, vec![TAIL]);
+        assert!(report.settled.is_empty() && report.refused.is_empty());
+    }
+
+    #[test]
+    fn a_claim_whose_bytes_r2_does_not_hold_is_refused_and_stays_claimed() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let report = settle(&mut rows, &[TAIL], 5, false);
+        assert_eq!(report.refused, refusal("upload_unverified"));
+        assert!(report.settled.is_empty());
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+        assert!(!rows.session_root_protected(&TAIL).unwrap());
+    }
+
+    #[test]
+    fn a_head_for_a_different_binding_is_a_transient_refusal() {
+        let mut rows = account();
+        let mut binding = claim(&mut rows, TAIL, 1);
+        binding.wire_b3 = [0xEE; 32];
+        let heads = [SessionSettleHead {
+            binding,
+            matched: true,
+        }];
+        assert_eq!(
+            session_settle(&rows, &SESSION, &HOLDER, &[TAIL], &heads, 5).map(|(_, report)| report),
+            Err(RowsError::Conflict("session_settle_head_stale".into()))
+        );
+    }
+
+    #[test]
+    fn an_expired_claim_is_refused_without_a_refund_and_charged_off_once_at_delete() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let used = rows.registers().unwrap().used_bytes;
+        assert_eq!(used, WIRE_LEN);
+        let report = settle(&mut rows, &[TAIL], EXPIRY, true);
+        assert_eq!(report.refused, refusal("claim_expired"));
+        let object = rows.object(&TAIL).unwrap().unwrap();
+        assert_eq!(object.state, ObjectState::DeletePending);
+        assert_eq!(object.unreferenced_since, Some(EXPIRY));
+        assert_eq!(
+            rows.registers().unwrap().used_bytes,
+            used,
+            "no refund at refusal"
+        );
+        assert!(!rows.object_refunded(&TAIL).unwrap());
+
+        // A later delivery naming the same tail is refused again and still
+        // refunds nothing.
+        let report = settle(&mut rows, &[TAIL], EXPIRY + 1, true);
+        assert_eq!(report.refused, refusal("claim_expired"));
+        assert_eq!(rows.registers().unwrap().used_bytes, used);
+
+        delete_through_reclamation(&mut rows);
+        assert_eq!(rows.registers().unwrap().used_bytes, used - WIRE_LEN);
+    }
+
+    #[test]
+    fn an_unsettled_claim_past_expiry_is_swept_and_charged_off_once_at_delete() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let used = rows.registers().unwrap().used_bytes;
+        // The claim armed the shared reservation sweep for its expiry.
+        assert_eq!(
+            rows.task(TaskKind::ReservationSweep)
+                .unwrap()
+                .unwrap()
+                .deadline,
+            EXPIRY
+        );
+        assert_eq!(rows.earliest_session_claim_expiry(), Ok(Some(EXPIRY)));
+        assert_eq!(sweep_expired_session_claims(&rows, EXPIRY - 1), Ok(None));
+
+        let effects = sweep_expired_session_claims(&rows, EXPIRY)
+            .unwrap()
+            .unwrap();
+        rows.apply(&effects).unwrap();
+        let object = rows.object(&TAIL).unwrap().unwrap();
+        assert_eq!(object.state, ObjectState::DeletePending);
+        assert_eq!(object.unreferenced_since, Some(EXPIRY));
+        assert_eq!(
+            rows.registers().unwrap().used_bytes,
+            used,
+            "no refund at the sweep"
+        );
+        assert!(!rows.object_refunded(&TAIL).unwrap());
+        assert_eq!(rows.earliest_session_claim_expiry(), Ok(None));
+        assert_eq!(sweep_expired_session_claims(&rows, EXPIRY + 1), Ok(None));
+
+        delete_through_reclamation(&mut rows);
+        assert_eq!(rows.registers().unwrap().used_bytes, used - WIRE_LEN);
+    }
+
+    #[test]
+    fn an_unverified_claim_is_swept_once_it_expires() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let report = settle(&mut rows, &[TAIL], 5, false);
+        assert_eq!(report.refused, refusal("upload_unverified"));
+        let effects = sweep_expired_session_claims(&rows, EXPIRY)
+            .unwrap()
+            .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::DeletePending
+        );
+    }
+
+    #[test]
+    fn a_readopted_claim_rearms_the_sweep_for_its_fresh_expiry() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        rows.apply(
+            &sweep_expired_session_claims(&rows, EXPIRY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        rows.apply(&[Effect::SetTask(TaskRow {
+            kind: TaskKind::ReservationSweep,
+            cursor: None,
+            deadline: 1_000_000,
+        })])
+        .unwrap();
+        let mut again = rows.object(&TAIL).unwrap().unwrap();
+        again.claim_expiry = Some(EXPIRY * 3);
+        rows.apply(&session_claim(&rows, again, EXPIRY + 1).unwrap())
+            .unwrap();
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+        assert_eq!(
+            rows.task(TaskKind::ReservationSweep)
+                .unwrap()
+                .unwrap()
+                .deadline,
+            EXPIRY * 3
+        );
+    }
+
+    #[test]
+    fn a_claim_from_before_a_reseed_is_refused_and_charged_off_once_at_delete() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let used = rows.registers().unwrap().used_bytes;
+        let mut registers = rows.registers().unwrap();
+        registers.account_generation = 2;
+        rows.apply(&[
+            Effect::UpdateRegisters(registers),
+            Effect::SetReseedPending(vec![HOLDER]),
+        ])
+        .unwrap();
+        // Settlement does not wait for the devices to confirm the reseed.
+        assert!(rows.session_reseed_unacked().unwrap());
+        let report = settle(&mut rows, &[TAIL], 5, true);
+        assert_eq!(report.refused, refusal("claim_generation_superseded"));
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::DeletePending
+        );
+        assert_eq!(
+            rows.registers().unwrap().used_bytes,
+            used,
+            "no refund at refusal"
+        );
+
+        delete_through_reclamation(&mut rows);
+        assert_eq!(rows.registers().unwrap().used_bytes, used - WIRE_LEN);
+    }
+
+    #[test]
+    fn ids_that_are_not_this_sessions_claims_are_left_alone() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let publish_object = [0x60; 16];
+        rows.apply(&[Effect::InsertObject(ObjectRow {
+            object_id: publish_object,
+            object_type: crate::envelope::ObjectType::Slab as u8,
+            state: ObjectState::Live,
+            wire_len: 9,
+            wire_b3: [9; 32],
+            upload_seq: 0,
+            refcount: 1,
+            unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
+        })])
+        .unwrap();
+        let missing = [0x61; 16];
+        let report = settle(&mut rows, &[TAIL, publish_object, missing], 5, true);
+        assert_eq!(report.settled, vec![TAIL]);
+        assert_eq!(report.not_session_claims, vec![publish_object]);
+        assert_eq!(
+            report.refused,
+            vec![SessionSettleRefusal {
+                object_id: missing,
+                code: "session_claim_missing".into(),
+            }]
+        );
+        assert_eq!(
+            rows.session_roots(&SESSION, &HOLDER)
+                .unwrap()
+                .unwrap()
+                .roots,
+            vec![TAIL]
+        );
+        // Another session's delivery never settles this session's claim.
+        let other = [0x70; 16];
+        let (effects, report) = session_settle(&rows, &other, &HOLDER, &[TAIL], &[], 5).unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(report.not_session_claims, vec![TAIL]);
+    }
+
+    #[test]
+    fn a_full_holder_root_set_fails_the_delivery_transiently_until_attestation_shrinks_it() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let full: Vec<Effect> = (0..crate::cloud::token::MAX_PROTECTED_UNION as u64)
+            .map(|index| {
+                let mut object_id = [0x80; 16];
+                object_id[8..].copy_from_slice(&index.to_be_bytes());
+                Effect::InsertSessionRoot {
+                    session_ref: SESSION,
+                    device: HOLDER,
+                    object_id,
+                }
+            })
+            .collect();
+        rows.apply(&full).unwrap();
+        let heads = heads(&rows, &[TAIL], 5, true);
+        assert_eq!(
+            session_settle(&rows, &SESSION, &HOLDER, &[TAIL], &heads, 5).map(|(_, report)| report),
+            Err(RowsError::Conflict(
+                "session_settle_roots_cap_exceeded".into()
+            ))
+        );
+        assert_eq!(
+            rows.object(&TAIL).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+
+        // The device's next attestation replaces its set with a smaller one;
+        // the retried delivery then settles.
+        let Effect::InsertSessionRoot { object_id, .. } = full[0] else {
+            unreachable!()
+        };
+        rows.apply(&[Effect::RemoveSessionRoot {
+            session_ref: SESSION,
+            device: HOLDER,
+            object_id,
+        }])
+        .unwrap();
+        let report = settle(&mut rows, &[TAIL], 5, true);
+        assert_eq!(report.settled, vec![TAIL]);
+        assert_eq!(
+            rows.session_roots(&SESSION, &HOLDER)
+                .unwrap()
+                .unwrap()
+                .roots
+                .len(),
+            crate::cloud::token::MAX_PROTECTED_UNION
+        );
+    }
 }
 
 #[cfg(test)]

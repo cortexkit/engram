@@ -1,8 +1,15 @@
 //! Row-backed SESSION Durable Object.
+//!
+//! Besides the lease and token rows, this object owns the settlement outbox:
+//! every accepted token CAS stores its request, and this object's alarm
+//! delivers each stored request to the account Durable Object, which makes
+//! the session's claimed tails `Live` (`CLOUD_PLANE_V2.md` §5, step 7). The
+//! alarm is this object's own scheduler, separate from the account's.
 
 use crate::account_do::rows_sql::SqlBackend;
 use crate::session_sql_state::{
-    lease_status, process_session_request, SessionRequest, SessionRows, SessionRowsError,
+    drain_outbox, lease_status, outbox_plan, process_session_request, AlarmNext, DeliveryOutcome,
+    SessionEffect, SessionIdentity, SessionRequest, SessionRows, SessionRowsError, SettleDelivery,
     SqlSessionRows,
 };
 use worker::*;
@@ -10,36 +17,43 @@ use worker::*;
 #[durable_object]
 pub struct EngramSessionDo {
     state: State,
-    _env: Env,
+    env: Env,
 }
 
 impl DurableObject for EngramSessionDo {
     fn new(state: State, env: Env) -> Self {
-        Self { state, _env: env }
+        Self { state, env }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         if req.method() != Method::Post || !req.path().ends_with("/rows-op") {
             return Response::error("not found", 404);
         }
+        let identity = identity_from_path(&req.path());
         let request = match req.json::<SessionRequest>().await {
             Ok(request) => request,
             Err(_) => return Response::error("malformed_session_request", 400),
         };
-        let roots_device = match &request {
-            SessionRequest::LeaseRead { device } => *device,
-            _ => None,
+        let (roots_device, include_pending_outbox) = match &request {
+            SessionRequest::LeaseRead { device } => (*device, false),
+            SessionRequest::OutboxRead => (None, true),
+            _ => (None, false),
         };
         let now = Date::now().as_millis();
-        #[cfg(target_arch = "wasm32")]
-        let backend = std::sync::Arc::new(self.state.storage().sql());
-        #[cfg(not(target_arch = "wasm32"))]
-        let backend = std::sync::Arc::new(crate::account_do::rows_sql::MockSqlBackend::new());
+        let backend = self.backend();
         let result = self
-            .apply_request(std::sync::Arc::clone(&backend), request, now)
-            .await
-            .and_then(|()| SqlSessionRows::new(backend))
-            .and_then(|rows| lease_status(&rows, now, roots_device));
+            .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
+            .await;
+        let result = match result {
+            Ok(outbox_written) => {
+                if outbox_written {
+                    self.arm_delivery().await?;
+                }
+                SqlSessionRows::new(backend)
+                    .and_then(|rows| lease_status(&rows, now, roots_device, include_pending_outbox))
+            }
+            Err(error) => Err(error),
+        };
         match result {
             Ok(status) => Response::from_json(&status),
             Err(error) => Response::error(error.to_string(), 409),
@@ -47,25 +61,199 @@ impl DurableObject for EngramSessionDo {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        self.state.storage().delete_alarm().await?;
-        Response::ok("no session row task due")
+        let rows = SqlSessionRows::new(self.backend()).map_err(rows_error)?;
+        let Some(identity) = rows.identity().map_err(rows_error)? else {
+            self.state.storage().delete_alarm().await?;
+            return Response::ok("no session outbox");
+        };
+        let plan = outbox_plan(&rows, &identity).map_err(rows_error)?;
+        if plan.entries.is_empty() {
+            self.state.storage().delete_alarm().await?;
+            return Response::ok("session outbox empty");
+        }
+        let receipt_key = crate::receipt_key(&self.env)?;
+        let drained = drain_outbox(
+            plan,
+            async |delivery: &SettleDelivery| self.deliver(&identity, &receipt_key, delivery).await,
+            async |effects: Vec<SessionEffect>| {
+                self.in_transaction(self.backend(), move |rows| rows.apply(&effects))
+                    .await
+            },
+        )
+        .await;
+        match drained {
+            Ok(AlarmNext::RetryAfter(delay)) => {
+                // workers-rs interprets integer alarm times as delays.
+                self.state.storage().set_alarm(delay as i64).await?;
+            }
+            Ok(AlarmNext::PageDone) => {
+                if rows.pending_outbox(1).map_err(rows_error)?.is_empty() {
+                    self.state.storage().delete_alarm().await?;
+                } else {
+                    self.state.storage().set_alarm(1i64).await?;
+                }
+            }
+            Err(error) => {
+                // This object's own storage failed. Retry later rather than
+                // throwing, which the runtime would retry at its own pace.
+                console_error!("session outbox delivery could not record its outcome: {error}");
+                let failures = rows.delivery_failures().unwrap_or(0).saturating_add(1);
+                self.state
+                    .storage()
+                    .set_alarm(crate::session_sql_state::delivery_retry_delay(failures) as i64)
+                    .await?;
+            }
+        }
+        Response::ok("session outbox delivered")
     }
 }
 
+/// The request path is `/session/<account>/<session_ref hex>/rows-op`, as the
+/// account object's session route builds it.
+fn identity_from_path(path: &str) -> Option<SessionIdentity> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let ["session", account, session_ref, "rows-op"] = segments.as_slice() else {
+        return None;
+    };
+    let session_ref = hex_to_array::<16>(session_ref)?;
+    hex_to_array::<16>(account)?;
+    Some(SessionIdentity {
+        account: (*account).to_string(),
+        session_ref,
+    })
+}
+
+fn hex_to_array<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn rows_error(error: SessionRowsError) -> Error {
+    Error::RustError(error.to_string())
+}
+
 impl EngramSessionDo {
+    #[cfg(target_arch = "wasm32")]
+    fn backend(&self) -> std::sync::Arc<worker::SqlStorage> {
+        std::sync::Arc::new(self.state.storage().sql())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backend(&self) -> std::sync::Arc<crate::account_do::rows_sql::MockSqlBackend> {
+        std::sync::Arc::new(crate::account_do::rows_sql::MockSqlBackend::new())
+    }
+
+    /// Arm the delivery alarm unless one is already set. An alarm already
+    /// set may be a backoff after a failed delivery; a new token CAS does
+    /// not cut it short.
+    async fn arm_delivery(&self) -> Result<()> {
+        if self.state.storage().get_alarm().await?.is_none() {
+            self.state.storage().set_alarm(1i64).await?;
+        }
+        Ok(())
+    }
+
+    /// Send one outbox entry to the account object's internal settlement
+    /// route and classify the answer. Only a 200 carrying the account's
+    /// committed report counts as decided; anything else is transient.
+    async fn deliver(
+        &self,
+        identity: &SessionIdentity,
+        receipt_key: &[u8; 32],
+        delivery: &SettleDelivery,
+    ) -> DeliveryOutcome {
+        let attempt = async {
+            let body = serde_json::to_vec(delivery)?;
+            let mac = crate::session_settle_mac(receipt_key, &identity.account, &body);
+            let stub = self
+                .env
+                .durable_object("ENGRAM_ACCOUNT")?
+                .id_from_name(&identity.account)?
+                .get_stub()?;
+            let headers = Headers::new();
+            headers.set(crate::SESSION_SETTLE_MAC_HEADER, &mac)?;
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post)
+                .with_headers(headers)
+                .with_body(Some(body.into()));
+            let request =
+                Request::new_with_init(&crate::session_settle_url(&identity.account), &init)?;
+            let mut response = stub.fetch_with_request(request).await?;
+            let status = response.status_code();
+            let text = response.text().await?;
+            Ok::<_, Error>((status, text))
+        };
+        match attempt.await {
+            Ok((200, text)) => match serde_json::from_str(&text) {
+                Ok(report) => DeliveryOutcome::Settled(report),
+                Err(error) => {
+                    DeliveryOutcome::Transient(format!("settlement report unreadable: {error}"))
+                }
+            },
+            Ok((status, text)) => {
+                console_error!("session settlement answered {status}: {text}");
+                DeliveryOutcome::Transient(format!("{status}: {text}"))
+            }
+            Err(error) => {
+                console_error!("session settlement unreachable: {error}");
+                DeliveryOutcome::Transient(error.to_string())
+            }
+        }
+    }
+
     /// Decide and write one request inside a single storage transaction.
     /// A request writes several fact rows (a token CAS sets the head and adds
-    /// an outbox row), so they must commit together or not at all.
+    /// an outbox row), so they must commit together or not at all. Returns
+    /// whether the request wrote an outbox row, which the alarm must deliver.
     async fn apply_request<B: SqlBackend + 'static>(
         &self,
         backend: std::sync::Arc<B>,
         request: SessionRequest,
         now: u64,
-    ) -> std::result::Result<(), SessionRowsError> {
+        identity: Option<SessionIdentity>,
+    ) -> std::result::Result<bool, SessionRowsError> {
+        self.in_transaction(backend, move |rows| {
+            let mut effects = process_session_request(&*rows, request, now)?;
+            let outbox_written = effects
+                .iter()
+                .any(|effect| matches!(effect, SessionEffect::SetOutbox(_)));
+            if outbox_written {
+                // The alarm needs to know which account to deliver to. A
+                // request without the identity in its path cannot write an
+                // outbox row the alarm could never deliver.
+                let identity =
+                    identity.ok_or(SessionRowsError::Conflict("session_identity_missing"))?;
+                if rows.identity()?.as_ref() != Some(&identity) {
+                    effects.push(SessionEffect::SetIdentity(identity));
+                }
+            }
+            rows.apply(&effects)?;
+            Ok(outbox_written)
+        })
+        .await
+    }
+
+    /// Run row work in one storage transaction: all of its writes commit, or
+    /// none do.
+    async fn in_transaction<B, T, F>(
+        &self,
+        backend: std::sync::Arc<B>,
+        work: F,
+    ) -> std::result::Result<T, SessionRowsError>
+    where
+        B: SqlBackend + 'static,
+        T: 'static,
+        F: FnOnce(&mut SqlSessionRows<B>) -> std::result::Result<T, SessionRowsError> + 'static,
+    {
         let work = move || {
             let mut rows = SqlSessionRows::new(backend)?;
-            let effects = process_session_request(&rows, request, now)?;
-            rows.apply(&effects)
+            work(&mut rows)
         };
         #[cfg(target_arch = "wasm32")]
         {
@@ -89,8 +277,8 @@ impl EngramSessionDo {
             let result = outcome.borrow_mut().take();
             match (result, transaction) {
                 (Some(Err(error)), _) => Err(error),
-                (Some(Ok(())), Ok(())) => Ok(()),
-                (Some(Ok(())), Err(error)) | (None, Err(error)) => {
+                (Some(Ok(value)), Ok(())) => Ok(value),
+                (Some(Ok(_)), Err(error)) | (None, Err(error)) => {
                     Err(SessionRowsError::Storage(error.to_string()))
                 }
                 (None, Ok(())) => Err(SessionRowsError::Storage(
