@@ -3799,28 +3799,23 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let retention_n = params["retentionN"]
-            .as_u64()
-            .and_then(|value| u8::try_from(value).ok())
-            .ok_or((
-                "invalid_request".into(),
-                "retentionN must be an integer in the range 0..=8".into(),
-            ))?;
-        if retention_n > engram_core::cloud::gateway::MAX_RETENTION_N {
-            return Err((
-                "invalid_request".into(),
-                "retentionN must be in the range 0..=8".into(),
-            ));
-        }
+        let (keep_generations, keep_days) = retention_policy_params(params)?;
         let target = cloud_target(params).ok_or((
             "cloud_unconfigured".into(),
-            "workerUrl and accountJwt are required".into(),
+            "a cloud worker URL and account JWT are required to set retention policy".into(),
         ))?;
+        if target.jwt.is_empty() {
+            return Err((
+                "cloud_unconfigured".into(),
+                "an account JWT is required to set retention policy".into(),
+            ));
+        }
         signed_op_fresh(self, &target, kf, |target, current| {
             target.retention_set(
                 current.account_id,
                 current.device_seed,
-                u64::from(retention_n),
+                keep_generations,
+                keep_days,
             )
         })
     }
@@ -8311,6 +8306,32 @@ fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, String)> {
         "account_jwt_invalid".to_string(),
         format!("the account JWT sub is neither an account ULID nor 32-char hex: {sub:?}"),
     ))
+}
+
+fn retention_policy_params(
+    params: &serde_json::Value,
+) -> Result<(u64, Option<u32>), (String, String)> {
+    let keep_generations = params["keepGenerations"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or((
+            "invalid_request".into(),
+            "keepGenerations must be an integer >= 1".into(),
+        ))?;
+    let keep_days = match params.get("keepDays") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or((
+                    "invalid_request".into(),
+                    "keepDays must be an integer in the range 1..=4294967295".into(),
+                ))?,
+        ),
+    };
+    Ok((keep_generations, keep_days))
 }
 
 fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
@@ -13711,7 +13732,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: RETENTION_SET_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
-                    description: Some("Set how many published generations this account retains.".to_string()),
+                    description: Some("Set account retention: required keepGenerations (integer >= 1) and optional keepDays (integer 1..=4294967295). A generation is kept while it is among the newest generations or younger than the age window. Requires an account JWT and this device's signature.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_OP.to_string(),
@@ -13901,6 +13922,31 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_policy_params_accept_worker_range_and_reject_zero_by_field() {
+        assert_eq!(
+            retention_policy_params(&json!({"keepGenerations": 30, "keepDays": 30})).unwrap(),
+            (30, Some(30))
+        );
+        assert_eq!(
+            retention_policy_params(&json!({"keepGenerations": 30})).unwrap(),
+            (30, None)
+        );
+        for (params, field) in [
+            (json!({"keepGenerations": 0}), "keepGenerations"),
+            (json!({"keepGenerations": 30, "keepDays": 0}), "keepDays"),
+            (
+                json!({"keepGenerations": 30, "keepDays": 4294967296_u64}),
+                "keepDays",
+            ),
+            (json!({"retentionN": 3}), "keepGenerations"),
+        ] {
+            let (code, message) = retention_policy_params(&params).unwrap_err();
+            assert_eq!(code, "invalid_request");
+            assert!(message.contains(field), "{message}");
+        }
+    }
 
     /// A module whose connection closed must exit without waiting for blocking
     /// work still in flight. The blocking task here sleeps far longer than the
