@@ -40,11 +40,12 @@ text = path.read_text()
 replacements = {
     "m1": ("    branches: [master, 'train/**']", "    branches: [master]"),
     "m2": ("    branches: [master, 'train/**']", "    branches: ['train/**']"),
+    # Anchored on the step name only, so bumping the checkout action's
+    # version does not break this arm.
     "m3": (
-        "      - name: Checkout engram\n        uses: actions/checkout@v4",
+        "      - name: Checkout engram\n",
         "      - name: Checkout engram\n        if: >-\n"
-        "          github.ref == 'refs/heads/master'\n"
-        "        uses: actions/checkout@v4",
+        "          github.ref == 'refs/heads/master'\n",
     ),
     "m4": ("  group: ci-${{ github.ref }}", "  group: all-ci-runs"),
     "m5": ("\njobs:\n", "\n"),
