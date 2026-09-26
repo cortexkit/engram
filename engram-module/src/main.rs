@@ -3263,12 +3263,27 @@ impl EngramState {
                             data_dir,
                             plan,
                         } => {
+                            let config_home = config::config_home();
+                            let roots = engram_core::staging::CaptureRoots::new(
+                                &data_dir,
+                                config_home.as_deref(),
+                            );
+                            let absent_excluded = roots.absent_excluded_sources(&plan).ok();
                             for (entry_id, exclusion) in &plan.excluded {
-                                excluded.push(json!({
+                                let mut entry = json!({
                                     "entryId": entry_id,
                                     "class": format!("{:?}", exclusion.class),
                                     "reason": exclusion.reason,
-                                }));
+                                });
+                                if exclusion.class == engram_core::catalog::Class::Excluded {
+                                    entry["pathPresent"] =
+                                        json!(absent_excluded.as_ref().map(|absent| {
+                                            !absent
+                                                .iter()
+                                                .any(|(absent_id, _)| absent_id == entry_id)
+                                        }));
+                                }
+                                excluded.push(entry);
                             }
                             // The included side is ENUMERATED, not counted,
                             // and that symmetry with `excluded` above is the
@@ -9956,6 +9971,9 @@ impl EngramState {
                 let cause = match cause {
                     engram_core::staging::CaptureSkipCause::ExcludedRootSymlink => {
                         engram_store::GenerationCaptureSkipCause::ExcludedRootSymlink
+                    }
+                    engram_core::staging::CaptureSkipCause::ExcludedPathAbsent => {
+                        engram_store::GenerationCaptureSkipCause::ExcludedPathAbsent
                     }
                     engram_core::staging::CaptureSkipCause::NonRegularFilesystemEntry => {
                         engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry

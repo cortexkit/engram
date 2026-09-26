@@ -1085,8 +1085,54 @@ async fn fleet_discovery_backup() {
     let status: Value = serde_json::from_slice(&frame.body).unwrap();
     let excluded = status["result"]["excludedEntries"].as_array().unwrap();
     assert!(excluded.contains(&serde_json::json!({
-        "entryId": "alphamod/scratch", "class": "Excluded", "reason": "temporary diagnostics"
+        "entryId": "alphamod/scratch", "class": "Excluded", "reason": "temporary diagnostics",
+        "pathPresent": true
     })));
+
+    std::fs::remove_dir(alpha.join("scratch")).unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        54,
+        serde_json::json!({ "method": "backup.run", "params": {"captureOnly": true} }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let second: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(second["result"]["entries"], 1, "{second}");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        55,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let status: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert!(status["result"]["excludedEntries"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!({
+            "entryId": "alphamod/scratch", "class": "Excluded", "reason": "temporary diagnostics",
+            "pathPresent": false
+        })));
+    assert_eq!(
+        status["result"]["lastGeneration"]["skippedEntries"], 1,
+        "{status}"
+    );
+    assert_eq!(
+        status["result"]["lastGeneration"]["skips"][0]["entryId"],
+        "alphamod/scratch"
+    );
+    assert_eq!(
+        status["result"]["lastGeneration"]["skips"][0]["cause"],
+        "excluded_path_absent"
+    );
 
     // Restore alpha's entry into a fresh root.
     let restore_root = daemon.temp_dir.join("fleet-restored");

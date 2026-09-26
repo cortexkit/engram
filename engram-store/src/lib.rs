@@ -1119,6 +1119,7 @@ type GenerationTuple = (
 #[serde(rename_all = "snake_case")]
 pub enum GenerationCaptureSkipCause {
     ExcludedRootSymlink,
+    ExcludedPathAbsent,
     NonRegularFilesystemEntry,
     UnimplementedMechanism,
 }
@@ -1127,6 +1128,7 @@ impl GenerationCaptureSkipCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ExcludedRootSymlink => "excluded_root_symlink",
+            Self::ExcludedPathAbsent => "excluded_path_absent",
             Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
             Self::UnimplementedMechanism => "unimplemented_mechanism",
         }
