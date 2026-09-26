@@ -151,8 +151,17 @@ at most 30 minutes, verified by the edge against `/.well-known/jwks.json`.
 **Session plane.** The session writer streams sealed tail slabs and checkpoint
 tokens under a lease. `SessionClaimBatch` runs on the account object, because
 the quota ledger lives there. Lease, `TokenHeadCas`, roots attestation and the
-outbox are forwarded to the session object's rows. `SESSION_WRITER_CONTRACT.md`
-fixes the writer's closed error set.
+outbox are forwarded to the session object's rows. Each accepted token CAS
+stores an outbox entry and arms the session object's alarm. The alarm delivers
+each entry to the account object's internal `/account/<id>/session-settle`
+route, which the edge never forwards and which is MAC-checked under a key
+derived from `RECEIPT_KEY`. There, in one transaction, the account object
+makes this session's R2-verified claims `Live` and adds them to the holder's
+session roots. It refuses expired and pre-reseed claims without a refund. The
+session object deletes the entry once the account has answered. A terminal
+refusal is instead recorded on the entry and shown by lease reads. A
+transient failure retries with backoff. `SESSION_WRITER_CONTRACT.md` fixes the
+writer's closed error set and the settlement refusal codes.
 
 **Reclamation.** Retention and deletion are server-side row policy
 (`cloud/reclamation.rs`, `cloud/reconstruction.rs`), exposed on

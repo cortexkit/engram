@@ -1902,8 +1902,9 @@ pub fn session_claim<S: AccountRows>(
     ])
 }
 
-/// The binding R2 must hold for one session claim before settlement may make
-/// it `Live`: the claim row's own length and digest.
+/// One session claim's recorded type, length and digest. The object stored in
+/// R2 (the object store) must match them before settlement may make the claim
+/// `Live`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionSettleBinding {
     pub object_id: ObjectId,
@@ -1912,9 +1913,9 @@ pub struct SessionSettleBinding {
     pub wire_b3: [u8; 32],
 }
 
-/// What R2's own record said about one [`SessionSettleBinding`]: `matched`
-/// is true only when the object exists with exactly that size and `b3`
-/// metadata.
+/// The result of an R2 HEAD request for one [`SessionSettleBinding`]:
+/// `matched` is true only when the object exists in R2 with exactly that size
+/// and `b3` digest metadata.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionSettleHead {
     pub binding: SessionSettleBinding,
@@ -1947,7 +1948,7 @@ pub struct SessionSettleReport {
 enum SettleDecision {
     AlreadySettled,
     NotSessionClaim,
-    /// A `Claimed` row whose settlement depends on R2's record of its bytes.
+    /// A `Claimed` row that can settle only once an R2 HEAD confirms its bytes.
     NeedsHead(SessionSettleBinding),
     /// A terminal refusal; `expire` also retires a still-`Claimed` row.
     Refuse {
@@ -2005,7 +2006,8 @@ fn settle_decision<S: AccountRows>(
     })
 }
 
-/// The claims one settlement delivery must R2-head before it can decide:
+/// The claims whose bytes a settlement delivery must confirm with an R2 HEAD
+/// request before it can decide:
 /// this session's `Claimed`, unexpired, current-generation rows among `ids`.
 /// Read outside the write transaction; [`session_settle`] re-reads every
 /// row inside it, because the heads are awaited in between.
