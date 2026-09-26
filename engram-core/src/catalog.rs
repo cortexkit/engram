@@ -20,6 +20,7 @@ pub enum Class {
     Portable,
     DeviceLocal,
     Rebuild,
+    Excluded,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -125,11 +126,15 @@ pub struct Descriptor {
 pub struct EntryDecl {
     pub entry_id: String,
     pub class: Class,
+    /// Why the owner assigned this class; mandatory for deliberate exclusions.
+    #[serde(default)]
+    pub reason: Option<String>,
     pub mechanism: CaptureMechanism,
     /// Root-relative path of the entry's data (file or directory).
     /// OPTIONAL for owner-export entries (capture calls the op; no
     /// path exists) and for device-local/rebuild entries (their path
     /// is exclusion documentation, not a capture instruction).
+    /// Deliberately excluded entries must name a path so drift can be detected.
     #[serde(default)]
     pub path: Option<String>,
     /// Which typed root `path` resolves against.
@@ -156,6 +161,7 @@ pub enum CatalogError {
     PathEscape(String),
     /// OwnerExport entry without an export contract version.
     MissingExportContract(String),
+    MissingExclusionReason(String),
     /// A PORTABLE entry ID cannot derive a canonical restore filesystem key.
     InvalidPortableEntryId(String),
     /// Two PORTABLE entry IDs derive restore filesystem keys that compare equal.
@@ -166,23 +172,29 @@ pub enum CatalogError {
     },
 }
 
-/// A walkable capture plan: PORTABLE entries only, with validated
-/// root-relative paths. DEVICE-LOCAL and REBUILD entries are recorded
-/// as excluded (visible in status output — exclusion is honest, §13).
+/// A walkable capture plan: portable entries have validated root-relative
+/// paths; non-portable entries remain visible in status but are not captured.
 #[derive(Debug)]
 pub struct CapturePlan {
     pub module_id: String,
     pub include: Vec<PlannedEntry>,
-    pub excluded: BTreeMap<String, Class>,
-    /// Excluded filetrees whose declared roots can still be checked for an
-    /// explicit symlink skip without walking or capturing their contents.
+    pub excluded: BTreeMap<String, Exclusion>,
+    /// Non-portable filetrees for symlink reporting, plus deliberately excluded
+    /// paths of any mechanism for the source-absence preflight.
     pub excluded_filetrees: Vec<ExcludedFiletree>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Exclusion {
+    pub class: Class,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct ExcludedFiletree {
     pub entry_id: String,
     pub class: Class,
+    pub mechanism: CaptureMechanism,
     pub rel_path: PathBuf,
     pub root: EntryRoot,
 }
@@ -191,6 +203,7 @@ pub struct ExcludedFiletree {
 pub struct PlannedEntry {
     pub entry_id: String,
     pub mechanism: CaptureMechanism,
+    pub reason: Option<String>,
     /// Empty for owner-export entries (capture calls the op).
     pub rel_path: PathBuf,
     pub root: EntryRoot,
@@ -241,6 +254,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                 include.push(PlannedEntry {
                     entry_id: e.entry_id,
                     mechanism: e.mechanism,
+                    reason: e.reason,
                     rel_path: rel,
                     root: e.root,
                     cursor_authority: e.cursor_authority,
@@ -249,18 +263,36 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                     validate_hook: e.validate_hook,
                 });
             }
-            c @ (Class::DeviceLocal | Class::Rebuild) => {
-                if e.mechanism == CaptureMechanism::Filetree {
-                    if let Some(rel_path) = e.path.as_deref().and_then(validate_rel_path) {
+            c @ (Class::DeviceLocal | Class::Rebuild | Class::Excluded) => {
+                if c == Class::Excluded && e.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                    return Err(CatalogError::MissingExclusionReason(e.entry_id));
+                }
+                if c == Class::Excluded && e.path.is_none() {
+                    return Err(CatalogError::Malformed(format!(
+                        "{}: excluded entry requires a path",
+                        e.entry_id
+                    )));
+                }
+                if e.mechanism == CaptureMechanism::Filetree || c == Class::Excluded {
+                    if let Some(path) = e.path.as_deref() {
+                        let rel_path = validate_rel_path(path)
+                            .ok_or_else(|| CatalogError::PathEscape(path.to_owned()))?;
                         excluded_filetrees.push(ExcludedFiletree {
                             entry_id: e.entry_id.clone(),
                             class: c,
+                            mechanism: e.mechanism,
                             rel_path,
                             root: e.root,
                         });
                     }
                 }
-                excluded.insert(e.entry_id, c);
+                excluded.insert(
+                    e.entry_id,
+                    Exclusion {
+                        class: c,
+                        reason: e.reason,
+                    },
+                );
             }
         }
     }
@@ -396,7 +428,7 @@ mod tests {
             })
         );
         assert_eq!(p.excluded.len(), 2);
-        assert_eq!(p.excluded["lease"], Class::DeviceLocal);
+        assert_eq!(p.excluded["lease"].class, Class::DeviceLocal);
     }
 
     #[test]
@@ -575,8 +607,59 @@ mod tests {
         let plan = plan(&json).expect("excluded declarations remain non-capture metadata");
         assert!(plan.include.is_empty());
         assert_eq!(plan.excluded.len(), 1);
-        assert_eq!(plan.excluded["scratch"], Class::Rebuild);
+        assert_eq!(plan.excluded["scratch"].class, Class::Rebuild);
         assert_eq!(plan.excluded_filetrees.len(), 2);
+    }
+
+    #[test]
+    fn excluded_requires_reason_and_declared_path_by_name() {
+        for reason in [None, Some(""), Some("  ")] {
+            let json = serde_json::json!({
+                "schema_version": 1, "module_id": "thalamus",
+                "entries": [{"entry_id": "scratch", "class": "excluded",
+                    "mechanism": "filetree", "path": "scratch", "reason": reason}]
+            });
+            assert_eq!(
+                plan(&json.to_string()).unwrap_err(),
+                CatalogError::MissingExclusionReason("scratch".into())
+            );
+        }
+        let json = base(
+            r#"{"entry_id":"scratch","class":"excluded","mechanism":"filetree","reason":"ephemeral"}"#,
+        );
+        assert!(
+            matches!(plan(&json), Err(CatalogError::Malformed(message)) if message.contains("scratch"))
+        );
+    }
+
+    #[test]
+    fn excluded_and_other_class_reasons_survive_planning() {
+        let json = base(
+            r#"{"entry_id":"docs","class":"portable","mechanism":"filetree","path":"docs","reason":"user documents"},
+               {"entry_id":"scratch","class":"excluded","mechanism":"filetree","path":"scratch","reason":"temporary output"},
+               {"entry_id":"lease","class":"device-local","mechanism":"filetree","reason":"bound to device"},
+               {"entry_id":"index","class":"rebuild","mechanism":"filetree","reason":"derived index"}"#,
+        );
+        let plan = plan(&json).unwrap();
+        assert_eq!(plan.include.len(), 1);
+        assert_eq!(plan.include[0].reason.as_deref(), Some("user documents"));
+        assert_eq!(plan.excluded.len(), 3);
+        assert_eq!(
+            plan.excluded["scratch"],
+            Exclusion {
+                class: Class::Excluded,
+                reason: Some("temporary output".into())
+            }
+        );
+        assert_eq!(
+            plan.excluded["lease"].reason.as_deref(),
+            Some("bound to device")
+        );
+        assert_eq!(
+            plan.excluded["index"].reason.as_deref(),
+            Some("derived index")
+        );
+        assert_eq!(plan.excluded_filetrees.len(), 1);
     }
 
     #[test]

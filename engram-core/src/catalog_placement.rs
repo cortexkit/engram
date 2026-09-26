@@ -449,8 +449,17 @@ impl Preflight {
                             }
                         );
                     }
-                    for (entry_id, class) in &plan.excluded {
-                        let _ = writeln!(out, "  {entry_id:<34} {:<12} excluded ({class:?})", "-");
+                    for (entry_id, exclusion) in &plan.excluded {
+                        let reason = exclusion
+                            .reason
+                            .as_deref()
+                            .map(|reason| format!(": {reason}"))
+                            .unwrap_or_default();
+                        let _ = writeln!(
+                            out,
+                            "  {entry_id:<34} {:<12} excluded ({:?}){reason}",
+                            "-", exclusion.class,
+                        );
                     }
                 }
                 Finding::Misplaced { placement, .. } => {
@@ -678,6 +687,22 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn preflight_report_names_deliberate_exclusion_and_reason() {
+        let root = tempdir();
+        let dir = root.join("owner");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(DESCRIPTOR_FILENAME),
+            r#"{"schema_version":1,"module_id":"owner","entries":[
+                {"entry_id":"owner/scratch","class":"excluded","mechanism":"filetree","path":"scratch","reason":"disposable diagnostics"}
+            ]}"#,
+        ).unwrap();
+        let report = preflight(&root, ScanCoverage::WholeFleet).unwrap().report();
+        assert!(report.contains("owner/scratch"));
+        assert!(report.contains("excluded (Excluded): disposable diagnostics"));
     }
 
     fn enrolled(ids: &[&str]) -> EnrolledModules {

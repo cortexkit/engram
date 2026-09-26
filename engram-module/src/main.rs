@@ -3263,10 +3263,11 @@ impl EngramState {
                             data_dir,
                             plan,
                         } => {
-                            for (entry_id, class) in &plan.excluded {
+                            for (entry_id, exclusion) in &plan.excluded {
                                 excluded.push(json!({
                                     "entryId": entry_id,
-                                    "class": format!("{class:?}"),
+                                    "class": format!("{:?}", exclusion.class),
+                                    "reason": exclusion.reason,
                                 }));
                             }
                             // The included side is ENUMERATED, not counted,

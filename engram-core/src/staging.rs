@@ -451,8 +451,8 @@ impl<'a> CaptureRoots<'a> {
         }
     }
 
-    /// Every portable entry of `plan` whose source is absent, by entry id, with
-    /// the path that was looked for. A stat per entry, no walk: this is the
+    /// Every portable or deliberately excluded entry whose source is absent,
+    /// by entry id and the path that was looked for. A stat per entry, no walk: this is the
     /// cheap preflight that lets a caller refuse a whole fleet generation
     /// before creating a staging directory, rather than after another entry
     /// has already staged gigabytes.
@@ -461,12 +461,22 @@ impl<'a> CaptureRoots<'a> {
         plan: &CapturePlan,
     ) -> Result<Vec<(String, PathBuf)>, StageError> {
         let mut absent = Vec::new();
-        for entry in &plan.include {
-            let path = self.resolve(entry.root)?.join(&entry.rel_path);
+        for (entry_id, root, rel_path) in plan
+            .include
+            .iter()
+            .map(|entry| (&entry.entry_id, entry.root, &entry.rel_path))
+            .chain(
+                plan.excluded_filetrees
+                    .iter()
+                    .filter(|entry| entry.class == crate::catalog::Class::Excluded)
+                    .map(|entry| (&entry.entry_id, entry.root, &entry.rel_path)),
+            )
+        {
+            let path = self.resolve(root)?.join(rel_path);
             match fs::symlink_metadata(&path) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    absent.push((entry.entry_id.clone(), path));
+                    absent.push((entry_id.clone(), path));
                 }
                 Err(e) => return Err(StageError::Io(e)),
             }
@@ -682,6 +692,9 @@ impl Staging<'_> {
         // Excluded filetrees are never walked, but a symlink at their declared
         // root is still an observable skip rather than an unexplained omission.
         for entry in &plan.excluded_filetrees {
+            if entry.mechanism != crate::catalog::CaptureMechanism::Filetree {
+                continue;
+            }
             let Ok(base) = roots.resolve(entry.root) else {
                 continue;
             };
@@ -690,6 +703,7 @@ impl Staging<'_> {
                 let class = match entry.class {
                     crate::catalog::Class::DeviceLocal => "device-local",
                     crate::catalog::Class::Rebuild => "rebuild",
+                    crate::catalog::Class::Excluded => "excluded",
                     crate::catalog::Class::Portable => "excluded portable",
                 };
                 journal.record_skip(
@@ -2309,6 +2323,7 @@ mod sweep_tests {
             include: vec![PlannedEntry {
                 entry_id: "m/file".to_owned(),
                 mechanism: CaptureMechanism::Filetree,
+                reason: None,
                 rel_path: declared_path.clone(),
                 root: EntryRoot::Data,
                 cursor_authority: CursorAuthority::Offset,
@@ -2528,6 +2543,25 @@ mod sweep_tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(captured, vec![b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    #[test]
+    fn excluded_path_absence_is_reported_by_the_source_preflight() {
+        let src = tempdir("excluded-preflight");
+        fs::create_dir_all(src.join("present")).unwrap();
+        let descriptor = r#"{"schema_version":1,"module_id":"m","entries":[
+            {"entry_id":"m/present","class":"excluded","mechanism":"whole-db","path":"present","reason":"not backed up by policy"},
+            {"entry_id":"m/absent","class":"excluded","mechanism":"filetree","path":"missing","reason":"temporary data"},
+            {"entry_id":"m/optional","class":"device-local","mechanism":"filetree","path":"also-missing"}
+        ]}"#;
+        let plan = crate::catalog::plan(descriptor).unwrap();
+        assert!(plan.include.is_empty());
+        assert_eq!(
+            CaptureRoots::data(&src)
+                .absent_portable_sources(&plan)
+                .unwrap(),
+            vec![("m/absent".into(), src.join("missing"))]
+        );
     }
 
     /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
@@ -3249,6 +3283,7 @@ mod capture_hold_tests {
             include: vec![PlannedEntry {
                 entry_id: "owner/tree".to_owned(),
                 mechanism: CaptureMechanism::Filetree,
+                reason: None,
                 rel_path: PathBuf::from("tree"),
                 root: EntryRoot::Data,
                 cursor_authority: CursorAuthority::Offset,
