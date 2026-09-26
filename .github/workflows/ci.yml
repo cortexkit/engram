@@ -22,7 +22,7 @@ jobs:
         working-directory: engram
     steps:
       - name: Checkout engram
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: engram
 
@@ -40,10 +40,12 @@ jobs:
           rustup target add wasm32-unknown-unknown
 
       - name: Node runtime for Wrangler
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
+      # Still runs on node20 as of v3.0.1 (its action.yml declares it). Bump
+      # when upstream ships a node24 release; checked 2026-09-26.
       - uses: useblacksmith/rust-cache@v3
         with:
           workspaces: engram
