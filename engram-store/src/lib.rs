@@ -1251,6 +1251,16 @@ pub struct RestoreRow {
     pub detail_blob: Option<Vec<u8>>,
 }
 
+/// One restore run as a whole: the distinct states its entries are in and the
+/// newest `updated_at` of any of its rows. When every entry is Committed, that
+/// newest time is when the run finished committing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreRunSummary {
+    pub restore_id: [u8; 16],
+    pub states: std::collections::BTreeSet<String>,
+    pub last_updated_at: i64,
+}
+
 /// Durable cross-module restore run. The command id and resolved participant
 /// plan digest are persisted before any owner call so a response-loss retry can
 /// safely replay only the same run.
@@ -3512,6 +3522,56 @@ impl EngramStore {
                 Ok(rows)
             })
             .map_err(Into::into)
+    }
+
+    /// Every restore run in the journal, one summary per `restore_id`, ordered
+    /// by `restore_id`.
+    pub fn restore_run_summaries(&self) -> Result<Vec<RestoreRunSummary>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT restore_id, state, MAX(updated_at) FROM restore_journal
+                     GROUP BY restore_id, state ORDER BY restore_id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid restore id")?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut summaries: Vec<RestoreRunSummary> = Vec::new();
+                for (restore_id, state, updated_at) in rows {
+                    match summaries.last_mut() {
+                        Some(last) if last.restore_id == restore_id => {
+                            last.states.insert(state);
+                            last.last_updated_at = last.last_updated_at.max(updated_at);
+                        }
+                        _ => summaries.push(RestoreRunSummary {
+                            restore_id,
+                            states: std::collections::BTreeSet::from([state]),
+                            last_updated_at: updated_at,
+                        }),
+                    }
+                }
+                Ok(summaries)
+            })
+            .map_err(Into::into)
+    }
+
+    /// Delete every journal row of one restore run. The caller decides the run
+    /// is finished and past retention; this only removes the rows.
+    pub fn delete_restore_run(&self, restore_id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM restore_journal WHERE restore_id = ?1",
+                params![restore_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     // ---- cross-module unit restore ---------------------------------------
@@ -6708,6 +6768,38 @@ mod tests {
             detail_blob: None,
         });
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn restore_run_summaries_group_states_and_delete_removes_one_run() {
+        let (_dir, s) = store();
+        for (rid, entry, state) in [
+            ([2; 16], "a", "committed"),
+            ([2; 16], "b", "committed"),
+            ([1; 16], "a", "prepared"),
+            ([1; 16], "b", "rolled_back"),
+        ] {
+            s.put_restore_state(&RestoreRow {
+                restore_id: rid,
+                entry_id: entry.into(),
+                state: state.into(),
+                detail_blob: None,
+            })
+            .unwrap();
+        }
+        let summaries = s.restore_run_summaries().unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].restore_id, [1; 16]);
+        assert_eq!(
+            summaries[0].states,
+            ["prepared".to_string(), "rolled_back".to_string()].into()
+        );
+        assert_eq!(summaries[1].states, ["committed".to_string()].into());
+        assert!(summaries[1].last_updated_at > 0);
+
+        s.delete_restore_run([1; 16]).unwrap();
+        assert!(s.restore_rows([1; 16]).unwrap().is_empty());
+        assert_eq!(s.restore_rows([2; 16]).unwrap().len(), 2);
     }
 
     #[test]

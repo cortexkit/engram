@@ -113,6 +113,13 @@ pub enum RestoreError {
         path: PathBuf,
         link_target: Option<PathBuf>,
     },
+    /// A finished run's work directory holds something other than the empty
+    /// `tmp` and `undo` directories a completed run leaves behind, or a path
+    /// in it is a link. It may be the only copy of displaced data, so it is
+    /// left in place for an operator to inspect.
+    UnexpectedWorkContent {
+        path: PathBuf,
+    },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
     #[cfg(feature = "capture-db")]
@@ -922,6 +929,81 @@ pub fn reclaim_prepared_temp_root(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Resolve `root/name` for a per-run directory, where `name` must be exactly
+/// one ordinary path component, and refuse when the result exists but is not a
+/// real directory (a link or a file). `Ok(None)` means nothing is there.
+fn per_run_dir(root: &Path, name: &str) -> Result<Option<PathBuf>, RestoreError> {
+    let path = one_child_beneath(root, name).ok_or_else(|| {
+        RestoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("restore run directory name '{name}' is not one path component"),
+        ))
+    })?;
+    refuse_symlinks_beneath(root, &path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(path)),
+        Ok(_) => Err(RestoreError::UnexpectedWorkContent { path }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(RestoreError::TargetRead { path, source }),
+    }
+}
+
+/// Remove the work directory `restore_root/run_name` of a run whose entries
+/// are all finished (Committed or RolledBack) and whose undo trees have been
+/// retired. The caller owns that journal check; this function owns the
+/// filesystem check, which is independent of it: the directory is removed
+/// only when it contains nothing but an empty `tmp` and an empty `undo`
+/// directory. Anything else -- an undo tree kept because it held data the
+/// user did not consent to lose, a leftover temp tree, a link -- refuses with
+/// `UnexpectedWorkContent` and nothing is deleted. Each directory is removed
+/// with `remove_dir`, which fails on a non-empty directory, so a file that
+/// appears between the check and the removal is never deleted either.
+///
+/// Returns the removed path, or `None` when there was no directory.
+pub fn remove_finished_work_dir(
+    restore_root: &Path,
+    run_name: &str,
+) -> Result<Option<PathBuf>, RestoreError> {
+    let Some(work_dir) = per_run_dir(restore_root, run_name)? else {
+        return Ok(None);
+    };
+    let mut children = Vec::new();
+    for child in fs::read_dir(&work_dir)? {
+        let child = child?;
+        let path = child.path();
+        let expected_name = matches!(child.file_name().to_str(), Some("tmp" | "undo"));
+        let real_dir = fs::symlink_metadata(&path)?.is_dir();
+        if !expected_name || !real_dir || fs::read_dir(&path)?.next().is_some() {
+            return Err(RestoreError::UnexpectedWorkContent { path });
+        }
+        children.push(path);
+    }
+    for child in children {
+        fs::remove_dir(&child)?;
+    }
+    fs::remove_dir(&work_dir)?;
+    Ok(Some(work_dir))
+}
+
+/// Delete the pre-restore copy directory `backup_root/run_name` and all of
+/// its contents. The caller decides that the copy has expired and that its
+/// run is Committed; this function only enforces containment: `run_name` must
+/// be a single path component, and neither `backup_root` nor the run's
+/// directory may be a link. `remove_dir_all` does not follow links found
+/// inside the tree, so nothing outside it is touched.
+///
+/// Returns the removed path, or `None` when there was no directory.
+pub fn remove_pre_restore_copy(
+    backup_root: &Path,
+    run_name: &str,
+) -> Result<Option<PathBuf>, RestoreError> {
+    let Some(copy) = per_run_dir(backup_root, run_name)? else {
+        return Ok(None);
+    };
+    fs::remove_dir_all(&copy)?;
+    Ok(Some(copy))
 }
 
 /// One planned file action, dry-run output (nothing was written).
@@ -2291,6 +2373,118 @@ mod tests {
         assert_eq!(j.0["configs/tree"], RestoreState::Committed);
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
         assert!(!work.join("undo").join("configs_tree").exists());
+    }
+
+    fn committed_run(label: &str, retain: Option<PathBuf>) -> PathBuf {
+        let (work, live, source, entries) = run_setup(label);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live)]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: retain,
+            unconsented_backup_dir: None,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut j,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(j.0["configs/tree"], RestoreState::Committed);
+        work
+    }
+
+    fn split_run_dir(work: &Path) -> (PathBuf, String) {
+        (
+            work.parent().unwrap().to_path_buf(),
+            work.file_name().unwrap().to_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn committed_run_leaves_no_work_directory() {
+        let work = committed_run("workdir-clean", None);
+        // A committed run leaves exactly the empty tmp and undo trees.
+        assert!(work.join("tmp").is_dir() && work.join("undo").is_dir());
+        let (root, name) = split_run_dir(&work);
+        assert_eq!(
+            remove_finished_work_dir(&root, &name).unwrap(),
+            Some(work.clone())
+        );
+        assert!(!work.exists());
+        // Idempotent: nothing to remove the second time.
+        assert_eq!(remove_finished_work_dir(&root, &name).unwrap(), None);
+    }
+
+    #[test]
+    fn finished_work_directory_with_unexpected_content_is_refused_intact() {
+        let (root, name) = split_run_dir(&committed_run("workdir-kept-undo", None));
+        let work = root.join(&name);
+        let kept = work.join("undo").join("configs_tree");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("only-copy"), b"x").unwrap();
+        match remove_finished_work_dir(&root, &name) {
+            Err(RestoreError::UnexpectedWorkContent { path }) => {
+                assert_eq!(path, work.join("undo"))
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(kept.join("only-copy")).unwrap(), b"x");
+
+        fs::remove_dir_all(work.join("undo")).unwrap();
+        fs::write(work.join("stray"), b"y").unwrap();
+        assert!(matches!(
+            remove_finished_work_dir(&root, &name),
+            Err(RestoreError::UnexpectedWorkContent { .. })
+        ));
+        assert!(work.join("stray").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn per_run_removals_refuse_links_and_multi_component_names() {
+        let root = tempdir("per-run-links");
+        let outside = tempdir("per-run-outside");
+        fs::write(outside.join("keep"), b"k").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        assert!(matches!(
+            remove_pre_restore_copy(&root, "linked"),
+            Err(RestoreError::SymlinkInPath { .. })
+        ));
+        assert!(matches!(
+            remove_finished_work_dir(&root, "linked"),
+            Err(RestoreError::SymlinkInPath { .. })
+        ));
+        assert!(remove_pre_restore_copy(&root, "a/b").is_err());
+        assert!(remove_pre_restore_copy(&root, "..").is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"k");
+        assert!(fs::symlink_metadata(root.join("linked")).is_ok());
+    }
+
+    #[test]
+    fn pre_restore_copy_removal_deletes_only_the_named_run() {
+        let backups = tempdir("per-run-backups");
+        let work = committed_run("copy-removal", Some(backups.join("run-a")));
+        assert!(backups
+            .join("run-a")
+            .join("configs_tree")
+            .join("a.toml")
+            .exists());
+        fs::create_dir_all(backups.join("run-b")).unwrap();
+        assert_eq!(
+            remove_pre_restore_copy(&backups, "run-a").unwrap(),
+            Some(backups.join("run-a"))
+        );
+        assert!(!backups.join("run-a").exists());
+        assert!(backups.join("run-b").is_dir());
+        assert_eq!(remove_pre_restore_copy(&backups, "run-a").unwrap(), None);
+        let (root, name) = split_run_dir(&work);
+        assert!(remove_finished_work_dir(&root, &name).unwrap().is_some());
     }
 
     #[test]
