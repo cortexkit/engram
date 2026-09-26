@@ -19,7 +19,7 @@ mod rows_sql;
 
 use ed25519_dalek::SigningKey;
 use engram_core::envelope::{self, Encoding, ObjectContext};
-use real_worker::{hex, runtime_availability, RuntimeAvailability, WorkerHarness};
+use real_worker::{hex, WorkerHarness};
 use rows_sql::*;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

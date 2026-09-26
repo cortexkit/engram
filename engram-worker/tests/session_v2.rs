@@ -1,7 +1,7 @@
 use engram_worker_harness as real_worker;
 
 use ed25519_dalek::SigningKey;
-use real_worker::{runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness};
+use real_worker::{V2Credential, WorkerHarness};
 
 fn hex16(value: [u8; 16]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
