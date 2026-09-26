@@ -764,19 +764,21 @@ impl CloudTarget {
         &self,
         account_id: [u8; 16],
         device_seed: [u8; 32],
-        keep_last_n: u64,
+        keep_generations: u64,
+        keep_days: Option<u32>,
     ) -> Result<serde_json::Value, CloudError> {
-        if keep_last_n == 0 {
+        if keep_generations == 0 || keep_days == Some(0) {
             return Err(CloudError::Http(
-                "retention policy requires keepLastN >= 1".into(),
+                "retention policy requires keepGenerations >= 1 and keepDays >= 1 when present"
+                    .into(),
             ));
         }
         let mutation = self.post_lifecycle_act(
             &account_id,
             &ed25519_dalek::SigningKey::from_bytes(&device_seed),
             engram_core::control::LifecycleAct::RetentionPolicySet {
-                keep_generations: keep_last_n,
-                keep_days: None,
+                keep_generations,
+                keep_days,
             },
         );
         let state = self.get_state(&account_id);
@@ -785,10 +787,15 @@ impl CloudTarget {
                 if state
                     .get("retention_keep_generations")
                     .and_then(serde_json::Value::as_u64)
-                    == Some(keep_last_n)
+                    == Some(keep_generations)
                     && state
                         .get("retention_keep_days")
-                        .is_some_and(serde_json::Value::is_null) =>
+                        .and_then(serde_json::Value::as_u64)
+                        == keep_days.map(u64::from)
+                    && (keep_days.is_some()
+                        || state
+                            .get("retention_keep_days")
+                            .is_none_or(serde_json::Value::is_null)) =>
             {
                 Ok(serde_json::json!({ "applied": true }))
             }

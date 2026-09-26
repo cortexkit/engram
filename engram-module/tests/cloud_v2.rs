@@ -3482,12 +3482,29 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
             }
         };
 
+        for (corr, params, field) in [
+            (16, json!({ "keepGenerations": 0 }), "keepGenerations"),
+            (17, json!({ "keepGenerations": 30, "keepDays": 0 }), "keepDays"),
+            (18, json!({ "retentionN": 3 }), "keepGenerations"),
+        ] {
+            let invalid = rpc_error(&mut consumer, route, corr, "engram.retention_set", params).await;
+            assert!(invalid.to_string().contains(field), "{invalid}");
+        }
+        let missing_jwt = rpc_error(
+            &mut consumer,
+            route,
+            19,
+            "engram.retention_set",
+            json!({ "keepGenerations": 30, "workerUrl": worker_url }),
+        )
+        .await;
+        assert!(missing_jwt.to_string().contains("account JWT"), "{missing_jwt}");
         let set = rpc(
             &mut consumer,
             route,
             20,
             "engram.retention_set",
-            json!({ "retentionN": 3, "workerUrl": worker_url, "accountJwt": account_jwt }),
+            json!({ "keepGenerations": 30, "keepDays": 30, "workerUrl": worker_url, "accountJwt": account_jwt }),
         )
         .await;
         assert_eq!(set["result"]["applied"], json!(true), "{set}");
@@ -3495,16 +3512,27 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
             tail_act(),
             (
                 LifecycleAct::RetentionPolicySet {
-                    keep_generations: 3,
-                    keep_days: None,
+                    keep_generations: 30,
+                    keep_days: Some(30),
                 },
                 device_pubkey
             ),
             "the module signed the retention record with its device key"
         );
         let after = state("after retention");
-        assert_eq!(after["retention_keep_generations"], json!(3));
-        assert_eq!(after["retention_keep_days"], Value::Null);
+        assert_eq!(after["retention_keep_generations"], json!(30));
+        assert_eq!(after["retention_keep_days"], json!(30));
+
+        let without_days = rpc(
+            &mut consumer,
+            route,
+            23,
+            "engram.retention_set",
+            json!({ "keepGenerations": 31, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(without_days["result"]["applied"], json!(true), "{without_days}");
+        assert_eq!(state("after clearing days")["retention_keep_days"], Value::Null);
 
         let quota = after["quota_bytes"].as_u64().unwrap();
         let lowered = rpc(
