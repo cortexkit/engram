@@ -885,6 +885,37 @@ const MIGRATIONS: &[Migration] = &[
             CHECK (uploaded_at IS NULL OR uploaded_at >= 0);
         "#,
     },
+    Migration {
+        version: 39,
+        // Outcomes of the scheduler's periodic restorability check: a sampled
+        // backup.verify that reads every object from the cloud. It is the only
+        // routine exercise of the whole cloud read path, and nobody waits on
+        // its reply, so its result must be kept where status and health can
+        // report it.
+        //
+        // One row per attempt, newest last, pruned to a short history by the
+        // writer. A skipped attempt (no cloud target, run guard busy) is a row
+        // of its own with a reason, so it can never be read as a passing
+        // check and cannot overwrite the record of an earlier failure.
+        //
+        // `outcome` has no value CHECK, like capture_attempt_latch.outcome_code:
+        // a reader that does not recognise a stored value reports it as
+        // unknown rather than as the nearest value it knows.
+        statements: r#"
+        CREATE TABLE scheduled_verify_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            attempted_at INTEGER NOT NULL CHECK(attempted_at >= 0),
+            outcome TEXT NOT NULL,
+            generation INTEGER CHECK(generation IS NULL OR generation >= 0),
+            source TEXT,
+            scope TEXT,
+            objects_checked INTEGER CHECK(objects_checked IS NULL OR objects_checked >= 0),
+            failure_count INTEGER NOT NULL DEFAULT 0 CHECK(failure_count >= 0),
+            failures_json BLOB,
+            skip_reason TEXT
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1431,6 +1462,69 @@ impl CaptureCaller {
         })
     }
 }
+
+/// How one scheduled restorability check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledVerifyOutcome {
+    /// Every sampled object was fetched, opened and matched its reference.
+    Ok,
+    /// At least one object failed; the row lists the first few failures.
+    Failed,
+    /// The check ran but could not reach a verdict (for example the manifest
+    /// could not be read, or nothing was checked).
+    Inconclusive,
+    /// The check did not run; `skip_reason` says why. Never a pass.
+    Skipped,
+    /// A stored value this binary does not recognise.
+    Unknown,
+}
+
+impl ScheduledVerifyOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Inconclusive => "inconclusive",
+            Self::Skipped => "skipped",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "ok" => Self::Ok,
+            "failed" => Self::Failed,
+            "inconclusive" => Self::Inconclusive,
+            "skipped" => Self::Skipped,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// One recorded scheduled restorability check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledVerifyRow {
+    /// Unix seconds when the attempt was made.
+    pub attempted_at: u64,
+    pub outcome: ScheduledVerifyOutcome,
+    /// The generation checked; `None` when the attempt was skipped before one
+    /// was chosen.
+    pub generation: Option<u64>,
+    /// Where the objects were read from (`cloud` for scheduled checks).
+    pub source: Option<String>,
+    /// The verify's own scope label, stating what was and was not checked.
+    pub scope: Option<String>,
+    pub objects_checked: Option<u64>,
+    pub failure_count: u64,
+    /// The first few failures as a JSON array, as `backup.verify` reported them.
+    pub failures_json: Option<Vec<u8>>,
+    pub skip_reason: Option<String>,
+}
+
+/// How many scheduled-verify rows are kept. Enough to see a pattern across a
+/// few weeks of daily checks and a burst of skipped retries, small enough that
+/// the table never needs its own maintenance.
+const SCHEDULED_VERIFY_HISTORY: i64 = 64;
 
 /// The most recent capture attempt: what it returned and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2668,6 +2762,93 @@ impl EngramStore {
                     })
                 },
             )
+            .optional()
+        })?;
+        Ok(row)
+    }
+
+    /// Append one scheduled restorability check and prune the history to its
+    /// most recent rows.
+    pub fn record_scheduled_verify(
+        &self,
+        row: &ScheduledVerifyRow,
+    ) -> Result<(), EngramStoreError> {
+        let as_sql = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO scheduled_verify_runs
+                     (attempted_at, outcome, generation, source, scope, objects_checked,
+                      failure_count, failures_json, skip_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    as_sql(row.attempted_at),
+                    row.outcome.as_str(),
+                    row.generation.map(as_sql),
+                    row.source,
+                    row.scope,
+                    row.objects_checked.map(as_sql),
+                    as_sql(row.failure_count),
+                    row.failures_json,
+                    row.skip_reason,
+                ],
+            )?;
+            // The newest check that actually ran is always kept, however many
+            // skipped retries followed it: it is the one status reports as the
+            // last real verdict.
+            conn.execute(
+                "DELETE FROM scheduled_verify_runs
+                  WHERE id <= (SELECT id FROM scheduled_verify_runs
+                                ORDER BY id DESC LIMIT 1 OFFSET ?1)
+                    AND id IS NOT (SELECT MAX(id) FROM scheduled_verify_runs
+                                    WHERE outcome <> 'skipped')",
+                params![SCHEDULED_VERIFY_HISTORY],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The newest scheduled restorability check, of any outcome.
+    pub fn last_scheduled_verify(&self) -> Result<Option<ScheduledVerifyRow>, EngramStoreError> {
+        self.scheduled_verify_where("1 = 1")
+    }
+
+    /// The newest scheduled restorability check that actually ran (any outcome
+    /// but skipped). The scheduler measures its interval from this row, so a
+    /// skipped attempt is retried instead of postponing the next check.
+    pub fn last_run_scheduled_verify(
+        &self,
+    ) -> Result<Option<ScheduledVerifyRow>, EngramStoreError> {
+        self.scheduled_verify_where("outcome <> 'skipped'")
+    }
+
+    fn scheduled_verify_where(
+        &self,
+        predicate: &'static str,
+    ) -> Result<Option<ScheduledVerifyRow>, EngramStoreError> {
+        let sql = format!(
+            "SELECT attempted_at, outcome, generation, source, scope, objects_checked,
+                    failure_count, failures_json, skip_reason
+               FROM scheduled_verify_runs WHERE {predicate} ORDER BY id DESC LIMIT 1"
+        );
+        let row = self.inner.with_conn(|conn| {
+            conn.query_row(&sql, [], |row| {
+                Ok(ScheduledVerifyRow {
+                    attempted_at: row.get::<_, i64>(0)?.max(0) as u64,
+                    outcome: ScheduledVerifyOutcome::parse(&row.get::<_, String>(1)?),
+                    generation: row
+                        .get::<_, Option<i64>>(2)?
+                        .map(|value| value.max(0) as u64),
+                    source: row.get(3)?,
+                    scope: row.get(4)?,
+                    objects_checked: row
+                        .get::<_, Option<i64>>(5)?
+                        .map(|value| value.max(0) as u64),
+                    failure_count: row.get::<_, i64>(6)?.max(0) as u64,
+                    failures_json: row.get(7)?,
+                    skip_reason: row.get(8)?,
+                })
+            })
             .optional()
         })?;
         Ok(row)
@@ -6847,10 +7028,10 @@ mod tests {
     #[test]
     fn v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state() {
         let (_dir, store) = store();
-        // Bumped with migration 38 (the claim batch upload marker). The rows
-        // this test writes do not set the marker, so their exact round trip
+        // Bumped with migration 39 (the scheduled-verify history table). The
+        // rows this test writes are untouched by it, so their exact round trip
         // is unchanged.
-        assert_eq!(store.schema_head().unwrap(), 38);
+        assert_eq!(store.schema_head().unwrap(), 39);
         let dropped = store
             .inner
             .with_conn(|conn| {
@@ -7191,6 +7372,74 @@ mod tests {
             .unwrap();
         assert_eq!(floor, 0, "the generation allocator must be floored to 0");
         drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scheduled_verify_history_keeps_skips_apart_from_runs_and_prunes() {
+        let (dir, store) = store();
+        assert_eq!(store.last_scheduled_verify().unwrap(), None);
+        let failed = ScheduledVerifyRow {
+            attempted_at: 1_000,
+            outcome: ScheduledVerifyOutcome::Failed,
+            generation: Some(13),
+            source: Some("cloud".into()),
+            scope: Some("SAMPLED: 7 checked".into()),
+            objects_checked: Some(7),
+            failure_count: 1,
+            failures_json: Some(br#"[{"entry":"a"}]"#.to_vec()),
+            skip_reason: None,
+        };
+        store.record_scheduled_verify(&failed).unwrap();
+        let skipped = ScheduledVerifyRow {
+            attempted_at: 2_000,
+            outcome: ScheduledVerifyOutcome::Skipped,
+            generation: None,
+            source: None,
+            scope: None,
+            objects_checked: None,
+            failure_count: 0,
+            failures_json: None,
+            skip_reason: Some("run guard busy".into()),
+        };
+        store.record_scheduled_verify(&skipped).unwrap();
+        // The newest attempt is the skip; the newest RUN is still the failure,
+        // which a later skip must not hide.
+        assert_eq!(
+            store.last_scheduled_verify().unwrap(),
+            Some(skipped.clone())
+        );
+        assert_eq!(store.last_run_scheduled_verify().unwrap(), Some(failed));
+
+        for at in 0..(SCHEDULED_VERIFY_HISTORY as u64 + 10) {
+            let mut row = skipped.clone();
+            row.attempted_at = 3_000 + at;
+            store.record_scheduled_verify(&row).unwrap();
+        }
+        let kept: i64 = store
+            .inner
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM scheduled_verify_runs", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        // The history is bounded, plus the one retained run.
+        assert_eq!(kept, SCHEDULED_VERIFY_HISTORY + 1);
+        assert_eq!(
+            store.last_scheduled_verify().unwrap().unwrap().attempted_at,
+            3_000 + SCHEDULED_VERIFY_HISTORY as u64 + 9
+        );
+        assert_eq!(
+            store
+                .last_run_scheduled_verify()
+                .unwrap()
+                .unwrap()
+                .attempted_at,
+            1_000,
+            "a burst of skipped retries must not prune away the last real verdict"
+        );
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
