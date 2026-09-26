@@ -275,15 +275,29 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                 }
                 if e.mechanism == CaptureMechanism::Filetree || c == Class::Excluded {
                     if let Some(path) = e.path.as_deref() {
-                        let rel_path = validate_rel_path(path)
-                            .ok_or_else(|| CatalogError::PathEscape(path.to_owned()))?;
-                        excluded_filetrees.push(ExcludedFiletree {
-                            entry_id: e.entry_id.clone(),
-                            class: c,
-                            mechanism: e.mechanism,
-                            rel_path,
-                            root: e.root,
-                        });
+                        // Only an excluded entry is refused for a path it
+                        // cannot resolve: its path exists to detect drift.
+                        // Device-local and rebuild paths are documentation
+                        // that is never captured, and live descriptors use
+                        // forms like "." for the module root; refusing them
+                        // would fail the whole fleet capture over data nobody
+                        // backs up.
+                        let rel_path = match validate_rel_path(path) {
+                            Some(rel_path) => Some(rel_path),
+                            None if c == Class::Excluded => {
+                                return Err(CatalogError::PathEscape(path.to_owned()))
+                            }
+                            None => None,
+                        };
+                        if let Some(rel_path) = rel_path {
+                            excluded_filetrees.push(ExcludedFiletree {
+                                entry_id: e.entry_id.clone(),
+                                class: c,
+                                mechanism: e.mechanism,
+                                rel_path,
+                                root: e.root,
+                            });
+                        }
                     }
                 }
                 excluded.insert(
@@ -609,6 +623,27 @@ mod tests {
         assert_eq!(plan.excluded.len(), 1);
         assert_eq!(plan.excluded["scratch"].class, Class::Rebuild);
         assert_eq!(plan.excluded_filetrees.len(), 2);
+    }
+
+    #[test]
+    fn unresolvable_paths_refuse_only_excluded_entries() {
+        // The live `models` descriptor declares its rebuild tree as "."; a
+        // refusal here fails the whole fleet capture.
+        for class in ["rebuild", "device-local"] {
+            let json = base(&format!(
+                r#"{{"entry_id":"blobs","class":"{class}","mechanism":"filetree","path":"."}}"#
+            ));
+            let plan = plan(&json).unwrap();
+            assert!(plan.excluded.contains_key("blobs"), "{class}");
+            assert!(plan.excluded_filetrees.is_empty(), "{class}");
+        }
+        let json = base(
+            r#"{"entry_id":"scratch","class":"excluded","mechanism":"filetree","path":".","reason":"temp"}"#,
+        );
+        assert_eq!(
+            plan(&json).unwrap_err(),
+            CatalogError::PathEscape(".".into())
+        );
     }
 
     #[test]
