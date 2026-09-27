@@ -15,6 +15,10 @@ repository.workspace = true
 default = ["client", "capture-db"]
 client = ["dep:zstd"]
 capture-db = ["client", "dep:rusqlite"]
+# Test-only hooks other crates' tests need (for example, sealing page-db slabs
+# Raw to reproduce heads written before slabs were compressed). Enabled only
+# from dev-dependencies, so no shipped binary contains them.
+test-support = ["capture-db"]
 
 [dependencies]
 blake3 = { workspace = true }
@@ -34,6 +38,10 @@ zstd = { workspace = true, optional = true }
 thiserror = { workspace = true }
 caseless = { workspace = true }
 unicode-normalization = { workspace = true }
+
+[[example]]
+name = "pagedb_slab_encoding"
+required-features = ["test-support"]
 
 [dev-dependencies]
 # The contract test mints a token ONE SECOND over the production ceiling.

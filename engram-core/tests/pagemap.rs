@@ -86,7 +86,8 @@ impl ChunkSource for StagedSource {
             object_id: object.object_id,
             object_type,
             key_epoch: 1,
-            encoding: Encoding::Raw,
+            encoding: Encoding::from_u8(object.encoding_id)
+                .ok_or(RestoreError::ObjectCorrupt(object.object_id))?,
         };
         open(&BMK, &ctx, &wire).map_err(|_| RestoreError::ObjectCorrupt(object.object_id))
     }
@@ -433,7 +434,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
                 object_id: slab.object_id,
                 object_type: ObjectType::Slab,
                 key_epoch: 1,
-                encoding: Encoding::Raw,
+                encoding: Encoding::from_u8(slab.encoding_id).unwrap(),
             };
             let wire = fs::read(stage_dir.join(hex(&slab.object_id))).unwrap();
             let plaintext = open(&BMK, &obj_ctx, &wire).unwrap();

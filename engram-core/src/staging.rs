@@ -592,10 +592,16 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<crate::capture_db::SlabRef, StageError> {
         let object_id = mint_object_id();
+        // The digest is over the uncompressed pages, so slab validation and
+        // page offsets are the same whichever encoding the envelope uses.
         let digest = *blake3::hash(plaintext).as_bytes();
+        let encoding = crate::capture_db::slab_encoding();
         let wire = seal(
             self.bmk,
-            &self.ctx_raw(object_id, ObjectType::Slab),
+            &ObjectContext {
+                encoding,
+                ..self.ctx(object_id, ObjectType::Slab)
+            },
             &fresh_nonce(),
             plaintext,
         )?;
@@ -606,7 +612,7 @@ impl Staging<'_> {
         Ok(crate::capture_db::SlabRef {
             object_id,
             digest,
-            encoding_id: Encoding::Raw as u8,
+            encoding_id: encoding as u8,
             key_epoch: self.key_epoch,
             raw_len: plaintext.len() as u64,
             wire_len,
@@ -1310,8 +1316,14 @@ impl Staging<'_> {
     /// plaintext before a caller selects a slab range.
     pub fn read_chunk(&self, r: &ChunkRef) -> Result<Vec<u8>, StageError> {
         let wire = fs::read(self.dir.join(hex(&r.object_id)))?;
-        let object_type = r.object_type;
-        let out = open(self.bmk, &self.ctx(r.object_id, object_type), &wire)?;
+        // Open under the encoding the reference records: a page-db slab may be
+        // Raw (sealed before slabs were compressed) or Zstd.
+        let encoding = Encoding::from_u8(r.encoding_id).ok_or(EnvelopeError::ObjectCorrupt)?;
+        let context = ObjectContext {
+            encoding,
+            ..self.ctx(r.object_id, r.object_type)
+        };
+        let out = open(self.bmk, &context, &wire)?;
         if *blake3::hash(&out).as_bytes() != r.digest || out.len() as u64 != r.raw_len {
             return Err(StageError::Envelope(EnvelopeError::ObjectCorrupt));
         }

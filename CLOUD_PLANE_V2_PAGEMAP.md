@@ -116,6 +116,27 @@ exactly as today and a page's own digest is recomputable from
 `plaintext[offset*page_bytes ..]`. Slabs are immutable: a reference to
 `(S, k)` names the same bytes forever.
 
+The envelope compresses a slab: new slabs are sealed `Encoding::Zstd`, the
+encoding (and compression level) chunks use. Slabs sealed before 2026-09-27
+are `Encoding::Raw`, and a head keeps naming them until their pages change,
+so one map can mix both. Every reader opens a slab under the encoding its
+reference records (`SlabRef.encoding_id`), never under a fixed one. The
+digest, `validate_slab`, the per-page digests and `offset` all address the
+uncompressed plaintext, so compression changes none of them. Measured with
+`zstd -3` over sampled ranges, page-db stores seal to 0.24 to 0.43 of raw.
+A Raw full slab at 4 KiB pages was 1 MiB of plaintext plus 32 bytes of
+prefix and tag, which is just over the 1 MiB bucket and padded to
+1,310,720 ciphertext bytes (1,310,763 on the wire): 25% padding on every
+full slab. A slab that does not compress (random or already-encrypted pages)
+still costs exactly that, because zstd stores it with a few bytes of framing
+and it lands in the same bucket. `SLAB_PAGES` stays 256: the repack
+thresholds and closure bounds in §4 are derived from it, and trimming a slab
+to 255 pages to fit the 1 MiB bucket would change them for a case that
+compression already makes rare. Page-map objects are still sealed Raw: their
+rows are mostly BLAKE3 digests, and the writer's per-object plaintext budget
+(`PAGE_MAP_CHUNK_PLAINTEXT_BUDGET`) is computed for the Raw envelope's
+overhead.
+
 The manifest's reference count for a PageDb entry is therefore 1, regardless
 of database size. The 60,000 budget, the fleet planner that apportioned it,
 the geometry selector, hysteresis, the corrective, the sequential repack and

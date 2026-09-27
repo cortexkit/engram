@@ -30,6 +30,7 @@ tokio-util = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
 libtest-mimic = "0.8.2"
 rusqlite = { workspace = true }
