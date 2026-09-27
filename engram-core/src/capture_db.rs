@@ -759,6 +759,63 @@ fn wal_companion_present(path: &Path) -> bool {
     Path::new(&name).exists()
 }
 
+/// The envelope encoding new page-db slabs are sealed with: the same Zstd
+/// encoding (and so the same compression level, fixed in `envelope::seal`)
+/// that chunks use. Database pages compress well: sampled production stores
+/// seal to between a quarter and a half of their raw size.
+///
+/// Slabs written before this was Zstd are Raw, and a head map keeps naming
+/// them until their pages change, so every reader opens a slab under the
+/// encoding its reference records rather than under this constant.
+///
+/// A slab that does not compress (random or already-encrypted pages) costs
+/// what it did as Raw: a full 256 x 4 KiB slab plus the envelope's 32 bytes
+/// of prefix and tag is just over 1 MiB of ciphertext, so it pads to the next
+/// bucket, 1.25 MiB. Slabs stay at 256 pages because the repack arithmetic
+/// and closure bounds in `CLOUD_PLANE_V2_PAGEMAP.md` are derived from it.
+pub const SLAB_ENCODING: Encoding = Encoding::Zstd;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SLAB_ENCODING_OVERRIDE: std::cell::Cell<Option<Encoding>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Seal every page-db slab created on this thread inside `f` with `encoding`
+/// instead of [`SLAB_ENCODING`]. Tests use it to write heads the way
+/// production wrote them before slabs were compressed (Raw), so a capture
+/// that mixes old Raw slabs with new Zstd ones can be exercised.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_slab_encoding<R>(encoding: Encoding, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Encoding>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SLAB_ENCODING_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(SLAB_ENCODING_OVERRIDE.with(|cell| cell.replace(Some(encoding))));
+    f()
+}
+
+pub(crate) fn slab_encoding() -> Encoding {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(encoding) = SLAB_ENCODING_OVERRIDE.with(|cell| cell.get()) {
+        return encoding;
+    }
+    SLAB_ENCODING
+}
+
+/// The envelope encoding a reference records, refusing an unknown value.
+fn recorded_encoding(object: &ObjRef) -> Result<Encoding, PageMapError> {
+    Encoding::from_u8(object.encoding_id).ok_or_else(|| {
+        PageMapError::ChainBroken(format!(
+            "object {} records unknown encoding {}",
+            hex(&object.object_id),
+            object.encoding_id
+        ))
+    })
+}
+
 pub fn slab_pages_for(page_bytes: usize) -> usize {
     if page_bytes == 0 {
         return 256;
@@ -1568,7 +1625,7 @@ impl Staging<'_> {
                 object_id: obj.object_id,
                 object_type: ObjectType::PageMap,
                 key_epoch: self.key_epoch,
-                encoding: Encoding::Raw,
+                encoding: recorded_encoding(obj)?,
             };
             crate::envelope::open(self.bmk, &ctx, &wire).map_err(|e| {
                 PageMapError::ChainBroken(format!("open map {}: {e:?}", hex(&obj.object_id)))
@@ -1593,7 +1650,7 @@ impl Staging<'_> {
                 object_id: obj.object_id,
                 object_type: ObjectType::PageMap,
                 key_epoch: self.key_epoch,
-                encoding: Encoding::Raw,
+                encoding: recorded_encoding(obj)?,
             };
             crate::envelope::open(self.bmk, &ctx, &wire).map_err(|e| {
                 PageMapError::ChainBroken(format!("open map {}: {e:?}", hex(&obj.object_id)))
@@ -2405,7 +2462,7 @@ mod tests {
             object_id: obj.object_id,
             object_type: ObjectType::PageMap,
             key_epoch: st.key_epoch,
-            encoding: Encoding::Raw,
+            encoding: Encoding::from_u8(obj.encoding_id).unwrap(),
         };
         let wire = fs::read(st.dir.join(hex(&obj.object_id))).unwrap();
         assert!(wire.len() as u64 <= crate::envelope::wire_cap(ObjectType::PageMap));
@@ -2427,7 +2484,8 @@ mod tests {
                 object_id: obj.object_id,
                 object_type,
                 key_epoch: self.0.key_epoch,
-                encoding: Encoding::Raw,
+                encoding: Encoding::from_u8(obj.encoding_id)
+                    .ok_or(crate::restore::RestoreError::ObjectCorrupt(obj.object_id))?,
             };
             let wire = fs::read(self.0.dir.join(hex(&obj.object_id)))?;
             crate::envelope::open(self.0.bmk, &ctx, &wire)
@@ -2649,6 +2707,107 @@ mod tests {
             .collect::<BTreeSet<_>>()
             .len();
         assert_eq!(count, declaration.support.len(), "generationClosure parity");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// What a full slab of 256 pages of 4 KiB costs on the wire when sealed
+    /// Raw: 1 MiB of pages plus the envelope's 32-byte prefix and tag is just
+    /// over the 1 MiB bucket, so it pads to 1.25 MiB, plus the 43-byte header.
+    const RAW_FULL_SLAB_WIRE_BYTES: u64 = 1_310_763;
+
+    #[test]
+    fn page_db_slabs_are_sealed_zstd_well_below_the_raw_size_and_restore_byte_exactly() {
+        let full_slab_raw = 256 * 4096u64;
+        assert_eq!(
+            crate::envelope::bucket_ct_len(full_slab_raw + 32).unwrap()
+                + crate::fmt::OBJECT_HEADER_LEN as u64,
+            RAW_FULL_SLAB_WIRE_BYTES
+        );
+        let tmp = tempdir("zstd-slabs");
+        let db = tmp.join("live.db");
+        let _conn = make_page_db(&db, 2_000);
+        let st = staging(&[0x63; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        let full_slabs = capture
+            .slabs_sealed
+            .iter()
+            .filter(|slab| slab.raw_len == full_slab_raw)
+            .count();
+        assert!(full_slabs > 0, "the fixture fills at least one slab");
+        for slab in &capture.slabs_sealed {
+            // Size first: sealing Raw again must fail on the size a full slab
+            // costs, not only on the recorded encoding.
+            if slab.raw_len == full_slab_raw {
+                assert!(
+                    slab.wire_len * 4 <= RAW_FULL_SLAB_WIRE_BYTES,
+                    "a full compressible slab seals to {} bytes, not well below the Raw {}",
+                    slab.wire_len,
+                    RAW_FULL_SLAB_WIRE_BYTES
+                );
+            }
+            let wire = fs::read(st.dir.join(hex(&slab.object_id))).unwrap();
+            assert_eq!(wire.len() as u64, slab.wire_len);
+            assert_eq!(
+                crate::envelope::parse_header(&wire).unwrap().encoding,
+                Encoding::Zstd
+            );
+            assert_eq!(slab.encoding_id, Encoding::Zstd as u8);
+        }
+        let expected = fs::read(&db).unwrap();
+        assert_restored_image(&st, &capture.map_tip, &expected, &tmp.join("restored.db"));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn a_patch_over_a_head_of_raw_slabs_adds_zstd_slabs_and_restores_byte_exactly() {
+        let tmp = tempdir("mixed-slab-encodings");
+        let db = tmp.join("live.db");
+        let conn = make_page_db(&db, 2_000);
+        let st = staging(&[0x64; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        // Every slab in production heads was sealed Raw before slabs were
+        // compressed; the head here is written the same way.
+        let base = with_slab_encoding(Encoding::Raw, || {
+            st.capture_page_db("db", &db, &mut ids, None)
+        })
+        .unwrap();
+        assert!(base
+            .slabs_sealed
+            .iter()
+            .all(|slab| slab.encoding_id == Encoding::Raw as u8));
+        let head = st.materialize_head_map(&base.map_tip).unwrap();
+
+        conn.execute_batch(
+            "UPDATE t SET v = zeroblob(960) WHERE id IN (5, 1500);
+             INSERT INTO t (id, v) VALUES (5000, zeroblob(960));
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        let patch = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        assert!(!patch.status.is_base);
+        assert!(!patch.slabs_sealed.is_empty());
+        assert!(patch
+            .slabs_sealed
+            .iter()
+            .all(|slab| slab.encoding_id == Encoding::Zstd as u8));
+
+        // The patched map names reused Raw slabs and new Zstd slabs together.
+        let live = st.materialize_head_map(&patch.map_tip).unwrap();
+        let encodings: BTreeSet<u8> = live
+            .rows
+            .values()
+            .filter_map(|row| row.slab.as_ref())
+            .map(|slab| slab.encoding_id)
+            .collect();
+        assert_eq!(
+            encodings,
+            BTreeSet::from([Encoding::Raw as u8, Encoding::Zstd as u8])
+        );
+
+        let expected = fs::read(&db).unwrap();
+        assert_restored_image(&st, &patch.map_tip, &expected, &tmp.join("restored.db"));
         fs::remove_dir_all(tmp).unwrap();
     }
 

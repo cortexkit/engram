@@ -20913,6 +20913,79 @@ mod tests {
     }
 
     #[test]
+    fn backup_verify_from_the_cloud_opens_a_patch_mixing_raw_and_zstd_slabs() {
+        use engram_core::envelope::{Encoding, ObjectType};
+        let (data_home, state) = fleet_backup_test_fixture();
+        let (connection, params) = page_db_fixture(&data_home);
+        // Every slab in production heads was sealed Raw before slabs were
+        // compressed; the head here is written the same way.
+        let (_, head) = engram_core::capture_db::with_slab_encoding(Encoding::Raw, || {
+            capture_and_mark_published(&state, &params)
+        });
+        touch_a_few_pages(&connection, 0xC7);
+        let (run, patch) = capture_and_mark_published(&state, &params);
+        assert_eq!(run["pageDb"][0]["capture"], json!("patch"), "{run}");
+
+        let ks = state.enrollment().unwrap();
+        let bmk = ks.bmk_for_epoch(patch.key_epoch).unwrap();
+        let journal = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: patch.key_epoch,
+            dir: staging_dir_of(&state, &patch),
+        }
+        .resume()
+        .unwrap();
+        let slab_encodings: std::collections::BTreeSet<u8> = journal.entries["page-test/db"][0]
+            .closure_only
+            .iter()
+            .filter(|reference| reference.object_type == ObjectType::Slab)
+            .map(|reference| reference.encoding_id)
+            .collect();
+        assert_eq!(
+            slab_encodings,
+            std::collections::BTreeSet::from([Encoding::Raw as u8, Encoding::Zstd as u8]),
+            "the patch reuses the head's Raw slabs and adds Zstd ones"
+        );
+
+        // The cloud holds both generations' objects, as two publishes leave it;
+        // local staging is moved aside so nothing can be served from it.
+        let cloud_dir = data_home.join("cloud-objects");
+        std::fs::create_dir_all(&cloud_dir).unwrap();
+        for generation in [&head, &patch] {
+            for object in std::fs::read_dir(staging_dir_of(&state, generation)).unwrap() {
+                let object = object.unwrap();
+                if object.file_type().unwrap().is_file() {
+                    std::fs::copy(object.path(), cloud_dir.join(object.file_name())).unwrap();
+                }
+            }
+        }
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        std::fs::rename(&staging_root, data_home.join("staging-aside")).unwrap();
+        let cloud = Arc::new(DirectoryCloud {
+            dir: cloud_dir,
+            reads: Default::default(),
+        });
+        *state.verify_cloud_override.lock().unwrap() =
+            Some(Arc::clone(&cloud) as Arc<dyn CloudObjectReader>);
+
+        let report = state
+            .backup_verify(&json!({ "generation": patch.device_seq, "source": "cloud" }))
+            .unwrap();
+        assert_eq!(report["ok"], json!(true), "{report}");
+        assert_eq!(report["failures"], json!([]), "{report}");
+        assert_eq!(report["reads"]["local"], json!(0), "{report}");
+        let entry = &report["entries"][0];
+        assert!(entry["checked"].as_u64().unwrap() > 0, "{report}");
+        assert_eq!(entry["checked"], entry["objects"], "{report}");
+
+        drop(connection);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
     fn backup_verify_cloud_source_reads_the_cloud_even_with_staging_moved_aside() {
         let fixture = MixedGeneration::new();
         let staging = staging_dir_of(&fixture.state, &fixture.row);
