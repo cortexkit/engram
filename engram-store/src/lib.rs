@@ -916,6 +916,14 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 40,
+        // The scheduled check retains its encoding totals independently of the
+        // truncated failures array, including successful checks with no failures.
+        statements: r#"
+        ALTER TABLE scheduled_verify_runs ADD COLUMN encodings_json BLOB;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1527,6 +1535,8 @@ pub struct ScheduledVerifyRow {
     /// The verify's own scope label, stating what was and was not checked.
     pub scope: Option<String>,
     pub objects_checked: Option<u64>,
+    /// Counts of successfully checked data objects by envelope encoding.
+    pub encodings_json: Option<Vec<u8>>,
     pub failure_count: u64,
     /// The first few failures as a JSON array, as `backup.verify` reported them.
     pub failures_json: Option<Vec<u8>>,
@@ -2790,8 +2800,8 @@ impl EngramStore {
             conn.execute(
                 "INSERT INTO scheduled_verify_runs
                      (attempted_at, outcome, generation, source, scope, objects_checked,
-                      failure_count, failures_json, skip_reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                       failure_count, failures_json, skip_reason, encodings_json)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     as_sql(row.attempted_at),
                     row.outcome.as_str(),
@@ -2802,6 +2812,7 @@ impl EngramStore {
                     as_sql(row.failure_count),
                     row.failures_json,
                     row.skip_reason,
+                    row.encodings_json,
                 ],
             )?;
             // The newest check that actually ran is always kept, however many
@@ -2840,7 +2851,7 @@ impl EngramStore {
     ) -> Result<Option<ScheduledVerifyRow>, EngramStoreError> {
         let sql = format!(
             "SELECT attempted_at, outcome, generation, source, scope, objects_checked,
-                    failure_count, failures_json, skip_reason
+                    failure_count, failures_json, skip_reason, encodings_json
                FROM scheduled_verify_runs WHERE {predicate} ORDER BY id DESC LIMIT 1"
         );
         let row = self.inner.with_conn(|conn| {
@@ -2859,6 +2870,7 @@ impl EngramStore {
                     failure_count: row.get::<_, i64>(6)?.max(0) as u64,
                     failures_json: row.get(7)?,
                     skip_reason: row.get(8)?,
+                    encodings_json: row.get(9)?,
                 })
             })
             .optional()
@@ -7122,10 +7134,9 @@ mod tests {
     #[test]
     fn v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state() {
         let (_dir, store) = store();
-        // Bumped with migration 39 (the scheduled-verify history table). The
-        // rows this test writes are untouched by it, so their exact round trip
-        // is unchanged.
-        assert_eq!(store.schema_head().unwrap(), 39);
+        // Scheduled-verify migrations must preserve v2 publication-resume rows
+        // while advancing the schema.
+        assert_eq!(store.schema_head().unwrap(), 40);
         let dropped = store
             .inner
             .with_conn(|conn| {
@@ -7480,6 +7491,7 @@ mod tests {
             source: Some("cloud".into()),
             scope: Some("SAMPLED: 7 checked".into()),
             objects_checked: Some(7),
+            encodings_json: Some(br#"{"raw":3,"zstd":4}"#.to_vec()),
             failure_count: 1,
             failures_json: Some(br#"[{"entry":"a"}]"#.to_vec()),
             skip_reason: None,
@@ -7492,6 +7504,7 @@ mod tests {
             source: None,
             scope: None,
             objects_checked: None,
+            encodings_json: None,
             failure_count: 0,
             failures_json: None,
             skip_reason: Some("run guard busy".into()),

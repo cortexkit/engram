@@ -1030,6 +1030,8 @@ fn scheduled_verify_json(row: &engram_store::ScheduledVerifyRow) -> serde_json::
         "source": row.source,
         "scope": row.scope,
         "objectsChecked": row.objects_checked,
+        "encodings": row.encodings_json.as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok()),
         "failureCount": row.failure_count,
         "failures": row
             .failures_json
@@ -8834,6 +8836,7 @@ impl EngramState {
         let mut checked = 0u64;
         let mut skipped = 0u64;
         let mut map_objects = 0u64;
+        let mut encodings = std::collections::BTreeMap::<String, u64>::new();
         let mut failures: Vec<serde_json::Value> = Vec::new();
         let mut entry_reports = Vec::with_capacity(entries.len());
         let failure = |entry: &str, path: &str, object_id: &[u8; 16], problem: String| {
@@ -8865,10 +8868,32 @@ impl EngramState {
             referenced += plan.objects.len() as u64;
             skipped += (plan.objects.len() - chosen.len()) as u64;
             let mut entry_checked = 0u64;
+            let mut entry_encodings = std::collections::BTreeMap::<String, u64>::new();
             for index in chosen {
                 let object = &plan.objects[index];
                 match engram_core::restore::verify_object(&source, object) {
-                    Ok(()) => entry_checked += 1,
+                    Ok(()) => {
+                        entry_checked += 1;
+                        let encoding_id = match object {
+                            engram_core::restore::VerifyObject::Data { object, .. } => {
+                                object.encoding_id
+                            }
+                            engram_core::restore::VerifyObject::PageSlab { slab, .. } => {
+                                slab.encoding_id
+                            }
+                        };
+                        let encoding = match encoding_id {
+                            id if id == engram_core::envelope::Encoding::Raw as u8 => {
+                                "raw".to_string()
+                            }
+                            id if id == engram_core::envelope::Encoding::Zstd as u8 => {
+                                "zstd".to_string()
+                            }
+                            id => id.to_string(),
+                        };
+                        *entry_encodings.entry(encoding.clone()).or_default() += 1;
+                        *encodings.entry(encoding).or_default() += 1;
+                    }
                     Err(problem) => failures.push(failure(
                         &entry.entry_id,
                         object.item_path(),
@@ -8882,6 +8907,7 @@ impl EngramState {
                 "entry": entry.entry_id,
                 "objects": plan.objects.len(),
                 "checked": entry_checked,
+                "encodings": entry_encodings,
                 "mapObjectsChecked": plan.map_objects_checked,
             }));
         }
@@ -8898,9 +8924,10 @@ impl EngramState {
         } else if let Some(count) = sample_per_entry {
             format!(
                 "SAMPLED: up to {count} objects per entry, evenly spaced, across {} entries; \
-                 {checked} checked, {skipped} skipped, {map_objects} page-map objects read in \
-                 full — not a full-coverage claim",
-                entries.len()
+                  {checked} checked ({}), {skipped} skipped, {map_objects} page-map objects read in \
+                  full — not a full-coverage claim",
+                entries.len(),
+                encodings.iter().map(|(name, count)| format!("{name} {count}")).collect::<Vec<_>>().join(", ")
             )
         } else {
             format!(
@@ -8921,6 +8948,7 @@ impl EngramState {
             "objectsReferenced": referenced,
             // Data objects (chunks and slabs); the names predate page-db.
             "chunksChecked": checked,
+            "encodings": encodings,
             "chunksSkipped": skipped,
             "mapObjectsChecked": map_objects,
             "entries": entry_reports,
@@ -9053,6 +9081,7 @@ impl EngramState {
                 source: Some(VerifyReadSource::Cloud.as_str().to_string()),
                 scope: None,
                 objects_checked: None,
+                encodings_json: None,
                 failure_count: 0,
                 failures_json: None,
                 skip_reason: None,
@@ -9111,6 +9140,9 @@ impl EngramState {
                 engram_store::ScheduledVerifyRow {
                     scope: report["scope"].as_str().map(str::to_string),
                     objects_checked: report["chunksChecked"].as_u64(),
+                    encodings_json: Some(
+                        serde_json::to_vec(&report["encodings"]).expect("JSON values serialize"),
+                    ),
                     failure_count: failures.len() as u64,
                     failures_json: (!kept.is_empty())
                         .then(|| serde_json::to_vec(kept).expect("JSON values serialize")),
@@ -20979,6 +21011,11 @@ mod tests {
         let entry = &report["entries"][0];
         assert!(entry["checked"].as_u64().unwrap() > 0, "{report}");
         assert_eq!(entry["checked"], entry["objects"], "{report}");
+        let raw = entry["encodings"]["raw"].as_u64().unwrap_or(0);
+        let zstd = entry["encodings"]["zstd"].as_u64().unwrap_or(0);
+        assert!(raw > 0 && zstd > 0, "{report}");
+        assert_eq!(raw + zstd, entry["checked"].as_u64().unwrap(), "{report}");
+        assert_eq!(report["encodings"], entry["encodings"], "{report}");
 
         drop(connection);
         drop(state);
@@ -21071,8 +21108,16 @@ mod tests {
         assert_eq!(first.generation, Some(fixture.row.device_seq));
         assert_eq!(first.source.as_deref(), Some("cloud"));
         assert!(first.scope.as_deref().unwrap().starts_with("SAMPLED:"));
+        assert!(first.scope.as_deref().unwrap().contains(" checked ("));
+        assert!(first.encodings_json.is_some());
         let status = state.status(&json!({}));
         assert_eq!(status["lastVerify"]["outcome"], json!("ok"), "{status}");
+        let counts = &status["lastVerify"]["encodings"];
+        assert_eq!(
+            counts["raw"].as_u64().unwrap_or(0) + counts["zstd"].as_u64().unwrap_or(0),
+            first.objects_checked.unwrap(),
+            "{status}"
+        );
         assert_eq!(
             status["lastVerify"]["generation"],
             json!(fixture.row.device_seq)
