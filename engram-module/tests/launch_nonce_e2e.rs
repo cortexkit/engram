@@ -11,21 +11,40 @@
 //! `subc_daemon::Supervisor`: the daemon then admits its HELLO only when it
 //! carries the nonce this spawn was given, so registering at all proves the
 //! module presented the right value.
+//!
+//! HELLO is not the only place the nonce travels. When engram calls another
+//! module's management surface (the capture-hold bracket around a
+//! `quiesce-required` entry, and the restore-unit import) it opens the route
+//! with `consumer_identity = {module_id, launch_nonce}`, and the daemon
+//! attests the route as engram's reserved identity only when that nonce
+//! matches the spawn's. The owner-route tests below drive that call from a
+//! real `backup.run` to a stub owner module and check the attestation the
+//! owner received.
 
 mod support;
 
 use std::{
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use serde_json::{json, Value};
 use subc_daemon::{
     ModuleSpec, ModuleState, RestartPolicy, SupervisedModule, Supervisor, SupervisorHandle,
 };
 use subc_os::launch_nonce::{LaunchNonceHandoff, LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV};
-use subc_protocol::manifest::LaunchNonceSource;
-use tokio::{process::Command, time::sleep};
+use subc_protocol::{
+    manifest::{
+        Concurrency, IdentityScope, LaunchNonceSource, ManagementOperation,
+        ManagementOperationKind, ModuleManifest, ProviderRole,
+    },
+    session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
+    BindIdentity, ErrorBody, Flags, Frame, FrameType, ModuleHelloBody, Principal, Priority,
+    RouteTarget, PROTOCOL_VERSION,
+};
+use subc_transport::{read_frame, write_frame};
+use tokio::{net::TcpStream, process::Command, task::JoinHandle, time::sleep};
 
 use support::*;
 
@@ -212,4 +231,381 @@ async fn a_descriptor_naming_the_wrong_pipe_is_a_startup_error() {
         daemon.registry.get_module(MODULE_ID).unwrap().is_none(),
         "a refused descriptor must not fall back to the environment copy and register"
     );
+}
+
+/// The module id of the stub owner. A catalog entry declared under this id
+/// makes engram address its capture-hold calls to this module.
+const OWNER_ID: &str = "stubowner";
+const HOLD_METHOD: &str = "stubowner.capture_hold";
+const RELEASE_METHOD: &str = "stubowner.capture_release";
+const STUB_HOLD_ID: &str = "stub-hold-1";
+
+/// One management request the stub owner served, with the principal the
+/// daemon put on the `route.bind` of the route it arrived on. `None` means
+/// the bind carried no principal at all.
+#[derive(Debug, Clone)]
+struct OwnerCall {
+    method: String,
+    params: Value,
+    principal: Option<Principal>,
+}
+
+/// A module registered with the daemon over the real wire (not supervised,
+/// not reserved) that serves the two capture-hold management operations,
+/// grants every hold, and records each call.
+struct StubOwner {
+    calls: Arc<Mutex<Vec<OwnerCall>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for StubOwner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl StubOwner {
+    fn calls(&self) -> Vec<OwnerCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+fn stub_manifest() -> ModuleManifest {
+    let operation = |name: &str| ManagementOperation {
+        name: name.to_string(),
+        kind: ManagementOperationKind::Mutate,
+        description: None,
+    };
+    ModuleManifest::builder(OWNER_ID, "0.0.0")
+        .protocol_ver(PROTOCOL_VERSION)
+        .provides(vec![ProviderRole::ManagementSurface {
+            concurrency: Concurrency::ModuleManaged,
+            operations: vec![operation(HOLD_METHOD), operation(RELEASE_METHOD)],
+            config_schema: json!({ "type": "object" }),
+            observability: Vec::new(),
+            identity_scope: vec![IdentityScope::Project],
+        }])
+        .build()
+}
+
+fn reply(frame: &Frame, channel: u16, epoch: u32, body: &impl serde::Serialize) -> Frame {
+    Frame::build_with_version(
+        frame.header.ver,
+        FrameType::Response,
+        frame.header.flags,
+        channel,
+        epoch,
+        frame.header.corr,
+        serde_json::to_vec(body).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn start_stub_owner(daemon: &TestDaemon) -> StubOwner {
+    let mut stream = connect_consumer(&daemon.connection_file_path).await;
+    let hello = ModuleHelloBody {
+        manifest: stub_manifest(),
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: None,
+        launch_nonce: None,
+    };
+    let frame = Frame::build(
+        FrameType::Hello,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        0,
+        1,
+        serde_json::to_vec(&hello).unwrap(),
+    )
+    .unwrap();
+    write_frame(&mut stream, &frame).await.unwrap();
+    let ack = read_frame_timeout_with(&mut stream, REGISTRATION_WAIT).await;
+    assert_eq!(
+        ack.header.ty,
+        FrameType::HelloAck,
+        "the stub owner's HELLO was refused: {}",
+        String::from_utf8_lossy(&ack.body)
+    );
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let task = tokio::spawn(serve_stub_owner(stream, Arc::clone(&calls)));
+    StubOwner { calls, task }
+}
+
+async fn serve_stub_owner(mut stream: TcpStream, calls: Arc<Mutex<Vec<OwnerCall>>>) {
+    // The principal of each bound route, by the module-side channel the
+    // daemon assigned it; requests on that route arrive on that channel.
+    let mut principals = std::collections::HashMap::<u16, Option<Principal>>::new();
+    while let Ok(Some(frame)) = read_frame(&mut stream).await {
+        let response = match frame.header.ty {
+            FrameType::Ping if frame.header.channel == 0 => Frame::build_with_version(
+                frame.header.ver,
+                FrameType::Pong,
+                frame.header.flags,
+                0,
+                0,
+                frame.header.corr,
+                Vec::new(),
+            )
+            .unwrap(),
+            FrameType::Request if frame.header.channel == 0 => {
+                match serde_json::from_slice::<ModuleControlRequest>(&frame.body).unwrap() {
+                    ModuleControlRequest::RouteBind {
+                        route_channel,
+                        principal,
+                        ..
+                    } => {
+                        principals.insert(route_channel, principal);
+                        reply(&frame, 0, 0, &ModuleControlResponse::RouteBindAck {})
+                    }
+                    ModuleControlRequest::HealthCheck {} => reply(
+                        &frame,
+                        0,
+                        0,
+                        &ModuleControlResponse::HealthCheck {
+                            status: HealthStatus::Ok,
+                            detail: None,
+                            metrics: None,
+                        },
+                    ),
+                }
+            }
+            FrameType::Request => {
+                let request: Value = serde_json::from_slice(&frame.body).unwrap();
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                let params = request["params"].clone();
+                let body = if method == HOLD_METHOD {
+                    json!({ "held": true, "holdId": STUB_HOLD_ID, "captureId": params["captureId"] })
+                } else {
+                    json!({ "released": true })
+                };
+                calls.lock().unwrap().push(OwnerCall {
+                    method,
+                    params,
+                    principal: principals.get(&frame.header.channel).cloned().flatten(),
+                });
+                // The route's epoch must echo on the reply, or the daemon
+                // drops it as belonging to a stale binding of the channel.
+                reply(&frame, frame.header.channel, frame.header.epoch, &body)
+            }
+            _ => continue,
+        };
+        if write_frame(&mut stream, &response).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Open a management route to the stub owner from the test itself, the way
+/// `call_owner_method` does, with or without a `consumer_identity`.
+async fn open_owner_route(
+    daemon: &TestDaemon,
+    corr: u64,
+    consumer_identity: Option<Value>,
+) -> (TcpStream, Frame) {
+    let mut stream = connect_consumer(&daemon.connection_file_path).await;
+    let mut body = json!({
+        "op": "route.open",
+        "target": RouteTarget::ManagementSurface { module_id: OWNER_ID.into() },
+        "identity": BindIdentity::new(daemon.temp_dir.clone(), "launch-nonce-e2e", "direct"),
+    });
+    if let Some(consumer_identity) = consumer_identity {
+        body["consumer_identity"] = consumer_identity;
+    }
+    let frame = control_rpc(&mut stream, corr, body).await;
+    (stream, frame)
+}
+
+/// Enroll engram locally and return a route to its management surface.
+async fn enrolled_engram_route(daemon: &TestDaemon) -> (TcpStream, (u16, u32)) {
+    let mut consumer = connect_consumer(&daemon.connection_file_path).await;
+    let project_root = daemon.temp_dir.join("project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route = route_open(&mut consumer, &project_root, 2).await;
+    let frame = route_request(
+        &mut consumer,
+        route,
+        3,
+        json!({ "method": "engram.enroll", "params": { "localOnly": true } }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "engram.enroll: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    let code = body["result"]["recoveryCode"].as_str().unwrap().to_string();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        4,
+        json!({ "method": "engram.recovery_confirm", "params": { "recoveryCode": code } }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "engram.recovery_confirm: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    (consumer, route)
+}
+
+/// A one-entry catalog owned by the stub whose entry is `quiesce-required`,
+/// so capturing it makes engram ask the stub for a hold first.
+fn write_quiesce_required_catalog(daemon: &TestDaemon) -> (std::path::PathBuf, std::path::PathBuf) {
+    let source_root = daemon.temp_dir.join("src");
+    std::fs::create_dir_all(source_root.join("tree")).unwrap();
+    std::fs::write(source_root.join("tree/a.toml"), b"alpha = 1\n").unwrap();
+    let descriptor_path = daemon.temp_dir.join("stubowner-catalog.json");
+    std::fs::write(
+        &descriptor_path,
+        json!({
+            "schema_version": 1,
+            "module_id": OWNER_ID,
+            "entries": [{
+                "entry_id": "stubowner/tree",
+                "class": "portable",
+                "mechanism": "filetree",
+                "path": "tree",
+                "writer_interaction": "quiesce-required",
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (descriptor_path, source_root)
+}
+
+/// With `SUBC_LAUNCH_NONCE` removed, so the nonce reaches engram only on the
+/// descriptor, engram's owner call still carries its reserved identity: a capture of a `quiesce-required` entry reaches the stub owner
+/// as `capture_hold` then `capture_release`, and the daemon attested both
+/// routes as the reserved module `engram`. The daemon mints that attestation
+/// only when the route's `consumer_identity` nonce matches the one it
+/// recorded for this spawn, so it proves engram presented the descriptor's
+/// nonce on the owner route as well as on HELLO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
+    warm_the_binary().await;
+    let handle = SupervisorHandle::new();
+    let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let owner = start_stub_owner(&daemon).await;
+    wait_for_registration(&daemon.registry, OWNER_ID, REGISTRATION_WAIT).await;
+    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV]);
+    wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
+    assert_eq!(
+        registered_nonce_source(&daemon),
+        Some(LaunchNonceSource::Fd)
+    );
+
+    let (mut consumer, route) = enrolled_engram_route(&daemon).await;
+    let (descriptor_path, source_root) = write_quiesce_required_catalog(&daemon);
+    let frame = route_request(
+        &mut consumer,
+        route,
+        5,
+        json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": source_root.to_string_lossy(),
+            "captureOnly": true,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "backup.run should capture the entry under the stub's hold: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+
+    let calls = owner.calls();
+    let methods: Vec<&str> = calls.iter().map(|call| call.method.as_str()).collect();
+    assert_eq!(methods, [HOLD_METHOD, RELEASE_METHOD], "{calls:?}");
+    assert_eq!(calls[0].params["entryId"], json!("stubowner/tree"));
+    assert_eq!(calls[1].params["holdId"], json!(STUB_HOLD_ID));
+    let engram = Some(Principal::Reserved {
+        module_id: MODULE_ID.to_string(),
+    });
+    for call in &calls {
+        assert_eq!(
+            call.principal, engram,
+            "the daemon must attest {} as the reserved module engram",
+            call.method
+        );
+    }
+
+    // The daemon does not attest every route as engram. A route opened with
+    // no consumer identity reaches the same owner as a direct caller,
+    // and one presenting engram's module id with a nonce that is not the
+    // spawn's is refused before it reaches the owner.
+    let (mut direct, frame) = open_owner_route(&daemon, 1, None).await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let opened: Value = serde_json::from_slice(&frame.body).unwrap();
+    let direct_route = (
+        opened["route_channel"].as_u64().unwrap() as u16,
+        opened["route_epoch"].as_u64().unwrap_or(0) as u32,
+    );
+    let frame = route_request(
+        &mut direct,
+        direct_route,
+        2,
+        json!({ "method": RELEASE_METHOD, "params": { "holdId": "direct" } }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    assert_eq!(owner.calls()[2].principal, Some(Principal::Direct));
+
+    let (_refused, frame) = open_owner_route(
+        &daemon,
+        1,
+        Some(json!({ "module_id": MODULE_ID, "launch_nonce": "not-the-spawn-nonce" })),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let error: ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error.code, "bad_consumer_identity");
+    assert_eq!(owner.calls().len(), 3, "a refused route reaches no owner");
+
+    module.stop().await.expect("stop the module");
+}
+
+/// The same setup with neither nonce copy never gets as far as an owner
+/// call: the daemon refuses engram's reserved HELLO, so engram exits without
+/// registering, no consumer can reach its `backup.run`, and the stub owner
+/// sees nothing. It fails at registration rather than at the owner route
+/// because the nonce is the same credential for both, and HELLO is the first
+/// place the daemon checks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_any_nonce_engram_never_reaches_the_owner() {
+    warm_the_binary().await;
+    let handle = SupervisorHandle::new();
+    let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let owner = start_stub_owner(&daemon).await;
+    wait_for_registration(&daemon.registry, OWNER_ID, REGISTRATION_WAIT).await;
+    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV, LAUNCH_NONCE_FD_ENV]);
+
+    let deadline = Instant::now() + REGISTRATION_WAIT;
+    loop {
+        let state = module.state().expect("module state");
+        if matches!(state, ModuleState::Failed | ModuleState::Stopped) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the module neither exited nor was refused within {REGISTRATION_WAIT:?}: {state}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        daemon.registry.get_module(MODULE_ID).unwrap().is_none(),
+        "a reserved HELLO without a nonce must not register"
+    );
+    let stderr = format!("{:?}", module.stderr_tail(None, None));
+    assert!(
+        stderr.contains("reserved"),
+        "the module should report the daemon's reserved-module refusal: {stderr}"
+    );
+    assert!(owner.calls().is_empty(), "{:?}", owner.calls());
 }

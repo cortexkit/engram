@@ -56,6 +56,15 @@ pub(crate) async fn start_daemon_with_supervisor(
     start_daemon_with(false, Some(supervisor)).await
 }
 
+/// `start_daemon_with_supervisor` with managed storage, for supervised
+/// modules that need a store: engram without one refuses `backup.run` with
+/// `no_storage`.
+pub(crate) async fn start_daemon_with_storage_and_supervisor(
+    supervisor: subc_daemon::SupervisorHandle,
+) -> TestDaemon {
+    start_daemon_with(true, Some(supervisor)).await
+}
+
 async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
     start_daemon_with(with_storage, None).await
 }
@@ -208,7 +217,11 @@ async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
-async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> (u16, u32) {
+pub(crate) async fn route_open(
+    stream: &mut TcpStream,
+    project_root: &Path,
+    corr: u64,
+) -> (u16, u32) {
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.to_string(),
     };
