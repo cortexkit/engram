@@ -1849,6 +1849,142 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     });
 }
 
+/// `HeadCasBegin` carries the whole publication declaration in one request,
+/// and the Worker refuses a body over its 16 MiB + 64 byte cap. A generation
+/// whose declaration is that large must be refused before `Reserve`: finding
+/// out at `HeadCasBegin` means every object was already claimed and uploaded.
+/// The requests are counted at the wire between the module and the real
+/// Worker, so a module that merely reports the refusal early while still
+/// sending would fail here.
+#[test]
+fn an_oversized_declaration_is_refused_before_any_publish_request() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xDC; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            serde_json::json!({
+                "accountJwt": account_jwt,
+                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            serde_json::json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        let source = daemon.temp_dir.join("oversized-declaration-src");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/notes.txt"), b"oversized declaration fixture\n").unwrap();
+        let descriptor = daemon.temp_dir.join("oversized-declaration-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        // Enrollment talked to the Worker; only the backup.run below counts.
+        proxy.take_requests();
+
+        // Grow the staged declaration past the Worker's request cap. The
+        // padding is one skipped entry, so the generation still has only the
+        // fixture's handful of objects to claim and upload.
+        let refused = rpc_error(
+            &mut consumer,
+            route,
+            12,
+            "backup.run",
+            serde_json::json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "workerUrl": proxy_url,
+                "accountJwt": account_jwt,
+                "testInflateDeclarationBytes": 17_u64 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let requests = proxy.take_requests();
+        let publish_ops: Vec<String> = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path.ends_with("/publish"))
+            .map(|request| {
+                request
+                    .json_body
+                    .as_ref()
+                    .and_then(|body| body["op"].as_str())
+                    .unwrap_or("<unparsed>")
+                    .to_string()
+            })
+            .collect();
+        // Object uploads only: the first backup also PUTs the recovery
+        // wrapper while bootstrapping the account, which is not publication.
+        let object_puts = forwarded_put_ids(&requests);
+        assert!(
+            publish_ops.is_empty() && object_puts.is_empty(),
+            "no Reserve, claim, object PUT or HeadCasBegin may reach the Worker for a declaration over the cap; saw publish ops {publish_ops:?} and object PUTs {object_puts:?}, refusal {refused}"
+        );
+        assert_eq!(refused["code"], "publish_declaration_too_large", "{refused}");
+        let message = refused["message"].as_str().expect("refusal message");
+        assert!(
+            message.contains("16777280-byte"),
+            "the refusal names the Worker's cap: {refused}"
+        );
+
+        let store = rusqlite::Connection::open(
+            daemon.temp_dir.join("data/cortexkit/engram/store.db"),
+        )
+        .unwrap();
+        let reservations: i64 = store
+            .query_row("SELECT COUNT(*) FROM publication_reservations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        drop(store);
+        assert_eq!(reservations, 0, "no quota reservation may be recorded");
+
+        // The refusal is recorded like any other publish failure, so the
+        // operator sees it on backup.status rather than only in the log.
+        let status = rpc(
+            &mut consumer,
+            route,
+            13,
+            "backup.status",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            status["result"]["captureAttempt"]["code"], "publish_declaration_too_large",
+            "{status}"
+        );
+        assert_eq!(status["result"]["publishing"]["state"], json!("idle"), "{status}");
+        drop(daemon);
+    });
+}
+
 /// Decode the length-prefixed record stream `GET /a/:id/chain` serves.
 fn decode_chain_body(body: &[u8]) -> Vec<Vec<u8>> {
     let mut records = Vec::new();

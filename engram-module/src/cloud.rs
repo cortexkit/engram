@@ -1609,6 +1609,19 @@ pub enum CloudError {
     /// A publish operation was refused for a known reason; the module uses this
     /// classification to refresh a reservation, re-plan stale object IDs, or stop.
     PublishRefusal(PublishRefusal),
+    /// The staged generation's `HeadCasBegin` body, which carries the whole
+    /// publication declaration, is larger than the Worker accepts in one
+    /// request. Found before `Reserve`, so no quota was reserved and nothing
+    /// was uploaded; sending it anyway would upload every object and then be
+    /// refused at `HeadCasBegin`.
+    DeclarationTooLarge {
+        /// Serialized `HeadCasBegin` body length.
+        bytes: u64,
+        /// The Worker's request cap (`client_ops::MAX_SIGNED_OP_BYTES`).
+        cap: u64,
+        /// Closure objects in the declaration.
+        objects: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2606,6 +2619,27 @@ impl CloudTarget {
             })
             .map_err(|error| CloudError::Http(error.to_string()))
         };
+        // HeadCasBegin carries the whole declaration in one request, and the
+        // Worker refuses a body over its request cap. Build the exact body now,
+        // before Reserve: finding the overflow at HeadCasBegin would be after
+        // every object was claimed and uploaded. The same bytes are sent at
+        // HeadCasBegin, so this costs no second serialization.
+        let begin_body = publish_body(PublishRequest::HeadCasBegin {
+            declaration: p.declaration.clone(),
+            pub_id: p.pub_id,
+            device: p.device_pseudonym,
+            rank: p.rank,
+            manifest_id: p.new_head.object_id,
+            expected_manifest_id: p.expected_head.as_ref().map(|head| head.object_id),
+            head_hash: p.commit_hash,
+        })?;
+        if begin_body.len() as u64 > client_ops::MAX_SIGNED_OP_BYTES {
+            return Err(CloudError::DeclarationTooLarge {
+                bytes: begin_body.len() as u64,
+                cap: client_ops::MAX_SIGNED_OP_BYTES,
+                objects: p.declaration.closure.len() as u64,
+            });
+        }
         let publish_once = |body: &[u8]| -> Result<PublishRouteReply, AttemptError> {
             let reply = exchange(
                 self.client()
@@ -2944,15 +2978,7 @@ impl CloudTarget {
 
         let commit_started = std::time::Instant::now();
         let mut head_page_requests = 0u64;
-        match post_publish(PublishRequest::HeadCasBegin {
-            declaration: p.declaration.clone(),
-            pub_id: p.pub_id,
-            device: p.device_pseudonym,
-            rank: p.rank,
-            manifest_id: p.new_head.object_id,
-            expected_manifest_id: p.expected_head.as_ref().map(|head| head.object_id),
-            head_hash: p.commit_hash,
-        })? {
+        match retrying("publish head begin", || publish_once(&begin_body))? {
             PublishRouteReply::HeadCasBegun => {}
             reply => {
                 return Err(CloudError::Http(format!(

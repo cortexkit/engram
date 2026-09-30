@@ -259,6 +259,43 @@ pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
 pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
 pub const PUBLICATION_PAGE_CAP: usize = 256;
 
+/// The largest request body the Worker accepts on its signed-operation and
+/// publish routes: 16 MiB plus 64 bytes, the same as the largest object PUT.
+/// The Worker rejects anything larger with HTTP 413 before reading it, and the
+/// module refuses to start a publication whose `HeadCasBegin` body would not
+/// fit, so both sides read this one value.
+pub const MAX_SIGNED_OP_BYTES: u64 = 16 * 1024 * 1024 + 64;
+
+/// The largest closure whose `HeadCasBegin` body fits under
+/// [`MAX_SIGNED_OP_BYTES`]. `HeadCasBegin` carries the whole
+/// [`PublicationDeclaration`] in one request, so the closure is bounded by the
+/// declaration's encoded size as well as by [`PUBLICATION_OBJECT_CAP`].
+///
+/// Measured, not computed by hand: the test
+/// `head_cas_begin_body_capacity_matches_the_signed_op_cap` in
+/// `engram-core/tests/publish_v2.rs` serializes a declaration of exactly this
+/// many objects and asserts it fits while one more object does not, so a
+/// change to the encoding fails that test instead of silently moving the
+/// limit. The measured shape is deliberately pessimistic: 300 entries, one
+/// support edge per object plus one more for every hundredth object, and
+/// every object's `wire_len` at the largest wire size any object can have.
+/// A declaration that is larger than this shape predicts is still caught
+/// exactly by the module's pre-upload size check.
+pub const PUBLICATION_DECLARATION_OBJECT_CAPACITY: usize = 63_181;
+
+/// The closure size a generation can actually publish: the smaller of the
+/// declaration's object cap and the object count whose declaration still fits
+/// in one `HeadCasBegin` body. The capture gate and
+/// `backup.status.generationClosure` both use this limit (through
+/// `reference_budget::GENERATION_CLOSURE_LIMIT`), so a generation the gate
+/// admits is one the Worker can accept.
+pub const PUBLICATION_EFFECTIVE_OBJECT_LIMIT: usize =
+    if PUBLICATION_DECLARATION_OBJECT_CAPACITY < PUBLICATION_OBJECT_CAP {
+        PUBLICATION_DECLARATION_OBJECT_CAPACITY
+    } else {
+        PUBLICATION_OBJECT_CAP
+    };
+
 /// Capture metadata for one pseudonymous entry. Membership is declared separately
 /// so a page of support edges has a bound independent of an entry's object count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -131,8 +131,14 @@ pub(crate) fn session_settle_mac_valid(
 
 /// Signed operations must fit within the same 16 MiB-plus-64-byte request
 /// limit as the largest object PUT. Migration payloads reserve 266 bytes of
-/// that limit for signed-request framing.
-const MAX_SIGNED_OP_BYTES: u64 = MAX_PUT_BYTES;
+/// that limit for signed-request framing. The value lives in engram-core so
+/// the module sizes its `HeadCasBegin` body against exactly the cap enforced
+/// here.
+const MAX_SIGNED_OP_BYTES: u64 = engram_core::client_ops::MAX_SIGNED_OP_BYTES;
+const _: () = assert!(
+    MAX_SIGNED_OP_BYTES == MAX_PUT_BYTES,
+    "the signed-operation cap and the largest object PUT are the same limit"
+);
 
 /// Device identity authenticated at the edge. Forward it only from the Worker
 /// to an internal Durable Object, never to an external recipient.

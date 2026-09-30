@@ -366,8 +366,15 @@ pub fn classify_generation_closure(
         top_consumers,
     }
 }
-/// The v2 fleet-wide admission limit on total closure objects per generation (CP2P §3).
-pub const GENERATION_CLOSURE_LIMIT: u64 = 65_536;
+/// The v2 fleet-wide admission limit on total closure objects per generation
+/// (CP2P §3). This is the limit a generation can actually publish, not only
+/// the declaration's 65,536-object cap: `HeadCasBegin` carries the whole
+/// declaration in one request body, which fits for fewer objects than that
+/// (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`). Gating on the looser
+/// cap would admit a generation that uploads every object and is then
+/// refused at `HeadCasBegin`.
+pub const GENERATION_CLOSURE_LIMIT: u64 =
+    crate::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64;
 
 /// How many top consumers `backup.status.generationClosure` and the refusal render.
 pub const GENERATION_CLOSURE_TOP_CONSUMERS: usize = 5;
@@ -379,7 +386,8 @@ pub struct ClosureConsumer {
     pub objects: u64,
 }
 
-/// Fleet-wide projection of generation closure occupancy against the 65,536 limit.
+/// Fleet-wide projection of generation closure occupancy against
+/// [`GENERATION_CLOSURE_LIMIT`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenerationClosureProjection {
     pub used: u64,
@@ -387,7 +395,8 @@ pub struct GenerationClosureProjection {
     pub top_consumers: Vec<ClosureConsumer>,
 }
 
-/// Typed refusal emitted when a generation's projected closure exceeds 65,536 objects (CP2P §3).
+/// Typed refusal emitted when a generation's projected closure exceeds
+/// [`GENERATION_CLOSURE_LIMIT`] (CP2P §3).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("generation_closure_over_cap: projected {used} objects exceed limit {limit} ({detail})")]
 pub struct GenerationClosureOverCap {
@@ -397,7 +406,8 @@ pub struct GenerationClosureOverCap {
     pub detail: String,
 }
 
-/// Project the total closure count across all entries against the 65,536 limit.
+/// Project the total closure count across all entries against
+/// [`GENERATION_CLOSURE_LIMIT`].
 ///
 /// This is the single projection function gating capture and driving
 /// `backup.status.generationClosure` (CP2P §3, C4, A10).

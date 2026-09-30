@@ -484,6 +484,121 @@ fn publication_declaration_accepts_each_admission_boundary() {
     assert_eq!(declaration.validate(), Ok(()));
 }
 
+/// Entries in the capacity measurement's declaration. Real generations have a
+/// few hundred; each entry adds about 100 bytes, so fewer entries would
+/// overstate the capacity by only a few objects per hundred entries.
+const CAPACITY_SHAPE_ENTRIES: usize = 300;
+
+/// A declaration of `objects` closure objects in the pessimistic shape the
+/// published capacity is measured on: `CAPACITY_SHAPE_ENTRIES` captured
+/// entries, one support edge per object plus a second edge for every
+/// hundredth object (real captures share some objects between entries), and
+/// every `wire_len` at the largest wire size any object can have, so its
+/// decimal encoding is as long as it can get.
+fn capacity_shape_declaration(objects: usize) -> engram_core::client_ops::PublicationDeclaration {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim, MAX_SIGNED_OP_BYTES,
+    };
+    let id16 = |seed: u64| -> [u8; 16] {
+        blake3::hash(&seed.to_le_bytes()).as_bytes()[..16]
+            .try_into()
+            .unwrap()
+    };
+    let entry_id = |entry: usize| id16(1 << 40 | entry as u64);
+    let mut support = Vec::new();
+    let mut counts = vec![0u64; CAPACITY_SHAPE_ENTRIES];
+    for index in 0..objects {
+        let entry = index % CAPACITY_SHAPE_ENTRIES;
+        support.push(PublicationSupport {
+            entry_pseudonym: entry_id(entry),
+            object_id: id16(index as u64),
+        });
+        counts[entry] += 1;
+        if index % 100 == 0 {
+            let second = (entry + 1) % CAPACITY_SHAPE_ENTRIES;
+            support.push(PublicationSupport {
+                entry_pseudonym: entry_id(second),
+                object_id: id16(index as u64),
+            });
+            counts[second] += 1;
+        }
+    }
+    PublicationDeclaration {
+        entries: (0..CAPACITY_SHAPE_ENTRIES)
+            .map(|entry| PublicationEntry {
+                entry_pseudonym: entry_id(entry),
+                disposition: PublicationDisposition::Captured,
+                object_count: counts[entry],
+            })
+            .collect(),
+        closure: (0..objects)
+            .map(|index| PublishClaim {
+                object_id: id16(index as u64),
+                object_type: engram_core::envelope::ObjectType::Slab as u8,
+                wire_len: MAX_SIGNED_OP_BYTES,
+                wire_b3: *blake3::hash(&(u64::MAX - index as u64).to_le_bytes()).as_bytes(),
+            })
+            .collect(),
+        support,
+    }
+}
+
+/// The exact body the module posts for `HeadCasBegin` with a closure of
+/// `objects` objects in the capacity shape. Every scalar outside the
+/// declaration is at its widest encoding (the largest rank, an expected head
+/// present), so the measurement cannot undercount them.
+fn capacity_shape_head_cas_begin_body(objects: usize) -> Vec<u8> {
+    use engram_core::client_ops::{publish_request, PublishEnvelope, PublishRequest};
+    let declaration = capacity_shape_declaration(objects);
+    assert_eq!(declaration.validate(), Ok(()));
+    publish_request(&PublishEnvelope {
+        control_head: [0xC7; 32],
+        request: PublishRequest::HeadCasBegin {
+            declaration,
+            pub_id: [0x08; 16],
+            device: [0x09; 16],
+            rank: u64::MAX,
+            manifest_id: [0x0B; 16],
+            expected_manifest_id: Some([0x0C; 16]),
+            head_hash: [0x0D; 32],
+        },
+    })
+    .unwrap()
+}
+
+/// `PUBLICATION_DECLARATION_OBJECT_CAPACITY` is the largest closure whose
+/// `HeadCasBegin` body fits under the Worker's request cap: a declaration of
+/// exactly that many objects fits, and one more object does not. Both halves
+/// are needed: a constant that is too high lets a generation upload for hours
+/// and then be refused at `HeadCasBegin`, and one that is too low refuses
+/// generations the Worker would accept. A change to any part of the encoding
+/// moves the true capacity and fails this test until the constant is
+/// re-measured.
+#[test]
+fn head_cas_begin_body_capacity_matches_the_signed_op_cap() {
+    use engram_core::client_ops::{
+        MAX_SIGNED_OP_BYTES, PUBLICATION_DECLARATION_OBJECT_CAPACITY,
+        PUBLICATION_EFFECTIVE_OBJECT_LIMIT, PUBLICATION_OBJECT_CAP,
+    };
+    let capacity = PUBLICATION_DECLARATION_OBJECT_CAPACITY;
+    let fits = capacity_shape_head_cas_begin_body(capacity).len() as u64;
+    let over = capacity_shape_head_cas_begin_body(capacity + 1).len() as u64;
+    assert!(
+        fits <= MAX_SIGNED_OP_BYTES,
+        "a {capacity}-object HeadCasBegin body is {fits} bytes, over the {MAX_SIGNED_OP_BYTES}-byte cap"
+    );
+    assert!(
+        over > MAX_SIGNED_OP_BYTES,
+        "a {}-object HeadCasBegin body is {over} bytes and still fits the {MAX_SIGNED_OP_BYTES}-byte cap, so the capacity constant is too low",
+        capacity + 1
+    );
+    assert_eq!(
+        PUBLICATION_EFFECTIVE_OBJECT_LIMIT,
+        capacity.min(PUBLICATION_OBJECT_CAP)
+    );
+}
+
 #[test]
 fn publication_pages_bind_exact_order_length_and_cursor() {
     use engram_core::client_ops::{

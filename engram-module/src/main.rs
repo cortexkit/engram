@@ -9892,8 +9892,9 @@ impl EngramState {
         // preflight that made the old planner worth its walk: refuse a
         // generation whose portable source is absent BEFORE creating a staging
         // directory, so a missing store cannot cost a multi-gigabyte capture
-        // of every other entry first. The 65,536-object closure bound is
-        // checked over the captured journal before sealing.
+        // of every other entry first. The generation closure bound
+        // (`GENERATION_CLOSURE_LIMIT`) is checked over the captured journal
+        // before sealing.
         let _ = store.record_capture_phase("planning_manifest");
         let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
@@ -10107,7 +10108,9 @@ impl EngramState {
             .collect::<Result<Vec<_>, (String, String)>>()?;
         let _ = store.record_capture_phase("sealing_manifest");
         // Generation closure: every object this generation will name. The sum
-        // across entries is what the cloud admits (65,536), so an over-cap
+        // across entries is bounded by what the cloud can accept: the
+        // declaration's 65,536-object cap, lowered to the closure whose
+        // HeadCasBegin body fits the Worker's request cap. An over-cap
         // generation is refused here, before sealing and before any upload.
         let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
         let closure_projection =
@@ -10586,6 +10589,26 @@ impl EngramState {
                 ));
             }
         };
+        // Debug builds only: grow the declaration by this many bytes with one
+        // skipped entry, so a test can stage a generation whose HeadCasBegin
+        // body exceeds the Worker's request cap without capturing ~64k objects.
+        // The entry carries no objects, so claims and uploads are unchanged.
+        let declaration = match params["testInflateDeclarationBytes"].as_u64() {
+            Some(padding) if cfg!(debug_assertions) => {
+                let mut declaration = declaration;
+                declaration
+                    .entries
+                    .push(engram_core::client_ops::PublicationEntry {
+                        entry_pseudonym: [0xFD; 16],
+                        disposition: engram_core::client_ops::PublicationDisposition::Skipped(
+                            "x".repeat(padding as usize),
+                        ),
+                        object_count: 0,
+                    });
+                declaration
+            }
+            _ => declaration,
+        };
 
         // This is the credential cutover point. Everything above is local;
         // the attestation below is the first possible HTTP request.
@@ -10770,6 +10793,19 @@ impl EngramState {
             Ok(result) => result,
             Err(cloud::CloudError::StagingMissing(detail)) => {
                 return Err(("staging_missing".into(), detail));
+            }
+            Err(cloud::CloudError::DeclarationTooLarge {
+                bytes,
+                cap,
+                objects,
+            }) => {
+                return Err((
+                    "publish_declaration_too_large".into(),
+                    format!(
+                        "the HeadCasBegin request for generation {} would be {bytes} bytes for {objects} closure objects, over the Worker's {cap}-byte request cap; refused before reserving quota or uploading anything",
+                        generation.device_seq
+                    ),
+                ));
             }
             Err(cloud::CloudError::Equivocation(detail)) => {
                 return Err((
@@ -14332,8 +14368,76 @@ mod tests {
             rendered["used"].as_u64().unwrap() > rendered["limit"].as_u64().unwrap(),
             "the admission verdict and rendered projection must not disagree"
         );
-        assert_eq!(rendered["limit"], 65_536);
+        assert_eq!(
+            rendered["limit"],
+            engram_core::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64
+        );
         assert_eq!(rendered["topConsumers"].as_array().unwrap().len(), 5);
+    }
+
+    /// A closure between the declaration capacity and the 65,536-object cap
+    /// passes the object cap but its HeadCasBegin body would not fit the
+    /// Worker's request cap. The capture gate must refuse it, and
+    /// `backup.status.generationClosure` must report the same lower limit, so
+    /// the status never shows headroom the gate will not grant.
+    #[test]
+    fn generation_closure_gate_and_status_use_the_declaration_capacity_limit() {
+        use engram_core::client_ops::{
+            PUBLICATION_DECLARATION_OBJECT_CAPACITY, PUBLICATION_EFFECTIVE_OBJECT_LIMIT,
+            PUBLICATION_OBJECT_CAP,
+        };
+        const {
+            assert!(
+                PUBLICATION_DECLARATION_OBJECT_CAPACITY < PUBLICATION_OBJECT_CAP,
+                "the declaration capacity is the binding limit this test covers"
+            )
+        };
+        let between = (PUBLICATION_DECLARATION_OBJECT_CAPACITY + PUBLICATION_OBJECT_CAP) as u64 / 2;
+        let entries = std::collections::BTreeMap::from([
+            ("alpha".to_string(), between - 1_000),
+            ("beta".to_string(), 1_000),
+        ]);
+        let refusal = engram_core::staging::generation_closure_over_cap(&entries)
+            .expect_err("a closure the declaration cannot carry must be refused by the gate");
+        assert_eq!(refusal.used, between);
+        assert_eq!(refusal.limit, PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64);
+
+        let rendered =
+            generation_closure_status(&[budget_row(1, 0, Some(between), Some(entries))], None);
+        assert_eq!(rendered["limit"], PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64);
+        assert_eq!(rendered["used"], between);
+
+        // The horizon counts down to the same limit: a closure growing by
+        // 1,000 objects a day from 50,000 has (limit - 51,000) / 1,000 days left.
+        let rows = [
+            budget_row(
+                1,
+                0,
+                Some(50_000),
+                Some(std::collections::BTreeMap::from([(
+                    "growing".to_string(),
+                    50_000,
+                )])),
+            ),
+            budget_row(
+                2,
+                86_400,
+                Some(51_000),
+                Some(std::collections::BTreeMap::from([(
+                    "growing".to_string(),
+                    51_000,
+                )])),
+            ),
+        ];
+        let rendered = generation_closure_status(&rows, None);
+        let days = rendered["horizon"]["countingDown"]["days"]
+            .as_f64()
+            .expect("a growing closure counts down");
+        let expected = (PUBLICATION_EFFECTIVE_OBJECT_LIMIT as f64 - 51_000.0) / 1_000.0;
+        assert!(
+            (days - expected).abs() < 1e-6,
+            "horizon {days} days must count down to the effective limit ({expected} days)"
+        );
     }
 
     #[test]

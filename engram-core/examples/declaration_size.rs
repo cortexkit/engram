@@ -19,8 +19,8 @@ use engram_core::client_ops::{
 
 const GENERATION_OBJECTS: usize = 29_245;
 const ENTRIES: usize = 300;
-/// The Worker's signed-request body cap (`MAX_SIGNED_OP_BYTES`).
-const MAX_SIGNED_OP_BYTES: usize = 16 * 1024 * 1024 + 64;
+/// The Worker's signed-request body cap, shared with the Worker.
+const MAX_SIGNED_OP_BYTES: usize = engram_core::client_ops::MAX_SIGNED_OP_BYTES as usize;
 /// Signed request framing ahead of the JSON body: length prefix plus the
 /// fixed-size signed header. Generous, so the reported maximum is safe.
 const FRAMING_BYTES: usize = 512;
@@ -129,4 +129,29 @@ fn main() {
         }
     }
     println!("largest_closure_under_signed_op_cap={low}");
+
+    // The module serializes the HeadCasBegin body once before reserving quota
+    // to check it against the cap. This is that cost at the published
+    // capacity, the largest body the check ever produces.
+    let objects = engram_core::client_ops::PUBLICATION_DECLARATION_OBJECT_CAPACITY;
+    let envelope = PublishEnvelope {
+        control_head: pseudo(7),
+        request: PublishRequest::HeadCasBegin {
+            declaration: self::declaration(objects),
+            pub_id: id16(8),
+            device: id16(9),
+            rank: 10,
+            manifest_id: id16(11),
+            expected_manifest_id: Some(id16(12)),
+            head_hash: pseudo(13),
+        },
+    };
+    let mut best = std::time::Duration::MAX;
+    let mut body_len = 0;
+    for _ in 0..runs {
+        let started = std::time::Instant::now();
+        body_len = serde_json::to_vec(&envelope).unwrap().len();
+        best = best.min(started.elapsed());
+    }
+    println!("head_cas_begin_serialize objects={objects} bytes={body_len} best_of_{runs}={best:?}");
 }

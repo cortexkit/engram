@@ -2,7 +2,7 @@
 //!
 //! Covers:
 //! - Acceptance criteria 4: `generation_closure_over_cap` typed refusal at planning boundary
-//!   against fixture one object over 65,536 and one object under it;
+//!   against fixture one object over `GENERATION_CLOSURE_LIMIT` and one object under it;
 //! - Acceptance criteria 5: CP2P §6 Test 2 (31-capture chain with 30 Patches then a Base,
 //!   byte-exact restore against capture-time snapshot image with offsets 27/95 masked,
 //!   declared closure count assertion, and four injected arms);
@@ -295,35 +295,42 @@ fn unknown_page_map_format_version_is_refused_by_name() {
 
 #[test]
 fn test_generation_closure_over_cap_planning_boundary_refusal() {
-    // Under the cap: 65,535 objects
+    // The limit is the smaller of the declaration's 65,536-object cap and the
+    // closure whose HeadCasBegin body still fits the Worker's request cap, so
+    // the boundary is expressed relative to it rather than as a literal.
+    let limit = GENERATION_CLOSURE_LIMIT;
+    let tree2_under = limit - 1 - 55_000;
+
+    // Under the cap: one object below the limit
     let mut under_cap = BTreeMap::new();
     under_cap.insert("db1".to_string(), 35_000);
     under_cap.insert("tree1".to_string(), 20_000);
-    under_cap.insert("tree2".to_string(), 10_535);
-    let proj = generation_closure_over_cap(&under_cap).expect("65,535 objects must be accepted");
-    assert_eq!(proj.used, 65_535);
+    under_cap.insert("tree2".to_string(), tree2_under);
+    let proj = generation_closure_over_cap(&under_cap)
+        .expect("one object below the limit must be accepted");
+    assert_eq!(proj.used, limit - 1);
     assert_eq!(proj.limit, GENERATION_CLOSURE_LIMIT);
     assert_eq!(proj.top_consumers.len(), 3);
     assert_eq!(proj.top_consumers[0].entry_id, "db1");
     assert_eq!(proj.top_consumers[0].objects, 35_000);
 
-    // Exactly at the cap: 65,536 objects
+    // Exactly at the cap
     let mut at_cap = BTreeMap::new();
     at_cap.insert("db1".to_string(), 35_000);
     at_cap.insert("tree1".to_string(), 20_000);
-    at_cap.insert("tree2".to_string(), 10_536);
-    let proj = generation_closure_over_cap(&at_cap).expect("65,536 objects must be accepted");
-    assert_eq!(proj.used, 65_536);
+    at_cap.insert("tree2".to_string(), tree2_under + 1);
+    let proj = generation_closure_over_cap(&at_cap).expect("the limit itself must be accepted");
+    assert_eq!(proj.used, limit);
     assert_eq!(proj.limit, GENERATION_CLOSURE_LIMIT);
 
-    // One object over the cap: 65,537 objects -> must refuse typed!
+    // One object over the cap -> must refuse typed!
     let mut over_cap = BTreeMap::new();
     over_cap.insert("db1".to_string(), 35_000);
     over_cap.insert("tree1".to_string(), 20_000);
-    over_cap.insert("tree2".to_string(), 10_537);
+    over_cap.insert("tree2".to_string(), tree2_under + 2);
     let err = generation_closure_over_cap(&over_cap)
-        .expect_err("65,537 objects must produce typed refusal");
-    assert_eq!(err.used, 65_537);
+        .expect_err("one object over the limit must produce typed refusal");
+    assert_eq!(err.used, limit + 1);
     assert_eq!(err.limit, GENERATION_CLOSURE_LIMIT);
     assert!(err.to_string().contains("generation_closure_over_cap"));
     assert!(err.detail.contains("db1: 35000 objects"));
@@ -383,7 +390,10 @@ fn test_generation_closure_status_and_horizon_no_false_zero() {
     assert_eq!(report.used, Some(52_000));
     assert_eq!(report.horizon, HorizonState::CountingDown);
     assert_eq!(report.horizon.as_str(), "countingDown");
-    assert_eq!(report.days_to_budget, Some((65_536.0 - 52_000.0) / 2_000.0));
+    assert_eq!(
+        report.days_to_budget,
+        Some((GENERATION_CLOSURE_LIMIT as f64 - 52_000.0) / 2_000.0)
+    );
 }
 
 // ---------------------------------------------------------------------------
