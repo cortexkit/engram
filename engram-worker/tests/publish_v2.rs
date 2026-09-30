@@ -3830,7 +3830,7 @@ fn a_restarted_client_replays_begin_and_pages_and_commits() {
         for cursor in [0, 256] {
             paging_page(rows, pub_id, cursor, declaration.page(cursor).unwrap()).unwrap();
         }
-        // Restart.
+        // The client restarts from Begin, as after a crash between pages.
         assert_eq!(
             process_publish(rows, paging_begin_request(pub_id, &declaration), PAGING_NOW),
             Ok(PublishReply::HeadCasBegun)
@@ -3883,7 +3883,9 @@ fn a_rolled_back_publication_restamps_reused_objects_left_unreferenced() {
         let reused = rows.object(&paging_object(0)).unwrap().unwrap();
         assert_eq!((reused.refcount, reused.unreferenced_since), (1, None));
 
-        // Abort (an altered record would do as well) and roll back.
+        // Abort the publication the way a structural refusal does
+        // (reservation Expired, HeadCas task due now), then let the alarm
+        // roll it back.
         rows.apply(&[
             Effect::UpdateReservation {
                 pub_id,

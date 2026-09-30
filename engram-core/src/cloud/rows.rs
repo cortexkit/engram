@@ -1561,7 +1561,8 @@ impl AccountRows for MemRows {
                 Effect::InsertGenerationEntry(entry) => {
                     let key = (entry.device, entry.rank, entry.entry_pseudonym);
                     self.generation_entries.insert(key, entry.clone());
-                    // SqlRows replaces the whole row, so its counter restarts too.
+                    // SqlRows rewrites the whole entry row on insert, which
+                    // resets its `edges_seen` column to 0; mirror that.
                     self.entry_edges_seen.insert(key, 0);
                 }
                 Effect::UpdateEntryEdgesSeen {

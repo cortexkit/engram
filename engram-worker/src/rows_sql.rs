@@ -2608,8 +2608,10 @@ impl<B: SqlBackend> SqlRows<B> {
     /// Every added column is `NOT NULL` with a constant default, which is
     /// what `ALTER TABLE ... ADD COLUMN` allows on a table with rows.
     ///
-    /// A staged row left by the old protocol reads as declaring nothing, so
-    /// its next page is refused as out of position and aborts it.
+    /// A staged row written before these columns existed reads as declaring
+    /// no records at all, so any page sent for it is not a page of its
+    /// stream: the page is refused and aborts the publication, and the
+    /// rollback clears it.
     fn ensure_declaration_paging_schema(&self) -> R<()> {
         const ZERO_HASH: &str =
             "x'0000000000000000000000000000000000000000000000000000000000000000'";
@@ -4295,7 +4297,8 @@ pub fn expire_staged_publication_page<S: AccountRows>(
         let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
         for (id, object) in page.rows.into_iter().zip(objects) {
             effects.push(Effect::UpdateObjectRefcount { id, delta: -1 });
-            // Installing the page cleared this object's `unreferenced_since`.
+            // Installing the object's closure record (`HeadCasPage`) cleared
+            // its `unreferenced_since`.
             // When this was its last reference, stamp it again exactly as
             // `reclamation::demote_entry` does for a refcount reaching zero:
             // otherwise a reused object nothing else references is never

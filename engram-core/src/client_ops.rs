@@ -399,7 +399,7 @@ impl PublicationCounts {
     /// page boundary inside the stream.
     pub fn page_len(&self, cursor: u64) -> Option<u64> {
         let total = self.total()?;
-        if cursor % PUBLICATION_PAGE_CAP as u64 != 0 || cursor >= total {
+        if !cursor.is_multiple_of(PUBLICATION_PAGE_CAP as u64) || cursor >= total {
             return None;
         }
         Some((total - cursor).min(PUBLICATION_PAGE_CAP as u64))
