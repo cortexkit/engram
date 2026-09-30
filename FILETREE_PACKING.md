@@ -1,6 +1,6 @@
 # Filetree packing
 
-Status: design draft 3, not implemented. Written 2026-09-30. Follows `OBJECT_BUDGET.md` (option C) and `DECLARATION_PAGING.md`. Drafts 1 and 2 were reviewed by Athena the same day; their findings are folded in and listed at the end.
+Status: implemented 2026-09-30 (design draft 3, two review rounds). On a fixture shaped like broca's tree (scaled 1/50, 313 files) the entry's closure fell from 307 objects to 40. Of broca's WAL files modified in a day, almost all were created that day (2 of 3,813 were older), so hot packs mostly hold new files that turn cold after one capture.
 
 ## Problem
 
