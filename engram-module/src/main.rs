@@ -9946,6 +9946,13 @@ impl EngramState {
         // selection can make the generation publishable, so it is refused
         // before staging exists. The same figures reserve room for each PageDb
         // entry while the ones before it are captured (cap escalation).
+        // Debug builds only: gate this capture against a smaller closure limit,
+        // so a test can put a fleet of a few megabytes under the pressure the
+        // real limit puts on gigabytes and exercise cap escalation end to end.
+        let closure_limit = match params["testGenerationClosureLimit"].as_u64() {
+            Some(limit) if cfg!(debug_assertions) => limit,
+            _ => engram_core::staging::GENERATION_CLOSURE_LIMIT,
+        };
         let mut page_db_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -9959,7 +9966,7 @@ impl EngramState {
             page_db_needs.extend(needs);
         }
         engram_core::staging::PageDbClosureBudget::new(
-            engram_core::staging::GENERATION_CLOSURE_LIMIT,
+            closure_limit,
             &std::collections::BTreeMap::new(),
             page_db_needs.clone(),
         )
@@ -10140,7 +10147,7 @@ impl EngramState {
         // the gate below counts it, and reserve every PageDb entry's minimum
         // closure before any of them is captured.
         let budget = engram_core::staging::PageDbClosureBudget::new(
-            engram_core::staging::GENERATION_CLOSURE_LIMIT,
+            closure_limit,
             &generation_closure_by_entry(&journal, &dedup),
             page_db_needs,
         )
@@ -10200,7 +10207,7 @@ impl EngramState {
         // generation is refused here, before sealing and before any upload.
         let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
         let closure_projection =
-            engram_core::staging::generation_closure_over_cap(&closure_by_entry)
+            engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
                 .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         // Wire lengths for every distinct payload object, including dedup hits.
         // PageDb can publish many logical runs into one slab; object accounting
@@ -19586,6 +19593,129 @@ mod tests {
         assert_eq!(observed["capture"], json!("patch"), "{status}");
         assert_eq!(observed["headMapSource"], json!("cache"));
         assert_eq!(observed["slabsReused"], third["pageDb"][0]["slabsReused"]);
+
+        drop(connection);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// Rows of 900 bytes, about four to a 4 KiB page, whose content depends on
+    /// the row and the round that last wrote it.
+    fn squeeze_row(id: i64, round: i64) -> Vec<u8> {
+        (0..900i64)
+            .map(|i| ((id * 131 + i * 7 + round * 17 + (i * id) % 97) % 251) as u8)
+            .collect()
+    }
+
+    /// Cap escalation through the real `backup.run` path: the preflight
+    /// minimums, the two capture passes and the budgeted PageDb pass in
+    /// `backup_run_inner`, and the `capEscalation` block `backup.status` renders.
+    #[test]
+    fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let source = data_home.join("squeeze-source");
+        std::fs::create_dir_all(&source).unwrap();
+        let connection = rusqlite::Connection::open(source.join("state.db")).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for id in 1..=8_000i64 {
+            transaction
+                .execute(
+                    "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                    (id, squeeze_row(id, 0)),
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        let descriptor = data_home.join("squeeze-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"squeeze","entries":[
+                {"entry_id":"squeeze/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}
+            ]}"#,
+        )
+        .unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+
+        // Fragment the database: each round rewrites a scattered residue class
+        // of rows and is published, so the next capture patches it and the
+        // earlier slabs keep only part of their pages.
+        for round in 1..=6i64 {
+            capture_and_mark_published(&state, &params);
+            let residue = (round * 7) % 53;
+            let transaction = connection.unchecked_transaction().unwrap();
+            for id in (1..=8_000i64).filter(|id| id % 53 == residue) {
+                transaction
+                    .execute(
+                        "UPDATE t SET v = ?1 WHERE id = ?2",
+                        (squeeze_row(id, round), id),
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+
+        // Under the real limit nothing escalates; this measures the closure the
+        // ordinary repack rule produces (the capture is not published, so the
+        // head stays where it was).
+        let mut capture_cost = None;
+        let natural = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let page = &natural["pageDb"][0];
+        assert_eq!(page["capEscalation"]["fired"], json!(false), "{page}");
+        let natural_closure = page["closureObjects"].as_u64().unwrap();
+        let minimum = engram_core::capture_db::page_db_minimum_closure(
+            page["pageCount"].as_u64().unwrap(),
+            4096,
+        );
+        assert!(
+            natural_closure > minimum + 4,
+            "the fixture must leave room to escalate: {natural_closure} vs minimum {minimum}"
+        );
+
+        // Halfway between full consolidation and the ordinary rule: without
+        // escalation the generation gate would refuse this capture.
+        let limit = minimum + (natural_closure - minimum) / 2;
+        let mut pressured = params.clone();
+        pressured["testGenerationClosureLimit"] = json!(limit);
+        let run = state
+            .backup_run_inner(&pressured, &mut capture_cost)
+            .unwrap_or_else(|error| panic!("escalated capture refused: {error:?}"));
+        let closure = run["pageDb"][0]["closureObjects"].as_u64().unwrap();
+        assert!(closure <= limit, "closure {closure} over limit {limit}");
+
+        let status = state.status(&json!({}));
+        let observed = &status["pageDbFragmentation"]["entries"][0];
+        assert_eq!(observed["entryId"], json!("squeeze/db"));
+        assert_eq!(observed["closureObjects"], json!(closure));
+        let escalation = &observed["capEscalation"];
+        assert_eq!(escalation["fired"], json!(true), "{observed}");
+        assert!(
+            escalation["slabsRepacked"].as_u64().unwrap() > 0,
+            "{escalation}"
+        );
+        assert!(
+            escalation["pagesMoved"].as_u64().unwrap() > 0,
+            "{escalation}"
+        );
+        assert_eq!(escalation["limit"], json!(limit));
+        assert_eq!(escalation["projectedClosure"], json!(closure));
+        assert_eq!(escalation["unescalatedClosure"], json!(natural_closure));
+        // The generation's recorded closure (what the gate counted) is the
+        // same number.
+        assert_eq!(
+            status["generationClosure"]["used"],
+            json!(closure),
+            "{status}"
+        );
 
         drop(connection);
         drop(state);
