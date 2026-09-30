@@ -166,9 +166,10 @@ async fn a_reserved_module_without_any_nonce_is_refused() {
 }
 
 /// A descriptor variable naming a different pipe than the one at descriptor
-/// 3 stops the module at startup with the reason, even though a valid
-/// environment copy is set and the daemon here would admit any HELLO: falling
-/// back would register, so not registering is the property.
+/// 3 stops the module at startup with the reason. This daemon has no
+/// supervisor, so it checks no nonce and would admit any HELLO, and a valid
+/// environment copy is set: a module that fell back to that copy would
+/// register. The test checks that it exits instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_descriptor_naming_the_wrong_pipe_is_a_startup_error() {
     warm_the_binary().await;

@@ -2,10 +2,11 @@
 
 //! No shipped engram code reads the subc launch nonce by itself.
 //!
-//! The daemon hands the nonce over once, on a descriptor, and the environment
-//! copy (`SUBC_LAUNCH_NONCE`) is being retired. The only correct reader is
+//! The daemon hands the nonce over once, on a descriptor, and also in the
+//! `SUBC_LAUNCH_NONCE` environment variable. The only correct reader is
 //! `subc_os::launch_nonce::launch_nonce()`, which takes the descriptor once
-//! and caches it for the process. Any other reader of either variable
+//! and caches it for the process. The daemon still sets the environment
+//! copy while modules move over and has announced it will stop. Any other reader of either variable
 //! (`SUBC_LAUNCH_NONCE`, `SUBC_LAUNCH_NONCE_FD`, or the `subc_protocol` and
 //! `subc_os` constants naming them) either stops working when the
 //! environment copy goes, or reads a descriptor the accessor has already
