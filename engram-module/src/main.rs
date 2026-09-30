@@ -10670,9 +10670,10 @@ impl EngramState {
         // Journals written before resume-publish persisted no cloud plan.
         // Uploading every local chunk is the safe compatibility fallback;
         // current journals reuse their immutable split and expected CAS head.
-        let (declaration, expected_head) = match &journal.publication {
+        let (declaration, reused_object_ids, expected_head) = match &journal.publication {
             Some(plan) => (
                 plan.declaration.clone(),
+                plan.pin_ids.clone(),
                 plan.expected_head.as_ref().map(|head| cloud::WireRefOwned {
                     object_id: head.object_id,
                 }),
@@ -10802,6 +10803,7 @@ impl EngramState {
                     pub_id: attempt.pub_id,
                     rank: generation.device_seq,
                     declaration: declaration.clone(),
+                    reused_object_ids: reused_object_ids.clone(),
                     store,
                     staging_dir: staging_dir.clone(),
                     expected_head: expected_head.clone(),
@@ -15753,6 +15755,7 @@ mod tests {
                         pub_id,
                         rank: generation,
                         declaration,
+                        reused_object_ids: Vec::new(),
                         store,
                         staging_dir,
                         expected_head: None,
@@ -23698,6 +23701,56 @@ mod tests {
                 assert_eq!(after.rows.get(digest), Some(row));
             }
         }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The Worker refuses a claim batch that charges more than the reservation
+    /// holds when an object this publication planned to reuse is gone from the
+    /// cloud. That refusal must reach the same re-plan as a reused object
+    /// pending deletion (the Worker's `delete_pending_reuse` refusal): evict the
+    /// id from the dedup map, record it as excluded, and delete the staged
+    /// generation so `backup.run` recaptures it under a fresh id.
+    #[test]
+    fn a_reuse_the_worker_charges_for_replans_like_a_stale_dedup_id() {
+        let (path, state, generation) = stale_publish_recovery_fixture();
+        let store = state.store.as_ref().unwrap();
+        let keystore = state.enrollment().unwrap();
+        let before = load_dedup_map(store, &keystore).expect("capture persisted dedup map");
+        let reused = before.rows.values().next().unwrap().object_id;
+        let mut refusal = cloud::classify_publish_refusal(
+            409,
+            "publication uploads exceed reserved bytes".into(),
+        );
+        refusal.candidate_object_ids = vec![reused];
+        let PublishRecoveryAction::ReplanObjectIds { code, object_ids } =
+            classify_publish_recovery(&cloud::CloudError::PublishRefusal(refusal), 0)
+        else {
+            panic!("a planned reuse the worker charges for is recoverable by re-planning")
+        };
+        assert_eq!(code, cloud::REUSED_OBJECT_NEEDS_UPLOAD);
+        assert_eq!(object_ids, vec![reused]);
+
+        let detail = recover_stale_publish_plan(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &keystore,
+            &generation,
+            &[generation.pub_id],
+            &code,
+            &object_ids,
+        )
+        .expect("the re-plan succeeds");
+        assert!(
+            detail.contains(cloud::REUSED_OBJECT_NEEDS_UPLOAD),
+            "{detail}"
+        );
+        assert!(detail.contains("evicted"), "{detail}");
+        assert!(store.unpublished_generation(None).unwrap().is_none());
+        assert_eq!(store.publication_replan_exclusions().unwrap(), vec![reused]);
+        let after = load_dedup_map(store, &keystore).expect("repaired map reloads");
+        assert!(!after.rows.values().any(|row| row.object_id == reused));
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);

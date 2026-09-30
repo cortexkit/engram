@@ -3743,3 +3743,134 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
         daemon
     });
 }
+
+/// A publication reserves only the bytes it uploads.
+///
+/// The Worker debits a reservation from the account's used bytes for as long
+/// as the reservation lives, while every reused object is already counted
+/// there. The second generation here keeps a large incompressible file and
+/// changes one small one, and the quota is lowered to half again the used
+/// bytes: above used + the bytes the generation uploads, below used + its
+/// whole closure. Reserving the whole closure is refused `quota_exceeded`;
+/// reserving the uploads publishes.
+#[test]
+fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xEB; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    // The harness client is blocking; inside the async body its calls run
+    // through `block_in_place`.
+    let state = |label: &str| -> Value {
+        let response =
+            tokio::task::block_in_place(|| client.state(account_id)).expect("GET /state");
+        assert_eq!(response.status, 200, "{label}: {}", response.text());
+        response.json().unwrap()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    // The daemon owns a runtime of its own, so it is handed out of `block_on`
+    // and dropped outside any async context.
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            json!({ "accountJwt": account_jwt, "quotaBytes": 96_u64 * 1024 * 1024 * 1024 }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        let source = daemon.temp_dir.join("quota-src");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        // Incompressible, so its sealed wire bytes dominate the closure.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let stable: Vec<u8> = (0..4 * 1024 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        std::fs::write(source.join("tree/stable.bin"), stable).unwrap();
+        std::fs::write(source.join("tree/notes.txt"), b"first generation\n").unwrap();
+        let descriptor = daemon.temp_dir.join("quota-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        });
+        let first = rpc(&mut consumer, route, 12, "backup.run", params.clone()).await;
+        assert_eq!(first["result"]["published"], true, "{first}");
+
+        let used = state("after the first generation")["used_bytes"]
+            .as_u64()
+            .unwrap();
+        let quota = used + used / 2;
+        let lowered = rpc(
+            &mut consumer,
+            route,
+            13,
+            "engram.quota_set",
+            json!({ "quotaBytes": quota, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(lowered["result"]["ok"], json!(true), "{lowered}");
+        assert_eq!(state("after lowering")["quota_bytes"], json!(quota));
+
+        std::fs::write(source.join("tree/notes.txt"), b"second generation\n").unwrap();
+        let second = rpc(&mut consumer, route, 14, "backup.run", params).await;
+        assert_eq!(
+            second["result"]["published"], true,
+            "a mostly reused generation must fit a quota its uploads fit: {second}"
+        );
+        let cloud = &second["result"]["cloud"];
+        assert!(cloud["reusedObjects"].as_u64().unwrap() > 0, "{second}");
+        let reserved = cloud["reservedBytes"].as_u64().unwrap();
+        assert_eq!(
+            Some(reserved),
+            cloud["uploadedBytes"].as_u64(),
+            "the reservation is exactly the bytes uploaded: {second}"
+        );
+
+        // The quota really does separate the two rules: the whole closure,
+        // which the old rule reserved, would not have fit.
+        let status = rpc(&mut consumer, route, 15, "backup.status", json!({})).await;
+        let closure = status["result"]["saturationAlarm"]["stagedBytes"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("saturationAlarm.stagedBytes: {status}"));
+        assert!(used + reserved <= quota, "used {used} + reserved {reserved} > quota {quota}");
+        assert!(
+            used + closure > quota,
+            "used {used} + closure {closure} fits quota {quota}, so the test cannot tell the rules apart"
+        );
+        daemon
+    });
+}
