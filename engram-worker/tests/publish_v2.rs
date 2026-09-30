@@ -3908,3 +3908,193 @@ fn a_rolled_back_publication_restamps_reused_objects_left_unreferenced() {
     }
     on_both_stores!("paging-restamp", exercise);
 }
+
+/// Wall time of the head commit (every HeadCasPage and the HeadCasCommit)
+/// for a ~60k-object publication over SqlRows on an in-memory SQLite. Not a
+/// gate: run with
+/// `cargo test --release -p engram-worker --test publish_v2 -- --ignored --nocapture head_commit_time`.
+#[test]
+#[ignore]
+fn head_commit_time_at_sixty_thousand_objects() {
+    const OBJECTS: u16 = 60_000;
+    const ENTRIES: u8 = 250;
+    let entries = (0..ENTRIES)
+        .map(|entry| {
+            (
+                entry,
+                PublicationDisposition::Captured,
+                (0..OBJECTS)
+                    .filter(|object| object % u16::from(ENTRIES) == u16::from(entry))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let declaration = paging_declaration(OBJECTS, &entries);
+    let mut rows = paging_sql("head-commit-time");
+    let pub_id = [0x19; 16];
+    paging_begin(&mut rows, pub_id, &declaration.closure, &declaration);
+    let started = std::time::Instant::now();
+    let mut slowest = std::time::Duration::ZERO;
+    let mut cursor = 0u64;
+    while cursor < declaration.len() as u64 {
+        let records = declaration.page(cursor).unwrap();
+        let next = cursor + records.len() as u64;
+        let page_started = std::time::Instant::now();
+        paging_page(&mut rows, pub_id, cursor, records).unwrap();
+        slowest = slowest.max(page_started.elapsed());
+        cursor = next;
+    }
+    assert_eq!(
+        paging_commit(&mut rows, pub_id),
+        Ok(PublishReply::HeadCasCommitted)
+    );
+    println!(
+        "head commit: objects={OBJECTS} records={} pages={} total={:?} slowest_page={slowest:?}",
+        declaration.len(),
+        declaration.len().div_ceil(256),
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_record_of_the_wrong_kind_for_its_position_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x1A; 16];
+        let declaration = paging_single_entry(3);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let mut records = declaration.page(0).unwrap();
+        // Position 1 must hold the first closure object; put a second entry
+        // there, which still sorts after the first entry.
+        records[1] = PublicationRecord::Entry(PublicationEntry {
+            entry_pseudonym: paging_entry(2),
+            disposition: PublicationDisposition::Skipped("offline".into()),
+            object_count: 0,
+        });
+        let refusal = paging_page(rows, pub_id, 0, records);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_record_out_of_position".into()),
+        );
+    }
+    on_both_stores!("paging-position", exercise);
+}
+
+/// An account created before paged declarations: its staged-row and entry
+/// tables lack the paging columns, and the whole-declaration table exists.
+/// Preparing the schema adds every column (with its default, so existing
+/// rows read) and drops that table, and a second preparation changes
+/// nothing. A staged row left by the old protocol reads as declaring
+/// nothing, so its next page is refused and aborts it.
+#[test]
+fn sql_schema_migrates_an_account_from_before_paged_declarations() {
+    let backend = Arc::new(TestSqlBackend::new());
+    {
+        let connection = backend.connection.lock().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL);
+                 CREATE TABLE v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym));
+                 CREATE TABLE v2_publication_declaration_chunks (pub_id BLOB NOT NULL, seq INTEGER NOT NULL, chunk_count INTEGER NOT NULL, total_len INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY(pub_id, seq));",
+            )
+            .unwrap();
+    }
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("paging-migration".into())));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    rows.prepare_publish_schema().unwrap();
+    rows.prepare_publish_schema().unwrap();
+    let columns = |table: &str| -> Vec<String> {
+        let connection = backend.connection.lock().unwrap();
+        let mut statement = connection
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let staged_columns = columns("v2_staged_settlements");
+    for column in [
+        "entry_count",
+        "object_count",
+        "support_count",
+        "commitment",
+        "running_hash",
+        "last_key",
+        "objects_supported",
+    ] {
+        assert!(
+            staged_columns.iter().any(|name| name == column),
+            "{column} missing from {staged_columns:?}"
+        );
+    }
+    assert!(columns("v2_generation_entries")
+        .iter()
+        .any(|name| name == "edges_seen"));
+    assert!(
+        columns("v2_publication_declaration_chunks").is_empty(),
+        "the whole-declaration table is dropped"
+    );
+
+    // A publication the old protocol staged, with one page installed.
+    let pub_id = [0x1B; 16];
+    rows.apply(&[
+        Effect::UpdateRegisters(Registers {
+            used_bytes: 10,
+            quota_bytes: 1 << 30,
+            ..Registers::default()
+        }),
+        Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state: ReservationState::Open,
+            bytes: 10,
+            unspent_allotment: 10,
+            created_at: 1,
+            expires_at: PAGING_EXPIRY,
+        }),
+        Effect::InsertGeneration(GenerationRow {
+            device: PAGING_DEVICE,
+            rank: 1,
+            manifest_id: PAGING_MANIFEST,
+            commit_hash: PAGING_HEAD,
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 0,
+            state: GenerationState::Staged,
+            retire_after: None,
+        }),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::HeadCas,
+            cursor: Some(format!("{}|256", object_cursor(&pub_id))),
+            deadline: PAGING_EXPIRY,
+        }),
+    ])
+    .unwrap();
+    backend
+        .connection
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO v2_staged_settlements (pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at) VALUES (?1,?2,1,?3,?4,NULL,256,1)",
+            rusqlite::params![
+                pub_id.to_vec(),
+                PAGING_DEVICE.to_vec(),
+                PAGING_MANIFEST.to_vec(),
+                PAGING_HEAD.to_vec()
+            ],
+        )
+        .unwrap();
+    let staged = rows.staged_settlement(&pub_id).unwrap().unwrap();
+    assert_eq!(staged.counts, PublicationCounts::default());
+    assert!(staged.last_key.is_empty());
+    let declaration = paging_single_entry(300);
+    let refusal = paging_page(&mut rows, pub_id, 256, declaration.page(256).unwrap());
+    assert_aborted(
+        &mut rows,
+        pub_id,
+        refusal,
+        RowsError::InvalidInput("publication_page_framing".into()),
+    );
+}
