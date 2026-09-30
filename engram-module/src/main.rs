@@ -650,10 +650,44 @@ where
 struct ModuleConfig {
     connection_file_path: PathBuf,
     module_id: String,
+    launch_nonce: Option<StartupLaunchNonce>,
+}
+
+/// The launch nonce this process presents in its HELLO, and where it was read
+/// from, so the manifest can declare the source.
+#[derive(Clone)]
+struct StartupLaunchNonce {
+    value: String,
+    source: subc_protocol::manifest::LaunchNonceSource,
+}
+
+impl StartupLaunchNonce {
+    /// Read the nonce through the process-wide `subc_os` accessor. It reads
+    /// the descriptor named by `SUBC_LAUNCH_NONCE_FD` once and caches the
+    /// answer, so every later caller (the owner calls in `restore_unit`)
+    /// gets this same value. It falls back to the `SUBC_LAUNCH_NONCE`
+    /// environment copy only when no descriptor is named; a named descriptor
+    /// that is not the daemon's pipe is refused here, and startup fails with
+    /// the accessor's reason rather than quietly using the environment copy.
+    ///
+    /// This must run before the process spawns anything: until the first
+    /// read the descriptor is inheritable, and a child would get the pipe.
+    fn read() -> Result<Option<Self>, ModuleError> {
+        let nonce = subc_os::launch_nonce::launch_nonce().map_err(|error| {
+            ModuleError::Message(format!("reading the subc launch nonce: {error}"))
+        })?;
+        Ok(nonce.map(|nonce| Self {
+            value: nonce.value().to_string(),
+            source: subc_protocol::manifest::LaunchNonceSource::from_wire_name(
+                nonce.source().as_str(),
+            ),
+        }))
+    }
 }
 
 impl ModuleConfig {
     fn from_env() -> Result<Self, ModuleError> {
+        let launch_nonce = StartupLaunchNonce::read()?;
         let connection_file_path = parse_subc_arg(std::env::args_os().skip(1))?;
         let module_id = std::env::var(SUBC_MODULE_ID_ENV)
             .ok()
@@ -662,6 +696,7 @@ impl ModuleConfig {
         Ok(Self {
             connection_file_path,
             module_id,
+            launch_nonce,
         })
     }
 }
@@ -13224,19 +13259,33 @@ where
     Ok(())
 }
 
+/// The HELLO body: the manifest, with its provenance declaring where the
+/// nonce came from (`fd` or `env`) so `ck provenance` can tell a module that
+/// reads the daemon's pipe from one still on the environment copy, and the
+/// nonce itself. With no nonce, neither is declared.
+fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
+    let mut manifest = manifest(&config.module_id);
+    if let (Some(provenance), Some(nonce)) =
+        (manifest.provenance.as_mut(), config.launch_nonce.as_ref())
+    {
+        provenance.launch_nonce_source = Some(nonce.source.clone());
+    }
+    ModuleHelloBody {
+        manifest,
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: Some(vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()]),
+        launch_nonce: config
+            .launch_nonce
+            .as_ref()
+            .map(|nonce| nonce.value.clone()),
+    }
+}
+
 async fn send_hello(
     writer: &mpsc::Sender<Frame>,
     config: &ModuleConfig,
 ) -> Result<(), ModuleError> {
-    let body = serde_json::to_vec(&ModuleHelloBody {
-        manifest: manifest(&config.module_id),
-        protocol_ver: PROTOCOL_VERSION,
-        control_ops: Some(vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()]),
-        launch_nonce: std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV)
-            .ok()
-            .filter(|value| !value.is_empty()),
-    })
-    .map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&hello_body(config)).map_err(ModuleError::Json)?;
     let frame = Frame::build(FrameType::Hello, control_flags(), 0, 0, HELLO_CORR, body)
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
@@ -14171,6 +14220,41 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// HELLO carries the nonce startup read, and the provenance names the
+    /// source it came from; without a nonce the provenance says nothing
+    /// about one rather than guessing.
+    #[test]
+    fn hello_presents_the_startup_nonce_and_declares_its_source() {
+        use subc_protocol::manifest::LaunchNonceSource;
+        let config = |launch_nonce| ModuleConfig {
+            connection_file_path: PathBuf::from("unused"),
+            module_id: DEFAULT_MODULE_ID.into(),
+            launch_nonce,
+        };
+        for source in [LaunchNonceSource::Fd, LaunchNonceSource::Env] {
+            let body = hello_body(&config(Some(StartupLaunchNonce {
+                value: "nonce-from-startup".into(),
+                source: source.clone(),
+            })));
+            assert_eq!(body.launch_nonce.as_deref(), Some("nonce-from-startup"));
+            let wire = serde_json::to_value(&body.manifest).unwrap();
+            assert_eq!(
+                wire["provenance"]["launch_nonce_source"],
+                json!(source.wire_name()),
+                "{wire}"
+            );
+        }
+
+        let body = hello_body(&config(None));
+        assert_eq!(body.launch_nonce, None);
+        let wire = serde_json::to_value(&body.manifest).unwrap();
+        assert!(wire["provenance"].is_object(), "{wire}");
+        assert!(
+            wire["provenance"].get("launch_nonce_source").is_none(),
+            "{wire}"
+        );
     }
 
     /// A /health double that answers a scripted sequence of responses and counts
@@ -18320,6 +18404,7 @@ mod tests {
         let config = ModuleConfig {
             connection_file_path: std::path::PathBuf::from("unused-in-startup-test"),
             module_id: DEFAULT_MODULE_ID.into(),
+            launch_nonce: None,
         };
 
         module_loop(&mut module_side, writer, &config).await

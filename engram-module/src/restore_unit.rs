@@ -474,9 +474,18 @@ pub(crate) async fn call_owner_method(
     authenticate_client(&mut stream, &connection, std::time::Duration::from_secs(2))
         .await
         .map_err(|error| OwnerWireError::Transport(format!("authenticate to subc: {error}")))?;
+    // The same process-wide accessor startup read the HELLO nonce through: it
+    // caches its one read of the daemon's descriptor, so this is the value
+    // HELLO presented. Reading the descriptor or the environment here
+    // directly would find the pipe already consumed and closed.
+    let launch_nonce = subc_os::launch_nonce::launch_nonce()
+        .map_err(|error| {
+            OwnerWireError::Transport(format!("reading the subc launch nonce: {error}"))
+        })?
+        .map(|nonce| nonce.value().to_string());
     let consumer_identity = match (
         std::env::var(subc_protocol::SUBC_MODULE_ID_ENV).ok(),
-        std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV).ok(),
+        launch_nonce,
     ) {
         (Some(module_id), Some(launch_nonce))
             if !module_id.is_empty() && !launch_nonce.is_empty() =>
