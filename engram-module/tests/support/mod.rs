@@ -47,7 +47,23 @@ pub(crate) async fn start_daemon_with_storage() -> TestDaemon {
     start_daemon_inner(true).await
 }
 
+/// A daemon whose channel-0 handler checks HELLOs and consumer identities
+/// against the launch nonces `supervisor` records when it spawns a module,
+/// as the real daemon does for the modules it supervises.
+pub(crate) async fn start_daemon_with_supervisor(
+    supervisor: subc_daemon::SupervisorHandle,
+) -> TestDaemon {
+    start_daemon_with(false, Some(supervisor)).await
+}
+
 async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
+    start_daemon_with(with_storage, None).await
+}
+
+async fn start_daemon_with(
+    with_storage: bool,
+    supervisor: Option<subc_daemon::SupervisorHandle>,
+) -> TestDaemon {
     let temp_dir = unique_temp_dir("engram-e2e-daemon");
     std::fs::create_dir_all(&temp_dir).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -74,6 +90,9 @@ async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
             control.with_storage_config(Some(subc_daemon::daemon_config::StorageConfig::Sqlite {
                 data_home: temp_dir.join("data"),
             }));
+    }
+    if let Some(supervisor) = supervisor {
+        control = control.with_supervisor(supervisor);
     }
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
     let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
@@ -112,7 +131,7 @@ fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
     ModuleProcess { child }
 }
 
-async fn wait_for_registration(registry: &Registry, module_id: &str, wait: Duration) {
+pub(crate) async fn wait_for_registration(registry: &Registry, module_id: &str, wait: Duration) {
     let deadline = Instant::now() + wait;
     loop {
         if registry.get_module(module_id).unwrap().is_some() {

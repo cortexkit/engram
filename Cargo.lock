@@ -560,6 +560,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-daemon",
+ "subc-os",
  "subc-protocol",
  "subc-transport",
  "thiserror",
@@ -1905,9 +1906,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.17.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c22677ea1ce7bd78e6d94595c031551c9bef10f612c402f3087666202ed6a69"
+checksum = "a04b292ba293c304c9e075413ea90964bc6268a39a0400da34e890f440cc679d"
 dependencies = [
  "serde",
  "serde_json",
@@ -1916,9 +1917,9 @@ dependencies = [
 
 [[package]]
 name = "subc-daemon"
-version = "0.20.21"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfa0bcddd37e46638ef959caaf618aaa5934bb90e91a838ad041a37c02e85f2e"
+checksum = "9f758ed568ec6b60ea15db02009c89865453785bb29f0238f80bde3a1751bed9"
 dependencies = [
  "cortexkit-log",
  "cortexkit-paths",
@@ -1932,12 +1933,24 @@ dependencies = [
  "sha2",
  "subc-cgroup",
  "subc-control",
+ "subc-jobobject",
  "subc-jsonc",
+ "subc-os",
  "subc-protocol",
  "subc-transport",
  "subc-uptime",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "subc-jobobject"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "129ca2f4dd4d310d9ccab92f8369206510920d0207060ef70a03a953d13f78b4"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1950,10 +1963,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "subc-protocol"
-version = "0.24.1"
+name = "subc-os"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b0fb1bc9305afe14d1202970b7e361253dba6108525b356a7e10274436bc80d"
+checksum = "2eaab39470b0164f2f230c8ef0331eff3379f98e15673b2ce1efacb4447acfe5"
+dependencies = [
+ "libc",
+ "rustix",
+]
+
+[[package]]
+name = "subc-protocol"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa3bfc2ae876e88b0bab4ce6cf803fb2175ba03bc8a079f9cf2d4b45cf970955"
 dependencies = [
  "serde",
  "serde_json",
@@ -1961,9 +1984,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.7.3"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "060ab59acf3bf0635fc86b6bd609e86465d53d1dfc101d02fce808b17be93e02"
+checksum = "39aa7f389c25fbebc593a2fb4c7bcecf834f887c18c00fe3afd0f1947b073c04"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
