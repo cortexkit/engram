@@ -2363,6 +2363,69 @@ fn refresh_page_map_cache_after_landing(
     }
 }
 
+/// Warm filetree member rows for a local-only device from its newest local
+/// generation's manifest, read from local staging.
+///
+/// The rows are vouched exactly as rows from a published head are
+/// (`DedupMap::warm_filetree_members`), and additionally each pack must still
+/// be in local staging with the wire length the manifest records: a
+/// local-only device has no server to refuse a missing object, so the file on
+/// disk is the liveness check. An unreadable manifest means no member reuse,
+/// never a failed capture; the tree is then packed afresh.
+fn warm_local_head_members(
+    dedup: &mut engram_core::dedup::DedupMap,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    generation: &engram_store::GenerationRow,
+) {
+    let staging_root = kf.data_dir().join("staging");
+    let entries = ks.bmk_for_epoch(generation.key_epoch).and_then(|bmk| {
+        let wire = std::fs::read(
+            staging_root
+                .join(hex16(&generation.pub_id))
+                .join(hex16(&generation.manifest_object_id)),
+        )
+        .ok()?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &context, &wire).ok()?;
+        engram_core::commit::decode_manifest_plaintext(&plaintext).map(|(_, entries)| entries)
+    });
+    let Some(entries) = entries else {
+        eprintln!(
+            "engram: local generation {} manifest is unreadable; filetree packs are sealed afresh",
+            generation.device_seq
+        );
+        return;
+    };
+    let warmed = dedup.warm_filetree_members(&entries);
+    // A reused pack may live in any earlier generation's staging directory.
+    let staging_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&staging_root)
+        .map(|dirs| dirs.flatten().map(|dir| dir.path()).collect())
+        .unwrap_or_default();
+    let mut present = std::collections::BTreeMap::<[u8; 16], bool>::new();
+    let dropped = dedup.retain_members(|member| {
+        *present.entry(member.pack.object_id).or_insert_with(|| {
+            staging_dirs.iter().any(|dir| {
+                std::fs::metadata(dir.join(hex16(&member.pack.object_id)))
+                    .is_ok_and(|metadata| metadata.len() == member.pack.wire_len)
+            })
+        })
+    });
+    eprintln!(
+        "engram: {} filetree pack members reusable from local generation {} ({dropped} whose \
+         pack is missing from local staging dropped; {warmed:?})",
+        dedup.members.len(),
+        generation.device_seq
+    );
+}
+
 fn evict_dedup_object_ids(
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
@@ -2375,9 +2438,9 @@ fn evict_dedup_object_ids(
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
     // Chunk and page rows and filetree member rows alike. The durable map
-    // holds no member rows (they are never persisted); the capture that
-    // follows rebuilds them from the head and applies the same eviction
-    // through the re-plan exclusions this refusal recorded.
+    // holds no member rows (they are never persisted); the next capture
+    // rebuilds them from the published head and then evicts these same ids
+    // again, because the caller also records them as re-plan exclusions.
     let removed = map.evict_object_ids(&candidates);
     if removed == 0 {
         return Ok(0);
@@ -9930,6 +9993,20 @@ impl EngramState {
             // the objects its map names still have to exist in the cloud before
             // a later publish may reuse them.
             dedup = load_dedup_map(store, &ks).unwrap_or_default();
+            // Filetree pack members are never persisted, so they come from the
+            // head this capture builds on. A local-only device has no published
+            // head; its head is its newest local generation, the one the new
+            // generation chains from. A cloud device never takes this path,
+            // even with an unreadable published head: there, no member reuse.
+            let local_head = store.generation(None).map_err(|error| {
+                (
+                    "store_unreadable".to_string(),
+                    format!("cannot read the newest local generation: {error:?}"),
+                )
+            })?;
+            if let Some(local_head) = local_head {
+                warm_local_head_members(&mut dedup, kf, &ks, &local_head);
+            }
         }
 
         let replan_exclusions = store.publication_replan_exclusions().map_err(store_error)?;
@@ -19704,12 +19781,9 @@ mod tests {
         .unwrap()
     }
 
-    /// A refused pack is purged from the member rows the capture rebuilds from
-    /// the published head, so the re-plan re-reads its files and seals them
-    /// into a new pack instead of pinning the refused one again.
-    #[test]
-    fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
-        let (data_home, state) = fleet_backup_test_fixture();
+    /// Six small files in one filetree entry (they share one pack), and the
+    /// capture-only `backup.run` parameters for them.
+    fn pack_fixture(data_home: &std::path::Path) -> serde_json::Value {
         let source = data_home.join("pack-source");
         std::fs::create_dir_all(source.join("tree")).unwrap();
         for index in 0..6u8 {
@@ -19727,11 +19801,94 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let params = json!({
+        json!({
             "descriptorPath": descriptor,
             "sourceRoot": source,
             "captureOnly": true,
-        });
+        })
+    }
+
+    /// A local-only device has no published head: its member rows come from
+    /// its newest local generation, so an unchanged tree is pinned in full.
+    #[test]
+    fn a_local_only_second_capture_reuses_every_unchanged_member() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let params = pack_fixture(&data_home);
+        let mut capture_cost = None;
+        let first = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let pack = run_journal(&state, &first).entries["pack-test/tree"][0].chunks[0].object_id;
+        let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let journal = run_journal(&state, &second);
+        assert_eq!(journal.filetree["pack-test/tree"].members_reused, 6);
+        assert!(journal.entries["pack-test/tree"]
+            .iter()
+            .all(|item| item.chunks[0].object_id == pack && !item.chunks[0].staged_locally));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// On a local-only device the pack file in local staging is the liveness
+    /// check: a pack missing from it is not reused, and its files are packed
+    /// afresh.
+    #[test]
+    fn a_local_only_device_does_not_reuse_a_pack_missing_from_local_staging() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let params = pack_fixture(&data_home);
+        let mut capture_cost = None;
+        let first = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let pack = run_journal(&state, &first).entries["pack-test/tree"][0].chunks[0].object_id;
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(first["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(staging_dir_of(&state, &generation).join(hex16(&pack))).unwrap();
+        let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let journal = run_journal(&state, &second);
+        assert_eq!(journal.filetree["pack-test/tree"].members_reused, 0);
+        assert!(journal.entries["pack-test/tree"]
+            .iter()
+            .all(|item| item.chunks[0].object_id != pack && item.chunks[0].staged_locally));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A cloud-enrolled device reuses members only from its published head.
+    /// With none, its local generations are unpublished, so nothing they name
+    /// is known to exist in the cloud and nothing is reused from them.
+    #[test]
+    fn a_cloud_device_without_a_published_head_does_not_warm_members_from_local_staging() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let params = pack_fixture(&data_home);
+        // Recording the quota is what a cloud enrollment durably does; see
+        // the dedup-reset test above for why the keystore file is edited.
+        let keystore_path = data_home.join("engram").join("keystore.json");
+        let mut custodian: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+        custodian["cloud_quota_bytes"] = json!(96u64 * 1024 * 1024 * 1024);
+        std::fs::write(&keystore_path, serde_json::to_vec(&custodian).unwrap()).unwrap();
+        assert!(state.enrollment().unwrap().cloud_quota_bytes.is_some());
+        let mut capture_cost = None;
+        state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let second = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let journal = run_journal(&state, &second);
+        assert_eq!(journal.filetree["pack-test/tree"].members_reused, 0);
+        assert!(journal.entries["pack-test/tree"]
+            .iter()
+            .all(|item| item.chunks[0].staged_locally));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A refused pack is purged from the member rows the capture rebuilds from
+    /// the published head, so the re-plan re-reads its files and seals them
+    /// into a new pack instead of pinning the refused one again.
+    #[test]
+    fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let params = pack_fixture(&data_home);
         let (first, _head) = capture_and_mark_published(&state, &params);
         let head_items = &run_journal(&state, &first).entries["pack-test/tree"];
         let pack = head_items[0].chunks[0].object_id;

@@ -98,9 +98,11 @@ pub struct RepackSelection {
     /// `C`: the most packs full consolidation of all small-file bytes can
     /// need, summed per class.
     pub bound: u64,
-    /// Packs after the ordinary `2C` rule alone.
+    /// Packs the entry would hold with only the ordinary `2C` rule applied
+    /// (see [`select_repack`]).
     pub unescalated_packs: u64,
-    /// Packs after the selection actually used.
+    /// Packs the entry would hold with the returned selection, which includes
+    /// any packs added to meet a cap.
     pub projected_packs: u64,
     /// Whether the selection was extended past the `2C` rule to fit a cap.
     pub escalated: bool,
@@ -132,11 +134,15 @@ pub struct PacksOverCap {
     pub limit: u64,
 }
 
-/// Choose the head packs to rewrite.
+/// Choose which packs of the parent head (the last published generation) to
+/// rewrite.
 ///
 /// `head` lists every head pack still referenced by an unchanged file; a pack
 /// nothing references any more is simply dropped and is not listed. `fresh`
-/// is the bytes of changed and new members per class.
+/// is the bytes of changed and new members per class. `C` below is
+/// [`pack_bound`] of all the entry's small-file bytes after this capture: the
+/// most packs the entry can need once fully consolidated. A `cap` is in packs:
+/// `target` is what the entry should reach, `limit` the most it may take.
 ///
 /// **The 2C rule.** When the packs the capture would keep exceed `2C`, packs
 /// whose live bytes are under `PACK_TARGET / 2` are selected, emptiest first,

@@ -384,7 +384,8 @@ struct SlabCache {
 }
 
 impl SlabCache {
-    /// [`fetch_data_piece`], served from the cache for a slice of a slab.
+    /// The bytes `data` names, like [`fetch_data_piece`], except that a slice
+    /// of a slab is cut from a cached copy of the slab when one is held.
     fn piece(
         &mut self,
         source: &dyn ChunkSource,

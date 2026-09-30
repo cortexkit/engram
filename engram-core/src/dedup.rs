@@ -299,6 +299,16 @@ impl DedupMap {
         report
     }
 
+    /// Keep only the member rows `keep` accepts; returns how many were
+    /// dropped. A caller with its own liveness evidence (a local-only device
+    /// checking that each pack is still in local staging) narrows the rows
+    /// [`DedupMap::warm_filetree_members`] vouched for.
+    pub fn retain_members(&mut self, mut keep: impl FnMut(&MemberRow) -> bool) -> usize {
+        let before = self.members.len();
+        self.members.retain(|_, member| keep(member));
+        before - self.members.len()
+    }
+
     /// Forget every row naming one of `object_ids`: whole and page rows and
     /// filetree member rows alike. Used when the cloud refuses reuse of an
     /// object, so the re-plan seals those bytes afresh instead of pinning the

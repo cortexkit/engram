@@ -209,7 +209,12 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["generation"], serde_json::json!(1));
     assert_eq!(body["result"]["entries"], serde_json::json!(1));
     assert_eq!(body["result"]["published"], serde_json::json!(false));
-    assert!(body["result"]["totalChunks"].as_u64().unwrap() >= 2);
+    // Both files are small, so they share one filetree pack.
+    assert_eq!(
+        body["result"]["totalChunks"],
+        serde_json::json!(1),
+        "{body}"
+    );
     assert_eq!(
         body["result"]["pinnedObjects"],
         serde_json::json!(0),

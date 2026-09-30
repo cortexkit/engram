@@ -330,12 +330,14 @@ pub trait PageDbHeadMaps {
 /// filetree packs are still captured under the closure budget.
 #[cfg(not(feature = "capture-db"))]
 pub trait PageDbHeadMaps {
-    /// See the capture-db definition of this trait.
+    /// The share of the generation closure the next capture of `entry_id`
+    /// must fit; `None`, the default, applies only the ordinary repack rule.
     fn closure_cap(&mut self, _entry_id: &str) -> Option<PageDbClosureCap> {
         None
     }
 
-    /// See the capture-db definition of this trait.
+    /// Called after `entry_id` was captured with the closure objects it
+    /// actually takes, so later shares are computed from what is left.
     fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
 }
 
@@ -1369,8 +1371,9 @@ impl Staging<'_> {
 
         // Repack selection over the head packs unchanged files still use. A
         // range two identical files share counts once.
-        let mut head: BTreeMap<[u8; 16], (HeadPackLive, std::collections::BTreeSet<(u64, u64)>)> =
-            BTreeMap::new();
+        // Per head pack: its live bytes and the (offset, len) ranges counted.
+        type LiveRanges = std::collections::BTreeSet<(u64, u64)>;
+        let mut head: BTreeMap<[u8; 16], (HeadPackLive, LiveRanges)> = BTreeMap::new();
         for reuse in &reused {
             let (pack, ranges) = head.entry(reuse.row.pack.object_id).or_insert_with(|| {
                 (
@@ -1508,9 +1511,10 @@ impl Staging<'_> {
             .map(|reference| reference.object_id)
             .collect::<std::collections::BTreeSet<_>>()
             .len() as u64;
-        // The selection was sized from the hash pass; a file that grew or
-        // appeared as a member only in the sealing pass can add objects. The
-        // share is a hard bound, so the real count is checked, not assumed.
+        // The repack selection was sized from the hash pass; a file that grew
+        // or appeared as a member only in the sealing pass can add objects. The
+        // entry's closure share (`cap.limit`) is a hard bound, so the real
+        // count is checked, not assumed.
         if let Some(cap) = cap {
             if status.closure_objects > cap.limit {
                 return Err(StageError::GenerationClosureOverCap(
@@ -2315,10 +2319,11 @@ mod two_pass_tests {
         assert_eq!(journal.entries["m/tree"].len(), 1);
     }
 
-    /// The share is sized from the hash pass. A file that grows past the pack
-    /// member limit before the sealing pass adds chunks nothing projected, and
-    /// the count taken after sealing must refuse the entry rather than let an
-    /// over-share entry reach the generation.
+    /// An entry's closure share is checked against a projection made from the
+    /// hash pass. A file that grows past the pack member limit before the
+    /// sealing pass adds chunks that projection did not count, so the count
+    /// taken after sealing must refuse the entry rather than let one over its
+    /// share reach the generation.
     #[test]
     fn a_sealed_filetree_over_its_share_is_refused_after_sealing() {
         static BMK: [u8; 32] = [0x32; 32];

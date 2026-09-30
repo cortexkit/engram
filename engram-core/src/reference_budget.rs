@@ -523,9 +523,9 @@ pub struct PageDbClosureBudget {
 
 impl PageDbClosureBudget {
     /// Charge `fixed` (the exact closure of every unbudgeted entry, by entry)
-    /// and reserve every budgeted entry's minimum. Refused, typed, when even
-    /// that cannot fit: then no selection of any budgeted entry could make the
-    /// generation publishable.
+    /// and reserve every budgeted entry's minimum. Returns a
+    /// [`GenerationClosureOverCap`] when even that cannot fit: then no
+    /// selection of any budgeted entry could make the generation publishable.
     pub fn new(
         limit: u64,
         fixed: &BTreeMap<String, u64>,
