@@ -1,6 +1,6 @@
 # Paged publication declarations
 
-Status: design draft 3, not implemented. Written 2026-09-30. Follows `OBJECT_BUDGET.md`, whose review concluded that the declaration must be paged on the wire, with a commitment, before any larger change. Draft 1 was reviewed by Athena the same day; its findings are folded in and listed at the end.
+Status: implemented 2026-09-30 (design draft 3, two review rounds). Commit time for a 60,000-object declaration fell from 150.6 s to 3.7 s in a SqlRows benchmark (slowest page 1.71 s to 156 ms).
 
 ## Problem
 
