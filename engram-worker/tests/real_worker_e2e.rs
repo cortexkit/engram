@@ -443,7 +443,7 @@ impl V2Account {
             Some((&receipt, &claims)),
         )?;
         assert_status(stored.status, 200, "generation manifest PUT")?;
-        let declaration = PublicationDeclaration {
+        let mut declaration = PublicationDeclaration {
             entries: (0..entry_count)
                 .map(|index| {
                     let mut entry_pseudonym = [0u8; 16];
@@ -459,6 +459,8 @@ impl V2Account {
             closure: Vec::new(),
             support: Vec::new(),
         };
+        // Pages must carry records in canonical order, as the module sends them.
+        declaration.normalize();
         let head_hash = [marker.wrapping_add(0xd0); 32];
         let begun = self.publish(
             &PublishRequest::head_cas_begin(
@@ -530,7 +532,7 @@ impl V2Account {
                     .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
             assert_status(stored.status, 200, "captured generation object PUT")?;
         }
-        let declaration = PublicationDeclaration {
+        let mut declaration = PublicationDeclaration {
             entries: vec![PublicationEntry {
                 entry_pseudonym: entry,
                 disposition: PublicationDisposition::Captured,
@@ -542,6 +544,8 @@ impl V2Account {
                 object_id,
             }],
         };
+        // Pages must carry records in canonical order, as the module sends them.
+        declaration.normalize();
         let head_hash = [marker.wrapping_add(6); 32];
         assert_status(
             self.publish(
@@ -1238,7 +1242,7 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
                 .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
         assert_status(stored.status, 200, "expiry fixture PUT")?;
     }
-    let declaration = PublicationDeclaration {
+    let mut declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {
             entry_pseudonym: [0x76; 16],
             disposition: PublicationDisposition::Captured,
@@ -1250,6 +1254,8 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
             object_id,
         }],
     };
+    // Pages must carry records in canonical order, as the module sends them.
+    declaration.normalize();
     let begun = account.publish(
         &PublishRequest::head_cas_begin(
             &declaration,
@@ -3889,7 +3895,7 @@ impl V2Account {
                     .put_object(&real_worker::hex(*id), wire, Some((&receipt, &claims)))?;
             assert_status(stored.status, 200, "roster generation PUT")?;
         }
-        let declaration = PublicationDeclaration {
+        let mut declaration = PublicationDeclaration {
             entries: entries
                 .iter()
                 .map(|(entry, disposition, objects)| PublicationEntry {
@@ -3912,6 +3918,8 @@ impl V2Account {
                 })
                 .collect(),
         };
+        // Pages must carry records in canonical order, as the module sends them.
+        declaration.normalize();
         let head_hash = [marker.wrapping_add(0x40); 32];
         let begun = self.publish(
             &PublishRequest::head_cas_begin(
