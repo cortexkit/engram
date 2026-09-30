@@ -12,6 +12,12 @@
 //! environment copy goes, or reads a descriptor the accessor has already
 //! consumed. A module that reports `launch_nonce_source: fd` can still have
 //! such a reader on a path its HELLO never takes, so this scans the source.
+//!
+//! A child process is the other way the nonce leaks: it inherits the
+//! environment copy and the descriptor variable unless its environment is
+//! replaced. So every `Command::new` in shipped code must clear its
+//! environment in the same statement, which also keeps the variables unnamed
+//! there.
 
 use std::path::{Path, PathBuf};
 
@@ -119,6 +125,144 @@ fn shipped_source_reads_the_launch_nonce_only_through_the_accessor() {
             "{site} no longer calls the accessor; update ACCESSOR_SITES"
         );
     }
+}
+
+/// The first line of a test-only module: the attribute rustfmt puts on its
+/// own line directly above `mod name {`. Such a module never ships, and its
+/// children may need the environment (a test that runs `git`, say).
+const TEST_MODULE_ATTRIBUTE: &str = "#[cfg(test)]";
+
+/// Every `Command::new` under `root`'s scanned trees whose statement (the
+/// code from the call up to the next `;`) does not call `env_clear()`, as
+/// `path:line: text`. Comment lines are left out of the statement, so a
+/// comment naming `env_clear()` cannot stand in for the call. A
+/// `#[cfg(test)] mod name {` block is skipped up to the `}` rustfmt puts at
+/// the `mod` line's indentation.
+fn children_that_inherit_the_environment(root: &Path, trees: &[&str]) -> Vec<String> {
+    let mut findings = Vec::new();
+    for tree in trees {
+        let mut files = Vec::new();
+        rust_files(&root.join(tree), &mut files);
+        files.sort();
+        for file in files {
+            let relative = file
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let mut index = 0;
+            while index < lines.len() {
+                let line = lines[index];
+                if line.trim() == TEST_MODULE_ATTRIBUTE {
+                    let next = lines.get(index + 1).copied().unwrap_or_default();
+                    let trimmed = next.trim();
+                    if trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+                        let indent = &next[..next.len() - next.trim_start().len()];
+                        let close = format!("{indent}}}");
+                        index += 2;
+                        while index < lines.len() && lines[index] != close {
+                            index += 1;
+                        }
+                        index += 1;
+                        continue;
+                    }
+                }
+                if !is_comment(line) {
+                    if let Some(start) = line.find("Command::new(") {
+                        let mut statement = line[start..].to_string();
+                        let mut end = index;
+                        while !statement.contains(';') && end + 1 < lines.len() {
+                            end += 1;
+                            if !is_comment(lines[end]) {
+                                statement.push_str(lines[end]);
+                            }
+                        }
+                        let statement = statement.split(';').next().unwrap_or_default();
+                        if !statement.contains(".env_clear()") {
+                            findings.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+                        }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    findings
+}
+
+#[test]
+fn shipped_child_processes_start_with_a_cleared_environment() {
+    let findings = children_that_inherit_the_environment(&workspace_root(), &SHIPPED_SRC_TREES);
+    assert!(
+        findings.is_empty(),
+        "a child process inherits the launch nonce variables unless its Command \
+         calls env_clear() in the same statement:\n{}",
+        findings.join("\n")
+    );
+}
+
+/// The child-process scan finds a `Command::new` without `env_clear()`,
+/// including one whose only mention of it is a comment or a later statement,
+/// and passes a cleared one, one inside a test module, and prose.
+#[test]
+fn the_scan_finds_a_planted_child_that_inherits_the_environment() {
+    let root = std::env::temp_dir().join(format!(
+        "engram-child-scan-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src = root.join("crate/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("children.rs"),
+        "// Command::new(\"prose\") in a comment is not a spawn.\n\
+         fn cleared() {\n\
+         \x20   let _ = std::process::Command::new(\"/usr/bin/true\")\n\
+         \x20       .env_clear()\n\
+         \x20       .output();\n\
+         }\n\
+         fn inherits() {\n\
+         \x20   let _ = std::process::Command::new(\"/usr/bin/true\")\n\
+         \x20       // .env_clear()\n\
+         \x20       .output();\n\
+         }\n\
+         fn cleared_too_late() {\n\
+         \x20   let mut command = std::process::Command::new(\"/usr/bin/true\");\n\
+         \x20   command.env_clear();\n\
+         }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+         \x20   fn in_a_test() {\n\
+         \x20       let _ = std::process::Command::new(\"git\").output();\n\
+         \x20   }\n\
+         }\n\
+         fn after_the_tests() {\n\
+         \x20   let _ = std::process::Command::new(\"/usr/bin/true\").output();\n\
+         }\n",
+    )
+    .unwrap();
+
+    let findings = children_that_inherit_the_environment(&root, &["crate/src"]);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let lines: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding.split(": ").next().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "crate/src/children.rs:8",
+            "crate/src/children.rs:13",
+            "crate/src/children.rs:23",
+        ],
+        "{findings:#?}"
+    );
 }
 
 /// The scan finds what it is for: a planted direct read of each variable and

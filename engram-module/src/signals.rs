@@ -20,7 +20,11 @@ pub enum Power {
 pub fn sample_power() -> Power {
     #[cfg(target_os = "macos")]
     {
+        // An empty environment: pmset needs none, and a child must not
+        // inherit the credentials the daemon handed this process (see
+        // tests/launch_nonce_source_scan.rs).
         let out = std::process::Command::new("/usr/bin/pmset")
+            .env_clear()
             .args(["-g", "batt"])
             .output();
         if let Ok(out) = out {
@@ -108,5 +112,14 @@ mod tests {
         // Whatever the host, sampling returns a value.
         let _ = sample_power();
         let _ = sample_network();
+    }
+
+    /// pmset runs with an empty environment and must still print a power
+    /// source this parser recognizes; every Mac, with or without a battery,
+    /// reports one of the two.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pmset_still_reports_a_power_source_with_an_empty_environment() {
+        assert_ne!(sample_power(), Power::Unknown);
     }
 }
