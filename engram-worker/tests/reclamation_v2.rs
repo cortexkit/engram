@@ -223,15 +223,16 @@ fn publish_generation<S: AccountRows>(rows: &mut S, fixture: PublicationFixture<
     .unwrap();
     process_publish(
         rows,
-        PublishRequest::HeadCasBegin {
+        PublishRequest::head_cas_begin(
+            &declaration,
             pub_id,
             device,
-            expected_manifest_id: expected,
             rank,
             manifest_id,
+            expected,
             head_hash,
-            declaration: declaration.clone(),
-        },
+        )
+        .unwrap(),
         rank,
     )
     .unwrap();

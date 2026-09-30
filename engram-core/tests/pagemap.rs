@@ -296,10 +296,14 @@ fn unknown_page_map_format_version_is_refused_by_name() {
 
 #[test]
 fn test_generation_closure_over_cap_planning_boundary_refusal() {
-    // The limit is the smaller of the declaration's 65,536-object cap and the
-    // closure whose HeadCasBegin body still fits the Worker's request cap, so
-    // the boundary is expressed relative to it rather than as a literal.
+    // The limit is the declaration's 65,536-object cap; the boundary is
+    // expressed relative to the constant so the test follows it if it moves.
     let limit = GENERATION_CLOSURE_LIMIT;
+    assert_eq!(
+        limit,
+        engram_core::client_ops::PUBLICATION_OBJECT_CAP as u64,
+        "paged declarations leave the object cap as the whole limit"
+    );
     let tree2_under = limit - 1 - 55_000;
 
     // Under the cap: one object below the limit

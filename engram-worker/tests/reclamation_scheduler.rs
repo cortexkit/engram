@@ -233,15 +233,16 @@ fn publish(
     .unwrap();
     process_publish(
         rows,
-        PublishRequest::HeadCasBegin {
+        PublishRequest::head_cas_begin(
+            &declaration,
             pub_id,
-            device: DEVICE,
-            expected_manifest_id: expected,
+            DEVICE,
             rank,
-            manifest_id: manifest.object_id,
-            head_hash: [marker; 32],
-            declaration: declaration.clone(),
-        },
+            manifest.object_id,
+            expected,
+            [marker; 32],
+        )
+        .unwrap(),
         now,
     )
     .unwrap();

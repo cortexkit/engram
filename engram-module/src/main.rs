@@ -10202,9 +10202,8 @@ impl EngramState {
         let _ = store.record_capture_phase("sealing_manifest");
         // Generation closure: every object this generation will name. The sum
         // across entries is bounded by what the cloud can accept: the
-        // declaration's 65,536-object cap, lowered to the closure whose
-        // HeadCasBegin body fits the Worker's request cap. An over-cap
-        // generation is refused here, before sealing and before any upload.
+        // declaration's 65,536-object cap. An over-cap generation is refused
+        // here, before sealing and before any upload.
         let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
         let closure_projection =
             engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
@@ -10685,22 +10684,34 @@ impl EngramState {
                 ));
             }
         };
-        // Debug builds only: grow the declaration by this many bytes with one
-        // skipped entry, so a test can stage a generation whose HeadCasBegin
-        // body exceeds the Worker's request cap without capturing ~64k objects.
-        // The entry carries no objects, so claims and uploads are unchanged.
+        // Debug builds only: grow the declaration by about this many bytes
+        // with skipped entries, so a test can publish a declaration larger
+        // than one request body (the Worker's 16 MiB cap) without capturing
+        // ~64k objects. The padding is split into entries of at most 32 KiB,
+        // so any 256 of them still fit one page request. The entries carry no
+        // objects, so claims and uploads are unchanged.
         let declaration = match params["testInflateDeclarationBytes"].as_u64() {
             Some(padding) if cfg!(debug_assertions) => {
+                const PADDING_ENTRY_BYTES: u64 = 32 * 1024;
                 let mut declaration = declaration;
-                declaration
-                    .entries
-                    .push(engram_core::client_ops::PublicationEntry {
-                        entry_pseudonym: [0xFD; 16],
-                        disposition: engram_core::client_ops::PublicationDisposition::Skipped(
-                            "x".repeat(padding as usize),
-                        ),
-                        object_count: 0,
-                    });
+                let mut remaining = padding;
+                let mut index = 0u32;
+                while remaining > 0 {
+                    let bytes = remaining.min(PADDING_ENTRY_BYTES);
+                    let mut entry_pseudonym = [0xFD; 16];
+                    entry_pseudonym[12..].copy_from_slice(&index.to_be_bytes());
+                    declaration
+                        .entries
+                        .push(engram_core::client_ops::PublicationEntry {
+                            entry_pseudonym,
+                            disposition: engram_core::client_ops::PublicationDisposition::Skipped(
+                                "x".repeat(bytes as usize),
+                            ),
+                            object_count: 0,
+                        });
+                    remaining -= bytes;
+                    index += 1;
+                }
                 declaration
             }
             _ => declaration,
@@ -10890,19 +10901,6 @@ impl EngramState {
             Ok(result) => result,
             Err(cloud::CloudError::StagingMissing(detail)) => {
                 return Err(("staging_missing".into(), detail));
-            }
-            Err(cloud::CloudError::DeclarationTooLarge {
-                bytes,
-                cap,
-                objects,
-            }) => {
-                return Err((
-                    "publish_declaration_too_large".into(),
-                    format!(
-                        "the HeadCasBegin request for generation {} would be {bytes} bytes for {objects} closure objects, over the Worker's {cap}-byte request cap; refused before reserving quota or uploading anything",
-                        generation.device_seq
-                    ),
-                ));
             }
             Err(cloud::CloudError::Equivocation(detail)) => {
                 return Err((
@@ -14472,30 +14470,33 @@ mod tests {
         assert_eq!(rendered["topConsumers"].as_array().unwrap().len(), 5);
     }
 
-    /// A closure between the declaration capacity and the 65,536-object cap
-    /// passes the object cap but its HeadCasBegin body would not fit the
-    /// Worker's request cap. The capture gate must refuse it, and
-    /// `backup.status.generationClosure` must report the same lower limit, so
+    /// The declaration travels in pages, so no request body bounds the
+    /// closure and the limit is the declaration's object cap itself. The
+    /// capture gate must admit a closure at the cap and refuse one past it,
+    /// and `backup.status.generationClosure` must report the same limit, so
     /// the status never shows headroom the gate will not grant.
     #[test]
-    fn generation_closure_gate_and_status_use_the_declaration_capacity_limit() {
-        use engram_core::client_ops::{
-            PUBLICATION_DECLARATION_OBJECT_CAPACITY, PUBLICATION_EFFECTIVE_OBJECT_LIMIT,
-            PUBLICATION_OBJECT_CAP,
-        };
+    fn generation_closure_gate_and_status_use_the_declaration_object_cap() {
+        use engram_core::client_ops::{PUBLICATION_EFFECTIVE_OBJECT_LIMIT, PUBLICATION_OBJECT_CAP};
         const {
             assert!(
-                PUBLICATION_DECLARATION_OBJECT_CAPACITY < PUBLICATION_OBJECT_CAP,
-                "the declaration capacity is the binding limit this test covers"
+                PUBLICATION_EFFECTIVE_OBJECT_LIMIT == PUBLICATION_OBJECT_CAP,
+                "paged declarations leave the object cap as the only limit"
             )
         };
-        let between = (PUBLICATION_DECLARATION_OBJECT_CAPACITY + PUBLICATION_OBJECT_CAP) as u64 / 2;
+        let at_cap = std::collections::BTreeMap::from([
+            ("alpha".to_string(), PUBLICATION_OBJECT_CAP as u64 - 1_000),
+            ("beta".to_string(), 1_000),
+        ]);
+        engram_core::staging::generation_closure_over_cap(&at_cap)
+            .expect("a closure at the object cap must be admitted by the gate");
+        let between = PUBLICATION_OBJECT_CAP as u64 + 1;
         let entries = std::collections::BTreeMap::from([
             ("alpha".to_string(), between - 1_000),
             ("beta".to_string(), 1_000),
         ]);
         let refusal = engram_core::staging::generation_closure_over_cap(&entries)
-            .expect_err("a closure the declaration cannot carry must be refused by the gate");
+            .expect_err("a closure past the object cap must be refused by the gate");
         assert_eq!(refusal.used, between);
         assert_eq!(refusal.limit, PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64);
 

@@ -1614,19 +1614,6 @@ pub enum CloudError {
     /// A publish operation was refused for a known reason; the module uses this
     /// classification to refresh a reservation, re-plan stale object IDs, or stop.
     PublishRefusal(PublishRefusal),
-    /// The staged generation's `HeadCasBegin` body, which carries the whole
-    /// publication declaration, is larger than the Worker accepts in one
-    /// request. Found before `Reserve`, so no quota was reserved and nothing
-    /// was uploaded; sending it anyway would upload every object and then be
-    /// refused at `HeadCasBegin`.
-    DeclarationTooLarge {
-        /// Serialized `HeadCasBegin` body length.
-        bytes: u64,
-        /// The Worker's request cap (`client_ops::MAX_SIGNED_OP_BYTES`).
-        cap: u64,
-        /// Closure objects in the declaration.
-        objects: u64,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2662,8 +2649,21 @@ impl CloudTarget {
             PublishEnvelope, PublishRequest, PublishRouteReply, PUBLICATION_PAGE_CAP,
         };
 
-        p.declaration
+        // The Worker checks the declaration page by page, in canonical order,
+        // and commits it only if every page folds into the commitment Begin
+        // carried. A plan journaled by an older binary may hold entries and
+        // edges in split order, so normalise here, at send time, and derive
+        // the commitment, Begin's counts and every page from this one copy.
+        // Validating it whole before Reserve means an honest publication
+        // never reaches a Worker refusal that would abort it.
+        let declaration = {
+            let mut declaration = p.declaration.clone();
+            declaration.normalize();
+            declaration
+        };
+        declaration
             .validate()
+            .and_then(|()| declaration.check_canonical_order())
             .map_err(|error| CloudError::Http(error.into()))?;
 
         let manifest_path = p.staging_dir.join(hex(&p.new_head.object_id));
@@ -2698,27 +2698,18 @@ impl CloudTarget {
             })
             .map_err(|error| CloudError::Http(error.to_string()))
         };
-        // HeadCasBegin carries the whole declaration in one request, and the
-        // Worker refuses a body over its request cap. Build the exact body now,
-        // before Reserve: finding the overflow at HeadCasBegin would be after
-        // every object was claimed and uploaded. The same bytes are sent at
-        // HeadCasBegin, so this costs no second serialization.
-        let begin_body = publish_body(PublishRequest::HeadCasBegin {
-            declaration: p.declaration.clone(),
-            pub_id: p.pub_id,
-            device: p.device_pseudonym,
-            rank: p.rank,
-            manifest_id: p.new_head.object_id,
-            expected_manifest_id: p.expected_head.as_ref().map(|head| head.object_id),
-            head_hash: p.commit_hash,
-        })?;
-        if begin_body.len() as u64 > client_ops::MAX_SIGNED_OP_BYTES {
-            return Err(CloudError::DeclarationTooLarge {
-                bytes: begin_body.len() as u64,
-                cap: client_ops::MAX_SIGNED_OP_BYTES,
-                objects: p.declaration.closure.len() as u64,
-            });
-        }
+        let begin_body = publish_body(
+            PublishRequest::head_cas_begin(
+                &declaration,
+                p.pub_id,
+                p.device_pseudonym,
+                p.rank,
+                p.new_head.object_id,
+                p.expected_head.as_ref().map(|head| head.object_id),
+                p.commit_hash,
+            )
+            .map_err(|error| CloudError::Http(error.into()))?,
+        )?;
         let publish_once = |body: &[u8]| -> Result<PublishRouteReply, AttemptError> {
             let reply = exchange(
                 self.client()
@@ -3100,9 +3091,8 @@ impl CloudTarget {
         }
 
         let mut cursor = 0u64;
-        while cursor < p.declaration.len() as u64 {
-            let records = p
-                .declaration
+        while cursor < declaration.len() as u64 {
+            let records = declaration
                 .page(cursor)
                 .map_err(|error| CloudError::Http(error.into()))?;
             let expected_next = cursor.saturating_add(records.len() as u64);

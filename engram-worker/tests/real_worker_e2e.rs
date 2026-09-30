@@ -460,15 +460,18 @@ impl V2Account {
             support: Vec::new(),
         };
         let head_hash = [marker.wrapping_add(0xd0); 32];
-        let begun = self.publish(&PublishRequest::HeadCasBegin {
-            declaration: declaration.clone(),
-            pub_id,
-            device: self.pseudonym,
-            rank,
-            manifest_id,
-            expected_manifest_id,
-            head_hash,
-        })?;
+        let begun = self.publish(
+            &PublishRequest::head_cas_begin(
+                &declaration,
+                pub_id,
+                self.pseudonym,
+                rank,
+                manifest_id,
+                expected_manifest_id,
+                head_hash,
+            )
+            .unwrap(),
+        )?;
         assert_status(begun.status, 200, "generation begin")?;
         let mut cursor = 0u64;
         while cursor < declaration.len() as u64 {
@@ -541,15 +544,18 @@ impl V2Account {
         };
         let head_hash = [marker.wrapping_add(6); 32];
         assert_status(
-            self.publish(&PublishRequest::HeadCasBegin {
-                declaration: declaration.clone(),
-                pub_id,
-                device: self.pseudonym,
-                rank,
-                manifest_id,
-                expected_manifest_id,
-                head_hash,
-            })?
+            self.publish(
+                &PublishRequest::head_cas_begin(
+                    &declaration,
+                    pub_id,
+                    self.pseudonym,
+                    rank,
+                    manifest_id,
+                    expected_manifest_id,
+                    head_hash,
+                )
+                .unwrap(),
+            )?
             .status,
             200,
             "captured generation begin",
@@ -601,19 +607,22 @@ impl V2Account {
             Some((&receipt, &claims)),
         )?;
         assert_status(stored.status, 200, "abandoned publication manifest PUT")?;
-        let begun = self.publish(&PublishRequest::HeadCasBegin {
-            declaration: PublicationDeclaration {
-                entries: Vec::new(),
-                closure: Vec::new(),
-                support: Vec::new(),
-            },
-            pub_id,
-            device: self.pseudonym,
-            rank,
-            manifest_id,
-            expected_manifest_id: None,
-            head_hash: [marker.wrapping_add(2); 32],
-        })?;
+        let begun = self.publish(
+            &PublishRequest::head_cas_begin(
+                &PublicationDeclaration {
+                    entries: Vec::new(),
+                    closure: Vec::new(),
+                    support: Vec::new(),
+                },
+                pub_id,
+                self.pseudonym,
+                rank,
+                manifest_id,
+                None,
+                [marker.wrapping_add(2); 32],
+            )
+            .unwrap(),
+        )?;
         assert_status(begun.status, 200, "abandoned publication head CAS begin")?;
         Ok(manifest.len())
     }
@@ -1241,15 +1250,18 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
             object_id,
         }],
     };
-    let begun = account.publish(&PublishRequest::HeadCasBegin {
-        pub_id,
-        device: account.pseudonym,
-        expected_manifest_id: None,
-        rank: 1,
-        manifest_id,
-        head_hash: [0x77; 32],
-        declaration,
-    })?;
+    let begun = account.publish(
+        &PublishRequest::head_cas_begin(
+            &declaration,
+            pub_id,
+            account.pseudonym,
+            1,
+            manifest_id,
+            None,
+            [0x77; 32],
+        )
+        .unwrap(),
+    )?;
     assert_status(begun.status, 200, "staged publication before expiry")?;
 
     let key = format!(
@@ -2304,19 +2316,20 @@ fn publish_commit_rechecks_the_control_head_inside_its_transaction(
     let moved_head = [0xED; 32];
     let wire = serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
         control_head: account.control_head,
-        request: PublishRequest::HeadCasBegin {
-            declaration: PublicationDeclaration {
+        request: PublishRequest::head_cas_begin(
+            &PublicationDeclaration {
                 entries: Vec::new(),
                 closure: Vec::new(),
                 support: Vec::new(),
             },
             pub_id,
-            device: account.pseudonym,
-            rank: 1,
+            account.pseudonym,
+            1,
             manifest_id,
-            expected_manifest_id: None,
-            head_hash: [0xEE; 32],
-        },
+            None,
+            [0xEE; 32],
+        )
+        .unwrap(),
     })
     .map_err(|error| error.to_string())?;
     let begun = account.client.post_v2_bytes(
@@ -3600,15 +3613,18 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
     }
 
     let head_hash = [0x7e; 32];
-    let begun = account.publish(&PublishRequest::HeadCasBegin {
-        declaration: declaration.clone(),
-        pub_id,
-        device: account.pseudonym,
-        rank: 1,
-        manifest_id,
-        expected_manifest_id: None,
-        head_hash,
-    })?;
+    let begun = account.publish(
+        &PublishRequest::head_cas_begin(
+            &declaration,
+            pub_id,
+            account.pseudonym,
+            1,
+            manifest_id,
+            None,
+            head_hash,
+        )
+        .unwrap(),
+    )?;
     assert_reply(&begun, 200, "", "production-sized head CAS begin")?;
 
     // Every entry page is compared with the stored declaration's records at
@@ -3864,15 +3880,18 @@ impl V2Account {
                 .collect(),
         };
         let head_hash = [marker.wrapping_add(0x40); 32];
-        let begun = self.publish(&PublishRequest::HeadCasBegin {
-            declaration: declaration.clone(),
-            pub_id,
-            device: self.pseudonym,
-            rank,
-            manifest_id,
-            expected_manifest_id,
-            head_hash,
-        })?;
+        let begun = self.publish(
+            &PublishRequest::head_cas_begin(
+                &declaration,
+                pub_id,
+                self.pseudonym,
+                rank,
+                manifest_id,
+                expected_manifest_id,
+                head_hash,
+            )
+            .unwrap(),
+        )?;
         assert_status(begun.status, 200, "roster generation begin")?;
         let mut cursor = 0u64;
         while cursor < declaration.len() as u64 {
