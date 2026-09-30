@@ -368,6 +368,90 @@ fn fetch_data_piece(
     Ok(data_piece_range(&bytes, offset, length, item_path)?.to_vec())
 }
 
+/// How many fetched slabs a restore keeps. Items are materialised grouped by
+/// pack (see [`pack_grouped_order`]), so one would do; the few extra serve
+/// multi-reference items between groups without holding a whole tree's
+/// plaintext.
+const SLAB_CACHE_CAPACITY: usize = 4;
+
+/// Slabs already fetched and verified by this restore, most recent last. An
+/// entry is found only by the exact reference it was verified against, so a
+/// second reference naming the same object with a different digest or length
+/// is fetched and checked on its own.
+#[derive(Default)]
+struct SlabCache {
+    slabs: Vec<(ObjRef, std::rc::Rc<Vec<u8>>)>,
+}
+
+impl SlabCache {
+    /// The bytes `data` names, like [`fetch_data_piece`], except that a slice
+    /// of a slab is cut from a cached copy of the slab when one is held.
+    fn piece(
+        &mut self,
+        source: &dyn ChunkSource,
+        data: &DataRef,
+        item_path: &str,
+    ) -> Result<Vec<u8>, RestoreError> {
+        let DataRef::Slice { slab, offset, len } = data else {
+            return fetch_data_piece(source, data, item_path);
+        };
+        let bytes = match self.slabs.iter().position(|(cached, _)| cached == slab) {
+            Some(position) => {
+                let hit = self.slabs.remove(position);
+                let bytes = std::rc::Rc::clone(&hit.1);
+                self.slabs.push(hit);
+                bytes
+            }
+            None => {
+                let bytes = match fetch_verified_object(source, slab, ObjectType::Slab) {
+                    Ok(bytes) => std::rc::Rc::new(bytes),
+                    Err(RestoreError::KeyUnavailable(epoch)) => {
+                        return Err(RestoreError::KeyUnavailable(epoch))
+                    }
+                    Err(_) => return Err(RestoreError::ObjectCorrupt(slab.object_id)),
+                };
+                if self.slabs.len() == SLAB_CACHE_CAPACITY {
+                    self.slabs.remove(0);
+                }
+                self.slabs.push((slab.clone(), std::rc::Rc::clone(&bytes)));
+                bytes
+            }
+        };
+        Ok(data_piece_range(&bytes, *offset, Some(*len), item_path)?.to_vec())
+    }
+}
+
+/// The order to materialise `items` in: manifest order, except that every
+/// item whose data is one slice of a slab (a filetree pack member) is pulled
+/// forward to the first item reading that slab. Each pack's members are then
+/// written together, so the pack is fetched and decrypted once rather than
+/// once per member, and the cache never has to hold more than a few packs.
+/// Only the order changes: every item still gets every per-item check.
+fn pack_grouped_order(items: &[crate::commit::Item]) -> Vec<usize> {
+    let pack_of = |item: &crate::commit::Item| match item.data.as_slice() {
+        [DataRef::Slice { slab, .. }] => Some(slab.object_id),
+        _ => None,
+    };
+    let mut members: BTreeMap<[u8; 16], Vec<usize>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(pack) = pack_of(item) {
+            members.entry(pack).or_default().push(index);
+        }
+    }
+    let mut order = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match pack_of(item) {
+            Some(pack) => {
+                if let Some(group) = members.remove(&pack) {
+                    order.extend(group);
+                }
+            }
+            None => order.push(index),
+        }
+    }
+    order
+}
+
 /// The bytes an item takes from one object's plaintext, refusing a range that
 /// does not lie inside the object.
 fn data_piece_range<'a>(
@@ -517,13 +601,14 @@ fn page_map_row(
 /// One object a verification pass fetches and checks on its own.
 #[derive(Debug, Clone)]
 pub enum VerifyObject {
-    /// A chunk or legacy slab that item bytes are read from directly, with
-    /// every byte range the entry's items take from it.
+    /// A chunk, filetree pack or legacy slab that item bytes are read from
+    /// directly, with every byte range the entry's items take from it.
+    /// `item_path` is the first item's; each range names its own.
     Data {
         item_path: String,
         object: ObjRef,
         object_type: ObjectType,
-        ranges: Vec<(u64, Option<u64>)>,
+        ranges: Vec<VerifyRange>,
     },
     /// A page-db slab and the page-map rows whose pages it holds.
     #[cfg(feature = "capture-db")]
@@ -551,6 +636,22 @@ impl VerifyObject {
             Self::PageSlab { item_path, .. } => item_path,
         }
     }
+}
+
+/// One byte range an item takes from a planned object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyRange {
+    pub item_path: String,
+    pub offset: u64,
+    /// `None` means the rest of the object.
+    pub length: Option<u64>,
+    /// The item's digest and length, present only when this range is the
+    /// item's only data and covers all of it. Then the range's bytes must hash
+    /// to the item's digest: that is what proves a pack member's range is the
+    /// file, since the pack's own digest covers every member at once. The
+    /// range of a multi-reference item is only part of the item, so its bytes
+    /// have no digest of their own to compare.
+    pub item: Option<([u8; 32], u64)>,
 }
 
 /// A problem found while verifying one manifest entry: the item, the object
@@ -595,10 +696,18 @@ pub fn plan_entry_verification(entry: &Entry, source: &dyn ChunkSource) -> Entry
         }
         for data in &item.data {
             let (object, object_type, offset, length) = data_ref_parts(data);
+            let covers_item = item.data.len() == 1
+                && length.unwrap_or(object.raw_len.saturating_sub(offset)) == item.raw_len;
+            let range = VerifyRange {
+                item_path: item.path.clone(),
+                offset,
+                length,
+                item: covers_item.then_some((item.digest, item.raw_len)),
+            };
             match data_positions.get(&object.object_id) {
                 Some(&position) => {
                     if let VerifyObject::Data { ranges, .. } = &mut plan.objects[position] {
-                        ranges.push((offset, length));
+                        ranges.push(range);
                     }
                 }
                 None => {
@@ -607,7 +716,7 @@ pub fn plan_entry_verification(entry: &Entry, source: &dyn ChunkSource) -> Entry
                         item_path: item.path.clone(),
                         object: object.clone(),
                         object_type,
-                        ranges: vec![(offset, length)],
+                        ranges: vec![range],
                     });
                 }
             }
@@ -671,8 +780,16 @@ fn plan_page_db_item(
 }
 
 /// Fetch one planned object and check it: its length and digest against its
-/// reference, then every byte range or page the entry takes from it.
-pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<(), String> {
+/// reference, then every byte range or page the entry takes from it. A range
+/// that is all of an item is also hashed and compared with the item's digest.
+/// The failure names the item whose range failed; a failure of the object as
+/// a whole names the first item that reads it.
+pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<(), VerifyFailure> {
+    let failure = |item_path: &str, problem: String| VerifyFailure {
+        item_path: item_path.to_owned(),
+        object_id: object.object_id(),
+        problem,
+    };
     match object {
         VerifyObject::Data {
             item_path,
@@ -681,25 +798,37 @@ pub fn verify_object(source: &dyn ChunkSource, object: &VerifyObject) -> Result<
             ranges,
         } => {
             let bytes = fetch_verified_object(source, object, *object_type)
-                .map_err(|error| describe_verify_error(&error))?;
-            for (offset, length) in ranges {
-                data_piece_range(&bytes, *offset, *length, item_path)
-                    .map_err(|error| describe_verify_error(&error))?;
+                .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
+            for range in ranges {
+                let piece = data_piece_range(&bytes, range.offset, range.length, &range.item_path)
+                    .map_err(|error| failure(&range.item_path, describe_verify_error(&error)))?;
+                if let Some((digest, raw_len)) = range.item {
+                    if piece.len() as u64 != raw_len || *blake3::hash(piece).as_bytes() != digest {
+                        return Err(failure(
+                            &range.item_path,
+                            format!(
+                                "{}: its range of object {} does not match the item's digest",
+                                range.item_path,
+                                hex_id(&object.object_id)
+                            ),
+                        ));
+                    }
+                }
             }
             Ok(())
         }
         #[cfg(feature = "capture-db")]
         VerifyObject::PageSlab {
+            item_path,
             slab,
             page_bytes,
             rows,
-            ..
         } => {
-            let bytes =
-                fetch_page_slab(source, slab).map_err(|error| describe_verify_error(&error))?;
+            let bytes = fetch_page_slab(source, slab)
+                .map_err(|error| failure(item_path, describe_verify_error(&error)))?;
             for row in rows {
                 crate::capture_db::verify_page_row(*page_bytes as usize, &bytes, row)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| failure(item_path, error.to_string()))?;
             }
             Ok(())
         }
@@ -796,9 +925,19 @@ pub fn materialize_selected(
         }
     }
 
+    // Every item path is checked before anything is written: items are
+    // materialised grouped by pack, not in manifest order, and a hostile path
+    // must refuse the run before any other item lands.
+    for item in entries.iter().flat_map(|entry| &entry.items) {
+        if !path_ok(&item.path) {
+            return Err(RestoreError::HostilePath(item.path.clone()));
+        }
+    }
     let mut copied = Vec::new();
+    let mut slabs = SlabCache::default();
     for entry in entries {
-        for item in &entry.items {
+        for index in pack_grouped_order(&entry.items) {
+            let item = &entry.items[index];
             if !path_ok(&item.path) {
                 return Err(RestoreError::HostilePath(item.path.clone()));
             }
@@ -845,7 +984,7 @@ pub fn materialize_selected(
             let mut hasher = blake3::Hasher::new();
             let mut raw_len = 0u64;
             for data in &item.data {
-                let piece = fetch_data_piece(source, data, &item.path)?;
+                let piece = slabs.piece(source, data, &item.path)?;
                 hasher.update(&piece);
                 raw_len = raw_len.checked_add(piece.len() as u64).ok_or_else(|| {
                     RestoreError::ValidationFailed("restore length overflow".into())
@@ -1239,7 +1378,9 @@ impl RestoreRun<'_> {
             // already sets 0700/0600 for exactly this reason and this path was
             // simply never given the same treatment.
             set_private_dir(&tmp)?;
-            for item in &entry.items {
+            let mut slabs = SlabCache::default();
+            for index in pack_grouped_order(&entry.items) {
+                let item = &entry.items[index];
                 // Checked per item, not once up front: an earlier symlink item of
                 // this same manifest may have just created a link on this path.
                 let dest = prepare_item_destination(&tmp, &item.path)?;
@@ -1293,7 +1434,7 @@ impl RestoreRun<'_> {
                 let mut hasher = blake3::Hasher::new();
                 let mut raw_len = 0u64;
                 for data in &item.data {
-                    let piece = match fetch_data_piece(self.source, data, &item.path) {
+                    let piece = match slabs.piece(self.source, data, &item.path) {
                         Ok(piece) => piece,
                         Err(error) => {
                             // Drop the partial temp file so no fetched prefix can

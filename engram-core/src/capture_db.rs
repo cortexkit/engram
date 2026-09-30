@@ -56,6 +56,21 @@ pub struct SlabRef {
     pub wire_b3: [u8; 32],
 }
 
+/// A sealed slab's reference, as `Staging::seal_slab` returns it.
+impl From<ObjRef> for SlabRef {
+    fn from(object: ObjRef) -> Self {
+        SlabRef {
+            object_id: object.object_id,
+            digest: object.digest,
+            encoding_id: object.encoding_id,
+            key_epoch: object.key_epoch,
+            raw_len: object.raw_len,
+            wire_len: object.wire_len,
+            wire_b3: object.wire_b3,
+        }
+    }
+}
+
 impl SlabRef {
     pub fn to_obj_ref(&self) -> ObjRef {
         ObjRef {
@@ -2274,8 +2289,9 @@ impl Staging<'_> {
                         current_slab_rows.push((idx, offset_in_slab, digest));
 
                         if current_slab_rows.len() == slab_pages {
-                            let slab_ref =
-                                Arc::new(self.seal_slab(&current_slab_bytes, mint_object_id)?);
+                            let slab_ref = Arc::new(SlabRef::from(
+                                self.seal_slab(&current_slab_bytes, mint_object_id)?,
+                            ));
                             for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
                                 verify_page_row(
                                     page_size,
@@ -2310,8 +2326,9 @@ impl Staging<'_> {
                         current_slab_rows.push((idx, offset_in_slab, digest));
 
                         if current_slab_rows.len() == slab_pages {
-                            let slab_ref =
-                                Arc::new(self.seal_slab(&current_slab_bytes, mint_object_id)?);
+                            let slab_ref = Arc::new(SlabRef::from(
+                                self.seal_slab(&current_slab_bytes, mint_object_id)?,
+                            ));
                             for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
                                 verify_page_row(
                                     page_size,
@@ -2347,7 +2364,9 @@ impl Staging<'_> {
             }
 
             if !current_slab_rows.is_empty() {
-                let slab_ref = Arc::new(self.seal_slab(&current_slab_bytes, mint_object_id)?);
+                let slab_ref = Arc::new(SlabRef::from(
+                    self.seal_slab(&current_slab_bytes, mint_object_id)?,
+                ));
                 for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
                     verify_page_row(
                         page_size,
@@ -3509,7 +3528,7 @@ mod tests {
         let st = staging(&[0x65; 32], &tmp.join("stage"));
         fs::create_dir_all(&st.dir).unwrap();
         let mut ids = seq_ids();
-        let slab = st.seal_slab(&[0; 512], &mut ids).unwrap();
+        let slab = SlabRef::from(st.seal_slab(&[0; 512], &mut ids).unwrap());
         let row = PageMapRow {
             page_index: 0,
             page_digest: *blake3::hash(&[0; 512]).as_bytes(),

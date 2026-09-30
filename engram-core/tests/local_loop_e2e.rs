@@ -120,11 +120,14 @@ fn backup_then_restore_round_trips_byte_identical() {
 
     // ---- journal → signed commit + intent --------------------------------
     let key = SigningKey::from_bytes(&[7; 32]);
+    // One row per distinct object: the two small files share one pack.
     let wire_lens: Vec<([u8; 16], u64)> = journal
         .entries
         .values()
         .flatten()
         .flat_map(|i| i.chunks.iter().map(|c| (c.object_id, 0u64)))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
         .collect();
     let genesis_head = CommitRef {
         object_id: [0; 16],

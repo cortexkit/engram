@@ -821,9 +821,10 @@ fn stored_batch_markers(daemon_dir: &std::path::Path) -> Vec<(u64, bool)> {
     rows
 }
 
-/// Files in the many-object fixture. Every file is smaller than the minimum
-/// CDC chunk and has distinct content, so each is its own Upload object and the
-/// publication spans at least three 256-claim batches.
+/// Files in the many-object fixture. Every file is its own filetree entry and
+/// has distinct content: small files of one entry share a pack, so one file per
+/// entry is what makes each its own Upload object, and the publication spans
+/// at least three 256-claim batches.
 const MANY_OBJECT_FILES: usize = 700;
 
 fn many_object_file(index: usize) -> Vec<u8> {
@@ -862,18 +863,26 @@ async fn enroll_with_many_object_fixture(
     )
     .await;
     let source = temp_dir.join("resume-source");
-    std::fs::create_dir_all(source.join("tree")).unwrap();
+    let mut entries = Vec::with_capacity(MANY_OBJECT_FILES);
     for index in 0..MANY_OBJECT_FILES {
+        let dir = source.join(format!("tree/t{index:05}"));
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            source.join(format!("tree/object-{index:05}.txt")),
+            dir.join(format!("object-{index:05}.txt")),
             many_object_file(index),
         )
         .unwrap();
+        entries.push(format!(
+            r#"{{"entry_id":"resume/t{index:05}","class":"portable","mechanism":"filetree","path":"tree/t{index:05}"}}"#
+        ));
     }
     let descriptor = temp_dir.join("resume-catalog.json");
     std::fs::write(
         &descriptor,
-        r#"{"schema_version":1,"module_id":"resume","entries":[{"entry_id":"resume/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        format!(
+            r#"{{"schema_version":1,"module_id":"resume","entries":[{}]}}"#,
+            entries.join(",")
+        ),
     )
     .unwrap();
     serde_json::json!({
@@ -921,7 +930,8 @@ async fn assert_cloud_restore_of_many_object_fixture(
     .await;
     for index in 0..MANY_OBJECT_FILES {
         assert_eq!(
-            std::fs::read(target.join(format!("resume_tree/object-{index:05}.txt"))).unwrap(),
+            std::fs::read(target.join(format!("resume_t{index:05}/object-{index:05}.txt")))
+                .unwrap(),
             many_object_file(index),
             "restored fixture file {index} differs"
         );
@@ -1974,6 +1984,172 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
             std::fs::read(restored.join("configs_tree/notes.txt")).unwrap(),
             b"oversized declaration fixture\n"
         );
+        drop(daemon);
+    });
+}
+
+/// Deterministic bytes for the packed-tree fixture.
+fn packed_fixture_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// Filetree packing against the real Worker (`FILETREE_PACKING.md`): small
+/// files publish as slices of Slab packs, the next generation pins the packs
+/// of its unchanged files, and both generations restore byte-exact from the
+/// cloud alone.
+#[test]
+fn a_packed_filetree_publishes_pins_its_packs_and_restores_from_the_cloud() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xFA; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let worker_url = worker.base_url().to_string();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            20,
+            "engram.enroll",
+            serde_json::json!({
+                "accountJwt": account_jwt,
+                "quotaBytes": 96_u64 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            21,
+            "engram.recovery_confirm",
+            serde_json::json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        // Small cold files, small hot files, medium files, empty files and one
+        // file too large to pack.
+        let source = daemon.temp_dir.join("packed-src");
+        let tree = source.join("tree");
+        let write = |relative: &str, content: Vec<u8>, age_secs: u64| {
+            let path = tree.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs),
+                )
+                .unwrap();
+        };
+        for index in 0..30u64 {
+            let len = 2_000 + index as usize * 700;
+            write(&format!("cold/c{index:02}"), packed_fixture_bytes(len, index), 3 * 86_400);
+        }
+        for index in 0..10u64 {
+            write(&format!("hot/h{index:02}"), packed_fixture_bytes(5_000, 100 + index), 60);
+        }
+        for index in 0..3u64 {
+            write(
+                &format!("medium/m{index}"),
+                packed_fixture_bytes(600 * 1024, 200 + index),
+                3 * 86_400,
+            );
+        }
+        write("empty/e0", Vec::new(), 60);
+        write("empty/e1", Vec::new(), 3 * 86_400);
+        write("large.bin", packed_fixture_bytes(1536 * 1024, 300), 3 * 86_400);
+        let first_files = tree_files(&tree);
+        let descriptor = daemon.temp_dir.join("packed-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"packed","entries":[{"entry_id":"packed/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        let params = serde_json::json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": worker_url,
+            "accountJwt": account_jwt,
+        });
+
+        let first = rpc(&mut consumer, route, 22, "backup.run", params.clone()).await;
+        assert!(first.get("error").is_none(), "{first}");
+        assert_eq!(first["result"]["published"], json!(true), "{first}");
+        let packing = &first["result"]["filetree"][0];
+        assert_eq!(packing["membersPacked"], json!(43), "{first}");
+        assert_eq!(packing["largeFiles"], json!(1), "{first}");
+        assert!(
+            packing["packsWritten"].as_u64().unwrap() <= packing["packBound"].as_u64().unwrap(),
+            "{first}"
+        );
+
+        // One hot file changes and one is added; everything else is pinned as
+        // its range of a pack the first generation uploaded.
+        write("hot/h00", packed_fixture_bytes(4_000, 999), 60);
+        write("hot/new", packed_fixture_bytes(3_000, 998), 60);
+        let second_files = tree_files(&tree);
+        let second = rpc(&mut consumer, route, 23, "backup.run", params.clone()).await;
+        assert!(second.get("error").is_none(), "{second}");
+        assert_eq!(second["result"]["published"], json!(true), "{second}");
+        let packing = &second["result"]["filetree"][0];
+        assert_eq!(packing["membersReused"], json!(42), "{second}");
+        assert_eq!(packing["membersPacked"], json!(2), "{second}");
+        assert!(
+            second["result"]["pinnedObjects"].as_u64().unwrap() > 0,
+            "the reused packs are pinned, not uploaded: {second}"
+        );
+
+        // Restore both generations from the cloud alone.
+        std::fs::remove_dir_all(daemon.temp_dir.join("data/cortexkit/engram/staging"))
+            .expect("published staging exists");
+        let local_store =
+            rusqlite::Connection::open(daemon.temp_dir.join("data/cortexkit/engram/store.db"))
+                .unwrap();
+        local_store.execute("DELETE FROM generations", []).unwrap();
+        drop(local_store);
+        for (id, generation, expected) in [(24, 1, &first_files), (25, 2, &second_files)] {
+            let target = daemon.temp_dir.join(format!("packed-restored-{generation}"));
+            let restored = rpc(
+                &mut consumer,
+                route,
+                id,
+                "restore.run",
+                serde_json::json!({
+                    "generation": generation,
+                    "targetRoot": target,
+                    "workerUrl": worker_url,
+                    "accountJwt": account_jwt,
+                }),
+            )
+            .await;
+            assert!(restored.get("error").is_none(), "{restored}");
+            assert!(
+                tree_files(&target.join("packed_tree")) == *expected,
+                "generation {generation} did not restore byte-exact"
+            );
+        }
         drop(daemon);
     });
 }
