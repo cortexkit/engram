@@ -261,40 +261,17 @@ pub const PUBLICATION_PAGE_CAP: usize = 256;
 
 /// The largest request body the Worker accepts on its signed-operation and
 /// publish routes: 16 MiB plus 64 bytes, the same as the largest object PUT.
-/// The Worker rejects anything larger with HTTP 413 before reading it, and the
-/// module refuses to start a publication whose `HeadCasBegin` body would not
-/// fit, so both sides read this one value.
+/// The Worker rejects anything larger with HTTP 413 before reading it.
 pub const MAX_SIGNED_OP_BYTES: u64 = 16 * 1024 * 1024 + 64;
 
-/// The largest closure whose `HeadCasBegin` body fits under
-/// [`MAX_SIGNED_OP_BYTES`]. `HeadCasBegin` carries the whole
-/// [`PublicationDeclaration`] in one request, so the closure is bounded by the
-/// declaration's encoded size as well as by [`PUBLICATION_OBJECT_CAP`].
-///
-/// Measured, not computed by hand: the test
-/// `head_cas_begin_body_capacity_matches_the_signed_op_cap` in
-/// `engram-core/tests/publish_v2.rs` serializes a declaration of exactly this
-/// many objects and asserts it fits while one more object does not, so a
-/// change to the encoding fails that test instead of silently moving the
-/// limit. The measured shape is deliberately pessimistic: 300 entries, one
-/// support edge per object plus one more for every hundredth object, and
-/// every object's `wire_len` at the largest wire size any object can have.
-/// A declaration that is larger than this shape predicts is still caught
-/// exactly by the module's pre-upload size check.
-pub const PUBLICATION_DECLARATION_OBJECT_CAPACITY: usize = 63_181;
-
-/// The closure size a generation can actually publish: the smaller of the
-/// declaration's object cap and the object count whose declaration still fits
-/// in one `HeadCasBegin` body. The capture gate and
-/// `backup.status.generationClosure` both use this limit (through
-/// `reference_budget::GENERATION_CLOSURE_LIMIT`), so a generation the gate
-/// admits is one the Worker can accept.
-pub const PUBLICATION_EFFECTIVE_OBJECT_LIMIT: usize =
-    if PUBLICATION_DECLARATION_OBJECT_CAPACITY < PUBLICATION_OBJECT_CAP {
-        PUBLICATION_DECLARATION_OBJECT_CAPACITY
-    } else {
-        PUBLICATION_OBJECT_CAP
-    };
+/// The closure size a generation can actually publish. The declaration
+/// travels in pages of at most [`PUBLICATION_PAGE_CAP`] records after a
+/// `HeadCasBegin` that carries only its counts and commitment, so no request
+/// body grows with the closure and the declaration's object cap is the whole
+/// limit. The capture gate and `backup.status.generationClosure` both use this
+/// limit (through `reference_budget::GENERATION_CLOSURE_LIMIT`), so a
+/// generation the gate admits is one the Worker can accept.
+pub const PUBLICATION_EFFECTIVE_OBJECT_LIMIT: usize = PUBLICATION_OBJECT_CAP;
 
 /// Capture metadata for one pseudonymous entry. Membership is declared separately
 /// so a page of support edges has a bound independent of an entry's object count.
@@ -322,8 +299,10 @@ pub struct PublicationSupport {
     pub object_id: [u8; 16],
 }
 
-/// The complete immutable input to a staged publication. The signed request
-/// authenticates this declaration before any of its row effects are installed.
+/// The complete immutable input to a staged publication. It never travels
+/// whole: `HeadCasBegin` carries its counts and its commitment
+/// ([`PublicationDeclaration::commitment`]), and its records follow in
+/// fixed pages of the canonical stream ([`PublicationDeclaration::page`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationDeclaration {
     pub entries: Vec<PublicationEntry>,
@@ -342,6 +321,215 @@ pub enum PublicationRecord {
     Support(PublicationSupport),
 }
 
+/// The three sections of a declaration's canonical record stream, in stream
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PublicationSection {
+    Entry,
+    Object,
+    Support,
+}
+
+impl PublicationRecord {
+    pub fn section(&self) -> PublicationSection {
+        match self {
+            Self::Entry(_) => PublicationSection::Entry,
+            Self::Object(_) => PublicationSection::Object,
+            Self::Support(_) => PublicationSection::Support,
+        }
+    }
+
+    /// The key that orders records within their section: an entry by
+    /// pseudonym, an object by id, a support edge by (entry, object). Every
+    /// field is fixed-width, so comparing the bytes compares the keys.
+    pub fn order_key(&self) -> Vec<u8> {
+        match self {
+            Self::Entry(entry) => entry.entry_pseudonym.to_vec(),
+            Self::Object(claim) => claim.object_id.to_vec(),
+            Self::Support(edge) => {
+                let mut key = Vec::with_capacity(32);
+                key.extend_from_slice(&edge.entry_pseudonym);
+                key.extend_from_slice(&edge.object_id);
+                key
+            }
+        }
+    }
+}
+
+/// Record counts per section, as `HeadCasBegin` declares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublicationCounts {
+    pub entries: u64,
+    pub objects: u64,
+    pub support: u64,
+}
+
+impl PublicationCounts {
+    /// Records in the whole stream, or `None` when the sum overflows.
+    pub fn total(&self) -> Option<u64> {
+        self.entries
+            .checked_add(self.objects)?
+            .checked_add(self.support)
+    }
+
+    /// The section a stream position must hold, or `None` past the end.
+    pub fn section_at(&self, index: u64) -> Option<PublicationSection> {
+        let objects_start = self.entries;
+        let support_start = objects_start.checked_add(self.objects)?;
+        let end = support_start.checked_add(self.support)?;
+        if index < objects_start {
+            Some(PublicationSection::Entry)
+        } else if index < support_start {
+            Some(PublicationSection::Object)
+        } else if index < end {
+            Some(PublicationSection::Support)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `index` is the first position of its section, where there is
+    /// no earlier record of the same kind to be ordered after.
+    pub fn starts_section(&self, index: u64) -> bool {
+        index == 0 || index == self.entries || Some(index) == self.entries.checked_add(self.objects)
+    }
+
+    /// The length of the fixed page that starts at `cursor`: page `k` is
+    /// records `[256k, min(256(k+1), total))`. `None` when `cursor` is not a
+    /// page boundary inside the stream.
+    pub fn page_len(&self, cursor: u64) -> Option<u64> {
+        let total = self.total()?;
+        if !cursor.is_multiple_of(PUBLICATION_PAGE_CAP as u64) || cursor >= total {
+            return None;
+        }
+        Some((total - cursor).min(PUBLICATION_PAGE_CAP as u64))
+    }
+
+    /// The caps and the shape every valid declaration has: objects need at
+    /// least one entry and at least one edge each, and edges need objects.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.entries > PUBLICATION_ENTRY_CAP as u64 {
+            return Err("publication_entry_cap");
+        }
+        if self.objects > PUBLICATION_OBJECT_CAP as u64 {
+            return Err("publication_object_cap");
+        }
+        if self.support > PUBLICATION_SUPPORT_CAP as u64 {
+            return Err("publication_support_cap");
+        }
+        if self.objects > 0 && (self.entries == 0 || self.support < self.objects) {
+            return Err("publication_counts_inconsistent");
+        }
+        if self.support > 0 && self.objects == 0 {
+            return Err("publication_counts_inconsistent");
+        }
+        Ok(())
+    }
+}
+
+const PUBLICATION_COMMITMENT_CONTEXT: &str = "engram publication declaration v1";
+const PUBLICATION_PAGE_DIGEST_CONTEXT: &str = "engram publication declaration page v1";
+
+/// Append one record's canonical binary encoding to `out`. This is the only
+/// encoding the declaration commitment and the page digests are computed
+/// over, on the client and on the Worker, so it is fixed byte for byte:
+///
+/// - a tag byte: entry 1, object 2, support 3;
+/// - an entry: pseudonym (16 bytes), `object_count` (u64 big-endian), the
+///   disposition as a tag byte (captured 0, skipped 1, excluded 2) and, for
+///   skipped and excluded, the reason as a u32 big-endian byte length and
+///   its UTF-8 bytes;
+/// - an object: id (16), object type (u8), `wire_len` (u64 big-endian),
+///   `wire_b3` (32);
+/// - a support edge: entry pseudonym (16), object id (16).
+pub fn encode_publication_record(
+    record: &PublicationRecord,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    match record {
+        PublicationRecord::Entry(entry) => {
+            out.push(1);
+            out.extend_from_slice(&entry.entry_pseudonym);
+            out.extend_from_slice(&entry.object_count.to_be_bytes());
+            let (tag, reason) = match &entry.disposition {
+                PublicationDisposition::Captured => (0u8, None),
+                PublicationDisposition::Skipped(reason) => (1, Some(reason)),
+                PublicationDisposition::Excluded(reason) => (2, Some(reason)),
+            };
+            out.push(tag);
+            if let Some(reason) = reason {
+                let len = u32::try_from(reason.len()).map_err(|_| "publication_reason_too_long")?;
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(reason.as_bytes());
+            }
+        }
+        PublicationRecord::Object(claim) => {
+            out.push(2);
+            out.extend_from_slice(&claim.object_id);
+            out.push(claim.object_type);
+            out.extend_from_slice(&claim.wire_len.to_be_bytes());
+            out.extend_from_slice(&claim.wire_b3);
+        }
+        PublicationRecord::Support(edge) => {
+            out.push(3);
+            out.extend_from_slice(&edge.entry_pseudonym);
+            out.extend_from_slice(&edge.object_id);
+        }
+    }
+    Ok(())
+}
+
+/// The commitment chain's starting value, `running_0`: a BLAKE3 key derived
+/// from the publication's identity and its declared counts, so a page folded
+/// under one publication or one set of counts cannot verify under another.
+pub fn publication_chain_start(
+    pub_id: &[u8; 16],
+    device: &[u8; 16],
+    rank: u64,
+    counts: PublicationCounts,
+) -> [u8; 32] {
+    let mut material = Vec::with_capacity(16 + 16 + 8 * 4);
+    material.extend_from_slice(pub_id);
+    material.extend_from_slice(device);
+    material.extend_from_slice(&rank.to_be_bytes());
+    material.extend_from_slice(&counts.entries.to_be_bytes());
+    material.extend_from_slice(&counts.objects.to_be_bytes());
+    material.extend_from_slice(&counts.support.to_be_bytes());
+    blake3::derive_key(PUBLICATION_COMMITMENT_CONTEXT, &material)
+}
+
+/// One page folded into the commitment chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationPageFold {
+    /// `running_{k+1} = keyed_hash(running_k, k_be || records)`.
+    pub running: [u8; 32],
+    /// A digest of the page alone (its index and records), independent of
+    /// the chain, so the Worker can recognise a retried page without the
+    /// running value it was folded into.
+    pub digest: [u8; 32],
+}
+
+/// Fold page `page_index` into the chain: `running_{k+1} =
+/// BLAKE3::keyed_hash(running_k, k_be || concat(canonical(r_i)))`. The same
+/// bytes also give the page digest the Worker stores for replay checks.
+pub fn fold_publication_page(
+    running: &[u8; 32],
+    page_index: u64,
+    records: &[PublicationRecord],
+) -> Result<PublicationPageFold, &'static str> {
+    let mut bytes = Vec::with_capacity(8 + records.len() * 81);
+    bytes.extend_from_slice(&page_index.to_be_bytes());
+    for record in records {
+        encode_publication_record(record, &mut bytes)?;
+    }
+    let mut digest = blake3::Hasher::new_derive_key(PUBLICATION_PAGE_DIGEST_CONTEXT);
+    digest.update(&bytes);
+    Ok(PublicationPageFold {
+        running: *blake3::keyed_hash(running, &bytes).as_bytes(),
+        digest: *digest.finalize().as_bytes(),
+    })
+}
+
 impl PublicationDeclaration {
     pub fn len(&self) -> usize {
         self.entries.len() + self.closure.len() + self.support.len()
@@ -351,9 +539,76 @@ impl PublicationDeclaration {
         self.entries.is_empty() && self.closure.is_empty() && self.support.is_empty()
     }
 
-    /// Read the exact next slice without expanding the entire declaration into
-    /// a second record vector. The cursor counts records, not just object ids:
-    /// a high-multiplicity support graph therefore requires additional pages.
+    pub fn counts(&self) -> PublicationCounts {
+        PublicationCounts {
+            entries: self.entries.len() as u64,
+            objects: self.closure.len() as u64,
+            support: self.support.len() as u64,
+        }
+    }
+
+    /// Put every section in canonical order: entries by pseudonym, objects
+    /// by id, support edges by (entry, object). The builder sorts only the
+    /// closure, and a plan journaled by an older binary may hold any order,
+    /// so the client normalises the copy it sends, not only what it builds.
+    pub fn normalize(&mut self) {
+        self.entries.sort_by_key(|entry| entry.entry_pseudonym);
+        self.closure.sort_by_key(|claim| claim.object_id);
+        self.support
+            .sort_by_key(|edge| (edge.entry_pseudonym, edge.object_id));
+    }
+
+    /// Require strictly increasing keys within every section, which is what
+    /// the Worker enforces record by record. Strictness also rules out
+    /// duplicates.
+    pub fn check_canonical_order(&self) -> Result<(), &'static str> {
+        let increasing = |keys: Vec<Vec<u8>>| keys.windows(2).all(|pair| pair[0] < pair[1]);
+        if !increasing(
+            self.entries
+                .iter()
+                .map(|entry| entry.entry_pseudonym.to_vec())
+                .collect(),
+        ) || !increasing(
+            self.closure
+                .iter()
+                .map(|claim| claim.object_id.to_vec())
+                .collect(),
+        ) || !increasing(
+            self.support
+                .iter()
+                .map(|edge| PublicationRecord::Support(edge.clone()).order_key())
+                .collect(),
+        ) {
+            return Err("publication_order_not_canonical");
+        }
+        Ok(())
+    }
+
+    /// The commitment `HeadCasBegin` carries: the chain over every fixed page
+    /// of the stream, starting from [`publication_chain_start`]. An empty
+    /// declaration has no pages and commits to `running_0`.
+    pub fn commitment(
+        &self,
+        pub_id: &[u8; 16],
+        device: &[u8; 16],
+        rank: u64,
+    ) -> Result<[u8; 32], &'static str> {
+        let mut running = publication_chain_start(pub_id, device, rank, self.counts());
+        let mut cursor = 0u64;
+        while cursor < self.len() as u64 {
+            let records = self.page(cursor)?;
+            running =
+                fold_publication_page(&running, cursor / PUBLICATION_PAGE_CAP as u64, &records)?
+                    .running;
+            cursor += records.len() as u64;
+        }
+        Ok(running)
+    }
+
+    /// Read the fixed page that starts at `cursor` without expanding the
+    /// entire declaration into a second record vector. The cursor counts
+    /// records, not just object ids: a high-multiplicity support graph
+    /// therefore requires additional pages.
     pub fn page(&self, cursor: u64) -> Result<Vec<PublicationRecord>, &'static str> {
         let start = usize::try_from(cursor).map_err(|_| "invalid_publication_cursor")?;
         if start > self.len() {
@@ -373,21 +628,6 @@ impl PublicationDeclaration {
                 }
             })
             .collect())
-    }
-
-    /// Require exactly the declaration's records at the requested cursor, with
-    /// no changes, omissions, or additions. To prevent skipping pages, the
-    /// caller must also atomically compare this cursor with stored progress.
-    pub fn verify_page(
-        &self,
-        cursor: u64,
-        records: &[PublicationRecord],
-    ) -> Result<(), &'static str> {
-        let expected = self.page(cursor)?;
-        if expected.is_empty() || expected != records {
-            return Err("publication_page_mismatch");
-        }
-        Ok(())
     }
 
     /// Validate cardinalities and the membership graph before accepting Begin.
@@ -467,8 +707,16 @@ pub enum PublishRequest {
         batch_seq: u64,
         claims: Vec<PublishClaim>,
     },
+    /// Opens a staged publication. The declaration itself follows in
+    /// `HeadCasPage`s; this carries only its section counts and the
+    /// commitment ([`PublicationDeclaration::commitment`]) every page is
+    /// checked against at commit.
     HeadCasBegin {
-        declaration: PublicationDeclaration,
+        entry_count: u64,
+        object_count: u64,
+        support_count: u64,
+        #[serde(with = "crate::wire_hex")]
+        commitment: [u8; 32],
         #[serde(with = "crate::wire_hex")]
         pub_id: [u8; 16],
         #[serde(with = "crate::wire_hex")]
@@ -511,6 +759,35 @@ pub enum PublishRequest {
 }
 
 impl PublishRequest {
+    /// The `HeadCasBegin` for `declaration` exactly as given: its counts and
+    /// its commitment under this publication's identity. The caller sends the
+    /// same declaration's pages afterwards, so it must normalise it first if
+    /// its order may not be canonical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_cas_begin(
+        declaration: &PublicationDeclaration,
+        pub_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        manifest_id: [u8; 16],
+        expected_manifest_id: Option<[u8; 16]>,
+        head_hash: [u8; 32],
+    ) -> Result<Self, &'static str> {
+        let counts = declaration.counts();
+        Ok(Self::HeadCasBegin {
+            entry_count: counts.entries,
+            object_count: counts.objects,
+            support_count: counts.support,
+            commitment: declaration.commitment(&pub_id, &device, rank)?,
+            pub_id,
+            device,
+            rank,
+            manifest_id,
+            expected_manifest_id,
+            head_hash,
+        })
+    }
+
     pub fn signed_operation(&self) -> Operation {
         match self {
             Self::Reserve { .. } => Operation::QuotaReserve,
@@ -715,8 +992,8 @@ mod tests {
 
         let envelope = PublishEnvelope {
             control_head: [0xe5; 32],
-            request: PublishRequest::HeadCasBegin {
-                declaration: PublicationDeclaration {
+            request: PublishRequest::head_cas_begin(
+                &PublicationDeclaration {
                     entries: vec![PublicationEntry {
                         entry_pseudonym: [0xf6; 16],
                         disposition: PublicationDisposition::Captured,
@@ -728,14 +1005,20 @@ mod tests {
                         object_id: claim.object_id,
                     }],
                 },
-                pub_id: [0x17; 16],
-                device: [0x28; 16],
-                rank: 1,
-                manifest_id: [0x39; 16],
-                expected_manifest_id: None,
-                head_hash: [0x4a; 32],
-            },
+                [0x17; 16],
+                [0x28; 16],
+                1,
+                [0x39; 16],
+                None,
+                [0x4a; 32],
+            )
+            .unwrap(),
         };
+        let begin = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(begin["entry_count"], 1);
+        assert_eq!(begin["object_count"], 1);
+        assert_eq!(begin["support_count"], 1);
+        assert!(begin.get("declaration").is_none(), "{begin}");
         let wire = publish_request(&envelope).unwrap();
         let text = std::str::from_utf8(&wire).unwrap();
         // No byte field is left in the number-array spelling.

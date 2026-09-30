@@ -103,7 +103,27 @@ pub fn demote_entry<S: AccountRows>(
         entry,
         state: EntryState::Quarantined(now_ms),
     }];
-    for object_id in rows.entry_support(&device, rank, &entry, None)?.rows {
+    // One effect batch covers one page of the entry's support. An entry with
+    // more would be quarantined with only its first page demoted, leaving the
+    // rest of its objects counted as supported forever, so refuse it instead;
+    // the paged demotion path handles such entries.
+    // A store may report a next cursor after a page that is exactly full, so
+    // count what the later pages actually hold before refusing.
+    let support = rows.entry_support(&device, rank, &entry, None)?;
+    let mut actual = support.rows.len();
+    let mut after = support.next.clone();
+    while let Some(cursor) = after {
+        let page = rows.entry_support(&device, rank, &entry, Some(cursor))?;
+        actual += page.rows.len();
+        after = page.next;
+    }
+    if actual > support.rows.len() {
+        return Err(RowsError::CapacityExceeded {
+            cap: crate::cloud::rows::PAGE_CAP,
+            actual,
+        });
+    }
+    for object_id in support.rows {
         let support = rows
             .support(&device, rank, &IdSet::new(vec![object_id])?)?
             .into_iter()

@@ -223,16 +223,17 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
         wire_b3: [0x34; 32],
         state: ObjectState::Claimed,
     };
-    let staged = StagedRow {
+    let staged = StagedRow::begun(
         pub_id,
         device,
-        rank: 7,
-        manifest_id: [0x35; 16],
-        head_hash: [0x36; 32],
-        parent_manifest_id: None,
-        cursor: 0,
-        staged_at: 100,
-    };
+        7,
+        [0x35; 16],
+        [0x36; 32],
+        None,
+        100,
+        engram_core::client_ops::PublicationCounts::default(),
+        [0x37; 32],
+    );
 
     store
         .apply(&[

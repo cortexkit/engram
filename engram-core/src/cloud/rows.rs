@@ -447,6 +447,56 @@ pub struct StagedRow {
     pub parent_manifest_id: Option<ObjectId>,
     pub cursor: u64,
     pub staged_at: u64,
+    /// Section counts `HeadCasBegin` declared; the pages must deliver exactly
+    /// these.
+    pub counts: crate::client_ops::PublicationCounts,
+    /// The declaration commitment `HeadCasBegin` carried.
+    pub commitment: [u8; 32],
+    /// The commitment chain folded over every page installed so far; commit
+    /// requires it to equal `commitment`.
+    pub running_hash: [u8; 32],
+    /// Order key of the last installed record (`PublicationRecord::order_key`),
+    /// so the next page's first record can be ordered after it. Empty before
+    /// the first page.
+    pub last_key: Vec<u8>,
+    /// Declared objects that have gained at least one support edge; commit
+    /// requires it to equal the declared object count.
+    pub objects_supported: u64,
+}
+
+impl StagedRow {
+    /// A staged row as `HeadCasBegin` installs it: no page yet, the chain at
+    /// its starting value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begun(
+        pub_id: PubId,
+        device: Pseudonym,
+        rank: u64,
+        manifest_id: ObjectId,
+        head_hash: [u8; 32],
+        parent_manifest_id: Option<ObjectId>,
+        staged_at: u64,
+        counts: crate::client_ops::PublicationCounts,
+        commitment: [u8; 32],
+    ) -> Self {
+        Self {
+            pub_id,
+            device,
+            rank,
+            manifest_id,
+            head_hash,
+            parent_manifest_id,
+            cursor: 0,
+            staged_at,
+            counts,
+            commitment,
+            running_hash: crate::client_ops::publication_chain_start(
+                &pub_id, &device, rank, counts,
+            ),
+            last_key: Vec::new(),
+            objects_supported: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -550,11 +600,25 @@ pub enum Effect {
     },
     UpsertHead(HeadRow),
     InsertJournal(JournalRow),
-    InsertPublicationDeclaration {
+    /// Record the digest of one installed declaration page, so a retry of
+    /// that page can be told from a different page at the same position.
+    InsertPublicationPage {
         pub_id: PubId,
-        declaration: crate::client_ops::PublicationDeclaration,
+        page_index: u64,
+        digest: [u8; 32],
     },
-    DeletePublicationDeclaration(PubId),
+    /// Delete every recorded page digest of a publication. Also the batch's
+    /// publication key for clearing that publication's tasks.
+    ClearPublicationReplay(PubId),
+    /// Count support edges installed for a staged entry, as a storage-side
+    /// delta (never read-modify-write), so commit can compare it with the
+    /// entry's declared `object_count`.
+    UpdateEntryEdgesSeen {
+        dev: Pseudonym,
+        rank: u64,
+        entry: EntryPseudonym,
+        delta: i64,
+    },
     SetStagedSettlement(StagedRow),
     ClearStagedSettlement(PubId),
     InsertPin(PinRow),
@@ -622,118 +686,6 @@ pub enum Effect {
     QueueIntentRevoke(String),
     /// Remove a drained entry from `pending_revokes`.
     ClearIntentRevoke(String),
-}
-
-/// Largest slice of a serialized publication declaration stored in one row.
-///
-/// Cloudflare's SQLite-backed Durable Objects refuse any single string, BLOB
-/// or table row larger than 2 MB with `SQLITE_TOOBIG`
-/// (<https://developers.cloudflare.com/durable-objects/platform/limits/>,
-/// "SQL storage limits"). A production-sized declaration of ~29k closure
-/// members serializes to roughly 11 MB, so it cannot be one value. Storing it
-/// as ordered 512 KiB slices keeps every row at a quarter of the cap, which
-/// leaves room for the row's key and header columns and for any future
-/// tightening of the limit, while a declaration at the signed-request ceiling
-/// (16 MiB) still needs only ~33 rows.
-pub const DECLARATION_CHUNK_BYTES: usize = 512 * 1024;
-
-/// One stored slice of a serialized publication declaration.
-///
-/// Every slice repeats the slice count and the total serialized length so a
-/// reader can prove the set it read is complete instead of assuming it: a
-/// missing trailing slice is otherwise indistinguishable from a shorter
-/// declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeclarationChunk {
-    pub seq: u32,
-    pub chunk_count: u32,
-    pub total_len: u64,
-    pub bytes: Vec<u8>,
-}
-
-/// Serialize a declaration and split it into ordered slices of at most
-/// [`DECLARATION_CHUNK_BYTES`]. Always yields at least one slice.
-pub fn declaration_chunks(
-    declaration: &crate::client_ops::PublicationDeclaration,
-) -> R<Vec<DeclarationChunk>> {
-    split_declaration(declaration, DECLARATION_CHUNK_BYTES)
-}
-
-fn split_declaration(
-    declaration: &crate::client_ops::PublicationDeclaration,
-    chunk_bytes: usize,
-) -> R<Vec<DeclarationChunk>> {
-    let bytes =
-        serde_json::to_vec(declaration).map_err(|e| RowsError::InvalidInput(e.to_string()))?;
-    let total_len = bytes.len() as u64;
-    // A serialized struct is never empty (`{...}`), so this yields at least one slice.
-    let pieces = bytes.chunks(chunk_bytes.max(1)).collect::<Vec<_>>();
-    let chunk_count = u32::try_from(pieces.len())
-        .map_err(|_| RowsError::InvalidInput("publication declaration too large".into()))?;
-    Ok(pieces
-        .into_iter()
-        .enumerate()
-        .map(|(seq, piece)| DeclarationChunk {
-            seq: seq as u32,
-            chunk_count,
-            total_len,
-            bytes: piece.to_vec(),
-        })
-        .collect())
-}
-
-/// Rebuild a declaration from its stored slices, given in ascending `seq`
-/// order as storage returns them.
-///
-/// Refuses rather than decoding a partial set: a missing slice is
-/// `publication_declaration_chunk_gap`, a repeated one
-/// `publication_declaration_chunk_duplicate`, and missing trailing slices
-/// `publication_declaration_incomplete`. The JSON parser alone is not enough:
-/// dropping a middle slice that happens to hold whole array elements leaves
-/// valid JSON describing a smaller membership graph, and a storage fault must
-/// never be read as a smaller declaration.
-pub fn reassemble_declaration(
-    chunks: &[DeclarationChunk],
-) -> R<crate::client_ops::PublicationDeclaration> {
-    let refuse = |name: &str| RowsError::Storage(name.to_owned());
-    let first = chunks
-        .first()
-        .ok_or_else(|| refuse("publication_declaration_incomplete"))?;
-    let (chunk_count, total_len) = (first.chunk_count, first.total_len);
-    let mut bytes = Vec::with_capacity(usize::try_from(total_len).unwrap_or(0));
-    for (index, chunk) in chunks.iter().enumerate() {
-        if chunk.chunk_count != chunk_count || chunk.total_len != total_len {
-            return Err(refuse("publication_declaration_chunk_header_mismatch"));
-        }
-        match (chunk.seq as usize).cmp(&index) {
-            std::cmp::Ordering::Less => {
-                return Err(refuse("publication_declaration_chunk_duplicate"))
-            }
-            std::cmp::Ordering::Greater => return Err(refuse("publication_declaration_chunk_gap")),
-            std::cmp::Ordering::Equal => {}
-        }
-        if index >= chunk_count as usize {
-            return Err(refuse("publication_declaration_chunk_overflow"));
-        }
-        bytes.extend_from_slice(&chunk.bytes);
-    }
-    if chunks.len() != chunk_count as usize {
-        return Err(refuse("publication_declaration_incomplete"));
-    }
-    if bytes.len() as u64 != total_len {
-        return Err(refuse("publication_declaration_length_mismatch"));
-    }
-    serde_json::from_slice(&bytes).map_err(|e| {
-        let message = e.to_string();
-        // A declaration stored before byte fields moved to hex (see
-        // `wire_hex`) is refused by name so the operator can tell it from
-        // corruption; it is never reinterpreted.
-        if crate::wire_hex::is_legacy_encoding_error(&message) {
-            RowsError::Conflict(crate::wire_hex::LEGACY_ENCODING.to_owned())
-        } else {
-            RowsError::Storage(format!("invalid publication declaration: {message}"))
-        }
-    })
 }
 
 /// Entry states in the protective set (CLOUD_PLANE_V2.md §2). `Retired` and
@@ -822,15 +774,20 @@ pub trait AccountRows {
         entry: &EntryPseudonym,
         after: Option<Cursor>,
     ) -> R<Page<ObjectId>>;
-    fn publication_declaration(
+    /// The digest recorded for one installed page of a staged publication
+    /// (see [`Effect::InsertPublicationPage`]).
+    fn publication_page_digest(&self, pub_id: &PubId, page_index: u64) -> R<Option<[u8; 32]>>;
+    /// One entry of a generation, by key.
+    fn generation_entry(
         &self,
-        pub_id: &PubId,
-    ) -> R<Option<crate::client_ops::PublicationDeclaration>>;
-    fn publication_declaration_page(
-        &self,
-        pub_id: &PubId,
-        cursor: u64,
-    ) -> R<Option<Vec<crate::client_ops::PublicationRecord>>>;
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+    ) -> R<Option<GenerationEntryRow>>;
+    /// True when some entry of the generation has a counted edge total
+    /// ([`Effect::UpdateEntryEdgesSeen`]) different from its declared
+    /// `object_count`. One keyed read over the generation's entries.
+    fn entry_edge_count_mismatch(&self, dev: &Pseudonym, rank: u64) -> R<bool>;
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>>;
     fn task(&self, kind: TaskKind) -> R<Option<TaskRow>>;
 
@@ -942,9 +899,10 @@ pub struct MemRows {
     pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
-    /// Stored exactly as `SqlRows` stores them (ordered slices with a count and
-    /// total length) so both implementations share the completeness refusal.
-    pub publication_declarations: BTreeMap<PubId, Vec<DeclarationChunk>>,
+    /// Digest of each installed page of a staged publication.
+    pub publication_pages: BTreeMap<(PubId, u64), [u8; 32]>,
+    /// Support edges counted per staged entry; see [`Effect::UpdateEntryEdgesSeen`].
+    pub entry_edges_seen: BTreeMap<(Pseudonym, u64, EntryPseudonym), u64>,
     pub staged_settlements: BTreeMap<PubId, StagedRow>,
     pub tasks: BTreeMap<TaskKind, TaskRow>,
     pub deletes: BTreeMap<ObjectId, DeleteRow>,
@@ -1277,28 +1235,27 @@ impl AccountRows for MemRows {
         Page::new(rows, None)
     }
 
-    fn publication_declaration(
-        &self,
-        pub_id: &PubId,
-    ) -> R<Option<crate::client_ops::PublicationDeclaration>> {
-        self.publication_declarations
-            .get(pub_id)
-            .map(|chunks| reassemble_declaration(chunks))
-            .transpose()
+    fn publication_page_digest(&self, pub_id: &PubId, page_index: u64) -> R<Option<[u8; 32]>> {
+        Ok(self.publication_pages.get(&(*pub_id, page_index)).copied())
     }
 
-    fn publication_declaration_page(
+    fn generation_entry(
         &self,
-        pub_id: &PubId,
-        cursor: u64,
-    ) -> R<Option<Vec<crate::client_ops::PublicationRecord>>> {
-        self.publication_declaration(pub_id)?
-            .map(|declaration| {
-                declaration
-                    .page(cursor)
-                    .map_err(|message| RowsError::InvalidInput(message.into()))
-            })
-            .transpose()
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+    ) -> R<Option<GenerationEntryRow>> {
+        Ok(self.generation_entries.get(&(*dev, rank, *entry)).cloned())
+    }
+
+    fn entry_edge_count_mismatch(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
+        Ok(self
+            .generation_entries
+            .iter()
+            .filter(|((row_dev, row_rank, _), _)| row_dev == dev && *row_rank == rank)
+            .any(|(key, entry)| {
+                self.entry_edges_seen.get(key).copied().unwrap_or(0) != entry.object_count
+            }))
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
@@ -1500,36 +1457,6 @@ impl AccountRows for MemRows {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
-        let mut declarations = BTreeMap::new();
-        // Serialize before mutating anything so a failure leaves no partial apply.
-        // Consumed in the same effect order by the mutation pass below.
-        let mut prepared_declarations = std::collections::VecDeque::new();
-        for effect in effects {
-            match effect {
-                Effect::InsertPublicationDeclaration {
-                    pub_id,
-                    declaration,
-                } => {
-                    prepared_declarations.push_back(declaration_chunks(declaration)?);
-                    let present = declarations
-                        .entry(*pub_id)
-                        .or_insert_with(|| self.publication_declarations.contains_key(pub_id));
-                    if *present {
-                        return Err(RowsError::Conflict("publication_declaration_exists".into()));
-                    }
-                    *present = true;
-                }
-                Effect::DeletePublicationDeclaration(pub_id)
-                | Effect::UpdateReservation {
-                    pub_id,
-                    state: ReservationState::Expired,
-                    ..
-                } => {
-                    declarations.insert(*pub_id, false);
-                }
-                _ => {}
-            }
-        }
         for effect in effects {
             match effect {
                 Effect::InsertObject(obj) => {
@@ -1632,10 +1559,23 @@ impl AccountRows for MemRows {
                     }
                 }
                 Effect::InsertGenerationEntry(entry) => {
-                    self.generation_entries.insert(
-                        (entry.device, entry.rank, entry.entry_pseudonym),
-                        entry.clone(),
-                    );
+                    let key = (entry.device, entry.rank, entry.entry_pseudonym);
+                    self.generation_entries.insert(key, entry.clone());
+                    // SqlRows rewrites the whole entry row on insert, which
+                    // resets its `edges_seen` column to 0; mirror that.
+                    self.entry_edges_seen.insert(key, 0);
+                }
+                Effect::UpdateEntryEdgesSeen {
+                    dev,
+                    rank,
+                    entry,
+                    delta,
+                } => {
+                    let key = (*dev, *rank, *entry);
+                    if self.generation_entries.contains_key(&key) {
+                        let seen = self.entry_edges_seen.entry(key).or_insert(0);
+                        *seen = seen.saturating_add_signed(*delta);
+                    }
                 }
                 Effect::UpdateEntryState {
                     dev,
@@ -1649,6 +1589,7 @@ impl AccountRows for MemRows {
                 }
                 Effect::DeleteGenerationEntry { dev, rank, entry } => {
                     self.generation_entries.remove(&(*dev, *rank, *entry));
+                    self.entry_edges_seen.remove(&(*dev, *rank, *entry));
                     self.entry_supports.remove(&(*dev, *rank, *entry));
                 }
                 Effect::SetFloorRelease {
@@ -1670,9 +1611,6 @@ impl AccountRows for MemRows {
                         r.state = *state;
                         r.unspent_allotment = *unspent;
                     }
-                    if *state == ReservationState::Expired {
-                        self.publication_declarations.remove(pub_id);
-                    }
                 }
                 Effect::UpsertHead(head) => {
                     self.heads.insert(head.device, head.clone());
@@ -1689,14 +1627,17 @@ impl AccountRows for MemRows {
                         },
                     );
                 }
-                Effect::InsertPublicationDeclaration { pub_id, .. } => {
-                    let chunks = prepared_declarations
-                        .pop_front()
-                        .expect("declaration serialized in the validation pass");
-                    self.publication_declarations.insert(*pub_id, chunks);
+                Effect::InsertPublicationPage {
+                    pub_id,
+                    page_index,
+                    digest,
+                } => {
+                    self.publication_pages
+                        .insert((*pub_id, *page_index), *digest);
                 }
-                Effect::DeletePublicationDeclaration(pub_id) => {
-                    self.publication_declarations.remove(pub_id);
+                Effect::ClearPublicationReplay(pub_id) => {
+                    self.publication_pages
+                        .retain(|(stored, _), _| stored != pub_id);
                 }
                 Effect::SetStagedSettlement(staged) => {
                     self.staged_settlements
@@ -2680,253 +2621,5 @@ mod paged_read_tests {
         assert!(end.rows.is_empty());
         assert!(end.next.is_none());
         assert!(rows.generations_page(Some("bad".into())).is_err());
-    }
-}
-
-#[cfg(test)]
-mod declaration_chunk_tests {
-    use super::*;
-    use crate::client_ops::{
-        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
-        PublishClaim,
-    };
-
-    /// A declaration shaped like a production publication: `members` closure
-    /// objects, each supported by exactly one of `entries` captured entries.
-    fn production_shape(members: u32, entries: u32) -> PublicationDeclaration {
-        let entry_id = |index: u32| {
-            let mut id = [0xe0; 16];
-            id[..4].copy_from_slice(&index.to_be_bytes());
-            id
-        };
-        let object_id = |index: u32| {
-            let mut id = [0x0b; 16];
-            id[..4].copy_from_slice(&index.to_be_bytes());
-            id
-        };
-        let mut counts = vec![0u64; entries as usize];
-        let support = (0..members)
-            .map(|index| {
-                counts[(index % entries) as usize] += 1;
-                PublicationSupport {
-                    entry_pseudonym: entry_id(index % entries),
-                    object_id: object_id(index),
-                }
-            })
-            .collect();
-        PublicationDeclaration {
-            entries: (0..entries)
-                .map(|index| PublicationEntry {
-                    entry_pseudonym: entry_id(index),
-                    disposition: PublicationDisposition::Captured,
-                    object_count: counts[index as usize],
-                })
-                .collect(),
-            closure: (0..members)
-                .map(|index| PublishClaim {
-                    object_id: object_id(index),
-                    object_type: 3,
-                    wire_len: 4_096 + u64::from(index),
-                    wire_b3: [(index % 251) as u8; 32],
-                })
-                .collect(),
-            support,
-        }
-    }
-
-    fn refusal(name: &str) -> RowsError {
-        RowsError::Storage(name.to_owned())
-    }
-
-    #[test]
-    fn production_shape_declaration_splits_under_the_value_cap_and_round_trips() {
-        let declaration = production_shape(30_000, 512);
-        declaration.validate().unwrap();
-        let chunks = declaration_chunks(&declaration).unwrap();
-        let total = serde_json::to_vec(&declaration).unwrap().len();
-        // The single-value form is what Durable Object SQLite refused.
-        assert!(
-            total > 2_000_000,
-            "fixture must exceed the 2 MB cap: {total}"
-        );
-        assert!(chunks.len() > 1);
-        for (seq, chunk) in chunks.iter().enumerate() {
-            assert_eq!(chunk.seq as usize, seq);
-            assert_eq!(chunk.chunk_count as usize, chunks.len());
-            assert_eq!(chunk.total_len as usize, total);
-            assert!(chunk.bytes.len() <= DECLARATION_CHUNK_BYTES);
-        }
-        assert_eq!(reassemble_declaration(&chunks).unwrap(), declaration);
-    }
-
-    #[test]
-    fn reassembly_refuses_a_dropped_middle_chunk_even_when_the_rest_still_parses() {
-        let declaration = production_shape(3, 1);
-        let member = |index: usize| serde_json::to_string(&declaration.closure[index]).unwrap();
-        let head = format!(
-            "{{\"entries\":{},\"closure\":[{}",
-            serde_json::to_string(&declaration.entries).unwrap(),
-            member(0)
-        );
-        let middle = format!(",{}", member(1));
-        let tail = format!(
-            ",{}],\"support\":{}}}",
-            member(2),
-            serde_json::to_string(&declaration.support).unwrap()
-        );
-        let total_len = (head.len() + middle.len() + tail.len()) as u64;
-        let chunk = |seq: u32, text: &str| DeclarationChunk {
-            seq,
-            chunk_count: 3,
-            total_len,
-            bytes: text.as_bytes().to_vec(),
-        };
-        let chunks = [chunk(0, &head), chunk(1, &middle), chunk(2, &tail)];
-        assert_eq!(reassemble_declaration(&chunks).unwrap(), declaration);
-
-        // Without the middle slice the bytes are still a well-formed, smaller
-        // declaration: only the completeness check stands between a storage
-        // fault and a silently shrunken membership graph.
-        let spliced = format!("{head}{tail}");
-        let parsed: PublicationDeclaration = serde_json::from_str(&spliced).unwrap();
-        assert_eq!(parsed.closure.len(), 2);
-        assert_eq!(
-            reassemble_declaration(&[chunks[0].clone(), chunks[2].clone()]),
-            Err(refusal("publication_declaration_chunk_gap"))
-        );
-    }
-
-    #[test]
-    fn reassembly_refuses_missing_last_duplicate_and_absent_first_chunks() {
-        let declaration = production_shape(40, 4);
-        let chunks = split_declaration(&declaration, 256).unwrap();
-        assert!(chunks.len() >= 4);
-        let last = chunks.len() - 1;
-        assert_eq!(
-            reassemble_declaration(&chunks[..last]),
-            Err(refusal("publication_declaration_incomplete"))
-        );
-        assert_eq!(
-            reassemble_declaration(&chunks[1..]),
-            Err(refusal("publication_declaration_chunk_gap"))
-        );
-        let mut duplicated = chunks.clone();
-        duplicated.insert(2, chunks[1].clone());
-        assert_eq!(
-            reassemble_declaration(&duplicated),
-            Err(refusal("publication_declaration_chunk_duplicate"))
-        );
-        assert_eq!(
-            reassemble_declaration(&[]),
-            Err(refusal("publication_declaration_incomplete"))
-        );
-        assert_eq!(reassemble_declaration(&chunks).unwrap(), declaration);
-    }
-
-    /// Rewrite every 16- or 32-byte hex string in `value` back into the
-    /// JSON number-array spelling serde used for byte fields before they
-    /// moved to hex, producing a declaration as an older client stored it.
-    fn to_number_arrays(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::String(text)
-                if matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                let bytes = (0..text.len())
-                    .step_by(2)
-                    .map(|i| {
-                        serde_json::Value::from(u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-                    })
-                    .collect();
-                *value = serde_json::Value::Array(bytes);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(to_number_arrays),
-            serde_json::Value::Object(fields) => fields.values_mut().for_each(to_number_arrays),
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn stored_declaration_in_the_number_array_encoding_is_refused_by_name() {
-        let declaration = production_shape(3_000, 16);
-        let mut legacy = serde_json::to_value(&declaration).unwrap();
-        to_number_arrays(&mut legacy);
-        let legacy = serde_json::to_vec(&legacy).unwrap();
-        // The fixture really is the old spelling: an object id as numbers.
-        assert!(legacy.windows(13).any(|w| w == b"\"object_id\":["));
-        let total_len = legacy.len() as u64;
-        let pieces = legacy.chunks(DECLARATION_CHUNK_BYTES).collect::<Vec<_>>();
-        let chunks = pieces
-            .iter()
-            .enumerate()
-            .map(|(seq, piece)| DeclarationChunk {
-                seq: seq as u32,
-                chunk_count: pieces.len() as u32,
-                total_len,
-                bytes: piece.to_vec(),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            reassemble_declaration(&chunks),
-            Err(RowsError::Conflict(
-                "declaration_encoding_unsupported".into()
-            ))
-        );
-        // Truncated JSON is corruption, not the old encoding, and keeps the
-        // generic storage refusal.
-        let mut corrupt = declaration_chunks(&declaration).unwrap();
-        let last = corrupt.last_mut().unwrap();
-        last.bytes[0] = b'#';
-        assert!(matches!(
-            reassemble_declaration(&corrupt),
-            Err(RowsError::Storage(message)) if message.starts_with("invalid publication declaration")
-        ));
-    }
-
-    #[test]
-    fn mem_rows_refuses_a_declaration_missing_a_middle_or_last_chunk() {
-        let pub_id = [0x5a; 16];
-        let declaration = production_shape(8_000, 64);
-        let mut rows = MemRows::default();
-        rows.apply(&[Effect::InsertPublicationDeclaration {
-            pub_id,
-            declaration: declaration.clone(),
-        }])
-        .unwrap();
-        let stored = rows.publication_declarations[&pub_id].clone();
-        assert!(stored.len() >= 3, "fixture must span at least three chunks");
-        assert_eq!(
-            rows.publication_declaration(&pub_id).unwrap(),
-            Some(declaration)
-        );
-
-        let mut missing_middle = rows.clone();
-        missing_middle
-            .publication_declarations
-            .get_mut(&pub_id)
-            .unwrap()
-            .remove(1);
-        assert_eq!(
-            missing_middle.publication_declaration(&pub_id),
-            Err(refusal("publication_declaration_chunk_gap"))
-        );
-        assert_eq!(
-            missing_middle.publication_declaration_page(&pub_id, 0),
-            Err(refusal("publication_declaration_chunk_gap"))
-        );
-
-        let mut missing_last = rows.clone();
-        missing_last
-            .publication_declarations
-            .get_mut(&pub_id)
-            .unwrap()
-            .pop();
-        assert_eq!(
-            missing_last.publication_declaration(&pub_id),
-            Err(refusal("publication_declaration_incomplete"))
-        );
-        assert_eq!(
-            missing_last.publication_declaration_page(&pub_id, 0),
-            Err(refusal("publication_declaration_incomplete"))
-        );
     }
 }

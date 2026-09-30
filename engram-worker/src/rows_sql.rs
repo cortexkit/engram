@@ -943,11 +943,29 @@ pub fn verify_signed_publish<S: AccountRows>(
     Ok((signed, envelope))
 }
 
+/// Settle one publish request, refusing it with a plain `Err` when nothing
+/// was written. See [`process_publish_outcome`] for the one refusal that
+/// writes: a caller running inside a storage transaction must use that and
+/// commit the transaction for an inner `Err`.
 pub fn process_publish<S: AccountRows>(
     rows: &mut S,
     request: PublishRequest,
     now: u64,
 ) -> R<PublishReply> {
+    process_publish_outcome(rows, request, now)?
+}
+
+/// Settle one publish request. The outer `Err` is a refusal or failure that
+/// wrote nothing, so the caller rolls its transaction back. `Ok(Err(_))` is a
+/// refusal that aborted a staged publication (see
+/// [`abort_staged_publication`]): its abort batch has been applied and the
+/// caller must COMMIT it and then answer with the refusal, or the aborted
+/// publication stays wedged until its reservation expires.
+pub fn process_publish_outcome<S: AccountRows>(
+    rows: &mut S,
+    request: PublishRequest,
+    now: u64,
+) -> R<Result<PublishReply, RowsError>> {
     rows.set_request_time(now);
     match request {
         PublishRequest::Reserve {
@@ -960,7 +978,7 @@ pub fn process_publish<S: AccountRows>(
             }
             if let Some(existing) = rows.reservation(&pub_id)? {
                 return if existing.bytes == bytes && existing.expires_at == expires_at {
-                    Ok(PublishReply::Reserved)
+                    Ok(Ok(PublishReply::Reserved))
                 } else {
                     Err(publish_conflict("pub_id_bound_differently"))
                 };
@@ -996,7 +1014,7 @@ pub fn process_publish<S: AccountRows>(
                     deadline,
                 }),
             ])?;
-            Ok(PublishReply::Reserved)
+            Ok(Ok(PublishReply::Reserved))
         }
         PublishRequest::ClaimBatch { pub_id, claims, .. } => {
             if claims.is_empty() || claims.len() > PUBLISH_BATCH_CAP {
@@ -1130,13 +1148,16 @@ pub fn process_publish<S: AccountRows>(
             });
             let uploads = upload_claim_count(&effects);
             rows.apply(&effects)?;
-            Ok(PublishReply::Claimed {
+            Ok(Ok(PublishReply::Claimed {
                 classifications,
                 uploads,
-            })
+            }))
         }
         PublishRequest::HeadCasBegin {
-            declaration,
+            entry_count,
+            object_count,
+            support_count,
+            commitment,
             pub_id,
             device,
             rank,
@@ -1153,34 +1174,32 @@ pub fn process_publish<S: AccountRows>(
             if rows.head(&device)?.map(|head| head.manifest_id) != expected_manifest_id {
                 return Err(publish_conflict("head_cas_mismatch"));
             }
-            declaration.validate().map_err(publish_invalid)?;
-            if declaration.closure.iter().any(|member| {
-                member.object_id == manifest_id
-                    || member.object_type == engram_core::envelope::ObjectType::Manifest as u8
-            }) {
-                return Err(publish_invalid("publication_manifest_in_closure"));
-            }
-            if let Some(existing) = rows.publication_declaration(&pub_id)? {
+            let counts = engram_core::client_ops::PublicationCounts {
+                entries: entry_count,
+                objects: object_count,
+                support: support_count,
+            };
+            counts.validate().map_err(publish_invalid)?;
+            if let Some(staged) = rows.staged_settlement(&pub_id)? {
                 // A begin whose reply was lost has already installed its
-                // declaration, generation and staged row, so the client's retry
-                // arrives here. Refusing it wedged a fully uploaded publication
-                // in production: the first begin committed as the Durable Object
-                // went away, and every retry then got
-                // publication_declaration_exists until the reservation expired
-                // and the whole upload was discarded. The retry is the same
-                // request, so answer it the same way, but only when everything
-                // the first begin fixed matches exactly. Any difference is a
-                // different publication reusing the id, and stays refused.
-                let replay = existing == declaration
-                    && rows.staged_settlement(&pub_id)?.is_some_and(|staged| {
-                        staged.device == device
-                            && staged.rank == rank
-                            && staged.manifest_id == manifest_id
-                            && staged.head_hash == head_hash
-                            && staged.parent_manifest_id == expected_manifest_id
-                    });
+                // generation and staged row, so the client's retry arrives
+                // here. Refusing it wedged a fully uploaded publication in
+                // production: the first begin committed as the Durable Object
+                // went away, and every retry was then refused until the
+                // reservation expired and the whole upload was discarded. The
+                // retry is the same request, so answer it the same way, but
+                // only when everything the first begin fixed matches exactly.
+                // Any difference is a different publication reusing the id,
+                // and stays refused.
+                let replay = staged.device == device
+                    && staged.rank == rank
+                    && staged.manifest_id == manifest_id
+                    && staged.head_hash == head_hash
+                    && staged.parent_manifest_id == expected_manifest_id
+                    && staged.counts == counts
+                    && staged.commitment == commitment;
                 if replay {
-                    return Ok(PublishReply::HeadCasBegun);
+                    return Ok(Ok(PublishReply::HeadCasBegun));
                 }
                 return Err(publish_conflict("publication_declaration_exists"));
             }
@@ -1208,10 +1227,6 @@ pub fn process_publish<S: AccountRows>(
                 effects.push(Effect::InsertPending(binding));
             }
             effects.extend([
-                Effect::InsertPublicationDeclaration {
-                    pub_id,
-                    declaration,
-                },
                 Effect::InsertGeneration(GenerationRow {
                     device,
                     rank,
@@ -1223,16 +1238,17 @@ pub fn process_publish<S: AccountRows>(
                     state: GenerationState::Staged,
                     retire_after: None,
                 }),
-                Effect::SetStagedSettlement(StagedRow {
+                Effect::SetStagedSettlement(StagedRow::begun(
                     pub_id,
                     device,
                     rank,
                     manifest_id,
                     head_hash,
-                    parent_manifest_id: expected_manifest_id,
-                    cursor: 0,
-                    staged_at: now,
-                }),
+                    expected_manifest_id,
+                    now,
+                    counts,
+                    commitment,
+                )),
                 Effect::SetTask(TaskRow {
                     kind: TaskKind::HeadCas,
                     cursor: Some(format!(
@@ -1243,169 +1259,13 @@ pub fn process_publish<S: AccountRows>(
                 }),
             ]);
             rows.apply(&effects)?;
-            Ok(PublishReply::HeadCasBegun)
+            Ok(Ok(PublishReply::HeadCasBegun))
         }
         PublishRequest::HeadCasPage {
             pub_id,
             cursor,
             records,
-        } => {
-            if records.is_empty() || records.len() > PUBLISH_BATCH_CAP {
-                return Err(publish_invalid("head page must contain 1..=256 records"));
-            }
-            let mut staged = rows
-                .staged_settlement(&pub_id)?
-                .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-            let replayed_end = cursor.saturating_add(records.len() as u64);
-            if replayed_end <= staged.cursor {
-                // A page already installed, retried because its reply was lost
-                // (or because a replayed begin restarted the client at zero).
-                // Answer it as it was answered the first time, without installing
-                // anything, but only if it is exactly the declared slice.
-                let reservation = rows
-                    .reservation(&pub_id)?
-                    .ok_or_else(|| publish_conflict("reservation_missing"))?;
-                if reservation.state != ReservationState::Open || reservation.expires_at <= now {
-                    return Err(publish_conflict("reservation_expired"));
-                }
-                rows.publication_declaration(&pub_id)?
-                    .ok_or_else(|| publish_conflict("publication_declaration_missing"))?
-                    .verify_page(cursor, &records)
-                    .map_err(publish_conflict)?;
-                return Ok(PublishReply::HeadCasPageReady {
-                    next_cursor: replayed_end,
-                });
-            }
-            if staged.cursor != cursor {
-                return Err(publish_conflict("publication_cursor_mismatch"));
-            }
-            let reservation = rows
-                .reservation(&pub_id)?
-                .ok_or_else(|| publish_conflict("reservation_missing"))?;
-            if reservation.state != ReservationState::Open || reservation.expires_at <= now {
-                return Err(publish_conflict("reservation_expired"));
-            }
-            let declaration = rows
-                .publication_declaration(&pub_id)?
-                .ok_or_else(|| publish_conflict("publication_declaration_missing"))?;
-            declaration
-                .verify_page(cursor, &records)
-                .map_err(publish_conflict)?;
-
-            let object_claims = records
-                .iter()
-                .filter_map(|record| match record {
-                    engram_core::client_ops::PublicationRecord::Object(claim) => {
-                        Some(claim.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let ids = IdSet::<PUBLISH_BATCH_CAP>::new(
-                object_claims.iter().map(|claim| claim.object_id).collect(),
-            )?;
-            let objects = rows.objects(&ids)?;
-            let pending = rows.pending_bindings(&ids)?;
-            for ((claim, object), binding) in object_claims.iter().zip(objects).zip(pending) {
-                let object = object.ok_or_else(|| publish_conflict("upload_unverified"))?;
-                if !engram_core::cloud::gateway::is_closure_member_type(object.object_type) {
-                    return Err(publish_invalid("not a closure-member type"));
-                }
-                if object.object_type != claim.object_type
-                    || object.wire_len != claim.wire_len
-                    || object.wire_b3 != claim.wire_b3
-                    || !matches!(object.state, ObjectState::Claimed | ObjectState::Live)
-                {
-                    return Err(publish_conflict("upload_unverified"));
-                }
-                if object.state == ObjectState::Claimed
-                    && binding
-                        .as_ref()
-                        .is_none_or(|binding| binding.pub_id != pub_id)
-                {
-                    return Err(publish_conflict("upload_unverified"));
-                }
-            }
-
-            let record_count = records.len() as u64;
-            let mut object_index = 0usize;
-            let mut effects = Vec::new();
-            for record in records {
-                match record {
-                    engram_core::client_ops::PublicationRecord::Entry(entry) => {
-                        let disposition = match entry.disposition {
-                            engram_core::client_ops::PublicationDisposition::Captured => 0,
-                            engram_core::client_ops::PublicationDisposition::Skipped(_) => 1,
-                            engram_core::client_ops::PublicationDisposition::Excluded(_) => 2,
-                        };
-                        effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
-                            device: staged.device,
-                            rank: staged.rank,
-                            entry_pseudonym: entry.entry_pseudonym,
-                            disposition,
-                            object_count: entry.object_count,
-                            entry_state: EntryState::Retained,
-                        }));
-                    }
-                    engram_core::client_ops::PublicationRecord::Object(claim) => {
-                        let object = &object_claims[object_index];
-                        debug_assert_eq!(object.object_id, claim.object_id);
-                        object_index += 1;
-                        if let Some(mut binding) = rows
-                            .pending_bindings(&IdSet::new(vec![claim.object_id])?)?
-                            .pop()
-                            .flatten()
-                        {
-                            binding.in_closure = true;
-                            effects.push(Effect::InsertPending(binding));
-                        }
-                        effects.push(Effect::InsertSupport(SupportRow {
-                            device: staged.device,
-                            rank: staged.rank,
-                            object_id: claim.object_id,
-                            active_entries: 0,
-                        }));
-                        effects.push(Effect::UpdateObjectRefcount {
-                            id: claim.object_id,
-                            delta: 1,
-                        });
-                        effects.push(Effect::UpdateObjectUnreferencedSince {
-                            id: claim.object_id,
-                            at: None,
-                        });
-                    }
-                    engram_core::client_ops::PublicationRecord::Support(edge) => {
-                        effects.push(Effect::InsertEntrySupport {
-                            dev: staged.device,
-                            rank: staged.rank,
-                            entry: edge.entry_pseudonym,
-                            id: edge.object_id,
-                        });
-                        effects.push(Effect::UpdateSupportActiveEntries {
-                            dev: staged.device,
-                            rank: staged.rank,
-                            id: edge.object_id,
-                            delta: 1,
-                        });
-                    }
-                }
-            }
-            staged.cursor = cursor + record_count;
-            effects.push(Effect::SetStagedSettlement(staged.clone()));
-            effects.push(Effect::SetTask(TaskRow {
-                kind: TaskKind::HeadCas,
-                cursor: Some(format!(
-                    "{}|{}",
-                    engram_core::cloud::rows::object_cursor(&pub_id),
-                    staged.cursor
-                )),
-                deadline: reservation.expires_at,
-            }));
-            rows.apply(&effects)?;
-            Ok(PublishReply::HeadCasPageReady {
-                next_cursor: staged.cursor,
-            })
-        }
+        } => head_cas_page(rows, pub_id, cursor, records, now),
         PublishRequest::HeadCasCommit {
             pub_id,
             device,
@@ -1429,12 +1289,36 @@ pub fn process_publish<S: AccountRows>(
             if reservation.state != ReservationState::Open || reservation.expires_at <= now {
                 return Err(publish_conflict("reservation_expired"));
             }
-            let declaration_len = rows
-                .publication_declaration(&pub_id)?
-                .ok_or_else(|| publish_conflict("publication_declaration_missing"))?
-                .len() as u64;
-            if staged.cursor != declaration_len {
+            let total = staged
+                .counts
+                .total()
+                .ok_or_else(|| publish_invalid("publication_counts_overflow"))?;
+            // Pages still to come are not a fault in the publication: the
+            // client can send them and commit again.
+            if staged.cursor != total {
                 return Err(publish_conflict("publication_incomplete"));
+            }
+            // Every page arrived, so what they delivered is final. A stream
+            // that does not match its commitment, or whose membership counts
+            // disagree with what the pages installed, can never commit.
+            // Abort it so its rollback runs now instead of at expiry.
+            let refusal = if staged.running_hash != staged.commitment {
+                Some("publication_commitment_mismatch")
+            } else if staged.objects_supported != staged.counts.objects {
+                Some("publication_object_without_support")
+            } else if rows.entry_edge_count_mismatch(&staged.device, staged.rank)? {
+                Some("publication_entry_count_mismatch")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return abort_staged_publication(
+                    rows,
+                    &staged,
+                    &reservation,
+                    now,
+                    publish_invalid(refusal),
+                );
             }
             let mut registers = rows.registers()?;
             registers.used_bytes = registers
@@ -1462,7 +1346,7 @@ pub fn process_publish<S: AccountRows>(
                 Effect::RemoveReservationHolds(pub_id),
                 Effect::ClearStagedSettlement(pub_id),
                 Effect::ClearTask(TaskKind::HeadCas),
-                Effect::DeletePublicationDeclaration(pub_id),
+                Effect::ClearPublicationReplay(pub_id),
                 Effect::SetTask(TaskRow {
                     kind: TaskKind::PublicationMaterialize,
                     cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
@@ -1470,7 +1354,7 @@ pub fn process_publish<S: AccountRows>(
                 }),
                 Effect::UpdateRegisters(registers),
             ])?;
-            Ok(PublishReply::HeadCasCommitted)
+            Ok(Ok(PublishReply::HeadCasCommitted))
         }
         PublishRequest::JournalAppend {
             device,
@@ -1484,7 +1368,7 @@ pub fn process_publish<S: AccountRows>(
                     && existing.kind == kind
                     && existing.body_hash == body_hash
                 {
-                    Ok(PublishReply::JournalAppended)
+                    Ok(Ok(PublishReply::JournalAppended))
                 } else {
                     Err(publish_conflict("journal_sequence_bound_differently"))
                 };
@@ -1500,9 +1384,348 @@ pub fn process_publish<S: AccountRows>(
                 kind,
                 body_hash,
             })])?;
-            Ok(PublishReply::JournalAppended)
+            Ok(Ok(PublishReply::JournalAppended))
         }
     }
+}
+
+/// Install one fixed page of a staged publication's declaration.
+///
+/// The declaration is never stored whole: each page is checked against what
+/// the staged row carries forward (the section counts, the last record's
+/// order key, the commitment chain) and against rows earlier pages
+/// installed, and `HeadCasCommit` checks the totals. A retry of an
+/// installed page and a page at the wrong cursor are refused without
+/// touching the publication, before any structural check, so a client can
+/// resume. Every other refusal is structural (the page can never be right),
+/// and aborts the publication (see [`abort_staged_publication`]).
+fn head_cas_page<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    cursor: u64,
+    records: Vec<PublicationRecord>,
+    now: u64,
+) -> R<Result<PublishReply, RowsError>> {
+    let staged = rows
+        .staged_settlement(&pub_id)?
+        .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
+    let open_reservation = |rows: &S| -> R<ReservationRow> {
+        let reservation = rows
+            .reservation(&pub_id)?
+            .ok_or_else(|| publish_conflict("reservation_missing"))?;
+        if reservation.state != ReservationState::Open || reservation.expires_at <= now {
+            return Err(publish_conflict("reservation_expired"));
+        }
+        Ok(reservation)
+    };
+    let page_len = records.len() as u64;
+    let replayed_end = cursor.saturating_add(page_len);
+    if replayed_end <= staged.cursor {
+        // A page already installed, retried because its reply was lost (or
+        // because a replayed begin restarted the client at zero). This also
+        // covers a partial final page, whose end is the stream's end rather
+        // than a page boundary. Answer it as it was answered the first time,
+        // installing nothing, but only if it is exactly the page that was
+        // installed at that position.
+        open_reservation(rows)?;
+        let page_index = cursor / PUBLISH_BATCH_CAP as u64;
+        let same = staged.counts.page_len(cursor) == Some(page_len)
+            && match engram_core::client_ops::fold_publication_page(&[0; 32], page_index, &records)
+            {
+                Ok(fold) => rows.publication_page_digest(&pub_id, page_index)? == Some(fold.digest),
+                Err(_) => false,
+            };
+        if !same {
+            return Err(publish_conflict("publication_page_mismatch"));
+        }
+        return Ok(Ok(PublishReply::HeadCasPageReady {
+            next_cursor: replayed_end,
+        }));
+    }
+    if staged.cursor != cursor {
+        return Err(publish_conflict("publication_cursor_mismatch"));
+    }
+    let reservation = open_reservation(rows)?;
+    match page_effects(rows, &staged, &records)? {
+        Ok((mut effects, next)) => {
+            effects.push(Effect::SetTask(TaskRow {
+                kind: TaskKind::HeadCas,
+                cursor: Some(format!(
+                    "{}|{}",
+                    engram_core::cloud::rows::object_cursor(&pub_id),
+                    next.cursor
+                )),
+                deadline: reservation.expires_at,
+            }));
+            let next_cursor = next.cursor;
+            effects.push(Effect::SetStagedSettlement(next));
+            rows.apply(&effects)?;
+            Ok(Ok(PublishReply::HeadCasPageReady { next_cursor }))
+        }
+        Err(refusal) => abort_staged_publication(rows, &staged, &reservation, now, refusal),
+    }
+}
+
+/// Check one page at the staged cursor and build its row effects and the
+/// staged row after it. The outer `Err` is a storage failure; the inner one
+/// a structural refusal.
+fn page_effects<S: AccountRows>(
+    rows: &S,
+    staged: &StagedRow,
+    records: &[PublicationRecord],
+) -> R<Result<(Vec<Effect>, StagedRow), RowsError>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Fixed framing: page k is records [256k, min(256(k+1), total)). Both
+    // sides fold the commitment over exactly these pages.
+    if staged.counts.page_len(staged.cursor) != Some(records.len() as u64) {
+        return Ok(Err(publish_invalid("publication_page_framing")));
+    }
+    let page_index = staged.cursor / PUBLISH_BATCH_CAP as u64;
+    let fold = match engram_core::client_ops::fold_publication_page(
+        &staged.running_hash,
+        page_index,
+        records,
+    ) {
+        Ok(fold) => fold,
+        Err(refusal) => return Ok(Err(publish_invalid(refusal))),
+    };
+
+    // Position and order, before any read. Strictly increasing keys within a
+    // section rule out duplicates, across pages too (the staged row carries
+    // the last key forward), without looking anything up.
+    let mut last_key = staged.last_key.clone();
+    for (offset, record) in records.iter().enumerate() {
+        let index = staged.cursor + offset as u64;
+        if staged.counts.section_at(index) != Some(record.section()) {
+            return Ok(Err(publish_invalid("publication_record_out_of_position")));
+        }
+        let key = record.order_key();
+        if !staged.counts.starts_section(index) && key <= last_key {
+            return Ok(Err(publish_invalid("publication_record_out_of_order")));
+        }
+        last_key = key;
+    }
+
+    // Closure members: every one must be an object this publication claimed
+    // (or an exact live one it reuses), and never the manifest.
+    let claims = records
+        .iter()
+        .filter_map(|record| match record {
+            PublicationRecord::Object(claim) => Some(claim),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let ids =
+        IdSet::<PUBLISH_BATCH_CAP>::new(claims.iter().map(|claim| claim.object_id).collect())?;
+    let objects = rows.objects(&ids)?;
+    let pending = rows.pending_bindings(&ids)?;
+    let mut bindings = BTreeMap::new();
+    for ((claim, object), binding) in claims.iter().zip(objects).zip(pending) {
+        if claim.object_id == staged.manifest_id {
+            return Ok(Err(publish_invalid("publication_manifest_in_closure")));
+        }
+        let Some(object) = object else {
+            return Ok(Err(publish_conflict("upload_unverified")));
+        };
+        if !engram_core::cloud::gateway::is_closure_member_type(object.object_type) {
+            return Ok(Err(publish_invalid("not a closure-member type")));
+        }
+        if object.object_type != claim.object_type
+            || object.wire_len != claim.wire_len
+            || object.wire_b3 != claim.wire_b3
+            || !matches!(object.state, ObjectState::Claimed | ObjectState::Live)
+        {
+            return Ok(Err(publish_conflict("upload_unverified")));
+        }
+        if object.state == ObjectState::Claimed
+            && binding
+                .as_ref()
+                .is_none_or(|binding| binding.pub_id != staged.pub_id)
+        {
+            return Ok(Err(publish_conflict("upload_unverified")));
+        }
+        if let Some(binding) = binding {
+            bindings.insert(claim.object_id, binding);
+        }
+    }
+
+    // Storage reads cannot see rows this page introduces until the batch is
+    // applied, so the page keeps its own view of them: entries it declares
+    // (with whether each is Captured), objects it declares, and, per object
+    // an edge touches, its support count before the page and the edges this
+    // page adds.
+    let mut page_entries = BTreeMap::<EntryPseudonym, bool>::new();
+    let mut stored_entries = BTreeMap::<EntryPseudonym, Option<bool>>::new();
+    let mut page_objects = BTreeSet::<ObjectId>::new();
+    let mut edge_counts = BTreeMap::<ObjectId, (u64, u64)>::new();
+    let mut effects = Vec::new();
+    for record in records {
+        match record {
+            PublicationRecord::Entry(entry) => {
+                let disposition = match entry.disposition {
+                    PublicationDisposition::Captured => 0,
+                    PublicationDisposition::Skipped(_) => 1,
+                    PublicationDisposition::Excluded(_) => 2,
+                };
+                page_entries.insert(entry.entry_pseudonym, disposition == 0);
+                effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
+                    device: staged.device,
+                    rank: staged.rank,
+                    entry_pseudonym: entry.entry_pseudonym,
+                    disposition,
+                    object_count: entry.object_count,
+                    entry_state: EntryState::Retained,
+                }));
+            }
+            PublicationRecord::Object(claim) => {
+                page_objects.insert(claim.object_id);
+                if let Some(mut binding) = bindings.remove(&claim.object_id) {
+                    binding.in_closure = true;
+                    effects.push(Effect::InsertPending(binding));
+                }
+                effects.push(Effect::InsertSupport(SupportRow {
+                    device: staged.device,
+                    rank: staged.rank,
+                    object_id: claim.object_id,
+                    active_entries: 0,
+                }));
+                effects.push(Effect::UpdateObjectRefcount {
+                    id: claim.object_id,
+                    delta: 1,
+                });
+                effects.push(Effect::UpdateObjectUnreferencedSince {
+                    id: claim.object_id,
+                    at: None,
+                });
+            }
+            PublicationRecord::Support(edge) => {
+                let captured = match page_entries.get(&edge.entry_pseudonym) {
+                    Some(captured) => Some(*captured),
+                    None => match stored_entries.get(&edge.entry_pseudonym) {
+                        Some(known) => *known,
+                        None => {
+                            let known = rows
+                                .generation_entry(
+                                    &staged.device,
+                                    staged.rank,
+                                    &edge.entry_pseudonym,
+                                )?
+                                .map(|entry| entry.disposition == 0);
+                            stored_entries.insert(edge.entry_pseudonym, known);
+                            known
+                        }
+                    },
+                };
+                match captured {
+                    None => return Ok(Err(publish_invalid("publication_support_entry_missing"))),
+                    Some(false) => {
+                        return Ok(Err(publish_invalid("publication_support_not_captured")))
+                    }
+                    Some(true) => {}
+                }
+                let counted = match edge_counts.get_mut(&edge.object_id) {
+                    Some(counted) => counted,
+                    None => {
+                        let before = if page_objects.contains(&edge.object_id) {
+                            0
+                        } else {
+                            match rows
+                                .support(
+                                    &staged.device,
+                                    staged.rank,
+                                    &IdSet::new(vec![edge.object_id])?,
+                                )?
+                                .first()
+                            {
+                                Some(support) => support.active_entries,
+                                None => {
+                                    return Ok(Err(publish_invalid(
+                                        "publication_support_object_missing",
+                                    )))
+                                }
+                            }
+                        };
+                        edge_counts.entry(edge.object_id).or_insert((before, 0))
+                    }
+                };
+                counted.1 += 1;
+                effects.push(Effect::InsertEntrySupport {
+                    dev: staged.device,
+                    rank: staged.rank,
+                    entry: edge.entry_pseudonym,
+                    id: edge.object_id,
+                });
+                effects.push(Effect::UpdateSupportActiveEntries {
+                    dev: staged.device,
+                    rank: staged.rank,
+                    id: edge.object_id,
+                    delta: 1,
+                });
+                effects.push(Effect::UpdateEntryEdgesSeen {
+                    dev: staged.device,
+                    rank: staged.rank,
+                    entry: edge.entry_pseudonym,
+                    delta: 1,
+                });
+            }
+        }
+    }
+    // An object counts as supported once, when its first edge arrives: two
+    // edges to one object in one page must not stand in for another object
+    // that has none.
+    let newly_supported = edge_counts
+        .values()
+        .filter(|(before, added)| *before == 0 && *added > 0)
+        .count() as u64;
+    effects.push(Effect::InsertPublicationPage {
+        pub_id: staged.pub_id,
+        page_index,
+        digest: fold.digest,
+    });
+    let mut next = staged.clone();
+    next.cursor = staged.cursor + records.len() as u64;
+    next.running_hash = fold.running;
+    next.last_key = last_key;
+    next.objects_supported = staged.objects_supported.saturating_add(newly_supported);
+    Ok(Ok((effects, next)))
+}
+
+/// Abort a staged publication after a structural refusal.
+///
+/// Without this, a refusal after `HeadCasBegin` would leave the staged
+/// generation holding its (device, rank) until the reservation expires, 12
+/// to 48 hours later. One atomic batch marks the reservation Expired and
+/// makes the `HeadCas` task due now at the same cursor, so the next alarm
+/// runs the staged rollback (`expire_staged_publication_page`), which
+/// unwinds the generation and refunds the reservation. Both writes are
+/// needed: the rollback refuses a reservation whose stored state is not
+/// Expired, and the alarm is armed immediately only for a due task. The
+/// caller must commit this batch and still answer with `refusal`.
+fn abort_staged_publication<S: AccountRows>(
+    rows: &mut S,
+    staged: &StagedRow,
+    reservation: &ReservationRow,
+    now: u64,
+    refusal: RowsError,
+) -> R<Result<PublishReply, RowsError>> {
+    rows.apply(&[
+        Effect::UpdateReservation {
+            pub_id: staged.pub_id,
+            state: ReservationState::Expired,
+            unspent: reservation.unspent_allotment,
+        },
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::HeadCas,
+            cursor: Some(format!(
+                "{}|{}",
+                engram_core::cloud::rows::object_cursor(&staged.pub_id),
+                staged.cursor
+            )),
+            deadline: now,
+        }),
+    ])?;
+    Ok(Err(refusal))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1611,6 +1834,16 @@ struct V2StagedSqlRow {
     parent_manifest_id: Option<Vec<u8>>,
     cursor: i64,
     staged_at: i64,
+    entry_count: i64,
+    object_count: i64,
+    support_count: i64,
+    #[serde(with = "serde_bytes")]
+    commitment: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    running_hash: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    last_key: Vec<u8>,
+    objects_supported: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1882,7 +2115,7 @@ fn publication_task_key_from_effects(effects: &[Effect]) -> Option<String> {
     effects.iter().find_map(|effect| {
         let pub_id = match effect {
             Effect::RemoveReservationHolds(pub_id)
-            | Effect::DeletePublicationDeclaration(pub_id)
+            | Effect::ClearPublicationReplay(pub_id)
             | Effect::ClearStagedSettlement(pub_id) => pub_id,
             Effect::UpdateReservation { pub_id, .. } => pub_id,
             _ => return None,
@@ -2148,6 +2381,7 @@ impl<B: SqlBackend> SqlRows<B> {
     pub fn prepare_publish_schema(&self) -> R<()> {
         self.ensure_publish_schema()?;
         self.ensure_publication_task_schema()?;
+        self.ensure_declaration_paging_schema()?;
         self.backfill_reclamation_counters()?;
         self.counting
             .exec_direct(
@@ -2175,18 +2409,21 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_reservations (pub_id BLOB PRIMARY KEY, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_heads (device BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
-            // One row per ordered slice of the serialized declaration: a whole
-            // production declaration exceeds the Durable Object 2 MB value cap.
-            // See `DECLARATION_CHUNK_BYTES`. The retired single-value table
-            // `v2_publication_declarations` is neither created nor read.
-            "CREATE TABLE IF NOT EXISTS v2_publication_declaration_chunks (pub_id BLOB NOT NULL, seq INTEGER NOT NULL, chunk_count INTEGER NOT NULL, total_len INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY(pub_id, seq))",
-            "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
+            // The staged publication's progress. The declaration itself is
+            // never stored: each page is checked against the counts, the
+            // commitment chain and the last order key carried here. Accounts
+            // created before paged declarations get the paging columns from
+            // `ensure_declaration_paging_schema`.
+            "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL, entry_count INTEGER NOT NULL DEFAULT 0, object_count INTEGER NOT NULL DEFAULT 0, support_count INTEGER NOT NULL DEFAULT 0, commitment BLOB NOT NULL DEFAULT x'0000000000000000000000000000000000000000000000000000000000000000', running_hash BLOB NOT NULL DEFAULT x'0000000000000000000000000000000000000000000000000000000000000000', last_key BLOB NOT NULL DEFAULT x'', objects_supported INTEGER NOT NULL DEFAULT 0)",
+            // Digest of each installed page of a staged publication, so a
+            // retried page is told apart from a different one at its position.
+            "CREATE TABLE IF NOT EXISTS v2_publication_pages (pub_id BLOB NOT NULL, page_index INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(pub_id, page_index))",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
             "CREATE INDEX IF NOT EXISTS v2_tasks_due ON v2_tasks(kind, deadline)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
-            "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
+            "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, edges_seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device, rank, entry_pseudonym))",
             "CREATE TABLE IF NOT EXISTS v2_floor_releases (device BLOB NOT NULL, entry_pseudonym BLOB NOT NULL, rank INTEGER NOT NULL, released_at INTEGER NOT NULL, PRIMARY KEY(device, entry_pseudonym))",
             "CREATE TABLE IF NOT EXISTS v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pins_generation ON v2_pins(device, rank, pin_id)",
@@ -2363,6 +2600,92 @@ impl<B: SqlBackend> SqlRows<B> {
             .map_err(RowsError::Storage)
     }
 
+    /// Bring an account created before paged declarations up to date: add
+    /// the paging columns to the staged row and to generation entries, and
+    /// drop the table that stored whole declarations. Each column is probed
+    /// with a `LIMIT 0` read (see `ensure_publication_task_schema`), so an
+    /// up-to-date account pays one statement per column and reads no rows.
+    /// Every added column is `NOT NULL` with a constant default, which is
+    /// what `ALTER TABLE ... ADD COLUMN` allows on a table with rows.
+    ///
+    /// A staged row written before these columns existed reads as declaring
+    /// no records at all, so any page sent for it is not a page of its
+    /// stream: the page is refused and aborts the publication, and the
+    /// rollback clears it.
+    fn ensure_declaration_paging_schema(&self) -> R<()> {
+        const ZERO_HASH: &str =
+            "x'0000000000000000000000000000000000000000000000000000000000000000'";
+        let columns: [(&str, &str, String); 8] = [
+            (
+                "v2_staged_settlements",
+                "entry_count",
+                "INTEGER NOT NULL DEFAULT 0".into(),
+            ),
+            (
+                "v2_staged_settlements",
+                "object_count",
+                "INTEGER NOT NULL DEFAULT 0".into(),
+            ),
+            (
+                "v2_staged_settlements",
+                "support_count",
+                "INTEGER NOT NULL DEFAULT 0".into(),
+            ),
+            (
+                "v2_staged_settlements",
+                "commitment",
+                format!("BLOB NOT NULL DEFAULT {ZERO_HASH}"),
+            ),
+            (
+                "v2_staged_settlements",
+                "running_hash",
+                format!("BLOB NOT NULL DEFAULT {ZERO_HASH}"),
+            ),
+            (
+                "v2_staged_settlements",
+                "last_key",
+                "BLOB NOT NULL DEFAULT x''".into(),
+            ),
+            (
+                "v2_staged_settlements",
+                "objects_supported",
+                "INTEGER NOT NULL DEFAULT 0".into(),
+            ),
+            (
+                "v2_generation_entries",
+                "edges_seen",
+                "INTEGER NOT NULL DEFAULT 0".into(),
+            ),
+        ];
+        let mut migrated = false;
+        for (table, column, definition) in columns {
+            match self.counting.query_typed::<V2CountSqlRow>(
+                &format!("SELECT 0 AS count FROM {table} WHERE {column} IS NULL LIMIT 0"),
+                &[],
+            ) {
+                Ok(_) => continue,
+                Err(error) if error.contains(column) => {}
+                Err(error) => return Err(RowsError::Storage(error)),
+            }
+            self.counting
+                .exec_direct(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                    &[],
+                )
+                .map_err(RowsError::Storage)?;
+            migrated = true;
+        }
+        if migrated {
+            self.counting
+                .exec_direct(
+                    "DROP TABLE IF EXISTS v2_publication_declaration_chunks",
+                    &[],
+                )
+                .map_err(RowsError::Storage)?;
+        }
+        Ok(())
+    }
+
     fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
         // Keep `v2_object_totals` exact: take the row out of its old state's
         // total before the write and add it to its new state's total after.
@@ -2415,19 +2738,6 @@ impl<B: SqlBackend> SqlRows<B> {
             }
             return Ok(());
         }
-        if let Effect::UpdateReservation {
-            pub_id,
-            state: ReservationState::Expired,
-            ..
-        } = effect
-        {
-            self.counting
-                .exec_direct(
-                    "DELETE FROM v2_publication_declaration_chunks WHERE pub_id=?",
-                    &[SqlParam::Blob(pub_id.to_vec())],
-                )
-                .map_err(RowsError::Storage)?;
-        }
         if let Effect::DeleteGenerationEntry { dev, rank, entry } = effect {
             self.counting
                 .exec_direct(
@@ -2439,33 +2749,6 @@ impl<B: SqlBackend> SqlRows<B> {
                     ],
                 )
                 .map_err(RowsError::Storage)?;
-        }
-        if let Effect::InsertPublicationDeclaration {
-            pub_id,
-            declaration,
-        } = effect
-        {
-            // Every slice is written inside the caller's atomic batch, so a
-            // declaration is either wholly present or wholly absent.
-            for chunk in engram_core::cloud::rows::declaration_chunks(declaration)? {
-                let written = self
-                    .counting
-                    .exec_direct(
-                        "INSERT OR IGNORE INTO v2_publication_declaration_chunks (pub_id,seq,chunk_count,total_len,chunk) VALUES (?,?,?,?,?)",
-                        &[
-                            SqlParam::Blob(pub_id.to_vec()),
-                            SqlParam::Integer(i64::from(chunk.seq)),
-                            SqlParam::Integer(i64::from(chunk.chunk_count)),
-                            SqlParam::Integer(chunk.total_len as i64),
-                            SqlParam::Blob(chunk.bytes),
-                        ],
-                    )
-                    .map_err(RowsError::Storage)?;
-                if written == 0 {
-                    return Err(RowsError::Conflict("publication_declaration_exists".into()));
-                }
-            }
-            return Ok(());
         }
         if let Effect::UpdateRegisters(row) = effect {
             // The storage fold sees every change of `used_bytes`, in the same
@@ -2543,9 +2826,13 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateReservation { pub_id, state, unspent } => ("UPDATE v2_reservations SET state=?,unspent_allotment=? WHERE pub_id=?", vec![SqlParam::Integer(reservation_state_code(*state)), SqlParam::Integer(*unspent as i64), SqlParam::Blob(pub_id.to_vec())]),
             Effect::UpsertHead(row) => ("INSERT OR REPLACE INTO v2_heads (device,rank,manifest_id,head_hash) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec())]),
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.kind as i64), SqlParam::Blob(row.body_hash.to_vec())]),
-            Effect::InsertPublicationDeclaration { .. } => unreachable!("handled above"),
-            Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declaration_chunks WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
-            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at) VALUES (?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec()), row.parent_manifest_id.map_or(SqlParam::Null, |id| SqlParam::Blob(id.to_vec())), SqlParam::Integer(row.cursor as i64), SqlParam::Integer(row.staged_at as i64)]),
+            Effect::InsertPublicationPage { pub_id, page_index, digest } => ("INSERT OR REPLACE INTO v2_publication_pages (pub_id,page_index,digest) VALUES (?,?,?)", vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Integer(*page_index as i64), SqlParam::Blob(digest.to_vec())]),
+            Effect::ClearPublicationReplay(id) => ("DELETE FROM v2_publication_pages WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::UpdateEntryEdgesSeen { dev, rank, entry, delta } => ("UPDATE v2_generation_entries SET edges_seen=edges_seen+? WHERE device=? AND rank=? AND entry_pseudonym=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(entry.to_vec())]),
+            // `INSERT OR REPLACE` rewrites the whole row on every page, so
+            // every staged column must be listed here: one left out would be
+            // reset to its default by each page.
+            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at,entry_count,object_count,support_count,commitment,running_hash,last_key,objects_supported) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec()), row.parent_manifest_id.map_or(SqlParam::Null, |id| SqlParam::Blob(id.to_vec())), SqlParam::Integer(row.cursor as i64), SqlParam::Integer(row.staged_at as i64), SqlParam::Integer(row.counts.entries as i64), SqlParam::Integer(row.counts.objects as i64), SqlParam::Integer(row.counts.support as i64), SqlParam::Blob(row.commitment.to_vec()), SqlParam::Blob(row.running_hash.to_vec()), SqlParam::Blob(row.last_key.clone()), SqlParam::Integer(row.objects_supported as i64)]),
             Effect::ClearStagedSettlement(id) => ("DELETE FROM v2_staged_settlements WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertPin(row) => ("INSERT OR REPLACE INTO v2_pins (pin_id,device,rank,created_at,expires_at) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.pin_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
             Effect::DeletePin(id) => ("DELETE FROM v2_pins WHERE pin_id=?", vec![SqlParam::Blob(id.to_vec())]),
@@ -3417,74 +3704,67 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, next)
     }
 
-    fn publication_declaration(
-        &self,
-        pub_id: &PubId,
-    ) -> R<Option<engram_core::client_ops::PublicationDeclaration>> {
+    fn publication_page_digest(&self, pub_id: &PubId, page_index: u64) -> R<Option<[u8; 32]>> {
         #[derive(Deserialize)]
-        struct StoredChunk {
-            seq: i64,
-            chunk_count: i64,
-            total_len: i64,
+        struct StoredDigest {
             #[serde(with = "serde_bytes")]
-            chunk: Vec<u8>,
+            digest: Vec<u8>,
         }
-        let stored = self
+        let rows = self
             .counting
-            .query_typed::<StoredChunk>(
-                "SELECT seq,chunk_count,total_len,chunk FROM v2_publication_declaration_chunks WHERE pub_id=? ORDER BY seq",
-                &[SqlParam::Blob(pub_id.to_vec())],
+            .query_typed::<StoredDigest>(
+                "SELECT digest FROM v2_publication_pages WHERE pub_id=? AND page_index=?",
+                &[
+                    SqlParam::Blob(pub_id.to_vec()),
+                    SqlParam::Integer(page_index as i64),
+                ],
             )
             .map_err(RowsError::Storage)?;
-        if stored.is_empty() {
-            return Ok(None);
-        }
-        let invalid = || RowsError::Storage("invalid publication declaration chunk header".into());
-        let chunks = stored
-            .iter()
-            .map(|row| {
-                Ok(engram_core::cloud::rows::DeclarationChunk {
-                    seq: u32::try_from(row.seq).map_err(|_| invalid())?,
-                    chunk_count: u32::try_from(row.chunk_count).map_err(|_| invalid())?,
-                    total_len: u64::try_from(row.total_len).map_err(|_| invalid())?,
-                    bytes: row.chunk.clone(),
-                })
-            })
-            .collect::<R<Vec<_>>>()?;
-        let declaration = engram_core::cloud::rows::reassemble_declaration(&chunks)?;
-        // A few SQL rows, but decoding them materialises every declared member.
-        self.counting
-            .counters
-            .rows_read
-            .fetch_add(declaration.len() as u64, Ordering::SeqCst);
-        let _members: Vec<_> = (0..declaration.len())
-            .map(|_| self.counting.counters.create_token())
-            .collect();
-        Ok(Some(declaration))
+        rows.first()
+            .map(|row| fixed(row.digest.clone(), "publication page digest"))
+            .transpose()
     }
 
-    fn publication_declaration_page(
+    fn generation_entry(
         &self,
-        pub_id: &PubId,
-        cursor: u64,
-    ) -> R<Option<Vec<engram_core::client_ops::PublicationRecord>>> {
-        // The declaration is stored as byte slices of its JSON, which SQLite's
-        // json functions cannot address individually, so the page is cut
-        // from the reassembled declaration exactly as `MemRows` does.
-        self.publication_declaration(pub_id)?
-            .map(|declaration| {
-                declaration
-                    .page(cursor)
-                    .map_err(|message| RowsError::InvalidInput(message.into()))
-            })
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+    ) -> R<Option<GenerationEntryRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2GenerationEntrySqlRow>(
+                "SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? AND entry_pseudonym=?",
+                &[
+                    SqlParam::Blob(dev.to_vec()),
+                    SqlParam::Integer(rank as i64),
+                    SqlParam::Blob(entry.to_vec()),
+                ],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| decode_generation_entry_row(row))
             .transpose()
+    }
+
+    fn entry_edge_count_mismatch(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
+        // Keyed on the entries' primary-key prefix, and at most one row
+        // comes back however many entries the generation has.
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT 1 AS count FROM v2_generation_entries WHERE device=? AND rank=? AND edges_seen<>object_count LIMIT 1",
+                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(!rows.is_empty())
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
         let rows = self
             .counting
             .query_typed::<V2StagedSqlRow>(
-                "SELECT pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at FROM v2_staged_settlements WHERE pub_id = ?",
+                "SELECT pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at,entry_count,object_count,support_count,commitment,running_hash,last_key,objects_supported FROM v2_staged_settlements WHERE pub_id = ?",
                 &[SqlParam::Blob(pub_id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
@@ -3503,6 +3783,15 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                     .transpose()?,
                 cursor: row.cursor as u64,
                 staged_at: row.staged_at as u64,
+                counts: engram_core::client_ops::PublicationCounts {
+                    entries: row.entry_count as u64,
+                    objects: row.object_count as u64,
+                    support: row.support_count as u64,
+                },
+                commitment: fixed(row.commitment.clone(), "commitment")?,
+                running_hash: fixed(row.running_hash.clone(), "running_hash")?,
+                last_key: row.last_key.clone(),
+                objects_supported: row.objects_supported as u64,
             }));
         }
         Ok(None)
@@ -3864,7 +4153,7 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
         });
         if claims.next.is_none() {
             effects.push(Effect::RemoveReservationHolds(reservation.pub_id));
-            effects.push(Effect::DeletePublicationDeclaration(reservation.pub_id));
+            effects.push(Effect::ClearPublicationReplay(reservation.pub_id));
         }
         rows.apply(&effects)?;
         return Ok(true);
@@ -3957,7 +4246,7 @@ pub fn materialize_publication_page<S: AccountRows>(
             deadline: now,
         })),
         None => effects.extend([
-            Effect::DeletePublicationDeclaration(pub_id),
+            Effect::ClearPublicationReplay(pub_id),
             Effect::ClearTask(TaskKind::PublicationMaterialize),
         ]),
     }
@@ -4004,9 +4293,20 @@ pub fn expire_staged_publication_page<S: AccountRows>(
 
     if phase == "support" {
         let page = rows.closure_page(&staged.device, staged.rank, after)?;
-        let mut effects = Vec::with_capacity(page.rows.len() * 2 + 1);
-        for id in page.rows {
+        let objects = rows.objects(&IdSet::new(page.rows.clone())?)?;
+        let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
+        for (id, object) in page.rows.into_iter().zip(objects) {
             effects.push(Effect::UpdateObjectRefcount { id, delta: -1 });
+            // Installing the object's closure record (`HeadCasPage`) cleared
+            // its `unreferenced_since`.
+            // When this was its last reference, stamp it again exactly as
+            // `reclamation::demote_entry` does for a refcount reaching zero:
+            // otherwise a reused object nothing else references is never
+            // claimed for deletion, because the delete-claim walk only visits
+            // stamped objects.
+            if object.is_none_or(|object| object.refcount <= 1) {
+                effects.push(Effect::UpdateObjectUnreferencedSince { id, at: Some(now) });
+            }
             effects.push(Effect::DeleteSupport {
                 dev: staged.device,
                 rank: staged.rank,
@@ -4066,7 +4366,7 @@ pub fn expire_staged_publication_page<S: AccountRows>(
         },
         Effect::RemoveReservationHolds(pub_id),
         Effect::ClearStagedSettlement(pub_id),
-        Effect::DeletePublicationDeclaration(pub_id),
+        Effect::ClearPublicationReplay(pub_id),
         Effect::ClearTask(TaskKind::HeadCas),
         Effect::ClearTask(TaskKind::ExpirySweep),
         Effect::SetTask(TaskRow {

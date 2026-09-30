@@ -1,29 +1,24 @@
-//! Measure the serialized size and parse time of a publication declaration
-//! shaped like a real generation: 29,245 closure objects (a measured
-//! production generation), 300 entries, and one support edge per object plus
+//! Measure the client-side cost of a paged publication declaration shaped
+//! like a real generation: 300 entries, and one support edge per object plus
 //! a shared object for every hundredth one, so a few objects have two
 //! supporting entries as in real captures.
 //!
-//! Prints the declaration's JSON size, bytes per record, the parse time of the
-//! stored declaration (every HeadCasPage request reassembles and parses the
-//! whole declaration, so this is its host-side cost), and the largest closure
-//! of the same shape whose HeadCasBegin body fits under the Worker's 16 MiB +
-//! 64 signed-request cap.
+//! Prints the declaration's JSON size and, at the declaration's object cap,
+//! the time to normalise it and compute its commitment (both run once per
+//! publish, before Reserve) and the largest `HeadCasPage` body, which must
+//! stay under the Worker's 16 MiB + 64 signed-request cap.
 //!
 //! Run with `cargo run --release -p engram-core --example declaration_size`.
 
 use engram_core::client_ops::{
     PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
-    PublishClaim, PublishEnvelope, PublishRequest,
+    PublishClaim, PublishEnvelope, PublishRequest, PUBLICATION_OBJECT_CAP, PUBLICATION_PAGE_CAP,
 };
 
 const GENERATION_OBJECTS: usize = 29_245;
 const ENTRIES: usize = 300;
 /// The Worker's signed-request body cap, shared with the Worker.
 const MAX_SIGNED_OP_BYTES: usize = engram_core::client_ops::MAX_SIGNED_OP_BYTES as usize;
-/// Signed request framing ahead of the JSON body: length prefix plus the
-/// fixed-size signed header. Generous, so the reported maximum is safe.
-const FRAMING_BYTES: usize = 512;
 
 fn pseudo(seed: u64) -> [u8; 32] {
     *blake3::hash(&seed.to_le_bytes()).as_bytes()
@@ -72,22 +67,6 @@ fn declaration(objects: usize) -> PublicationDeclaration {
     }
 }
 
-fn begin_body_len(objects: usize) -> usize {
-    let envelope = PublishEnvelope {
-        control_head: pseudo(7),
-        request: PublishRequest::HeadCasBegin {
-            declaration: declaration(objects),
-            pub_id: id16(8),
-            device: id16(9),
-            rank: 10,
-            manifest_id: id16(11),
-            expected_manifest_id: Some(id16(12)),
-            head_hash: pseudo(13),
-        },
-    };
-    serde_json::to_vec(&envelope).unwrap().len() + FRAMING_BYTES
-}
-
 fn main() {
     let declaration = declaration(GENERATION_OBJECTS);
     declaration.validate().unwrap();
@@ -118,40 +97,36 @@ fn main() {
     }
     println!("parse_best_of_{runs}={best:?}");
 
-    // Largest closure whose begin body fits, by bisection on object count.
-    let (mut low, mut high) = (1usize, 1usize << 20);
-    while low + 1 < high {
-        let middle = (low + high) / 2;
-        if begin_body_len(middle) <= MAX_SIGNED_OP_BYTES {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    println!("largest_closure_under_signed_op_cap={low}");
-
-    // The module serializes the HeadCasBegin body once before reserving quota
-    // to check it against the cap. This is that cost at the published
-    // capacity, the largest body the check ever produces.
-    let objects = engram_core::client_ops::PUBLICATION_DECLARATION_OBJECT_CAPACITY;
-    let envelope = PublishEnvelope {
-        control_head: pseudo(7),
-        request: PublishRequest::HeadCasBegin {
-            declaration: self::declaration(objects),
-            pub_id: id16(8),
-            device: id16(9),
-            rank: 10,
-            manifest_id: id16(11),
-            expected_manifest_id: Some(id16(12)),
-            head_hash: pseudo(13),
-        },
-    };
+    let mut declaration = self::declaration(PUBLICATION_OBJECT_CAP);
+    let started = std::time::Instant::now();
+    declaration.normalize();
+    let normalise = started.elapsed();
     let mut best = std::time::Duration::MAX;
-    let mut body_len = 0;
     for _ in 0..runs {
         let started = std::time::Instant::now();
-        body_len = serde_json::to_vec(&envelope).unwrap().len();
+        declaration.commitment(&id16(8), &id16(9), 10).unwrap();
         best = best.min(started.elapsed());
     }
-    println!("head_cas_begin_serialize objects={objects} bytes={body_len} best_of_{runs}={best:?}");
+    let mut largest_page = 0;
+    let mut cursor = 0u64;
+    while cursor < declaration.len() as u64 {
+        let records = declaration.page(cursor).unwrap();
+        cursor += records.len() as u64;
+        let envelope = PublishEnvelope {
+            control_head: pseudo(7),
+            request: PublishRequest::HeadCasPage {
+                pub_id: id16(8),
+                cursor,
+                records,
+            },
+        };
+        largest_page = largest_page.max(serde_json::to_vec(&envelope).unwrap().len());
+    }
+    assert!(largest_page < MAX_SIGNED_OP_BYTES);
+    println!(
+        "objects={} records={} pages={} normalise={normalise:?} commitment_best_of_{runs}={best:?} largest_page_body={largest_page}B",
+        declaration.closure.len(),
+        declaration.len(),
+        declaration.len().div_ceil(PUBLICATION_PAGE_CAP),
+    );
 }

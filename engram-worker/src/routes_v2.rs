@@ -320,10 +320,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let expected_head = envelope.control_head;
         let request = envelope.request;
         // Only the Reserve and ClaimBatch replies read the request back (to sign
-        // their tokens), so only those are kept. Cloning every request would
-        // also copy a HeadCasBegin declaration: tens of megabytes of records at
-        // production scale, held for the whole commit inside a memory-limited
-        // Durable Object.
+        // their tokens), so only those are kept.
         let receipt_request = matches!(
             request,
             rows_sql::PublishRequest::Reserve { .. } | rows_sql::PublishRequest::ClaimBatch { .. }
@@ -366,14 +363,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             };
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
             for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
+                // Only an upload this publication claimed has bytes to look
+                // for in R2. Anything else (no object row, or one claimed by
+                // another publication) is refused by the row checks inside
+                // the transaction below, which for a page also abort the
+                // publication; refusing it here would skip that abort.
                 let Some(object) = object else {
-                    return Some(Response::error("upload_unverified", 409));
+                    continue;
                 };
                 if object.state == rows_sql::ObjectState::Live {
                     continue;
                 }
                 let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
-                    return Some(Response::error("upload_unverified", 409));
+                    continue;
                 };
                 let matched = crate::objects::r2_object_matches_binding(
                     &account_do.env,
@@ -439,7 +441,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         "control_head_mismatch".into(),
                     ));
                 }
-                let reply = rows_sql::process_publish(publish_rows, request, now)?;
+                // A refusal that aborted a staged publication comes back as
+                // `Ok(Err(_))`: its abort batch must commit with this
+                // transaction, so it leaves the closure as success and is
+                // turned back into the refusal only after the commit.
+                let reply = match rows_sql::process_publish_outcome(publish_rows, request, now)? {
+                    Ok(reply) => reply,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
                 if let rows_sql::PublishReply::Claimed { uploads, .. } = &reply {
                     // Buffered in the claim's own transaction: a batch that
                     // commits is counted exactly once, and a replay of it
@@ -450,9 +459,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         now,
                     )?;
                 }
-                Ok(reply)
+                Ok(Ok(reply))
             })
-            .await;
+            .await
+            .and_then(|outcome| outcome);
         return Some(match result {
             Ok(reply) => {
                 let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();

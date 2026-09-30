@@ -223,15 +223,16 @@ fn publish_generation<S: AccountRows>(rows: &mut S, fixture: PublicationFixture<
     .unwrap();
     process_publish(
         rows,
-        PublishRequest::HeadCasBegin {
+        PublishRequest::head_cas_begin(
+            &declaration,
             pub_id,
             device,
-            expected_manifest_id: expected,
             rank,
             manifest_id,
+            expected,
             head_hash,
-            declaration: declaration.clone(),
-        },
+        )
+        .unwrap(),
         rank,
     )
     .unwrap();
@@ -545,4 +546,81 @@ fn c9_shared_property_suite_runs_memrows_and_sqlrows() {
             "row backends diverged for seed {seed:#x}"
         );
     }
+}
+
+/// `demote_entry` returns one effect batch for one page of the entry's
+/// support. An entry supporting more than a page of objects must be refused
+/// by name, not demoted with only its first page released: the objects past
+/// that page would stay counted as supported forever. SqlRows is the store
+/// that pages this read (MemRows refuses an oversized page on its own), so
+/// that is where the refusal is observable.
+#[test]
+fn demote_entry_refuses_an_entry_whose_support_spans_more_than_one_page() {
+    let device = [0x61; 16];
+    let entry = [0x62; 16];
+    let small_entry = [0x63; 16];
+    let backend = Arc::new(C9SqlEnvironment::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("demote-pages".into())));
+    let mut rows = SqlRows::new(CountingSql::new(backend, counters));
+    rows.prepare_publish_schema().unwrap();
+    let object = |index: u16| {
+        let mut id = [0x64; 16];
+        id[14..].copy_from_slice(&index.to_be_bytes());
+        id
+    };
+    let mut effects = vec![Effect::InsertGeneration(GenerationRow {
+        device,
+        rank: 1,
+        manifest_id: [0x65; 16],
+        commit_hash: [0x66; 32],
+        parent_manifest_id: None,
+        published_at: 1,
+        key_epoch: 0,
+        state: GenerationState::Retained,
+        retire_after: None,
+    })];
+    for (member, count) in [(entry, 257u16), (small_entry, 256u16)] {
+        effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
+            device,
+            rank: 1,
+            entry_pseudonym: member,
+            disposition: 0,
+            object_count: u64::from(count),
+            entry_state: EntryState::Retained,
+        }));
+        for index in 0..count {
+            effects.push(Effect::InsertEntrySupport {
+                dev: device,
+                rank: 1,
+                entry: member,
+                id: object(index),
+            });
+        }
+    }
+    for index in 0..257 {
+        effects.push(Effect::InsertSupport(SupportRow {
+            device,
+            rank: 1,
+            object_id: object(index),
+            active_entries: 2,
+        }));
+    }
+    rows.apply(&effects).unwrap();
+
+    assert_eq!(
+        demote_entry(&rows, device, 1, entry, 10),
+        Err(RowsError::CapacityExceeded {
+            cap: PAGE_CAP,
+            actual: 257
+        })
+    );
+    // One full page is still one batch, and is demoted whole.
+    let demoted = demote_entry(&rows, device, 1, small_entry, 10).unwrap();
+    assert_eq!(
+        demoted
+            .iter()
+            .filter(|effect| matches!(effect, Effect::UpdateSupportActiveEntries { .. }))
+            .count(),
+        256
+    );
 }

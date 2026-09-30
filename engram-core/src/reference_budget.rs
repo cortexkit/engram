@@ -367,12 +367,10 @@ pub fn classify_generation_closure(
     }
 }
 /// The v2 fleet-wide admission limit on total closure objects per generation
-/// (CP2P §3). This is the limit a generation can actually publish, not only
-/// the declaration's 65,536-object cap: `HeadCasBegin` carries the whole
-/// declaration in one request body, which fits for fewer objects than that
-/// (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`). Gating on the looser
-/// cap would admit a generation that uploads every object and is then
-/// refused at `HeadCasBegin`.
+/// (CP2P §3): the limit a generation can actually publish
+/// (`client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT`). The capture gate and
+/// `backup.status.generationClosure` both read it, so a generation the gate
+/// admits is one the Worker accepts.
 pub const GENERATION_CLOSURE_LIMIT: u64 =
     crate::client_ops::PUBLICATION_EFFECTIVE_OBJECT_LIMIT as u64;
 
