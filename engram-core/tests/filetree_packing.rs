@@ -593,6 +593,45 @@ fn a_second_capture_reuses_unchanged_members_and_packs_changed_files_hot() {
     assert_restores(&device, &entries, "m/tree", &tree_contents(&tree));
 }
 
+/// A generation captured before packing names each small file as a whole
+/// Chunk, and the dedup map holds those whole rows. Small files ignore them,
+/// so the first capture after the change packs every one of them.
+#[test]
+fn small_files_ignore_whole_rows_so_the_first_capture_packs_everything() {
+    let device = Device::new("whole-rows");
+    let tree = device.tree();
+    let mut head = DedupMap::default();
+    for index in 0..5u64 {
+        let content = bytes(20 * KIB, index);
+        write(&tree.join(format!("f{index}")), &content, 3 * DAY);
+        head.insert(
+            *blake3::hash(&content).as_bytes(),
+            engram_core::dedup::MapRow {
+                object_id: [0xA0 + index as u8; 16],
+                encoding_id: Encoding::Zstd as u8,
+                key_epoch: 1,
+                raw_len: content.len() as u64,
+                slice: None,
+                wire_len: Some(1_000),
+                wire_b3: Some([1; 32]),
+            },
+        );
+    }
+    let plan = filetree_plan(&[("m/tree", "src")]);
+    let journal = device.capture(&plan, Some(&head));
+    let items = &journal.entries["m/tree"];
+    assert_eq!(packs(items).len(), 1);
+    assert!(items
+        .iter()
+        .all(|item| pack_of(item).is_some() && item.chunks[0].staged_locally));
+    assert_restores(
+        &device,
+        &publish(&journal, &head),
+        "m/tree",
+        &tree_contents(&tree),
+    );
+}
+
 #[test]
 fn a_byte_identical_file_in_another_entry_is_not_bound_to_this_entrys_pack() {
     let device = Device::new("scope");

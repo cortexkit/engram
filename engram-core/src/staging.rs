@@ -2315,6 +2315,71 @@ mod two_pass_tests {
         assert_eq!(journal.entries["m/tree"].len(), 1);
     }
 
+    /// The share is sized from the hash pass. A file that grows past the pack
+    /// member limit before the sealing pass adds chunks nothing projected, and
+    /// the count taken after sealing must refuse the entry rather than let an
+    /// over-share entry reach the generation.
+    #[test]
+    fn a_sealed_filetree_over_its_share_is_refused_after_sealing() {
+        static BMK: [u8; 32] = [0x32; 32];
+        let root = tempdir("over-share");
+        let tree = root.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(tree.join(name), vec![name.as_bytes()[0]; 2_000]).unwrap();
+        }
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let roots = CaptureRoots::data(&root);
+        let reserves = roots.filetree_pack_reserves(&plan).unwrap();
+        assert_eq!(reserves["m/tree"].minimum, 1);
+        let mut budgeted = BudgetedHeadMaps {
+            head_maps: &mut NoPublishedHead,
+            budget: PageDbClosureBudget::new(1, &BTreeMap::new(), reserves).unwrap(),
+        };
+        let staging = Staging {
+            bmk: &BMK,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: root.join("stage"),
+        };
+        let hook_tree = tree.clone();
+        between_filetree_passes::set(move || {
+            let grown: Vec<u8> = (0..3 * crate::filetree_pack::PACK_MEMBER_MAX)
+                .map(|index| (index % 253) as u8)
+                .collect();
+            fs::write(hook_tree.join("b"), grown).unwrap();
+        });
+        let mut n = 0u128;
+        let result = staging.capture_pass_uncommitted(
+            &plan,
+            roots,
+            &mut || {
+                n += 1;
+                n.to_le_bytes()
+            },
+            None,
+            CaptureHoldContext {
+                hold: &mut NoCaptureHold,
+                capture_id: "",
+            },
+            &mut budgeted,
+            CapturePass::FiletreeOnly,
+        );
+        between_filetree_passes::clear();
+        let Err(StageError::GenerationClosureOverCap(refusal)) = result else {
+            panic!("an entry sealed over its share must be refused: {result:?}");
+        };
+        assert_eq!(refusal.limit, 1);
+        assert!(refusal.used > 1, "{refusal}");
+        assert!(refusal.detail.contains("sealed"), "{refusal}");
+    }
+
     #[test]
     fn a_file_emptied_between_the_passes_is_an_empty_item() {
         let (journal, _staging, _tree) =
