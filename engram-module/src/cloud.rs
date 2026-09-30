@@ -4106,6 +4106,17 @@ mod tests {
         mark_uploaded: bool,
         faults: Vec<(&'static str, PublishFault)>,
     ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
+        publish_over_stored_reservation_with(remaining_ms, mark_uploaded, faults, |_| {})
+    }
+
+    /// `publish_over_stored_reservation_with_faults` with the journaled
+    /// declaration changed by `edit` before the publish reads it.
+    fn publish_over_stored_reservation_with(
+        remaining_ms: u64,
+        mark_uploaded: bool,
+        faults: Vec<(&'static str, PublishFault)>,
+        edit: fn(&mut client_ops::PublicationDeclaration),
+    ) -> (PublishResult, Vec<(String, Vec<u8>)>) {
         static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "engram-replay-wiring-{}-{}",
@@ -4155,6 +4166,8 @@ mod tests {
                 .collect(),
             closure: closure.clone(),
         };
+        let mut declaration = declaration;
+        edit(&mut declaration);
         let mut claims = closure;
         claims.push(client_ops::PublishClaim {
             object_id: manifest_id,
@@ -4597,6 +4610,80 @@ mod tests {
             reused_ids,
             manifest_id,
         }
+    }
+
+    /// A plan journaled by an older binary holds entries and support edges in
+    /// split order, which the Worker would refuse record by record. The
+    /// publish normalises the declaration at send time and derives Begin's
+    /// counts and commitment and every page from that one copy: the pages the
+    /// server receives are the fixed slices of the canonical stream, in
+    /// order, and Begin commits to exactly them.
+    #[test]
+    fn a_journaled_plan_in_split_order_is_sent_normalised() {
+        fn split_order(declaration: &mut client_ops::PublicationDeclaration) {
+            // An entry that sorts first, appended last, and edges reversed.
+            declaration.entries.push(client_ops::PublicationEntry {
+                entry_pseudonym: [0x01; 16],
+                disposition: client_ops::PublicationDisposition::Skipped("offline".into()),
+                object_count: 0,
+            });
+            declaration.support.reverse();
+        }
+        let (result, seen) =
+            publish_over_stored_reservation_with(24 * 3_600_000, true, Vec::new(), split_order);
+        result.expect("a split-order plan publishes");
+
+        let mut begin = None;
+        let mut sent = client_ops::PublicationDeclaration {
+            entries: Vec::new(),
+            closure: Vec::new(),
+            support: Vec::new(),
+        };
+        for (_, body) in &seen {
+            let Ok(envelope) = serde_json::from_slice::<client_ops::PublishEnvelope>(body) else {
+                continue;
+            };
+            match envelope.request {
+                client_ops::PublishRequest::HeadCasBegin {
+                    entry_count,
+                    object_count,
+                    support_count,
+                    commitment,
+                    pub_id,
+                    device,
+                    rank,
+                    ..
+                } => {
+                    assert_eq!((entry_count, object_count, support_count), (2, 256, 256));
+                    begin = Some((commitment, pub_id, device, rank));
+                }
+                client_ops::PublishRequest::HeadCasPage {
+                    cursor, records, ..
+                } => {
+                    assert_eq!(cursor, sent.len() as u64, "pages arrive in order");
+                    assert_eq!(cursor % client_ops::PUBLICATION_PAGE_CAP as u64, 0);
+                    for record in records {
+                        match record {
+                            client_ops::PublicationRecord::Entry(entry) => sent.entries.push(entry),
+                            client_ops::PublicationRecord::Object(claim) => {
+                                sent.closure.push(claim)
+                            }
+                            client_ops::PublicationRecord::Support(edge) => sent.support.push(edge),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (commitment, pub_id, device, rank) = begin.expect("one HeadCasBegin was sent");
+        assert_eq!(sent.len(), 514);
+        assert_eq!(sent.check_canonical_order(), Ok(()));
+        assert_eq!(sent.entries[0].entry_pseudonym, [0x01; 16]);
+        assert_eq!(
+            sent.commitment(&pub_id, &device, rank).unwrap(),
+            commitment,
+            "Begin commits to exactly the pages sent"
+        );
     }
 
     #[test]

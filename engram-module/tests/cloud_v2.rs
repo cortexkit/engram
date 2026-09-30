@@ -1849,15 +1849,15 @@ fn an_interrupted_publish_is_visible_on_health_and_status_until_it_lands() {
     });
 }
 
-/// `HeadCasBegin` carries the whole publication declaration in one request,
-/// and the Worker refuses a body over its 16 MiB + 64 byte cap. A generation
-/// whose declaration is that large must be refused before `Reserve`: finding
-/// out at `HeadCasBegin` means every object was already claimed and uploaded.
-/// The requests are counted at the wire between the module and the real
-/// Worker, so a module that merely reports the refusal early while still
-/// sending would fail here.
+/// A publication declaration larger than one request body (the Worker's
+/// 16 MiB + 64 byte cap) publishes and restores: `HeadCasBegin` carries only
+/// counts and a commitment, and the records travel in pages that each fit.
+/// The padding entries are appended after the capture's own, so the
+/// journaled declaration is also out of canonical order and publishes only
+/// because the module normalises it at send time. The requests are read at
+/// the wire between the module and the real Worker.
 #[test]
-fn an_oversized_declaration_is_refused_before_any_publish_request() {
+fn a_declaration_larger_than_one_request_publishes_and_restores() {
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
         return;
@@ -1910,10 +1910,10 @@ fn an_oversized_declaration_is_refused_before_any_publish_request() {
         // Enrollment talked to the Worker; only the backup.run below counts.
         proxy.take_requests();
 
-        // Grow the staged declaration past the Worker's request cap. The
-        // padding is one skipped entry, so the generation still has only the
-        // fixture's handful of objects to claim and upload.
-        let refused = rpc_error(
+        // Grow the staged declaration past one request body. The padding is
+        // skipped entries, so the generation still has only the fixture's
+        // handful of objects to claim and upload.
+        let published = rpc(
             &mut consumer,
             route,
             12,
@@ -1927,60 +1927,53 @@ fn an_oversized_declaration_is_refused_before_any_publish_request() {
             }),
         )
         .await;
+        assert!(published.get("error").is_none(), "{published}");
         let requests = proxy.take_requests();
-        let publish_ops: Vec<String> = requests
-            .iter()
-            .filter(|request| request.method == "POST" && request.path.ends_with("/publish"))
-            .map(|request| {
-                request
-                    .json_body
-                    .as_ref()
-                    .and_then(|body| body["op"].as_str())
-                    .unwrap_or("<unparsed>")
-                    .to_string()
-            })
-            .collect();
-        // Object uploads only: the first backup also PUTs the recovery
-        // wrapper while bootstrapping the account, which is not publication.
-        let object_puts = forwarded_put_ids(&requests);
+        let bodies = |op: &str| -> Vec<usize> {
+            requests
+                .iter()
+                .filter(|request| request.method == "POST" && request.path.ends_with("/publish"))
+                .filter_map(|request| request.json_body.as_ref())
+                .filter(|body| body["op"] == op)
+                .map(|body| {
+                    assert!(body.get("declaration").is_none(), "{op} carries no declaration");
+                    serde_json::to_vec(body).unwrap().len()
+                })
+                .collect()
+        };
+        let begins = bodies("head_cas_begin");
+        assert_eq!(begins.len(), 1, "one HeadCasBegin");
+        assert!(begins[0] < 4 * 1024, "HeadCasBegin is {} bytes", begins[0]);
+        let pages = bodies("head_cas_page");
+        let paged: usize = pages.iter().sum();
         assert!(
-            publish_ops.is_empty() && object_puts.is_empty(),
-            "no Reserve, claim, object PUT or HeadCasBegin may reach the Worker for a declaration over the cap; saw publish ops {publish_ops:?} and object PUTs {object_puts:?}, refusal {refused}"
+            paged > 16 * 1024 * 1024 + 64,
+            "the declaration must exceed one request body; its pages total {paged} bytes"
         );
-        assert_eq!(refused["code"], "publish_declaration_too_large", "{refused}");
-        let message = refused["message"].as_str().expect("refusal message");
         assert!(
-            message.contains("16777280-byte"),
-            "the refusal names the Worker's cap: {refused}"
+            pages.iter().all(|&page| page < 16 * 1024 * 1024),
+            "every page fits one request: {pages:?}"
         );
+        assert_eq!(bodies("head_cas_commit").len(), 1, "one HeadCasCommit");
 
-        let store = rusqlite::Connection::open(
-            daemon.temp_dir.join("data/cortexkit/engram/store.db"),
-        )
-        .unwrap();
-        let reservations: i64 = store
-            .query_row("SELECT COUNT(*) FROM publication_reservations", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        drop(store);
-        assert_eq!(reservations, 0, "no quota reservation may be recorded");
-
-        // The refusal is recorded like any other publish failure, so the
-        // operator sees it on backup.status rather than only in the log.
-        let status = rpc(
+        let restored = daemon.temp_dir.join("oversized-declaration-restored");
+        rpc(
             &mut consumer,
             route,
             13,
-            "backup.status",
-            serde_json::json!({}),
+            "restore.run",
+            serde_json::json!({
+                "generation": 1,
+                "targetRoot": restored,
+                "workerUrl": proxy_url,
+                "accountJwt": account_jwt,
+            }),
         )
         .await;
         assert_eq!(
-            status["result"]["captureAttempt"]["code"], "publish_declaration_too_large",
-            "{status}"
+            std::fs::read(restored.join("configs_tree/notes.txt")).unwrap(),
+            b"oversized declaration fixture\n"
         );
-        assert_eq!(status["result"]["publishing"]["state"], json!("idle"), "{status}");
         drop(daemon);
     });
 }

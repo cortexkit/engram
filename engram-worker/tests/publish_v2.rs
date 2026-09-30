@@ -3019,3 +3019,892 @@ fn reservation_expiry_staged_unused_allotment_is_refunded() {
     run_publication_tasks_to_quiescence(&mut rows, 11);
     assert_eq!(rows.registers().unwrap().used_bytes, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Paged declarations (DECLARATION_PAGING.md): refusals, aborts, replays and
+// resumption, each run against MemRows and SqlRows.
+// ---------------------------------------------------------------------------
+
+const PAGING_NOW: u64 = 1_000;
+const PAGING_EXPIRY: u64 = 1_000_000;
+const PAGING_DEVICE: [u8; 16] = [0xA0; 16];
+const PAGING_MANIFEST: [u8; 16] = [0xA1; 16];
+const PAGING_HEAD: [u8; 32] = [0xA2; 32];
+const PAGING_WIRE_LEN: u64 = 10;
+
+fn paging_sql(name: &str) -> SqlRows<TestSqlBackend> {
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(name.into())));
+    SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters))
+}
+
+fn paging_entry(index: u8) -> [u8; 16] {
+    let mut id = [0xE0; 16];
+    id[15] = index;
+    id
+}
+
+fn paging_object(index: u16) -> [u8; 16] {
+    let mut id = [0x0B; 16];
+    id[14..].copy_from_slice(&index.to_be_bytes());
+    id
+}
+
+fn paging_claim(index: u16) -> PublishClaim {
+    PublishClaim {
+        object_id: paging_object(index),
+        object_type: ObjectType::Slab as u8,
+        wire_len: PAGING_WIRE_LEN,
+        wire_b3: [index as u8; 32],
+    }
+}
+
+/// A canonical declaration of `objects` closure objects and the given
+/// entries: `(index, disposition, objects the entry supports)`. Each entry's
+/// `object_count` is its edge count.
+fn paging_declaration(
+    objects: u16,
+    entries: &[(u8, PublicationDisposition, Vec<u16>)],
+) -> PublicationDeclaration {
+    let mut declaration = PublicationDeclaration {
+        entries: entries
+            .iter()
+            .map(|(index, disposition, members)| PublicationEntry {
+                entry_pseudonym: paging_entry(*index),
+                disposition: disposition.clone(),
+                object_count: members.len() as u64,
+            })
+            .collect(),
+        closure: (0..objects).map(paging_claim).collect(),
+        support: entries
+            .iter()
+            .flat_map(|(index, _, members)| {
+                members.iter().map(|member| PublicationSupport {
+                    entry_pseudonym: paging_entry(*index),
+                    object_id: paging_object(*member),
+                })
+            })
+            .collect(),
+    };
+    declaration.normalize();
+    declaration
+}
+
+/// One captured entry supporting every object: 1 + 2 * `objects` records.
+fn paging_single_entry(objects: u16) -> PublicationDeclaration {
+    paging_declaration(
+        objects,
+        &[(1, PublicationDisposition::Captured, (0..objects).collect())],
+    )
+}
+
+/// Reserve, claim the manifest and `claims`, and begin a publication of
+/// `declaration`, which is what the Begin's counts and commitment describe.
+fn paging_begin<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    claims: &[PublishClaim],
+    declaration: &PublicationDeclaration,
+) {
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        quota_bytes: 1 << 40,
+        ..Registers::default()
+    })])
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::Reserve {
+            pub_id,
+            bytes: PAGING_WIRE_LEN * (claims.len() as u64 + 1),
+            expires_at: PAGING_EXPIRY,
+        },
+        PAGING_NOW,
+    )
+    .unwrap();
+    let mut all = vec![PublishClaim {
+        object_id: PAGING_MANIFEST,
+        object_type: ObjectType::Manifest as u8,
+        wire_len: PAGING_WIRE_LEN,
+        wire_b3: [0xA3; 32],
+    }];
+    all.extend_from_slice(claims);
+    for (batch_seq, batch) in all.chunks(PUBLISH_BATCH_CAP).enumerate() {
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                batch_seq: batch_seq as u64,
+                claims: batch.to_vec(),
+            },
+            PAGING_NOW,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        process_publish(rows, paging_begin_request(pub_id, declaration), PAGING_NOW),
+        Ok(PublishReply::HeadCasBegun)
+    );
+}
+
+fn paging_begin_request(pub_id: PubId, declaration: &PublicationDeclaration) -> PublishRequest {
+    PublishRequest::head_cas_begin(
+        declaration,
+        pub_id,
+        PAGING_DEVICE,
+        1,
+        PAGING_MANIFEST,
+        None,
+        PAGING_HEAD,
+    )
+    .unwrap()
+}
+
+fn paging_page<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    cursor: u64,
+    records: Vec<PublicationRecord>,
+) -> R<PublishReply> {
+    process_publish(
+        rows,
+        PublishRequest::HeadCasPage {
+            pub_id,
+            cursor,
+            records,
+        },
+        PAGING_NOW,
+    )
+}
+
+/// Send every page of `declaration` from `from`, requiring each to land.
+fn paging_send_from<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    declaration: &PublicationDeclaration,
+    from: u64,
+) {
+    let mut cursor = from;
+    while cursor < declaration.len() as u64 {
+        let records = declaration.page(cursor).unwrap();
+        let next = cursor + records.len() as u64;
+        assert_eq!(
+            paging_page(rows, pub_id, cursor, records),
+            Ok(PublishReply::HeadCasPageReady { next_cursor: next }),
+            "page at {cursor}"
+        );
+        cursor = next;
+    }
+}
+
+fn paging_commit<S: AccountRows>(rows: &mut S, pub_id: PubId) -> R<PublishReply> {
+    process_publish(
+        rows,
+        PublishRequest::HeadCasCommit {
+            pub_id,
+            device: PAGING_DEVICE,
+            rank: 1,
+            manifest_id: PAGING_MANIFEST,
+            head_hash: PAGING_HEAD,
+        },
+        PAGING_NOW,
+    )
+}
+
+/// Run the publish machinery the way the account alarm does
+/// (`EngramAccountDo::publish_page`): staged rollback first, then a due
+/// HeadCas task, then materialisation, one page per round until idle.
+fn paging_run_alarm<S: AccountRows>(rows: &mut S, now: u64) {
+    for _ in 0..64 {
+        if let Some(task) = rows.task(TaskKind::ExpirySweep).unwrap() {
+            let cursor = task.cursor.unwrap();
+            let (publication, phase) = cursor.split_once('|').unwrap();
+            let pub_id = decode_object_cursor(publication).unwrap();
+            expire_staged_publication_page(rows, pub_id, Some(phase.to_owned()), now).unwrap();
+            continue;
+        }
+        if let Some(task) = rows.task(TaskKind::HeadCas).unwrap() {
+            if task.deadline <= now {
+                let cursor = task.cursor.unwrap();
+                let (publication, _) = cursor.split_once('|').unwrap();
+                let pub_id = decode_object_cursor(publication).unwrap();
+                expire_staged_publication_page(rows, pub_id, None, now).unwrap();
+                continue;
+            }
+        }
+        if let Some(task) = rows.task(TaskKind::PublicationMaterialize).unwrap() {
+            let cursor = task.cursor.unwrap();
+            let (publication, after) = cursor.split_once(':').unwrap_or((&cursor, ""));
+            let pub_id = decode_object_cursor(publication).unwrap();
+            materialize_publication_page(
+                rows,
+                pub_id,
+                (!after.is_empty()).then(|| after.to_owned()),
+                now,
+            )
+            .unwrap();
+            continue;
+        }
+        return;
+    }
+    panic!("the publish alarm did not go idle");
+}
+
+/// `refusal` must be `expected`, and must have aborted the publication: the
+/// abort batch marked the reservation Expired and made the HeadCas task due
+/// at once, and the next alarm unwinds the staged generation and refunds the
+/// whole reservation.
+fn assert_aborted<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    refusal: R<PublishReply>,
+    expected: RowsError,
+) {
+    assert_eq!(refusal, Err(expected));
+    assert_eq!(
+        rows.reservation(&pub_id).unwrap().unwrap().state,
+        ReservationState::Expired,
+        "an abort marks the reservation Expired long before it expires"
+    );
+    let task = rows.task(TaskKind::HeadCas).unwrap().unwrap();
+    assert_eq!(
+        task.deadline, PAGING_NOW,
+        "an abort makes its rollback due now"
+    );
+    assert!(rows.generation(&PAGING_DEVICE, 1).unwrap().is_some());
+
+    paging_run_alarm(rows, PAGING_NOW + 1);
+    assert!(rows.generation(&PAGING_DEVICE, 1).unwrap().is_none());
+    assert!(rows.staged_settlement(&pub_id).unwrap().is_none());
+    assert!(rows.task(TaskKind::HeadCas).unwrap().is_none());
+    assert!(rows.publication_page_digest(&pub_id, 0).unwrap().is_none());
+    assert!(rows
+        .generation_entries(&PAGING_DEVICE, 1, None)
+        .unwrap()
+        .rows
+        .is_empty());
+    assert_eq!(
+        rows.registers().unwrap().used_bytes,
+        0,
+        "the rollback refunds the whole reservation"
+    );
+}
+
+/// `refusal` must be `expected` and must leave the publication as it was:
+/// reservation still open, rollback still scheduled at expiry.
+fn assert_not_aborted<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    refusal: R<PublishReply>,
+    expected: RowsError,
+) {
+    assert_eq!(refusal, Err(expected));
+    assert_eq!(
+        rows.task(TaskKind::HeadCas).unwrap().unwrap().deadline,
+        PAGING_EXPIRY
+    );
+    rows.set_request_time(PAGING_NOW);
+    assert_eq!(
+        rows.reservation(&pub_id).unwrap().unwrap().state,
+        ReservationState::Open
+    );
+}
+
+/// Run `exercise` against a fresh MemRows and a fresh SqlRows.
+macro_rules! on_both_stores {
+    ($name:literal, $exercise:ident) => {
+        $exercise(&mut MemRows::new());
+        $exercise(&mut paging_sql($name));
+    };
+}
+
+#[test]
+fn a_record_out_of_order_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x01; 16];
+        let declaration = paging_declaration(
+            3,
+            &[
+                (1, PublicationDisposition::Captured, vec![0, 1, 2]),
+                (2, PublicationDisposition::Captured, vec![0]),
+            ],
+        );
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let mut records = declaration.page(0).unwrap();
+        records.swap(0, 1);
+        let refusal = paging_page(rows, pub_id, 0, records);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_record_out_of_order".into()),
+        );
+    }
+    on_both_stores!("paging-order", exercise);
+}
+
+#[test]
+fn a_duplicate_object_across_a_page_boundary_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x02; 16];
+        let honest = paging_single_entry(300);
+        // Record 256, the first of page 1, repeats record 255, the last of
+        // page 0. Nothing but the order key carried across pages sees it.
+        let mut declaration = honest.clone();
+        declaration.closure[255] = declaration.closure[254].clone();
+        paging_begin(rows, pub_id, &honest.closure, &declaration);
+        assert_eq!(
+            paging_page(rows, pub_id, 0, declaration.page(0).unwrap()),
+            Ok(PublishReply::HeadCasPageReady { next_cursor: 256 })
+        );
+        let refusal = paging_page(rows, pub_id, 256, declaration.page(256).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_record_out_of_order".into()),
+        );
+    }
+    on_both_stores!("paging-duplicate-across", exercise);
+}
+
+#[test]
+fn a_duplicate_object_within_a_page_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x03; 16];
+        let honest = paging_single_entry(3);
+        let mut declaration = honest.clone();
+        declaration.closure[2] = declaration.closure[1].clone();
+        paging_begin(rows, pub_id, &honest.closure, &declaration);
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_record_out_of_order".into()),
+        );
+    }
+    on_both_stores!("paging-duplicate-within", exercise);
+}
+
+#[test]
+fn an_edge_to_an_undeclared_object_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x04; 16];
+        let mut declaration = paging_single_entry(3);
+        // Still in order (it sorts last), but no closure record declares it.
+        declaration.support[2].object_id = paging_object(999);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_support_object_missing".into()),
+        );
+    }
+    on_both_stores!("paging-undeclared-object", exercise);
+}
+
+#[test]
+fn an_edge_from_an_undeclared_entry_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x05; 16];
+        let mut declaration = paging_single_entry(3);
+        declaration.support[2].entry_pseudonym = paging_entry(9);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_support_entry_missing".into()),
+        );
+    }
+    on_both_stores!("paging-undeclared-entry", exercise);
+}
+
+#[test]
+fn an_edge_from_an_entry_that_was_not_captured_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x06; 16];
+        let declaration = paging_declaration(
+            2,
+            &[
+                (1, PublicationDisposition::Captured, vec![0, 1]),
+                (
+                    2,
+                    PublicationDisposition::Skipped("offline".into()),
+                    vec![1],
+                ),
+            ],
+        );
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_support_not_captured".into()),
+        );
+    }
+    on_both_stores!("paging-not-captured", exercise);
+}
+
+/// Two edges to one object in one page while another object has none: the
+/// edge count equals the object count and every entry's count matches, so
+/// only counting each object once catches it.
+#[test]
+fn two_edges_to_one_object_do_not_stand_in_for_an_unsupported_one() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x07; 16];
+        let declaration = paging_declaration(
+            2,
+            &[
+                (1, PublicationDisposition::Captured, vec![0]),
+                (2, PublicationDisposition::Captured, vec![0]),
+            ],
+        );
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        let refusal = paging_commit(rows, pub_id);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_object_without_support".into()),
+        );
+    }
+    on_both_stores!("paging-double-edge", exercise);
+}
+
+/// An object with no edge, with a second edge to another object on a later
+/// page making up the edge count.
+#[test]
+fn an_object_without_support_aborts_at_commit() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x08; 16];
+        let declaration = paging_declaration(
+            300,
+            &[
+                (1, PublicationDisposition::Captured, (0..299).collect()),
+                (2, PublicationDisposition::Captured, vec![0]),
+            ],
+        );
+        assert_eq!(declaration.len(), 602);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        let refusal = paging_commit(rows, pub_id);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_object_without_support".into()),
+        );
+    }
+    on_both_stores!("paging-unsupported", exercise);
+}
+
+#[test]
+fn an_entry_whose_edges_disagree_with_its_count_aborts_at_commit() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x09; 16];
+        let mut declaration = paging_declaration(
+            2,
+            &[
+                (1, PublicationDisposition::Captured, vec![0]),
+                (2, PublicationDisposition::Captured, vec![1]),
+            ],
+        );
+        declaration.entries[0].object_count = 2;
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        let refusal = paging_commit(rows, pub_id);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_entry_count_mismatch".into()),
+        );
+    }
+    on_both_stores!("paging-entry-count", exercise);
+}
+
+#[test]
+fn the_manifest_in_the_closure_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x0A; 16];
+        let honest = paging_single_entry(2);
+        let mut declaration = honest.clone();
+        declaration.closure.push(PublishClaim {
+            object_id: PAGING_MANIFEST,
+            object_type: ObjectType::Manifest as u8,
+            wire_len: PAGING_WIRE_LEN,
+            wire_b3: [0xA3; 32],
+        });
+        declaration.support.push(PublicationSupport {
+            entry_pseudonym: paging_entry(1),
+            object_id: PAGING_MANIFEST,
+        });
+        declaration.entries[0].object_count = 3;
+        declaration.normalize();
+        paging_begin(rows, pub_id, &honest.closure, &declaration);
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_manifest_in_closure".into()),
+        );
+    }
+    on_both_stores!("paging-manifest", exercise);
+}
+
+/// One record changed after Begin, in a field no page check reads (a
+/// skipped entry's reason): only the commitment can catch it.
+#[test]
+fn one_altered_record_fails_the_commitment_and_aborts() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x0B; 16];
+        let declaration = paging_declaration(
+            2,
+            &[
+                (1, PublicationDisposition::Captured, vec![0, 1]),
+                (2, PublicationDisposition::Skipped("offline".into()), vec![]),
+            ],
+        );
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let mut altered = declaration.clone();
+        altered.entries[1].disposition = PublicationDisposition::Skipped("offlinf".into());
+        paging_send_from(rows, pub_id, &altered, 0);
+        let refusal = paging_commit(rows, pub_id);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_commitment_mismatch".into()),
+        );
+    }
+    on_both_stores!("paging-commitment", exercise);
+}
+
+#[test]
+fn a_page_that_is_not_the_fixed_slice_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x0C; 16];
+        let declaration = paging_single_entry(300);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let mut records = declaration.page(0).unwrap();
+        records.pop();
+        let refusal = paging_page(rows, pub_id, 0, records);
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::InvalidInput("publication_page_framing".into()),
+        );
+    }
+    on_both_stores!("paging-framing", exercise);
+}
+
+#[test]
+fn a_closure_member_that_does_not_match_its_claim_aborts_the_publication() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x0D; 16];
+        let honest = paging_single_entry(3);
+        let mut declaration = honest.clone();
+        declaration.closure[1].wire_len += 1;
+        paging_begin(rows, pub_id, &honest.closure, &declaration);
+        let refusal = paging_page(rows, pub_id, 0, declaration.page(0).unwrap());
+        assert_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::Conflict("upload_unverified".into()),
+        );
+    }
+    on_both_stores!("paging-object-check", exercise);
+}
+
+#[test]
+fn a_replayed_page_with_different_content_is_refused_without_aborting() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x10; 16];
+        let declaration = paging_single_entry(300);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        let mut different = declaration.page(0).unwrap();
+        different.truncate(255);
+        let refusal = paging_page(rows, pub_id, 0, different);
+        assert_not_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::Conflict("publication_page_mismatch".into()),
+        );
+        let mut different = declaration.page(256).unwrap();
+        if let PublicationRecord::Object(claim) = &mut different[0] {
+            claim.wire_b3[0] ^= 1;
+        } else {
+            panic!("record 256 is a closure object");
+        }
+        let refusal = paging_page(rows, pub_id, 256, different);
+        assert_not_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::Conflict("publication_page_mismatch".into()),
+        );
+        assert_eq!(
+            paging_commit(rows, pub_id),
+            Ok(PublishReply::HeadCasCommitted)
+        );
+    }
+    on_both_stores!("paging-replay-mismatch", exercise);
+}
+
+#[test]
+fn a_page_at_the_wrong_cursor_is_refused_and_the_publication_resumes() {
+    fn resume(rows: &mut impl AccountRows) {
+        let pub_id = [0x12; 16];
+        let declaration = paging_single_entry(300);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        assert_eq!(
+            paging_page(rows, pub_id, 0, declaration.page(0).unwrap()),
+            Ok(PublishReply::HeadCasPageReady { next_cursor: 256 })
+        );
+        let refusal = paging_page(rows, pub_id, 512, declaration.page(512).unwrap());
+        assert_not_aborted(
+            rows,
+            pub_id,
+            refusal,
+            RowsError::Conflict("publication_cursor_mismatch".into()),
+        );
+        paging_send_from(rows, pub_id, &declaration, 256);
+        assert_eq!(
+            paging_commit(rows, pub_id),
+            Ok(PublishReply::HeadCasCommitted)
+        );
+    }
+    on_both_stores!("paging-cursor-resume", resume);
+}
+
+#[test]
+fn a_page_after_reservation_expiry_is_refused_without_aborting() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x13; 16];
+        let declaration = paging_single_entry(3);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let refusal = process_publish(
+            rows,
+            PublishRequest::HeadCasPage {
+                pub_id,
+                cursor: 0,
+                records: declaration.page(0).unwrap(),
+            },
+            PAGING_EXPIRY,
+        );
+        assert_eq!(
+            refusal,
+            Err(RowsError::Conflict("reservation_expired".into()))
+        );
+        // Nothing was written: the rollback stays scheduled at expiry and no
+        // page was installed.
+        assert_eq!(
+            rows.task(TaskKind::HeadCas).unwrap().unwrap().deadline,
+            PAGING_EXPIRY
+        );
+        assert_eq!(rows.staged_settlement(&pub_id).unwrap().unwrap().cursor, 0);
+        assert!(rows.publication_page_digest(&pub_id, 0).unwrap().is_none());
+    }
+    on_both_stores!("paging-expired", exercise);
+}
+
+/// A lost reply to the final page: the retry is answered as a replay, for
+/// a one-page declaration and for a multi-page one whose last page is
+/// partial, so neither ends at a page boundary.
+#[test]
+fn a_retried_final_page_is_answered_as_a_replay() {
+    fn one_page(rows: &mut impl AccountRows) {
+        let pub_id = [0x14; 16];
+        let declaration = paging_single_entry(3);
+        let total = declaration.len() as u64;
+        assert_eq!(total, 7);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        assert_eq!(
+            paging_page(rows, pub_id, 0, declaration.page(0).unwrap()),
+            Ok(PublishReply::HeadCasPageReady { next_cursor: total })
+        );
+        assert_eq!(
+            paging_commit(rows, pub_id),
+            Ok(PublishReply::HeadCasCommitted)
+        );
+    }
+    fn multi_page(rows: &mut impl AccountRows) {
+        let pub_id = [0x15; 16];
+        let declaration = paging_single_entry(300);
+        let total = declaration.len() as u64;
+        assert_eq!(total, 601);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        for cursor in [512, 0, 256, 512] {
+            let records = declaration.page(cursor).unwrap();
+            let next = cursor + records.len() as u64;
+            assert_eq!(
+                paging_page(rows, pub_id, cursor, records),
+                Ok(PublishReply::HeadCasPageReady { next_cursor: next })
+            );
+        }
+        assert_eq!(
+            paging_commit(rows, pub_id),
+            Ok(PublishReply::HeadCasCommitted)
+        );
+    }
+    on_both_stores!("paging-final-replay", one_page);
+    on_both_stores!("paging-final-replay-multi", multi_page);
+}
+
+/// Every staged counter survives every page. `SetStagedSettlement` rewrites
+/// the whole row on each page, so a column missing from its statement would
+/// be reset to its default each time and the commit would fail.
+#[test]
+fn a_multi_page_publication_keeps_every_staged_counter_across_pages() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x16; 16];
+        let declaration = paging_declaration(
+            300,
+            &[
+                (1, PublicationDisposition::Captured, (0..300).collect()),
+                (2, PublicationDisposition::Captured, (0..10).collect()),
+            ],
+        );
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        let begun = rows.staged_settlement(&pub_id).unwrap().unwrap();
+        let mut cursor = 0u64;
+        let mut previous_running = begun.running_hash;
+        while cursor < declaration.len() as u64 {
+            let records = declaration.page(cursor).unwrap();
+            cursor += records.len() as u64;
+            paging_page(rows, pub_id, cursor - records.len() as u64, records).unwrap();
+            let staged = rows.staged_settlement(&pub_id).unwrap().unwrap();
+            assert_eq!(staged.cursor, cursor);
+            assert_eq!(staged.counts, declaration.counts());
+            assert_eq!(staged.commitment, begun.commitment);
+            assert_ne!(staged.running_hash, previous_running);
+            assert!(!staged.last_key.is_empty());
+            previous_running = staged.running_hash;
+        }
+        let staged = rows.staged_settlement(&pub_id).unwrap().unwrap();
+        assert_eq!(staged.objects_supported, 300);
+        assert_eq!(staged.running_hash, staged.commitment);
+        assert_eq!(
+            paging_commit(rows, pub_id),
+            Ok(PublishReply::HeadCasCommitted)
+        );
+        for index in [0u16, 9, 10, 299] {
+            let expected = if index < 10 { 2 } else { 1 };
+            assert_eq!(
+                rows.support(
+                    &PAGING_DEVICE,
+                    1,
+                    &IdSet::new(vec![paging_object(index)]).unwrap()
+                )
+                .unwrap()[0]
+                    .active_entries,
+                expected
+            );
+        }
+    }
+    on_both_stores!("paging-counters", exercise);
+}
+
+/// A client that crashed between pages restarts from Begin: the Begin and
+/// every installed page are answered as replays, the rest install, and the
+/// publication commits. A Begin that differs from the installed one in its
+/// commitment is a different publication and stays refused.
+#[test]
+fn a_restarted_client_replays_begin_and_pages_and_commits() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x17; 16];
+        let declaration = paging_single_entry(300);
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        for cursor in [0, 256] {
+            paging_page(rows, pub_id, cursor, declaration.page(cursor).unwrap()).unwrap();
+        }
+        // Restart.
+        assert_eq!(
+            process_publish(rows, paging_begin_request(pub_id, &declaration), PAGING_NOW),
+            Ok(PublishReply::HeadCasBegun)
+        );
+        let mut other = declaration.clone();
+        other.entries[0].disposition = PublicationDisposition::Excluded("changed".into());
+        assert_eq!(
+            process_publish(rows, paging_begin_request(pub_id, &other), PAGING_NOW),
+            Err(RowsError::Conflict("publication_declaration_exists".into()))
+        );
+        paging_send_from(rows, pub_id, &declaration, 0);
+        assert_eq!(
+            paging_commit(rows, pub_id),
+            Ok(PublishReply::HeadCasCommitted)
+        );
+        assert!(rows.publication_page_digest(&pub_id, 0).unwrap().is_none());
+    }
+    on_both_stores!("paging-restart", exercise);
+}
+
+/// A staged rollback releases what the staged pages installed. For a reused
+/// object nothing else references, that means stamping `unreferenced_since`
+/// again (the page cleared it), exactly as demotion stamps an object whose
+/// refcount reaches zero; otherwise the delete-claim walk, which only visits
+/// stamped objects, never reclaims it. An object another generation still
+/// references stays unstamped.
+#[test]
+fn a_rolled_back_publication_restamps_reused_objects_left_unreferenced() {
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0x18; 16];
+        let declaration = paging_single_entry(2);
+        for (index, refcount, unreferenced_since) in [(0u16, 0u64, Some(5)), (1, 1, None)] {
+            let claim = paging_claim(index);
+            rows.apply(&[Effect::InsertObject(ObjectRow {
+                object_id: claim.object_id,
+                object_type: claim.object_type,
+                state: ObjectState::Live,
+                wire_len: claim.wire_len,
+                wire_b3: claim.wire_b3,
+                upload_seq: 1,
+                refcount,
+                unreferenced_since,
+                session_provenance: None,
+                claim_expiry: None,
+            })])
+            .unwrap();
+        }
+        paging_begin(rows, pub_id, &declaration.closure, &declaration);
+        paging_send_from(rows, pub_id, &declaration, 0);
+        let reused = rows.object(&paging_object(0)).unwrap().unwrap();
+        assert_eq!((reused.refcount, reused.unreferenced_since), (1, None));
+
+        // Abort (an altered record would do as well) and roll back.
+        rows.apply(&[
+            Effect::UpdateReservation {
+                pub_id,
+                state: ReservationState::Expired,
+                unspent: 0,
+            },
+            Effect::SetTask(TaskRow {
+                kind: TaskKind::HeadCas,
+                cursor: Some(format!("{}|3", object_cursor(&pub_id))),
+                deadline: PAGING_NOW,
+            }),
+        ])
+        .unwrap();
+        paging_run_alarm(rows, PAGING_NOW + 7);
+        let released = rows.object(&paging_object(0)).unwrap().unwrap();
+        assert_eq!(
+            (released.refcount, released.unreferenced_since),
+            (0, Some(PAGING_NOW + 7))
+        );
+        let shared = rows.object(&paging_object(1)).unwrap().unwrap();
+        assert_eq!((shared.refcount, shared.unreferenced_since), (1, None));
+    }
+    on_both_stores!("paging-restamp", exercise);
+}

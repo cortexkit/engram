@@ -144,8 +144,8 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["auth"],
     ),
     (
-        "production_sized_declaration_is_stored_and_validates_head_pages",
-        production_sized_declaration_is_stored_and_validates_head_pages,
+        "production_sized_declaration_pages_and_an_abort_persists_and_rolls_back",
+        production_sized_declaration_pages_and_an_abort_persists_and_rolls_back,
         &["publish"],
     ),
     (
@@ -3540,15 +3540,19 @@ fn assert_reply(
 }
 
 /// A declaration in the shape of a production generation (~30k closure
-/// members, one support edge each) is far larger than the Durable Object's
-/// 2 MB per-value SQL cap, which is the `SQLITE_TOOBIG` production hit on
-/// HeadCasBegin. Begin must store it, and later page and commit requests must
-/// read it back and validate against it.
+/// members, one support edge each, and long skipped-entry reasons) travels
+/// in pages checked one by one against the counts and commitment Begin
+/// carried; nothing stores it whole.
 ///
-/// Long skipped-entry reasons push the entry records past the first 512 KiB
-/// stored slice, so the accepted entry pages are checked against bytes that
-/// only a correct reassembly of more than one slice can produce.
-fn production_sized_declaration_is_stored_and_validates_head_pages(
+/// Each entry page lands once, and a retry of it that differs from what
+/// landed is refused as a mismatch without harming the publication. Then a
+/// page that is not the fixed slice at its cursor is refused structurally,
+/// which aborts the publication: the abort must be committed although the
+/// request was refused (the next page is refused for the expired
+/// reservation, not re-checked), and the account alarm must then roll the
+/// staged generation back and refund the reservation with no client
+/// involved.
+fn production_sized_declaration_pages_and_an_abort_persists_and_rolls_back(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     const MEMBERS: u32 = 30_000;
@@ -3568,6 +3572,12 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
         Some((&receipt, &claims)),
     )?;
     assert_status(stored.status, 200, "production-sized manifest PUT")?;
+    let charged = account.client.state(account.id)?.json()?["used_bytes"].as_u64();
+    if charged.unwrap_or(0) == 0 {
+        return Err(format!(
+            "the reservation must charge quota, used_bytes={charged:?}"
+        ));
+    }
 
     let id_with = |tag: u8, index: u32| {
         let mut id = [tag; 16];
@@ -3585,7 +3595,7 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
         object_count: u64::from(MEMBERS / CAPTURED_ENTRIES)
             + u64::from(index < MEMBERS % CAPTURED_ENTRIES),
     });
-    let declaration = PublicationDeclaration {
+    let mut declaration = PublicationDeclaration {
         entries: skipped.chain(captured).collect(),
         closure: (0..MEMBERS)
             .map(|index| PublishClaim {
@@ -3602,15 +3612,8 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
             })
             .collect(),
     };
+    declaration.normalize();
     declaration.validate().map_err(str::to_owned)?;
-    let serialized = serde_json::to_vec(&declaration)
-        .map_err(|error| error.to_string())?
-        .len();
-    if serialized <= 2 * 1024 * 1024 {
-        return Err(format!(
-            "fixture must exceed the 2 MB SQL value cap, serialized {serialized} bytes"
-        ));
-    }
 
     let head_hash = [0x7e; 32];
     let begun = account.publish(
@@ -3623,17 +3626,13 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
             None,
             head_hash,
         )
-        .unwrap(),
+        .map_err(str::to_owned)?,
     )?;
     assert_reply(&begun, 200, "", "production-sized head CAS begin")?;
 
-    // Every entry page is compared with the stored declaration's records at
-    // that cursor: a copy whose last record is altered is refused as a
-    // mismatch, and only the genuine page is accepted and advances staging.
-    // Object pages are not driven because the route first requires every
-    // named object to be uploaded, which this fixture deliberately skips.
+    // Entry pages only: object pages would need every named object uploaded.
     let mut cursor = 0u64;
-    while cursor < declaration.entries.len() as u64 {
+    while cursor + 256 <= declaration.entries.len() as u64 {
         let genuine = declaration.page(cursor).map_err(str::to_owned)?;
         let page_len = genuine.len() as u64;
         let mut altered = genuine.clone();
@@ -3643,17 +3642,6 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
             }
             other => return Err(format!("expected an entry record, got {other:?}")),
         }
-        let refused = account.publish(&PublishRequest::HeadCasPage {
-            pub_id,
-            cursor,
-            records: altered,
-        })?;
-        assert_reply(
-            &refused,
-            409,
-            "publication_page_mismatch",
-            &format!("altered entry page at cursor {cursor}"),
-        )?;
         let paged = account.publish(&PublishRequest::HeadCasPage {
             pub_id,
             cursor,
@@ -3665,10 +3653,21 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
             "",
             &format!("genuine entry page at cursor {cursor}"),
         )?;
+        let refused = account.publish(&PublishRequest::HeadCasPage {
+            pub_id,
+            cursor,
+            records: altered,
+        })?;
+        assert_reply(
+            &refused,
+            409,
+            "publication_page_mismatch",
+            &format!("altered retry of the entry page at cursor {cursor}"),
+        )?;
         cursor += page_len;
     }
 
-    // Commit reads the stored declaration's length and sees staging stopped short.
+    // Commit sees staging stopped short, and leaves the publication resumable.
     let commit = account.publish(&PublishRequest::HeadCasCommit {
         pub_id,
         device: account.pseudonym,
@@ -3681,7 +3680,41 @@ fn production_sized_declaration_is_stored_and_validates_head_pages(
         409,
         "publication_incomplete",
         "commit of a partially staged declaration",
-    )
+    )?;
+
+    // A page one record short of its fixed slice is structural: refused, and
+    // the publication aborted in the same committed transaction.
+    let mut short = declaration.page(cursor).map_err(str::to_owned)?;
+    short.pop();
+    let refused = account.publish(&PublishRequest::HeadCasPage {
+        pub_id,
+        cursor,
+        records: short,
+    })?;
+    assert_reply(
+        &refused,
+        400,
+        "publication_page_framing",
+        "a page that is not the fixed slice",
+    )?;
+    let after_abort = account.publish(&PublishRequest::HeadCasPage {
+        pub_id,
+        cursor,
+        records: declaration.page(cursor).map_err(str::to_owned)?,
+    })?;
+    assert_reply(
+        &after_abort,
+        409,
+        "reservation_expired",
+        "the genuine page after the abort (the abort must have been committed)",
+    )?;
+    for _ in 0..200 {
+        if account.client.state(account.id)?.json()?["used_bytes"].as_u64() == Some(0) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("the aborted publication was not rolled back and refunded by the alarm".into())
 }
 
 fn assert_status(actual: u16, expected: u16, label: &str) -> Result<(), String> {

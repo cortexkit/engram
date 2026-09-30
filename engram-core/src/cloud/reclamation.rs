@@ -107,15 +107,17 @@ pub fn demote_entry<S: AccountRows>(
     // more would be quarantined with only its first page demoted, leaving the
     // rest of its objects counted as supported forever, so refuse it instead;
     // the paged demotion path handles such entries.
+    // A store may report a next cursor after a page that is exactly full, so
+    // count what the later pages actually hold before refusing.
     let support = rows.entry_support(&device, rank, &entry, None)?;
-    if support.next.is_some() {
-        let mut actual = support.rows.len();
-        let mut after = support.next.clone();
-        while let Some(cursor) = after {
-            let page = rows.entry_support(&device, rank, &entry, Some(cursor))?;
-            actual += page.rows.len();
-            after = page.next;
-        }
+    let mut actual = support.rows.len();
+    let mut after = support.next.clone();
+    while let Some(cursor) = after {
+        let page = rows.entry_support(&device, rank, &entry, Some(cursor))?;
+        actual += page.rows.len();
+        after = page.next;
+    }
+    if actual > support.rows.len() {
         return Err(RowsError::CapacityExceeded {
             cap: crate::cloud::rows::PAGE_CAP,
             actual,
