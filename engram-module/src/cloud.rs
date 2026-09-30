@@ -575,6 +575,11 @@ pub struct PublishArgs<'a> {
     pub pub_id: [u8; 16],
     pub rank: u64,
     pub declaration: client_ops::PublicationDeclaration,
+    /// Closure objects capture resolved to already published objects through
+    /// the dedup map (the staging journal's pin set). They are not staged
+    /// locally and cost the reservation nothing. Every other claim, the
+    /// manifest included, is sealed in the staging directory and uploaded.
+    pub reused_object_ids: Vec<[u8; 16]>,
     pub store: &'a engram_store::EngramStore,
     pub staging_dir: std::path::PathBuf,
     pub expected_head: Option<WireRefOwned>,
@@ -1658,7 +1663,20 @@ fn publish_refusal_token(detail: &str, token: &str) -> bool {
         .any(|part| part == token)
 }
 
-fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
+/// The Worker's ClaimBatch refusal when the claims it classifies as Upload
+/// need more bytes than the publication's reservation has left.
+const UPLOADS_EXCEED_RESERVED_BYTES: &str = "publication uploads exceed reserved bytes";
+
+/// Refusal code for a closure object the module planned to reuse (capture
+/// resolved it to an already published object) that the Worker nevertheless
+/// classified as Upload: the object is no longer in the cloud. The module
+/// reserved nothing for it and holds no staged bytes to PUT, so the generation
+/// is re-planned the way a reused object pending deletion in the cloud is
+/// (the Worker's `delete_pending_reuse` refusal): the id leaves the dedup map
+/// and a recapture seals the same bytes under a fresh id.
+pub const REUSED_OBJECT_NEEDS_UPLOAD: &str = "reused_object_needs_upload";
+
+pub(crate) fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
     let (kind, code) = if publish_refusal_token(&detail, "reservation_expired")
         || publish_refusal_token(&detail, "claim_receipt_expired")
         || (status == 400 && detail == "invalid input: reservation expiry must be in the future")
@@ -1673,6 +1691,15 @@ fn classify_publish_refusal(status: u16, detail: String) -> PublishRefusal {
         (PublishRefusalKind::StaleObjectId, "retired_id")
     } else if publish_refusal_token(&detail, "upload_not_yet_live") {
         (PublishRefusalKind::UploadNotYetLive, "upload_not_yet_live")
+    } else if detail.contains(UPLOADS_EXCEED_RESERVED_BYTES) {
+        // The reservation covers exactly the objects this publication planned
+        // to upload, so the Worker charging more means it classified a planned
+        // reuse as Upload. The refusal does not name the object; the ClaimBatch
+        // caller fills in the batch's planned reuses as the candidates.
+        (
+            PublishRefusalKind::StaleObjectId,
+            REUSED_OBJECT_NEEDS_UPLOAD,
+        )
     } else {
         (PublishRefusalKind::Terminal, "unclassified_publish_refusal")
     };
@@ -2251,6 +2278,58 @@ fn unuploaded_claim_batches(total_batches: u64, uploaded: &std::collections::BTr
     total_batches.saturating_sub(uploaded.range(..total_batches).count() as u64)
 }
 
+/// The claims a publication PUTs, and the byte total its reservation needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicationUploadPlan {
+    object_ids: std::collections::BTreeSet<[u8; 16]>,
+    bytes: u64,
+}
+
+/// Split `claims` into the objects this publication uploads and the ones it
+/// reuses.
+///
+/// The Worker debits a reservation's bytes from the account's used bytes for
+/// the reservation's whole lifetime, but spends it only on claims it classifies
+/// as Upload; a reused object is already counted in used bytes. Reserving the
+/// whole closure therefore counted every reused object twice and made a
+/// mostly-reused generation need nearly twice its real space. The upload loop
+/// PUTs only claims in `object_ids`, so the reserved total and the bytes sent
+/// come from this one list and cannot disagree.
+fn publication_upload_plan(
+    claims: &[client_ops::PublishClaim],
+    reused_object_ids: &[[u8; 16]],
+) -> Result<PublicationUploadPlan, CloudError> {
+    let reused = reused_object_ids
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut plan = PublicationUploadPlan {
+        object_ids: std::collections::BTreeSet::new(),
+        bytes: 0,
+    };
+    for claim in claims {
+        if reused.contains(&claim.object_id) || !plan.object_ids.insert(claim.object_id) {
+            continue;
+        }
+        plan.bytes = plan
+            .bytes
+            .checked_add(claim.wire_len)
+            .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))?;
+    }
+    Ok(plan)
+}
+
+/// The refusal for a closure object the Worker classified as Upload although
+/// this publication planned to reuse it (see `REUSED_OBJECT_NEEDS_UPLOAD`).
+fn reused_object_needs_upload(object_ids: Vec<[u8; 16]>, detail: String) -> CloudError {
+    CloudError::PublishRefusal(PublishRefusal {
+        kind: PublishRefusalKind::StaleObjectId,
+        status: 409,
+        code: REUSED_OBJECT_NEEDS_UPLOAD.into(),
+        detail,
+        candidate_object_ids: object_ids,
+    })
+}
+
 /// Replay a stored reservation only if its remaining time covers the work the
 /// publication still has left (`publication_replay_required_ms`). Equality
 /// replays: the estimate already carries the fixed floor, so a reservation
@@ -2675,10 +2754,8 @@ impl CloudTarget {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| CloudError::Http(error.to_string()))?
             .as_millis() as u64;
-        let reservation_bytes = claims.iter().try_fold(0u64, |sum, claim| {
-            sum.checked_add(claim.wire_len)
-                .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))
-        })?;
+        let upload_plan = publication_upload_plan(&claims, &p.reused_object_ids)?;
+        let upload_bytes = upload_plan.bytes;
         let total_batches = claims.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
         let head_pages = p.declaration.len().div_ceil(PUBLICATION_PAGE_CAP) as u64;
         let estimate_ms = publication_replay_required_ms(total_batches, head_pages);
@@ -2691,7 +2768,7 @@ impl CloudTarget {
             p.store
                 .put_publication_reservation(&engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
-                    bytes: reservation_bytes,
+                    bytes: upload_bytes,
                     expires_at: now_ms.saturating_sub(1),
                 })
                 .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -2728,7 +2805,7 @@ impl CloudTarget {
             None => {
                 let reservation = engram_store::PublicationReservationRow {
                     pub_id: p.pub_id,
-                    bytes: reservation_bytes,
+                    bytes: upload_bytes,
                     expires_at: now_ms.saturating_add(if p.test_expire_after_reserve {
                         100
                     } else {
@@ -2741,10 +2818,16 @@ impl CloudTarget {
                 reservation
             }
         };
-        if reservation.bytes != reservation_bytes {
-            return Err(CloudError::Http(
-                "durable reservation does not match publication declaration".into(),
-            ));
+        // A reservation stored by an older binary holds the whole closure's
+        // bytes, which is at least the upload total. It still covers every
+        // upload, and the Worker answers a Reserve replay only when bytes and
+        // expiry match what it recorded, so it is resent unchanged. Only a
+        // reservation too small for the uploads is refused.
+        if reservation.bytes < upload_bytes {
+            return Err(CloudError::Http(format!(
+                "durable reservation of {} bytes is smaller than the publication's {upload_bytes} upload bytes",
+                reservation.bytes
+            )));
         }
         let reservation_token = match post_publish(PublishRequest::Reserve {
             pub_id: p.pub_id,
@@ -2767,8 +2850,9 @@ impl CloudTarget {
             ));
         }
         eprintln!(
-            "engram: publication reservation {} batches={total_batches} pages={head_pages} estimate_ms={estimate_ms} lifetime_ms={lifetime_ms} remaining_ms={}",
+            "engram: publication reservation {} bytes={} upload_bytes={upload_bytes} batches={total_batches} pages={head_pages} estimate_ms={estimate_ms} lifetime_ms={lifetime_ms} remaining_ms={}",
             hex(&p.pub_id),
+            reservation.bytes,
             reservation.expires_at.saturating_sub(now_ms)
         );
         // The reservation is live on both sides (durable row + answered
@@ -2829,9 +2913,26 @@ impl CloudTarget {
                     claims: batch_claims.clone(),
                 })
                 .map_err(|error| {
-                    error.with_publish_candidates(
-                        batch_claims.iter().map(|claim| claim.object_id).collect(),
-                    )
+                    let CloudError::PublishRefusal(mut refusal) = error else {
+                        return error;
+                    };
+                    let candidates = if refusal.code == REUSED_OBJECT_NEEDS_UPLOAD {
+                        // The refusal does not name the object, so re-plan
+                        // every planned reuse in the batch. A batch with no
+                        // planned reuse cannot be explained this way.
+                        let reused = batch_claims
+                            .iter()
+                            .map(|claim| claim.object_id)
+                            .filter(|object_id| !upload_plan.object_ids.contains(object_id))
+                            .collect::<Vec<_>>();
+                        if reused.is_empty() {
+                            refusal.kind = PublishRefusalKind::Terminal;
+                        }
+                        reused
+                    } else {
+                        batch_claims.iter().map(|claim| claim.object_id).collect()
+                    };
+                    CloudError::PublishRefusal(refusal).with_publish_candidates(candidates)
                 })?;
                 let row = engram_store::PublicationClaimBatchRow {
                     pub_id: p.pub_id,
@@ -2896,6 +2997,17 @@ impl CloudTarget {
                 if !classification.upload {
                     counts.reused_objects = counts.reused_objects.saturating_add(1);
                     continue;
+                }
+                if !upload_plan.object_ids.contains(&claim.object_id) {
+                    // The reservation still had room, so the claim was
+                    // accepted, but there are no staged bytes to PUT.
+                    return Err(reused_object_needs_upload(
+                        vec![claim.object_id],
+                        format!(
+                            "the Worker classified {} as Upload, but this publication planned to reuse it",
+                            hex(&claim.object_id)
+                        ),
+                    ));
                 }
                 if batch_already_uploaded {
                     counts.resumed_objects = counts.resumed_objects.saturating_add(1);
@@ -3082,6 +3194,9 @@ impl CloudTarget {
                     );
                 }
                 let mut response = publish_success_response(p.rank, counts);
+                // What this publication held against the account's quota:
+                // the upload total, or a larger figure an older binary stored.
+                response["reservedBytes"] = serde_json::json!(reservation.bytes);
                 if let Some(timing) = commit_timing {
                     response["commitPhase"] = timing.to_json();
                 }
@@ -4118,6 +4233,7 @@ mod tests {
                 pub_id,
                 rank: 1,
                 declaration,
+                reused_object_ids: Vec::new(),
                 store: &store,
                 staging_dir,
                 expected_head: None,
@@ -4135,6 +4251,478 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
         (result, seen)
+    }
+
+    /// A scripted stand-in for the Worker's publish protocol that follows its
+    /// quota and classification rules (engram-worker rows_sql.rs,
+    /// `process_publish`): Reserve debits its bytes from the quota and replays
+    /// only with identical bytes and expiry; ClaimBatch classifies a claim that
+    /// matches a Live object as Reuse and anything else as Upload, spends the
+    /// reservation only on Upload claims it has not seen before, and refuses a
+    /// batch that needs more than is left. Every object PUT is recorded, so a
+    /// test can compare what was reserved with what was actually sent.
+    #[derive(Default)]
+    struct FakeWorker {
+        quota_bytes: u64,
+        used_bytes: u64,
+        live: std::collections::BTreeMap<[u8; 16], Vec<u8>>,
+        /// The open reservation: bytes, expiry, unspent allotment.
+        reservation: Option<(u64, u64, u64)>,
+        claimed: std::collections::BTreeSet<[u8; 16]>,
+        reserve_requests: Vec<u64>,
+        put_bytes: u64,
+        put_objects: std::collections::BTreeSet<[u8; 16]>,
+        stored: std::collections::BTreeMap<[u8; 16], Vec<u8>>,
+        committed: Option<([u8; 16], [u8; 32])>,
+    }
+
+    type SharedFakeWorker = std::sync::Arc<std::sync::Mutex<FakeWorker>>;
+
+    fn fake_worker_reply(
+        worker: &mut FakeWorker,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (u16, Vec<u8>) {
+        use client_ops::{ClaimClassification, PublishEnvelope, PublishRequest, PublishRouteReply};
+        let json = |reply: &PublishRouteReply| (200, serde_json::to_vec(reply).unwrap());
+        if method == "GET" && path.ends_with("/state") {
+            let head = worker.committed.map(|(manifest_id, head_hash)| {
+                serde_json::json!({
+                    "manifest_id": hex(&manifest_id),
+                    "head_hash": hex(&head_hash),
+                })
+            });
+            let state = serde_json::json!({ "calling_device_head": head });
+            return (200, serde_json::to_vec(&state).unwrap());
+        }
+        if let Some(object) = path.strip_prefix("/o/") {
+            let object_id = hex_to_array(object).unwrap();
+            if method == "PUT" {
+                worker.put_bytes += body.len() as u64;
+                worker.put_objects.insert(object_id);
+                worker.stored.insert(object_id, body);
+                return (200, b"stored".to_vec());
+            }
+            return match worker.stored.get(&object_id) {
+                Some(wire) => (200, wire.clone()),
+                None => (404, b"not found".to_vec()),
+            };
+        }
+        assert!(
+            method == "POST" && path.ends_with("/publish"),
+            "unexpected {method} {path}"
+        );
+        let envelope: PublishEnvelope = serde_json::from_slice(&body).unwrap();
+        match envelope.request {
+            PublishRequest::Reserve {
+                pub_id,
+                bytes,
+                expires_at,
+            } => {
+                worker.reserve_requests.push(bytes);
+                match worker.reservation {
+                    Some((held, held_expiry, _)) if held == bytes && held_expiry == expires_at => {}
+                    Some(_) => return (409, b"pub_id_bound_differently".to_vec()),
+                    None if worker.used_bytes + bytes > worker.quota_bytes => {
+                        return (409, b"quota_exceeded".to_vec())
+                    }
+                    None => {
+                        worker.used_bytes += bytes;
+                        worker.reservation = Some((bytes, expires_at, bytes));
+                    }
+                }
+                json(&PublishRouteReply::Reserved {
+                    reservation_token: replay_token(pub_id, expires_at),
+                })
+            }
+            PublishRequest::ClaimBatch {
+                pub_id,
+                batch_seq,
+                claims,
+            } => {
+                let (bytes, expires_at, unspent) =
+                    worker.reservation.expect("claim before reserve");
+                let mut cost = 0u64;
+                let mut classifications = Vec::new();
+                for claim in &claims {
+                    let live = worker.live.get(&claim.object_id).is_some_and(|wire| {
+                        wire.len() as u64 == claim.wire_len
+                            && *blake3::hash(wire).as_bytes() == claim.wire_b3
+                    });
+                    if !live && !worker.claimed.contains(&claim.object_id) {
+                        cost += claim.wire_len;
+                    }
+                    classifications.push(ClaimClassification {
+                        object_id: claim.object_id,
+                        upload: !live,
+                    });
+                }
+                if cost > unspent {
+                    return (409, UPLOADS_EXCEED_RESERVED_BYTES.as_bytes().to_vec());
+                }
+                worker.reservation = Some((bytes, expires_at, unspent - cost));
+                worker.claimed.extend(
+                    classifications
+                        .iter()
+                        .filter(|classification| classification.upload)
+                        .map(|classification| classification.object_id),
+                );
+                json(&PublishRouteReply::Claimed {
+                    classifications,
+                    claim_receipt: client_ops::ClaimReceipt {
+                        domain: client_ops::ReceiptDomain::Publish,
+                        account_id: REPLAY_ACCOUNT,
+                        account_generation: 1,
+                        reservation_token_digest: replay_token(pub_id, expires_at).digest(),
+                        batch_seq,
+                        claims_b3: client_ops::publish_claims_digest(&claims),
+                        expires_at,
+                        mac: [7; 32],
+                    },
+                })
+            }
+            PublishRequest::HeadCasBegin { .. } => json(&PublishRouteReply::HeadCasBegun),
+            PublishRequest::HeadCasPage {
+                cursor, records, ..
+            } => json(&PublishRouteReply::HeadCasPageReady {
+                next_cursor: cursor + records.len() as u64,
+            }),
+            PublishRequest::HeadCasCommit {
+                manifest_id,
+                head_hash,
+                ..
+            } => {
+                worker.committed = Some((manifest_id, head_hash));
+                json(&PublishRouteReply::HeadCasCommitted)
+            }
+            other => panic!("unexpected publish request: {other:?}"),
+        }
+    }
+
+    fn fake_worker_server(
+        worker: SharedFakeWorker,
+    ) -> (CloudTarget, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while std::time::Instant::now() < deadline
+                && !thread_stop.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (method, path, body) = read_http_request_parts(&mut stream);
+                let (status, reply) =
+                    fake_worker_reply(&mut worker.lock().unwrap(), &method, &path, body);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+                .unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+        });
+        (
+            CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None),
+            stop,
+        )
+    }
+
+    /// A reservation already stored locally, and held by the Worker, before
+    /// the publish under test starts.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StoredReservation {
+        None,
+        /// What a binary that reserved the whole closure stored.
+        WholeClosure,
+        /// One byte short of what the publication uploads.
+        BelowUploads,
+    }
+
+    struct FakePublication {
+        /// Objects this generation sealed and staged locally.
+        new_objects: usize,
+        /// Objects capture resolved to earlier publications through the dedup
+        /// map. Each is Live in the fake Worker except the first `gone`.
+        reused_objects: usize,
+        gone: usize,
+        stored: StoredReservation,
+    }
+
+    struct FakeOutcome {
+        result: PublishResult,
+        worker: FakeWorker,
+        /// Bytes of the staged objects plus the manifest.
+        upload_bytes: u64,
+        /// Bytes of every closure object plus the manifest.
+        closure_bytes: u64,
+        new_ids: std::collections::BTreeSet<[u8; 16]>,
+        reused_ids: Vec<[u8; 16]>,
+        manifest_id: [u8; 16],
+    }
+
+    /// Publish a one-batch generation with new and reused objects against
+    /// `FakeWorker` with an ample quota.
+    fn publish_against_fake_worker(fixture: FakePublication) -> FakeOutcome {
+        static FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "engram-fake-worker-publish-{}-{}",
+            std::process::id(),
+            FIXTURE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging_dir = dir.join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let store = engram_store::EngramStore::open(&cortexkit_store_types::StorageDescriptor {
+            module_id: "engram-fake-worker-publish-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: cortexkit_store_types::StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+
+        let claim_for = |object_id: [u8; 16], wire: &[u8]| client_ops::PublishClaim {
+            object_id,
+            object_type: engram_core::envelope::ObjectType::Chunk as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(wire).as_bytes(),
+        };
+        let mut worker = FakeWorker {
+            quota_bytes: 1 << 30,
+            ..Default::default()
+        };
+        let mut closure = Vec::new();
+        let mut new_ids = std::collections::BTreeSet::new();
+        let mut upload_bytes = 0u64;
+        for index in 0..fixture.new_objects {
+            let object_id = (0x100 + index as u128).to_be_bytes();
+            let wire = vec![0x4E; 100 + index];
+            std::fs::write(staging_dir.join(hex(&object_id)), &wire).unwrap();
+            closure.push(claim_for(object_id, &wire));
+            new_ids.insert(object_id);
+            upload_bytes += wire.len() as u64;
+        }
+        let mut reused_ids = Vec::new();
+        for index in 0..fixture.reused_objects {
+            let object_id = (0x200 + index as u128).to_be_bytes();
+            // Reused objects are larger than the new ones, as in a mostly
+            // unchanged generation, and are never staged locally.
+            let wire = vec![0x52; 1000 + index];
+            closure.push(claim_for(object_id, &wire));
+            reused_ids.push(object_id);
+            if index >= fixture.gone {
+                worker.used_bytes += wire.len() as u64;
+                worker.live.insert(object_id, wire);
+            }
+        }
+        let manifest_id = [0xAA; 16];
+        let manifest_wire = b"fake worker manifest".to_vec();
+        std::fs::write(staging_dir.join(hex(&manifest_id)), &manifest_wire).unwrap();
+        upload_bytes += manifest_wire.len() as u64;
+        let closure_bytes =
+            closure.iter().map(|claim| claim.wire_len).sum::<u64>() + manifest_wire.len() as u64;
+        let declaration = client_ops::PublicationDeclaration {
+            entries: vec![client_ops::PublicationEntry {
+                entry_pseudonym: [0xEE; 16],
+                disposition: client_ops::PublicationDisposition::Captured,
+                object_count: closure.len() as u64,
+            }],
+            support: closure
+                .iter()
+                .map(|claim| client_ops::PublicationSupport {
+                    entry_pseudonym: [0xEE; 16],
+                    object_id: claim.object_id,
+                })
+                .collect(),
+            closure,
+        };
+        declaration.validate().unwrap();
+
+        let pub_id = [0x5F; 16];
+        let stored_bytes = match fixture.stored {
+            StoredReservation::None => None,
+            StoredReservation::WholeClosure => Some(closure_bytes),
+            StoredReservation::BelowUploads => Some(upload_bytes - 1),
+        };
+        if let Some(bytes) = stored_bytes {
+            let expires_at = now_ms() + 4 * 60 * 60 * 1000;
+            store
+                .put_publication_reservation(&engram_store::PublicationReservationRow {
+                    pub_id,
+                    bytes,
+                    expires_at,
+                })
+                .unwrap();
+            worker.used_bytes += bytes;
+            worker.reservation = Some((bytes, expires_at, bytes));
+        }
+
+        let worker = std::sync::Arc::new(std::sync::Mutex::new(worker));
+        let (target, stop) = fake_worker_server(worker.clone());
+        let result = publish_blocking(
+            &target,
+            PublishArgs {
+                account_id: REPLAY_ACCOUNT,
+                journal_cursor: (0, [0; 16]),
+                commit_hash: [0xC0; 32],
+                control_head: [0xC1; 32],
+                device_seed: [0xD0; 32],
+                device_pseudonym: [0xE0; 16],
+                pub_id,
+                rank: 1,
+                declaration,
+                reused_object_ids: reused_ids.clone(),
+                store: &store,
+                staging_dir,
+                expected_head: None,
+                new_head: WireRefOwned {
+                    object_id: manifest_id,
+                },
+                test_expire_after_reserve: false,
+                test_lapse_stored_reservation: false,
+                test_stop_after_first_upload: false,
+                progress: None,
+            },
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        let worker = std::mem::take(&mut *worker.lock().unwrap());
+        FakeOutcome {
+            result,
+            worker,
+            upload_bytes,
+            closure_bytes,
+            new_ids,
+            reused_ids,
+            manifest_id,
+        }
+    }
+
+    #[test]
+    fn publish_reserves_exactly_the_bytes_it_puts() {
+        let outcome = publish_against_fake_worker(FakePublication {
+            new_objects: 3,
+            reused_objects: 5,
+            gone: 0,
+            stored: StoredReservation::None,
+        });
+        let (response, _) = outcome
+            .result
+            .expect("a generation with live reuses publishes");
+        assert!(outcome.upload_bytes < outcome.closure_bytes);
+        let mut uploaded = outcome.new_ids.clone();
+        uploaded.insert(outcome.manifest_id);
+        assert_eq!(
+            outcome.worker.put_objects, uploaded,
+            "only staged objects are PUT"
+        );
+        // The reservation is the sum of the bytes that crossed the wire.
+        assert_eq!(
+            outcome.worker.reserve_requests,
+            vec![outcome.worker.put_bytes]
+        );
+        assert_eq!(outcome.worker.put_bytes, outcome.upload_bytes);
+        assert_eq!(response["reservedBytes"], outcome.upload_bytes);
+        assert_eq!(response["transferredBytes"], outcome.upload_bytes);
+        assert_eq!(response["reusedObjects"], 5);
+    }
+
+    #[test]
+    fn a_planned_reuse_the_worker_charges_for_is_replanned() {
+        let outcome = publish_against_fake_worker(FakePublication {
+            new_objects: 1,
+            reused_objects: 3,
+            gone: 1,
+            stored: StoredReservation::None,
+        });
+        let Err(CloudError::PublishRefusal(refusal)) = outcome.result else {
+            panic!(
+                "the claim needs bytes the reservation lacks: {:?}",
+                outcome.result
+            );
+        };
+        assert_eq!(refusal.kind, PublishRefusalKind::StaleObjectId);
+        assert_eq!(refusal.code, REUSED_OBJECT_NEEDS_UPLOAD);
+        assert!(
+            refusal.detail.contains(UPLOADS_EXCEED_RESERVED_BYTES),
+            "{}",
+            refusal.detail
+        );
+        // The Worker does not say which object it charged for, so every
+        // planned reuse in the batch is re-planned; staged objects are not.
+        assert_eq!(refusal.candidate_object_ids, outcome.reused_ids);
+        assert_eq!(outcome.worker.put_bytes, 0);
+    }
+
+    #[test]
+    fn a_planned_reuse_classified_upload_within_the_allotment_is_replanned() {
+        // A whole-closure reservation leaves room for the missing object, so
+        // the Worker accepts the claim and classifies it Upload.
+        let outcome = publish_against_fake_worker(FakePublication {
+            new_objects: 1,
+            reused_objects: 3,
+            gone: 1,
+            stored: StoredReservation::WholeClosure,
+        });
+        let Err(CloudError::PublishRefusal(refusal)) = outcome.result else {
+            panic!(
+                "a reuse classified Upload has no staged bytes: {:?}",
+                outcome.result
+            );
+        };
+        assert_eq!(refusal.kind, PublishRefusalKind::StaleObjectId);
+        assert_eq!(refusal.code, REUSED_OBJECT_NEEDS_UPLOAD);
+        assert_eq!(refusal.candidate_object_ids, vec![outcome.reused_ids[0]]);
+        assert!(!outcome.worker.put_objects.contains(&outcome.reused_ids[0]));
+    }
+
+    #[test]
+    fn an_older_whole_closure_reservation_replays_unchanged() {
+        let outcome = publish_against_fake_worker(FakePublication {
+            new_objects: 2,
+            reused_objects: 4,
+            gone: 0,
+            stored: StoredReservation::WholeClosure,
+        });
+        let (response, _) = outcome
+            .result
+            .expect("a stored reservation larger than the uploads replays");
+        // The Worker replays a Reserve only with the bytes it recorded.
+        assert_eq!(outcome.worker.reserve_requests, vec![outcome.closure_bytes]);
+        assert_eq!(outcome.worker.put_bytes, outcome.upload_bytes);
+        assert_eq!(response["reservedBytes"], outcome.closure_bytes);
+    }
+
+    #[test]
+    fn a_stored_reservation_smaller_than_the_uploads_is_refused() {
+        let outcome = publish_against_fake_worker(FakePublication {
+            new_objects: 2,
+            reused_objects: 4,
+            gone: 0,
+            stored: StoredReservation::BelowUploads,
+        });
+        let Err(CloudError::Http(detail)) = outcome.result else {
+            panic!(
+                "a reservation that cannot cover the uploads must be refused: {:?}",
+                outcome.result
+            );
+        };
+        assert!(
+            detail.contains("smaller than the publication's"),
+            "{detail}"
+        );
+        assert!(outcome.worker.reserve_requests.is_empty());
     }
 
     /// The fixture's commit allowance: nothing to upload, three head pages.
