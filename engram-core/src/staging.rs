@@ -1332,6 +1332,8 @@ impl Staging<'_> {
                 None => to_pack.push(member),
             }
         }
+        #[cfg(test)]
+        between_filetree_passes::run();
 
         // Sealing pass, first part: the files that are not pack members by
         // their stat. A large one is chunked now, so its exact chunk count is
@@ -2151,6 +2153,178 @@ fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
     walked.regular.sort();
     walked.non_regular.sort();
     Ok(walked)
+}
+
+/// Lets a test change the tree between the hash pass and the sealing pass,
+/// which is the window a live writer can use.
+#[cfg(test)]
+mod between_filetree_passes {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub fn set(hook: impl FnMut() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub fn run() {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod two_pass_tests {
+    use super::*;
+
+    fn tempdir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("engram-two-pass-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Capture a tree of `files` with `between` run on the tree directory
+    /// after the hash pass and before the sealing pass.
+    fn capture(
+        label: &str,
+        files: &[(&str, Vec<u8>)],
+        mut between: impl FnMut(&Path) + 'static,
+    ) -> (Journal, Staging<'static>, PathBuf) {
+        static BMK: [u8; 32] = [0x31; 32];
+        let root = tempdir(label);
+        let tree = root.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        for (name, content) in files {
+            fs::write(tree.join(name), content).unwrap();
+        }
+        let staging = Staging {
+            bmk: &BMK,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: root.join("stage"),
+        };
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+        let hook_tree = tree.clone();
+        between_filetree_passes::set(move || between(&hook_tree));
+        let journal =
+            staging.capture_filetrees_uncommitted(&plan, CaptureRoots::data(&root), &mut ids, None);
+        between_filetree_passes::clear();
+        (journal.unwrap(), staging, tree)
+    }
+
+    fn item<'j>(journal: &'j Journal, path: &str) -> Option<&'j StagedItem> {
+        journal.entries["m/tree"]
+            .iter()
+            .find(|item| item.path == path)
+    }
+
+    #[test]
+    fn a_file_appended_between_the_passes_is_captured_with_its_sealing_read() {
+        let (journal, staging, tree) = capture(
+            "appended",
+            &[("log", vec![b'a'; 10_000]), ("other", vec![b'o'; 3_000])],
+            |tree| {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(tree.join("log"))
+                    .unwrap();
+                file.write_all(&[b'b'; 5_000]).unwrap();
+            },
+        );
+        let log = item(&journal, "log").unwrap();
+        let expected = fs::read(tree.join("log")).unwrap();
+        assert_eq!(expected.len(), 15_000);
+        assert_eq!(
+            log.raw_len, 15_000,
+            "the length comes from the sealing read"
+        );
+        assert_eq!(log.digest, *blake3::hash(&expected).as_bytes());
+        assert!(log.chunks[0].slice.is_some(), "still a pack member");
+        assert_eq!(
+            staging.read_item(log).unwrap(),
+            expected,
+            "restores byte-exact"
+        );
+    }
+
+    #[test]
+    fn a_file_grown_past_the_member_limit_between_the_passes_is_chunked() {
+        let (journal, staging, tree) = capture(
+            "grown",
+            &[("grows", vec![b'g'; 4_000]), ("other", vec![b'o'; 3_000])],
+            |tree| {
+                let grown: Vec<u8> = (0..2 * crate::filetree_pack::PACK_MEMBER_MAX)
+                    .map(|index| (index % 251) as u8)
+                    .collect();
+                fs::write(tree.join("grows"), grown).unwrap();
+            },
+        );
+        let grows = item(&journal, "grows").unwrap();
+        assert!(
+            grows
+                .chunks
+                .iter()
+                .all(|reference| reference.slice.is_none()
+                    && reference.object_type == ObjectType::Chunk),
+            "a file past PACK_MEMBER_MAX is never packed"
+        );
+        assert_eq!(journal.filetree["m/tree"].large_files, 1);
+        assert_eq!(
+            staging.read_item(grows).unwrap(),
+            fs::read(tree.join("grows")).unwrap()
+        );
+        // The pack holds only the file that stayed small.
+        let other = item(&journal, "other").unwrap();
+        assert_eq!(other.chunks[0].raw_len, 3_000);
+    }
+
+    #[test]
+    fn a_file_deleted_between_the_passes_is_left_out_without_failing() {
+        let (journal, staging, _tree) = capture(
+            "deleted",
+            &[("gone", vec![b'x'; 4_000]), ("kept", vec![b'k'; 3_000])],
+            |tree| fs::remove_file(tree.join("gone")).unwrap(),
+        );
+        assert!(item(&journal, "gone").is_none());
+        let kept = item(&journal, "kept").unwrap();
+        assert_eq!(staging.read_item(kept).unwrap(), vec![b'k'; 3_000]);
+        assert_eq!(journal.entries["m/tree"].len(), 1);
+    }
+
+    #[test]
+    fn a_file_emptied_between_the_passes_is_an_empty_item() {
+        let (journal, _staging, _tree) =
+            capture("emptied", &[("emptied", vec![b'e'; 4_000])], |tree| {
+                fs::write(tree.join("emptied"), b"").unwrap()
+            });
+        let emptied = item(&journal, "emptied").unwrap();
+        assert_eq!(emptied.raw_len, 0);
+        assert!(emptied.chunks.is_empty());
+    }
 }
 
 /// A small file bound for a new pack.

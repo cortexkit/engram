@@ -471,6 +471,86 @@ mod tests {
         }
     }
 
+    /// A pack member of a filetree item: one slice of a Slab.
+    fn member(pack: u8, offset: u64, staged_locally: bool, key_epoch: u32) -> ChunkRef {
+        ChunkRef {
+            object_type: ObjectType::Slab,
+            object_id: [pack; 16],
+            digest: [pack; 32],
+            raw_len: 1_000,
+            encoding_id: 1,
+            key_epoch,
+            slice: Some(crate::staging::StagedSlice { offset, len: 10 }),
+            wire_len: Some(900),
+            wire_b3: Some([pack; 32]),
+            staged_locally,
+        }
+    }
+
+    #[test]
+    fn a_pack_member_publishes_as_a_slice_with_its_epoch_and_no_substitution() {
+        let mut journal = journal();
+        let items = journal.entries.get_mut("configs/tree").unwrap();
+        items.push(StagedItem {
+            closure_only: Vec::new(),
+            path: "fresh".into(),
+            raw_len: 10,
+            digest: [5; 32],
+            is_db: false,
+            chunks: vec![member(7, 0, true, 0)],
+        });
+        items.push(StagedItem {
+            closure_only: Vec::new(),
+            path: "reused".into(),
+            raw_len: 10,
+            digest: [6; 32],
+            is_db: false,
+            chunks: vec![member(8, 40, false, 2)],
+        });
+        // A whole row sharing the fresh pack's digest must not replace it:
+        // only Chunk-typed whole references are substituted.
+        let mut dedup = DedupMap::default();
+        dedup.insert(
+            [7; 32],
+            crate::dedup::MapRow {
+                object_id: [0xEE; 16],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 1_000,
+                slice: None,
+                wire_len: Some(1),
+                wire_b3: Some([1; 32]),
+            },
+        );
+        let split = journal_to_entries(&journal, &dedup, 5, 1);
+        let data = |path: &str| {
+            split.entries[0]
+                .items
+                .iter()
+                .find(|item| item.path == path)
+                .unwrap()
+                .data
+                .clone()
+        };
+        let fresh = data("fresh");
+        let [DataRef::Slice { slab, offset, len }] = fresh.as_slice() else {
+            panic!("a pack member must publish as a slice");
+        };
+        assert_eq!((slab.object_id, *offset, *len), ([7; 16], 0, 10));
+        assert_eq!(
+            slab.key_epoch, 5,
+            "sealed by this capture: the capture's epoch"
+        );
+        let reused = data("reused");
+        let [DataRef::Slice { slab, offset, .. }] = reused.as_slice() else {
+            panic!("a reused member must publish as a slice");
+        };
+        assert_eq!((slab.object_id, *offset), ([8; 16], 40));
+        assert_eq!(slab.key_epoch, 2, "reused: the pack's recorded epoch");
+        assert!(split.pin_ids.contains(&[8; 16]));
+        assert!(split.upload_ids.contains(&[7; 16]));
+    }
+
     #[test]
     fn legacy_page_db_publication_requires_recapture() {
         let mut journal = journal();

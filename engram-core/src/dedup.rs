@@ -725,6 +725,157 @@ impl DedupMap {
 }
 
 #[cfg(test)]
+mod member_tests {
+    use super::*;
+    use crate::commit::{Item, ItemKind};
+
+    fn pack(id: u8) -> ObjRef {
+        ObjRef {
+            object_id: [id; 16],
+            digest: [id; 32],
+            encoding_id: 1,
+            key_epoch: 3,
+            raw_len: 1_000,
+            wire_len: 700,
+            wire_b3: [id; 32],
+        }
+    }
+
+    fn slice(id: u8, offset: u64, len: u64) -> DataRef {
+        DataRef::Slice {
+            slab: pack(id),
+            offset,
+            len,
+        }
+    }
+
+    fn item(path: &str, kind: ItemKind, raw_len: u64, data: Vec<DataRef>) -> Item {
+        Item {
+            path: path.into(),
+            kind,
+            mode: 0o644,
+            raw_len,
+            digest: *blake3::hash(path.as_bytes()).as_bytes(),
+            data,
+            symlink_target: String::new(),
+        }
+    }
+
+    fn entry(entry_id: &str, items: Vec<Item>) -> Entry {
+        Entry {
+            entry_id: entry_id.into(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 0,
+            cursor_authority: 0,
+            items,
+        }
+    }
+
+    fn digest(path: &str) -> [u8; 32] {
+        *blake3::hash(path.as_bytes()).as_bytes()
+    }
+
+    #[test]
+    fn a_head_member_becomes_an_entry_scoped_row_with_the_packs_full_reference() {
+        let head = vec![entry(
+            "m/a",
+            vec![item("good", ItemKind::File, 100, vec![slice(1, 200, 100)])],
+        )];
+        let mut map = DedupMap::default();
+        let report = map.warm_filetree_members(&head);
+        assert_eq!(report.inserted, 1);
+        let row = map.member("m/a", &digest("good")).unwrap();
+        assert_eq!((row.pack.clone(), row.offset, row.len), (pack(1), 200, 100));
+        assert!(
+            map.member("m/b", &digest("good")).is_none(),
+            "scoped to its entry"
+        );
+        assert!(map.rows.is_empty(), "never a whole row");
+        // Never persisted: a serialized map carries no member rows.
+        let reloaded: DedupMap =
+            serde_json::from_slice(&serde_json::to_vec(&map).unwrap()).unwrap();
+        assert!(reloaded.members.is_empty());
+    }
+
+    #[test]
+    fn a_member_row_whose_length_differs_from_its_item_is_not_inserted() {
+        let head = vec![entry(
+            "m/a",
+            vec![item("short", ItemKind::File, 60, vec![slice(1, 0, 100)])],
+        )];
+        let mut map = DedupMap::default();
+        let report = map.warm_filetree_members(&head);
+        assert_eq!(report.length_mismatch, 1);
+        assert!(map.member("m/a", &digest("short")).is_none());
+    }
+
+    #[test]
+    fn a_member_row_whose_pack_is_not_this_entrys_pack_in_the_head_is_not_inserted() {
+        let head = vec![
+            entry(
+                "m/a",
+                vec![
+                    // Pack 2 is also named by another entry.
+                    item("shared", ItemKind::File, 100, vec![slice(2, 0, 100)]),
+                    // Pack 3 is a page-db slab of another entry.
+                    item("db-slab", ItemKind::File, 100, vec![slice(3, 0, 100)]),
+                ],
+            ),
+            entry(
+                "m/b",
+                vec![item("other", ItemKind::File, 100, vec![slice(2, 100, 100)])],
+            ),
+            entry(
+                "m/db",
+                vec![item("db", ItemKind::Db, 100, vec![slice(3, 100, 100)])],
+            ),
+        ];
+        let mut map = DedupMap::default();
+        let report = map.warm_filetree_members(&head);
+        assert_eq!(report.not_entry_pack, 3, "{report:?}");
+        assert!(map.members.is_empty());
+    }
+
+    #[test]
+    fn a_member_row_out_of_its_pack_or_not_a_single_slice_is_not_inserted() {
+        let head = vec![entry(
+            "m/a",
+            vec![
+                item("past-end", ItemKind::File, 100, vec![slice(1, 950, 100)]),
+                item(
+                    "two-slices",
+                    ItemKind::File,
+                    200,
+                    vec![slice(1, 0, 100), slice(1, 100, 100)],
+                ),
+            ],
+        )];
+        let mut map = DedupMap::default();
+        let report = map.warm_filetree_members(&head);
+        assert_eq!((report.out_of_bounds, report.not_single_slice), (1, 1));
+        assert!(map.members.is_empty());
+    }
+
+    #[test]
+    fn evicting_an_object_purges_its_member_rows() {
+        let head = vec![entry(
+            "m/a",
+            vec![
+                item("one", ItemKind::File, 100, vec![slice(1, 0, 100)]),
+                item("two", ItemKind::File, 100, vec![slice(4, 0, 100)]),
+            ],
+        )];
+        let mut map = DedupMap::default();
+        map.warm_filetree_members(&head);
+        let removed = map.evict_object_ids(&std::collections::BTreeSet::from([[1u8; 16]]));
+        assert_eq!(removed, 1);
+        assert!(map.member("m/a", &digest("one")).is_none());
+        assert!(map.member("m/a", &digest("two")).is_some());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::commit::{Item, ItemKind};
