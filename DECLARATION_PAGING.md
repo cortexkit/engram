@@ -1,6 +1,6 @@
 # Paged publication declarations
 
-Status: design draft 2, not implemented. Written 2026-09-30. Follows `OBJECT_BUDGET.md`, whose review concluded that the declaration must be paged on the wire, with a commitment, before any larger change. Draft 1 was reviewed by Athena the same day; its findings are folded in and listed at the end.
+Status: design draft 3, not implemented. Written 2026-09-30. Follows `OBJECT_BUDGET.md`, whose review concluded that the declaration must be paged on the wire, with a commitment, before any larger change. Draft 1 was reviewed by Athena the same day; its findings are folded in and listed at the end.
 
 ## Problem
 
@@ -51,21 +51,21 @@ For each record in order:
 
 ### Replay
 
-A page whose `page_index < staged.cursor / 256` is a retry: the Worker recomputes the page digest and compares it with the stored one; equal → answer as before; anything else → `publication_page_mismatch`. Replay of Begin as today.
+A page whose `cursor + len <= staged.cursor` is a retry (today's rule, which handles a partial final page, including every one-page declaration): the Worker recomputes the page digest and compares it with the stored one for that page index; equal → answer as before; anything else → `publication_page_mismatch`, which does **not** abort. A page with `cursor != staged.cursor` that is not a replay is refused `publication_cursor_mismatch` and does not abort either. Both checks run before any structural check. Replay of Begin as today.
 
 ### Commit
 
-Requires `staged.cursor == E+N+S`, `running_hash == commitment`, `objects_supported == N`, and no entry with `edges_seen != object_count` (one keyed query over ≤ 4,096 rows, paged if needed). As a belt-and-braces check, also no support row of (device, rank) with `active_entries = 0` (an indexed existence query). Then the existing commit effects, minus `DeletePublicationDeclaration`, plus deleting the replay rows.
+Requires `staged.cursor == E+N+S`, `running_hash == commitment`, `objects_supported == N`, and no entry with `edges_seen != object_count` (one keyed query over ≤ 4,096 rows, paged if needed). (No scan of support rows: `objects_supported == N` already proves every object has an edge, and `v2_support` has no index on `active_entries`.) Then the existing commit effects, minus `DeletePublicationDeclaration`, plus `ClearPublicationReplay`.
 
 ### Abort on a structural refusal
 
-Today `validate()` refuses before any row exists. Paging moves structural refusals after a Staged generation is installed, which would wedge (device, rank) until reservation expiry (12-48 h). So any structural refusal on a page (order, position, missing endpoint, non-Captured edge, manifest in closure, commitment or counter mismatch at Commit) marks the publication expired in the same response, and the existing expiry rollback (`expire_staged_publication_page`) unwinds it on the next alarm. A mismatching replay does not abort (it may be a stale duplicate).
+Today `validate()` refuses before any row exists. Paging moves structural refusals after a Staged generation is installed, which would wedge (device, rank) until reservation expiry (12-48 h). So a structural refusal (position, order, framing, missing endpoint, non-Captured edge, manifest in closure, a failed per-object check, or a commitment or counter mismatch at Commit) aborts the publication: in one atomic batch it writes `UpdateReservation{state: Expired}` **and** makes the rollback due now, by setting the `HeadCas` task's deadline to `now` (same cursor) or arming `ExpirySweep` with the publication's support cursor. Both writes are required: `expire_staged_publication_page` refuses unless the stored reservation state is Expired, and `rearm_publish_alarm` arms an immediate alarm only for a due task, so either write alone leaves the publication wedged or makes every alarm fail. The batch is applied before the refusal is returned; a test must prove it persists (the refusal reply must not roll it back) and that the next alarm unwinds the generation and refunds the reservation. Replay and cursor mismatches never abort.
 
 ### Cleanup couplings
 
 - `publication_task_key_from_effects` finds the publication key for `ClearTask(PublicationMaterialize)` from `DeletePublicationDeclaration` in materialize's terminal batch, which has no other pub_id carrier. Replace it with a new `ClearPublicationReplay(pub_id)` effect (deletes the replay rows) that carries the key, and emit it on every path that emitted the declaration delete, including an empty final materialise page.
 - Expiry rollback: drop `DeletePublicationDeclaration`, add `ClearPublicationReplay`; the new staged-row fields go with `ClearStagedSettlement`, `edges_seen` goes with `DeleteGenerationEntry`. Remove the `UpdateReservation{Expired}` chunk hook in `apply_publish_effect` and MemRows' declaration handling.
-- Schema: `ALTER TABLE` migrations for the new columns (`CREATE TABLE IF NOT EXISTS` adds none), a new replay table, and dropping `v2_publication_declaration_chunks`.
+- Schema: `ALTER TABLE ... ADD COLUMN` migrations for the new columns, each `NOT NULL` with a constant `DEFAULT`, probed with the existing LIMIT-0 column-probe pattern (`ensure_publication_task_schema`); a new replay table; dropping `v2_publication_declaration_chunks` **and removing its `CREATE` from `ensure_publish_schema`** so it is not recreated. `SetStagedSettlement` is `INSERT OR REPLACE` with an explicit column list re-emitted on every page: every new staged column must be added to that statement, or each page silently resets it and every multi-page publication fails Commit.
 
 Nothing outside the publish path reads the stored declaration (reconstruction, reattest, `/state`, the alarm, sweep, materialise and expiry rollback are row-driven; the rest only delete it), per the review.
 
@@ -80,12 +80,16 @@ Wire change on both sides; pre-release, so a clean cutover with no dual path. De
 ## Proof
 
 - Real-Worker publish and restore of a generation whose declaration exceeds 16 MiB (inflated entries or a lowered test cap).
-- One refusal test per check, each with a mutation removing it: out-of-order record, duplicate object across a page boundary, duplicate object within a page, edge to an undeclared object, edge to a non-Captured entry, **two edges to one object in one page while another object has none** (the counter case), per-entry edge count mismatch, object without support, manifest in closure, commitment mismatch (one altered record), non-canonical page framing, replayed page with different content. Each refusal must also be shown to abort (generation rolled back on the next alarm).
+- Refusal tests, each with a mutation removing its check. **Abort tests** (the generation is rolled back and the reservation refunded on the next alarm): out-of-order record, duplicate object across a page boundary, duplicate object within a page, edge to an undeclared object, edge to a non-Captured entry, two edges to one object in one page while another object has none (the counter case), per-entry edge count mismatch, object without support, manifest in closure, commitment mismatch (one altered record), non-canonical page framing, a failed per-object check. **Non-abort tests** (refused, publication left intact and resumable): replayed page with different content, cursor mismatch, expired reservation.
+- A lost-reply retry of the final page, for a one-page declaration and for a multi-page one whose last page is partial, is answered as a replay.
+- A multi-page publication keeps every staged counter across pages (guards the `SetStagedSettlement` column list).
 - Page 0 crossing all three sections (the one-entry, one-object, one-edge fixture) is accepted.
 - An older journaled plan in split order is normalised and publishes.
 - Commit time measured at ~60k objects before and after.
 - Crash safety: kill between pages and resume; replay of the last page; replay of Begin.
 
-## Draft 1 review findings addressed
+## Draft 1 and draft 2 review findings addressed
 
 The commitment was defined two incompatible ways and the encoding was unspecified (now one chained definition, fixed framing, shared binary encoding). Keyed reads could not see rows from the same page, refusing every one-page declaration, and two edges to one object in a page could double-count `objects_supported` so an unsupported object passed (now a page-local overlay and distinct counting, plus a Commit existence check). `edges_seen` must be a SQL delta. The builder does not emit canonical order (normalise at send time). Structural refusals would wedge a Staged generation (now abort into the expiry rollback). The materialise task key carrier and the schema migrations were missing. The manifest-in-closure check is kept explicitly.
+
+Draft 2's review found two blockers, both fixed in draft 3: the replay rule `page_index < cursor / 256` floored away every partial final page (now today's `cursor + len <= staged.cursor`), and "mark Expired and the next alarm unwinds it" scheduled nothing, because the HeadCas deadline stays at reservation expiry and the rollback refuses unless the state is Expired (now both writes in one batch, with a durability test). Also: the proof section contradicted the no-abort rule for replays (split into abort and non-abort tests), the `SetStagedSettlement` column list would reset new staged columns on every page, the chunk table's `CREATE` must be removed, and the Commit scan of support rows was redundant and unindexed (dropped). Still unverified: a possible pre-existing `unreferenced_since` leak on rollback, which aborts would make more frequent; the implementation should check it.
