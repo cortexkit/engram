@@ -32,6 +32,8 @@ pub mod transfer {
     pub use crate::enrollment::*;
 }
 pub mod envelope;
+#[cfg(feature = "client")]
+pub mod filetree_pack;
 pub mod journal_records;
 pub mod jwt;
 pub mod path_identity;

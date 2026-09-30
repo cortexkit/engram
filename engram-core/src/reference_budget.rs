@@ -488,14 +488,18 @@ pub struct PageDbClosureNeed {
     pub weight: u64,
 }
 
-/// Apportions the generation closure limit across PageDb entries captured one
-/// after another.
+/// Apportions the generation closure limit across the budgeted entries,
+/// captured one after another: filetree entries (their packs,
+/// `FILETREE_PACKING.md`) and then PageDb entries.
 ///
-/// Every other entry (filetrees, whole databases) is captured first, so its
-/// closure is known exactly and is charged up front. PageDb entries are then
-/// captured in turn. At each entry's turn the spare is the limit, minus
-/// everything already captured, minus the minimum of every PageDb entry not
-/// yet captured (this one included). The entry's cap is:
+/// Every unbudgeted entry (whole databases, skipped mechanisms) is captured
+/// first, so its closure is known exactly and is charged up front. A filetree
+/// entry's reserve (`minimum`) is its pack bound `C`; its large-file chunks are
+/// not reserved but come out of the spare, charged exactly when the entry
+/// records what it took. A PageDb entry's reserve is its fully consolidated
+/// closure. At each entry's turn the spare is the limit, minus everything
+/// already captured, minus the minimum of every budgeted entry not yet
+/// captured (this one included). The entry's cap is:
 ///
 /// - `target` = its minimum plus a share of the spare proportional to its
 ///   minimum slab count `C` among the entries still to capture;
@@ -518,9 +522,9 @@ pub struct PageDbClosureBudget {
 }
 
 impl PageDbClosureBudget {
-    /// Charge `fixed` (the exact closure of every non-PageDb entry, by entry)
-    /// and reserve every PageDb entry's minimum. Refused, typed, when even that
-    /// cannot fit: then no selection of any PageDb entry could make the
+    /// Charge `fixed` (the exact closure of every unbudgeted entry, by entry)
+    /// and reserve every budgeted entry's minimum. Refused, typed, when even
+    /// that cannot fit: then no selection of any budgeted entry could make the
     /// generation publishable.
     pub fn new(
         limit: u64,
@@ -533,7 +537,7 @@ impl PageDbClosureBudget {
         }
         generation_closure_within(&floor, limit).map_err(|mut refusal| {
             refusal.detail = format!(
-                "even with every page-db entry fully consolidated: {}",
+                "even with every filetree and page-db entry fully consolidated: {}",
                 refusal.detail
             );
             refusal

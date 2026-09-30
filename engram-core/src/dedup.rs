@@ -30,6 +30,44 @@ use crate::staging::StageError;
 pub struct DedupMap {
     /// Whole-object and page-to-slab rows, keyed by plaintext digest.
     pub rows: BTreeMap<String, MapRow>,
+    /// Filetree pack members of the published head, keyed by entry id and the
+    /// file's plaintext digest.
+    ///
+    /// A separate namespace from `rows` on purpose. A row here is scoped to
+    /// one entry (a pack belongs to the entry whose files it holds), it is
+    /// vouched only against the head manifest (see
+    /// [`DedupMap::warm_filetree_members`], its only construction site), and
+    /// it is never persisted: every capture derives it again from the head, so
+    /// a failed publish cannot leave a member row naming a pack the cloud never
+    /// received.
+    #[serde(skip)]
+    pub members: BTreeMap<(String, [u8; 32]), MemberRow>,
+}
+
+/// Where the head keeps one filetree file: a byte range of one of its entry's
+/// packs. `len` equals the file's length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    /// The pack's full reference as the head manifest names it, including the
+    /// key epoch it was sealed under and its wire binding.
+    pub pack: ObjRef,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// What [`DedupMap::warm_filetree_members`] did with the head's File items
+/// that name a slice, so a warm that admitted nothing is visible.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemberWarm {
+    pub inserted: usize,
+    /// The item's data is not exactly one slice.
+    pub not_single_slice: usize,
+    /// The slice length differs from the item's length.
+    pub length_mismatch: usize,
+    /// The slice does not lie inside the pack.
+    pub out_of_bounds: usize,
+    /// The object is not a pack of this entry alone in the head.
+    pub not_entry_pack: usize,
 }
 
 /// Why rows were not carried forward, reported so a filter that kept nothing
@@ -167,6 +205,111 @@ impl DedupMap {
 
     pub fn insert(&mut self, digest: [u8; 32], row: MapRow) {
         self.rows.insert(hexd(&digest), row);
+    }
+
+    /// The head's range for a file of `entry_id` whose plaintext digest is
+    /// `digest`. Only this entry's own packs are ever returned.
+    pub fn member(&self, entry_id: &str, digest: &[u8; 32]) -> Option<&MemberRow> {
+        self.members.get(&(entry_id.to_string(), *digest))
+    }
+
+    /// Build the member rows from the published head's manifest entries.
+    ///
+    /// This is the only place member rows are made, and each is vouched here:
+    /// a File item becomes a row only when its data is exactly one slice,
+    /// the slice is as long as the file, the range lies inside the pack, and
+    /// the pack is one of this entry's packs in the head (every reference to
+    /// that object comes from this entry's File items; a page-db slab or an
+    /// object another entry also names is not). A row that passes is a range
+    /// the head already restores this file from, so reusing it names bytes
+    /// that are live and belong to this entry. Whether those bytes hash to
+    /// the digest is not provable without fetching the pack; `backup.verify`
+    /// and restore check it per member.
+    pub fn warm_filetree_members(&mut self, head: &[Entry]) -> MemberWarm {
+        // Which entry, if any, owns each object: `Some(entry)` while only
+        // that entry's File items slice it, `None` once anything else names it.
+        let mut owner: BTreeMap<[u8; 16], Option<&str>> = BTreeMap::new();
+        for entry in head {
+            for item in &entry.items {
+                for data in &item.data {
+                    let (object_id, exclusive) = match data {
+                        DataRef::Slice { slab, .. } => {
+                            (slab.object_id, item.kind == ItemKind::File)
+                        }
+                        DataRef::Whole { obj } => (obj.object_id, false),
+                    };
+                    let claim = exclusive.then_some(entry.entry_id.as_str());
+                    owner
+                        .entry(object_id)
+                        .and_modify(|current| {
+                            if *current != claim {
+                                *current = None;
+                            }
+                        })
+                        .or_insert(claim);
+                }
+            }
+        }
+
+        let mut report = MemberWarm::default();
+        for entry in head {
+            for item in entry
+                .items
+                .iter()
+                .filter(|item| item.kind == ItemKind::File)
+            {
+                if !item
+                    .data
+                    .iter()
+                    .any(|data| matches!(data, DataRef::Slice { .. }))
+                {
+                    continue;
+                }
+                let [DataRef::Slice { slab, offset, len }] = item.data.as_slice() else {
+                    report.not_single_slice += 1;
+                    continue;
+                };
+                if *len != item.raw_len || *len == 0 {
+                    report.length_mismatch += 1;
+                    continue;
+                }
+                if offset
+                    .checked_add(*len)
+                    .is_none_or(|end| end > slab.raw_len)
+                {
+                    report.out_of_bounds += 1;
+                    continue;
+                }
+                if owner.get(&slab.object_id).copied().flatten() != Some(entry.entry_id.as_str()) {
+                    report.not_entry_pack += 1;
+                    continue;
+                }
+                self.members
+                    .entry((entry.entry_id.clone(), item.digest))
+                    .or_insert_with(|| {
+                        report.inserted += 1;
+                        MemberRow {
+                            pack: slab.clone(),
+                            offset: *offset,
+                            len: *len,
+                        }
+                    });
+            }
+        }
+        report
+    }
+
+    /// Forget every row naming one of `object_ids`: whole and page rows and
+    /// filetree member rows alike. Used when the cloud refuses reuse of an
+    /// object, so the re-plan seals those bytes afresh instead of pinning the
+    /// refused object again. Returns how many rows were removed.
+    pub fn evict_object_ids(&mut self, object_ids: &std::collections::BTreeSet<[u8; 16]>) -> usize {
+        let before = self.rows.len() + self.members.len();
+        self.rows
+            .retain(|_, row| !object_ids.contains(&row.object_id));
+        self.members
+            .retain(|_, member| !object_ids.contains(&member.pack.object_id));
+        before - (self.rows.len() + self.members.len())
     }
 
     /// Warm the map from decrypted manifest entries (§5.3: rebuildable
@@ -869,6 +1012,7 @@ mod tests {
         // observable.
         let mut drifted_prior = DedupMap {
             rows: prior.rows.clone(),
+            ..Default::default()
         };
         for row in drifted_prior.rows.values_mut() {
             if let Some(slice) = row.slice.as_mut() {

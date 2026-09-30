@@ -20,7 +20,6 @@ use crate::commit::{
     CommitHeader, CommitRef, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit,
 };
 use crate::dedup::DedupMap;
-#[cfg(test)]
 use crate::envelope::ObjectType;
 use crate::staging::Journal;
 
@@ -67,49 +66,67 @@ pub fn journal_to_entries(
                         .chunks
                         .iter()
                         .map(|reference| {
-                            if staged.is_db {
-                                let object = ObjRef {
-                                    object_id: reference.object_id,
-                                    digest: reference.digest,
-                                    encoding_id: reference.encoding_id,
-                                    key_epoch: reference.key_epoch,
-                                    raw_len: reference.raw_len,
-                                    wire_len: reference
-                                        .wire_len
-                                        .expect("v2 staged reference has a sealed wire length"),
-                                    wire_b3: reference
-                                        .wire_b3
-                                        .expect("v2 staged reference has a sealed wire digest"),
-                                };
-                                match reference.slice {
-                                    Some(slice) => DataRef::Slice {
-                                        slab: object,
-                                        offset: slice.offset,
-                                        len: slice.len,
-                                    },
-                                    None => DataRef::Whole { obj: object },
+                            // Three routes, keyed on the reference itself and
+                            // mirroring `publication_closure`, so the manifest
+                            // and the closure always name the same ids:
+                            //
+                            // 1. A slice (a page-db run or a filetree pack
+                            //    member) is published as a `Slice` of exactly
+                            //    the object staged. Substituting by digest would
+                            //    be wrong: the digest is the whole slab's.
+                            // 2. A page-db item's whole reference is its page
+                            //    map tip, published as staged.
+                            // 3. Any other whole reference is substituted with
+                            //    the dedup map's remote object only when it is a
+                            //    Chunk, the one type `publication_closure`
+                            //    substitutes.
+                            //
+                            // Routing on `is_db` alone would publish a pack
+                            // member as `Whole{pack}`: the ids still match the
+                            // closure, but restore opens the pack as a Chunk
+                            // and fails authenticated decryption.
+                            let object = ObjRef {
+                                object_id: reference.object_id,
+                                digest: reference.digest,
+                                encoding_id: reference.encoding_id,
+                                key_epoch: reference.key_epoch,
+                                raw_len: reference.raw_len,
+                                wire_len: reference
+                                    .wire_len
+                                    .expect("v2 staged reference has a sealed wire length"),
+                                wire_b3: reference
+                                    .wire_b3
+                                    .expect("v2 staged reference has a sealed wire digest"),
+                            };
+                            // An object this capture sealed carries the
+                            // capture's epoch; a reused one keeps the epoch it
+                            // was sealed under.
+                            let epoch_resolved = ObjRef {
+                                key_epoch: if reference.staged_locally {
+                                    key_epoch
+                                } else {
+                                    reference.key_epoch
+                                },
+                                ..object.clone()
+                            };
+                            if let Some(slice) = reference.slice {
+                                DataRef::Slice {
+                                    slab: epoch_resolved,
+                                    offset: slice.offset,
+                                    len: slice.len,
                                 }
-                            } else if let Some(remote) = dedup.to_objref(&reference.digest) {
-                                DataRef::Whole { obj: remote }
+                            } else if staged.is_db {
+                                DataRef::Whole { obj: object }
+                            } else if reference.object_type == ObjectType::Chunk {
+                                match dedup.to_objref(&reference.digest) {
+                                    Some(remote) => DataRef::Whole { obj: remote },
+                                    None => DataRef::Whole {
+                                        obj: epoch_resolved,
+                                    },
+                                }
                             } else {
                                 DataRef::Whole {
-                                    obj: ObjRef {
-                                        object_id: reference.object_id,
-                                        digest: reference.digest,
-                                        encoding_id: reference.encoding_id,
-                                        key_epoch: if reference.staged_locally {
-                                            key_epoch
-                                        } else {
-                                            reference.key_epoch
-                                        },
-                                        raw_len: reference.raw_len,
-                                        wire_len: reference
-                                            .wire_len
-                                            .expect("v2 staged reference has a sealed wire length"),
-                                        wire_b3: reference
-                                            .wire_b3
-                                            .expect("v2 staged reference has a sealed wire digest"),
-                                    },
+                                    obj: epoch_resolved,
                                 }
                             }
                         })

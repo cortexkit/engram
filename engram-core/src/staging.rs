@@ -224,6 +224,33 @@ pub struct PageDbStatus {
     pub cap_escalation: Option<CapEscalationStatus>,
 }
 
+/// What packing did for one filetree capture (`FILETREE_PACKING.md`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FiletreeStatus {
+    /// Small files captured as a range of a parent-head pack, unread.
+    pub members_reused: usize,
+    /// Small files sealed into new packs: changed, new and moved ones.
+    pub members_packed: usize,
+    /// Of `members_packed`, unchanged files moved out of a repacked pack.
+    pub members_moved: usize,
+    /// New packs sealed by this capture.
+    pub packs_written: usize,
+    /// Parent-head packs this capture's items still name.
+    pub packs_reused: usize,
+    /// Parent-head packs rewritten by the repack rule or cap escalation.
+    pub repacked_packs: usize,
+    /// Whether cap escalation selected packs past the ordinary rule.
+    pub escalated: bool,
+    /// Files chunked because they exceed the pack member size.
+    pub large_files: usize,
+    /// `C`: the most packs full consolidation of this capture's small-file
+    /// bytes can need, summed per temperature class.
+    pub pack_bound: u64,
+    /// Distinct objects this entry adds to the generation closure: packs plus
+    /// large-file chunks.
+    pub closure_objects: u64,
+}
+
 /// What cap escalation did for one PageDb capture
 /// (`CLOUD_PLANE_V2_PAGEMAP.md` §4), so its cost is visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -266,7 +293,9 @@ impl HeadMapSource {
     }
 }
 
-/// Supplies each PageDb entry's published head map to capture.
+/// Supplies each PageDb entry's published head map to capture, and the
+/// generation closure budget every budgeted entry (filetree packs and PageDb)
+/// is captured under.
 ///
 /// Capture asks once per PageDb entry, immediately before reading that entry,
 /// so only one materialised map is held at a time. `Ok(None)` means the head
@@ -286,7 +315,8 @@ pub trait PageDbHeadMaps {
 
     /// The share of the generation closure the next capture of `entry_id`
     /// must fit (cap escalation). `None`, the default, applies only the
-    /// ordinary repack rule.
+    /// ordinary repack rule. For a filetree entry the share covers the whole
+    /// entry; its packs get what its large-file chunks leave.
     fn closure_cap(&mut self, _entry_id: &str) -> Option<PageDbClosureCap> {
         None
     }
@@ -296,16 +326,28 @@ pub trait PageDbHeadMaps {
     fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
 }
 
-/// Head maps plus a [`PageDbClosureBudget`]: every PageDb capture is given
+/// Without the capture-db feature there are no PageDb captures to feed, but
+/// filetree packs are still captured under the closure budget.
+#[cfg(not(feature = "capture-db"))]
+pub trait PageDbHeadMaps {
+    /// See the capture-db definition of this trait.
+    fn closure_cap(&mut self, _entry_id: &str) -> Option<PageDbClosureCap> {
+        None
+    }
+
+    /// See the capture-db definition of this trait.
+    fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
+}
+
+/// Head maps plus a [`PageDbClosureBudget`]: every budgeted capture is given
 /// its share of the generation closure, and its real closure is charged.
-#[cfg(feature = "capture-db")]
 pub struct BudgetedHeadMaps<'h> {
     pub head_maps: &'h mut dyn PageDbHeadMaps,
     pub budget: PageDbClosureBudget,
 }
 
-#[cfg(feature = "capture-db")]
 impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
+    #[cfg(feature = "capture-db")]
     fn head_map(
         &mut self,
         entry_id: &str,
@@ -327,13 +369,16 @@ impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
 
 /// Which of a plan's entries one capture pass walks.
 ///
-/// A fleet capture walks every non-PageDb entry first, so their closures are
-/// known exactly, and then the PageDb entries, each under its share of what
-/// is left (`PageDbClosureBudget`).
+/// A fleet capture walks the unbudgeted entries first (whole databases and
+/// the mechanisms that only record a skip), so their closures are known
+/// exactly. Filetree entries come next, each under its share of what is left;
+/// their large-file chunks are charged exactly as they are sealed. PageDb
+/// entries come last, against what remains (`PageDbClosureBudget`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePass {
     All,
-    ExceptPageDb,
+    Unbudgeted,
+    FiletreeOnly,
     PageDbOnly,
 }
 
@@ -341,15 +386,15 @@ impl CapturePass {
     fn walks(self, mechanism: CaptureMechanism) -> bool {
         match self {
             CapturePass::All => true,
-            CapturePass::ExceptPageDb => mechanism != CaptureMechanism::PageDb,
+            CapturePass::Unbudgeted => !matches!(
+                mechanism,
+                CaptureMechanism::Filetree | CaptureMechanism::PageDb
+            ),
+            CapturePass::FiletreeOnly => mechanism == CaptureMechanism::Filetree,
             CapturePass::PageDbOnly => mechanism == CaptureMechanism::PageDb,
         }
     }
 }
-
-/// Without the capture-db feature there are no PageDb captures to feed.
-#[cfg(not(feature = "capture-db"))]
-pub trait PageDbHeadMaps {}
 
 /// For captures with no published head: every PageDb entry is a Base.
 pub struct NoPublishedHead;
@@ -396,6 +441,10 @@ pub struct Journal {
     /// an explicit record when fragmentation forced a WholeDb fallback.
     #[serde(default)]
     pub page_db: BTreeMap<String, PageDbStatus>,
+    /// What packing did for each filetree entry. Absent in journals written
+    /// before filetree packing.
+    #[serde(default)]
+    pub filetree: BTreeMap<String, FiletreeStatus>,
     /// Capture I/O derived without additional reads. Legacy journals predate the
     /// gauge and default to zero, but only a live capture copies this value into
     /// the attempt latch, so an old journal is never presented as a measurement.
@@ -604,6 +653,49 @@ impl<'a> CaptureRoots<'a> {
         Ok(needs)
     }
 
+    /// Every filetree entry's pack reserve for a [`PageDbClosureBudget`]: `C`,
+    /// the most packs full consolidation of its small files can need, summed
+    /// per temperature class (`FILETREE_PACKING.md`). A stat walk, no reads:
+    /// the reserve depends only on the members' sizes and modification times.
+    /// Large-file chunks are not reserved; they are charged exactly as each
+    /// entry is captured.
+    pub fn filetree_pack_reserves(
+        self,
+        plan: &CapturePlan,
+    ) -> Result<BTreeMap<String, PageDbClosureNeed>, StageError> {
+        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
+        let now = std::time::SystemTime::now();
+        let mut reserves = BTreeMap::new();
+        for entry in plan
+            .include
+            .iter()
+            .filter(|entry| entry.mechanism == CaptureMechanism::Filetree)
+        {
+            let root = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
+            let mut bytes = [0u64; 2];
+            for file in walk_files(&root)?.regular {
+                let metadata = match fs::metadata(&file) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
+                    let class = Temperature::of(metadata.modified().ok(), now);
+                    bytes[class.index()] += metadata.len();
+                }
+            }
+            let packs = pack_bound(bytes);
+            reserves.insert(
+                entry.entry_id.clone(),
+                PageDbClosureNeed {
+                    minimum: packs,
+                    weight: packs,
+                },
+            );
+        }
+        Ok(reserves)
+    }
+
     /// Missing paths deliberately excluded from capture. Unlike a missing
     /// portable source, these are reported as skips rather than refusals.
     pub fn absent_excluded_sources(
@@ -714,17 +806,22 @@ impl Staging<'_> {
         }
     }
 
-    #[cfg(feature = "capture-db")]
+    /// Seal one slab: page-db pages or filetree pack members, concatenated.
+    /// Both kinds share the object type, key derivation and digest rule, so a
+    /// `DataRef::Slice` (which carries no object type) opens either.
     pub(crate) fn seal_slab(
         &self,
         plaintext: &[u8],
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<crate::capture_db::SlabRef, StageError> {
+    ) -> Result<crate::commit::ObjRef, StageError> {
         let object_id = mint_object_id();
-        // The digest is over the uncompressed pages, so slab validation and
-        // page offsets are the same whichever encoding the envelope uses.
+        // The digest is over the uncompressed bytes, so slab validation and
+        // slice offsets are the same whichever encoding the envelope uses.
         let digest = *blake3::hash(plaintext).as_bytes();
+        #[cfg(feature = "capture-db")]
         let encoding = crate::capture_db::slab_encoding();
+        #[cfg(not(feature = "capture-db"))]
+        let encoding = Encoding::Zstd;
         let wire = seal(
             self.bmk,
             &ObjectContext {
@@ -738,7 +835,7 @@ impl Staging<'_> {
         let wire_len = wire.len() as u64;
         let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
         file.write_all(&wire)?;
-        Ok(crate::capture_db::SlabRef {
+        Ok(crate::commit::ObjRef {
             object_id,
             digest,
             encoding_id: encoding as u8,
@@ -832,8 +929,8 @@ impl Staging<'_> {
     }
 
     /// [`Staging::capture_filetrees_uncommitted_with_holds`] over only the
-    /// entries `pass` walks. Skips of excluded paths are reported by every
-    /// pass except `PageDbOnly`, so a two-pass capture reports them once.
+    /// entries `pass` walks. Skips of excluded paths are reported only by the
+    /// `All` and `Unbudgeted` passes, so a multi-pass capture reports them once.
     #[allow(clippy::too_many_arguments)]
     pub fn capture_pass_uncommitted(
         &self,
@@ -852,7 +949,7 @@ impl Staging<'_> {
             module_id: plan.module_id.clone(),
             ..Default::default()
         };
-        if pass != CapturePass::PageDbOnly {
+        if matches!(pass, CapturePass::All | CapturePass::Unbudgeted) {
             Self::record_excluded_skips(plan, roots, &mut journal)?;
         }
 
@@ -997,17 +1094,21 @@ impl Staging<'_> {
                             (file, item_path)
                         })
                         .collect();
-                    let items = self.capture_filetree_candidates(
+                    let cap = head_maps.closure_cap(&entry.entry_id);
+                    let (items, status) = self.capture_filetree_candidates(
                         &entry.entry_id,
                         &entry.rel_path,
                         candidates,
                         mint_object_id,
                         gear,
                         dedup,
+                        cap,
                     )?;
+                    head_maps.record_closure(&entry.entry_id, status.closure_objects);
                     journal
                         .capture_cost
                         .merge(CaptureCost::from_staged_items(&items, 0));
+                    journal.filetree.insert(entry.entry_id.clone(), status);
                     journal.entries.insert(entry.entry_id.clone(), items);
                 }
                 #[cfg(feature = "capture-db")]
@@ -1126,6 +1227,26 @@ impl Staging<'_> {
     /// entire capture instead of skipping the entry: portable captures must contain
     /// only data that can be restored, and publishing a partial generation would
     /// conceal the error.
+    ///
+    /// Files of 1 byte to `PACK_MEMBER_MAX` are packed (`FILETREE_PACKING.md`);
+    /// larger files keep content-defined chunking and empty files have no data
+    /// references. Capture reads the tree in two passes:
+    ///
+    /// 1. The hash pass stats every file and reads and hashes the small ones.
+    ///    A small file whose digest this entry's member rows name is unchanged
+    ///    and is reused as its range of a parent-head pack, unread again. The
+    ///    repack selection is made from what this pass found.
+    /// 2. The sealing pass reads every other file once and seals exactly the
+    ///    bytes it read: its digest, length and size class all come from that
+    ///    read, so a file that changed between the passes is captured as its
+    ///    later bytes, never as bytes that do not match its recorded digest. A
+    ///    file that grew past `PACK_MEMBER_MAX` is chunked, one that shrank to
+    ///    zero is an empty item, and one that disappeared is left out, as if
+    ///    the walk had not seen it.
+    ///
+    /// With a `cap`, the whole entry must fit it: the large-file chunks are
+    /// sealed first and counted exactly, and the packs get what they leave.
+    #[allow(clippy::too_many_arguments)]
     fn capture_filetree_candidates(
         &self,
         entry_id: &str,
@@ -1134,7 +1255,8 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
         dedup: Option<&DedupMap>,
-    ) -> Result<Vec<StagedItem>, StageError> {
+        cap: Option<PageDbClosureCap>,
+    ) -> Result<(Vec<StagedItem>, FiletreeStatus), StageError> {
         crate::restore::validate_restore_item_paths(
             entry_id,
             candidates.iter().map(|(_, item_path)| item_path.as_str()),
@@ -1155,17 +1277,315 @@ impl Staging<'_> {
             _ => unreachable!("item-path validation returned an unrelated restore error"),
         })?;
 
+        use crate::filetree_pack::{select_repack, HeadPackLive, Temperature, PACK_TARGET};
+
+        let now = std::time::SystemTime::now();
+        let mut status = FiletreeStatus::default();
         let mut items = Vec::with_capacity(candidates.len());
+
+        // Pass 1: stat and hash.
+        let mut reused: Vec<ReusedMember> = Vec::new();
+        let mut to_pack: Vec<PackMember> = Vec::new();
+        // Empty or large at the stat: settled by the sealing read below.
+        let mut unsettled: Vec<PackMember> = Vec::new();
         for (file, item_path) in candidates {
-            let mut fh = fs::File::open(file)?;
-            // Use content-defined boundaries so an insertion changes only nearby
-            // filetree chunks instead of shifting every later chunk boundary.
-            let mut item = self.stage_stream_inner(&mut fh, mint_object_id, gear, dedup)?;
-            item.path = item_path;
-            items.push(item);
+            let metadata = match fs::metadata(&file) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let class = Temperature::of(metadata.modified().ok(), now);
+            let mut member = PackMember {
+                file,
+                item_path,
+                class,
+                len: metadata.len(),
+                prefetched: None,
+                moved: false,
+            };
+            if member.len == 0 || member.len > crate::filetree_pack::PACK_MEMBER_MAX {
+                unsettled.push(member);
+                continue;
+            }
+            let bytes = match read_for_sealing(&member.file)? {
+                SealRead::Gone => continue,
+                SealRead::Small(bytes) if !bytes.is_empty() => bytes,
+                SealRead::Small(_) | SealRead::Large(..) => {
+                    unsettled.push(member);
+                    continue;
+                }
+            };
+            member.len = bytes.len() as u64;
+            let digest = *blake3::hash(&bytes).as_bytes();
+            // Only this entry's member rows are consulted. A whole row is never
+            // used for a small file, so a tree captured before packing existed
+            // is packed in full by its first capture.
+            match dedup
+                .and_then(|map| map.member(entry_id, &digest))
+                .filter(|row| row.len == member.len)
+            {
+                Some(row) => reused.push(ReusedMember {
+                    member,
+                    digest,
+                    row: row.clone(),
+                }),
+                None => to_pack.push(member),
+            }
         }
+
+        // Sealing pass, first part: the files that are not pack members by
+        // their stat. A large one is chunked now, so its exact chunk count is
+        // known before the packs are sized against the cap.
+        for mut member in unsettled {
+            match read_for_sealing(&member.file)? {
+                SealRead::Gone => {}
+                SealRead::Small(bytes) if bytes.is_empty() => {
+                    items.push(empty_item(member.item_path));
+                }
+                SealRead::Small(bytes) => {
+                    member.len = bytes.len() as u64;
+                    member.prefetched = Some(bytes);
+                    to_pack.push(member);
+                }
+                SealRead::Large(prefix, file) => {
+                    items.push(self.stage_large_file(
+                        prefix,
+                        file,
+                        member.item_path,
+                        mint_object_id,
+                        gear,
+                        dedup,
+                    )?);
+                    status.large_files += 1;
+                }
+            }
+        }
+        let large_chunks = entry_closure(&items)
+            .map(|reference| reference.object_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
+
+        // Repack selection over the head packs unchanged files still use. A
+        // range two identical files share counts once.
+        let mut head: BTreeMap<[u8; 16], (HeadPackLive, std::collections::BTreeSet<(u64, u64)>)> =
+            BTreeMap::new();
+        for reuse in &reused {
+            let (pack, ranges) = head.entry(reuse.row.pack.object_id).or_insert_with(|| {
+                (
+                    HeadPackLive {
+                        object_id: reuse.row.pack.object_id,
+                        live: [0; 2],
+                    },
+                    Default::default(),
+                )
+            });
+            if ranges.insert((reuse.row.offset, reuse.row.len)) {
+                pack.live[reuse.member.class.index()] += reuse.row.len;
+            }
+        }
+        let head: Vec<HeadPackLive> = head.into_values().map(|(pack, _)| pack).collect();
+        let mut fresh = [0u64; 2];
+        for member in &to_pack {
+            fresh[member.class.index()] += member.len;
+        }
+        let pack_cap = cap.map(|cap| PageDbClosureCap {
+            target: cap.target.saturating_sub(large_chunks),
+            limit: cap.limit.saturating_sub(large_chunks),
+        });
+        let selection = select_repack(&head, fresh, pack_cap).map_err(|over| {
+            let used = over.minimum.saturating_add(large_chunks);
+            let limit = cap.map_or(over.limit, |cap| cap.limit);
+            StageError::GenerationClosureOverCap(GenerationClosureOverCap {
+                used,
+                limit,
+                top_consumers: vec![ClosureConsumer {
+                    entry_id: entry_id.to_string(),
+                    objects: used,
+                }],
+                detail: format!(
+                    "filetree entry {entry_id} needs {used} closure objects even with its packs \
+                     fully consolidated ({large_chunks} of them large-file chunks), and {limit} \
+                     remain for it after the generation's other entries"
+                ),
+            })
+        })?;
+        status.pack_bound = selection.bound;
+        status.repacked_packs = selection.selected.len();
+        status.escalated = selection.escalated;
+
+        // A member of a pack selected for repack is never reused: it is read
+        // again from its file and packed with the new members.
+        let mut reused_packs = std::collections::BTreeSet::new();
+        for reuse in reused {
+            if selection.selected.contains(&reuse.row.pack.object_id) {
+                let mut member = reuse.member;
+                member.moved = true;
+                to_pack.push(member);
+                continue;
+            }
+            reused_packs.insert(reuse.row.pack.object_id);
+            status.members_reused += 1;
+            items.push(StagedItem {
+                path: reuse.member.item_path,
+                raw_len: reuse.row.len,
+                digest: reuse.digest,
+                is_db: false,
+                chunks: vec![ChunkRef {
+                    object_type: ObjectType::Slab,
+                    object_id: reuse.row.pack.object_id,
+                    digest: reuse.row.pack.digest,
+                    raw_len: reuse.row.pack.raw_len,
+                    encoding_id: reuse.row.pack.encoding_id,
+                    key_epoch: reuse.row.pack.key_epoch,
+                    slice: Some(StagedSlice {
+                        offset: reuse.row.offset,
+                        len: reuse.row.len,
+                    }),
+                    wire_len: Some(reuse.row.pack.wire_len),
+                    wire_b3: Some(reuse.row.pack.wire_b3),
+                    staged_locally: false,
+                }],
+                closure_only: Vec::new(),
+            });
+        }
+        status.packs_reused = reused_packs.len();
+
+        // Sealing pass, second part: one packing stream per temperature class,
+        // members in path order, each pack closed as soon as it reaches
+        // `PACK_TARGET`.
+        for class in Temperature::ALL {
+            let (mut members, rest): (Vec<PackMember>, Vec<PackMember>) =
+                std::mem::take(&mut to_pack)
+                    .into_iter()
+                    .partition(|member| member.class == class);
+            to_pack = rest;
+            members.sort_by(|a, b| a.item_path.cmp(&b.item_path));
+            let mut stream = PackStream::default();
+            for member in members {
+                let bytes = match member.prefetched {
+                    Some(bytes) => bytes,
+                    None => match read_for_sealing(&member.file)? {
+                        SealRead::Gone => continue,
+                        SealRead::Small(bytes) => bytes,
+                        SealRead::Large(prefix, file) => {
+                            items.push(self.stage_large_file(
+                                prefix,
+                                file,
+                                member.item_path,
+                                mint_object_id,
+                                gear,
+                                dedup,
+                            )?);
+                            status.large_files += 1;
+                            continue;
+                        }
+                    },
+                };
+                if bytes.is_empty() {
+                    items.push(empty_item(member.item_path));
+                    continue;
+                }
+                status.members_packed += 1;
+                if member.moved {
+                    status.members_moved += 1;
+                }
+                stream.push(member.item_path, &bytes);
+                if stream.buffer.len() as u64 >= PACK_TARGET {
+                    self.seal_pack(&mut stream, &mut items, mint_object_id)?;
+                    status.packs_written += 1;
+                }
+            }
+            if !stream.buffer.is_empty() {
+                self.seal_pack(&mut stream, &mut items, mint_object_id)?;
+                status.packs_written += 1;
+            }
+        }
+
         items.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(items)
+        status.closure_objects = entry_closure(&items)
+            .map(|reference| reference.object_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
+        // The selection was sized from the hash pass; a file that grew or
+        // appeared as a member only in the sealing pass can add objects. The
+        // share is a hard bound, so the real count is checked, not assumed.
+        if let Some(cap) = cap {
+            if status.closure_objects > cap.limit {
+                return Err(StageError::GenerationClosureOverCap(
+                    GenerationClosureOverCap {
+                        used: status.closure_objects,
+                        limit: cap.limit,
+                        top_consumers: vec![ClosureConsumer {
+                            entry_id: entry_id.to_string(),
+                            objects: status.closure_objects,
+                        }],
+                        detail: format!(
+                            "filetree entry {entry_id} projected {} closure objects but sealed {}",
+                            selection.projected_packs.saturating_add(large_chunks),
+                            status.closure_objects
+                        ),
+                    },
+                ));
+            }
+        }
+        Ok((items, status))
+    }
+
+    /// Chunk one file too large to pack, continuing the read that found it
+    /// large, so its digest and chunks come from one read.
+    fn stage_large_file(
+        &self,
+        prefix: Vec<u8>,
+        file: fs::File,
+        item_path: String,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        gear: &Gear,
+        dedup: Option<&DedupMap>,
+    ) -> Result<StagedItem, StageError> {
+        use std::io::Read as _;
+        let mut reader = std::io::Cursor::new(prefix).chain(file);
+        // Use content-defined boundaries so an insertion changes only nearby
+        // filetree chunks instead of shifting every later chunk boundary.
+        let mut item = self.stage_stream_inner(&mut reader, mint_object_id, gear, dedup)?;
+        item.path = item_path;
+        Ok(item)
+    }
+
+    /// Seal the members collected in `stream` as one pack and emit an item
+    /// for each, naming its range of the pack.
+    fn seal_pack(
+        &self,
+        stream: &mut PackStream,
+        items: &mut Vec<StagedItem>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<(), StageError> {
+        let pack = self.seal_slab(&stream.buffer, mint_object_id)?;
+        for member in stream.members.drain(..) {
+            items.push(StagedItem {
+                path: member.item_path,
+                raw_len: member.len,
+                digest: member.digest,
+                is_db: false,
+                chunks: vec![ChunkRef {
+                    object_type: ObjectType::Slab,
+                    object_id: pack.object_id,
+                    digest: pack.digest,
+                    raw_len: pack.raw_len,
+                    encoding_id: pack.encoding_id,
+                    key_epoch: pack.key_epoch,
+                    slice: Some(StagedSlice {
+                        offset: member.offset,
+                        len: member.len,
+                    }),
+                    wire_len: Some(pack.wire_len),
+                    wire_b3: Some(pack.wire_b3),
+                    staged_locally: true,
+                }],
+                closure_only: Vec::new(),
+            });
+        }
+        stream.buffer.clear();
+        Ok(())
     }
 
     /// Capture one complete plan and commit its resumable staging journal.
@@ -1494,6 +1914,35 @@ impl Staging<'_> {
         }
         Ok(out)
     }
+
+    /// Read one locally staged item's bytes back: each reference's object,
+    /// narrowed to its slice when it names one, checked against the item's
+    /// length and digest.
+    pub fn read_item(&self, item: &StagedItem) -> Result<Vec<u8>, StageError> {
+        let mut bytes = Vec::new();
+        for reference in &item.chunks {
+            let object = self.read_chunk(reference)?;
+            match reference.slice {
+                Some(slice) => {
+                    let start = usize::try_from(slice.offset)
+                        .map_err(|_| StageError::Envelope(EnvelopeError::ObjectCorrupt))?;
+                    let end = start
+                        .checked_add(usize::try_from(slice.len).unwrap_or(usize::MAX))
+                        .ok_or(StageError::Envelope(EnvelopeError::ObjectCorrupt))?;
+                    bytes.extend_from_slice(
+                        object
+                            .get(start..end)
+                            .ok_or(StageError::Envelope(EnvelopeError::ObjectCorrupt))?,
+                    );
+                }
+                None => bytes.extend_from_slice(&object),
+            }
+        }
+        if bytes.len() as u64 != item.raw_len || *blake3::hash(&bytes).as_bytes() != item.digest {
+            return Err(StageError::Envelope(EnvelopeError::ObjectCorrupt));
+        }
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -1702,6 +2151,100 @@ fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
     walked.regular.sort();
     walked.non_regular.sort();
     Ok(walked)
+}
+
+/// A small file bound for a new pack.
+struct PackMember {
+    file: PathBuf,
+    item_path: String,
+    class: crate::filetree_pack::Temperature,
+    /// Length as last observed; the sealing read's length is what is sealed.
+    len: u64,
+    /// Bytes already read by the sealing pass, when the file was first seen
+    /// as empty or large and turned out to be a member.
+    prefetched: Option<Vec<u8>>,
+    /// An unchanged file moved out of a pack selected for repack.
+    moved: bool,
+}
+
+/// A small file the hash pass found unchanged in one of this entry's packs.
+struct ReusedMember {
+    member: PackMember,
+    digest: [u8; 32],
+    row: crate::dedup::MemberRow,
+}
+
+/// One file as the sealing pass read it.
+enum SealRead {
+    /// The file is no longer there.
+    Gone,
+    /// The whole file, at most `PACK_MEMBER_MAX` bytes (possibly empty).
+    Small(Vec<u8>),
+    /// More than `PACK_MEMBER_MAX` bytes: the prefix read so far and the open
+    /// file to continue from.
+    Large(Vec<u8>, fs::File),
+}
+
+/// Read a file up to one byte past `PACK_MEMBER_MAX`, which is enough to tell
+/// a member from a large file without holding a large file in memory.
+fn read_for_sealing(file: &Path) -> Result<SealRead, StageError> {
+    use std::io::Read as _;
+    let mut handle = match fs::File::open(file) {
+        Ok(handle) => handle,
+        // Left out, as if the walk had not seen it: a tree whose owner deletes
+        // files while a capture runs must still capture.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(SealRead::Gone),
+        Err(error) => return Err(error.into()),
+    };
+    let mut prefix = Vec::new();
+    (&mut handle)
+        .take(crate::filetree_pack::PACK_MEMBER_MAX + 1)
+        .read_to_end(&mut prefix)?;
+    if prefix.len() as u64 > crate::filetree_pack::PACK_MEMBER_MAX {
+        Ok(SealRead::Large(prefix, handle))
+    } else {
+        Ok(SealRead::Small(prefix))
+    }
+}
+
+/// A zero-byte file: an item with no data references.
+fn empty_item(path: String) -> StagedItem {
+    StagedItem {
+        path,
+        raw_len: 0,
+        digest: *blake3::hash(&[]).as_bytes(),
+        is_db: false,
+        chunks: Vec::new(),
+        closure_only: Vec::new(),
+    }
+}
+
+/// The pack being filled by one packing stream.
+#[derive(Default)]
+struct PackStream {
+    buffer: Vec<u8>,
+    members: Vec<StreamMember>,
+}
+
+struct StreamMember {
+    item_path: String,
+    offset: u64,
+    len: u64,
+    digest: [u8; 32],
+}
+
+impl PackStream {
+    /// Append one member, recording its range and the digest of exactly the
+    /// bytes appended.
+    fn push(&mut self, item_path: String, bytes: &[u8]) {
+        self.members.push(StreamMember {
+            item_path,
+            offset: self.buffer.len() as u64,
+            len: bytes.len() as u64,
+            digest: *blake3::hash(bytes).as_bytes(),
+        });
+        self.buffer.extend_from_slice(bytes);
+    }
 }
 
 #[cfg(all(test, feature = "capture-db"))]
@@ -2648,14 +3191,17 @@ mod sweep_tests {
             n += 1;
             n.to_le_bytes()
         };
-        let result = staging.capture_filetree_candidates(
-            "m/tree",
-            Path::new("tree"),
-            candidates,
-            &mut ids,
-            &gear,
-            None,
-        );
+        let result = staging
+            .capture_filetree_candidates(
+                "m/tree",
+                Path::new("tree"),
+                candidates,
+                &mut ids,
+                &gear,
+                None,
+                None,
+            )
+            .map(|(items, _)| items);
         (result, stage_dir)
     }
 
@@ -2743,12 +3289,7 @@ mod sweep_tests {
         );
         let captured = items
             .iter()
-            .map(|item| {
-                item.chunks
-                    .iter()
-                    .flat_map(|chunk| staging.read_chunk(chunk).unwrap())
-                    .collect::<Vec<_>>()
-            })
+            .map(|item| staging.read_item(item).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(captured, vec![b"first".to_vec(), b"second".to_vec()]);
     }

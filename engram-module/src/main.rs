@@ -8953,11 +8953,13 @@ impl EngramState {
                         *entry_encodings.entry(encoding.clone()).or_default() += 1;
                         *encodings.entry(encoding).or_default() += 1;
                     }
-                    Err(problem) => failures.push(failure(
+                    // The failure names the item whose bytes failed, which for
+                    // a pack is the member, not the first item of the pack.
+                    Err(failed) => failures.push(failure(
                         &entry.entry_id,
-                        object.item_path(),
-                        &object.object_id(),
-                        problem,
+                        &failed.item_path,
+                        &failed.object_id,
+                        failed.problem,
                     )),
                 }
             }

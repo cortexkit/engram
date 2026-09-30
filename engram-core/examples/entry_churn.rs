@@ -134,15 +134,22 @@ fn main() {
         // Whole vs Slice per entry decides whether an entry is really running
         // PageDb or has fallen back to whole-file CDC. The declared mechanism
         // cannot answer that: a fallback keeps the declaration and changes the
-        // refs.
+        // refs. Only a Db item's slices are page runs: a File item's slice is
+        // a filetree pack member, counted separately and kept out of the run
+        // lengths.
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
         let mut runlens: BTreeMap<u64, usize> = BTreeMap::new();
         let mut out: BTreeMap<String, BTreeSet<([u8; 16], u64)>> = BTreeMap::new();
         for e in entries {
             let set = out.entry(e.entry_id.clone()).or_default();
             for item in &e.items {
+                let is_db = item.kind == engram_core::commit::ItemKind::Db;
                 for r in &item.data {
                     match r {
+                        engram_core::commit::DataRef::Slice { slab, .. } if !is_db => {
+                            set.insert((slab.object_id, slab.raw_len));
+                            *kinds.entry(format!("{}|pack", e.entry_id)).or_insert(0) += 1;
+                        }
                         // `raw_len` is the PLAINTEXT length, so these figures are
                         // pre-compression: real upload bytes are smaller by
                         // roughly the zstd ratio. Proportions between entries are
