@@ -2370,14 +2370,15 @@ fn evict_dedup_object_ids(
 ) -> Result<usize, String> {
     let mut map = load_dedup_map(store, ks)
         .ok_or_else(|| "the durable dedup map is absent or unreadable".to_string())?;
-    let before = map.rows.len();
     let candidates = object_ids
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    map.rows
-        .retain(|_, row| !candidates.contains(&row.object_id));
-    let removed = before.saturating_sub(map.rows.len());
+    // Chunk and page rows and filetree member rows alike. The durable map
+    // holds no member rows (they are never persisted); the capture that
+    // follows rebuilds them from the head and applies the same eviction
+    // through the re-plan exclusions this refusal recorded.
+    let removed = map.evict_object_ids(&candidates);
     if removed == 0 {
         return Ok(0);
     }
@@ -9937,13 +9938,12 @@ impl EngramState {
                 .iter()
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>();
-            let before = dedup.rows.len();
-            dedup
-                .rows
-                .retain(|_, row| !excluded.contains(&row.object_id));
+            // Member rows too: a refused pack must not be pinned again, so its
+            // files are re-read and sealed into new packs by this capture.
+            let removed = dedup.evict_object_ids(&excluded);
             eprintln!(
-                "engram: excluded {} stale cloud object ids from this capture's dedup plan",
-                before.saturating_sub(dedup.rows.len())
+                "engram: excluded {removed} dedup rows naming stale cloud object ids from this \
+                 capture's dedup plan"
             );
         }
 
@@ -9978,11 +9978,13 @@ impl EngramState {
                 ));
             }
         }
-        // Every PageDb entry's smallest possible closure (fully consolidated),
-        // from two pragmas per database. If even these cannot fit, no repack
-        // selection can make the generation publishable, so it is refused
-        // before staging exists. The same figures reserve room for each PageDb
-        // entry while the ones before it are captured (cap escalation).
+        // Every budgeted entry's smallest possible closure: a PageDb entry
+        // fully consolidated (two pragmas per database), a filetree entry's
+        // packs fully consolidated (a stat walk, `FILETREE_PACKING.md`). If
+        // even these cannot fit, no repack selection can make the generation
+        // publishable, so it is refused before staging exists. The same
+        // figures reserve room for each budgeted entry while the ones before it
+        // are captured (cap escalation).
         // Debug builds only: gate this capture against a smaller closure limit,
         // so a test can put a fleet of a few megabytes under the pressure the
         // real limit puts on gigabytes and exercise cap escalation end to end.
@@ -9990,22 +9992,31 @@ impl EngramState {
             Some(limit) if cfg!(debug_assertions) => limit,
             _ => engram_core::staging::GENERATION_CLOSURE_LIMIT,
         };
-        let mut page_db_needs = std::collections::BTreeMap::new();
+        let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
-            let needs = roots.page_db_closure_needs(plan).map_err(|error| {
+            let preflight_failed = |error| {
                 (
                     "capture_failed".to_string(),
                     format!("preflight for {module_id}: {error:?}"),
                 )
-            })?;
-            page_db_needs.extend(needs);
+            };
+            budget_needs.extend(
+                roots
+                    .filetree_pack_reserves(plan)
+                    .map_err(preflight_failed)?,
+            );
+            budget_needs.extend(
+                roots
+                    .page_db_closure_needs(plan)
+                    .map_err(preflight_failed)?,
+            );
         }
         engram_core::staging::PageDbClosureBudget::new(
             closure_limit,
             &std::collections::BTreeMap::new(),
-            page_db_needs.clone(),
+            budget_needs.clone(),
         )
         .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
 
@@ -10111,10 +10122,11 @@ impl EngramState {
             }
             None => &mut no_published_head,
         };
-        // Two passes over the fleet. Every non-PageDb entry is captured first,
-        // so its closure is known exactly when the PageDb entries are captured,
-        // each under its share of what is left (cap escalation,
-        // `CLOUD_PLANE_V2_PAGEMAP.md` §4, apportioned by `PageDbClosureBudget`).
+        // Three passes over the fleet. The unbudgeted entries are captured
+        // first, so their closure is known exactly; then each filetree entry and
+        // then each PageDb entry, each under its share of what is left (cap
+        // escalation, `CLOUD_PLANE_V2_PAGEMAP.md` §4 and `FILETREE_PACKING.md`,
+        // apportioned by `PageDbClosureBudget`).
         let mut capture_pass = |pass: engram_core::staging::CapturePass,
                                 head_maps: &mut dyn engram_core::staging::PageDbHeadMaps,
                                 journal: &mut engram_core::staging::Journal|
@@ -10165,6 +10177,7 @@ impl EngramState {
                 for (entry_id, status) in one.page_db {
                     journal.page_db.insert(entry_id, status);
                 }
+                journal.filetree.extend(one.filetree);
                 // Carry every module's skipped entries into the fleet
                 // journal so the honesty report is complete across modules. Causes
                 // travel separately from prose so a later reader never has to infer
@@ -10176,28 +10189,32 @@ impl EngramState {
             Ok(())
         };
         capture_pass(
-            engram_core::staging::CapturePass::ExceptPageDb,
+            engram_core::staging::CapturePass::Unbudgeted,
             &mut *head_maps,
             &mut journal,
         )?;
         // Charge the closure of every entry captured so far, counted exactly as
-        // the gate below counts it, and reserve every PageDb entry's minimum
+        // the gate below counts it, and reserve every budgeted entry's minimum
         // closure before any of them is captured.
         let budget = engram_core::staging::PageDbClosureBudget::new(
             closure_limit,
             &generation_closure_by_entry(&journal, &dedup),
-            page_db_needs,
+            budget_needs,
         )
         .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         let mut budgeted = engram_core::staging::BudgetedHeadMaps {
             head_maps: &mut *head_maps,
             budget,
         };
-        capture_pass(
+        // Filetrees before PageDb: a filetree's large-file chunks are charged
+        // exactly as they are sealed, and PageDb entries are captured against
+        // what is left.
+        for pass in [
+            engram_core::staging::CapturePass::FiletreeOnly,
             engram_core::staging::CapturePass::PageDbOnly,
-            &mut budgeted,
-            &mut journal,
-        )?;
+        ] {
+            capture_pass(pass, &mut budgeted, &mut journal)?;
+        }
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
         if let Some(cost) = capture_cost.as_mut() {
@@ -10624,6 +10641,27 @@ impl EngramState {
                 })
             })
             .collect::<Vec<_>>();
+        // What filetree packing did per entry (`FILETREE_PACKING.md`), so its
+        // reuse and repack cost is visible per capture.
+        let filetree = journal
+            .filetree
+            .iter()
+            .map(|(entry_id, status)| {
+                json!({
+                    "entry": entry_id,
+                    "membersReused": status.members_reused,
+                    "membersPacked": status.members_packed,
+                    "membersMoved": status.members_moved,
+                    "packsWritten": status.packs_written,
+                    "packsReused": status.packs_reused,
+                    "repackedPacks": status.repacked_packs,
+                    "escalated": status.escalated,
+                    "largeFiles": status.large_files,
+                    "packBound": status.pack_bound,
+                    "closureObjects": status.closure_objects,
+                })
+            })
+            .collect::<Vec<_>>();
 
         Ok(json!({
             "generation": seq,
@@ -10638,6 +10676,7 @@ impl EngramState {
             "fleet": fleet_status,
             "skipped": skipped,
             "pageDb": page_db,
+            "filetree": filetree,
             "detail": if published {
                 "captured, committed, and published to the cloud plane"
             } else if params["captureOnly"].as_bool() == Some(true) {
@@ -11687,6 +11726,16 @@ impl EngramState {
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
         dedup.set_wire_lengths(&prior_wire_lengths);
+        // Filetree pack members, vouched against this same head manifest.
+        // They are never persisted (the save below skips them), so they exist
+        // only for the capture this rebuild feeds.
+        let members = dedup.warm_filetree_members(&entries);
+        if members != engram_core::dedup::MemberWarm::default() {
+            eprintln!(
+                "engram: {} filetree pack members reusable from generation {} ({:?})",
+                members.inserted, generation.device_seq, members
+            );
+        }
 
         // The manifest does not record object wire lengths. Preserve previously
         // measured lengths and replace them when this generation still has a
@@ -19629,6 +19678,95 @@ mod tests {
         journal.entries[entry_id][0].chunks[0].clone()
     }
 
+    /// The staged journal of the generation a `backup.run` reply names.
+    fn run_journal(state: &EngramState, run: &serde_json::Value) -> engram_core::staging::Journal {
+        let store = state.store.as_ref().unwrap();
+        let generation = store
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        }
+        .resume()
+        .unwrap()
+    }
+
+    /// A refused pack is purged from the member rows the capture rebuilds from
+    /// the published head, so the re-plan re-reads its files and seals them
+    /// into a new pack instead of pinning the refused one again.
+    #[test]
+    fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let source = data_home.join("pack-source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        for index in 0..6u8 {
+            std::fs::write(
+                source.join("tree").join(format!("f{index}")),
+                vec![index; 50_000],
+            )
+            .unwrap();
+        }
+        let descriptor = data_home.join("pack-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"pack-test","entries":[
+                {"entry_id":"pack-test/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let (first, _head) = capture_and_mark_published(&state, &params);
+        let head_items = &run_journal(&state, &first).entries["pack-test/tree"];
+        let pack = head_items[0].chunks[0].object_id;
+        assert!(head_items
+            .iter()
+            .all(|item| item.chunks[0].object_id == pack && item.chunks[0].slice.is_some()));
+
+        // Unchanged files are pinned as their ranges of the head pack.
+        let mut capture_cost = None;
+        let reused = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let reused_journal = run_journal(&state, &reused);
+        assert!(reused_journal.entries["pack-test/tree"]
+            .iter()
+            .all(|item| item.chunks[0].object_id == pack && !item.chunks[0].staged_locally));
+        assert_eq!(reused_journal.filetree["pack-test/tree"].members_reused, 6);
+
+        // The Worker refused reuse of the pack; the self-heal recorded its id.
+        let store = state.store.as_ref().unwrap();
+        store.put_publication_replan_exclusions(&[pack]).unwrap();
+        let replan = state.backup_run_inner(&params, &mut capture_cost).unwrap();
+        let replan_journal = run_journal(&state, &replan);
+        for item in &replan_journal.entries["pack-test/tree"] {
+            assert_ne!(
+                item.chunks[0].object_id, pack,
+                "{}: the re-plan must not pin the refused pack again",
+                item.path
+            );
+            assert!(item.chunks[0].staged_locally, "{}", item.path);
+        }
+        assert_eq!(replan_journal.filetree["pack-test/tree"].members_packed, 6);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     fn cached_head_key(
         state: &EngramState,
         entry_id: &str,
@@ -21140,12 +21278,13 @@ mod tests {
             let (data_home, state) = fleet_backup_test_fixture();
             let source = data_home.join("mixed-source");
             std::fs::create_dir_all(source.join("tree")).unwrap();
-            // Each file is larger than the minimum chunk, so it is stored as
-            // its own chunk object rather than packed into a shared slab.
+            // Each file is larger than the filetree pack member limit, so it is
+            // chunked into objects of its own rather than packed into a shared
+            // slab.
             for index in 0..MIXED_TREE_FILES {
                 std::fs::write(
                     source.join(format!("tree/file-{index}.bin")),
-                    noise(index as u8, 300 * 1024),
+                    noise(index as u8, 1100 * 1024),
                 )
                 .unwrap();
             }
@@ -23637,6 +23776,9 @@ mod tests {
     #[test]
     fn stale_publish_replan_mints_a_fresh_id_for_the_same_bytes() {
         let (path, state, source, descriptor) = backup_test_fixture();
+        // Too large to pack, so the file is chunked and the durable map holds
+        // whole rows for this test to evict.
+        std::fs::write(source.join("tree/data.bin"), vec![0x5a; 1_200_000]).unwrap();
         let params = json!({
             "descriptorPath": descriptor,
             "sourceRoot": source,
@@ -23672,6 +23814,9 @@ mod tests {
     fn stale_publish_recovery_fixture(
     ) -> (std::path::PathBuf, EngramState, engram_store::GenerationRow) {
         let (path, state, source, descriptor) = backup_test_fixture();
+        // Too large to pack, so the file is chunked and the durable map holds
+        // whole rows for these tests to evict.
+        std::fs::write(source.join("tree/data.bin"), vec![0x5a; 1_200_000]).unwrap();
         state
             .backup_run_management(&json!({
                 "descriptorPath": descriptor,
