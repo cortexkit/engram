@@ -212,6 +212,36 @@ pub struct PageDbStatus {
     /// journals written before this field existed also read as `None`.
     #[serde(default)]
     pub head_map_source: Option<HeadMapSource>,
+    /// Objects this entry adds to the generation closure: every slab its map
+    /// names plus every page-map object on its chain. Zero in journals written
+    /// before the field existed.
+    #[serde(default)]
+    pub closure_objects: u64,
+    /// The share of the generation closure this capture was given, and what
+    /// cap escalation did to fit it. `None` when the capture ran without a
+    /// share (and in journals written before the field existed).
+    #[serde(default)]
+    pub cap_escalation: Option<CapEscalationStatus>,
+}
+
+/// What cap escalation did for one PageDb capture
+/// (`CLOUD_PLANE_V2_PAGEMAP.md` §4), so its cost is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapEscalationStatus {
+    /// Closure objects the capture was asked to fit.
+    pub target: u64,
+    /// Most it could take without leaving a later PageDb entry no room.
+    pub limit: u64,
+    /// Projected closure with only the ordinary `2C` repack rule.
+    pub unescalated_closure: u64,
+    /// Projected closure with the selection the capture used.
+    pub projected_closure: u64,
+    /// Whether the selection was extended past the `2C` rule.
+    pub fired: bool,
+    /// Slabs repacked only because of escalation.
+    pub slabs_repacked: usize,
+    /// Pages written into new slabs only because of escalation.
+    pub pages_moved: usize,
 }
 
 /// Where a capture found the published head's page map it patched against.
@@ -253,6 +283,68 @@ pub trait PageDbHeadMaps {
         Option<(crate::capture_db::MaterializedPageMap, HeadMapSource)>,
         crate::capture_db::PageMapError,
     >;
+
+    /// The share of the generation closure the next capture of `entry_id`
+    /// must fit (cap escalation). `None`, the default, applies only the
+    /// ordinary repack rule.
+    fn closure_cap(&mut self, _entry_id: &str) -> Option<PageDbClosureCap> {
+        None
+    }
+
+    /// Called after `entry_id` was captured with the closure objects it
+    /// actually takes, so later shares are computed from what is left.
+    fn record_closure(&mut self, _entry_id: &str, _objects: u64) {}
+}
+
+/// Head maps plus a [`PageDbClosureBudget`]: every PageDb capture is given
+/// its share of the generation closure, and its real closure is charged.
+#[cfg(feature = "capture-db")]
+pub struct BudgetedHeadMaps<'h> {
+    pub head_maps: &'h mut dyn PageDbHeadMaps,
+    pub budget: PageDbClosureBudget,
+}
+
+#[cfg(feature = "capture-db")]
+impl PageDbHeadMaps for BudgetedHeadMaps<'_> {
+    fn head_map(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<
+        Option<(crate::capture_db::MaterializedPageMap, HeadMapSource)>,
+        crate::capture_db::PageMapError,
+    > {
+        self.head_maps.head_map(entry_id)
+    }
+
+    fn closure_cap(&mut self, entry_id: &str) -> Option<PageDbClosureCap> {
+        Some(self.budget.cap_for(entry_id))
+    }
+
+    fn record_closure(&mut self, entry_id: &str, objects: u64) {
+        self.budget.record(entry_id, objects);
+    }
+}
+
+/// Which of a plan's entries one capture pass walks.
+///
+/// A fleet capture walks every non-PageDb entry first, so their closures are
+/// known exactly, and then the PageDb entries, each under its share of what
+/// is left (`PageDbClosureBudget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePass {
+    All,
+    ExceptPageDb,
+    PageDbOnly,
+}
+
+impl CapturePass {
+    fn walks(self, mechanism: CaptureMechanism) -> bool {
+        match self {
+            CapturePass::All => true,
+            CapturePass::ExceptPageDb => mechanism != CaptureMechanism::PageDb,
+            CapturePass::PageDbOnly => mechanism == CaptureMechanism::PageDb,
+        }
+    }
 }
 
 /// Without the capture-db feature there are no PageDb captures to feed.
@@ -430,8 +522,9 @@ pub struct CaptureRoots<'a> {
 // `reference_budget` (compiled without the client feature, since the worker
 // renders the same projection); re-exported here for the capture path.
 pub use crate::reference_budget::{
-    generation_closure_over_cap, ClosureConsumer, GenerationClosureOverCap,
-    GenerationClosureProjection, GENERATION_CLOSURE_LIMIT, GENERATION_CLOSURE_TOP_CONSUMERS,
+    generation_closure_over_cap, generation_closure_within, ClosureConsumer,
+    GenerationClosureOverCap, GenerationClosureProjection, PageDbClosureBudget, PageDbClosureCap,
+    PageDbClosureNeed, GENERATION_CLOSURE_LIMIT, GENERATION_CLOSURE_TOP_CONSUMERS,
 };
 
 impl<'a> CaptureRoots<'a> {
@@ -473,6 +566,42 @@ impl<'a> CaptureRoots<'a> {
             }
         }
         Ok(absent)
+    }
+
+    /// Every PageDb entry's minimum closure and weight for a
+    /// [`PageDbClosureBudget`], from the database's current page count and
+    /// page size. Two pragmas per database and no page reads, so a fleet whose
+    /// PageDb entries cannot fit even fully consolidated is refused before any
+    /// staging exists.
+    #[cfg(feature = "capture-db")]
+    pub fn page_db_closure_needs(
+        self,
+        plan: &CapturePlan,
+    ) -> Result<BTreeMap<String, PageDbClosureNeed>, StageError> {
+        let mut needs = BTreeMap::new();
+        for entry in plan
+            .include
+            .iter()
+            .filter(|entry| entry.mechanism == CaptureMechanism::PageDb)
+        {
+            let path = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
+            let (pages, page_bytes) =
+                crate::capture_db::page_db_geometry(&path).map_err(|error| {
+                    StageError::Io(std::io::Error::other(format!(
+                        "{}: reading page count: {error:?}",
+                        entry.entry_id
+                    )))
+                })?;
+            let slab_pages = crate::capture_db::slab_pages_for(page_bytes as usize) as u64;
+            needs.insert(
+                entry.entry_id.clone(),
+                PageDbClosureNeed {
+                    minimum: crate::capture_db::page_db_minimum_closure(pages, page_bytes),
+                    weight: pages.div_ceil(slab_pages),
+                },
+            );
+        }
+        Ok(needs)
     }
 
     /// Missing paths deliberately excluded from capture. Unlike a missing
@@ -691,17 +820,22 @@ impl Staging<'_> {
         holds: CaptureHoldContext<'_>,
         head_maps: &mut dyn PageDbHeadMaps,
     ) -> Result<Journal, StageError> {
-        self.capture_filetrees_uncommitted_inner(
+        self.capture_pass_uncommitted(
             plan,
             roots,
             mint_object_id,
             dedup,
             holds,
             head_maps,
+            CapturePass::All,
         )
     }
 
-    fn capture_filetrees_uncommitted_inner(
+    /// [`Staging::capture_filetrees_uncommitted_with_holds`] over only the
+    /// entries `pass` walks. Skips of excluded paths are reported by every
+    /// pass except `PageDbOnly`, so a two-pass capture reports them once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_pass_uncommitted(
         &self,
         plan: &CapturePlan,
         roots: CaptureRoots<'_>,
@@ -709,6 +843,7 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
         holds: CaptureHoldContext<'_>,
         head_maps: &mut dyn PageDbHeadMaps,
+        pass: CapturePass,
     ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
         fs::create_dir_all(&self.dir)?;
@@ -717,44 +852,15 @@ impl Staging<'_> {
             module_id: plan.module_id.clone(),
             ..Default::default()
         };
-
-        for (entry_id, path) in roots.absent_excluded_sources(plan)? {
-            journal.record_skip(
-                entry_id,
-                CaptureSkipCause::ExcludedPathAbsent,
-                format!("excluded path '{}' is absent", path.display()),
-            );
+        if pass != CapturePass::PageDbOnly {
+            Self::record_excluded_skips(plan, roots, &mut journal)?;
         }
 
-        // Excluded filetrees are never walked, but a symlink at their declared
-        // root is still an observable skip rather than an unexplained omission.
-        for entry in &plan.excluded_filetrees {
-            if entry.mechanism != crate::catalog::CaptureMechanism::Filetree {
-                continue;
-            }
-            let Ok(base) = roots.resolve(entry.root) else {
-                continue;
-            };
-            let root = base.join(&entry.rel_path);
-            if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-                let class = match entry.class {
-                    crate::catalog::Class::DeviceLocal => "device-local",
-                    crate::catalog::Class::Rebuild => "rebuild",
-                    crate::catalog::Class::Excluded => "excluded",
-                    crate::catalog::Class::Portable => "excluded portable",
-                };
-                journal.record_skip(
-                    entry.entry_id.clone(),
-                    CaptureSkipCause::ExcludedRootSymlink,
-                    format!(
-                        "{class} filetree root '{}' is a symlink and was not followed",
-                        root.display()
-                    ),
-                );
-            }
-        }
-
-        for entry in &plan.include {
+        for entry in plan
+            .include
+            .iter()
+            .filter(|entry| pass.walks(entry.mechanism))
+        {
             // A quiesce-required entry is read only inside an owner-granted
             // hold: taken here, immediately before the walk, and released after
             // it on every exit. Every entry in `include` is portable (device-
@@ -796,6 +902,51 @@ impl Staging<'_> {
             walked?;
         }
         Ok(journal)
+    }
+
+    /// Report, as visible skips, excluded paths that are absent and excluded
+    /// filetree roots that are symlinks.
+    fn record_excluded_skips(
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        journal: &mut Journal,
+    ) -> Result<(), StageError> {
+        for (entry_id, path) in roots.absent_excluded_sources(plan)? {
+            journal.record_skip(
+                entry_id,
+                CaptureSkipCause::ExcludedPathAbsent,
+                format!("excluded path '{}' is absent", path.display()),
+            );
+        }
+
+        // Excluded filetrees are never walked, but a symlink at their declared
+        // root is still an observable skip rather than an unexplained omission.
+        for entry in &plan.excluded_filetrees {
+            if entry.mechanism != crate::catalog::CaptureMechanism::Filetree {
+                continue;
+            }
+            let Ok(base) = roots.resolve(entry.root) else {
+                continue;
+            };
+            let root = base.join(&entry.rel_path);
+            if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+                let class = match entry.class {
+                    crate::catalog::Class::DeviceLocal => "device-local",
+                    crate::catalog::Class::Rebuild => "rebuild",
+                    crate::catalog::Class::Excluded => "excluded",
+                    crate::catalog::Class::Portable => "excluded portable",
+                };
+                journal.record_skip(
+                    entry.entry_id.clone(),
+                    CaptureSkipCause::ExcludedRootSymlink,
+                    format!(
+                        "{class} filetree root '{}' is a symlink and was not followed",
+                        root.display()
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Walk, chunk and seal ONE planned entry into `journal`. Split out so the
@@ -891,19 +1042,33 @@ impl Staging<'_> {
                             error,
                         }
                     })?;
+                    let cap = head_maps.closure_cap(&entry.entry_id);
                     let capture = self
-                        .capture_page_db(
+                        .capture_page_db_within(
                             &entry.entry_id,
                             &db_path,
                             mint_object_id,
                             head.as_ref().map(|(map, _)| map),
+                            cap,
                         )
-                        .map_err(|e| {
-                            StageError::Io(std::io::Error::other(format!(
+                        .map_err(|e| match e {
+                            // Kept typed so the caller reports the closure
+                            // refusal as one, not as an I/O failure.
+                            crate::capture_db::DbCaptureError::GenerationClosureOverCap(
+                                refusal,
+                            ) => StageError::GenerationClosureOverCap(refusal),
+                            e => StageError::Io(std::io::Error::other(format!(
                                 "{}: page-db capture: {e:?}",
                                 entry.entry_id
-                            )))
+                            ))),
                         })?;
+                    // Charge the same count the generation closure gate makes:
+                    // distinct objects across the entry's items.
+                    let closure_objects = entry_closure(&capture.items)
+                        .map(|reference| reference.object_id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len() as u64;
+                    head_maps.record_closure(&entry.entry_id, closure_objects);
                     journal.capture_cost.merge(capture.capture_cost);
                     let mut status = capture.status;
                     status.head_map_source = head.as_ref().map(|(_, source)| *source);

@@ -19,7 +19,10 @@ use rusqlite::{Connection, OpenFlags};
 use crate::commit::ObjRef;
 use crate::dedup::DedupMap;
 use crate::envelope::{Encoding, ObjectType};
-use crate::staging::{CaptureCost, ChunkRef, PageDbStatus, StageError, StagedItem, Staging};
+pub use crate::reference_budget::PageDbClosureCap;
+use crate::staging::{
+    CapEscalationStatus, CaptureCost, ChunkRef, PageDbStatus, StageError, StagedItem, Staging,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -734,6 +737,36 @@ fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
     .map_err(|error| DbCaptureError::Open(format!("open PageDb source mode=ro: {error}")))
 }
 
+/// A PageDb source's current page count and page size, read through the same
+/// `mode=ro` connection capture uses, without reading any page.
+///
+/// A WAL database whose `-wal` companion is absent is refused before opening,
+/// exactly as capture refuses it: opening could create the companion and hide
+/// the condition from the capture that follows.
+pub fn page_db_geometry(path: &Path) -> Result<(u64, u32), DbCaptureError> {
+    if header_declares_wal(path) && !wal_companion_present(path) {
+        return Err(DbCaptureError::PageSweep(format!(
+            "{}: the -wal companion is absent",
+            path.display()
+        )));
+    }
+    let connection = open_page_source(path)?;
+    let read = |pragma: &str| -> Result<i64, DbCaptureError> {
+        connection
+            .query_row(&format!("PRAGMA main.{pragma}"), [], |row| row.get(0))
+            .map_err(|error| DbCaptureError::PageSweep(format!("read {pragma}: {error}")))
+    };
+    let page_size = read("page_size")?;
+    let page_count = read("page_count")?;
+    let page_size = u32::try_from(page_size)
+        .ok()
+        .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
+        .ok_or_else(|| DbCaptureError::PageSweep(format!("invalid page_size {page_size}")))?;
+    let page_count = u64::try_from(page_count)
+        .map_err(|_| DbCaptureError::PageSweep(format!("invalid page_count {page_count}")))?;
+    Ok((page_count, page_size))
+}
+
 /// True when the database header declares the WAL file format.
 ///
 /// Byte 18 is the write version: 2 means WAL, 1 means rollback journal. Read from
@@ -1086,11 +1119,270 @@ pub fn materialize_page_map_onto(
 #[derive(Debug, Clone, Default)]
 pub struct RepackSelection {
     pub selected_slabs: BTreeSet<[u8; 16]>,
+    /// Live pages of selected slabs that are copied into new slabs (dirty
+    /// pages are not counted: they are written whatever the selection).
     pub moved_pages: usize,
     pub predicate_reached: bool,
+    /// Slabs the new map names: survivors, slabs kept alive by a reused
+    /// page, and the new slabs this capture writes.
     pub l_after_projected: usize,
+    /// Objects this capture adds to the generation closure with this
+    /// selection: every slab the new map names plus every page-map object on
+    /// its chain, counted the way the generation closure gate counts them.
+    pub projected_closure: u64,
+    /// The same projection for the selection the ordinary repack rule alone
+    /// makes (the `2C` rule: repack only while more than twice the minimum slab
+    /// count `C` would stay live).
+    pub unescalated_closure: u64,
+    /// Whether the selection was extended past the `2C` rule to meet a
+    /// closure target (cap escalation).
+    pub escalated: bool,
+    /// Slabs selected only because of cap escalation.
+    pub escalation_slabs: usize,
+    /// Pages written into new slabs only because of cap escalation: live
+    /// pages moved out of escalated slabs, plus changed pages that could have
+    /// been reused from one of them and are written afresh instead.
+    pub escalation_pages: usize,
+    /// Whether the capture must emit a Base map rather than a Patch.
+    pub is_base: bool,
 }
 
+/// Objects `split_page_map` seals for a map of `rows` rows besides the root
+/// the capture seals last: none when the rows fit one object, otherwise one
+/// leaf per `PAGE_MAP_LEAF_ROWS` rows plus the index levels above them.
+///
+/// A map of at most `PAGE_MAP_LEAF_ROWS` rows always fits one object, because
+/// `project_page_map_closure` refuses (before any page is read) an entry whose
+/// widest possible leaf of that many rows would exceed the object budget.
+pub fn page_map_split_objects(rows: u64) -> u64 {
+    if rows <= PAGE_MAP_LEAF_ROWS as u64 {
+        return 0;
+    }
+    let mut level = rows.div_ceil(PAGE_MAP_LEAF_ROWS as u64);
+    let mut objects = level;
+    while level > PAGE_MAP_FANOUT as u64 {
+        level = level.div_ceil(PAGE_MAP_FANOUT as u64);
+        objects += level;
+    }
+    objects
+}
+
+/// The smallest closure a PageDb entry of `page_count` pages can have: every
+/// page packed into `C = ceil(page_count / SLAB_PAGES)` new slabs and named by
+/// a Base map (a root plus its split objects), with no predecessor chain.
+/// Cap escalation reaches exactly this when it selects every slab.
+pub fn page_db_minimum_closure(page_count: u64, page_bytes: u32) -> u64 {
+    page_count.div_ceil(slab_pages_for(page_bytes as usize) as u64)
+        + 1
+        + page_map_split_objects(page_count)
+}
+
+/// One distinct new digest among a capture's dirty pages, and the head slabs
+/// holding a page with that digest, in the order the capture's digest index
+/// meets them (head rows by page index; the first unselected one wins).
+struct ReuseGroup {
+    pages: usize,
+    candidates: Vec<[u8; 16]>,
+    /// Index of the candidate currently chosen; `candidates.len()` when every
+    /// candidate is selected and the pages go into new slabs.
+    chosen: usize,
+}
+
+/// Exact count of what one PageDb capture adds to the generation closure,
+/// maintained while slabs are added to the repack selection.
+///
+/// It mirrors the capture step for step: a non-dirty page stays in its slab
+/// unless the slab is selected; a dirty page reuses the first head slab
+/// holding its digest that is not selected (the digest index excludes
+/// selected slabs), otherwise it joins the append stream with the moved
+/// pages; the stream is cut into full slabs plus one short tail. A slab whose
+/// every old page changed can still be named again through a reused page, so
+/// it is counted ("revived") while any dirty page chooses it.
+struct CaptureClosureModel<'a> {
+    head: &'a MaterializedPageMap,
+    slab_pages: usize,
+    new_page_count: usize,
+    page_bytes_changed: bool,
+    live_after: BTreeMap<[u8; 16], usize>,
+    dirty: usize,
+    tombstones: usize,
+    groups: Vec<ReuseGroup>,
+    choosers: HashMap<[u8; 16], Vec<usize>>,
+    chosen_pages: HashMap<[u8; 16], usize>,
+    /// Dirty pages that will be written into new slabs.
+    dirty_stream: usize,
+    /// Chosen slabs with no surviving page of their own.
+    revived: usize,
+    selected: BTreeSet<[u8; 16]>,
+    survivors: usize,
+    moved: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClosureProjection {
+    slabs: usize,
+    map_objects: u64,
+    stream_pages: usize,
+    is_base: bool,
+}
+
+impl ClosureProjection {
+    fn total(&self) -> u64 {
+        self.slabs as u64 + self.map_objects
+    }
+}
+
+impl<'a> CaptureClosureModel<'a> {
+    fn new(
+        head: &'a MaterializedPageMap,
+        dirty_indices: &BTreeSet<u32>,
+        page_digests: Option<&[[u8; 32]]>,
+        new_page_count: u32,
+        page_bytes: u32,
+        slab_pages: usize,
+    ) -> Self {
+        let mut live_after: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+        let mut tombstones = 0;
+        for (&idx, row) in &head.rows {
+            if idx >= new_page_count {
+                tombstones += 1;
+                continue;
+            }
+            if dirty_indices.contains(&idx) {
+                continue;
+            }
+            if let Some(slab) = &row.slab {
+                *live_after.entry(slab.object_id).or_insert(0) += 1;
+            }
+        }
+        let mut model = CaptureClosureModel {
+            head,
+            slab_pages,
+            new_page_count: new_page_count as usize,
+            page_bytes_changed: head.header.page_bytes != page_bytes,
+            survivors: live_after.len(),
+            live_after,
+            dirty: dirty_indices.len(),
+            tombstones,
+            groups: Vec::new(),
+            choosers: HashMap::new(),
+            chosen_pages: HashMap::new(),
+            dirty_stream: 0,
+            revived: 0,
+            selected: BTreeSet::new(),
+            moved: 0,
+        };
+        // Without the swept digests no reuse can be predicted, and every
+        // dirty page is counted into new slabs (an upper bound).
+        let Some(page_digests) = page_digests else {
+            model.dirty_stream = model.dirty;
+            return model;
+        };
+        let mut by_digest: HashMap<[u8; 32], usize> = HashMap::new();
+        for &idx in dirty_indices {
+            let digest = page_digests[idx as usize];
+            let group = *by_digest.entry(digest).or_insert_with(|| {
+                model.groups.push(ReuseGroup {
+                    pages: 0,
+                    candidates: Vec::new(),
+                    chosen: 0,
+                });
+                model.groups.len() - 1
+            });
+            model.groups[group].pages += 1;
+        }
+        for row in head.rows.values() {
+            let (Some(slab), Some(&group)) = (&row.slab, by_digest.get(&row.page_digest)) else {
+                continue;
+            };
+            let candidates = &mut model.groups[group].candidates;
+            if candidates.last() != Some(&slab.object_id) {
+                candidates.push(slab.object_id);
+            }
+        }
+        for group in 0..model.groups.len() {
+            model.choose(group);
+        }
+        model
+    }
+
+    /// Point `group` at its first unselected candidate, or send its pages to
+    /// the append stream when there is none.
+    fn choose(&mut self, group: usize) {
+        let entry = &mut self.groups[group];
+        while entry.chosen < entry.candidates.len()
+            && self.selected.contains(&entry.candidates[entry.chosen])
+        {
+            entry.chosen += 1;
+        }
+        let pages = entry.pages;
+        let Some(&slab) = entry.candidates.get(entry.chosen) else {
+            self.dirty_stream += pages;
+            return;
+        };
+        let chosen = self.chosen_pages.entry(slab).or_insert(0);
+        if *chosen == 0 && !self.live_after.contains_key(&slab) {
+            self.revived += 1;
+        }
+        *chosen += pages;
+        self.choosers.entry(slab).or_default().push(group);
+    }
+
+    fn select(&mut self, slab: [u8; 16]) {
+        if !self.selected.insert(slab) {
+            return;
+        }
+        if let Some(&live) = self.live_after.get(&slab) {
+            self.survivors -= 1;
+            self.moved += live;
+        }
+        if self.chosen_pages.remove(&slab).is_some() && !self.live_after.contains_key(&slab) {
+            self.revived -= 1;
+        }
+        for group in self.choosers.remove(&slab).unwrap_or_default() {
+            self.choose(group);
+        }
+    }
+
+    /// Rows the new map carries: every page for a Base; for a Patch, every
+    /// dirty page, every moved page, and a tombstone per page past the end.
+    fn changed_rows(&self) -> usize {
+        self.dirty + self.moved + self.tombstones
+    }
+
+    /// The capture's own Base rule (`CLOUD_PLANE_V2_PAGEMAP.md` §2), which
+    /// counts dirty pages only. An escalated capture also takes a Base when
+    /// its changed rows (dirty plus moved) reach half the file, the rule as the
+    /// spec states it: a Patch that rewrites most rows costs as many map
+    /// objects as a Base and keeps the whole predecessor chain in the closure
+    /// as well, which is what escalation is trying to shed.
+    fn is_base(&self, escalated: bool) -> bool {
+        self.head.header.seq >= 30
+            || self.dirty >= self.new_page_count / 2
+            || self.page_bytes_changed
+            || (escalated && self.changed_rows() >= self.new_page_count / 2)
+    }
+
+    fn project(&self, escalated: bool) -> ClosureProjection {
+        let stream_pages = self.dirty_stream + self.moved;
+        let is_base = self.is_base(escalated);
+        let map_objects = if is_base {
+            1 + page_map_split_objects(self.new_page_count as u64)
+        } else {
+            1 + self.head.map_object_count + page_map_split_objects(self.changed_rows() as u64)
+        };
+        ClosureProjection {
+            slabs: self.survivors + self.revived + stream_pages.div_ceil(self.slab_pages),
+            map_objects,
+            stream_pages,
+            is_base,
+        }
+    }
+}
+
+/// The repack selection with only the parameters the `2C` rule needs. Dirty
+/// pages are assumed never reused (an upper bound on new slabs) and the page
+/// size is the head's. Capture uses [`plan_repack_selection`].
 pub fn compute_repack_selection(
     head_map: &MaterializedPageMap,
     dirty_indices: &BTreeSet<u32>,
@@ -1098,41 +1390,70 @@ pub fn compute_repack_selection(
     slab_pages: usize,
     extra_escalation_target: Option<usize>,
 ) -> RepackSelection {
-    let mut post_capture_live_per_slab: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+    plan_repack_selection(
+        head_map,
+        dirty_indices,
+        None,
+        new_page_count,
+        head_map.header.page_bytes,
+        slab_pages,
+        extra_escalation_target.map(|target| target as u64),
+    )
+}
 
-    for (&idx, row) in &head_map.rows {
-        if idx >= new_page_count || dirty_indices.contains(&idx) {
-            continue;
-        }
-        if let Some(slab) = &row.slab {
-            *post_capture_live_per_slab
-                .entry(slab.object_id)
-                .or_insert(0) += 1;
-        }
-    }
+/// Choose the slabs one capture repacks (`CLOUD_PLANE_V2_PAGEMAP.md` §4).
+///
+/// First the `2C` rule: while more than `2C` slabs would stay live, select
+/// under-half slabs, emptiest first, until kills exceed the slabs the stream
+/// adds, or every under-half slab is selected.
+///
+/// Then cap escalation, only when `closure_target` is given and the
+/// projected closure exceeds it: keep selecting surviving slabs, fewest pages
+/// to move first, and then slabs kept alive only by reused pages, until the
+/// projection fits or nothing is left to select. With everything selected the
+/// projection is [`page_db_minimum_closure`]; the caller checks a projection
+/// still over target against its hard limit and refuses the capture above it.
+///
+/// `page_digests` are the swept digests of the capture, indexed by page; with
+/// them the projection is exact, because it resolves every dirty page's reuse
+/// the way the capture's digest index will.
+pub fn plan_repack_selection(
+    head_map: &MaterializedPageMap,
+    dirty_indices: &BTreeSet<u32>,
+    page_digests: Option<&[[u8; 32]]>,
+    new_page_count: u32,
+    page_bytes: u32,
+    slab_pages: usize,
+    closure_target: Option<u64>,
+) -> RepackSelection {
+    let mut model = CaptureClosureModel::new(
+        head_map,
+        dirty_indices,
+        page_digests,
+        new_page_count,
+        page_bytes,
+        slab_pages,
+    );
 
-    let l = post_capture_live_per_slab.len();
+    let l = model.live_after.len();
     let c = (new_page_count as usize).div_ceil(slab_pages);
     let h = slab_pages / 2;
     let d = dirty_indices.len();
 
-    let mut under_half_slabs: Vec<([u8; 16], usize)> = post_capture_live_per_slab
+    let mut under_half_slabs: Vec<([u8; 16], usize)> = model
+        .live_after
         .iter()
         .filter(|(_, &live)| live < h)
         .map(|(&slab_id, &live)| (slab_id, live))
         .collect();
     under_half_slabs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut selected_slabs = BTreeSet::new();
-    let mut moved_k = 0usize;
     let mut predicate_reached = false;
-
     if l > 2 * c {
-        for (slab_id, live) in &under_half_slabs {
-            selected_slabs.insert(*slab_id);
-            moved_k += *live;
-            let k = selected_slabs.len();
-            let required = (d + moved_k).div_ceil(slab_pages) + 1;
+        for (slab_id, _) in &under_half_slabs {
+            model.select(*slab_id);
+            let k = model.selected.len();
+            let required = (d + model.moved).div_ceil(slab_pages) + 1;
             if k >= required {
                 predicate_reached = true;
                 break;
@@ -1140,35 +1461,58 @@ pub fn compute_repack_selection(
         }
     }
 
-    if let Some(target_cap) = extra_escalation_target {
-        let current_closure = (l - selected_slabs.len()) + (d + moved_k).div_ceil(slab_pages) + 31;
-        if current_closure > target_cap {
-            let mut remaining_slabs: Vec<([u8; 16], usize)> = post_capture_live_per_slab
-                .iter()
-                .filter(|(s, _)| !selected_slabs.contains(*s))
-                .map(|(&s, &live)| (s, live))
-                .collect();
-            remaining_slabs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            for (slab_id, live) in remaining_slabs {
-                selected_slabs.insert(slab_id);
-                moved_k += live;
-                let est_closure =
-                    (l - selected_slabs.len()) + (d + moved_k).div_ceil(slab_pages) + 31;
-                if est_closure <= target_cap {
-                    break;
-                }
+    let unescalated = model.project(false);
+    let rule_slabs = model.selected.len();
+    let mut escalated = false;
+    if let Some(target) = closure_target.filter(|&target| unescalated.total() > target) {
+        escalated = true;
+        // Surviving slabs first, cheapest first: each costs its live pages
+        // plus any changed pages that would have been reused from it.
+        let mut survivors: Vec<([u8; 16], usize)> = model
+            .live_after
+            .iter()
+            .filter(|(slab, _)| !model.selected.contains(*slab))
+            .map(|(&slab, &live)| {
+                (
+                    slab,
+                    live + model.chosen_pages.get(&slab).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        survivors.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (slab, _) in survivors {
+            if model.project(true).total() <= target {
+                break;
             }
+            model.select(slab);
+        }
+        // Then slabs named only through reuse. Excluding one sends its
+        // reusing pages to their next candidate, which may revive another
+        // slab, so the cheapest is re-chosen after every step.
+        while model.project(true).total() > target {
+            let next = model
+                .chosen_pages
+                .iter()
+                .filter(|(slab, _)| !model.live_after.contains_key(*slab))
+                .min_by_key(|(slab, pages)| (**pages, **slab))
+                .map(|(slab, _)| *slab);
+            let Some(next) = next else { break };
+            model.select(next);
         }
     }
 
-    let stream_slabs = (d + moved_k).div_ceil(slab_pages);
-    let l_after = (l - selected_slabs.len()) + stream_slabs;
-
+    let projection = model.project(escalated);
     RepackSelection {
-        selected_slabs,
-        moved_pages: moved_k,
+        escalation_slabs: model.selected.len() - rule_slabs,
+        escalation_pages: projection.stream_pages - unescalated.stream_pages,
+        selected_slabs: model.selected,
+        moved_pages: model.moved,
         predicate_reached,
-        l_after_projected: l_after,
+        l_after_projected: projection.slabs,
+        projected_closure: projection.total(),
+        unescalated_closure: unescalated.total(),
+        escalated,
+        is_base: projection.is_base,
     }
 }
 
@@ -1666,6 +2010,25 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         head_map: Option<&MaterializedPageMap>,
     ) -> Result<PageDbCapture, DbCaptureError> {
+        self.capture_page_db_within(entry_id, source_db, mint_object_id, head_map, None)
+    }
+
+    /// [`Staging::capture_page_db`] under a share of the generation closure.
+    ///
+    /// After the first sweep (when the dirty set is known) and before any
+    /// page is copied or sealed, the repack selection is extended until the
+    /// entry's projected closure is at most `cap.target` (cap escalation), and
+    /// the capture is refused with `DbCaptureError::GenerationClosureOverCap` if
+    /// even its fully consolidated closure exceeds `cap.limit`. `None` applies
+    /// only the ordinary `2C` repack rule.
+    pub fn capture_page_db_within(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        head_map: Option<&MaterializedPageMap>,
+        cap: Option<PageDbClosureCap>,
+    ) -> Result<PageDbCapture, DbCaptureError> {
         let snapshot_dir = self.dir.join("snapshot");
 
         let result = (|| {
@@ -1770,15 +2133,47 @@ impl Staging<'_> {
             }
 
             let repack = match head_map {
-                Some(head) => compute_repack_selection(
+                Some(head) => plan_repack_selection(
                     head,
                     &dirty_indices,
+                    Some(&page_digests),
                     page_count as u32,
+                    page_size as u32,
                     slab_pages,
-                    None,
+                    cap.map(|cap| cap.target),
                 ),
                 None => RepackSelection::default(),
             };
+            // Without a head every page goes into new slabs under a Base map,
+            // which is the minimum closure; no selection can change it.
+            let projected_closure = match head_map {
+                Some(_) => repack.projected_closure,
+                None => page_db_minimum_closure(page_count as u64, page_size as u32),
+            };
+            let unescalated_closure = match head_map {
+                Some(_) => repack.unescalated_closure,
+                None => projected_closure,
+            };
+            if let Some(cap) = cap {
+                if projected_closure > cap.limit {
+                    return Err(DbCaptureError::GenerationClosureOverCap(
+                        crate::staging::GenerationClosureOverCap {
+                            used: projected_closure,
+                            limit: cap.limit,
+                            top_consumers: vec![crate::staging::ClosureConsumer {
+                                entry_id: entry_id.to_string(),
+                                objects: projected_closure,
+                            }],
+                            detail: format!(
+                                "page-db entry {entry_id} needs {projected_closure} closure objects \
+                                 even fully consolidated, and {} remain for it after the \
+                                 generation's other entries",
+                                cap.limit
+                            ),
+                        },
+                    ));
+                }
+            }
 
             let mut pages_to_copy = BTreeSet::new();
             for &idx in &dirty_indices {
@@ -2031,13 +2426,11 @@ impl Staging<'_> {
             }
 
             let mut patch_rows = Vec::new();
+            // The selection decided the map kind, so the closure it projected
+            // and the map emitted here count the same objects.
             let is_base = match head_map {
                 None => true,
-                Some(head) => {
-                    head.header.seq >= 30
-                        || dirty_indices.len() >= page_count / 2
-                        || head.header.page_bytes != page_size as u32
-                }
+                Some(_) => repack.is_base,
             };
 
             let (kind, seq, prev, rows_to_emit) = if is_base {
@@ -2108,9 +2501,32 @@ impl Staging<'_> {
                 } else {
                     head_map.unwrap().map_object_count
                 };
+            let closure_objects = total_slabs_count + total_map_objects;
             let mut entries_counts = BTreeMap::new();
-            entries_counts.insert(entry_id.to_string(), total_slabs_count + total_map_objects);
+            entries_counts.insert(entry_id.to_string(), closure_objects);
             check_page_map_closure(&entries_counts)?;
+            // The share was granted against the projection; a larger real
+            // closure would mean the projection miscounted, and the generation
+            // gate would refuse the whole capture later. Refuse it here instead,
+            // naming the entry.
+            if let Some(cap) = cap {
+                if closure_objects > cap.limit {
+                    return Err(DbCaptureError::GenerationClosureOverCap(
+                        crate::staging::GenerationClosureOverCap {
+                            used: closure_objects,
+                            limit: cap.limit,
+                            top_consumers: vec![crate::staging::ClosureConsumer {
+                                entry_id: entry_id.to_string(),
+                                objects: closure_objects,
+                            }],
+                            detail: format!(
+                                "page-db entry {entry_id} projected {projected_closure} closure \
+                                 objects but its map names {closure_objects}"
+                            ),
+                        },
+                    ));
+                }
+            }
 
             let map_plaintext = map.encode()?;
             let map_tip = self.seal_pagemap(&map_plaintext, mint_object_id)?;
@@ -2174,6 +2590,16 @@ impl Staging<'_> {
                 repacked_slabs: repack.selected_slabs.len(),
                 // Set by the caller, which knows where the head map came from.
                 head_map_source: None,
+                closure_objects,
+                cap_escalation: cap.map(|cap| CapEscalationStatus {
+                    target: cap.target,
+                    limit: cap.limit,
+                    unescalated_closure,
+                    projected_closure,
+                    fired: repack.escalated,
+                    slabs_repacked: repack.escalation_slabs,
+                    pages_moved: repack.escalation_pages,
+                }),
             };
 
             Ok(PageDbCapture {

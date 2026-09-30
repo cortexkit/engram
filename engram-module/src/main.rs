@@ -1385,6 +1385,28 @@ fn saturation_status(
     })
 }
 
+/// A PageDb entry's cap escalation on its last capture, for `backup.status`
+/// and the `backup.run` reply: the share it was given, whether the repack
+/// selection had to grow past the ordinary rule to fit it, and what that cost.
+/// Null when the capture ran without a share (journals from before cap
+/// escalation was wired).
+fn cap_escalation_json(
+    escalation: Option<engram_core::staging::CapEscalationStatus>,
+) -> serde_json::Value {
+    match escalation {
+        None => serde_json::Value::Null,
+        Some(escalation) => json!({
+            "fired": escalation.fired,
+            "target": escalation.target,
+            "limit": escalation.limit,
+            "unescalatedClosure": escalation.unescalated_closure,
+            "projectedClosure": escalation.projected_closure,
+            "slabsRepacked": escalation.slabs_repacked,
+            "pagesMoved": escalation.pages_moved,
+        }),
+    }
+}
+
 /// Count the same full object support that publication resolves from the journal.
 fn generation_closure_by_entry(
     journal: &engram_core::staging::Journal,
@@ -3134,6 +3156,8 @@ impl EngramState {
                                 "slabsWritten": status.slabs_written,
                                 "slabsReused": status.slabs_reused,
                                 "repackedSlabs": status.repacked_slabs,
+                                "closureObjects": status.closure_objects,
+                                "capEscalation": cap_escalation_json(status.cap_escalation),
                                 // A Base on every capture is a full re-upload of
                                 // the database each day; name it plainly.
                                 "capture": if status.is_base { "base" } else { "patch" },
@@ -9917,6 +9941,29 @@ impl EngramState {
                 ));
             }
         }
+        // Every PageDb entry's smallest possible closure (fully consolidated),
+        // from two pragmas per database. If even these cannot fit, no repack
+        // selection can make the generation publishable, so it is refused
+        // before staging exists. The same figures reserve room for each PageDb
+        // entry while the ones before it are captured (cap escalation).
+        let mut page_db_needs = std::collections::BTreeMap::new();
+        for (module_id, plan, source_root) in &capture_set {
+            let roots =
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+            let needs = roots.page_db_closure_needs(plan).map_err(|error| {
+                (
+                    "capture_failed".to_string(),
+                    format!("preflight for {module_id}: {error:?}"),
+                )
+            })?;
+            page_db_needs.extend(needs);
+        }
+        engram_core::staging::PageDbClosureBudget::new(
+            engram_core::staging::GENERATION_CLOSURE_LIMIT,
+            &std::collections::BTreeMap::new(),
+            page_db_needs.clone(),
+        )
+        .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
 
         // Staging under the keystore's data dir (module-owned space) begins only
         // after the fleet-wide projection has proved this generation feasible.
@@ -10020,54 +10067,93 @@ impl EngramState {
             }
             None => &mut no_published_head,
         };
-        for (module_id, plan, source_root) in &capture_set {
-            let roots =
-                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
-            let one = staging
-                .capture_filetrees_uncommitted_with_holds(
-                    plan,
-                    roots,
-                    &mut mint,
-                    Some(&dedup),
-                    engram_core::staging::CaptureHoldContext {
-                        hold: &mut hold,
-                        capture_id: &capture_id,
-                    },
-                    head_maps,
-                )
-                .map_err(|e| match e {
-                    // Refused, not downgraded to a Base: a silent Base would
-                    // re-upload the whole database on every capture.
-                    engram_core::staging::StageError::HeadPageMapUnavailable {
-                        entry_id,
-                        error,
-                    } => (
-                        "head_page_map_unavailable".to_string(),
-                        format!(
-                            "capture {module_id}: the published head's page map for {entry_id} \
-                             could not be materialised ({error}); refusing this capture rather \
-                             than taking a full Base, which would re-upload the whole database"
+        // Two passes over the fleet. Every non-PageDb entry is captured first,
+        // so its closure is known exactly when the PageDb entries are captured,
+        // each under its share of what is left (cap escalation,
+        // `CLOUD_PLANE_V2_PAGEMAP.md` §4, apportioned by `PageDbClosureBudget`).
+        let mut capture_pass = |pass: engram_core::staging::CapturePass,
+                                head_maps: &mut dyn engram_core::staging::PageDbHeadMaps,
+                                journal: &mut engram_core::staging::Journal|
+         -> Result<(), (String, String)> {
+            for (module_id, plan, source_root) in &capture_set {
+                let roots =
+                    engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+                let one = staging
+                    .capture_pass_uncommitted(
+                        plan,
+                        roots,
+                        &mut mint,
+                        Some(&dedup),
+                        engram_core::staging::CaptureHoldContext {
+                            hold: &mut hold,
+                            capture_id: &capture_id,
+                        },
+                        head_maps,
+                        pass,
+                    )
+                    .map_err(|e| match e {
+                        // Refused, not downgraded to a Base: a silent Base would
+                        // re-upload the whole database on every capture.
+                        engram_core::staging::StageError::HeadPageMapUnavailable {
+                            entry_id,
+                            error,
+                        } => (
+                            "head_page_map_unavailable".to_string(),
+                            format!(
+                                "capture {module_id}: the published head's page map for \
+                                 {entry_id} could not be materialised ({error}); refusing this \
+                                 capture rather than taking a full Base, which would re-upload \
+                                 the whole database"
+                            ),
                         ),
-                    ),
-                    e => (
-                        "capture_failed".to_string(),
-                        format!("capture {module_id}: {e:?}"),
-                    ),
-                })?;
-            for (entry_id, items) in one.entries {
-                journal.entries.insert(entry_id, items);
+                        engram_core::staging::StageError::GenerationClosureOverCap(refusal) => (
+                            "generation_closure_over_cap".to_string(),
+                            format!("capture {module_id}: {refusal}"),
+                        ),
+                        e => (
+                            "capture_failed".to_string(),
+                            format!("capture {module_id}: {e:?}"),
+                        ),
+                    })?;
+                for (entry_id, items) in one.entries {
+                    journal.entries.insert(entry_id, items);
+                }
+                for (entry_id, status) in one.page_db {
+                    journal.page_db.insert(entry_id, status);
+                }
+                // Carry every module's skipped entries into the fleet
+                // journal so the honesty report is complete across modules. Causes
+                // travel separately from prose so a later reader never has to infer
+                // the emitting code path by matching words in the reason.
+                journal.skip_causes.extend(one.skip_causes);
+                journal.skipped.extend(one.skipped);
+                journal.capture_cost.merge(one.capture_cost);
             }
-            for (entry_id, status) in one.page_db {
-                journal.page_db.insert(entry_id, status);
-            }
-            // Carry every module's skipped entries into the fleet
-            // journal so the honesty report is complete across modules. Causes
-            // travel separately from prose so a later reader never has to infer
-            // the emitting code path by matching words in the reason.
-            journal.skip_causes.extend(one.skip_causes);
-            journal.skipped.extend(one.skipped);
-            journal.capture_cost.merge(one.capture_cost);
-        }
+            Ok(())
+        };
+        capture_pass(
+            engram_core::staging::CapturePass::ExceptPageDb,
+            &mut *head_maps,
+            &mut journal,
+        )?;
+        // Charge the closure of every entry captured so far, counted exactly as
+        // the gate below counts it, and reserve every PageDb entry's minimum
+        // closure before any of them is captured.
+        let budget = engram_core::staging::PageDbClosureBudget::new(
+            engram_core::staging::GENERATION_CLOSURE_LIMIT,
+            &generation_closure_by_entry(&journal, &dedup),
+            page_db_needs,
+        )
+        .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
+        let mut budgeted = engram_core::staging::BudgetedHeadMaps {
+            head_maps: &mut *head_maps,
+            budget,
+        };
+        capture_pass(
+            engram_core::staging::CapturePass::PageDbOnly,
+            &mut budgeted,
+            &mut journal,
+        )?;
         // Only a completed fleet walk is a measurement. A partial journal would
         // understate an attempt that failed after writing an unreturned module.
         if let Some(cost) = capture_cost.as_mut() {
@@ -10488,6 +10574,8 @@ impl EngramState {
                     "slabsWritten": status.slabs_written,
                     "slabsReused": status.slabs_reused,
                     "repackedSlabs": status.repacked_slabs,
+                    "closureObjects": status.closure_objects,
+                    "capEscalation": cap_escalation_json(status.cap_escalation),
                     "capture": if status.is_base { "base" } else { "patch" },
                     "headMapSource": status.head_map_source.map(|source| source.as_str()),
                 })

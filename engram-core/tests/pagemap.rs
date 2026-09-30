@@ -26,8 +26,9 @@ use rusqlite::Connection;
 
 use engram_core::capture_db::{
     audit_map_closure, check_patch_prev, compute_repack_selection, materialize_page_map,
-    verify_page_row, AuditPending, MaterializedPageMap, PageMap, PageMapError, PageMapHeader,
-    PageMapKind, PageMapRow, SlabRef, PAGE_MAP_FORMAT_VERSION, PAGE_MAP_ROW_BYTES,
+    plan_repack_selection, verify_page_row, AuditPending, MaterializedPageMap, PageMap,
+    PageMapError, PageMapHeader, PageMapKind, PageMapRow, SlabRef, PAGE_MAP_FORMAT_VERSION,
+    PAGE_MAP_ROW_BYTES,
 };
 use engram_core::commit::ObjRef;
 use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
@@ -1623,11 +1624,127 @@ fn test_pagemap_repack_cap_escalation() {
         rows,
     };
     let dirty = BTreeSet::new();
-    // With extra_escalation_target = Some(35), selection extends to pull closure under 35
-    let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(35));
-    assert!(!repack.selected_slabs.is_empty());
-    let l_after = repack.l_after_projected + 31;
-    assert!(l_after <= 35);
+    // 20 slabs of 50 live pages over 1000 pages (C = 4). The 2C rule alone
+    // selects 2 slabs: 18 survivors + 1 stream slab, and the Patch adds a root
+    // to the one head map object, so 21 closure objects.
+    let unpressured = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+    assert_eq!(unpressured.selected_slabs.len(), 2);
+    assert!(!unpressured.escalated);
+    assert_eq!(unpressured.projected_closure, 18 + 1 + 2);
+    assert_eq!(
+        compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(21)).selected_slabs,
+        unpressured.selected_slabs,
+        "a target the rule already meets changes nothing"
+    );
+
+    // Target 10: escalation selects 12 more slabs. 6 survivors plus
+    // ceil(700 / 256) = 3 stream slabs; 700 moved rows are over half the file,
+    // so the map re-bases to one object and drops the head's chain.
+    let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(10));
+    assert!(repack.escalated);
+    assert_eq!(repack.escalation_slabs, 12);
+    assert_eq!(repack.escalation_pages, 600);
+    assert!(repack.is_base);
+    assert_eq!(repack.l_after_projected, 6 + 3);
+    assert_eq!(repack.projected_closure, 10);
+
+    // An unreachable target consolidates fully: C slabs and a Base root, the
+    // entry's minimum closure, and no less.
+    let floor = compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(1));
+    assert_eq!(floor.selected_slabs.len(), 20);
+    assert_eq!(
+        floor.projected_closure,
+        engram_core::capture_db::page_db_minimum_closure(page_count as u64, 4096)
+    );
+    assert_eq!(floor.projected_closure, 4 + 1);
+}
+
+/// Escalation must also count, and be able to shed, a slab whose every old
+/// page changed but which a changed page still reuses by digest: the capture's
+/// digest index would name it again.
+#[test]
+fn test_pagemap_cap_escalation_counts_and_sheds_a_slab_kept_alive_by_reuse() {
+    let tip = ObjRef {
+        object_id: [1; 16],
+        digest: [1; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+        wire_len: 100,
+        wire_b3: [0; 32],
+    };
+    let slab = |id: u8| {
+        std::sync::Arc::new(SlabRef {
+            object_id: [id; 16],
+            digest: [0; 32],
+            encoding_id: 1,
+            key_epoch: 1,
+            raw_len: 4096 * 4,
+            wire_len: 4096 * 4 + 43,
+            wire_b3: [0; 32],
+        })
+    };
+    // Twelve pages in three full slabs of four: A holds pages 0-3, B 4-7, C 8-11.
+    let slabs = [slab(0xA), slab(0xB), slab(0xC)];
+    let rows = (0..12u32)
+        .map(|p| {
+            (
+                p,
+                PageMapRow {
+                    page_index: p,
+                    page_digest: [p as u8 + 1; 32],
+                    slab: Some(slabs[p as usize / 4].clone()),
+                    offset: (p % 4) as u16,
+                },
+            )
+        })
+        .collect();
+    let map = MaterializedPageMap {
+        map_object_count: 1,
+        map_objects: vec![tip.clone()],
+        tip_ref: tip,
+        header: PageMapHeader {
+            format_version: PAGE_MAP_FORMAT_VERSION,
+            kind: PageMapKind::Base,
+            entry_id: "reuse".to_string(),
+            page_bytes: 4096,
+            page_count: 12,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+            slabs: Vec::new(),
+        },
+        rows,
+    };
+    // Every page of A changes; page 0 now holds what page 1 held, so it is
+    // reused from A, which therefore stays in the closure.
+    let dirty: BTreeSet<u32> = (0..4).collect();
+    let mut digests: Vec<[u8; 32]> = (0..12u32).map(|p| [p as u8 + 1; 32]).collect();
+    digests[0] = [2; 32];
+    for (p, digest) in digests.iter_mut().enumerate().take(4).skip(1) {
+        *digest = [0x80 + p as u8; 32];
+    }
+    let select = |target| plan_repack_selection(&map, &dirty, Some(&digests), 12, 4096, 4, target);
+
+    // B and C survive, A is revived by the reuse, and three changed pages
+    // fill one new slab; the Patch adds a root to the head's map object.
+    let natural = select(None);
+    assert!(natural.selected_slabs.is_empty());
+    assert_eq!(natural.l_after_projected, 2 + 1 + 1);
+    assert_eq!(natural.projected_closure, 4 + 2);
+
+    // Target 4 needs A gone too: B and C are moved, then A is excluded from
+    // reuse so page 0 is written afresh. Twelve pages in three slabs under a
+    // Base root is the floor.
+    let floor = select(Some(4));
+    assert!(floor.escalated && floor.is_base);
+    assert_eq!(
+        floor.selected_slabs,
+        [[0xA; 16], [0xB; 16], [0xC; 16]].into_iter().collect()
+    );
+    assert_eq!(floor.l_after_projected, 3);
+    assert_eq!(floor.projected_closure, 3 + 1);
+    assert_eq!(floor.escalation_pages, 8 + 1);
 }
 
 // Measure Rust heap bytes on the capture thread only: parallel tests and the
