@@ -15,7 +15,13 @@
 //! fallback. Wrangler is always invoked with `--local`, all listeners bind to
 //! `127.0.0.1`, and every R2 management command includes `--local`, so this
 //! harness cannot address a deployed Worker or remote bucket.
+//!
+//! When a test fails, or the local runtime dies under it, the harness keeps
+//! Wrangler's and workerd's own logs in
+//! `target/real-worker-failures/<test>-<time>/` and prints that path; nothing
+//! deletes those directories automatically. See `evidence`.
 
+mod evidence;
 pub mod proxy;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -767,6 +773,13 @@ pub struct WorkerHarness {
     inspector_port: u16,
     jwks: Option<LocalJwks>,
     worker: Option<WorkerProcess>,
+    /// How many times this harness has started Wrangler; every start after
+    /// the first is a restart and is marked as one in the log.
+    wrangler_starts: usize,
+    /// Script Wrangler runs as `workerd` so its own output is kept (see
+    /// `evidence`); `None` when it could not be written, with the reason in
+    /// the log.
+    workerd_wrapper: Option<PathBuf>,
 }
 
 impl WorkerHarness {
@@ -779,7 +792,17 @@ impl WorkerHarness {
         let persist_dir = root.join("state");
         fs::create_dir_all(&persist_dir)
             .map_err(|error| format!("create persistence directory: {error}"))?;
-        let log_path = root.join("wrangler.log");
+        let log_path = root.join(evidence::WRANGLER_LOG);
+        let workerd_wrapper = match evidence::write_workerd_wrapper(&root, &wrangler) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                evidence::record(
+                    &root,
+                    &format!("workerd output will not be captured: {error}"),
+                );
+                None
+            }
+        };
         let jwks = LocalJwks::start()?;
         let mut harness = Self {
             wrangler,
@@ -791,6 +814,8 @@ impl WorkerHarness {
             inspector_port: 0,
             jwks: Some(jwks),
             worker: None,
+            wrangler_starts: 0,
+            workerd_wrapper,
         };
         for fixture in fixtures {
             harness.r2_put(&fixture.key, &fixture.bytes)?;
@@ -1476,12 +1501,21 @@ impl WorkerHarness {
             .append(true)
             .open(&self.log_path)
             .map_err(|error| format!("open Wrangler log: {error}"))?;
-        writeln!(
-            &log,
-            "\n=== starting wrangler on port {} (Worker builds in this process: {builds}) ===",
-            self.port
-        )
-        .map_err(|error| format!("write Wrangler log header: {error}"))?;
+        self.wrangler_starts += 1;
+        // Timestamped, and every start after the first is called a restart,
+        // so a failure log shows whether the failure followed one.
+        let kind = if self.wrangler_starts == 1 {
+            "start".to_string()
+        } else {
+            format!("RESTART (start #{})", self.wrangler_starts)
+        };
+        evidence::record(
+            &self.root,
+            &format!(
+                "harness {kind}: starting wrangler on port {} (Worker builds in this process: {builds})",
+                self.port
+            ),
+        );
         let stderr = log
             .try_clone()
             .map_err(|error| format!("clone Wrangler log handle: {error}"))?;
@@ -1519,13 +1553,34 @@ impl WorkerHarness {
             .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
             .arg("--var")
             .arg("TEST_ROW_COUNTERS:1")
+            // Evidence flags (wrangler 4.120): `--log-level debug` makes
+            // Wrangler print workerd's debug and info lines too, not only its
+            // warnings, and makes miniflare start workerd with `--verbose`.
+            // miniflare still drops some workerd lines (stack dumps, for
+            // one), which is why workerd's raw output is also copied by the
+            // wrapper below. Wrangler's whole stdout and stderr go to
+            // `wrangler.log`.
             .arg("--log-level")
-            .arg("warn")
+            .arg("debug")
             .arg("--show-interactive-dev-session=false")
             .env("CI", "1")
             .env("NO_COLOR", "1")
+            // Wrangler's timestamped debug log file, which otherwise lands
+            // in the user's global Wrangler directory, goes into the harness
+            // directory so a kept failure includes it. A path ending in
+            // `.log` is used as the file itself.
+            .env(
+                "WRANGLER_LOG_PATH",
+                self.root.join(evidence::WRANGLER_DEBUG_LOG),
+            )
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
+        // miniflare runs `MINIFLARE_WORKERD_PATH` in place of its bundled
+        // workerd; the wrapper copies workerd's raw output, which Wrangler
+        // filters, into `workerd.log`.
+        if let Some(wrapper) = &self.workerd_wrapper {
+            command.env("MINIFLARE_WORKERD_PATH", wrapper);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1606,7 +1661,41 @@ impl WorkerHarness {
     }
 
     pub fn stop_worker(&mut self) {
-        drop(self.worker.take());
+        if let Some(worker) = self.worker.take() {
+            let pid = worker.child.lock().unwrap_or_else(|p| p.into_inner()).id();
+            evidence::record(&self.root, &format!("harness stopping wrangler pid {pid}"));
+            drop(worker);
+        }
+    }
+
+    /// Where this harness kept its failure evidence, if it has kept any.
+    pub fn kept_failure_dir(&self) -> Option<PathBuf> {
+        evidence::kept_dir(&self.root)
+    }
+
+    /// Keep every log of this harness under the target directory and return
+    /// the failure report: the Wrangler process state, the restart timeline,
+    /// the tails of Wrangler's and workerd's own output, and the kept path.
+    fn failure_report(&mut self, reason: &str) -> String {
+        let exited = self.worker.as_mut().map(|worker| {
+            worker
+                .child
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .try_wait()
+        });
+        let workerd = match evidence::dead_workerd(&self.root, self.port) {
+            Some(pid) => format!("workerd pid {pid} has exited"),
+            None => format!("workerds {:?}", evidence::workerds(&self.root, self.port)),
+        };
+        let kept = evidence::keep_line(&self.root, reason);
+        let (count, wrangler_tail) = evidence::tail(&self.log_path, 60);
+        format!(
+            "real Worker on port {} at {reason}: process {exited:?}, {workerd}\n{}\n--- last {count} lines of the Wrangler log ---\n{wrangler_tail}\n{}\n{kept}",
+            self.port,
+            evidence::timeline(&self.root),
+            evidence::workerd_tail(&self.root, self.port),
+        )
     }
 
     fn r2_put(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1662,24 +1751,26 @@ impl Drop for WorkerHarness {
         // Cleanup below deletes the only record of why the runtime failed. A
         // test that panics because the Worker stopped answering would
         // otherwise report just "error sending request", with the Worker's
-        // own exit status and log gone. So when unwinding, print both first.
-        if std::thread::panicking() {
-            let exited = self.worker.as_mut().map(|worker| {
+        // own exit status and log gone. So on a test failure, or when
+        // Wrangler exited without the harness stopping it, keep the logs and
+        // print the report first.
+        let exited_unexpectedly = self.worker.as_mut().is_some_and(|worker| {
+            matches!(
                 worker
                     .child
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .try_wait()
-            });
-            let log = self.logs();
-            let tail: Vec<&str> = log.lines().rev().take(60).collect();
-            eprintln!(
-                "real Worker on port {} at test failure: process {:?}\n--- last {} lines of the Wrangler log ---\n{}",
-                self.port,
-                exited,
-                tail.len(),
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-            );
+                    .try_wait(),
+                Ok(Some(_))
+            )
+        });
+        if std::thread::panicking() || exited_unexpectedly {
+            let reason = if std::thread::panicking() {
+                "test failure"
+            } else {
+                "unexpected Wrangler exit"
+            };
+            eprintln!("{}", self.failure_report(reason));
         }
         self.stop_worker();
         drop(self.jwks.take());
@@ -2345,25 +2436,75 @@ impl WorkerClient {
         request.bearer_auth(bearer)
     }
 
-    fn send(&self, request: RequestBuilder) -> Result<HttpResponse, String> {
-        let response = request.send().map_err(|error| {
-            if let Some(worker) = self.worker.as_ref().and_then(Weak::upgrade) {
-                if let Ok(Some(status)) = worker.lock().unwrap_or_else(|p| p.into_inner()).try_wait() {
-                    let log = fs::read_to_string(&self.log_path).unwrap_or_default();
-                    let tail: Vec<_> = log.lines().rev().take(60).collect();
-                    let thread = thread::current();
-                    let scenario = SCENARIO.get().or_else(|| thread.name()).unwrap_or("unknown scenario");
-                    return format!("local Worker runtime exited ({status}) during {scenario}\n--- last {} lines of the Wrangler log ---\n{}",
-                        tail.len(), tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
-                }
+    /// The error for a request that failed. If the runtime this client was
+    /// made for failed under it (Wrangler exited, or a workerd it started has
+    /// exited), the logs are kept and the error says so, names the scenario,
+    /// and carries the runtime's own last output; otherwise it is just
+    /// `plain`.
+    fn request_failure(&self, plain: String) -> String {
+        // Only a runtime the harness still owns counts: after a deliberate
+        // stop or restart the old handle no longer upgrades.
+        let Some(worker) = self.worker.as_ref().and_then(Weak::upgrade) else {
+            return plain;
+        };
+        let root = self.log_path.parent().unwrap_or(Path::new("."));
+        let port = self
+            .base_url
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(0);
+        // A dying workerd drops its connections before its parent reaps it,
+        // and until then it still counts as alive; so a request can fail a
+        // moment before the death is visible. Look again for up to a second.
+        // Only a failed request against a runtime the harness still owns
+        // pays this.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let exited = loop {
+            let exited = worker.lock().unwrap_or_else(|p| p.into_inner()).try_wait();
+            if matches!(exited, Ok(Some(_)))
+                || evidence::dead_workerd(root, port).is_some()
+                || Instant::now() >= deadline
+            {
+                break exited;
             }
-            format!("Worker request failed: {error}")
-        })?;
+            thread::sleep(Duration::from_millis(50));
+        };
+        let what = match exited {
+            Ok(Some(status)) => format!("local Worker runtime exited ({status})"),
+            // Wrangler can outlive its workerd for a while, or replace it; a
+            // dead workerd is the runtime failing all the same.
+            _ => match evidence::dead_workerd(root, port) {
+                Some(pid) => format!(
+                    "local Worker runtime's workerd (pid {pid}) has exited, Wrangler still running; {plain};"
+                ),
+                None => return plain,
+            },
+        };
+        let (count, tail) = evidence::tail(&self.log_path, 60);
+        let thread = thread::current();
+        let scenario = SCENARIO
+            .get()
+            .or_else(|| thread.name())
+            .unwrap_or("unknown scenario");
+        let kept = evidence::keep_line(root, &format!("Worker request failed during {scenario}"));
+        format!(
+            "{what} during {scenario}\n{}\n--- last {count} lines of the Wrangler log ---\n{tail}\n{}\n{kept}",
+            evidence::timeline(root),
+            evidence::workerd_tail(root, port)
+        )
+    }
+
+    fn send(&self, request: RequestBuilder) -> Result<HttpResponse, String> {
+        let response = request
+            .send()
+            .map_err(|error| self.request_failure(format!("Worker request failed: {error}")))?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
+        // The runtime can die after the headers and before the body.
         let body = response
             .bytes()
-            .map_err(|error| format!("read Worker response: {error}"))?
+            .map_err(|error| self.request_failure(format!("read Worker response: {error}")))?
             .to_vec();
         Ok(HttpResponse {
             status,
@@ -3599,8 +3740,13 @@ mod cascade_tests {
         assert!(error.contains("during killed_worker_scenario"), "{error}");
         assert!(error.contains("runtime crashed"), "{error}");
         assert!(!error.contains("error sending request"), "{error}");
+        let kept = evidence::kept_dir(&root).expect("failure evidence kept");
+        assert!(error.contains(&kept.display().to_string()), "{error}");
         drop(worker);
         fs::remove_dir_all(root).unwrap();
+        // The failure here is deliberate; remove its kept evidence so test
+        // runs do not accumulate directories.
+        fs::remove_dir_all(kept).unwrap();
     }
 
     #[test]
@@ -3631,5 +3777,136 @@ mod cascade_tests {
             "{error}"
         );
         assert!(!error.contains("error sending request"), "{error}");
+        let kept = harness.kept_failure_dir().expect("failure evidence kept");
+        drop(harness);
+        // The failure here is deliberate; remove its kept evidence so test
+        // runs do not accumulate directories.
+        fs::remove_dir_all(kept).unwrap();
+    }
+
+    /// Killing workerd itself, not Wrangler, while requests are in flight
+    /// must leave its own crash output in a kept directory and name that
+    /// directory in the failure.
+    #[cfg(unix)]
+    #[test]
+    fn killed_workerd_keeps_its_own_output_and_names_the_kept_dir() {
+        let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
+            if std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").is_ok() {
+                panic!("required runtime missing");
+            }
+            return;
+        };
+        let mut harness = WorkerHarness::start(wrangler, &[]).unwrap();
+        let client = harness.client_for_account([0x9A; 16]).unwrap();
+        let wrangler_pid = harness.worker.as_ref().unwrap().child.lock().unwrap().id();
+        let started = evidence::workerds(&harness.root, harness.port);
+        let workerd = started
+            .runtime()
+            .expect("wrapper recorded the Worker runtime");
+        assert!(
+            started.proxy().is_some_and(|proxy| proxy != workerd),
+            "{started:?}"
+        );
+        assert_ne!(
+            workerd, wrangler_pid,
+            "the pid must be workerd's, not Wrangler's"
+        );
+        assert_eq!(client.state([0x9A; 16]).unwrap().status, 200);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let requests = thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                in_scenario("killed_workerd_scenario", || {
+                    let mut last = None;
+                    while !stop.load(Ordering::Relaxed) {
+                        last = Some(client.state([0x9A; 16]).map(|response| response.status));
+                        if matches!(last, Some(Err(_))) {
+                            break;
+                        }
+                    }
+                    last
+                })
+            }
+        });
+        thread::sleep(Duration::from_millis(300));
+        // SIGSEGV runs workerd's own crash handler, which writes a
+        // `*** Received signal` banner to its stderr before it dies.
+        unsafe {
+            libc::kill(workerd as libc::pid_t, libc::SIGSEGV);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_alive(workerd) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!process_alive(workerd), "workerd survived SIGSEGV");
+        thread::sleep(Duration::from_millis(500));
+        stop.store(true, Ordering::Relaxed);
+        let in_flight = requests.join().unwrap();
+
+        let report = harness.failure_report("deliberate workerd kill");
+        let kept = harness.kept_failure_dir().expect("failure evidence kept");
+        assert!(report.contains(&kept.display().to_string()), "{report}");
+        assert!(report.contains("lines of workerd's own output"), "{report}");
+        assert!(report.contains("Received signal"), "{report}");
+        let workerd_log = fs::read_to_string(kept.join(format!("workerd-{workerd}.log"))).unwrap();
+        assert!(
+            workerd_log.contains(&format!("workerd pid {workerd} starting")),
+            "{workerd_log}"
+        );
+        assert!(workerd_log.contains("Received signal"), "{workerd_log}");
+        assert!(kept.join(evidence::WORKERD_LOG).is_file());
+        let wrangler_log = fs::read_to_string(kept.join(evidence::WRANGLER_LOG)).unwrap();
+        assert!(
+            wrangler_log.contains("harness start: starting wrangler"),
+            "{wrangler_log}"
+        );
+        assert!(
+            wrangler_log.contains(&format!("workerd pid {workerd} closed its output")),
+            "{wrangler_log}"
+        );
+        // Named after whichever failed first: the in-flight request's
+        // scenario or this test.
+        let name = kept.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("killed_workerd_scenario-")
+                || name.starts_with("cascade_tests__killed_workerd_keeps"),
+            "{}",
+            kept.display()
+        );
+        assert_eq!(
+            kept.parent().unwrap().file_name().unwrap(),
+            "real-worker-failures"
+        );
+        // A request that fails once the runtime is gone names the kept
+        // directory. Whether one fails is up to Wrangler: so far it has
+        // either dropped the connection and exited, or replaced the runtime
+        // first and then exited, so neither request is required to fail. The
+        // in-flight one may also fail before workerd's banner reaches the
+        // log, so only the later one is held to containing it.
+        let after = client_error_after_kill(&harness);
+        if let Some(Err(error)) = &in_flight {
+            assert!(error.contains(&kept.display().to_string()), "{error}");
+        }
+        if let Some(error) = &after {
+            assert!(error.contains(&kept.display().to_string()), "{error}");
+            assert!(error.contains("Received signal"), "{error}");
+        }
+        eprintln!("in-flight request: {in_flight:?}\nrequest after the kill: {after:?}");
+        drop(harness);
+        assert!(
+            kept.join(evidence::WORKERD_LOG).is_file(),
+            "kept dir removed on drop"
+        );
+        // The failure here is deliberate; remove its kept evidence so test
+        // runs do not accumulate directories.
+        fs::remove_dir_all(kept).unwrap();
+    }
+
+    /// A request after workerd died fails, unless Wrangler has replaced the
+    /// runtime in the meantime.
+    fn client_error_after_kill(harness: &WorkerHarness) -> Option<String> {
+        let client = harness.client_for_account([0x9A; 16]).unwrap();
+        client.state([0x9A; 16]).err()
     }
 }
