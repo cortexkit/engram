@@ -70,6 +70,36 @@ struct MintCreds {
     device_pseudonym: [u8; 16],
 }
 
+/// Brings the keystore's control head level with the cloud's after a worker
+/// token mint was refused for a stale head, and leaves a token minted at the
+/// synced head cached on the target it is given. Installed by the module's
+/// mint wrapper (`ensure_worker_token_resyncing` in main.rs), which owns the
+/// keystore file and the chain verification this client does not.
+pub type StaleHeadResync = std::sync::Arc<dyn Fn(&CloudTarget) -> Result<(), String> + Send + Sync>;
+
+thread_local! {
+    /// Set while this thread runs a `StaleHeadResync`. The sync reads the
+    /// chain and roster through `bearer()`; if its own mint were refused again,
+    /// a nested `bearer()` must not start a second sync from inside the first.
+    static IN_STALE_HEAD_RESYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clears `IN_STALE_HEAD_RESYNC` when the sync returns, even by panic.
+struct StaleHeadResyncScope;
+
+impl StaleHeadResyncScope {
+    fn enter() -> Self {
+        IN_STALE_HEAD_RESYNC.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for StaleHeadResyncScope {
+    fn drop(&mut self) {
+        IN_STALE_HEAD_RESYNC.with(|flag| flag.set(false));
+    }
+}
+
 #[derive(Clone)]
 pub struct CloudTarget {
     pub base_url: String,
@@ -87,6 +117,12 @@ pub struct CloudTarget {
     client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
     token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
     mint_creds: std::sync::Arc<std::sync::Mutex<Option<MintCreds>>>,
+    /// How `bearer()` recovers when its mid-run re-mint is refused for a stale
+    /// control head. `None` until the module installs one.
+    stale_head_resync: std::sync::Arc<std::sync::Mutex<Option<StaleHeadResync>>>,
+    /// Serializes those recoveries, so concurrent requests that all hit the
+    /// refusal run one sync and share the token it mints.
+    stale_head_resync_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl CloudTarget {
@@ -98,7 +134,18 @@ impl CloudTarget {
             client: std::sync::Arc::new(std::sync::OnceLock::new()),
             token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             mint_creds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    /// Install the sync `bearer()` runs, once, when its mid-run re-mint is
+    /// refused because the captured control head is no longer the cloud's.
+    pub fn set_stale_head_resync(&self, resync: StaleHeadResync) {
+        *self
+            .stale_head_resync
+            .lock()
+            .expect("stale head resync mutex") = Some(resync);
     }
 
     /// The bearer for non-bootstrap calls: a live worker token when one
@@ -131,8 +178,18 @@ impl CloudTarget {
             // request that needs it, and that request's own retry loop already
             // covers a lost connection. Retrying here too would multiply the
             // two bounds against an unreachable host.
-            if let Ok(token) = self.mint_worker_token_attempts(creds, false) {
-                return token;
+            match self.mint_worker_token_attempts(creds, false) {
+                Ok(token) => return token,
+                // The captured head fell behind during the run (another
+                // device appended a record). Re-minting with the same
+                // credentials can never succeed, so sync once and use the
+                // token minted at the synced head.
+                Err(error) if error.is_stale_head_mint_refusal() => {
+                    if let Some(token) = self.resync_after_stale_head(creds) {
+                        return token;
+                    }
+                }
+                Err(_) => {}
             }
         }
         // No creds (bootstrap-era target) or mint refused: the JWT is
@@ -150,24 +207,78 @@ impl CloudTarget {
             .unwrap_or_default()
     }
 
-    /// Mint with the control head authenticated by the sealed `/sync` reply.
-    /// The keystore is updated only after the paged chain read verifies that
-    /// same head, so a failed mint or chain fetch leaves durable state intact.
+    /// Run the installed `StaleHeadResync` once, after the Worker refused to
+    /// mint a token for the credentials `refused` because their control head is
+    /// no longer its current one, and return the token the sync left cached.
     ///
-    /// Takes the head explicitly rather than a modified keystore because
-    /// `Keystore` is deliberately not `Clone` — it zeroizes its secrets on
-    /// drop, and duplicating them to vary one non-secret field would trade a
-    /// real protection for a convenience.
+    /// Returns `None`, so `bearer()` falls back as it did before, when no sync
+    /// is installed, when this thread is already running one, or when the sync
+    /// fails or leaves no usable token. A request that waited on the lock while
+    /// another one synced takes that sync's token rather than syncing again.
+    fn resync_after_stale_head(&self, refused: &MintCreds) -> Option<String> {
+        if IN_STALE_HEAD_RESYNC.with(std::cell::Cell::get) {
+            return None;
+        }
+        let resync = self
+            .stale_head_resync
+            .lock()
+            .expect("stale head resync mutex")
+            .clone()?;
+        let _serial = self
+            .stale_head_resync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(token) = self.fresh_token_replacing(refused) {
+            return Some(token);
+        }
+        let outcome = {
+            let _scope = StaleHeadResyncScope::enter();
+            resync(self)
+        };
+        if let Err(detail) = outcome {
+            eprintln!("engram: worker token re-mint was refused at a stale control head, and the sync that recovers from it failed: {detail}");
+            return None;
+        }
+        self.fresh_token_replacing(refused)
+    }
+
+    /// The cached token, when it has at least 90 seconds left and was minted
+    /// with the current credentials, and those differ from `refused`.
+    fn fresh_token_replacing(&self, refused: &MintCreds) -> Option<String> {
+        let creds = self.mint_creds.lock().expect("mint creds mutex").clone()?;
+        if creds == *refused {
+            return None;
+        }
+        let now = now_ms() / 1_000;
+        self.token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .filter(|state| state.exp_unix >= now.saturating_add(90))
+            .filter(|state| state.credentials == creds)
+            .map(|state| state.token.clone())
+    }
+
+    /// Mint with the control head and account generation authenticated by the
+    /// sealed `/sync` reply, before either is written to the keystore. The
+    /// keystore is updated only after the paged chain read verifies that same
+    /// head, so a failed mint or chain fetch leaves durable state intact.
+    ///
+    /// Takes the head and generation explicitly rather than a modified
+    /// keystore because `Keystore` is deliberately not `Clone` — it zeroizes
+    /// its secrets on drop, and duplicating them to vary two non-secret fields
+    /// would trade a real protection for a convenience.
     pub fn mint_with_synced_head(
         &self,
         keystore: &crate::keystore::Keystore,
         synced_head: [u8; 32],
+        synced_generation: u32,
     ) -> Result<String, CloudError> {
         let creds = MintCreds {
             device_seed: keystore.device_seed,
             account_id: keystore.account_id,
             control_head: synced_head,
-            account_generation: keystore.account_generation,
+            account_generation: synced_generation,
             device_pseudonym: keystore.device_pseudonym,
         };
         let token = self.mint_worker_token(&creds)?;
@@ -5086,6 +5197,85 @@ mod tests {
         changed.account_generation += 1;
         *target.mint_creds.lock().unwrap() = Some(changed);
         assert_ne!(target.bearer(), "expired-account-jwt");
+    }
+
+    /// A worker token the client accepts: its claims expire in the year 2100.
+    const FAR_FUTURE_WORKER_TOKEN: &str = "hdr.eyJleHAiOjQxMDI0NDQ4MDB9.sig";
+    const STALE_HEAD_REFUSAL: &str = r#"{"code":"device_auth_account_mismatch"}"#;
+
+    fn credentials_at_head(control_head: [u8; 32]) -> super::MintCreds {
+        super::MintCreds {
+            device_seed: [1; 32],
+            account_id: [2; 16],
+            control_head,
+            account_generation: 4,
+            device_pseudonym: [5; 16],
+        }
+    }
+
+    #[test]
+    fn a_mid_run_re_mint_refused_for_a_stale_head_syncs_once_and_uses_the_synced_token() {
+        let (target, server) = upload_server(vec![
+            UploadReply::Http(409, STALE_HEAD_REFUSAL),
+            UploadReply::Http(200, r#"{"token":"hdr.eyJleHAiOjQxMDI0NDQ4MDB9.sig"}"#),
+        ]);
+        // Captured at the start of the run; no token is cached, as when the
+        // first one has expired.
+        *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+        let syncs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&syncs);
+        target.set_stale_head_resync(std::sync::Arc::new(move |target: &CloudTarget| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // What the module's sync leaves behind: a token minted, and its
+            // credentials captured, at the head the cloud now reports.
+            let synced = credentials_at_head([6; 32]);
+            target
+                .mint_worker_token(&synced)
+                .map_err(|error| format!("{error:?}"))?;
+            *target.mint_creds.lock().unwrap() = Some(synced);
+            Ok(())
+        }));
+
+        assert_eq!(target.bearer(), FAR_FUTURE_WORKER_TOKEN);
+        assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            server.join().unwrap(),
+            2,
+            "the refused mint, then the synced one"
+        );
+        // Later requests reuse the synced token without minting or syncing.
+        assert_eq!(target.bearer(), FAR_FUTURE_WORKER_TOKEN);
+        assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_stale_head_recovery_fails_closed_and_never_starts_a_second_sync() {
+        let (target, server) = upload_server(vec![
+            UploadReply::Http(409, STALE_HEAD_REFUSAL),
+            UploadReply::Http(409, STALE_HEAD_REFUSAL),
+        ]);
+        *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+        let syncs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&syncs);
+        target.set_stale_head_resync(std::sync::Arc::new(move |target: &CloudTarget| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The module's sync reads the chain through `bearer()`. Its mint is
+            // refused again here, and it must not start a sync of its own.
+            assert_eq!(target.bearer(), "");
+            Err("the chain read failed".into())
+        }));
+
+        assert_eq!(
+            target.bearer(),
+            "",
+            "no token is presented after a failed recovery"
+        );
+        assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            server.join().unwrap(),
+            2,
+            "the outer mint and the nested one"
+        );
     }
 
     #[test]

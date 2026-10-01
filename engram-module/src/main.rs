@@ -4830,7 +4830,7 @@ impl EngramState {
             if target.ensure_worker_token(&ks).is_err() {
                 if let Some(record) = engram_core::control::record_from_bytes(&wal.control_record) {
                     let projected = engram_core::control::record_hash(&record);
-                    let _ = target.mint_with_synced_head(&ks, projected);
+                    let _ = target.mint_with_synced_head(&ks, projected, ks.account_generation);
                 }
             }
             return self.resume_rotation(&ks, kf, store, &target, wal);
@@ -7927,14 +7927,13 @@ fn sync_chain_settling(
             "sealed sync account generation exceeds the client range".into(),
         )
     })?;
-    kf.advance_synced_auth_fences(synced.current_head, synced_generation)
-        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
-    let minted_ks = kf
-        .load()
-        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
-        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+    // Nothing is persisted until the chain and roster below verify. The mint
+    // uses the synced head and generation in memory only: writing the head
+    // here, before the chain read that also yields its sequence number, would
+    // leave a keystore whose head and sequence disagree whenever a later step
+    // fails, and that is what the rollback check below reads as a rollback.
     target
-        .mint_with_synced_head(&minted_ks, synced.current_head)
+        .mint_with_synced_head(ks, synced.current_head, synced_generation)
         .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
 
     let wires = target.get_chain(&ks.account_id, 0).map_err(|error| {
@@ -8010,22 +8009,18 @@ fn sync_chain_settling(
             "paged control chain and /roster disagree".into(),
         ));
     }
-    let at_our_seq = chain
-        .get(ks.control_seq as usize)
-        .map(engram_core::control::record_hash);
-    if at_our_seq != Some(ks.control_head) {
-        return Err((
-            "chain_rollback_detected".to_string(),
-            format!(
-                "the served chain does not contain this device's verified root at seq {}",
-                ks.control_seq
-            ),
-        ));
-    }
-    if roster.head_seq > ks.control_seq {
-        kf.advance_control_root_with_roster(
+    let hashes: Vec<[u8; 32]> = chain
+        .iter()
+        .map(engram_core::control::record_hash)
+        .collect();
+    check_persisted_root(&hashes, ks.control_seq, ks.control_head)?;
+    if roster.head_seq > ks.control_seq || synced_generation != ks.account_generation {
+        // One write for head, sequence, generation and roster, so no failure
+        // can leave them describing different chain positions.
+        kf.advance_synced_root(
             roster.head,
             roster.head_seq,
+            synced_generation,
             roster
                 .devices
                 .iter()
@@ -8035,6 +8030,47 @@ fn sync_chain_settling(
         .map_err(|error| ("keystore_failed".to_string(), format!("{error:?}")))?;
     }
     Ok(roster.head)
+}
+
+/// Check that a served chain, already verified from genesis, still holds the
+/// control root this device persisted (`persisted_head` at `persisted_seq`).
+/// `chain_hashes[i]` is the record hash at sequence number `i`.
+///
+/// The rule, exactly (the check passes in the first two cases):
+/// - Accepted: the hash at `persisted_seq` is `persisted_head`. This is the
+///   ordinary case.
+/// - Accepted: `persisted_head` is the hash at some sequence number GREATER
+///   than `persisted_seq`. Older builds wrote a synced head to the keystore
+///   before reading the chain, and a failure after that write left the new
+///   head next to the old sequence number. The head is genuine (it is on this
+///   verified chain, whose every record commits to all the records before it)
+///   and only its sequence number lags, so this is a half-finished forward
+///   sync. The caller's normal advance writes the served head and sequence
+///   number and so repairs it. Refusing it instead would fail every later
+///   sync, with nothing able to clear it.
+/// - Refused as `chain_rollback_detected`, anything else: the served chain
+///   does not contain `persisted_head` at all (it is shorter than what this
+///   device verified, or it forked), or contains `persisted_head` only at a
+///   sequence number BELOW `persisted_seq` (this device recorded that head
+///   further along than the served chain has it).
+fn check_persisted_root(
+    chain_hashes: &[[u8; 32]],
+    persisted_seq: u64,
+    persisted_head: [u8; 32],
+) -> Result<(), (String, String)> {
+    let held_at_or_after = usize::try_from(persisted_seq)
+        .ok()
+        .and_then(|seq| chain_hashes.get(seq..))
+        .is_some_and(|tail| tail.contains(&persisted_head));
+    if held_at_or_after {
+        return Ok(());
+    }
+    Err((
+        "chain_rollback_detected".to_string(),
+        format!(
+            "the served chain does not contain this device's verified root at or after seq {persisted_seq}"
+        ),
+    ))
 }
 
 fn hex_to_16(s: &str) -> Option<[u8; 16]> {
@@ -8509,17 +8545,26 @@ fn cloud_worker_target(
 /// falls behind whenever a record lands without this device syncing after it:
 /// another enrolled device appended one, or a mutation's follow-up sync
 /// failed. On that refusal this runs the bearer-less sealed sync once
-/// (`sync_chain_settling`): it persists the cloud's head and generation through
-/// `advance_synced_auth_fences`, mints with them, and verifies the chain before
-/// advancing the persisted root, so the head and its sequence never disagree on
-/// disk. The token is then taken again from the synced keystore. Any other
-/// failure, or a refusal with no keystore file to persist into, is returned as
-/// is, and a refusal of the post-sync mint is not retried again.
+/// (`sync_chain_settling`): it mints with the cloud's head and generation, and
+/// only after the chain and roster verify does it persist head, sequence,
+/// generation and roster in one keystore write, so the head and its sequence
+/// never disagree on disk. The token is then taken again from the synced
+/// keystore. Any other failure, or a refusal with no keystore file to persist
+/// into, is returned as is, and a refusal of the post-sync mint is not retried
+/// again.
+///
+/// With a keystore file, the same one-shot recovery is also installed on the
+/// target for `bearer()`: a publish or sweep can outlive its token, and the
+/// mid-run re-mint signs with the head captured here, which falls behind if
+/// another device appends meanwhile.
 fn ensure_worker_token_resyncing(
     target: &cloud::CloudTarget,
     keystore: &keystore::Keystore,
     kf: Option<&keystore::KeystoreFile>,
 ) -> Result<String, cloud::CloudError> {
+    if let Some(kf) = kf {
+        install_stale_head_resync(target, kf);
+    }
     let refusal = match target.ensure_worker_token(keystore) {
         Err(error) if error.is_stale_head_mint_refusal() => error,
         other => return other,
@@ -8544,6 +8589,24 @@ fn ensure_worker_token_resyncing(
         .flatten()
         .ok_or_else(|| cloud::CloudError::Http("keystore unreadable after sync".into()))?;
     target.ensure_worker_token(&synced)
+}
+
+/// Let `bearer()` recover when its mid-run token re-mint is refused because the
+/// control head it signs with is no longer the cloud's (another device appended
+/// a record during the run). The recovery runs `sync_chain_settling` against
+/// the keystore on disk; that sync mints a token at the cloud's current head
+/// and caches it on `target`, which is the token `bearer()` then presents.
+fn install_stale_head_resync(target: &cloud::CloudTarget, kf: &keystore::KeystoreFile) {
+    let kf = kf.clone();
+    target.set_stale_head_resync(std::sync::Arc::new(move |target: &cloud::CloudTarget| {
+        let current = kf
+            .load()
+            .map_err(|error| format!("keystore unreadable: {error:?}"))?
+            .ok_or_else(|| "keystore missing".to_string())?;
+        sync_chain_settling(target, &current, &kf, None)
+            .map(|_| ())
+            .map_err(|(code, detail)| format!("[{code}] {detail}"))
+    }));
 }
 
 /// `cloud_worker_target` keeping the reason a target could not be built,
@@ -14383,6 +14446,59 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A served chain whose record at sequence number `i` hashes to `[i; 32]`.
+    fn chain_hashes(len: u8) -> Vec<[u8; 32]> {
+        (0..len).map(|seq| [seq; 32]).collect()
+    }
+
+    #[test]
+    fn the_persisted_root_is_accepted_at_its_own_sequence_number() {
+        assert!(check_persisted_root(&chain_hashes(5), 3, [3; 32]).is_ok());
+        assert!(check_persisted_root(&chain_hashes(5), 4, [4; 32]).is_ok());
+    }
+
+    #[test]
+    fn a_head_saved_ahead_of_its_sequence_number_is_repaired_not_refused() {
+        // A sync stored the head of record 4, then failed before storing that
+        // record's sequence number, so the stored sequence number is still 2.
+        assert!(check_persisted_root(&chain_hashes(5), 2, [4; 32]).is_ok());
+        assert!(check_persisted_root(&chain_hashes(5), 0, [1; 32]).is_ok());
+    }
+
+    #[test]
+    fn a_served_chain_that_rolled_back_past_the_persisted_root_is_refused() {
+        let refused = |chain: &[[u8; 32]], seq, head| {
+            check_persisted_root(chain, seq, head)
+                .expect_err("rollback evidence must be refused")
+                .0
+        };
+        // Shorter than what this device verified: the head is not served.
+        assert_eq!(
+            refused(&chain_hashes(3), 4, [4; 32]),
+            "chain_rollback_detected"
+        );
+        // The head and its sequence number agree, but neither is served.
+        assert_eq!(
+            refused(&chain_hashes(4), 4, [4; 32]),
+            "chain_rollback_detected"
+        );
+        // A fork: the sequence number is served, under a different record.
+        assert_eq!(
+            refused(&chain_hashes(5), 3, [0xEE; 32]),
+            "chain_rollback_detected"
+        );
+        // The head is served, but earlier than this device recorded it.
+        assert_eq!(
+            refused(&chain_hashes(5), 3, [1; 32]),
+            "chain_rollback_detected"
+        );
+        // A sequence number too large to index any chain held in memory.
+        assert_eq!(
+            refused(&chain_hashes(5), u64::MAX, [4; 32]),
+            "chain_rollback_detected"
+        );
+    }
 
     #[test]
     fn retention_policy_params_accept_worker_range_and_reject_zero_by_field() {

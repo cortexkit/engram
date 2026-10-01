@@ -175,6 +175,7 @@ impl From<std::io::Error> for KeystoreError {
     }
 }
 
+#[derive(Clone)]
 pub struct KeystoreFile {
     path: PathBuf,
 }
@@ -481,23 +482,37 @@ impl KeystoreFile {
         self.advance_control_root_with_roster(head, seq, Vec::new())
     }
 
-    /// Atomically persist both Cloud Plane v2 auth fences learned from one
-    /// sealed sync reply. Writing them together prevents a restart from pairing
-    /// a new control head with the stale account generation.
-    pub fn advance_synced_auth_fences(
+    /// Persist everything one verified cloud sync learned in a single keystore
+    /// write: the control head, its sequence number, the account generation,
+    /// and the roster at that head.
+    ///
+    /// These must never be written separately. The next sync checks that the
+    /// served chain holds the persisted head at the persisted sequence number,
+    /// so a head saved without its sequence number looks like a rolled-back
+    /// chain to it. Signed requests carry the head and the generation as a
+    /// pair, so a new head saved next to an old generation is refused by the
+    /// Worker. A sequence number lower than the persisted one is rollback
+    /// evidence and is refused, as in `advance_control_root_with_roster`.
+    pub fn advance_synced_root(
         &self,
         head: [u8; 32],
+        seq: u64,
         generation: u32,
+        roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
-        if ks.control_head == head && ks.account_generation == generation {
-            return Ok(());
+        if seq < ks.control_seq {
+            return Err(KeystoreError::Malformed);
         }
         ks.control_head = head;
+        ks.control_seq = seq;
         ks.account_generation = generation;
+        if !roster_devices.is_empty() {
+            ks.roster_devices = roster_devices;
+        }
         self.write_existing(&ks)
     }
 
@@ -608,6 +623,42 @@ mod tests {
         assert_eq!(ks.control_head, [0xC2; 32]);
         assert_eq!(ks.control_seq, 3);
         assert_eq!(ks.account_generation, 4);
+    }
+
+    #[test]
+    fn a_synced_root_writes_head_sequence_generation_and_roster_together() {
+        let dir = tempdir();
+        let kf = KeystoreFile::new(&dir);
+        kf.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
+        kf.advance_control_root([0xC2; 32], 3).unwrap();
+
+        let roster = vec![([0xD1; 32], [0xD2; 16])];
+        kf.advance_synced_root([0xC5; 32], 5, 2, roster.clone())
+            .unwrap();
+        let ks = kf.load().unwrap().unwrap();
+        assert_eq!(
+            (ks.control_head, ks.control_seq, ks.account_generation),
+            ([0xC5; 32], 5, 2)
+        );
+        assert_eq!(ks.roster_devices, roster);
+
+        // A lower sequence number is refused, and refusing it writes nothing.
+        assert!(kf
+            .advance_synced_root([0xC4; 32], 4, 3, Vec::new())
+            .is_err());
+        let ks = kf.load().unwrap().unwrap();
+        assert_eq!(
+            (ks.control_head, ks.control_seq, ks.account_generation),
+            ([0xC5; 32], 5, 2)
+        );
     }
 
     #[test]
