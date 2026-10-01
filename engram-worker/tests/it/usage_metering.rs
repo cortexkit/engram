@@ -15,7 +15,7 @@ mod sql_state {
     }
 }
 
-#[path = "../src/rows_sql.rs"]
+#[path = "../../src/rows_sql.rs"]
 mod rows_sql;
 
 use rows_sql::metering::{self, IngestOutcome, IngestResponse, MeterDelta, HOUR_MS};

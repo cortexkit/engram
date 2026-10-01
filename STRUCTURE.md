@@ -14,7 +14,7 @@ engram/
 │   ├── src/main.rs         subc handshake, management ops, scheduling
 │   ├── src/cloud.rs        cloud HTTP client and publish driver
 │   ├── src/session/        session writer and lease driver
-│   ├── tests/              module E2E (cloud_v2.rs, skeleton_e2e.rs)
+│   ├── tests/              module E2E (it/cloud_v2.rs, it/skeleton_e2e.rs)
 │   └── examples/fleet_op.rs  operator client for a live daemon
 ├── engram-worker/          Cloudflare Worker + Durable Objects (wasm)
 │   ├── src/lib.rs          edge router, credential tables, size caps

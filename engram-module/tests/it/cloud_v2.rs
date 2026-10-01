@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod support;
+use crate::support;
 
 use std::{
     io::{Read, Write},

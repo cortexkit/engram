@@ -14,7 +14,7 @@ mod sql_state {
 }
 
 use engram_worker_harness as real_worker;
-#[path = "../src/rows_sql.rs"]
+#[path = "../../src/rows_sql.rs"]
 mod rows_sql;
 
 use ed25519_dalek::SigningKey;
@@ -3914,7 +3914,7 @@ fn a_rolled_back_publication_restamps_reused_objects_left_unreferenced() {
 /// Wall time of the head commit (every HeadCasPage and the HeadCasCommit)
 /// for a ~60k-object publication over SqlRows on an in-memory SQLite. Not a
 /// gate: run with
-/// `cargo test --release -p engram-worker --test publish_v2 -- --ignored --nocapture head_commit_time`.
+/// `cargo test --release -p engram-worker --test it head_commit_time -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn head_commit_time_at_sixty_thousand_objects() {

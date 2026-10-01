@@ -630,7 +630,7 @@ fn a_page_db_whose_own_consolidated_closure_cannot_fit_is_refused_typed_with_not
 /// Pages moved and bytes staged with and without escalation on a database of
 /// 16,000 pages fragmented to about 2C live slabs by 24 rounds of 5% churn
 /// (one row in 80, one page in 20). Run with
-/// `cargo test --release -p engram-core --test cap_escalation -- --ignored --nocapture`.
+/// `cargo test --release -p engram-core --test it cap_escalation:: -- --ignored --nocapture`.
 #[test]
 #[ignore = "measurement; prints numbers rather than asserting a bound"]
 fn measure_escalation_cost_on_a_fragmented_database() {

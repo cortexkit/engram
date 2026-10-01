@@ -21,7 +21,7 @@
 //! real `backup.run` to a stub owner module and check the attestation the
 //! owner received.
 
-mod support;
+use crate::support;
 
 use std::{
     process::Stdio,
