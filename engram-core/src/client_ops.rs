@@ -96,6 +96,92 @@ pub enum PublishRouteReply {
     JournalAppended,
 }
 
+/// Where the account Durable Object spent one HeadCas request, sent beside
+/// the reply as an optional `timing` member. It is diagnostic only: a client
+/// that ignores it (every client built before it existed decodes the body as
+/// a bare [`PublishRouteReply`], whose decoder skips unknown members) behaves
+/// exactly as before, and a missing or malformed member reads as `None`.
+///
+/// Every `_ms` figure is a difference of the Worker clock (`Date.now()`).
+/// Deployed Workers advance that clock only across I/O, so purely
+/// synchronous work, such as SQLite statements, can read as zero there; a
+/// phase that reads high spent its time waiting on I/O. Two costs are in no
+/// field at all, the edge Worker's own hop and CPU time the clock did not
+/// see, and appear only in the client's round trip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublishTiming {
+    /// From the object receiving the request to its reply being built.
+    pub total_ms: u64,
+    /// Reading the request body and decoding its JSON.
+    pub decode_ms: u64,
+    /// SQL before the storage transaction: the publish schema check, the
+    /// control head, and the object and claim lookups for the R2 checks.
+    pub sql_read_ms: u64,
+    /// Total time spent awaiting R2 calls, and how many calls were made.
+    pub r2_ms: u64,
+    pub r2_calls: u64,
+    /// The storage transaction: in-transaction reads (the declaration
+    /// overlay and keyed lookups), effect application and the commit.
+    pub transaction_ms: u64,
+    /// The part of `transaction_ms` spent applying effects.
+    pub apply_ms: u64,
+    /// Bookkeeping after the route answered: recording the account id and
+    /// the request's usage, and re-arming the object's alarm.
+    pub after_ms: u64,
+    /// `total_ms` minus every phase above (`apply_ms` is inside
+    /// `transaction_ms` and is not subtracted twice).
+    pub other_ms: u64,
+    /// SQL statements the request issued through its counting wrapper.
+    pub sql_statements: u64,
+    /// Rows the request's route counters saw read and written.
+    pub rows_read: u64,
+    pub rows_written: u64,
+}
+
+/// The body shape that carries [`PublishTiming`]: only its `timing` member
+/// is read, so the reply fields beside it are skipped.
+#[derive(Deserialize)]
+struct PublishTimingMember {
+    #[serde(default)]
+    timing: Option<PublishTiming>,
+}
+
+impl PublishTiming {
+    /// Add `other` field by field, saturating, to total several requests.
+    pub fn accumulate(&mut self, other: &Self) {
+        self.total_ms = self.total_ms.saturating_add(other.total_ms);
+        self.decode_ms = self.decode_ms.saturating_add(other.decode_ms);
+        self.sql_read_ms = self.sql_read_ms.saturating_add(other.sql_read_ms);
+        self.r2_ms = self.r2_ms.saturating_add(other.r2_ms);
+        self.r2_calls = self.r2_calls.saturating_add(other.r2_calls);
+        self.transaction_ms = self.transaction_ms.saturating_add(other.transaction_ms);
+        self.apply_ms = self.apply_ms.saturating_add(other.apply_ms);
+        self.after_ms = self.after_ms.saturating_add(other.after_ms);
+        self.other_ms = self.other_ms.saturating_add(other.other_ms);
+        self.sql_statements = self.sql_statements.saturating_add(other.sql_statements);
+        self.rows_read = self.rows_read.saturating_add(other.rows_read);
+        self.rows_written = self.rows_written.saturating_add(other.rows_written);
+    }
+
+    /// The `timing` member of a publish reply body, if it has a readable one.
+    /// Never an error: timing must not be able to fail a publish.
+    pub fn from_reply_body(body: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<PublishTimingMember>(body)
+            .ok()
+            .and_then(|member| member.timing)
+    }
+
+    /// `reply` serialized with this timing as its `timing` member.
+    pub fn reply_body(&self, reply: &PublishRouteReply) -> serde_json::Result<serde_json::Value> {
+        let mut body = serde_json::to_value(reply)?;
+        if let serde_json::Value::Object(fields) = &mut body {
+            fields.insert("timing".into(), serde_json::to_value(self)?);
+        }
+        Ok(body)
+    }
+}
+
 const RESERVATION_RECEIPT_DOMAIN: &[u8] = b"engram/v2/reservation-receipt\0";
 const CLAIM_RECEIPT_DOMAIN: &[u8] = b"engram/v2/claim-receipt\0";
 const CLAIM_BATCH_DOMAIN: &[u8] = b"engram/v2/claim-batch\0";
@@ -907,6 +993,51 @@ pub fn device_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A HeadCas reply with timing beside it still decodes, unchanged, as the
+    /// bare reply every older client expects, and the timing reads back.
+    #[test]
+    fn head_cas_replies_carry_optional_timing_that_older_decoders_ignore() {
+        let timing = PublishTiming {
+            total_ms: 9,
+            r2_ms: 4,
+            r2_calls: 2,
+            sql_statements: 17,
+            ..PublishTiming::default()
+        };
+        for reply in [
+            PublishRouteReply::HeadCasBegun,
+            PublishRouteReply::HeadCasPageReady { next_cursor: 256 },
+            PublishRouteReply::HeadCasCommitted,
+        ] {
+            let body = serde_json::to_vec(&timing.reply_body(&reply).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<PublishRouteReply>(&body).unwrap(),
+                reply,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(PublishTiming::from_reply_body(&body), Some(timing));
+            let bare = serde_json::to_vec(&reply).unwrap();
+            assert_eq!(PublishTiming::from_reply_body(&bare), None);
+        }
+        // A timing with fields this build does not know, or missing ones,
+        // still reads; one of the wrong shape reads as absent.
+        let newer = br#"{"ok":"head_cas_begun","timing":{"total_ms":3,"later_field":1}}"#;
+        assert_eq!(
+            PublishTiming::from_reply_body(newer),
+            Some(PublishTiming {
+                total_ms: 3,
+                ..PublishTiming::default()
+            })
+        );
+        let malformed = br#"{"ok":"head_cas_begun","timing":"slow"}"#;
+        assert_eq!(PublishTiming::from_reply_body(malformed), None);
+        assert_eq!(
+            serde_json::from_slice::<PublishRouteReply>(malformed).unwrap(),
+            PublishRouteReply::HeadCasBegun
+        );
+    }
 
     #[test]
     fn receipt_macs_bind_reservation_and_exact_ordered_claim_batch() {

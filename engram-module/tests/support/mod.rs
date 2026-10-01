@@ -124,7 +124,44 @@ impl Drop for ModuleProcess {
     }
 }
 
+/// Every stderr line of a module process started with
+/// `open_engram_route_with_storage_logged`, in order. Each line is also
+/// echoed to the test's own stderr, so a failing test still shows it.
+#[derive(Clone, Default)]
+pub(crate) struct ModuleLog {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ModuleLog {
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Copy the child's stderr into this log until the child closes it.
+    fn follow(&self, stderr: tokio::process::ChildStderr) {
+        use tokio::io::AsyncBufReadExt;
+        let lines = std::sync::Arc::clone(&self.lines);
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                eprintln!("{line}");
+                lines
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(line);
+            }
+        });
+    }
+}
+
 fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
+    spawn_engram_module_with(subc_connection_file, None)
+}
+
+fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>) -> ModuleProcess {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ck-engram"));
     command
         .arg("--subc")
@@ -134,9 +171,16 @@ fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
             "XDG_CONFIG_HOME",
             subc_connection_file.parent().unwrap().join("config"),
         )
-        .stderr(process::Stdio::inherit())
+        .stderr(if log.is_some() {
+            process::Stdio::piped()
+        } else {
+            process::Stdio::inherit()
+        })
         .kill_on_drop(true);
-    let child = command.spawn().expect("spawn ck-engram");
+    let mut child = command.spawn().expect("spawn ck-engram");
+    if let Some(log) = log {
+        log.follow(child.stderr.take().expect("piped module stderr"));
+    }
     ModuleProcess { child }
 }
 
@@ -295,6 +339,16 @@ pub(crate) async fn open_engram_route_with_storage(
     open_route_on(start_daemon_with_storage().await).await
 }
 
+/// `open_engram_route_with_storage` whose module's stderr is kept in the
+/// returned `ModuleLog`, for tests that assert on what the module logs.
+pub(crate) async fn open_engram_route_with_storage_logged(
+) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32), ModuleLog) {
+    let daemon = start_daemon_with_storage().await;
+    let log = ModuleLog::default();
+    let (module, consumer, route) = start_module_route_with(&daemon, Some(&log)).await;
+    (daemon, module, consumer, route, log)
+}
+
 async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
     let (module, consumer, route) = start_module_route(&daemon).await;
     (daemon, module, consumer, route)
@@ -325,7 +379,14 @@ pub(crate) async fn crash_and_restart_engram_route(
 }
 
 async fn start_module_route(daemon: &TestDaemon) -> (ModuleProcess, TcpStream, (u16, u32)) {
-    let module = spawn_engram_module(&daemon.connection_file_path);
+    start_module_route_with(daemon, None).await
+}
+
+async fn start_module_route_with(
+    daemon: &TestDaemon,
+    log: Option<&ModuleLog>,
+) -> (ModuleProcess, TcpStream, (u16, u32)) {
+    let module = spawn_engram_module_with(&daemon.connection_file_path, log);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("engram-e2e-project");
     std::fs::create_dir_all(&project_root).unwrap();
