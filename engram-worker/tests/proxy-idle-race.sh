@@ -59,6 +59,7 @@ for _ in $(seq 1 120); do
   kill -0 "$pid" 2>/dev/null || { echo "Wrangler exited during startup" >&2; cat "$work/wrangler.log" >&2; exit 2; }
   sleep 0.5
 done
+curl -sf -m 5 "http://127.0.0.1:$port/" >/dev/null || { echo "Wrangler did not become ready" >&2; cat "$work/wrangler.log" >&2; exit 2; }
 
 set +e
 python3 - "$port" "$work/wrangler.log" <<'EOF'
