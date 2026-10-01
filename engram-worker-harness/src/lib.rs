@@ -9,7 +9,7 @@
 //!
 //! The test binary also runs as part of `cargo test -p engram-worker`. If the
 //! pinned `engram-worker/node_modules/.bin/wrangler` executable is absent or is
-//! not version 4.120.0, every named test is reported as ignored with a `SKIPPED`
+//! not version 4.145.0, every named test is reported as ignored with a `SKIPPED`
 //! reason that names the missing prerequisite. Once Wrangler is present, a
 //! startup or Worker-build failure is a test failure; there is no simulated
 //! fallback. Wrangler is always invoked with `--local`, all listeners bind to
@@ -128,7 +128,18 @@ impl<T> Drop for ScenarioGuard<'_, T> {
     }
 }
 
-const WRANGLER_VERSION: &str = "4.120.0";
+/// Must match `engram-worker/package.json`. Wrangler 4.130.0 is the floor:
+/// before it, `wrangler dev` exited whenever its proxy's forwarded request to
+/// the Worker runtime failed. That proxy reuses keep-alive connections to the
+/// runtime, and both sides drop an idle connection after 5 seconds, so a
+/// request forwarded on a connection idle for about 5 seconds can meet the
+/// runtime's close and fail with "Network connection lost" (workers-sdk issues
+/// 4562 and 14641). Under 4.120 that killed the runtime in the middle of a
+/// test; since 4.130 the proxy retries a GET or HEAD that hit this, and any
+/// other failed request is answered with a 500 while the dev server keeps
+/// running (workers-sdk pull requests 15207 and 15252).
+/// `engram-worker/tests/proxy-idle-race.sh` reproduces it against any Wrangler.
+const WRANGLER_VERSION: &str = "4.145.0";
 const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
 const WORKER_TOKEN_SEED: [u8; 32] = [0xC7; 32];
@@ -1553,7 +1564,7 @@ impl WorkerHarness {
             .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
             .arg("--var")
             .arg("TEST_ROW_COUNTERS:1")
-            // Evidence flags (wrangler 4.120): `--log-level debug` makes
+            // Evidence flags (wrangler 4.145): `--log-level debug` makes
             // Wrangler print workerd's debug and info lines too, not only its
             // warnings, and makes miniflare start workerd with `--verbose`.
             // miniflare still drops some workerd lines (stack dumps, for
