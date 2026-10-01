@@ -4816,9 +4816,11 @@ impl EngramState {
             .enrollment()
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            // No keystore file, so no re-sync on a stale-head refusal: a
-            // resumed rotation recovers its credential from the head the
-            // rotation record projects (below) and reads the chain itself.
+            // The keystore file is deliberately withheld, so a stale-head mint
+            // refusal is not re-synced here. A resumed rotation instead mints
+            // at the head its saved KEY_ROTATE record produces once it has
+            // landed (that record's hash, below), and `resume_rotation` reads
+            // the chain itself to learn whether it did.
             let target = cloud_worker_target(params, &ks, None)
                 .or_else(|| cloud_target(params))
                 .ok_or((
