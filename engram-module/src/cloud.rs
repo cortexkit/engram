@@ -1642,6 +1642,15 @@ impl CloudError {
         }
         self
     }
+
+    /// True for the Worker's refusal to mint a worker token because the
+    /// request was signed at a control head other than the account's current
+    /// one (`auth_routes.rs:prepare_auth`). The device's persisted head is
+    /// then behind the cloud's, and a sync is what brings it level.
+    pub fn is_stale_head_mint_refusal(&self) -> bool {
+        matches!(self, Self::Rejected(409, detail)
+            if publish_refusal_token(detail, "device_auth_account_mismatch"))
+    }
 }
 
 fn publish_refusal_token(detail: &str, token: &str) -> bool {
