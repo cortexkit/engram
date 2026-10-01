@@ -1,7 +1,7 @@
 //! Unit and property tests for Cloud Plane v2 `SqlRows`, `CountingSql`,
 //! statement builder chunking, and counter semantics.
 
-#[path = "../src/rows_sql.rs"]
+#[path = "../../src/rows_sql.rs"]
 pub mod rows_sql;
 use rows_sql::*;
 use std::sync::atomic::Ordering;

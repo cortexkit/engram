@@ -22,7 +22,7 @@ pub fn sample_power() -> Power {
     {
         // An empty environment: pmset needs none, and a child must not
         // inherit the credentials the daemon handed this process (see
-        // tests/launch_nonce_source_scan.rs).
+        // tests/it/launch_nonce_source_scan.rs).
         let out = std::process::Command::new("/usr/bin/pmset")
             .env_clear()
             .args(["-g", "batt"])

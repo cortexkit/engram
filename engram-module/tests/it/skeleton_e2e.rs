@@ -16,7 +16,7 @@
 //!     stop-loudly discipline observed on the wire, not just in unit
 //!     tests.
 
-mod support;
+use crate::support;
 
 use std::time::{Duration, Instant};
 
@@ -618,7 +618,7 @@ async fn selective_restore_filters_entries_and_fails_closed() {
 /// verify the account state advanced. `#[ignore]` because it needs a
 /// deployed engram-worker + the dev JWT fixture; run explicitly:
 ///   ENGRAM_WORKER_URL=https://... ENGRAM_JWT_SEED=path \
-///   cargo test -p engram-module --test skeleton_e2e -- --ignored
+///   cargo test -p engram-module --test it skeleton_e2e:: -- --ignored
 #[tokio::test]
 #[ignore]
 async fn live_cloud_backup_publishes() {

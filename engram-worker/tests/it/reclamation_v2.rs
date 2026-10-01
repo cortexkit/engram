@@ -11,7 +11,7 @@ mod sql_state {
     }
 }
 
-#[path = "../src/rows_sql.rs"]
+#[path = "../../src/rows_sql.rs"]
 mod rows_sql;
 
 use engram_core::cloud::reclamation::{

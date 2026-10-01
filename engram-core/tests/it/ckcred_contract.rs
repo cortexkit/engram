@@ -64,14 +64,14 @@ fn load(raw: &str, samples_key: &str) -> Fixture {
 
 fn account() -> Fixture {
     load(
-        include_str!("fixtures/account-jwt-sample.json"),
+        include_str!("../fixtures/account-jwt-sample.json"),
         "account_jwt_samples",
     )
 }
 
 fn attestation() -> Fixture {
     load(
-        include_str!("fixtures/engram-attestation-sample.json"),
+        include_str!("../fixtures/engram-attestation-sample.json"),
         "attestation_samples",
     )
 }
@@ -86,7 +86,7 @@ fn two_key_overlap_account_profile_rows_match_ckcred_contract() {
     const EPOCH_PUSH: &str = "accept at valid_unix_s; reject at epoch_push_expired_beyond_skew_unix_s (a verifier with clock tolerance correctly ACCEPTS at the tight epoch_push_expired_unix_s)";
 
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/two-key-overlap-samples.json"))
+        serde_json::from_str(include_str!("../fixtures/two-key-overlap-samples.json"))
             .expect("two-key overlap fixture parses");
     let samples = fixture["samples"]
         .as_object()
@@ -526,7 +526,7 @@ fn base64_decode(s: &str) -> Vec<u8> {
 /// so a JWKS format drift fails here, not at a cutover.
 #[test]
 fn live_prod_jwks_snapshot_parses() {
-    let raw = include_str!("fixtures/live-prod-jwks-snapshot.json");
+    let raw = include_str!("../fixtures/live-prod-jwks-snapshot.json");
     let keys = parse_jwks(raw).expect("live prod JWKS must parse");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].kid, "acct-2026-07-15");
