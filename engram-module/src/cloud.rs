@@ -2074,6 +2074,90 @@ struct PublishUploadCounts {
 struct CommitPhaseTiming {
     head_pages: u64,
     elapsed_ms: u64,
+    /// Where the Worker says the commit's HeadCas requests (begin, every
+    /// page, commit) spent their time.
+    server: ServerCommitTiming,
+}
+
+/// The Worker's per-phase timings (`PublishTiming`) summed over a head
+/// commit's requests, with the client round trips of the same requests, so
+/// that round trip minus server time isolates the network and everything else
+/// outside the account object. A Worker that sends no timing leaves this
+/// zero, with `timed_requests=0` saying so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ServerCommitTiming {
+    /// Requests whose reply carried a timing; only these are summed.
+    timed_requests: u64,
+    round_trip_ms: u64,
+    server: engram_core::client_ops::PublishTiming,
+}
+
+impl ServerCommitTiming {
+    fn add(
+        &mut self,
+        timing: &engram_core::client_ops::PublishTiming,
+        round_trip: std::time::Duration,
+    ) {
+        self.timed_requests = self.timed_requests.saturating_add(1);
+        self.round_trip_ms = self
+            .round_trip_ms
+            .saturating_add(round_trip.as_millis() as u64);
+        self.server.accumulate(timing);
+    }
+
+    /// Round trip not accounted for by the account object.
+    fn network_ms(&self) -> u64 {
+        self.round_trip_ms.saturating_sub(self.server.total_ms)
+    }
+
+    fn to_json(self) -> serde_json::Value {
+        let server = &self.server;
+        serde_json::json!({
+            "timedRequests": self.timed_requests,
+            "roundTripMs": self.round_trip_ms,
+            "networkMs": self.network_ms(),
+            "totalMs": server.total_ms,
+            "decodeMs": server.decode_ms,
+            "sqlReadMs": server.sql_read_ms,
+            "r2Ms": server.r2_ms,
+            "r2Calls": server.r2_calls,
+            "transactionMs": server.transaction_ms,
+            "applyMs": server.apply_ms,
+            "afterMs": server.after_ms,
+            "otherMs": server.other_ms,
+            "sqlStatements": server.sql_statements,
+            "rowsRead": server.rows_read,
+            "rowsWritten": server.rows_written,
+        })
+    }
+}
+
+impl std::fmt::Display for ServerCommitTiming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let server = &self.server;
+        write!(
+            f,
+            "timed_requests={} round_trip_ms={} server_ms={} network_ms={} \
+             server_decode_ms={} server_sql_read_ms={} server_r2_ms={} server_r2_calls={} \
+             server_transaction_ms={} server_apply_ms={} server_after_ms={} server_other_ms={} \
+             server_sql_statements={} server_rows_read={} server_rows_written={}",
+            self.timed_requests,
+            self.round_trip_ms,
+            server.total_ms,
+            self.network_ms(),
+            server.decode_ms,
+            server.sql_read_ms,
+            server.r2_ms,
+            server.r2_calls,
+            server.transaction_ms,
+            server.apply_ms,
+            server.after_ms,
+            server.other_ms,
+            server.sql_statements,
+            server.rows_read,
+            server.rows_written,
+        )
+    }
 }
 
 impl CommitPhaseTiming {
@@ -2092,6 +2176,7 @@ impl CommitPhaseTiming {
             "requests": self.requests(),
             "elapsedMs": self.elapsed_ms,
             "msPerRequest": self.ms_per_request(),
+            "server": self.server.to_json(),
         })
     }
 }
@@ -2100,11 +2185,12 @@ impl std::fmt::Display for CommitPhaseTiming {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "v2 head commit took head_pages={} requests={} elapsed_ms={} ms_per_request={}",
+            "v2 head commit took head_pages={} requests={} elapsed_ms={} ms_per_request={} {}",
             self.head_pages,
             self.requests(),
             self.elapsed_ms,
-            self.ms_per_request()
+            self.ms_per_request(),
+            self.server
         )
     }
 }
@@ -2646,7 +2732,7 @@ impl CloudTarget {
         p: &PublishArgs<'_>,
     ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
         use engram_core::client_ops::{
-            PublishEnvelope, PublishRequest, PublishRouteReply, PUBLICATION_PAGE_CAP,
+            PublishEnvelope, PublishRequest, PublishRouteReply, PublishTiming, PUBLICATION_PAGE_CAP,
         };
 
         // The Worker checks the declaration page by page, in canonical order,
@@ -2710,7 +2796,11 @@ impl CloudTarget {
             )
             .map_err(|error| CloudError::Http(error.into()))?,
         )?;
+        // The Worker's per-phase timing for every HeadCas reply that carried
+        // one, totalled with the client round trips of those same requests.
+        let server_timing = std::cell::RefCell::new(ServerCommitTiming::default());
         let publish_once = |body: &[u8]| -> Result<PublishRouteReply, AttemptError> {
+            let sent = std::time::Instant::now();
             let reply = exchange(
                 self.client()
                     .post(&publish_url)
@@ -2718,6 +2808,7 @@ impl CloudTarget {
                     .header("content-type", "application/json")
                     .body(body.to_vec()),
             )?;
+            let round_trip = sent.elapsed();
             if reply.status != 200 {
                 let text = reply.error_text();
                 self.maybe_discard_stale_token(reply.status, &text);
@@ -2727,9 +2818,15 @@ impl CloudTarget {
                 ))
                 .into());
             }
-            serde_json::from_slice::<PublishRouteReply>(&reply.body).map_err(|error| {
-                CloudError::Http(format!("invalid publish response: {error}")).into()
-            })
+            let decoded = serde_json::from_slice::<PublishRouteReply>(&reply.body).map_err(
+                |error| -> AttemptError {
+                    CloudError::Http(format!("invalid publish response: {error}")).into()
+                },
+            )?;
+            if let Some(timing) = PublishTiming::from_reply_body(&reply.body) {
+                server_timing.borrow_mut().add(&timing, round_trip);
+            }
+            Ok(decoded)
         };
         // Reserve, ClaimBatch, HeadCasBegin and HeadCasPage: the Worker answers
         // an exact replay as it answered the first attempt
@@ -3080,6 +3177,8 @@ impl CloudTarget {
         }
 
         let commit_started = std::time::Instant::now();
+        // Only the head commit's own requests are totalled.
+        server_timing.replace(ServerCommitTiming::default());
         let mut head_page_requests = 0u64;
         match retrying("publish head begin", || publish_once(&begin_body))? {
             PublishRouteReply::HeadCasBegun => {}
@@ -3155,6 +3254,7 @@ impl CloudTarget {
                 let timing = CommitPhaseTiming {
                     head_pages: head_page_requests,
                     elapsed_ms: commit_started.elapsed().as_millis() as u64,
+                    server: *server_timing.borrow(),
                 };
                 eprintln!("engram: {timing}");
                 commit_timing = Some(timing);
@@ -4063,7 +4163,22 @@ mod tests {
                         stream.shutdown(std::net::Shutdown::Both).unwrap();
                         continue;
                     }
-                    serde_json::to_vec(&reply).unwrap()
+                    // HeadCas replies carry a timing as the real Worker's do:
+                    // one R2 call and two statements each, and every duration
+                    // zero, so the server total never exceeds the round trip.
+                    let timing = client_ops::PublishTiming {
+                        r2_calls: 1,
+                        sql_statements: 2,
+                        ..client_ops::PublishTiming::default()
+                    };
+                    match reply {
+                        PublishRouteReply::HeadCasBegun
+                        | PublishRouteReply::HeadCasPageReady { .. }
+                        | PublishRouteReply::HeadCasCommitted => {
+                            serde_json::to_vec(&timing.reply_body(&reply).unwrap()).unwrap()
+                        }
+                        _ => serde_json::to_vec(&reply).unwrap(),
+                    }
                 };
                 write!(
                     stream,
@@ -4838,10 +4953,28 @@ mod tests {
         let phase = &response["commitPhase"];
         assert_eq!(phase["headPages"], serde_json::json!(3), "{response}");
         assert_eq!(phase["requests"], serde_json::json!(5), "{response}");
+        // The fake Worker times each of the five HeadCas replies at one R2
+        // call and two statements, and the commit sums all five.
+        let server = &phase["server"];
+        assert_eq!(server["timedRequests"], serde_json::json!(5), "{response}");
+        assert_eq!(server["r2Calls"], serde_json::json!(5), "{response}");
+        assert_eq!(server["sqlStatements"], serde_json::json!(10), "{response}");
+        let round_trip_ms = server["roundTripMs"].as_u64().expect("roundTripMs");
+        assert_eq!(server["networkMs"], serde_json::json!(round_trip_ms));
         let timing = CommitPhaseTiming {
             head_pages: phase["headPages"].as_u64().unwrap(),
             elapsed_ms: phase["elapsedMs"].as_u64().expect("elapsedMs is reported"),
+            server: ServerCommitTiming {
+                timed_requests: 5,
+                round_trip_ms,
+                server: client_ops::PublishTiming {
+                    r2_calls: 5,
+                    sql_statements: 10,
+                    ..client_ops::PublishTiming::default()
+                },
+            },
         };
+        assert_eq!(timing.to_json(), *phase, "{response}");
         assert_eq!(
             phase["msPerRequest"],
             serde_json::json!(timing.elapsed_ms / 5)
@@ -4852,6 +4985,12 @@ mod tests {
             "requests=5",
             &format!("elapsed_ms={}", timing.elapsed_ms),
             &format!("ms_per_request={}", timing.elapsed_ms / 5),
+            "timed_requests=5",
+            &format!("round_trip_ms={round_trip_ms}"),
+            "server_ms=0",
+            &format!("network_ms={round_trip_ms}"),
+            "server_r2_calls=5",
+            "server_sql_statements=10",
         ] {
             assert!(line.contains(field), "{line} lacks {field}");
         }

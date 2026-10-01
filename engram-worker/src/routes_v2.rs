@@ -87,6 +87,23 @@ async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
         .await
 }
 
+/// The wire reply for a HeadCas step, or `None` for any other publish reply.
+fn head_cas_route_reply(
+    reply: &rows_sql::PublishReply,
+) -> Option<engram_core::client_ops::PublishRouteReply> {
+    use engram_core::client_ops::PublishRouteReply;
+    match reply {
+        rows_sql::PublishReply::HeadCasBegun => Some(PublishRouteReply::HeadCasBegun),
+        rows_sql::PublishReply::HeadCasPageReady { next_cursor } => {
+            Some(PublishRouteReply::HeadCasPageReady {
+                next_cursor: *next_cursor,
+            })
+        }
+        rows_sql::PublishReply::HeadCasCommitted => Some(PublishRouteReply::HeadCasCommitted),
+        _ => None,
+    }
+}
+
 fn publish_response<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -170,19 +187,13 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
                 claim_receipt: receipt,
             })
         }
-        (_, rows_sql::PublishReply::HeadCasBegun) => {
-            Response::from_json(&PublishRouteReply::HeadCasBegun)
-        }
-        (_, rows_sql::PublishReply::HeadCasPageReady { next_cursor }) => {
-            Response::from_json(&PublishRouteReply::HeadCasPageReady { next_cursor })
-        }
-        (_, rows_sql::PublishReply::HeadCasCommitted) => {
-            Response::from_json(&PublishRouteReply::HeadCasCommitted)
-        }
         (_, rows_sql::PublishReply::JournalAppended) => {
             Response::from_json(&PublishRouteReply::JournalAppended)
         }
-        _ => Response::error("publish response did not match request", 500),
+        (_, reply) => match head_cas_route_reply(&reply) {
+            Some(route_reply) => Response::from_json(&route_reply),
+            None => Response::error("publish response did not match request", 500),
+        },
     }
 }
 
@@ -289,12 +300,18 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(named("reclamation", response));
     }
     if req.method() == Method::Post && path.ends_with("/publish") {
+        // Per-phase wall time for a HeadCas reply (`PublishTiming`). The clock
+        // advances only across I/O, so these split waiting time, not CPU time.
+        let mut timing = engram_core::client_ops::PublishTiming::default();
+        let route_started = rows_sql::wall_clock_ms();
         if let Err(error) = rows.prepare_publish_schema() {
             return Some(Response::error(
                 format!("publish storage unavailable: {error}"),
                 500,
             ));
         }
+        let decode_started = rows_sql::wall_clock_ms();
+        timing.sql_read_ms = decode_started.saturating_sub(route_started);
         let body = match req.bytes().await {
             Ok(body) => body,
             Err(_) => return Some(Response::error("malformed publish request", 400)),
@@ -310,6 +327,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(_) => return Some(Response::error("malformed publish request", 400)),
         };
         drop(body);
+        let lookups_started = rows_sql::wall_clock_ms();
+        timing.decode_ms = lookups_started.saturating_sub(decode_started);
         let control_head = match rows.control_head() {
             Ok(control_head) => control_head,
             Err(error) => return Some(Response::error(error.to_string(), 500)),
@@ -361,6 +380,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Ok(pending) => pending,
                 Err(error) => return Some(Response::error(error.to_string(), 500)),
             };
+            timing.sql_read_ms = timing
+                .sql_read_ms
+                .saturating_add(rows_sql::wall_clock_ms().saturating_sub(lookups_started));
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
             for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
                 // Only an upload this publication claimed has bytes to look
@@ -377,6 +399,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
                     continue;
                 };
+                let r2_started = rows_sql::wall_clock_ms();
                 let matched = crate::objects::r2_object_matches_binding(
                     &account_do.env,
                     account,
@@ -385,6 +408,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     &binding.wire_b3,
                 )
                 .await;
+                timing.r2_ms = timing
+                    .r2_ms
+                    .saturating_add(rows_sql::wall_clock_ms().saturating_sub(r2_started));
+                timing.r2_calls = timing.r2_calls.saturating_add(1);
                 // One R2 HEAD (class B) whatever it found.
                 rows.counting()
                     .counters()
@@ -434,6 +461,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         // a lifecycle act) must refuse this publish rather than commit it
         // against a roster it no longer matches. The refusal is the same typed
         // `control_head_mismatch` a client already recovers from by syncing.
+        let phases = Arc::clone(&rows.counting().counters().phases);
+        let apply_before = phases.apply_ms.load(Ordering::SeqCst);
+        let transaction_started = rows_sql::wall_clock_ms();
         let result = account_do
             .in_row_transaction(rows, move |publish_rows| {
                 if publish_rows.control_head()? != expected_head {
@@ -463,12 +493,26 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             })
             .await
             .and_then(|outcome| outcome);
+        timing.transaction_ms = rows_sql::wall_clock_ms().saturating_sub(transaction_started);
+        timing.apply_ms = phases
+            .apply_ms
+            .load(Ordering::SeqCst)
+            .saturating_sub(apply_before);
         return Some(match result {
             Ok(reply) => {
                 let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
                 let Some(account_id) = hex_to_array::<16>(account) else {
                     return Some(Response::error("malformed account id", 400));
                 };
+                // The account object attaches the timing once its own
+                // bookkeeping after this route has run, so that is counted too.
+                if let Some(route_reply) = head_cas_route_reply(&reply) {
+                    phases.stash_publish(rows_sql::PendingPublishTiming {
+                        reply: route_reply,
+                        timing,
+                        answered_at_ms: rows_sql::wall_clock_ms(),
+                    });
+                }
                 publish_response(
                     rows,
                     account_do,

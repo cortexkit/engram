@@ -372,7 +372,8 @@ impl EngramAccountDo {
             }
         }
         self.rearm_publish_alarm(&rows).await?;
-        self.attach_test_counters(response?, &counters)
+        let response = attach_publish_timing(response?, &counters, request_now)?;
+        self.attach_test_counters(response, &counters)
     }
 
     /// Test-only controls for the usage drain, reachable only when the
@@ -886,6 +887,45 @@ impl EngramAccountDo {
         .await?;
         Ok(report)
     }
+}
+
+/// Give a HeadCas reply its `timing` member (`PublishTiming`), completed now
+/// that the bookkeeping after the route (usage record, alarm re-arm) has run.
+/// The publish route leaves its reply and measured phases in the request's
+/// `PhaseTally` only when it answered a HeadCas step successfully; this
+/// rebuilds that same reply with the timing beside it. Any other response
+/// passes through untouched.
+fn attach_publish_timing(
+    response: Response,
+    counters: &rows_sql::RequestCounters,
+    request_started: u64,
+) -> Result<Response> {
+    let Some(pending) = counters.phases.take_publish() else {
+        return Ok(response);
+    };
+    if response.status_code() != 200 {
+        return Ok(response);
+    }
+    let now = rows_sql::wall_clock_ms();
+    let mut timing = pending.timing;
+    timing.after_ms = now.saturating_sub(pending.answered_at_ms);
+    timing.total_ms = now.saturating_sub(request_started);
+    timing.other_ms = timing.total_ms.saturating_sub(
+        timing
+            .decode_ms
+            .saturating_add(timing.sql_read_ms)
+            .saturating_add(timing.r2_ms)
+            .saturating_add(timing.transaction_ms)
+            .saturating_add(timing.after_ms),
+    );
+    timing.sql_statements = counters.phases.sql_statements.load(Ordering::SeqCst);
+    let rows = counters.snapshot();
+    timing.rows_read = rows.rows_read;
+    timing.rows_written = rows.rows_written;
+    let body = timing
+        .reply_body(&pending.reply)
+        .map_err(|error| Error::RustError(error.to_string()))?;
+    Response::from_json(&body)
 }
 
 impl EngramAccountDo {

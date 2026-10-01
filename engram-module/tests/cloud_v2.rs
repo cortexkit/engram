@@ -41,7 +41,8 @@ async fn serial_async() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 use support::{
-    control_rpc, open_engram_route_with_storage, route_request_with, CLOUD_WORK_TIMEOUT, MODULE_ID,
+    control_rpc, open_engram_route_with_storage, open_engram_route_with_storage_logged,
+    route_request_with, CLOUD_WORK_TIMEOUT, MODULE_ID,
 };
 
 fn required_runtime() -> Option<std::path::PathBuf> {
@@ -1983,6 +1984,141 @@ fn a_declaration_larger_than_one_request_publishes_and_restores() {
         assert_eq!(
             std::fs::read(restored.join("configs_tree/notes.txt")).unwrap(),
             b"oversized declaration fixture\n"
+        );
+        drop(daemon);
+    });
+}
+
+/// The numeric value of `name=` in a space-separated log line.
+fn log_field(line: &str, name: &str) -> u64 {
+    let prefix = format!("{name}=");
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("{line} lacks {name}"))
+        .parse()
+        .unwrap_or_else(|error| panic!("{name} in {line}: {error}"))
+}
+
+/// The real Worker times each HeadCas request it answers, and the module's
+/// one commit log line carries those timings summed over the commit:
+/// `timed_requests` equals `requests` (every reply carried a timing), the
+/// account object's total (`server_ms`) fits inside the client's summed round
+/// trips (`round_trip_ms`), the server phases add up to that total, and the
+/// R2 checks were counted (`server_r2_calls`).
+#[test]
+fn the_head_commit_log_line_carries_the_workers_phase_totals() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account_id = [0xD7; 16];
+    let worker_client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = worker_client.account_jwt().to_string();
+    let worker_url = worker.base_url().to_string();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (daemon, _module, mut consumer, route, log) =
+            open_engram_route_with_storage_logged().await;
+        let enrolled = rpc(
+            &mut consumer,
+            route,
+            10,
+            "engram.enroll",
+            serde_json::json!({
+                "accountJwt": account_jwt,
+                "quotaBytes": 1024_u64 * 1024 * 1024,
+            }),
+        )
+        .await;
+        let recovery_code = enrolled["result"]["recoveryCode"].as_str().unwrap();
+        rpc(
+            &mut consumer,
+            route,
+            11,
+            "engram.recovery_confirm",
+            serde_json::json!({ "recoveryCode": recovery_code }),
+        )
+        .await;
+
+        let source = daemon.temp_dir.join("commit-timing-src");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/notes.txt"), b"commit timing fixture\n").unwrap();
+        let descriptor = daemon.temp_dir.join("commit-timing-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        )
+        .unwrap();
+        let published = rpc(
+            &mut consumer,
+            route,
+            12,
+            "backup.run",
+            serde_json::json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "workerUrl": worker_url,
+                "accountJwt": account_jwt,
+            }),
+        )
+        .await;
+        assert!(published.get("error").is_none(), "{published}");
+
+        let lines = log.lines();
+        let commits: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("v2 head commit took"))
+            .collect();
+        assert_eq!(commits.len(), 1, "one commit line per publish: {lines:#?}");
+        let line = commits[0];
+        let requests = log_field(line, "requests");
+        assert!(requests >= 3, "begin, a page and the commit: {line}");
+        assert_eq!(
+            log_field(line, "timed_requests"),
+            requests,
+            "every HeadCas reply from this Worker carries its timing: {line}"
+        );
+        let round_trip_ms = log_field(line, "round_trip_ms");
+        let server_ms = log_field(line, "server_ms");
+        assert!(
+            server_ms <= round_trip_ms,
+            "the account object's time fits inside the round trip: {line}"
+        );
+        assert_eq!(log_field(line, "network_ms"), round_trip_ms - server_ms, "{line}");
+        assert!(
+            round_trip_ms <= log_field(line, "elapsed_ms"),
+            "the round trips are part of the commit's wall time: {line}"
+        );
+        let phases: u64 = [
+            "server_decode_ms",
+            "server_sql_read_ms",
+            "server_r2_ms",
+            "server_transaction_ms",
+            "server_after_ms",
+            "server_other_ms",
+        ]
+        .iter()
+        .map(|name| log_field(line, name))
+        .sum();
+        assert_eq!(phases, server_ms, "the phases add up to the server total: {line}");
+        assert!(
+            log_field(line, "server_apply_ms") <= log_field(line, "server_transaction_ms"),
+            "{line}"
+        );
+        // A first generation's manifest is an upload this publication claimed
+        // and has not yet been accepted, so HeadCasBegin checks its bytes
+        // with an R2 HEAD: at least one call must have been counted.
+        assert!(log_field(line, "server_r2_calls") >= 1, "{line}");
+        assert!(
+            log_field(line, "server_sql_statements") >= requests,
+            "every request reads rows: {line}"
         );
         drop(daemon);
     });

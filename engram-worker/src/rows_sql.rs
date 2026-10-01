@@ -176,6 +176,70 @@ pub struct UsageTally {
     pub bookkeeping_rows_written: AtomicU64,
 }
 
+/// Milliseconds since the Unix epoch, for measuring where a request spends
+/// its time. In a Worker this is `Date.now()`. Deployed Workers freeze that
+/// clock while code runs and move it forward only when the code awaits I/O
+/// (an R2 call, a storage commit), so synchronous work such as a SQLite
+/// statement can measure as zero: a phase measured with it shows time spent
+/// waiting, which is what the publish timing is for. Natively (the row
+/// tests) it is the system clock, because `Date` exists only under wasm.
+pub fn wall_clock_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        worker::Date::now().as_millis()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or_default()
+    }
+}
+
+/// A HeadCas reply the publish route built. The account object sends it only
+/// after its own bookkeeping that runs once the route has answered (usage
+/// record, alarm re-arm), so the reply's timing can include that work too.
+#[derive(Debug, Clone)]
+pub struct PendingPublishTiming {
+    pub reply: engram_core::client_ops::PublishRouteReply,
+    /// Every phase the route measured; `after_ms`, `other_ms`, `total_ms`
+    /// and the request-wide counts are filled in when the reply leaves.
+    pub timing: engram_core::client_ops::PublishTiming,
+    /// When the route finished, so the bookkeeping after it can be timed.
+    pub answered_at_ms: u64,
+}
+
+/// Per-request timing inputs collected below the route: the statement count
+/// and effect-application time come from inside `SqlRows`, where the route
+/// cannot see them separately.
+#[derive(Debug, Default)]
+pub struct PhaseTally {
+    pub sql_statements: AtomicU64,
+    pub apply_ms: AtomicU64,
+    pub publish: Mutex<Option<PendingPublishTiming>>,
+}
+
+impl PhaseTally {
+    fn count_statement(&self) {
+        self.sql_statements.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn stash_publish(&self, pending: PendingPublishTiming) {
+        *self
+            .publish
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(pending);
+    }
+
+    pub fn take_publish(&self) -> Option<PendingPublishTiming> {
+        self.publish
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+}
+
 /// The per-request counter collector.
 #[derive(Debug, Clone)]
 pub struct RequestCounters {
@@ -187,6 +251,7 @@ pub struct RequestCounters {
     pub instance_nonce: String,
     pub gauge: Arc<InstanceGauge>,
     pub usage: Arc<UsageTally>,
+    pub phases: Arc<PhaseTally>,
 }
 
 impl RequestCounters {
@@ -201,6 +266,7 @@ impl RequestCounters {
             instance_nonce: gauge.nonce.clone(),
             gauge,
             usage: Arc::new(UsageTally::default()),
+            phases: Arc::new(PhaseTally::default()),
         }
     }
 
@@ -657,6 +723,7 @@ impl<B: SqlBackend> CountingSql<B> {
 
     /// Direct statement execution outside trait reports rows read/written.
     pub fn exec_direct(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        self.counters.phases.count_statement();
         let (affected, read) = self.backend.execute_with_reads(sql, params)?;
         self.counters
             .rows_written
@@ -670,6 +737,7 @@ impl<B: SqlBackend> CountingSql<B> {
 
     /// A usage-buffer write: metered, but outside the route's row counters.
     pub fn exec_usage(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        self.counters.phases.count_statement();
         let (affected, read) = self.backend.execute_with_reads(sql, params)?;
         let usage = &self.counters.usage;
         usage
@@ -687,6 +755,7 @@ impl<B: SqlBackend> CountingSql<B> {
         sql: &str,
         params: &[SqlParam],
     ) -> Result<Vec<Tracked<T>>, String> {
+        self.counters.phases.count_statement();
         let (rows, count) = self.backend.query_typed::<T>(sql, params)?;
         self.counters
             .usage
@@ -704,6 +773,7 @@ impl<B: SqlBackend> CountingSql<B> {
         sql: &str,
         params: &[SqlParam],
     ) -> Result<Vec<Tracked<Vec<u8>>>, String> {
+        self.counters.phases.count_statement();
         let raw_rows = self.backend.query_rows(sql, params)?;
         let count = raw_rows.len() as u64;
         self.counters.rows_read.fetch_add(count, Ordering::SeqCst);
@@ -721,6 +791,7 @@ impl<B: SqlBackend> CountingSql<B> {
         sql: &str,
         params: &[SqlParam],
     ) -> Result<Vec<Tracked<T>>, String> {
+        self.counters.phases.count_statement();
         let (rows, count) = self.backend.query_typed::<T>(sql, params)?;
         self.counters
             .rows_read
@@ -4073,14 +4144,21 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        let started = wall_clock_ms();
         self.ensure_publish_schema()?;
-        match self.apply_effects_atomically(effects) {
+        let result = match self.apply_effects_atomically(effects) {
             Err(RowsError::Storage(error)) if error.contains("task_key") => {
                 self.prepare_publish_schema()?;
                 self.apply_effects_atomically(effects)
             }
             result => result,
-        }
+        };
+        self.counting
+            .counters
+            .phases
+            .apply_ms
+            .fetch_add(wall_clock_ms().saturating_sub(started), Ordering::SeqCst);
+        result
     }
 }
 
