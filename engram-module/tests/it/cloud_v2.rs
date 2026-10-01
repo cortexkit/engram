@@ -4179,3 +4179,295 @@ fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds(
         daemon
     });
 }
+
+/// The control head the Worker holds now: the hash of its chain's last record.
+fn worker_head(client: &engram_worker_harness::WorkerClient, account_id: [u8; 16]) -> [u8; 32] {
+    let (_, chain) = worker_chain(client, account_id);
+    engram_core::control::record_hash(chain.last().expect("the chain has a genesis record"))
+}
+
+/// The control head this module has persisted in its keystore.
+fn persisted_head(temp_dir: &std::path::Path) -> [u8; 32] {
+    bytes::<32>(&read_keystore(temp_dir), "control_head")
+}
+
+/// `backup.status`'s `gc` block, read through `worker_url`. The block is
+/// rendered from the `/state` read the status call makes with a worker token,
+/// so it shows that read's failure in `error` when the token cannot be minted.
+async fn status_gc(
+    consumer: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    worker_url: &str,
+    account_jwt: &str,
+) -> Value {
+    let status = rpc(
+        consumer,
+        route,
+        corr,
+        "backup.status",
+        json!({ "workerUrl": worker_url, "accountJwt": account_jwt }),
+    )
+    .await;
+    status["result"]["gc"].clone()
+}
+
+/// A signed lifecycle act leaves the device holding the Worker's new control
+/// head, so the worker-token reads after it succeed.
+///
+/// The Worker mints a worker token only for a request signed at its current
+/// control head (`device_auth_account_mismatch` otherwise), and
+/// `engram.retention_set` appends a `RetentionPolicySet` record that moves
+/// that head. A token is minted straight from the head the keystore persisted
+/// BEFORE `backup.status` runs, because the status read re-syncs on a stale
+/// head refusal and would otherwise hide a module that kept its old head.
+#[test]
+fn a_retention_change_leaves_the_device_at_the_workers_new_control_head() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xF1; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let mut client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (_code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let device = SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed"));
+        let head_before = tokio::task::block_in_place(|| worker_head(&client, account_id));
+
+        let set = rpc(
+            &mut consumer,
+            route,
+            20,
+            "engram.retention_set",
+            json!({ "keepGenerations": 30, "keepDays": 30, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(set["result"]["applied"], json!(true), "{set}");
+        let head_after = tokio::task::block_in_place(|| worker_head(&client, account_id));
+        assert_ne!(head_before, head_after, "the retention record moved the Worker's head");
+
+        let persisted = persisted_head(&daemon.temp_dir);
+        let minted = tokio::task::block_in_place(|| {
+            device_auth(&mut client, account_id, &device, persisted, 0x51)
+        });
+        assert_eq!(
+            minted.status,
+            200,
+            "a worker token must mint at the head the device persisted: {}",
+            minted.text()
+        );
+        assert_eq!(persisted, head_after, "the keystore holds the Worker's head");
+
+        let gc = status_gc(&mut consumer, route, 21, &worker_url, &account_jwt).await;
+        assert_eq!(gc["error"], Value::Null, "{gc}");
+        assert_eq!(gc["retentionKeepDays"], json!(30), "{gc}");
+        assert_eq!(persisted_head(&daemon.temp_dir), head_after);
+        daemon
+    });
+}
+
+/// A worker-token read recovers when the Worker's control head moved without
+/// this module syncing past it.
+///
+/// A `RetentionPolicySet` signed by this device's key is landed straight on
+/// the Worker, as another enrolled device's append would be, so the module's
+/// persisted head is one record behind. `backup.status` mints a worker token
+/// for its `/state` read; that mint is refused `device_auth_account_mismatch`,
+/// and the module must sync once and mint again instead of reporting the `gc`
+/// block as unavailable.
+#[test]
+fn a_worker_token_read_recovers_after_the_head_moved_elsewhere() {
+    use engram_core::control::{LifecycleAct, RecordBody};
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xF2; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (_code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let device = SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed"));
+        let before = persisted_head(&daemon.temp_dir);
+
+        let record = tokio::task::block_in_place(|| {
+            let (_, chain) = worker_chain(&client, account_id);
+            let record = engram_core::control::sign_record(
+                engram_core::control::record_hash(chain.last().unwrap()),
+                chain.len() as u64,
+                &device,
+                RecordBody::Lifecycle(LifecycleAct::RetentionPolicySet {
+                    keep_generations: 30,
+                    keep_days: Some(30),
+                }),
+            );
+            let landed = client
+                .post_v2(
+                    account_id,
+                    "lifecycle",
+                    &json!({
+                        "operation": "signed_act",
+                        "record": engram_core::control::record_to_bytes(&record),
+                    }),
+                    V2Credential::AccountJwt,
+                )
+                .expect("POST /lifecycle");
+            assert_eq!(landed.status, 200, "{}", landed.text());
+            record
+        });
+        let moved = engram_core::control::record_hash(&record);
+        assert_eq!(
+            tokio::task::block_in_place(|| worker_head(&client, account_id)),
+            moved
+        );
+        assert_eq!(
+            persisted_head(&daemon.temp_dir),
+            before,
+            "the module has not seen the record the Worker now ends with"
+        );
+        assert_ne!(before, moved);
+
+        let gc = status_gc(&mut consumer, route, 20, &worker_url, &account_jwt).await;
+        assert_eq!(gc["error"], Value::Null, "{gc}");
+        assert_eq!(gc["retentionKeepDays"], json!(30), "{gc}");
+        assert_eq!(
+            persisted_head(&daemon.temp_dir),
+            moved,
+            "the recovery persisted the Worker's head"
+        );
+        daemon
+    });
+}
+
+/// A lifecycle act that landed when the sync after it failed is reported as
+/// both: the act landed, and the device's control head was not brought level.
+///
+/// A recording proxy refuses every sealed-sync challenge once the lifecycle
+/// request has been forwarded, so `engram.retention_set` lands its record and
+/// then fails the follow-up sync. The error must say both things, the record
+/// must be on the Worker, and once the proxy forwards again the next
+/// worker-token read closes the gap.
+#[test]
+fn a_failed_sync_after_a_landed_retention_change_reports_both_outcomes() {
+    use engram_core::control::{LifecycleAct, RecordBody};
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xF3; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (_code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let device_pubkey = SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed"))
+            .verifying_key()
+            .to_bytes();
+        let before = persisted_head(&daemon.temp_dir);
+
+        let mut act_forwarded = false;
+        proxy.set_refusal(Some(Box::new(move |request| {
+            if request.path.ends_with("/lifecycle") {
+                act_forwarded = true;
+                return false;
+            }
+            act_forwarded && request.path.contains("/sync-challenge")
+        })));
+        let failed = rpc_error(
+            &mut consumer,
+            route,
+            20,
+            "engram.retention_set",
+            json!({ "keepGenerations": 30, "keepDays": 30, "workerUrl": proxy_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(failed["code"], "landed_unreconciled", "{failed}");
+        let text = failed.to_string();
+        assert!(text.contains("landed in the cloud"), "{failed}");
+        assert!(text.contains("cloud_sync_failed"), "{failed}");
+        assert!(
+            proxy.take_requests().iter().any(|request| request.refused),
+            "the failure must be the proxy's refusal of the follow-up sync"
+        );
+
+        let (_, chain) = tokio::task::block_in_place(|| worker_chain(&client, account_id));
+        let tail = chain.last().unwrap();
+        assert_eq!(
+            tail.body,
+            RecordBody::Lifecycle(LifecycleAct::RetentionPolicySet {
+                keep_generations: 30,
+                keep_days: Some(30),
+            }),
+            "the retention record landed"
+        );
+        assert_eq!(tail.signer_pubkey, device_pubkey);
+        assert_eq!(
+            persisted_head(&daemon.temp_dir),
+            before,
+            "the failed sync left the persisted head behind"
+        );
+
+        proxy.set_refusal(None);
+        let gc = status_gc(&mut consumer, route, 21, &proxy_url, &account_jwt).await;
+        assert_eq!(gc["error"], Value::Null, "{gc}");
+        assert_eq!(gc["retentionKeepDays"], json!(30), "{gc}");
+        assert_eq!(
+            persisted_head(&daemon.temp_dir),
+            engram_core::control::record_hash(tail)
+        );
+        daemon
+    });
+}

@@ -3645,7 +3645,7 @@ impl EngramState {
         // credential once.
         let worker_target_or_reason = enrollment
             .as_ref()
-            .map(|ks| cloud_worker_target_or_reason(params, ks));
+            .map(|ks| cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()));
         let worker_target = worker_target_or_reason
             .as_ref()
             .and_then(|result| result.as_ref().ok());
@@ -4397,7 +4397,8 @@ impl EngramState {
                     "challenge was not issued by this device".into(),
                 ));
             }
-            let Some(target) = cloud_worker_target(params, &ks).or_else(|| cloud_target(params))
+            let Some(target) =
+                cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
             else {
                 return Err((
                     "cloud_required".into(),
@@ -4476,7 +4477,9 @@ impl EngramState {
             intent
         };
 
-        let Some(target) = cloud_worker_target(params, &ks).or_else(|| cloud_target(params)) else {
+        let Some(target) =
+            cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
+        else {
             return Err((
                 "cloud_required".into(),
                 "enrollment approval requires the cloud control plane".into(),
@@ -4813,7 +4816,12 @@ impl EngramState {
             .enrollment()
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            let target = cloud_worker_target(params, &ks)
+            // The keystore file is deliberately withheld, so a stale-head mint
+            // refusal is not re-synced here. A resumed rotation instead mints
+            // at the head its saved KEY_ROTATE record produces once it has
+            // landed (that record's hash, below), and `resume_rotation` reads
+            // the chain itself to learn whether it did.
+            let target = cloud_worker_target(params, &ks, None)
                 .or_else(|| cloud_target(params))
                 .ok_or((
                     "cloud_required".into(),
@@ -5317,7 +5325,7 @@ impl EngramState {
                         .into(),
                 )
             })?;
-            let target = cloud_worker_target(params, &ks)
+            let target = cloud_worker_target(params, &ks, Some(kf))
                 .or_else(|| cloud_target(params))
                 .ok_or((
                     "cloud_required".into(),
@@ -5637,7 +5645,7 @@ impl EngramState {
         // and the caller sees only bearer()'s fallback error, which names the
         // expired account JWT instead of the refusal that actually decided the
         // request.
-        let mint_outcome = match target.ensure_worker_token(&ks) {
+        let mint_outcome = match ensure_worker_token_resyncing(&target, &ks, Some(kf)) {
             Ok(_) => "ok".to_string(),
             Err(error) => {
                 let detail = format!("{error:?}");
@@ -5720,6 +5728,20 @@ impl EngramState {
                     account_id: ks.account_id,
                 })
                 .map_err(store_error)?;
+            // The request appended a signed `PurgeRequest`, moving the cloud's
+            // control head. The sweep below outlives one worker token, and its
+            // re-mints sign at the head the last sync learned, which the
+            // Worker refuses for any head but its current one. Syncing here
+            // moves both the persisted head and the re-mint credentials past
+            // the new record. The local intent is recorded first, so a failed
+            // sync leaves a re-run on the resume branch above.
+            sync_chain(&target, &ks, kf).map_err(|failure| {
+                let (code, message) = landed_but_unreconciled("the purge request", failure);
+                (
+                    code,
+                    format!("{message}; re-run engram.purge with the same confirmation phrase to resume the sweep"),
+                )
+            })?;
         }
 
         // Drive slices until the sweep reports terminal. Each call deletes at
@@ -5870,6 +5892,12 @@ impl EngramState {
         let result = target
             .quota_adjust(ks.account_id, &signer, new_quota)
             .map_err(cloud_route_error)?;
+        // Lowering the quota appends a signed `QuotaLower` record, which moves
+        // the cloud's control head; the Worker refuses to mint a worker token
+        // for any other head, so sync before reporting success. A raise moves
+        // nothing, and the sync then only confirms the head this device holds.
+        sync_chain(&target, &ks, kf)
+            .map_err(|failure| landed_but_unreconciled("the quota change", failure))?;
         Ok(json!({
             "ok": true,
             "quotaBytes": result["quotaBytes"],
@@ -5942,7 +5970,7 @@ impl EngramState {
         let cloud = self.enrollment().zip(cloud_target(params));
         let worker_token = cloud
             .as_ref()
-            .map(|(ks, target)| target.ensure_worker_token(ks));
+            .map(|(ks, target)| ensure_worker_token_resyncing(target, ks, self.keystore.as_ref()));
         let token_last_seq = cloud
             .as_ref()
             .and_then(|(ks, target)| read_session_token_fields(target, ks, session_ref).ok())
@@ -6328,8 +6356,7 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let classification =
             if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
-                target
-                    .ensure_worker_token(&ks)
+                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 let generation = target
                     .current_generation(&ks.account_id)
@@ -6385,8 +6412,7 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target
-                    .ensure_worker_token(&ks)
+                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
             }
@@ -6509,8 +6535,7 @@ impl EngramState {
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target
-                    .ensure_worker_token(&ks)
+                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
             }
@@ -6593,7 +6618,7 @@ impl EngramState {
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         if let Some((ks, target)) = self.enrollment().and_then(|ks| {
-            cloud_worker_target(params, &ks)
+            cloud_worker_target(params, &ks, self.keystore.as_ref())
                 .or_else(|| cloud_target(params))
                 .map(|target| (ks, target))
         }) {
@@ -6741,8 +6766,7 @@ impl EngramState {
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target
-                    .ensure_worker_token(&ks)
+                ensure_worker_token_resyncing(&target, &ks, self.keystore.as_ref())
                     .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
             }
@@ -8472,8 +8496,54 @@ fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
 fn cloud_worker_target(
     params: &serde_json::Value,
     keystore: &keystore::Keystore,
+    kf: Option<&keystore::KeystoreFile>,
 ) -> Option<cloud::CloudTarget> {
-    cloud_worker_target_or_reason(params, keystore).ok()
+    cloud_worker_target_or_reason(params, keystore, kf).ok()
+}
+
+/// Mint (or reuse) the worker token for `keystore`, recovering once when the
+/// persisted control head has fallen behind the cloud's.
+///
+/// The Worker mints only for a request signed at its current control head and
+/// refuses any other as `device_auth_account_mismatch`. The persisted head
+/// falls behind whenever a record lands without this device syncing after it:
+/// another enrolled device appended one, or a mutation's follow-up sync
+/// failed. On that refusal this runs the bearer-less sealed sync once
+/// (`sync_chain_settling`): it persists the cloud's head and generation through
+/// `advance_synced_auth_fences`, mints with them, and verifies the chain before
+/// advancing the persisted root, so the head and its sequence never disagree on
+/// disk. The token is then taken again from the synced keystore. Any other
+/// failure, or a refusal with no keystore file to persist into, is returned as
+/// is, and a refusal of the post-sync mint is not retried again.
+fn ensure_worker_token_resyncing(
+    target: &cloud::CloudTarget,
+    keystore: &keystore::Keystore,
+    kf: Option<&keystore::KeystoreFile>,
+) -> Result<String, cloud::CloudError> {
+    let refusal = match target.ensure_worker_token(keystore) {
+        Err(error) if error.is_stale_head_mint_refusal() => error,
+        other => return other,
+    };
+    let Some(kf) = kf else {
+        return Err(refusal);
+    };
+    // The keystore on disk, not the caller's copy: another thread may have
+    // synced since the caller loaded it.
+    let Ok(Some(current)) = kf.load() else {
+        return Err(refusal);
+    };
+    if let Err((code, detail)) = sync_chain_settling(target, &current, kf, None) {
+        return Err(cloud::CloudError::Http(format!(
+            "worker token mint was refused at a stale control head ({refusal:?}), \
+             and the sync that recovers from it failed [{code}]: {detail}"
+        )));
+    }
+    let synced = kf
+        .load()
+        .ok()
+        .flatten()
+        .ok_or_else(|| cloud::CloudError::Http("keystore unreadable after sync".into()))?;
+    target.ensure_worker_token(&synced)
 }
 
 /// `cloud_worker_target` keeping the reason a target could not be built,
@@ -8483,10 +8553,10 @@ fn cloud_worker_target(
 fn cloud_worker_target_or_reason(
     params: &serde_json::Value,
     keystore: &keystore::Keystore,
+    kf: Option<&keystore::KeystoreFile>,
 ) -> Result<cloud::CloudTarget, WorkerTargetUnavailable> {
     let target = cloud_target(params).ok_or(WorkerTargetUnavailable::NotConfigured)?;
-    target
-        .ensure_worker_token(keystore)
+    ensure_worker_token_resyncing(&target, keystore, kf)
         .map_err(|error| WorkerTargetUnavailable::MintFailed(format!("{error:?}")))?;
     Ok(target)
 }
@@ -8779,9 +8849,18 @@ fn sync_cloud(
 
 #[derive(Debug)]
 enum SignedOperationError {
-    Preparation { code: String, message: String },
+    Preparation {
+        code: String,
+        message: String,
+    },
     Cloud(cloud::CloudError),
     Stale,
+    /// The operation landed in the cloud, but the sync that follows it failed,
+    /// so this device's persisted control head may still be behind the cloud's.
+    LandedUnreconciled {
+        code: String,
+        message: String,
+    },
 }
 
 impl SignedOperationError {
@@ -8793,13 +8872,40 @@ impl SignedOperationError {
                 "signed_operation_stale".into(),
                 "operation remained stale after one fresh-head retry".into(),
             ),
+            Self::LandedUnreconciled { code, message } => {
+                landed_but_unreconciled("the signed operation", (code, message))
+            }
         }
     }
+}
+
+/// The route error for a cloud mutation that landed when the sync after it
+/// failed. It names both outcomes, so a caller neither repeats a mutation that
+/// already applied nor trusts a local control head that is still behind the
+/// cloud's. The next signed operation syncs before it acts, and a worker-token
+/// mint refused for a stale head re-syncs once
+/// (`ensure_worker_token_resyncing`), so the gap closes on the next cloud call
+/// that reaches the Worker.
+fn landed_but_unreconciled(operation: &str, (code, message): (String, String)) -> (String, String) {
+    (
+        "landed_unreconciled".into(),
+        format!(
+            "{operation} landed in the cloud, but syncing this device's control head \
+             afterwards failed [{code}]: {message}"
+        ),
+    )
 }
 
 /// Build and submit a normal signed operation from a verified current chain
 /// and generation while retaining the concrete cloud refusal for callers that
 /// must distinguish policy failures from state-integrity failures.
+///
+/// Signed operations here append a control record, which moves the cloud's
+/// control head. The Worker mints a worker token only for a request signed at
+/// its current head, so after a success this syncs again: without it the
+/// persisted head stays one record behind and every worker-token read that
+/// follows (status, verify, restore, sessions) is refused
+/// `device_auth_account_mismatch` until something else syncs.
 fn signed_op_fresh_detailed<T, F>(
     state: &EngramState,
     target: &cloud::CloudTarget,
@@ -8813,7 +8919,14 @@ where
         let current = sync_cloud(state, target, kf)
             .map_err(|(code, message)| SignedOperationError::Preparation { code, message })?;
         match build(target, &current) {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                return match sync_cloud(state, target, kf) {
+                    Ok(_) => Ok(value),
+                    Err((code, message)) => {
+                        Err(SignedOperationError::LandedUnreconciled { code, message })
+                    }
+                };
+            }
             Err(cloud::CloudError::Rejected(status, detail))
                 if attempt == 0
                     && status == 409
@@ -9108,24 +9221,25 @@ impl EngramState {
             return Ok((None, Some(reader)));
         }
         let target = match read_source {
-            VerifyReadSource::Local => {
-                cloud_worker_target(params, ks).or_else(|| cloud_target(params))
+            VerifyReadSource::Local => cloud_worker_target(params, ks, self.keystore.as_ref())
+                .or_else(|| cloud_target(params)),
+            VerifyReadSource::Cloud => {
+                match cloud_worker_target_or_reason(params, ks, self.keystore.as_ref()) {
+                    Ok(target) => Some(target),
+                    Err(WorkerTargetUnavailable::NotConfigured) => {
+                        return Err((
+                            "cloud_unavailable".into(),
+                            "source \"cloud\" needs a configured cloud target".into(),
+                        ))
+                    }
+                    Err(WorkerTargetUnavailable::MintFailed(error)) => {
+                        return Err((
+                            "cloud_unreachable".into(),
+                            format!("source \"cloud\": the worker token mint failed: {error}"),
+                        ))
+                    }
+                }
             }
-            VerifyReadSource::Cloud => match cloud_worker_target_or_reason(params, ks) {
-                Ok(target) => Some(target),
-                Err(WorkerTargetUnavailable::NotConfigured) => {
-                    return Err((
-                        "cloud_unavailable".into(),
-                        "source \"cloud\" needs a configured cloud target".into(),
-                    ))
-                }
-                Err(WorkerTargetUnavailable::MintFailed(error)) => {
-                    return Err((
-                        "cloud_unreachable".into(),
-                        format!("source \"cloud\": the worker token mint failed: {error}"),
-                    ))
-                }
-            },
         };
         let reader = target
             .clone()
@@ -9646,8 +9760,7 @@ impl EngramState {
         // No cloud-plane version preflight here: export only READS objects, and
         // the cutover runbook runs it against the pre-v2 worker on purpose (RB-1
         // precedes the worker deploy). The preflight guards mutating calls.
-        target
-            .ensure_worker_token(&keystore)
+        ensure_worker_token_resyncing(&target, &keystore, Some(keystore_file))
             .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
         let result = export::export_generation(
             store,
@@ -9949,7 +10062,7 @@ impl EngramState {
             // target keeps a configured-but-unmintable device working exactly
             // as before rather than turning a mint refusal into a capture
             // refusal: the resolver's own arms report what is missing.
-            let rebuild_target = cloud_worker_target(params, &ks)
+            let rebuild_target = cloud_worker_target(params, &ks, Some(kf))
                 .or_else(|| cloud_target_for_publish(params).ok().flatten());
             match self.rebuild_dedup_map_from_published(
                 store,
@@ -10168,7 +10281,7 @@ impl EngramState {
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
         let head_map_cloud = || {
-            cloud_worker_target(params, &ks)
+            cloud_worker_target(params, &ks, Some(kf))
                 .or_else(|| cloud_target_for_publish(params).ok().flatten())
         };
         let mut published_head_maps;
@@ -11910,7 +12023,7 @@ impl EngramState {
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        let cloud = cloud_worker_target(params, &ks).or_else(|| cloud_target(params));
+        let cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
         let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
         let manifest_wire =
@@ -12062,7 +12175,7 @@ impl EngramState {
         // one surface a user reaches for when something is already wrong.
         // The un-minted target stays as the fallback so a device that cannot
         // mint keeps the behaviour it had.
-        let cloud = cloud_worker_target(params, &ks).or_else(|| cloud_target(params));
+        let cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
         let (control_chain, cloud_state) = if let Some(target) = cloud.as_ref() {
             let chain = fetch_verified_control_chain(Some(target), &ks.account_id)?
                 .expect("a cloud target always yields a chain result");
@@ -12836,7 +12949,7 @@ fn log_cloud_quota(state: &EngramState) {
         eprintln!("engram: quota diagnostic skipped (not enrolled)");
         return;
     };
-    let Some(target) = cloud_worker_target(&json!({}), &ks) else {
+    let Some(target) = cloud_worker_target(&json!({}), &ks, state.keystore.as_ref()) else {
         eprintln!("engram: quota diagnostic skipped (no cloud target or no worker token)");
         return;
     };
@@ -13185,9 +13298,17 @@ async fn capture_scheduler_tick_with_evaluation(
             let upload = network_upload
                 && match cloud_target(&params).zip(state.enrollment()) {
                     Some((target, ks)) => {
-                        tokio::task::spawn_blocking(move || target.ensure_worker_token(&ks).is_ok())
-                            .await
-                            .unwrap_or(false)
+                        let mint_state = Arc::clone(&state);
+                        tokio::task::spawn_blocking(move || {
+                            ensure_worker_token_resyncing(
+                                &target,
+                                &ks,
+                                mint_state.keystore.as_ref(),
+                            )
+                            .is_ok()
+                        })
+                        .await
+                        .unwrap_or(false)
                     }
                     None => false,
                 };
