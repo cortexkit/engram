@@ -4471,3 +4471,283 @@ fn a_failed_sync_after_a_landed_retention_change_reports_both_outcomes() {
         daemon
     });
 }
+
+/// The control sequence number this module has persisted in its keystore.
+fn persisted_seq(temp_dir: &std::path::Path) -> u64 {
+    read_keystore(temp_dir)["control_seq"]
+        .as_u64()
+        .expect("keystore control_seq")
+}
+
+/// Overwrite the persisted control head and sequence number, as a keystore an
+/// earlier build left behind would hold them. The file keeps its 0600 mode.
+fn write_persisted_root(temp_dir: &std::path::Path, head: [u8; 32], seq: u64) {
+    let mut keystore = read_keystore(temp_dir);
+    keystore["control_head"] = json!(head.to_vec());
+    keystore["control_seq"] = json!(seq);
+    std::fs::write(
+        temp_dir.join("data/cortexkit/engram/keystore.json"),
+        serde_json::to_vec(&keystore).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The Worker's control head and its sequence number.
+fn worker_root(
+    client: &engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+) -> ([u8; 32], u64) {
+    let (_, chain) = worker_chain(client, account_id);
+    let head =
+        engram_core::control::record_hash(chain.last().expect("the chain has a genesis record"));
+    (head, chain.len() as u64 - 1)
+}
+
+/// Land a `RetentionPolicySet` signed by `device` straight on the Worker, as
+/// another enrolled device's append would, and return the Worker's new head.
+/// The module is not told, so its persisted head is now one record behind.
+fn land_record_behind_the_modules_back(
+    client: &engram_worker_harness::WorkerClient,
+    account_id: [u8; 16],
+    device: &SigningKey,
+    keep_generations: u64,
+) -> [u8; 32] {
+    use engram_core::control::{LifecycleAct, RecordBody};
+    let (_, chain) = worker_chain(client, account_id);
+    let record = engram_core::control::sign_record(
+        engram_core::control::record_hash(chain.last().unwrap()),
+        chain.len() as u64,
+        device,
+        RecordBody::Lifecycle(LifecycleAct::RetentionPolicySet {
+            keep_generations,
+            keep_days: Some(30),
+        }),
+    );
+    let landed = client
+        .post_v2(
+            account_id,
+            "lifecycle",
+            &json!({
+                "operation": "signed_act",
+                "record": engram_core::control::record_to_bytes(&record),
+            }),
+            V2Credential::AccountJwt,
+        )
+        .expect("POST /lifecycle");
+    assert_eq!(landed.status, 200, "{}", landed.text());
+    engram_core::control::record_hash(&record)
+}
+
+/// A sync that fails after it has learned the cloud's new control head leaves
+/// the keystore able to sync again, with its head and sequence number level
+/// with the Worker's.
+///
+/// The sync learns the new head from the sealed `/sync` reply, then mints a
+/// worker token, reads `/chain` and reads `/roster`, and only the chain read
+/// yields the head's sequence number. A keystore that saved the new head as
+/// soon as it learned it, and lost the rest to a failure, held a head that is
+/// not at its sequence number; every later sync then refused the account as
+/// `chain_rollback_detected`. For each of those three requests in turn, the
+/// test lands a record on the Worker behind the module's back, has the
+/// recording proxy (which sits between module and Worker) refuse that request
+/// during `engram.retention_set`, then sends another `engram.retention_set`
+/// straight to the Worker, whose sync must finish and leave the keystore
+/// level with the Worker. The keystore must also be unchanged by the refused
+/// attempt.
+#[test]
+fn a_sync_interrupted_after_learning_a_new_head_leaves_the_next_sync_able_to_finish() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xF4; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (_code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let device = SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed"));
+
+        type Step = fn(&ProxiedRequest) -> bool;
+        let arms: [(&str, Step, &str); 3] = [
+            (
+                "the chain read",
+                |request| request.method == "GET" && request.path.contains("/chain?"),
+                "cloud_unreachable",
+            ),
+            (
+                "the roster read",
+                |request| request.method == "GET" && request.path.ends_with("/roster"),
+                "cloud_unreachable",
+            ),
+            (
+                "the worker token mint",
+                |request| request.method == "POST" && request.path.ends_with("/auth"),
+                "cloud_credential_failed",
+            ),
+        ];
+        let mut corr = 20;
+        for (arm, (label, step, expected_code)) in arms.into_iter().enumerate() {
+            let arm = arm as u64;
+            let before = (
+                persisted_head(&daemon.temp_dir),
+                persisted_seq(&daemon.temp_dir),
+            );
+            let moved = tokio::task::block_in_place(|| {
+                land_record_behind_the_modules_back(&client, account_id, &device, 40 + arm)
+            });
+            assert_ne!(persisted_head(&daemon.temp_dir), moved, "{label}");
+
+            let mut refused_once = false;
+            proxy.set_refusal(Some(Box::new(move |request| {
+                if refused_once || !step(request) {
+                    return false;
+                }
+                refused_once = true;
+                true
+            })));
+            corr += 1;
+            let failed = rpc_error(
+                &mut consumer,
+                route,
+                corr,
+                "engram.retention_set",
+                json!({ "keepGenerations": 50 + arm, "workerUrl": proxy_url, "accountJwt": account_jwt }),
+            )
+            .await;
+            assert_eq!(failed["code"], expected_code, "{label}: {failed}");
+            let refused: Vec<_> = proxy
+                .take_requests()
+                .into_iter()
+                .filter(|request| request.refused)
+                .collect();
+            assert_eq!(refused.len(), 1, "{label}: one refused request");
+            assert!(step(&refused[0]), "{label}: refused {:?}", refused[0]);
+            let after_failure = (
+                persisted_head(&daemon.temp_dir),
+                persisted_seq(&daemon.temp_dir),
+            );
+            proxy.set_refusal(None);
+
+            corr += 1;
+            let set = rpc(
+                &mut consumer,
+                route,
+                corr,
+                "engram.retention_set",
+                json!({ "keepGenerations": 60 + arm, "workerUrl": worker_url, "accountJwt": account_jwt }),
+            )
+            .await;
+            assert_eq!(set["result"]["applied"], json!(true), "{label}: {set}");
+            let (head, seq) = tokio::task::block_in_place(|| worker_root(&client, account_id));
+            assert_eq!(persisted_head(&daemon.temp_dir), head, "{label}");
+            assert_eq!(persisted_seq(&daemon.temp_dir), seq, "{label}");
+            // The interrupted sync must not have changed the keystore at all.
+            // Compared only now, after the retention change above, so that a
+            // keystore it did change still reaches that change's sync, which
+            // shows how such a keystore fares there.
+            assert_eq!(
+                after_failure, before,
+                "{label}: the interrupted sync changed the persisted root"
+            );
+        }
+        daemon
+    });
+}
+
+/// A keystore already holding a head ahead of its sequence number on the same
+/// chain, as a sync that failed after saving only the head left it in older
+/// builds, is repaired by the next sync. A keystore whose root the served chain
+/// does not hold at or after its sequence number is still refused as rollback.
+#[test]
+fn a_head_saved_ahead_of_its_sequence_number_is_repaired_and_a_rollback_is_still_refused() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let account_id = [0xF5; 16];
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let client = worker
+        .client_for_account(account_id)
+        .expect("account client");
+    let account_jwt = client.account_jwt().to_string();
+    let worker_url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let _daemon = runtime.block_on(async {
+        let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+        let (_code, keystore) = enroll_and_publish_for_recovery(
+            &mut consumer,
+            route,
+            &daemon.temp_dir,
+            &worker_url,
+            &account_jwt,
+        )
+        .await;
+        let device = SigningKey::from_bytes(&bytes::<32>(&keystore, "device_seed"));
+        let behind_seq = persisted_seq(&daemon.temp_dir);
+        let moved = tokio::task::block_in_place(|| {
+            land_record_behind_the_modules_back(&client, account_id, &device, 41)
+        });
+        // Store the new head with the sequence number of the record before
+        // it: the head is one record ahead of the stored sequence number.
+        write_persisted_root(&daemon.temp_dir, moved, behind_seq);
+
+        let set = rpc(
+            &mut consumer,
+            route,
+            20,
+            "engram.retention_set",
+            json!({ "keepGenerations": 42, "workerUrl": worker_url, "accountJwt": account_jwt }),
+        )
+        .await;
+        assert_eq!(set["result"]["applied"], json!(true), "{set}");
+        let (head, seq) = tokio::task::block_in_place(|| worker_root(&client, account_id));
+        assert_eq!(persisted_head(&daemon.temp_dir), head);
+        assert_eq!(persisted_seq(&daemon.temp_dir), seq);
+
+        let (_, chain) = tokio::task::block_in_place(|| worker_chain(&client, account_id));
+        let genesis = engram_core::control::record_hash(&chain[0]);
+        for (label, rolled_back_head, rolled_back_seq, corr) in [
+            // This device verified a longer chain than the Worker now serves.
+            ("a shorter served chain", [0xEE; 32], seq + 3, 21),
+            // The served chain holds the head earlier than this device recorded.
+            ("the head served at an earlier position", genesis, seq, 22),
+        ] {
+            write_persisted_root(&daemon.temp_dir, rolled_back_head, rolled_back_seq);
+            let refused = rpc_error(
+                &mut consumer,
+                route,
+                corr,
+                "engram.retention_set",
+                json!({ "keepGenerations": 43, "workerUrl": worker_url, "accountJwt": account_jwt }),
+            )
+            .await;
+            assert_eq!(refused["code"], "chain_rollback_detected", "{label}: {refused}");
+            assert_eq!(persisted_head(&daemon.temp_dir), rolled_back_head, "{label}");
+            assert_eq!(persisted_seq(&daemon.temp_dir), rolled_back_seq, "{label}");
+        }
+        daemon
+    });
+}
