@@ -25,6 +25,14 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
+# No release ships while a safety rule's guarding test has stopped failing
+# when the rule is broken. The controls build HEAD in their own worktree and
+# target directory, so nothing they plant reaches the binary built below.
+if ! scripts/mutation-controls.sh; then
+  echo "stage-binary: refusing: a standing mutation control did not report CAUGHT" >&2
+  exit 1
+fi
+
 staging_dir=${1:-"$HOME/.local/share/cortexkit/engram/staging-bin"}
 short=$(git rev-parse --short=8 HEAD)
 built=target/release/ck-engram
