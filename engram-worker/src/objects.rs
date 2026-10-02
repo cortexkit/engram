@@ -6,6 +6,11 @@ use engram_core::cloud::gateway::retired_object_tombstone_token;
 use crate::auth;
 use worker::*;
 
+// Workers allow six simultaneous outbound operations, including R2 binding
+// head() calls, while waiting for response headers. Use the same bound in the
+// account Durable Object: https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections
+pub(crate) const R2_HEAD_CONCURRENCY: usize = 6;
+
 fn bucket(env: &Env) -> Result<Bucket> {
     env.bucket("ENGRAM_OBJECTS")
 }
@@ -95,6 +100,11 @@ pub(crate) async fn r2_object_matches_binding(
     bytes: u64,
     wire_b3: &[u8; 32],
 ) -> Result<bool> {
+    // Only the runtime test binding enables this delay; production HEADs do
+    // not sleep. It makes serialized verification observable in page tests.
+    if env.var("TEST_ROW_COUNTERS").is_ok() {
+        worker::Delay::from(std::time::Duration::from_millis(100)).await;
+    }
     let key = object_key(account, object_id);
     let Some(object) = bucket(env)?.head(key).await? else {
         return Ok(false);

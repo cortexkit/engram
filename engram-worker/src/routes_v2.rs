@@ -384,6 +384,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .sql_read_ms
                 .saturating_add(rows_sql::wall_clock_ms().saturating_sub(lookups_started));
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+            let mut checks = Vec::new();
             for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
                 // Only an upload this publication claimed has bytes to look
                 // for in R2. Anything else (no object row, or one claimed by
@@ -399,31 +400,49 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
                     continue;
                 };
-                let r2_started = rows_sql::wall_clock_ms();
-                let matched = crate::objects::r2_object_matches_binding(
-                    &account_do.env,
-                    account,
-                    object_id,
-                    binding.wire_len,
-                    &binding.wire_b3,
-                )
+                checks.push((*object_id, binding));
+            }
+            use futures_util::StreamExt;
+            let r2_started = rows_sql::wall_clock_ms();
+            let results =
+                futures_util::stream::iter(checks.into_iter().map(|(object_id, binding)| {
+                    let env = &account_do.env;
+                    async move {
+                        crate::objects::r2_object_matches_binding(
+                            env,
+                            account,
+                            &object_id,
+                            binding.wire_len,
+                            &binding.wire_b3,
+                        )
+                        .await
+                    }
+                }))
+                .buffer_unordered(crate::objects::R2_HEAD_CONCURRENCY)
+                .collect::<Vec<_>>()
                 .await;
-                timing.r2_ms = timing
-                    .r2_ms
-                    .saturating_add(rows_sql::wall_clock_ms().saturating_sub(r2_started));
-                timing.r2_calls = timing.r2_calls.saturating_add(1);
-                // One R2 HEAD (class B) whatever it found.
-                rows.counting()
-                    .counters()
-                    .add_usage(rows_sql::metering::MeterDelta {
-                        r2_class_b_ops: 1,
-                        ..Default::default()
-                    });
-                match matched {
-                    Ok(true) => {}
-                    Ok(false) => return Some(Response::error("upload_unverified", 409)),
+            timing.r2_ms = timing
+                .r2_ms
+                .saturating_add(rows_sql::wall_clock_ms().saturating_sub(r2_started));
+            timing.r2_calls = timing.r2_calls.saturating_add(results.len() as u64);
+            // Meter every attempted HEAD, including mismatches and errors.
+            rows.counting()
+                .counters()
+                .add_usage(rows_sql::metering::MeterDelta {
+                    r2_class_b_ops: results.len() as u64,
+                    ..Default::default()
+                });
+            let mut mismatch = false;
+            for result in results {
+                match result {
+                    Ok(matched) => mismatch |= !matched,
+                    // A transient R2 error takes precedence over a mismatch so
+                    // clients retry instead of treating the page as refused.
                     Err(error) => return Some(Err(error)),
                 }
+            }
+            if mismatch {
+                return Some(Response::error("upload_unverified", 409));
             }
         }
         let now = rows.request_time();

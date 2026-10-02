@@ -24,6 +24,16 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "publish_page_heads_are_concurrent_and_counted",
+        publish_page_heads_are_concurrent_and_counted,
+        &["publish"],
+    ),
+    (
+        "publish_page_missing_upload_is_refused_and_all_heads_counted",
+        publish_page_missing_upload_is_refused_and_all_heads_counted,
+        &["publish"],
+    ),
+    (
         "reserve_abandon_alarm_refunds_without_head_cas",
         reserve_abandon_alarm_refunds_without_head_cas,
         &["publish", "state"],
@@ -4507,6 +4517,142 @@ fn lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object(
 }
 
 // ------------------------------------------------------------ usage metering
+
+fn publish_page_heads_are_concurrent_and_counted(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    publish_twenty_uploads(harness, false)
+}
+
+fn publish_page_missing_upload_is_refused_and_all_heads_counted(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    publish_twenty_uploads(harness, true)
+}
+
+fn publish_twenty_uploads(
+    harness: &ScenarioMutex<WorkerHarness>,
+    missing_upload: bool,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(
+        &harness,
+        if missing_upload { 0xBA } else { 0xB9 },
+        1_000_000,
+    )?;
+    let pub_id = [0x20; 16];
+    let manifest_id = [0x21; 16];
+    let manifest = object_wire(account.id, manifest_id, 0x22, ObjectType::Manifest);
+    let mut claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
+    let mut uploads = vec![(manifest_id, manifest)];
+    for index in 0..20u8 {
+        let id = [0x40 + index; 16];
+        let wire = object_wire(account.id, id, index, ObjectType::Chunk);
+        claims.push(claim_for(id, ObjectType::Chunk, &wire));
+        uploads.push((id, wire));
+    }
+    let receipt = account.reserve_and_claim(pub_id, now_ms() + 600_000, claims.clone())?;
+    for (index, (id, wire)) in uploads.iter().enumerate() {
+        // Leave the first closure object absent so verification must still
+        // finish and meter the other HEADs after observing a mismatch.
+        if missing_upload && index == 1 {
+            continue;
+        }
+        let stored =
+            account
+                .client
+                .put_object(&real_worker::hex(id), wire, Some((&receipt, &claims)))?;
+        assert_status(stored.status, 200, "concurrent page PUT")?;
+    }
+    let mut declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: account.pseudonym,
+            disposition: PublicationDisposition::Captured,
+            object_count: 20,
+        }],
+        closure: claims[1..].to_vec(),
+        support: claims[1..]
+            .iter()
+            .map(|claim| PublicationSupport {
+                entry_pseudonym: account.pseudonym,
+                object_id: claim.object_id,
+            })
+            .collect(),
+    };
+    declaration.normalize();
+    let head_hash = [0x23; 32];
+    let begin = account.publish(
+        &PublishRequest::head_cas_begin(
+            &declaration,
+            pub_id,
+            account.pseudonym,
+            1,
+            manifest_id,
+            None,
+            head_hash,
+        )
+        .unwrap(),
+    )?;
+    assert_status(begin.status, 200, "concurrent page begin")?;
+    assert_equal(
+        begin.json()?["timing"]["r2_calls"].as_u64(),
+        Some(1),
+        "manifest HEAD count",
+    )?;
+    let page = account.publish(&PublishRequest::HeadCasPage {
+        pub_id,
+        cursor: 0,
+        records: declaration.page(0).map_err(str::to_owned)?,
+    })?;
+    if missing_upload {
+        assert_status(page.status, 409, "missing page upload")?;
+        assert_equal(
+            page.text(),
+            "upload_unverified".to_owned(),
+            "missing upload refusal",
+        )?;
+        let state = account.client.state(account.id)?.json()?;
+        assert_equal(
+            state["current_rank"].as_u64(),
+            Some(0),
+            "refused page does not publish",
+        )?;
+    } else {
+        assert_status(page.status, 200, "concurrent page")?;
+        let body = page.json()?;
+        assert_equal(
+            body["timing"]["r2_calls"].as_u64(),
+            Some(20),
+            "page HEAD count",
+        )?;
+        let elapsed = body["timing"]["r2_ms"]
+            .as_u64()
+            .ok_or("missing R2 phase timing")?;
+        // Twenty 100 ms delays take at least 2 s sequentially. Six slots
+        // need four waves; allow runtime overhead without accepting serial work.
+        if !(350..1_200).contains(&elapsed) {
+            return Err(format!(
+                "twenty delayed HEADs took {elapsed} ms; expected 350..1200 ms"
+            ));
+        }
+        let committed = account.publish(&PublishRequest::HeadCasCommit {
+            pub_id,
+            device: account.pseudonym,
+            rank: 1,
+            manifest_id,
+            head_hash,
+        })?;
+        assert_status(committed.status, 200, "concurrent page commit")?;
+    }
+    drain_usage(&account, hour_of(now_ms()) + 2 * HOUR_MS + 60_000)?;
+    // Claim admission meters one existence HEAD per upload, and publication
+    // verification meters another: 21 claims plus manifest and 20 page HEADs.
+    assert_equal(
+        total(&received_events(&account)?, "r2_class_b_ops")?,
+        42,
+        "all HEADs metered",
+    )
+}
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
