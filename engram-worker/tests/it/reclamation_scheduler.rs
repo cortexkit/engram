@@ -578,6 +578,51 @@ fn last_captured_copy_of_an_entry_is_never_quarantined() {
     assert_eq!(state_of(&rows, &first), ObjectState::Live);
 }
 
+/// The count window never reaches a device's newest generation. The entry
+/// floor cannot stand in for it there: an entry the newest generation did not
+/// capture (here, skipped while its module was offline) has its floor in an
+/// older generation, so only the count window keeps the newest generation's
+/// own entry from being quarantined and later retired.
+#[test]
+fn the_newest_generation_is_never_demoted_even_where_no_entry_floor_holds() {
+    let mut rows = account_rows();
+    let entry = [0xe7; 16];
+    let first = publish(
+        &mut rows,
+        1,
+        None,
+        vec![(
+            entry,
+            PublicationDisposition::Captured,
+            vec![chunk(0x38, 1, 10)],
+        )],
+        T0,
+    );
+    publish(
+        &mut rows,
+        2,
+        Some(first.object_id),
+        vec![(
+            entry,
+            PublicationDisposition::Skipped("offline".into()),
+            vec![],
+        )],
+        T0,
+    );
+    set_retention(&mut rows, 1, T0);
+    drive(&mut rows, T0);
+    drive(&mut rows, T0 + PAST_GRACE);
+    drive(&mut rows, T0 + 2 * PAST_GRACE);
+    assert_eq!(
+        entry_state(&rows, 2, entry),
+        EntryState::Retained,
+        "the newest generation stays whole under keep_generations = 1"
+    );
+    // Generation 1 is outside the window but holds the entry's last captured
+    // copy, so the entry floor keeps it.
+    assert_eq!(entry_state(&rows, 1, entry), EntryState::Retained);
+}
+
 #[test]
 fn executor_voids_a_token_whose_episode_no_longer_matches_the_row() {
     let mut rows = account_rows();
@@ -949,6 +994,60 @@ fn a_session_root_attestation_at_any_executor_await_never_coexists_with_the_dele
             !attested.get(),
             "attestation of a claimed or deleted root was admitted at await {inject_at}"
         );
+    }
+}
+
+/// The routes' admission checks refuse a pin or a session-root attestation
+/// on an object that carries a delete claim, so the injections above are
+/// stopped before the executor's own re-validation ever matters. That
+/// re-validation, run immediately before the R2 delete, is what stops the
+/// delete when a protection reaches the rows by any other path. Here the
+/// protection rows are written directly while the delete-intent PUT is in
+/// flight: the token must be voided and the payload never deleted.
+#[test]
+fn a_protection_written_during_the_intent_put_stops_the_delete() {
+    for protection in ["pin", "session root"] {
+        let (rows, victim, now) = claimed_retired_object();
+        let protect_rows = RefCell::new(rows.fork());
+        let object_id = victim.object_id;
+        let io = FakeR2::new(
+            1,
+            Box::new(move |label| {
+                assert_eq!(label, "put");
+                let effect = if protection == "pin" {
+                    Effect::InsertPin(PinRow {
+                        pin_id: [0x5b; 16],
+                        device: DEVICE,
+                        rank: 1,
+                        created_at: now,
+                        expires_at: now + PAST_GRACE,
+                    })
+                } else {
+                    Effect::InsertSessionRoot {
+                        session_ref: [0x5f; 16],
+                        device: DEVICE,
+                        object_id,
+                    }
+                };
+                protect_rows.borrow_mut().apply(&[effect]).unwrap();
+            }),
+            Box::new(|_| None),
+        );
+        io.objects.borrow_mut().insert(payload_key(&victim), 40);
+        let outcomes = execute_with(&rows, &io, now);
+        assert!(
+            matches!(outcomes.as_slice(), [TokenOutcome::Voided(_)]),
+            "{protection}: the token must be voided before the delete, got {outcomes:?}"
+        );
+        assert!(
+            !io.deletes.borrow().contains(&payload_key(&victim)),
+            "{protection}: the payload was deleted under a protection"
+        );
+        assert!(
+            io.objects.borrow().contains_key(&payload_key(&victim)),
+            "{protection}: the payload is still in R2"
+        );
+        assert_eq!(state_of(&rows, &victim), ObjectState::DeletePending);
     }
 }
 
