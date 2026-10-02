@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Build ck-engram from the current commit and stage it for placement.
+#
+#   scripts/stage-binary.sh [staging-dir]
+#
+# The module holds the account's backup keys in memory. Without macOS's
+# hardened runtime, any process running as the same user can attach a
+# debugger and read them, with no prompt. So the staged binary is always
+# signed with `--options runtime`, and this script refuses to stage one that
+# does not carry the runtime flag or that carries `get-task-allow` (the
+# entitlement that re-opens debugger attach).
+#
+# The signature is ad-hoc. `--identifier ck-engram` is required: without it
+# ad-hoc signing derives the identity from the file name, so two copies of
+# the same build would not match. Ad-hoc signing is deterministic, so the
+# sha256 sidecar written here stays valid for the placed copy.
+#
+# Prints the staged path and its LC_UUID; the caller places it.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "stage-binary: refusing: the working tree has uncommitted changes" >&2
+  exit 1
+fi
+
+staging_dir=${1:-"$HOME/.local/share/cortexkit/engram/staging-bin"}
+short=$(git rev-parse --short=8 HEAD)
+built=target/release/ck-engram
+staged="$staging_dir/ck-engram-$short"
+
+cargo build --locked --release -p engram-module
+codesign --force --sign - --identifier ck-engram --options runtime "$built"
+
+flags=$(codesign -dvv "$built" 2>&1 | sed -n 's/^CodeDirectory .*flags=\(0x[0-9a-f]*\)(\([^)]*\)).*/\2/p')
+case ",$flags," in
+  *,runtime,*) ;;
+  *) echo "stage-binary: refusing: signed without the hardened runtime (flags: $flags)" >&2; exit 1 ;;
+esac
+if codesign -d --entitlements - "$built" 2>/dev/null | grep -q get-task-allow; then
+  echo "stage-binary: refusing: the signature carries get-task-allow" >&2
+  exit 1
+fi
+
+# A binary that cannot start under the hardened runtime fails here rather
+# than at placement.
+"$built" --version >/dev/null
+
+mkdir -p "$staging_dir"
+cp "$built" "$staged.tmp"
+mv "$staged.tmp" "$staged"
+(cd "$staging_dir" && shasum -a 256 "$(basename "$staged")" > "$(basename "$staged").sha256" \
+  && shasum -a 256 -c "$(basename "$staged").sha256" >/dev/null)
+
+echo "staged $staged ($flags)"
+dwarfdump --uuid "$staged"
