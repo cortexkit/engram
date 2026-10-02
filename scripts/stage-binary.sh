@@ -59,6 +59,17 @@ fi
 # than at placement.
 "$built" --version >/dev/null
 
+# A release build strips debug info with rust-objcopy, and a failed strip is
+# only a warning: the build still succeeds and ships a larger binary carrying
+# this machine's build paths. A stripped binary has no debug-map (STABS)
+# entries. Capture first, then count, so pipefail cannot misread nm.
+symbols=$(nm -a "$built" 2>/dev/null || true)
+debug_map=$(printf '%s\n' "$symbols" | awk '$2 == "-"' | wc -l | tr -d ' ')
+if [ "$debug_map" -ne 0 ]; then
+  echo "stage-binary: refusing: $debug_map debug-map entries; the debug-info strip failed" >&2
+  exit 1
+fi
+
 mkdir -p "$staging_dir"
 cp "$built" "$staged.tmp"
 mv "$staged.tmp" "$staged"
