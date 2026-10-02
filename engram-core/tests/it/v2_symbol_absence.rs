@@ -117,6 +117,7 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
 
     let symbols = deleted_symbols();
     let mut violations = BTreeSet::new();
+    let mut scanned = 0usize;
 
     for relative in tracked
         .stdout
@@ -133,6 +134,7 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
         let Ok(source) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        scanned += 1;
         let markdown = relative
             .extension()
             .and_then(|extension| extension.to_str())
@@ -149,6 +151,12 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
         }
     }
 
+    // A scan that read nothing (a moved root, an empty `git ls-files`) would
+    // also find no violations; require the tree to be there.
+    assert!(
+        scanned >= 100,
+        "scanned only {scanned} tracked text files; the scan cannot see the tree"
+    );
     assert!(
         violations.is_empty(),
         "deleted Cloud Plane v2 symbols remain outside deletion inventories or changelog prose:\n{}",
@@ -172,4 +180,26 @@ fn ordinary_heading_does_not_exempt_a_deleted_symbol() {
     let source = format!("# Design\n## Current model\n`{symbol}` remains.\n");
 
     assert!(markdown_contains_unexempted_symbol(&source, &symbol));
+}
+
+/// The tree scan reports nothing when the tree is clean, which is also what a
+/// matcher that never matches would report. Every deleted symbol must be
+/// found when planted in a source line, and must not be found inside a longer
+/// identifier that merely contains it.
+#[test]
+fn the_matcher_finds_every_planted_deleted_symbol() {
+    let symbols = deleted_symbols();
+    assert!(!symbols.is_empty(), "the deleted-symbol inventory is empty");
+    for symbol in &symbols {
+        let planted = format!("    let value = {symbol}::default();");
+        assert!(
+            contains_symbol(&planted, symbol),
+            "a planted use of {symbol} was not found"
+        );
+        let longer = format!("    let value = {symbol}Replacement::default();");
+        assert!(
+            !contains_symbol(&longer, symbol),
+            "{symbol} was found inside the longer identifier {symbol}Replacement"
+        );
+    }
 }
