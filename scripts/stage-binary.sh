@@ -38,7 +38,11 @@ case ",$flags," in
   *,runtime,*) ;;
   *) echo "stage-binary: refusing: signed without the hardened runtime (flags: $flags)" >&2; exit 1 ;;
 esac
-if codesign -d --entitlements - "$built" 2>/dev/null | grep -q get-task-allow; then
+# Capture first, then match: with pipefail, `codesign ... | grep -q` can fail
+# when grep exits on the first match before codesign finishes writing, which
+# would skip this refusal exactly when the entitlement is present.
+entitlements=$(codesign -d --entitlements - "$built" 2>/dev/null || true)
+if [ "$(printf '%s' "$entitlements" | grep -c get-task-allow)" -ne 0 ]; then
   echo "stage-binary: refusing: the signature carries get-task-allow" >&2
   exit 1
 fi
