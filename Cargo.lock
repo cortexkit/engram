@@ -1906,9 +1906,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af9e68839bbdad86c7c3c6ba4477b32d76a9bd1ba565ae7661ef99b87ed522ba"
+checksum = "7cfbeb68a27b8e01681e5e33a39f8cdd37d10a47cc2e42a1d2fa30c10de071c1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1917,9 +1917,9 @@ dependencies = [
 
 [[package]]
 name = "subc-daemon"
-version = "0.27.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "322401878620072bfe1ec4b5e431c3f377ef52113bcd5ce64f57ff35092f218f"
+checksum = "55b55e2819ed04e336f1fb640b414b7d75745507ffe3173de1e16cb883c222b1"
 dependencies = [
  "cortexkit-log",
  "cortexkit-paths",

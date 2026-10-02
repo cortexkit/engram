@@ -1,9 +1,9 @@
 //! How `ck-engram` gets its subc launch nonce, observed on the real binary.
 //!
 //! The daemon hands each module it spawns a launch nonce on descriptor 3,
-//! announced by `SUBC_LAUNCH_NONCE_FD=3:<pipe inode>`, and for now also in the
-//! `SUBC_LAUNCH_NONCE` environment variable. The environment copy is going
-//! away, so the module must work from the descriptor alone, and a descriptor
+//! announced by `SUBC_LAUNCH_NONCE_FD=3:<pipe inode>`. On Unix the daemon no
+//! longer sets the `SUBC_LAUNCH_NONCE` environment copy (Windows keeps it), so
+//! the module must work from the descriptor alone, and a descriptor
 //! that is not the daemon's pipe must stop the module at startup rather than
 //! send it back to the environment copy.
 //!
@@ -80,9 +80,40 @@ fn spawn_supervised(
         args.push((*name).to_string());
     }
     args.push(ENGRAM.to_string());
+    spawn_supervised_program(daemon, handle, "/usr/bin/env", args)
+}
+
+/// The daemon no longer sets `SUBC_LAUNCH_NONCE` on Unix, so this spawn
+/// builds the environment copy itself: a shell reads the nonce the daemon
+/// wrote to descriptor 3 (the pipe holds exactly the nonce, no newline),
+/// closes the descriptor, drops the descriptor variable and execs the
+/// module with the nonce in `SUBC_LAUNCH_NONCE`, passing on the arguments
+/// the supervisor appends (`--subc <connection file>`). The module then has
+/// only the environment copy, carrying this spawn's real nonce.
+fn spawn_supervised_with_only_the_env_copy(
+    daemon: &TestDaemon,
+    handle: &SupervisorHandle,
+) -> SupervisedModule {
+    let script = format!(
+        "n=$(cat <&3) && exec 3<&- && {LAUNCH_NONCE_ENV}=\"$n\" exec /usr/bin/env -u {LAUNCH_NONCE_FD_ENV} \"$0\" \"$@\""
+    );
+    spawn_supervised_program(
+        daemon,
+        handle,
+        "/bin/sh",
+        vec!["-c".to_string(), script, ENGRAM.to_string()],
+    )
+}
+
+fn spawn_supervised_program(
+    daemon: &TestDaemon,
+    handle: &SupervisorHandle,
+    program: &str,
+    args: Vec<String>,
+) -> SupervisedModule {
     let spec = ModuleSpec {
         module_id: MODULE_ID.to_string(),
-        program: "/usr/bin/env".into(),
+        program: program.into(),
         args,
         env: vec![(
             "XDG_CONFIG_HOME".to_string(),
@@ -92,7 +123,6 @@ fn spawn_supervised(
         reserved_prefixes: Vec::new(),
         protocol: Default::default(),
         overlap: Default::default(),
-        launch_nonce_env: true,
     };
     Supervisor::new(
         Arc::clone(&daemon.registry),
@@ -134,15 +164,15 @@ async fn a_reserved_module_registers_with_only_the_descriptor() {
     module.stop().await.expect("stop the module");
 }
 
-/// The provenance reports the source actually used: with the descriptor
-/// variable removed the module reads the environment copy and declares
-/// `env`. This keeps the `fd` assertion above from passing on a constant.
+/// The provenance reports the source actually used: given only the
+/// environment copy the module reads it and declares `env`. This keeps the
+/// `fd` assertion above from passing on a constant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_the_descriptor_the_module_uses_the_environment_copy_and_says_so() {
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_supervisor(handle.clone()).await;
-    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_FD_ENV]);
+    let module = spawn_supervised_with_only_the_env_copy(&daemon, &handle);
 
     wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
     assert_eq!(
