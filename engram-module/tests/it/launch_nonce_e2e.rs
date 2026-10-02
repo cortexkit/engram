@@ -92,6 +92,7 @@ fn spawn_supervised(
         reserved_prefixes: Vec::new(),
         protocol: Default::default(),
         overlap: Default::default(),
+        launch_nonce_env: true,
     };
     Supervisor::new(
         Arc::clone(&daemon.registry),
