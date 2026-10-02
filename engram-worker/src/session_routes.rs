@@ -237,6 +237,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+            let mut checks = Vec::with_capacity(roots.len());
             for object_id in &roots {
                 let object = match rows.object(object_id) {
                     Ok(Some(object)) => object,
@@ -257,21 +258,42 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 // with a 409 naming the id. Nothing is recorded: the root
                 // stays `Claimed`, gains no protection, and the device's
                 // previous root set stays in force.
-                match crate::objects::r2_object_matches_binding(
-                    &account_do.env,
-                    account,
-                    object_id,
-                    object.wire_len,
-                    &object.wire_b3,
-                )
-                .await
-                {
+                checks.push((*object_id, object));
+            }
+            use futures_util::StreamExt;
+            let mut results =
+                futures_util::stream::iter(checks.into_iter().map(|(object_id, object)| {
+                    let env = &account_do.env;
+                    async move {
+                        let result = crate::objects::r2_object_matches_binding(
+                            env,
+                            account,
+                            &object_id,
+                            object.wire_len,
+                            &object.wire_b3,
+                        )
+                        .await;
+                        (object_id, result)
+                    }
+                }))
+                .buffer_unordered(crate::objects::R2_HEAD_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            // Prefer a transient R2 error to a refusal when both occur, so the
+            // client retries. All HEADs finish before any decision is recorded.
+            if let Some(index) = results.iter().position(|(_, result)| result.is_err()) {
+                if let Err(error) = results.swap_remove(index).1 {
+                    return Some(Err(error));
+                }
+            }
+            for (object_id, result) in results {
+                match result {
                     Ok(true) => {}
                     Ok(false) => {
                         return Some(
                             Response::from_json(&serde_json::json!({
                                 "code": "session_root_bytes_unverified",
-                                "object_id": hex(object_id),
+                                "object_id": hex(&object_id),
                             }))
                             .map(|response| response.with_status(409)),
                         )
@@ -445,7 +467,11 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
             Ok::<_, worker::Error>(rows_sql::SessionSettleHead { binding, matched })
         }
     });
-    let results = futures_util::future::join_all(checks).await;
+    use futures_util::StreamExt;
+    let results = futures_util::stream::iter(checks)
+        .buffer_unordered(crate::objects::R2_HEAD_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
     rows.counting()
         .counters()
         .add_usage(rows_sql::metering::MeterDelta {
