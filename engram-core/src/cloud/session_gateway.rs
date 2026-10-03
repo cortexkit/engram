@@ -1031,9 +1031,17 @@ impl SessionGateway {
             }
             return Ok(row.result.clone());
         }
-        if self.state.execution_ledger.values().any(|row| {
-            !row.acknowledged && row.signer_pubkey == req.signer_pubkey && row.op_class == op_class
-        }) {
+        let lease_operation = matches!(
+            op_class,
+            OP_CLASS_LEASE_ACQUIRE | OP_CLASS_LEASE_RENEW | OP_CLASS_LEASE_RELEASE
+        );
+        if !lease_operation
+            && self.state.execution_ledger.values().any(|row| {
+                !row.acknowledged
+                    && row.signer_pubkey == req.signer_pubkey
+                    && row.op_class == op_class
+            })
+        {
             return Err(SessionError::DuplicateUnresolvedOperation);
         }
         if self.state.burned_handles.contains_key(&handle.handle_id) {
@@ -1047,6 +1055,27 @@ impl SessionGateway {
             self.check_batch_floor(self.state.last_do_ms)?;
         }
         let result = self.apply_operation(req, op_body, handle, op_class)?;
+        if lease_operation {
+            // Lease bodies have no acknowledgement field. A successful fresh
+            // authorized lease operation supersedes prior results of its class.
+            let acknowledged: Vec<u64> = self
+                .state
+                .execution_ledger
+                .iter_mut()
+                .filter_map(|(seq, row)| {
+                    if row.signer_pubkey == req.signer_pubkey
+                        && row.op_class == op_class
+                        && *seq < handle.authorization_seq
+                    {
+                        row.acknowledged = true;
+                        Some(*seq)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.state.dirty.execution_ledger.extend(acknowledged);
+        }
         let now = self.state.last_do_ms;
         self.state.burned_handles.insert(
             handle.handle_id,
@@ -1534,9 +1563,12 @@ impl SessionGateway {
             .iter()
             .copied()
             .filter(|timestamp| now.saturating_sub(*timestamp) < BATCH_WINDOW_MS);
-        let Some(oldest) = recent.nth(BATCH_NOVEL_LIMIT - 1) else {
+        let Some(oldest) = recent.next() else {
             return Ok(());
         };
+        if recent.count() + 1 < BATCH_NOVEL_LIMIT {
+            return Ok(());
+        }
         if now.saturating_sub(oldest) < BATCH_WINDOW_MS {
             return Err(SessionError::BatchFloor {
                 retry_after_do_ms: oldest.saturating_add(BATCH_WINDOW_MS).saturating_sub(now),
@@ -2015,6 +2047,34 @@ mod tests {
             &handle_key,
         );
         (gateway, request_wire(&request, &handle, &op_body))
+    }
+
+    #[test]
+    fn audit_second_lease_renew_with_fresh_handle_is_not_wedged() {
+        let (mut gateway, wire) = lease_renew_process_fixture(50_000);
+        gateway.process(&wire, 50_000).unwrap();
+        let req_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let req = req_from_bytes(&wire[4..4 + req_len]).unwrap();
+        let op = &wire[4 + req_len..];
+        let handle_len = u32::from_le_bytes(op[..4].try_into().unwrap()) as usize;
+        let mut handle = decode_handle(&op[4..4 + handle_len]).unwrap();
+        handle.authorization_seq = 2;
+        handle.handle_id = [7; 16];
+        handle = SessionHandle::sign(handle, &key(9));
+        let novel = request_wire(&req, &handle, &op[4 + handle_len..]);
+        assert!(gateway.process(&novel, 50_001).is_ok());
+    }
+
+    #[test]
+    fn audit_batch_floor_waits_for_oldest_not_newest_timestamp() {
+        let mut gateway = SessionGateway::fresh();
+        gateway.state.batch_timestamps = (0..8).map(|n| n * 1000).collect();
+        assert_eq!(
+            gateway.check_batch_floor(8000),
+            Err(SessionError::BatchFloor {
+                retry_after_do_ms: 8000
+            })
+        );
     }
 
     #[test]

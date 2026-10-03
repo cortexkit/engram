@@ -30,25 +30,28 @@ pub fn quota_observation<S: AccountRows>(
     rows: &S,
     admitted_ids: &IdSet<256>,
 ) -> Result<QuotaObservation, RowsError> {
-    let object_bytes = rows
-        .objects(admitted_ids)?
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            matches!(
-                row.state,
-                ObjectState::Claimed
-                    | ObjectState::Live
-                    | ObjectState::DeletePending
-                    | ObjectState::ProtectedUnknown
-            ) && !rows.object_refunded(&row.object_id).unwrap_or(false)
-        })
-        .try_fold(0u64, |total, row| total.checked_add(row.wire_len))
+    let mut object_bytes = 0u64;
+    for row in rows.objects(admitted_ids)?.into_iter().flatten() {
+        if matches!(
+            row.state,
+            ObjectState::Claimed
+                | ObjectState::Live
+                | ObjectState::DeletePending
+                | ObjectState::ProtectedUnknown
+        ) && !rows.object_refunded(&row.object_id)?
+        {
+            object_bytes = object_bytes
+                .checked_add(row.wire_len)
+                .ok_or_else(|| RowsError::InvalidInput("quota invariant overflow".into()))?;
+        }
+    }
+    let invariant_bytes = object_bytes
+        .checked_add(rows.open_reservation_unspent()?)
         .ok_or_else(|| RowsError::InvalidInput("quota invariant overflow".into()))?;
     let registers = rows.registers()?;
     Ok(QuotaObservation {
         used_bytes: registers.used_bytes,
-        invariant_bytes: object_bytes,
+        invariant_bytes,
     })
 }
 
@@ -88,10 +91,7 @@ pub fn demote_entry<S: AccountRows>(
         return Err(RowsError::Conflict("generation_pinned".into()));
     }
     let entry_row = rows
-        .generation_entries(&device, rank, None)?
-        .rows
-        .into_iter()
-        .find(|row| row.entry_pseudonym == entry)
+        .generation_entry(&device, rank, &entry)?
         .ok_or_else(|| RowsError::NotFound("generation entry".into()))?;
     if entry_row.entry_state != EntryState::Retained {
         return Err(RowsError::Conflict("entry is not retained".into()));
@@ -214,6 +214,11 @@ pub fn claim_delete<S: AccountRows>(
     if rows.session_root_protected(&object_id)? {
         return Err(RowsError::Conflict("session_root_protected".into()));
     }
+    if object.state == ObjectState::ProtectedUnknown
+        && rows.object_generations(&object_id, None)?.rows.is_empty()
+    {
+        return Err(RowsError::Conflict("unknown_requires_human_reclaim".into()));
+    }
     if !matches!(
         object.state,
         ObjectState::Live | ObjectState::ProtectedUnknown | ObjectState::DeletePending
@@ -242,9 +247,9 @@ pub fn claim_delete<S: AccountRows>(
     if rows.protective_reference(&object_id)? {
         return Err(RowsError::Conflict("object_protectively_referenced".into()));
     }
-    // §7.3: only past grace. Session rows are the spec's one exception: they
-    // are eligible once their claim expiry has passed (checked above).
-    if object.session_provenance.is_none()
+    // Only abandoned session claims bypass grace. A settled Live tail can
+    // have been referenced by other devices and must wait like other Live data.
+    if !(object.session_provenance.is_some() && object.state == ObjectState::DeletePending)
         && object
             .unreferenced_since
             .is_none_or(|since| since.saturating_add(RECLAMATION_GRACE_MS) > now_ms)
@@ -424,17 +429,30 @@ pub fn delete_generation<S: AccountRows>(
         rank,
         id,
     }));
-    effects.extend([
-        Effect::UpdateObjectState {
-            id: generation.manifest_id,
-            state: ObjectState::DeletePending,
-        },
-        Effect::UpdateObjectUnreferencedSince {
-            id: generation.manifest_id,
-            at: Some(rows.request_time()),
-        },
-        Effect::DeleteGeneration { dev: device, rank },
-    ]);
+    let mut after = None;
+    let shared_manifest = loop {
+        let page = rows.generations_by_manifest(&generation.manifest_id, after)?;
+        if page.rows.iter().any(|key| *key != (device, rank)) {
+            break true;
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break false,
+        }
+    };
+    if !shared_manifest {
+        effects.extend([
+            Effect::UpdateObjectState {
+                id: generation.manifest_id,
+                state: ObjectState::DeletePending,
+            },
+            Effect::UpdateObjectUnreferencedSince {
+                id: generation.manifest_id,
+                at: Some(rows.request_time()),
+            },
+        ]);
+    }
+    effects.push(Effect::DeleteGeneration { dev: device, rank });
     Ok(effects)
 }
 

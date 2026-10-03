@@ -432,7 +432,7 @@ knob is not built until a policy surface exists to set it.
    claim still `Claimed` at its expiry (never delivered, or refused
    `upload_unverified`) takes the session-expiry transition on the account
    alarm. It shares the reservation sweep's task: a claim arms it, and each
-   page re-arms it from the earliest open reservation or claim expiry.
+    page re-arms it from the earliest open reservation or claim expiry.
    `SessionRootsAttest` makes the same size-and-`b3` R2 check before a root
    becomes `Live`; a root that fails it refuses the whole attestation
    (`session_root_bytes_unverified`, naming the id). The account
@@ -452,7 +452,7 @@ narrations contradicted each other. Draft 4 states the invariant and derives
 every operation's effect from it:
 
 ```
-used_bytes == Σ wire_len over objects in {Claimed, Live, DeletePending, ProtectedUnknown}   (quarantine moves entry_state only; a quarantined entry's objects stay Live)
+used_bytes == Σ wire_len over non-refunded objects in {Claimed, Live, DeletePending, ProtectedUnknown}   (quarantine moves entry_state only; a quarantined entry's objects stay Live)
             + Σ unspent_allotment over reservations in state Open
 ```
 
@@ -462,12 +462,18 @@ used_bytes == Σ wire_len over objects in {Claimed, Live, DeletePending, Protect
 | ClaimBatch Upload(wire_len) | −= wire_len (refused if < 0) | Claimed row, counted | 0 (the allotment already paid) |
 | ClaimBatch Reuse | 0 | none | 0 (already counted as Live) |
 | Commit | refund: `used_bytes −= unspent_allotment; unspent_allotment = 0` | adopted → Live; abandoned → DeletePending (still counted) | as the refund only |
-| Expiry | same refund, exactly once, gated on `Open → Expired` | Claimed → DeletePending (still counted) | as the refund only |
-| delete-confirm | — | DeletePending → Deleted | −= wire_len, once, in the same transaction, for EVERY DeletePending row — they were all counted (Claimed via allotment, Live via Claimed) |
+| Reservation expiry | refund the expired reservation's remaining allotment once; `Open → Expired` after its final claim page | remove each pending binding as its non-Live object becomes DeletePending and is marked refunded; Live objects keep their charge | subtract unspent allotment plus wire lengths of the non-Live objects whose pending bindings were removed in this page |
+| delete-confirm | — | DeletePending → Deleted | −= wire_len once unless publication expiry already refunded it; clear an existing refund marker instead |
 | Quarantine / rescue | — | entry_state only | 0 |
 | SessionClaimBatch(wire_len) | — (no reservation) | Claimed row, counted | += wire_len — the session plane's ONE increment site, charged at claim as today |
 | session settlement (session DO → account) | — | Claimed → Live after the R2-head check | 0 |
 | session abort / session expiry | — | Claimed → `DeletePending(unclaimed, session)` (today's refund-and-remove is REPLACED; the row stays counted) | 0 |
+
+Publication expiry deliberately refunds claimed bytes before R2 deletion: abandoned
+publications once stranded 92 GiB of quota on a live account. Bytes the account can
+no longer use stop consuming quota even while R2 cleanup is pending. Durable
+refund markers prevent delete-confirm from subtracting those bytes a second time.
+Session claims remain charged until delete-confirm.
 | SessionClaimBatch RE-CLAIM: same `(session_ref, claim_seq, binding)` over a `DeletePending(unclaimed, session)` row | — | `DeletePending(unclaimed)` → Claimed (the row and its bytes are re-adopted; a mismatched binding is `object_id_bound_differently`) | 0 (already counted) |
 | SessionClaimBatch over a row that is `DeletePending` WITH a token, `Deleted`, or `retired` | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the session writer advances its `claim_seq` and derives a fresh id (writer-side rule below) | 0 |
 | ClaimBatch (publish) over such a row | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the publisher re-plans the generation (today's `stale_dedup_plan` self-heal: clear the dedup map entry, recapture — which MINTS A FRESH RANDOM ID for the same bytes, §5.2); publish has no per-attempt sequence, its identity is `pub_id` | 0 |

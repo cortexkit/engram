@@ -128,13 +128,13 @@ pub fn verify_request(
 ) -> Result<(), SyncError> {
     if request.account != request.challenge.account
         || request.device_public != request.challenge.device_public
-        || challenge_tag(
+        || blake3::Hash::from(challenge_tag(
             do_key,
             &request.challenge.account,
             &request.challenge.device_public,
             request.challenge.expires_at_ms,
             &request.challenge.random,
-        ) != request.challenge.tag
+        )) != blake3::Hash::from(request.challenge.tag)
     {
         return Err(SyncError::ChallengeInvalid);
     }

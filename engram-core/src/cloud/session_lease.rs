@@ -289,7 +289,9 @@ pub fn transition(mut state: ClientState, event: LeaseEvent) -> Transition {
         LeaseEvent::AcquireSuperseded => {
             return match state.lease {
                 LeaseState::AcquireAmbiguous | LeaseState::TakeoverVerify => {
-                    Transition::changed(state, LeaseState::Forked, &[LeaseEffect::SurfaceFork])
+                    // A competing acquire proves only that this lease was lost;
+                    // no token CAS has supplied evidence of divergent history.
+                    Transition::changed(state, LeaseState::LocalOnly, &[])
                 }
                 LeaseState::Inactive
                 | LeaseState::Active
