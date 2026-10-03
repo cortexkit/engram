@@ -734,6 +734,11 @@ pub trait AccountRows {
     fn generation_count(&self, dev: &Pseudonym) -> R<u64>;
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
+    /// Unspent bytes still charged to stored open reservations, including
+    /// expired reservations whose sweep has not yet refunded the allotment.
+    fn open_reservation_unspent(&self) -> R<u64> {
+        Err(RowsError::Unimplemented("open_reservation_unspent"))
+    }
     /// Earliest deadline still owed by an open publication reservation.
     fn earliest_open_reservation_expiry(&self) -> R<Option<u64>>;
     /// Earliest claim expiry among session objects still `Claimed`: the
@@ -745,7 +750,8 @@ pub trait AccountRows {
     fn nonce_seen(&self, nonce: &Nonce) -> R<bool>;
     fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>>;
     fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>>;
-    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32>;
+    /// Count rate events at or after the absolute server-clock cutoff.
+    fn rate_counter(&self, key: &RateKey, window_start: u64) -> R<u32>;
     fn registers(&self) -> R<Registers>;
     fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
@@ -1007,34 +1013,26 @@ impl AccountRows for MemRows {
         rank: u64,
         after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>> {
-        let mut rows = Vec::new();
-        let prefix = (*dev, rank);
-        let mut passed = after.is_none();
-        for ((d, r, entry), entry_row) in &self.generation_entries {
-            if (*d, *r) != prefix {
-                continue;
-            }
-            let key_str = format!("{:02x?}", entry);
-            if !passed {
-                if let Some(ref cur) = after {
-                    if &key_str == cur {
-                        passed = true;
-                    }
-                }
-                continue;
-            }
-            rows.push(entry_row.clone());
-            if rows.len() == PAGE_CAP {
-                return Page::new(rows, Some(key_str));
-            }
-        }
-        Page::new(rows, None)
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let rows: Vec<_> = self
+            .generation_entries
+            .iter()
+            .filter(|((d, r, entry), _)| {
+                d == dev && *r == rank && after.is_none_or(|key| *entry > key)
+            })
+            .map(|(_, row)| row.clone())
+            .take(PAGE_CAP)
+            .collect();
+        let next = (rows.len() == PAGE_CAP)
+            .then(|| object_cursor(&rows.last().expect("full page").entry_pseudonym));
+        Page::new(rows, next)
     }
 
     fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>> {
         let mut latest = None;
-        for (d, rank, e) in self.generation_entries.keys() {
-            if d == dev && e == entry {
+        for ((d, rank, e), row) in &self.generation_entries {
+            if d == dev && e == entry && row.disposition == 0 && row.entry_state != EntryState::Lost
+            {
                 latest = Some(latest.map_or(*rank, |prev: u64| prev.max(*rank)));
             }
         }
@@ -1127,19 +1125,32 @@ impl AccountRows for MemRows {
         Page::new(rows, next)
     }
 
+    fn open_reservation_unspent(&self) -> R<u64> {
+        self.reservations
+            .values()
+            .filter(|row| row.state == ReservationState::Open)
+            .try_fold(0u64, |total, row| total.checked_add(row.unspent_allotment))
+            .ok_or_else(|| RowsError::InvalidInput("reservation quota overflow".into()))
+    }
+
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
         Ok(self.pins.get(pin_id).cloned())
     }
 
-    fn pins_on(&self, dev: &Pseudonym, rank: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
+    fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
         let rows: Vec<PinRow> = self
             .pins
             .values()
-            .filter(|p| p.device == *dev && p.rank == rank)
+            .filter(|p| {
+                p.device == *dev && p.rank == rank && after.is_none_or(|key| p.pin_id > key)
+            })
             .take(PAGE_CAP)
             .cloned()
             .collect();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP)
+            .then(|| object_cursor(&rows.last().expect("full page").pin_id));
+        Page::new(rows, next)
     }
 
     fn nonce_seen(&self, nonce: &Nonce) -> R<bool> {
@@ -1154,14 +1165,11 @@ impl AccountRows for MemRows {
         Ok(self.journal_records.get(&(*dev, seq)).cloned())
     }
 
-    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32> {
-        let now = 1_000_000_000;
-        let count = self
-            .rate_records
-            .get(key)
-            .map(|timestamps| timestamps.iter().filter(|&&ts| ts + window >= now).count())
-            .unwrap_or(0) as u32;
-        Ok(count)
+    fn rate_counter(&self, key: &RateKey, window_start: u64) -> R<u32> {
+        let count = self.rate_records.get(key).map_or(0, |timestamps| {
+            timestamps.iter().filter(|&&at| at >= window_start).count()
+        });
+        u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
     }
 
     fn registers(&self) -> R<Registers> {
@@ -1225,14 +1233,20 @@ impl AccountRows for MemRows {
         dev: &Pseudonym,
         rank: u64,
         entry: &EntryPseudonym,
-        _after: Option<Cursor>,
+        after: Option<Cursor>,
     ) -> R<Page<ObjectId>> {
-        let rows = self
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let mut rows = self
             .entry_supports
             .get(&(*dev, rank, *entry))
             .cloned()
             .unwrap_or_default();
-        Page::new(rows, None)
+        rows.sort_unstable();
+        rows.dedup();
+        rows.retain(|id| after.is_none_or(|key| *id > key));
+        rows.truncate(PAGE_CAP);
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
     }
 
     fn publication_page_digest(&self, pub_id: &PubId, page_index: u64) -> R<Option<[u8; 32]>> {
@@ -1343,24 +1357,38 @@ impl AccountRows for MemRows {
         &self,
         dev: &Pseudonym,
         policy: &Retention,
-        _now: u64,
-        _after: Option<Cursor>,
+        now: u64,
+        after: Option<Cursor>,
     ) -> R<Page<GenerationRow>> {
-        let mut candidates = Vec::new();
-        let gen_count = self.generation_count(dev)?;
-        if gen_count > policy.keep_generations {
-            let overage = gen_count - policy.keep_generations;
-            let mut list: Vec<&GenerationRow> = self
-                .generations
-                .values()
-                .filter(|g| g.device == *dev)
-                .collect();
-            list.sort_by_key(|g| g.rank);
-            for g in list.into_iter().take(overage as usize) {
-                candidates.push(g.clone());
-            }
-        }
-        Page::new(candidates, None)
+        let after_rank = after
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| RowsError::InvalidInput("rank cursor is not an integer".into()))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let cutoff = self
+            .head(dev)?
+            .map_or(0, |head| head.rank)
+            .saturating_add(1)
+            .saturating_sub(policy.keep_generations);
+        let rows: Vec<_> = self
+            .generations
+            .values()
+            .filter(|g| {
+                g.device == *dev
+                    && g.state == GenerationState::Retained
+                    && g.rank > after_rank
+                    && g.rank < cutoff
+                    && g.retire_after.is_none_or(|at| at <= now)
+            })
+            .take(PAGE_CAP)
+            .cloned()
+            .collect();
+        let next =
+            (rows.len() == PAGE_CAP).then(|| rows.last().expect("full page").rank.to_string());
+        Page::new(rows, next)
     }
 
     fn quarantined_entries(
@@ -1383,15 +1411,24 @@ impl AccountRows for MemRows {
         Page::new(rows, None)
     }
 
-    fn unreferenced_objects(&self, older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
+    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
         let rows: Vec<ObjectId> = self
             .objects
             .values()
-            .filter(|o| o.refcount == 0 && o.unreferenced_since.is_some_and(|ts| ts <= older_than))
+            .filter(|o| {
+                matches!(
+                    o.state,
+                    ObjectState::Live | ObjectState::DeletePending | ObjectState::ProtectedUnknown
+                ) && o.refcount == 0
+                    && o.unreferenced_since.is_some_and(|ts| ts <= older_than)
+                    && after.is_none_or(|key| o.object_id > key)
+            })
             .map(|o| o.object_id)
             .take(PAGE_CAP)
             .collect();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
     }
 
     fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>> {
@@ -1803,6 +1840,9 @@ impl AccountRows for MemRows {
     }
 }
 
+/// Session upload authority lasts at most one day on the account clock.
+pub const MAX_SESSION_CLAIM_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Compute the row changes that admit a session object's upload claim.
 /// The caller must read and apply these changes in one account transaction:
 /// checking quota separately in each session's Durable Object could let two
@@ -1818,6 +1858,14 @@ pub fn session_claim<S: AccountRows>(
         .ok_or_else(|| RowsError::InvalidInput("session_provenance_missing".into()))?;
     if claim.claim_expiry.is_none_or(|expiry| expiry <= now_ms) {
         return Err(RowsError::Conflict("claim_expired".into()));
+    }
+    if claim.claim_expiry.is_some_and(|expiry| {
+        expiry
+            > now_ms
+                .saturating_add(MAX_SESSION_CLAIM_TTL_MS)
+                .min(i64::MAX as u64)
+    }) {
+        return Err(RowsError::Conflict("claim_expiry_too_far".into()));
     }
     let mut registers = rows.registers()?;
     if provenance.account_generation != registers.account_generation {
@@ -1847,7 +1895,11 @@ pub fn session_claim<S: AccountRows>(
         } else {
             ObjectState::Claimed
         };
-        claim.unreferenced_since = None;
+        claim.unreferenced_since = if claim.state == ObjectState::Live {
+            existing.unreferenced_since
+        } else {
+            None
+        };
         let mut effects = Vec::with_capacity(2);
         if claim.state == ObjectState::Claimed {
             // A re-adopted claim carries a fresh expiry the sweep must meet.
@@ -2068,6 +2120,10 @@ pub fn session_settle_heads_needed<S: AccountRows>(
     Ok(needed)
 }
 
+/// Between attestations, roots may contain the previous attested union plus
+/// one newly settled token union. The next device attestation replaces the set.
+pub const MAX_SETTLEMENT_ROOTS: usize = 2 * crate::cloud::token::MAX_PROTECTED_UNION;
+
 /// Settle a session's tail claims, delivered by its session object from the
 /// outbox row its token CAS wrote (`CLOUD_PLANE_V2.md` §5, step 7).
 ///
@@ -2149,7 +2205,7 @@ pub fn session_settle<S: AccountRows>(
         .iter()
         .filter(|id| !existing.contains(id))
         .count();
-    if existing.len().saturating_add(added) > crate::cloud::token::MAX_PROTECTED_UNION {
+    if existing.len().saturating_add(added) > MAX_SETTLEMENT_ROOTS {
         // Transient, not terminal: the device's next attestation shrinks the
         // set, and the retried delivery then fits.
         return Err(RowsError::Conflict(
@@ -2514,7 +2570,7 @@ mod session_settle_tests {
     fn a_full_holder_root_set_fails_the_delivery_transiently_until_attestation_shrinks_it() {
         let mut rows = account();
         claim(&mut rows, TAIL, 1);
-        let full: Vec<Effect> = (0..crate::cloud::token::MAX_PROTECTED_UNION as u64)
+        let full: Vec<Effect> = (0..MAX_SETTLEMENT_ROOTS as u64)
             .map(|index| {
                 let mut object_id = [0x80; 16];
                 object_id[8..].copy_from_slice(&index.to_be_bytes());
@@ -2557,7 +2613,7 @@ mod session_settle_tests {
                 .unwrap()
                 .roots
                 .len(),
-            crate::cloud::token::MAX_PROTECTED_UNION
+            MAX_SETTLEMENT_ROOTS
         );
     }
 }

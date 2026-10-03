@@ -35,7 +35,8 @@ enum ReclamationRequest {
     ReconstructionBegin {
         account_generation: u64,
         episode_seq: u64,
-        required_devices: Vec<Pseudonym>,
+        #[serde(default, rename = "required_devices")]
+        _ignored_required_devices: Vec<Pseudonym>,
         payload: SurvivingPayload,
         #[serde(default, rename = "now_ms")]
         _ignored_now_ms: u64,
@@ -129,7 +130,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ReclamationRequest::ReconstructionBegin {
             account_generation,
             episode_seq,
-            required_devices,
+            _ignored_required_devices: _,
             payload,
             _ignored_now_ms: _,
         } => {
@@ -180,7 +181,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             {
                 return Some(typed_error(409, "inventory_binding_mismatch"));
             }
-            let mut effects = match begin_reconstruction(required_devices, now) {
+            let mut effects = match begin_reconstruction(rows, now) {
                 Ok(effects) => effects,
                 Err(error) => return Some(reconstruction_error(error)),
             };
@@ -201,7 +202,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             _ignored_now_ms: _,
             expires_at,
         } => reattest_with_restored_pin(
-            rows, device, rank, entry, object_id, pin_id, now, expires_at,
+            rows,
+            req.headers()
+                .get(crate::DEVICE_PSEUDONYM_HEADER)
+                .ok()
+                .flatten()
+                .and_then(|value| hex_to_array::<16>(&value))
+                .expect("device header checked above"),
+            device,
+            rank,
+            entry,
+            object_id,
+            pin_id,
+            now,
+            expires_at,
         )
         .map_err(reconstruction_rows_error),
         ReclamationRequest::ReconstructionUnfreeze => {

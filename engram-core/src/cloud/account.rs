@@ -219,6 +219,17 @@ impl AccountDo {
         {
             return self.record(env, OpResult::Reserved { ok: false });
         }
+        if let Some(existing) = self.reservations.get(&(pub_id, env.attempt)) {
+            let ok = existing.intent_digest == intent_digest
+                && existing.bytes == bytes
+                && existing.pins == *pins
+                && existing.upload_ids == *upload_ids
+                && matches!(
+                    existing.state,
+                    ReservationState::Reserved | ReservationState::Uploading
+                );
+            return self.record(env, OpResult::Reserved { ok });
+        }
         for id in pins {
             match self.objects.get(id) {
                 Some(ObjectRow {

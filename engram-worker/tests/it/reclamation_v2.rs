@@ -27,12 +27,14 @@ const G: u64 = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
 
 struct C9SqlEnvironment {
     connection: Mutex<rusqlite::Connection>,
+    fail_refund_reads: bool,
 }
 
 impl C9SqlEnvironment {
     fn new() -> Self {
         Self {
             connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+            fail_refund_reads: false,
         }
     }
 }
@@ -86,6 +88,11 @@ impl SqlBackend for C9SqlEnvironment {
     }
 
     fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        if self.fail_refund_reads
+            && sql.starts_with("SELECT object_id FROM v2_refunded_objects WHERE")
+        {
+            return Err("injected refund read failure".into());
+        }
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
         let names = statement
@@ -482,6 +489,12 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             ])
             .unwrap();
             if state == ObjectState::ProtectedUnknown {
+                // No device attested a referencing generation, so only a human
+                // reclaim decision may nominate this reconstructed payload.
+                assert!(
+                    matches!(claim_delete(rows, object_id, G + step + 100), Err(RowsError::Conflict(code)) if code == "unknown_requires_human_reclaim")
+                );
+            } else {
                 claimable.push(object_id);
             }
             admitted_ids.push(object_id);
@@ -622,5 +635,223 @@ fn demote_entry_refuses_an_entry_whose_support_spans_more_than_one_page() {
             .filter(|effect| matches!(effect, Effect::UpdateSupportActiveEntries { .. }))
             .count(),
         256
+    );
+}
+
+fn audit_stores() -> (MemRows, SqlRows<C9SqlEnvironment>) {
+    let counters =
+        RequestCounters::new(Arc::new(InstanceGauge::new("audit-read-comparison".into())));
+    let sql = SqlRows::new(CountingSql::new(
+        Arc::new(C9SqlEnvironment::new()),
+        counters,
+    ));
+    sql.prepare_publish_schema().unwrap();
+    (MemRows::new(), sql)
+}
+fn audit_key(n: u16) -> [u8; 16] {
+    let mut key = [0; 16];
+    key[..2].copy_from_slice(&n.to_be_bytes());
+    key
+}
+#[test]
+fn audit_shared_latest_captured_rank() {
+    let (mut mem, mut sql) = audit_stores();
+    for rank in 1..=4 {
+        let row = GenerationEntryRow {
+            device: [1; 16],
+            rank,
+            entry_pseudonym: [2; 16],
+            disposition: if rank == 3 { 1 } else { 0 },
+            object_count: 0,
+            entry_state: if rank == 4 {
+                EntryState::Lost
+            } else {
+                EntryState::Retained
+            },
+        };
+        let effects = [Effect::InsertGenerationEntry(row)];
+        mem.apply(&effects).unwrap();
+        sql.apply(&effects).unwrap();
+    }
+    assert_eq!(
+        mem.latest_captured_rank(&[1; 16], &[2; 16]).unwrap(),
+        sql.latest_captured_rank(&[1; 16], &[2; 16]).unwrap()
+    );
+}
+
+#[test]
+fn audit_shared_unreferenced_objects_states_and_paging() {
+    let (mut mem, mut sql) = audit_stores();
+    for n in 0..600 {
+        let mut row = page_map(1, 1);
+        row.object_id = audit_key(n);
+        row.refcount = 0;
+        row.unreferenced_since = Some(1);
+        row.state = match n % 5 {
+            0 => ObjectState::Deleted,
+            1 => ObjectState::Claimed,
+            2 => ObjectState::ProtectedUnknown,
+            3 => ObjectState::DeletePending,
+            _ => ObjectState::Live,
+        };
+        let effects = [Effect::InsertObject(row)];
+        mem.apply(&effects).unwrap();
+        sql.apply(&effects).unwrap();
+    }
+    let mut cursor = None;
+    let mut actual = Vec::new();
+    loop {
+        let a = mem.unreferenced_objects(2, cursor.clone()).unwrap();
+        let b = sql.unreferenced_objects(2, cursor).unwrap();
+        assert_eq!(a, b);
+        actual.extend(a.rows);
+        match a.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let expected: Vec<_> = (0..600).filter(|n| n % 5 >= 2).map(audit_key).collect();
+    assert_eq!(actual, expected);
+}
+#[test]
+fn audit_shared_entry_support_pages() {
+    let (mut mem, mut sql) = audit_stores();
+    for n in 0..300 {
+        let effects = [Effect::InsertEntrySupport {
+            dev: [1; 16],
+            rank: 1,
+            entry: [2; 16],
+            id: audit_key(n),
+        }];
+        mem.apply(&effects).unwrap();
+        sql.apply(&effects).unwrap();
+    }
+    let mut cursor = None;
+    loop {
+        let a = mem
+            .entry_support(&[1; 16], 1, &[2; 16], cursor.clone())
+            .unwrap();
+        let b = sql.entry_support(&[1; 16], 1, &[2; 16], cursor).unwrap();
+        assert_eq!(a, b);
+        match a.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+}
+#[test]
+fn audit_shared_pins_on_pages() {
+    let (mut mem, mut sql) = audit_stores();
+    for n in 0..300 {
+        let effects = [Effect::InsertPin(PinRow {
+            pin_id: audit_key(n),
+            device: [1; 16],
+            rank: 1,
+            created_at: 1,
+            expires_at: 100,
+        })];
+        mem.apply(&effects).unwrap();
+        sql.apply(&effects).unwrap();
+    }
+    let mut cursor = None;
+    loop {
+        let a = mem.pins_on(&[1; 16], 1, cursor.clone()).unwrap();
+        let b = sql.pins_on(&[1; 16], 1, cursor).unwrap();
+        assert_eq!(a, b);
+        match a.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+}
+#[test]
+fn audit_shared_retirement_candidates_filter_state_and_deadline() {
+    let (mut mem, mut sql) = audit_stores();
+    for rank in 1..=600 {
+        let effects = [Effect::InsertGeneration(GenerationRow {
+            device: [1; 16],
+            rank,
+            manifest_id: [2; 16],
+            commit_hash: [0; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 0,
+            state: if rank == 1 {
+                GenerationState::Staged
+            } else {
+                GenerationState::Retained
+            },
+            retire_after: if rank == 2 { Some(200) } else { None },
+        })];
+        mem.apply(&effects).unwrap();
+        sql.apply(&effects).unwrap();
+    }
+    let effects = [Effect::UpsertHead(HeadRow {
+        device: [1; 16],
+        rank: 600,
+        manifest_id: [2; 16],
+        head_hash: [0; 32],
+    })];
+    mem.apply(&effects).unwrap();
+    sql.apply(&effects).unwrap();
+    let policy = Retention {
+        keep_generations: 1,
+        ..Retention::default()
+    };
+    let mut cursor = None;
+    let mut ranks = Vec::new();
+    loop {
+        let a = mem
+            .retirement_candidates(&[1; 16], &policy, 100, cursor.clone())
+            .unwrap();
+        let b = sql
+            .retirement_candidates(&[1; 16], &policy, 100, cursor)
+            .unwrap();
+        assert_eq!(a, b);
+        ranks.extend(a.rows.iter().map(|row| row.rank));
+        match a.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(ranks, (3..600).collect::<Vec<_>>());
+}
+
+#[test]
+fn audit_shared_rate_counter_uses_absolute_cutoff() {
+    let (mut mem, mut sql) = audit_stores();
+    let key = RateKey { key: "sync".into() };
+    let effects = [
+        Effect::RecordRate {
+            key: key.clone(),
+            timestamp: 95,
+        },
+        Effect::RecordRate {
+            key: key.clone(),
+            timestamp: 85,
+        },
+    ];
+    mem.apply(&effects).unwrap();
+    sql.apply(&effects).unwrap();
+    assert_eq!(mem.rate_counter(&key, 90).unwrap(), 1);
+    assert_eq!(
+        mem.rate_counter(&key, 90).unwrap(),
+        sql.rate_counter(&key, 90).unwrap()
+    );
+}
+
+#[test]
+fn audit_quota_observation_propagates_failed_refund_read() {
+    let backend = Arc::new(C9SqlEnvironment {
+        fail_refund_reads: true,
+        ..C9SqlEnvironment::new()
+    });
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "audit-failed-refund-read".into(),
+    )));
+    let mut sql = SqlRows::new(CountingSql::new(backend, counters));
+    sql.apply(&[Effect::InsertObject(page_map(1, 10))]).unwrap();
+    assert!(
+        matches!(quota_observation(&sql, &IdSet::new(vec![[1;16]]).unwrap()), Err(RowsError::Storage(message)) if message == "injected refund read failure")
     );
 }

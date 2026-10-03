@@ -67,7 +67,24 @@ fn row_backed_reconstruction_restores_pin_before_unfreeze() {
         episode_seq: 3,
     };
     let mut rows = MemRows::new();
-    rows.apply(&begin_reconstruction(vec![device], 100).unwrap())
+    rows.apply(&[
+        Effect::UpdateRoster(engram_core::cloud::rows::RosterState {
+            devices: vec![device],
+        }),
+        Effect::InsertGeneration(engram_core::cloud::rows::GenerationRow {
+            device,
+            rank: 1,
+            manifest_id: [99; 16],
+            commit_hash: [0; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 0,
+            state: engram_core::cloud::rows::GenerationState::Retained,
+            retire_after: None,
+        }),
+    ])
+    .unwrap();
+    rows.apply(&begin_reconstruction(&rows, 100).unwrap())
         .unwrap();
     rows.apply(
         &admit_reconstructed_payload(
@@ -92,7 +109,7 @@ fn row_backed_reconstruction_restores_pin_before_unfreeze() {
 
     rows.apply(
         &reattest_with_restored_pin(
-            &rows, [7; 16], 1, [10; 16], object_id, [11; 16], 103, 10_000,
+            &rows, [7; 16], [7; 16], 1, [10; 16], object_id, [11; 16], 103, 10_000,
         )
         .unwrap(),
     )
@@ -202,7 +219,24 @@ fn repeated_reattestation_does_not_duplicate_support_or_pin_effects() {
         episode_seq: 1,
     };
     let mut rows = MemRows::new();
-    rows.apply(&begin_reconstruction(vec![device], 1).unwrap())
+    rows.apply(&[
+        Effect::UpdateRoster(engram_core::cloud::rows::RosterState {
+            devices: vec![device],
+        }),
+        Effect::InsertGeneration(engram_core::cloud::rows::GenerationRow {
+            device,
+            rank: 1,
+            manifest_id: [99; 16],
+            commit_hash: [0; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 0,
+            state: engram_core::cloud::rows::GenerationState::Retained,
+            retire_after: None,
+        }),
+    ])
+    .unwrap();
+    rows.apply(&begin_reconstruction(&rows, 1).unwrap())
         .unwrap();
     rows.apply(
         &admit_reconstructed_payload(
@@ -220,8 +254,10 @@ fn repeated_reattestation_does_not_duplicate_support_or_pin_effects() {
     )
     .unwrap();
     rows.apply(
-        &reattest_with_restored_pin(&rows, device, 1, [28; 16], object_id, [29; 16], 3, 100)
-            .unwrap(),
+        &reattest_with_restored_pin(
+            &rows, device, device, 1, [28; 16], object_id, [29; 16], 3, 100,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -237,11 +273,12 @@ fn repeated_reattestation_does_not_duplicate_support_or_pin_effects() {
             .rows,
         vec![object_id]
     );
-    rows.apply(&begin_reconstruction(vec![device], 4).unwrap())
+    rows.apply(&begin_reconstruction(&rows, 4).unwrap())
         .unwrap();
-    let repeated =
-        reattest_with_restored_pin(&rows, device, 1, [28; 16], object_id, [29; 16], 5, 100)
-            .unwrap();
+    let repeated = reattest_with_restored_pin(
+        &rows, device, device, 1, [28; 16], object_id, [29; 16], 5, 100,
+    )
+    .unwrap();
     assert!(repeated.iter().all(|effect| !matches!(
         effect,
         Effect::InsertGeneration(_)

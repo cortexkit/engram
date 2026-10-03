@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cloud::rows::{
-    AccountRows, Effect, EntryPseudonym, EntryState, GenerationEntryRow, GenerationRow,
-    GenerationState, IdSet, ObjectId, ObjectRow, ObjectState, PinId, PinRow, Pseudonym,
-    RosterState, RowsError, SupportRow, TaskKind, TaskRow,
+    AccountRows, Effect, EntryPseudonym, EntryState, GenerationEntryRow, GenerationState, IdSet,
+    ObjectId, ObjectRow, ObjectState, PinId, PinRow, Pseudonym, RowsError, SupportRow, TaskKind,
+    TaskRow,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -152,16 +152,14 @@ impl ReconstructionState {
     }
 }
 
-pub fn begin_reconstruction(
-    required_devices: Vec<Pseudonym>,
+pub fn begin_reconstruction<S: AccountRows>(
+    rows: &S,
     now_ms: u64,
 ) -> Result<Vec<Effect>, ReconstructionError> {
+    let required_devices = rows.roster()?.devices;
     let remaining = serde_json::to_string(&required_devices)
         .map_err(|error| RowsError::InvalidInput(error.to_string()))?;
     Ok(vec![
-        Effect::UpdateRoster(RosterState {
-            devices: required_devices,
-        }),
         Effect::SetTask(TaskRow {
             kind: TaskKind::Freeze,
             cursor: None,
@@ -224,6 +222,7 @@ pub fn admit_reconstructed_payload<S: AccountRows>(
 #[allow(clippy::too_many_arguments)]
 pub fn reattest_with_restored_pin<S: AccountRows>(
     rows: &S,
+    authenticated_device: Pseudonym,
     device: Pseudonym,
     rank: u64,
     entry: EntryPseudonym,
@@ -232,27 +231,37 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
     now_ms: u64,
     expires_at: u64,
 ) -> Result<Vec<Effect>, ReconstructionError> {
+    if authenticated_device != device || !rows.roster()?.devices.contains(&device) {
+        return Err(RowsError::Conflict("reattest_device_mismatch".into()).into());
+    }
+    if expires_at <= now_ms
+        || expires_at
+            > now_ms
+                .saturating_add(24 * 60 * 60 * 1000)
+                .min(i64::MAX as u64)
+    {
+        return Err(RowsError::Conflict("restored_pin_expiry_invalid".into()).into());
+    }
     if rows.task(TaskKind::Freeze)?.is_none() {
         return Err(ReconstructionError::ReclamationFrozen);
     }
     rows.object(&object_id)?
         .ok_or(ReconstructionError::UnknownObject)?;
     let mut effects = Vec::new();
-    if rows.generation(&device, rank)?.is_none() {
-        effects.push(Effect::InsertGeneration(GenerationRow {
-            device,
-            rank,
-            manifest_id: object_id,
-            commit_hash: [0; 32],
-            parent_manifest_id: None,
-            published_at: now_ms,
-            key_epoch: 0,
-            state: GenerationState::Retained,
-            retire_after: None,
-        }));
+    let generation = rows
+        .generation(&device, rank)?
+        .ok_or_else(|| RowsError::NotFound("reconstruction_generation_missing".into()))?;
+    if generation.state != GenerationState::Retained {
+        return Err(RowsError::Conflict("reconstruction_generation_not_retained".into()).into());
     }
-    let entries = rows.generation_entries(&device, rank, None)?;
-    if !entries.rows.iter().any(|row| row.entry_pseudonym == entry) {
+    let entry_row = rows.generation_entry(&device, rank, &entry)?;
+    if entry_row
+        .as_ref()
+        .is_some_and(|row| row.entry_state != EntryState::Retained)
+    {
+        return Err(RowsError::Conflict("reconstruction_entry_not_retained".into()).into());
+    }
+    if entry_row.is_none() {
         effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
             device,
             rank,
@@ -276,17 +285,44 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
             delta: 1,
         });
     }
-    if !rows
-        .entry_support(&device, rank, &entry, None)?
-        .rows
-        .contains(&object_id)
-    {
+    let mut after = None;
+    let linked = loop {
+        let page = rows.entry_support(&device, rank, &entry, after)?;
+        if page.rows.contains(&object_id) {
+            break true;
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break false,
+        }
+    };
+    if !linked {
+        if support.is_some() {
+            effects.push(Effect::UpdateSupportActiveEntries {
+                dev: device,
+                rank,
+                id: object_id,
+                delta: 1,
+            });
+            if support.as_ref().is_some_and(|row| row.active_entries == 0) {
+                effects.push(Effect::UpdateObjectRefcount {
+                    id: object_id,
+                    delta: 1,
+                });
+            }
+        }
         effects.push(Effect::InsertEntrySupport {
             dev: device,
             rank,
             entry,
             id: object_id,
         });
+    }
+    if rows
+        .pin(&pin_id)?
+        .is_some_and(|pin| pin.device != device || pin.rank != rank || pin.expires_at <= now_ms)
+    {
+        return Err(RowsError::Conflict("restored_pin_binding_mismatch".into()).into());
     }
     if rows.pin(&pin_id)?.is_none() {
         effects.push(Effect::InsertPin(PinRow {

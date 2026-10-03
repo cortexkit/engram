@@ -3407,6 +3407,16 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, next)
     }
 
+    fn open_reservation_unspent(&self) -> R<u64> {
+        let rows = self.counting.query_typed::<V2CountSqlRow>(
+            "SELECT COALESCE(SUM(unspent_allotment),0) AS count FROM v2_reservations WHERE state=0", &[])
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .and_then(|row| row.count)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| RowsError::Storage("invalid reservation quota total".into()))
+    }
+
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
         let rows = self
             .counting
@@ -4053,8 +4063,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (0,1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
-            None => ("SELECT object_id FROM v2_objects WHERE state IN (0,1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
+            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (1,2,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_objects WHERE state IN (1,2,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
         };
         let rows = self
             .counting
