@@ -3106,6 +3106,11 @@ impl EngramState {
     /// (or orphaned) across a process restart: the rows survive, so the
     /// derivation does.
     fn refresh_health_cache(&self) {
+        let prior_publish = self
+            .health_cache
+            .read()
+            .map(|cache| cache.publish)
+            .unwrap_or_default();
         let enrolled = self.enrollment().is_some();
         // A store that cannot be read must not become a snapshot that reads
         // as "never published, nothing staged, nothing halted". Every one of
@@ -3209,9 +3214,7 @@ impl EngramState {
             last_verify,
             last_verify_run,
         };
-        if let Ok(mut guard) = self.health_cache.write() {
-            *guard = snapshot;
-        }
+        install_health_refresh(&self.health_cache, prior_publish, snapshot);
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -7896,12 +7899,7 @@ fn hex_bytes(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 fn hex_decode(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..value.len() / 2)
-        .map(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok())
-        .collect()
+    cloud::hex_decode_public(value)
 }
 
 /// Sync the control chain from the cloud before any signed operation
@@ -8086,25 +8084,11 @@ fn check_persisted_root(
 }
 
 fn hex_to_16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    cloud::hex_array(s)
 }
 
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    cloud::hex_array(s)
 }
 
 const OBJ_REF_WIRE_BYTES: usize = 16 + 32 + 1 + 4 + 8 + 8 + 32;
@@ -13402,7 +13386,9 @@ async fn capture_scheduler_tick_with_evaluation(
                      source identity/availability changes, or staged publication recovers",
                     CAPTURE_FAILURE_CEILING
                 );
-                state.refresh_health_cache();
+                let refresh_state = Arc::clone(&state);
+                let _ =
+                    tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await;
                 return;
             }
             // The mint builds a blocking reqwest client whose runtime must be
@@ -13413,23 +13399,22 @@ async fn capture_scheduler_tick_with_evaluation(
             // `can_publish` check reads (the scheduler's), not from an empty
             // value that silently falls back to the config file: the two
             // checks must answer about the same cloud.
+            let mint_state = Arc::clone(&state);
+            let mint_params = params.clone();
             let upload = network_upload
-                && match cloud_target(&params).zip(state.enrollment()) {
-                    Some((target, ks)) => {
-                        let mint_state = Arc::clone(&state);
-                        tokio::task::spawn_blocking(move || {
-                            ensure_worker_token_resyncing(
-                                &target,
-                                &ks,
-                                mint_state.keystore.as_ref(),
-                            )
-                            .is_ok()
-                        })
-                        .await
-                        .unwrap_or(false)
+                && tokio::task::spawn_blocking(move || {
+                    match cloud_target(&mint_params).zip(mint_state.enrollment()) {
+                        Some((target, ks)) => ensure_worker_token_resyncing(
+                            &target,
+                            &ks,
+                            mint_state.keystore.as_ref(),
+                        )
+                        .is_ok(),
+                        None => false,
                     }
-                    None => false,
-                };
+                })
+                .await
+                .unwrap_or(false);
             if !upload {
                 params["stageOnly"] = json!(true);
             }
@@ -13489,74 +13474,90 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
         tokio::time::sleep(SAMPLE_EVERY).await;
-        if state.enrollment().is_none() || state.store.is_none() {
-            continue;
-        }
-        {
-            let refresh_state = Arc::clone(&state);
-            let _ = tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await;
-        }
-        let last_full_unix = state
-            .store
-            .as_ref()
-            .and_then(|store| store.latest_capture_unix().ok())
-            .unwrap_or(0);
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let metered_optin = config::default_path()
-            .and_then(|path| config::load(&path).ok().flatten())
-            .map(|config| config.metered_upload_optin)
-            .unwrap_or(false);
-        let (on_ac, network_metered, metered_upload_optin) = signals::to_scheduler_flags(
-            signals::sample_power(),
-            signals::sample_network(),
-            metered_optin,
-        );
-        let inputs = engram_core::scheduler::SchedulerInputs {
-            now_ms: now_unix.saturating_mul(1000),
-            on_ac,
-            network_metered,
-            metered_upload_optin,
-            last_full_capture_ms: last_full_unix.saturating_mul(1000),
-            last_any_capture_ms: last_full_unix.saturating_mul(1000),
-            event_trigger_pending: false,
-        };
-        let capture_params = scheduler_params.clone();
-        let prepared_capture = prepare_scheduler_capture(&state, &inputs, move |upload| {
-            let mut params = capture_params;
-            if !upload {
-                params["stageOnly"] = json!(true);
-            }
-            params
-        });
+        let tick_state = Arc::clone(&state);
+        let tick_params = scheduler_params.clone();
+        let Ok(Some((inputs, prepared_capture, staged_backlog, can_publish))) =
+            tokio::task::spawn_blocking(move || {
+                let state = tick_state;
+                let scheduler_params = tick_params;
+                if state.enrollment().is_none() || state.store.is_none() {
+                    return None;
+                }
+                state.refresh_health_cache();
+                let last_full_unix = state
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.latest_capture_unix().ok())
+                    .unwrap_or(0);
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let metered_optin = config::default_path()
+                    .and_then(|path| config::load(&path).ok().flatten())
+                    .map(|config| config.metered_upload_optin)
+                    .unwrap_or(false);
+                let (on_ac, network_metered, metered_upload_optin) = signals::to_scheduler_flags(
+                    signals::sample_power(),
+                    signals::sample_network(),
+                    metered_optin,
+                );
+                let inputs = engram_core::scheduler::SchedulerInputs {
+                    now_ms: now_unix.saturating_mul(1000),
+                    on_ac,
+                    network_metered,
+                    metered_upload_optin,
+                    last_full_capture_ms: last_full_unix.saturating_mul(1000),
+                    last_any_capture_ms: last_full_unix.saturating_mul(1000),
+                    event_trigger_pending: false,
+                };
+                let capture_params = scheduler_params.clone();
+                let prepared_capture = prepare_scheduler_capture(&state, &inputs, move |upload| {
+                    let mut params = capture_params;
+                    if !upload {
+                        params["stageOnly"] = json!(true);
+                    }
+                    params
+                });
 
-        if let (Some(store), Some(keystore)) = (state.store.as_ref(), state.keystore.as_ref()) {
-            state.sweep_stale_generations(store, keystore);
-        }
-        // Retention is measured in days, so this per-tick pass is almost always
-        // a no-op; it keeps a long-running daemon from waiting for a restart.
-        state
-            .sweep_restore_retention(unix_now_secs())
-            .log("scheduler restore retention");
-        let staged_backlog = state
-            .store
-            .as_ref()
-            .and_then(|store| store.unpublished_count().ok())
-            .unwrap_or(0);
-        let can_publish = matches!(
-            engram_core::scheduler::upload_gate(&inputs),
-            engram_core::scheduler::UploadGate::Upload
-        ) && cloud_target(&scheduler_params).is_some();
+                if let (Some(store), Some(keystore)) =
+                    (state.store.as_ref(), state.keystore.as_ref())
+                {
+                    state.sweep_stale_generations(store, keystore);
+                }
+                // Retention is measured in days, so this per-tick pass is almost always
+                // a no-op; it keeps a long-running daemon from waiting for a restart.
+                state
+                    .sweep_restore_retention(unix_now_secs())
+                    .log("scheduler restore retention");
+                let staged_backlog = state
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.unpublished_count().ok())
+                    .unwrap_or(0);
+                let can_publish = matches!(
+                    engram_core::scheduler::upload_gate(&inputs),
+                    engram_core::scheduler::UploadGate::Upload
+                ) && cloud_target(&scheduler_params).is_some();
+                Some((inputs, prepared_capture, staged_backlog, can_publish))
+            })
+            .await
+        else {
+            continue;
+        };
         if staged_backlog > 0 && can_publish {
             drain_staged_backlog(Arc::clone(&state), scheduler_params.clone()).await;
         }
-        let staged_backlog = state
-            .store
-            .as_ref()
-            .and_then(|store| store.unpublished_count().ok())
-            .unwrap_or(0);
+        let backlog_state = Arc::clone(&state);
+        let staged_backlog = tokio::task::spawn_blocking(move || {
+            backlog_state
+                .store
+                .as_ref()
+                .and_then(|store| store.unpublished_count().ok())
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
         if staged_backlog >= BACKPRESSURE_CAPTURE_LIMIT {
             eprintln!(
                 "engram scheduler: {staged_backlog} staged generations await publish; \
@@ -25426,5 +25427,51 @@ mod manifest_closure_limit_tests {
                 format!("sealing manifest: sealed_size=6291499 limit={EDGE_OBJECT_WIRE_LIMIT}"),
             )
         );
+    }
+}
+
+fn install_health_refresh(
+    cache: &std::sync::RwLock<HealthSnapshot>,
+    prior_publish: PublishHealth,
+    mut snapshot: HealthSnapshot,
+) {
+    if let Ok(mut guard) = cache.write() {
+        // Publish events can arrive while SQLite is being read. Keep those newer
+        // events rather than replacing them with the earlier durable observation.
+        if guard.publish != prior_publish {
+            snapshot.publish = guard.publish;
+        }
+        *guard = snapshot;
+    }
+}
+
+#[cfg(test)]
+mod health_refresh_race_tests {
+    use super::*;
+    #[test]
+    fn health_refresh_keeps_publish_event_arriving_during_read() {
+        let old = PublishHealth {
+            in_flight: true,
+            generation: Some(1),
+            claimed_batches: 1,
+            ..Default::default()
+        };
+        let newer = PublishHealth {
+            claimed_batches: 2,
+            ..old
+        };
+        let cache = std::sync::RwLock::new(HealthSnapshot {
+            publish: newer,
+            ..Default::default()
+        });
+        install_health_refresh(
+            &cache,
+            old,
+            HealthSnapshot {
+                publish: old,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cache.read().unwrap().publish, newer);
     }
 }
