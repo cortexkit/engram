@@ -247,7 +247,7 @@ impl KeystoreFile {
         use zeroize::Zeroize;
         body.zeroize();
         match fs::hard_link(tmp.path(), &self.path) {
-            Ok(()) => Ok(()),
+            Ok(()) => self.sync_parent(),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(KeystoreError::AlreadyEnrolled)
             }
@@ -262,6 +262,21 @@ impl KeystoreFile {
         use zeroize::Zeroize;
         body.zeroize();
         fs::rename(tmp.path(), &self.path)?;
+        self.sync_parent()
+    }
+
+    fn sync_parent(&self) -> Result<(), KeystoreError> {
+        // The file fsync protects bytes; the directory fsync protects the new
+        // name binding before a cloud operation relies on these keys.
+        #[cfg(unix)]
+        {
+            let directory = fs::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?;
+            #[cfg(test)]
+            if FAIL_DIRECTORY_SYNC.with(|flag| flag.get()) {
+                return Err(std::io::Error::other("injected directory sync failure").into());
+            }
+            directory.sync_all()?;
+        }
         Ok(())
     }
 
@@ -596,6 +611,29 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_failure_is_reported_after_create_and_replace() {
+        let dir = tempdir();
+        let file = KeystoreFile::new(&dir);
+        let out = genesis();
+        FAIL_DIRECTORY_SYNC.with(|flag| flag.set(true));
+        let created =
+            file.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32], None);
+        FAIL_DIRECTORY_SYNC.with(|flag| flag.set(false));
+        assert!(matches!(created, Err(KeystoreError::Io(_))));
+        assert!(
+            file.load().unwrap().is_some(),
+            "sync failure does not prove the file was not installed"
+        );
+        FAIL_DIRECTORY_SYNC.with(|flag| flag.set(true));
+        let replaced = file.advance_account_generation(4);
+        FAIL_DIRECTORY_SYNC.with(|flag| flag.set(false));
+        assert!(matches!(replaced, Err(KeystoreError::Io(_))));
+        assert_eq!(file.load().unwrap().unwrap().account_generation, 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn sequential_creation_and_mutations_preserve_existing_behavior() {
         let dir = tempdir();
@@ -835,4 +873,9 @@ mod tests {
         // not satisfied by a write that never occurred.
         assert_eq!(after["control_seq"], serde_json::json!(9));
     }
+}
+
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
