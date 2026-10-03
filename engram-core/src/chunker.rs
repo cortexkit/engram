@@ -20,7 +20,8 @@ pub const MIN_CHUNK: usize = 256 * 1024;
 pub const TARGET_CHUNK: usize = 1024 * 1024;
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
 
-/// Whole-database captures use fixed 256 KiB chunks. Every legal SQLite page
+/// Fixed-chunk policy for experiments; production WholeDb capture uses CDC.
+/// Every legal SQLite page
 /// size is a power of two from 512 B through 64 KiB, and each of those sizes
 /// divides 262,144 exactly, so this constant is page-aligned without reading
 /// `PRAGMA page_size` at capture time.

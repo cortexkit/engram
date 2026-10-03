@@ -139,6 +139,10 @@ impl CaptureCost {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedItem {
     pub path: String,
+    /// Source permission bits. Journals without this field decode as 0644,
+    /// matching the mode that older capture versions put in their manifests.
+    #[serde(default = "default_item_mode")]
+    pub mode: u16,
     pub raw_len: u64,
     pub digest: [u8; 32],
     /// PageDb items publish as `ItemKind::Db`; absent means the legacy File kind.
@@ -149,6 +153,26 @@ pub struct StagedItem {
     /// Indirect objects required by this item but not listed in the manifest.
     #[serde(default)]
     pub closure_only: Vec<ChunkRef>,
+}
+
+fn default_item_mode() -> u16 {
+    0o644
+}
+
+pub(crate) fn captured_mode(metadata: &fs::Metadata) -> u16 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o7777) as u16
+    }
+    #[cfg(not(unix))]
+    {
+        if metadata.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
 }
 
 /// Enumerate the full generation support, including indirect PageDb objects.
@@ -469,6 +493,7 @@ pub enum CaptureSkipCause {
     ExcludedRootSymlink,
     ExcludedPathAbsent,
     NonRegularFilesystemEntry,
+    UnrepresentableItemPath,
     UnimplementedMechanism,
 }
 
@@ -556,6 +581,9 @@ pub fn journal_reference_count(journal: &Journal) -> usize {
 
 pub struct Staging<'a> {
     pub bmk: &'a [u8; 32],
+    /// The original backup master key derives content-defined chunk boundaries;
+    /// keep it stable even when `bmk`, the object-sealing key, rotates.
+    pub chunker_bmk_epoch0: &'a [u8; 32],
     pub account_id: [u8; 16],
     pub keyset_id: [u8; 16],
     pub key_epoch: u32,
@@ -675,7 +703,13 @@ impl<'a> CaptureRoots<'a> {
         {
             let root = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
             let mut bytes = [0u64; 2];
+            let basename = declared_filetree_basename(&entry.rel_path)?;
             for file in walk_files(&root)?.regular {
+                if !filetree_item_path(&root, &file, &basename)
+                    .is_some_and(|path| crate::restore::validate_restore_path(&path))
+                {
+                    continue;
+                }
                 let metadata = match fs::metadata(&file) {
                     Ok(metadata) => metadata,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -946,7 +980,7 @@ impl Staging<'_> {
     ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
         fs::create_dir_all(&self.dir)?;
-        let gear = Gear::derive(self.bmk);
+        let gear = Gear::derive(self.chunker_bmk_epoch0);
         let mut journal = Journal {
             module_id: plan.module_id.clone(),
             ..Default::default()
@@ -1072,7 +1106,10 @@ impl Staging<'_> {
                         let paths = walked
                             .non_regular
                             .iter()
-                            .map(|path| filetree_item_path(&root, path, &declared_basename))
+                            .map(|path| {
+                                filetree_item_path(&root, path, &declared_basename)
+                                    .unwrap_or_else(|| format!("{path:?}"))
+                            })
                             .collect::<Vec<_>>()
                             .join("', '");
                         // A FIFO, socket, or device has no persistent byte stream this
@@ -1088,14 +1125,32 @@ impl Staging<'_> {
                             ),
                         );
                     }
-                    let candidates = walked
-                        .regular
-                        .into_iter()
-                        .map(|file| {
-                            let item_path = filetree_item_path(&root, &file, &declared_basename);
-                            (file, item_path)
-                        })
-                        .collect();
+                    let mut candidates = Vec::new();
+                    let mut omitted = 0usize;
+                    let mut evidence = String::new();
+                    for file in walked.regular {
+                        let path = filetree_item_path(&root, &file, &declared_basename);
+                        match path.filter(|path| crate::restore::validate_restore_path(path)) {
+                            Some(path) => candidates.push((file, path)),
+                            None => {
+                                let detail = format!(
+                                    " {file:?} [native-bytes={}];",
+                                    hex(file.as_os_str().as_encoded_bytes())
+                                );
+                                // Cap the persisted list of skipped filenames at 16 KiB;
+                                // count further omissions instead of growing the database row.
+                                if evidence.len() + detail.len() <= 16 * 1024 {
+                                    evidence.push_str(&detail);
+                                } else {
+                                    omitted += 1;
+                                }
+                            }
+                        }
+                    }
+                    if !evidence.is_empty() || omitted > 0 {
+                        journal.record_skip(entry.entry_id.clone(), CaptureSkipCause::UnrepresentableItemPath,
+                            format!("files with names not representable by portable restore paths were skipped:{evidence} {omitted} additional paths omitted"));
+                    }
                     let cap = head_maps.closure_cap(&entry.entry_id);
                     let (items, status) = self.capture_filetree_candidates(
                         &entry.entry_id,
@@ -1284,6 +1339,7 @@ impl Staging<'_> {
         let now = std::time::SystemTime::now();
         let mut status = FiletreeStatus::default();
         let mut items = Vec::with_capacity(candidates.len());
+        let mut modes = BTreeMap::new();
 
         // Pass 1: stat and hash.
         let mut reused: Vec<ReusedMember> = Vec::new();
@@ -1296,6 +1352,7 @@ impl Staging<'_> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
+            modes.insert(item_path.clone(), captured_mode(&metadata));
             let class = Temperature::of(metadata.modified().ok(), now);
             let mut member = PackMember {
                 file,
@@ -1369,26 +1426,20 @@ impl Staging<'_> {
             .collect::<std::collections::BTreeSet<_>>()
             .len() as u64;
 
-        // Repack selection over the head packs unchanged files still use. A
-        // range two identical files share counts once.
-        // Per head pack: its live bytes and the (offset, len) ranges counted.
-        type LiveRanges = std::collections::BTreeSet<(u64, u64)>;
-        let mut head: BTreeMap<[u8; 16], (HeadPackLive, LiveRanges)> = BTreeMap::new();
+        // Repacking writes every file's bytes separately, even if multiple
+        // files previously shared one stored range. Count each copy when
+        // projecting the bytes to pack and hence the number of new objects.
+        let mut head: BTreeMap<[u8; 16], HeadPackLive> = BTreeMap::new();
         for reuse in &reused {
-            let (pack, ranges) = head.entry(reuse.row.pack.object_id).or_insert_with(|| {
-                (
-                    HeadPackLive {
-                        object_id: reuse.row.pack.object_id,
-                        live: [0; 2],
-                    },
-                    Default::default(),
-                )
-            });
-            if ranges.insert((reuse.row.offset, reuse.row.len)) {
-                pack.live[reuse.member.class.index()] += reuse.row.len;
-            }
+            let pack = head
+                .entry(reuse.row.pack.object_id)
+                .or_insert_with(|| HeadPackLive {
+                    object_id: reuse.row.pack.object_id,
+                    live: [0; 2],
+                });
+            pack.live[reuse.member.class.index()] += reuse.row.len;
         }
-        let head: Vec<HeadPackLive> = head.into_values().map(|(pack, _)| pack).collect();
+        let head: Vec<HeadPackLive> = head.into_values().collect();
         let mut fresh = [0u64; 2];
         for member in &to_pack {
             fresh[member.class.index()] += member.len;
@@ -1432,6 +1483,7 @@ impl Staging<'_> {
             status.members_reused += 1;
             items.push(StagedItem {
                 path: reuse.member.item_path,
+                mode: 0o644,
                 raw_len: reuse.row.len,
                 digest: reuse.digest,
                 is_db: false,
@@ -1506,6 +1558,9 @@ impl Staging<'_> {
             }
         }
 
+        for item in &mut items {
+            item.mode = modes[&item.path];
+        }
         items.sort_by(|a, b| a.path.cmp(&b.path));
         status.closure_objects = entry_closure(&items)
             .map(|reference| reference.object_id)
@@ -1549,11 +1604,13 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
         use std::io::Read as _;
+        let mode = captured_mode(&file.metadata()?);
         let mut reader = std::io::Cursor::new(prefix).chain(file);
         // Use content-defined boundaries so an insertion changes only nearby
         // filetree chunks instead of shifting every later chunk boundary.
         let mut item = self.stage_stream_inner(&mut reader, mint_object_id, gear, dedup)?;
         item.path = item_path;
+        item.mode = mode;
         Ok(item)
     }
 
@@ -1569,6 +1626,7 @@ impl Staging<'_> {
         for member in stream.members.drain(..) {
             items.push(StagedItem {
                 path: member.item_path,
+                mode: 0o644,
                 raw_len: member.len,
                 digest: member.digest,
                 is_db: false,
@@ -1748,6 +1806,7 @@ impl Staging<'_> {
         }
         Ok(StagedItem {
             path: String::new(),
+            mode: 0o644,
             raw_len,
             digest: *hasher.finalize().as_bytes(),
             is_db: false,
@@ -1767,7 +1826,7 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
-        let gear = Gear::derive(self.bmk);
+        let gear = Gear::derive(self.chunker_bmk_epoch0);
         let mut fh = fs::File::open(file)?;
         // Content-defined chunking, like every other mechanism.
         //
@@ -1781,6 +1840,7 @@ impl Staging<'_> {
         // therefore publish faster even while uploading more bytes, and cycle
         // time is what the capture loop's stability depends on.
         let mut item = self.stage_stream_inner(&mut fh, mint_object_id, &gear, dedup)?;
+        item.mode = captured_mode(&fh.metadata()?);
         item.path = "db".to_string();
         Ok(item)
     }
@@ -1818,10 +1878,18 @@ impl Staging<'_> {
             // is NOT deleted (e.g. sealed under an older key epoch:
             // deleting would destroy a possibly-unpublished backup);
             // it is left for the capture path to report loudly.
-            let definite_incomplete =
-                !dir.join("journal.bin").exists() || !dir.join("journal.id").exists() || {
+            let definite_incomplete = dir
+                .join("journal.bin")
+                .try_exists()
+                .is_ok_and(|exists| !exists)
+                || dir
+                    .join("journal.id")
+                    .try_exists()
+                    .is_ok_and(|exists| !exists)
+                || {
                     let staging = Staging {
                         bmk,
+                        chunker_bmk_epoch0: bmk,
                         account_id,
                         keyset_id,
                         key_epoch,
@@ -1893,7 +1961,9 @@ impl Staging<'_> {
             &self.ctx(object_id, ObjectType::StagingJournal),
             &wire,
         )?;
-        let journal: Journal = serde_json::from_slice(&body).map_err(|_| StageError::Incomplete)?;
+        let journal: Journal = serde_json::from_slice(&body).map_err(|error| {
+            StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
         if !journal.complete {
             return Err(StageError::Incomplete);
         }
@@ -1969,11 +2039,37 @@ mod resume_tests {
     fn staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
         Staging {
             bmk,
+            chunker_bmk_epoch0: bmk,
             account_id: [0xA1; 16],
             keyset_id: [0xB2; 16],
             key_epoch: 0,
             dir,
         }
+    }
+
+    #[test]
+    fn audit_unknown_journal_schema_survives_sweep() {
+        let root = tempdir("future-schema");
+        let bmk = [0x30; 32];
+        let staging = staging(&bmk, root.join("stage"));
+        fs::create_dir_all(&staging.dir).unwrap();
+        let id = [0x44; 16];
+        let body = br#"{"complete":true,"entries":"future layout"}"#;
+        let wire = seal(
+            &bmk,
+            &staging.ctx(id, ObjectType::StagingJournal),
+            &[0; 24],
+            body,
+        )
+        .unwrap();
+        fs::write(staging.dir.join("journal.bin"), wire).unwrap();
+        fs::write(staging.dir.join("journal.id"), id).unwrap();
+        assert!(
+            Staging::sweep_staging_root(&root, &bmk, staging.account_id, staging.keyset_id, 0)
+                .is_empty()
+        );
+        assert!(staging.dir.join("journal.bin").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2034,6 +2130,11 @@ mod resume_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_journal_directory_returns_io_error_not_incomplete() {
+        // Root bypasses discretionary permission checks, so chmod cannot provoke denial.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root bypasses filesystem permission denial");
+            return;
+        }
         let root = tempdir("unreadable");
         let bmk = [0x31; 32];
         let staging = staging(&bmk, root.join("stage"));
@@ -2104,14 +2205,11 @@ fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageE
     Ok(basename)
 }
 
-fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> String {
+fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Option<String> {
     if file == root {
-        declared_basename.to_owned()
+        Some(declared_basename.to_owned())
     } else {
-        file.strip_prefix(root)
-            .expect("walk stays under root")
-            .to_string_lossy()
-            .into_owned()
+        file.strip_prefix(root).ok()?.to_str().map(str::to_owned)
     }
 }
 
@@ -2216,6 +2314,7 @@ mod two_pass_tests {
         }
         let staging = Staging {
             bmk: &BMK,
+            chunker_bmk_epoch0: &BMK,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2348,6 +2447,7 @@ mod two_pass_tests {
         };
         let staging = Staging {
             bmk: &BMK,
+            chunker_bmk_epoch0: &BMK,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2455,6 +2555,7 @@ fn read_for_sealing(file: &Path) -> Result<SealRead, StageError> {
 fn empty_item(path: String) -> StagedItem {
     StagedItem {
         path,
+        mode: 0o644,
         raw_len: 0,
         digest: *blake3::hash(&[]).as_bytes(),
         is_db: false,
@@ -2538,6 +2639,7 @@ mod whole_db_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [0xA1; 16],
             keyset_id: [0xB2; 16],
             key_epoch: 0,
@@ -2664,6 +2766,7 @@ mod sweep_tests {
             let bmk = [0x42u8; 32];
             let staging = Staging {
                 bmk: &bmk,
+                chunker_bmk_epoch0: &bmk,
                 account_id: [1; 16],
                 keyset_id: [2; 16],
                 key_epoch: 0,
@@ -2720,6 +2823,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let socket_staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2762,6 +2866,7 @@ mod sweep_tests {
         .unwrap();
         let device_staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2801,6 +2906,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2850,6 +2956,7 @@ mod sweep_tests {
         fs::write(src.join("t/f.txt"), b"data").unwrap();
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2884,6 +2991,7 @@ mod sweep_tests {
         let foreign = mk("foreign");
         let other = Staging {
             bmk: &[0x43u8; 32],
+            chunker_bmk_epoch0: &[0x43u8; 32],
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2930,6 +3038,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -2979,6 +3088,7 @@ mod sweep_tests {
         let stage_dir = tempdir("file-link-stage");
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3019,6 +3129,7 @@ mod sweep_tests {
         let stage_dir = tempdir("dir-link-stage");
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3059,6 +3170,7 @@ mod sweep_tests {
         let stage_dir = tempdir("intermediate-link-stage");
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3107,6 +3219,7 @@ mod sweep_tests {
         let stage_dir = tempdir("deep-link-stage");
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3157,6 +3270,7 @@ mod sweep_tests {
         let stage_dir = tempdir("excluded-intermediate-stage");
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3202,6 +3316,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3248,6 +3363,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3279,6 +3395,7 @@ mod sweep_tests {
             staging.key_epoch,
             1,
         )
+        .unwrap()
         .entries;
         let target_parent = tempdir("single-file-target");
         let target = target_parent.join("m_file");
@@ -3333,6 +3450,7 @@ mod sweep_tests {
         let stage_dir = tempdir("invalid-file-stage");
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3372,6 +3490,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3424,6 +3543,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3508,6 +3628,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3558,6 +3679,7 @@ mod sweep_tests {
         let bmk = [0x42; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3603,6 +3725,7 @@ mod sweep_tests {
             let plan = crate::catalog::plan(descriptor).unwrap();
             let staging = Staging {
                 bmk: &bmk,
+                chunker_bmk_epoch0: &bmk,
                 account_id: [1; 16],
                 keyset_id: [2; 16],
                 key_epoch: 0,
@@ -3670,6 +3793,7 @@ mod sweep_tests {
         let bmk = [0x42u8; 32];
         let staging = Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -3712,6 +3836,7 @@ mod sweep_tests {
             let plan = crate::catalog::plan(descriptor).unwrap();
             let staging = Staging {
                 bmk: &bmk,
+                chunker_bmk_epoch0: &bmk,
                 account_id: [1; 16],
                 keyset_id: [2; 16],
                 key_epoch: 0,
@@ -3788,6 +3913,7 @@ mod dedup_skip_tests {
     fn staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
         Staging {
             bmk,
+            chunker_bmk_epoch0: bmk,
             account_id: [0xA1; 16],
             keyset_id: [0xB2; 16],
             key_epoch: 0,
@@ -3934,8 +4060,8 @@ mod dedup_skip_tests {
             }
         }
 
-        let split_skip = journal_to_entries(&journal_skip, &map, 0, 123);
-        let split_seal = journal_to_entries(&journal_seal, &map, 0, 123);
+        let split_skip = journal_to_entries(&journal_skip, &map, 0, 123).unwrap();
+        let split_seal = journal_to_entries(&journal_seal, &map, 0, 123).unwrap();
 
         assert_eq!(split_skip.entries, split_seal.entries, "entries diverged");
         assert_eq!(
@@ -4310,6 +4436,7 @@ mod capture_hold_tests {
         static BMK: [u8; 32] = [0x42; 32];
         Staging {
             bmk: &BMK,
+            chunker_bmk_epoch0: &BMK,
             account_id: [1; 16],
             keyset_id: [2; 16],
             key_epoch: 0,
@@ -4431,5 +4558,291 @@ mod capture_hold_tests {
     fn the_default_hold_refuses_so_an_unwired_caller_cannot_capture_live() {
         let out = NoCaptureHold.hold("m", "m/e", "cap", CAPTURE_HOLD_DEADLINE);
         assert!(matches!(out, HoldOutcome::Refused { .. }));
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn directory(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "engram-audit-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn plan() -> CapturePlan {
+        crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"files","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap()
+    }
+
+    fn capture(
+        root: &Path,
+        bmk: &[u8; 32],
+        epoch0: &[u8; 32],
+        epoch: u32,
+        dedup: Option<&DedupMap>,
+    ) -> Journal {
+        let staging = Staging {
+            bmk,
+            chunker_bmk_epoch0: epoch0,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: epoch,
+            dir: root.join(format!("stage-{epoch}")),
+        };
+        let mut next = 0u128;
+        staging
+            .capture_filetrees(
+                &plan(),
+                CaptureRoots::data(root),
+                &mut || {
+                    next += 1;
+                    next.to_le_bytes()
+                },
+                dedup,
+            )
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_unrepresentable_names_skip_only_their_files() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = directory("names");
+        fs::create_dir_all(root.join("tree")).unwrap();
+        fs::write(root.join("tree/good"), b"good").unwrap();
+        let invalid = root
+            .join("tree")
+            .join(std::ffi::OsString::from_vec(vec![b'n', 0xff]));
+        let backslash = root.join("tree/a\\b");
+        let invalid_supported = match fs::write(&invalid, b"bad") {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("non-UTF-8 filesystem fixture skipped: filesystem rejects illegal byte sequences; checking native path conversion directly");
+                assert!(filetree_item_path(&root.join("tree"), &invalid, "tree").is_none());
+                false
+            }
+            Err(error) => panic!("creating invalid-name fixture: {error}"),
+        };
+        fs::write(&backslash, b"bad").unwrap();
+        let journal = capture(&root, &[3; 32], &[3; 32], 0, None);
+        assert_eq!(
+            journal.entries["files"]
+                .iter()
+                .map(|i| i.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["good"]
+        );
+        assert_eq!(
+            journal.skip_causes["files"],
+            CaptureSkipCause::UnrepresentableItemPath
+        );
+        assert!(journal.skipped["files"].contains(&hex(backslash.as_os_str().as_encoded_bytes())));
+        if invalid_supported {
+            assert!(journal.skipped["files"].contains(&hex(invalid.as_os_str().as_encoded_bytes())));
+        }
+        assert!(journal.skipped["files"].len() < 17 * 1024);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_capture_publishes_real_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = directory("modes");
+        fs::create_dir_all(root.join("tree")).unwrap();
+        for (name, bytes, mode) in [
+            ("exec", vec![1; 32], 0o755),
+            ("empty", vec![], 0o640),
+            ("large", vec![2; 2 * 1024 * 1024], 0o750),
+        ] {
+            let path = root.join("tree").join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let journal = capture(&root, &[3; 32], &[3; 32], 0, None);
+        let split =
+            crate::publish::journal_to_entries(&journal, &DedupMap::default(), 0, 0).unwrap();
+        let modes = split.entries[0]
+            .items
+            .iter()
+            .map(|i| (i.path.as_str(), i.mode))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            modes,
+            BTreeMap::from([("exec", 0o755), ("empty", 0o640), ("large", 0o750)])
+        );
+        let mut legacy = serde_json::to_value(&journal.entries["files"][0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("mode");
+        assert_eq!(
+            serde_json::from_value::<StagedItem>(legacy).unwrap().mode,
+            0o644
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audit_repack_projection_counts_every_copy_of_shared_ranges() {
+        let root = directory("shared-ranges");
+        let key = [3; 32];
+        let staging = Staging {
+            bmk: &key,
+            chunker_bmk_epoch0: &key,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: root.join("stage"),
+        };
+        fs::create_dir_all(&staging.dir).unwrap();
+        let mut head = Journal::default();
+        let mut candidates = Vec::new();
+        let mut items = Vec::new();
+        for group in 1..=8u8 {
+            let bytes = vec![group; 128 * 1024];
+            let digest = *blake3::hash(&bytes).as_bytes();
+            items.push(StagedItem {
+                path: format!("group-{group}"),
+                mode: 0o644,
+                raw_len: bytes.len() as u64,
+                digest,
+                is_db: false,
+                closure_only: vec![],
+                chunks: vec![ChunkRef {
+                    object_id: [group; 16],
+                    object_type: ObjectType::Slab,
+                    digest,
+                    encoding_id: 0,
+                    key_epoch: 0,
+                    raw_len: bytes.len() as u64,
+                    slice: Some(StagedSlice {
+                        offset: 0,
+                        len: bytes.len() as u64,
+                    }),
+                    wire_len: Some(1),
+                    wire_b3: Some([group; 32]),
+                    staged_locally: false,
+                }],
+            });
+            for copy in 0..8 {
+                let path = root.join(format!("{group}-{copy}"));
+                fs::write(&path, &bytes).unwrap();
+                candidates.push((path, format!("{group}-{copy}")));
+            }
+        }
+        head.entries.insert("files".into(), items);
+        let mut dedup = DedupMap::default();
+        dedup.warm_filetree_members(
+            &crate::publish::journal_to_entries(&head, &dedup, 0, 0)
+                .unwrap()
+                .entries,
+        );
+        let mut minted = 0u128;
+        let result = staging.capture_filetree_candidates(
+            "files",
+            Path::new("tree"),
+            candidates,
+            &mut || {
+                minted += 1;
+                minted.to_le_bytes()
+            },
+            &Gear::derive(&key),
+            Some(&dedup),
+            Some(PageDbClosureCap {
+                target: 2,
+                limit: 4,
+            }),
+        );
+        assert!(matches!(
+            result,
+            Err(StageError::GenerationClosureOverCap(_))
+        ));
+        assert_eq!(
+            minted, 0,
+            "an impossible repack must be refused before sealing packs"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audit_chunk_identity_survives_write_key_rotation() {
+        let root = directory("rotation");
+        fs::create_dir_all(root.join("tree")).unwrap();
+        let bytes = (0..12 * 1024 * 1024u32)
+            .map(|i| ((i.wrapping_mul(2654435761) >> (i % 23)) & 255) as u8)
+            .collect::<Vec<_>>();
+        fs::write(root.join("tree/large"), &bytes).unwrap();
+        let before = capture(&root, &[3; 32], &[3; 32], 0, None);
+        let after = capture(&root, &[4; 32], &[3; 32], 1, None);
+        #[cfg(feature = "capture-db")]
+        {
+            let stage = |epoch, bmk| Staging {
+                bmk,
+                chunker_bmk_epoch0: &[3; 32],
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: epoch,
+                dir: root.join(format!("stage-{epoch}")),
+            };
+            let mut next = 100u128;
+            let mut mint = || {
+                next += 1;
+                next.to_le_bytes()
+            };
+            let base = stage(0, &[3; 32])
+                .stage_file("db", &root.join("tree/large"), &mut mint, None)
+                .unwrap();
+            let rotated = stage(1, &[4; 32])
+                .stage_file("db", &root.join("tree/large"), &mut mint, None)
+                .unwrap();
+            assert_eq!(
+                base.chunks
+                    .iter()
+                    .map(|r| (r.digest, r.raw_len))
+                    .collect::<Vec<_>>(),
+                rotated
+                    .chunks
+                    .iter()
+                    .map(|r| (r.digest, r.raw_len))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let identity = |journal: &Journal| {
+            journal.entries["files"][0]
+                .chunks
+                .iter()
+                .map(|r| (r.digest, r.raw_len))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(identity(&before), identity(&after));
+        let gear = Gear::derive(&[3; 32]);
+        let mut stream = gear.stream();
+        let mut pieces = stream.feed(&bytes);
+        pieces.extend(stream.finish());
+        assert_eq!(
+            identity(&before),
+            pieces
+                .iter()
+                .map(|p| (*blake3::hash(p).as_bytes(), p.len() as u64))
+                .collect::<Vec<_>>()
+        );
+        let mut dedup = DedupMap::default();
+        dedup.warm_from_entries(
+            &crate::publish::journal_to_entries(&before, &dedup, 0, 0)
+                .unwrap()
+                .entries,
+        );
+        let reused = capture(&root, &[4; 32], &[3; 32], 2, Some(&dedup));
+        assert!(reused.entries["files"][0]
+            .chunks
+            .iter()
+            .all(|r| !r.staged_locally && r.key_epoch == 0));
+        fs::remove_dir_all(root).unwrap();
     }
 }

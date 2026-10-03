@@ -11,6 +11,7 @@ use engram_core::staging::{CaptureRoots, StageError, Staging};
 fn staging<'a>(bmk: &'a [u8; 32], dir: &Path) -> Staging<'a> {
     Staging {
         bmk,
+        chunker_bmk_epoch0: bmk,
         account_id: [0xA1; 16],
         keyset_id: [0xB2; 16],
         key_epoch: 0,
@@ -270,6 +271,7 @@ fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
             "db".into(),
             vec![StagedItem {
                 path: "large.bin".into(),
+                mode: 0o644,
                 raw_len: 1_481_794 * 4096,
                 digest: [3; 32],
                 is_db: false,

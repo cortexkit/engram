@@ -56,6 +56,7 @@ fn mint() -> [u8; 16] {
 fn staging(dir: &Path) -> Staging<'static> {
     Staging {
         bmk: &BMK,
+        chunker_bmk_epoch0: &BMK,
         account_id: [3; 16],
         keyset_id: [4; 16],
         key_epoch: 1,
@@ -238,7 +239,8 @@ fn publish(journal: &Journal, head: &DedupMap) -> Vec<Entry> {
             key_epoch: 0,
             encoding_id: 1,
         },
-    );
+    )
+    .unwrap();
     split.entries
 }
 

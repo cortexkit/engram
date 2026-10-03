@@ -56,6 +56,7 @@ fn hex(b: &[u8]) -> String {
 fn make_staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
     Staging {
         bmk,
+        chunker_bmk_epoch0: bmk,
         account_id: [0; 16],
         keyset_id: [0; 16],
         key_epoch: 1,

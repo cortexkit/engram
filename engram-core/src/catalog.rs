@@ -224,7 +224,8 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
     for e in d.entries {
-        if e.mechanism == CaptureMechanism::PageDb
+        if e.class == Class::Portable
+            && e.mechanism == CaptureMechanism::PageDb
             && e.writer_interaction != WriterInteraction::ReadTransactionLive
         {
             return Err(CatalogError::Malformed(format!(
@@ -399,6 +400,16 @@ mod tests {
 
     fn base(entries: &str) -> String {
         format!(r#"{{"schema_version":1,"module_id":"thalamus","entries":[{entries}]}}"#)
+    }
+
+    #[test]
+    fn audit_nonportable_page_db_needs_no_reader_consent() {
+        for class in ["device-local", "rebuild", "excluded"] {
+            let json = base(&format!(
+                r#"{{"entry_id":"db","class":"{class}","mechanism":"page-db","path":"state.db","reason":"not captured"}}"#
+            ));
+            assert!(plan(&json).unwrap().include.is_empty());
+        }
     }
 
     #[test]

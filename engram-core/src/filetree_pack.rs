@@ -202,9 +202,12 @@ pub fn select_repack(
     let mut projected_packs = unescalated_packs;
     let mut escalated = false;
     if let Some(cap) = cap {
-        if projected_packs > cap.target {
+        // Do not chase a target below the all-new packing bound: selecting
+        // every old pack would still project more objects than that target.
+        let target = cap.target.max(bound);
+        if projected_packs > target {
             for pack in &order {
-                if projected_packs <= cap.target {
+                if projected_packs <= target {
                     break;
                 }
                 if selected.insert(pack.object_id) {
@@ -234,6 +237,22 @@ mod tests {
     use super::*;
 
     const T: u64 = PACK_TARGET;
+
+    #[test]
+    fn audit_unreachable_target_does_not_rewrite_full_packs() {
+        let head = vec![pack(1, T, 0), pack(2, T, 0)];
+        let selected = select_repack(
+            &head,
+            [0, 0],
+            Some(PageDbClosureCap {
+                target: 0,
+                limit: 4,
+            }),
+        )
+        .unwrap();
+        assert!(selected.selected.is_empty());
+        assert_eq!(selected.projected_packs, 2);
+    }
 
     fn pack(id: u8, cold: u64, hot: u64) -> HeadPackLive {
         HeadPackLive {

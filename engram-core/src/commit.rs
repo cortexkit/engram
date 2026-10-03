@@ -237,9 +237,35 @@ fn enc_entry(e: &mut Enc, en: &Entry) {
     }
 }
 
-/// Canonical body bytes (entries sorted by entry_id — caller-enforced,
-/// checked here).
+/// Reject manifests with strings or collections that the canonical decoder
+/// cannot read, before signing or emitting their bytes.
+pub fn validate_body_limits(entries: &[Entry]) -> Result<(), &'static str> {
+    if entries.len() > 1 << 20 {
+        return Err("manifest_entry_count_over_cap");
+    }
+    for entry in entries {
+        if entry.entry_id.len() > 4096 {
+            return Err("manifest_string_over_cap");
+        }
+        if entry.items.len() > 1 << 20 {
+            return Err("manifest_item_count_over_cap");
+        }
+        for item in &entry.items {
+            if item.path.len() > 4096 || item.symlink_target.len() > 4096 {
+                return Err("manifest_string_over_cap");
+            }
+            if item.data.len() > 1 << 16 {
+                return Err("manifest_ref_count_over_cap");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode canonical body bytes; callers supply sorted, unique entry ids.
+/// Collection and string bounds are enforced in all build profiles.
 pub fn encode_body(entries: &[Entry]) -> Vec<u8> {
+    validate_body_limits(entries).expect("manifest must satisfy decoder limits");
     debug_assert!(
         entries.windows(2).all(|w| w[0].entry_id < w[1].entry_id),
         "entries must be sorted by entry_id, unique"
@@ -639,8 +665,8 @@ pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entr
 pub const KNOWN_MANIFEST_FEATURE_BITS: u64 = 0;
 
 /// A reference emitted by the authenticated manifest walker. The object type
-/// is part of the reference's semantic position: a `Whole` ref is a Chunk,
-/// while a `Slice` ref is a Slab.
+/// is part of the reference's semantic position: a file's `Whole` ref is a
+/// Chunk, a database's map tip is a PageMap, and a `Slice` ref is a Slab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestRef {
     pub object_id: [u8; 16],
@@ -687,7 +713,7 @@ impl Item {
     pub fn visit_refs(&self, visit: &mut impl FnMut(ManifestRef)) {
         let Self {
             path: _,
-            kind: _,
+            kind,
             mode: _,
             raw_len: _,
             digest: _,
@@ -695,7 +721,12 @@ impl Item {
             symlink_target: _,
         } = self;
         for data_ref in data {
-            data_ref.visit_refs(visit);
+            data_ref.visit_refs(&mut |mut reference| {
+                if *kind == ItemKind::Db && matches!(data_ref, DataRef::Whole { .. }) {
+                    reference.object_type = crate::envelope::ObjectType::PageMap;
+                }
+                visit(reference);
+            });
         }
     }
 }
@@ -1311,5 +1342,60 @@ mod decode_tests {
         assert_eq!(evil[variant_at], 0);
         evil[variant_at] = 1;
         assert!(decode_body(&evil).is_none(), "reserved variant rejects");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn entry() -> Entry {
+        Entry {
+            entry_id: "db".into(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 0,
+            cursor_authority: 0,
+            items: vec![Item {
+                path: "db".into(),
+                kind: ItemKind::Db,
+                mode: 0o644,
+                raw_len: 0,
+                digest: [0; 32],
+                symlink_target: String::new(),
+                data: vec![DataRef::Whole {
+                    obj: ObjRef {
+                        object_id: [1; 16],
+                        digest: [2; 32],
+                        encoding_id: 0,
+                        key_epoch: 0,
+                        raw_len: 0,
+                        wire_len: 1,
+                        wire_b3: [3; 32],
+                    },
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn audit_page_db_whole_reference_is_page_map() {
+        let mut refs = Vec::new();
+        entry().visit_refs(&mut |r| refs.push(r));
+        assert_eq!(refs[0].object_type, crate::envelope::ObjectType::PageMap);
+    }
+
+    #[test]
+    fn audit_encoder_refuses_decoder_incompatible_strings() {
+        let mut en = entry();
+        en.items[0].path = "x".repeat(4097);
+        assert!(std::panic::catch_unwind(|| encode_body(&[en])).is_err());
+    }
+
+    #[test]
+    fn audit_encoder_refuses_decoder_incompatible_ref_count() {
+        let mut en = entry();
+        en.items[0].data = vec![en.items[0].data[0].clone(); 65_537];
+        assert!(std::panic::catch_unwind(|| encode_body(&[en])).is_err());
     }
 }
