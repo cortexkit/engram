@@ -14239,8 +14239,31 @@ async fn handle_control_request(
     writer: &mpsc::Sender<Frame>,
     state: &Arc<EngramState>,
 ) -> Result<(), ModuleError> {
-    let request =
-        serde_json::from_slice::<ModuleControlRequest>(&frame.body).map_err(ModuleError::Json)?;
+    // A control request this build cannot decode (an op or field from a newer
+    // daemon) is refused on its own correlation id. Returning the decode error
+    // instead would end the frame loop and stop the module, and the daemon's
+    // retry after the restart would stop it again.
+    let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
+        Ok(request) => request,
+        Err(error) => {
+            let body = serde_json::to_vec(&ErrorBody::new(
+                subc_protocol::error_codes::INVALID_REQUEST,
+                format!("control request could not be decoded by engram: {error}"),
+            ))
+            .map_err(ModuleError::Json)?;
+            let refusal = Frame::build_with_version(
+                frame.header.ver,
+                FrameType::Error,
+                control_flags(),
+                0,
+                0,
+                frame.header.corr,
+                body,
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            return send(writer, refusal).await;
+        }
+    };
     let response_body = match request {
         ModuleControlRequest::RouteBind { .. } => {
             // Project-scoped binds arrive with capture wiring; the spike
@@ -15827,6 +15850,49 @@ mod tests {
 
     /// Drive the real channel-0 handler and assert its store-backed health
     /// metrics rather than a hardcoded startup string.
+    #[tokio::test]
+    async fn an_undecodable_control_request_is_refused_and_the_loop_keeps_serving() {
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        let control = |corr: u64, body: Vec<u8>| {
+            Frame::build_with_version(
+                PROTOCOL_VERSION,
+                FrameType::Request,
+                control_flags(),
+                0,
+                0,
+                corr,
+                body,
+            )
+            .unwrap()
+        };
+        let state = Arc::new(EngramState::default());
+        // A route.bind whose scope carries a field this build does not know.
+        let unknown = serde_json::to_vec(&json!({
+            "op": "route.bind",
+            "route": 9,
+            "a_field_from_a_newer_daemon": true
+        }))
+        .unwrap();
+        assert!(
+            serde_json::from_slice::<ModuleControlRequest>(&unknown).is_err(),
+            "the fixture must be undecodable, or this test proves nothing"
+        );
+        assert!(handle_frame(control(7, unknown), &tx, &state)
+            .await
+            .unwrap());
+        let refusal = rx.try_recv().expect("the bad request is answered");
+        assert_eq!(refusal.header.ty, FrameType::Error);
+        assert_eq!(refusal.header.corr, 7);
+        let error: ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
+        assert_eq!(error.code, "invalid_request");
+
+        let health = serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap();
+        assert!(handle_frame(control(8, health), &tx, &state).await.unwrap());
+        let answer = rx.try_recv().expect("the module still answers health");
+        assert_eq!(answer.header.ty, FrameType::Response);
+        assert_eq!(answer.header.corr, 8);
+    }
+
     #[tokio::test]
     async fn health_check_returns_store_backed_state() {
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
