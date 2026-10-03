@@ -69,9 +69,15 @@ pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
                 let s = val
                     .as_str()
                     .ok_or_else(|| ConfigError::Malformed("workerUrl must be a string".into()))?;
-                if !s.starts_with("https://") && !s.starts_with("http://localhost") {
+                let url = reqwest::Url::parse(s)
+                    .map_err(|_| ConfigError::Malformed("workerUrl must be a valid URL".into()))?;
+                let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+                if url.host_str().is_none()
+                    || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                {
                     return Err(ConfigError::Malformed(
-                        "workerUrl must be https (or http://localhost for dev)".into(),
+                        "workerUrl must be https (or http with an exact loopback host for dev)"
+                            .into(),
                     ));
                 }
                 cfg.worker_url = Some(s.trim_end_matches('/').to_string());
@@ -249,40 +255,44 @@ pub fn read_jwt(path: &Path) -> Result<String, std::io::Error> {
 }
 
 fn strip_comments(s: &str) -> String {
-    let b = s.as_bytes();
+    let mut chars = s.chars().peekable();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    let mut in_str = false;
-    while i < b.len() {
-        let c = b[i] as char;
-        if in_str {
-            out.push(c);
-            if c == '\\' && i + 1 < b.len() {
-                out.push(b[i + 1] as char);
-                i += 2;
-                continue;
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == '"' {
+                in_string = false;
             }
-            if c == '"' {
-                in_str = false;
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push(next);
+                    break;
+                }
             }
-            i += 1;
-        } else if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-        } else if c == '/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+                if next == '\n' {
+                    out.push(next);
+                }
             }
-        } else if c == '/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
+            out.push(' ');
         } else {
-            out.push(c);
-            i += 1;
+            out.push(ch);
         }
     }
     out
@@ -291,6 +301,43 @@ fn strip_comments(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comments_preserve_unicode_and_escapes() {
+        let input = "{ /* café */ \"jwtPath\": \"/home/jörg/日本\\\\jwt\" // résumé\n}";
+        let value: serde_json::Value = serde_json::from_str(&strip_comments(input)).unwrap();
+        assert_eq!(value["jwtPath"], "/home/jörg/日本\\jwt");
+    }
+
+    #[test]
+    fn plaintext_worker_requires_exact_loopback_host() {
+        for url in [
+            "http://localhost.evil.com",
+            "http://localhost@evil.com",
+            "https://",
+            "http://127.0.0.1.evil.com",
+        ] {
+            let p = tmp(
+                "worker.jsonc",
+                &serde_json::json!({"workerUrl": url}).to_string(),
+            );
+            assert!(load(&p).is_err(), "accepted {url}");
+            std::fs::remove_file(p).unwrap();
+        }
+        for url in [
+            "http://localhost:8787",
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787",
+            "https://worker.example",
+        ] {
+            let p = tmp(
+                "worker.jsonc",
+                &serde_json::json!({"workerUrl": url}).to_string(),
+            );
+            assert!(load(&p).is_ok(), "rejected {url}");
+            std::fs::remove_file(p).unwrap();
+        }
+    }
 
     fn env_of<'a>(
         pairs: &'a [(&'a str, &'a str)],
