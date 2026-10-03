@@ -525,7 +525,6 @@ fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Insta
 /// renewal is terminal: callers must stop before reading unpinned data.
 #[derive(Clone)]
 pub struct CloudRestorePin {
-    target: CloudTarget,
     account_id: [u8; 16],
     device: [u8; 16],
     rank: u64,
@@ -533,7 +532,14 @@ pub struct CloudRestorePin {
     /// Monotonic renewal bookkeeping; wall-clock rollback must not delay
     /// renewal of an active restore pin.
     last_renewed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    released: std::sync::Arc<RestorePinRelease>,
+}
+
+struct RestorePinRelease {
+    target: Option<CloudTarget>,
+    account_id: [u8; 16],
+    pin_id: [u8; 16],
+    finished: std::sync::atomic::AtomicBool,
 }
 
 /// An owned WireRef (client_ops::WireRef borrows nothing but keeping
@@ -959,19 +965,19 @@ impl CloudTarget {
         bearer: impl Fn() -> String,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
         let mut records = Vec::new();
         loop {
-            let mut url = format!(
-                "{}/a/{}/chain?from={from_seq}",
-                self.base_url,
-                hex(account_id)
-            );
+            let mut url =
+                reqwest::Url::parse(&format!("{}/a/{}/chain", self.base_url, hex(account_id)))
+                    .map_err(|error| CloudError::Http(format!("invalid chain URL: {error}")))?;
+            url.query_pairs_mut()
+                .append_pair("from", &from_seq.to_string());
             if let Some(value) = &cursor {
-                url.push_str("&cursor=");
-                url.push_str(value);
+                url.query_pairs_mut().append_pair("cursor", value);
             }
             let response = retrying("control chain read", || {
-                let reply = exchange(self.client().get(&url).bearer_auth(bearer()))?;
+                let reply = exchange(self.client().get(url.clone()).bearer_auth(bearer()))?;
                 if reply.status != 200 {
                     return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
                 }
@@ -987,8 +993,12 @@ impl CloudTarget {
                         .map_err(|_| CloudError::Http("invalid chain cursor header".into()))
                 })
                 .transpose()?;
-            if next.is_some() && next == cursor {
-                return Err(CloudError::Http("chain cursor did not advance".into()));
+            if let Some(value) = &next {
+                if !seen_cursors.insert(value.clone()) {
+                    return Err(CloudError::Http(
+                        "chain cursor did not advance (cycle)".into(),
+                    ));
+                }
             }
             let body = response.body;
             let mut at = 0usize;
@@ -1628,20 +1638,28 @@ impl CloudRestorePin {
         let mut pin_id = [0u8; 16];
         getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
         let pin = Self {
-            target,
+            released: std::sync::Arc::new(RestorePinRelease {
+                target: Some(target),
+                account_id,
+                pin_id,
+                finished: std::sync::atomic::AtomicBool::new(false),
+            }),
             account_id,
             device,
             rank,
             pin_id,
             last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         pin.set(false)?;
         Ok(pin)
     }
 
     pub fn ensure_valid(&self) -> Result<(), CloudError> {
-        if self.released.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .released
+            .finished
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(CloudError::Http("restore pin was released".into()));
         }
         let should_renew = restore_pin_renew_due(
@@ -1657,34 +1675,49 @@ impl CloudRestorePin {
     fn set(&self, renew: bool) -> Result<(), CloudError> {
         let expires_at = now_ms().saturating_add(RESTORE_PIN_TTL_MS);
         if renew {
-            self.target
+            self.released
+                .target
+                .as_ref()
+                .expect("live restore pin target")
                 .restore_pin_renew(self.account_id, self.pin_id, expires_at)?;
         } else {
-            self.target.restore_pin_set(
-                self.account_id,
-                self.pin_id,
-                self.device,
-                self.rank,
-                expires_at,
-            )?;
+            self.released
+                .target
+                .as_ref()
+                .expect("live restore pin target")
+                .restore_pin_set(
+                    self.account_id,
+                    self.pin_id,
+                    self.device,
+                    self.rank,
+                    expires_at,
+                )?;
         }
         *self.last_renewed.lock().expect("restore pin mutex") = Some(std::time::Instant::now());
         Ok(())
     }
-
-    fn release_id(&self, pin_id: [u8; 16]) -> Result<(), CloudError> {
-        self.target.restore_pin_release(self.account_id, pin_id)
-    }
 }
 
-impl Drop for CloudRestorePin {
+impl Drop for RestorePinRelease {
     fn drop(&mut self) {
-        if std::sync::Arc::strong_count(&self.released) == 1
-            && !self
-                .released
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        // Arc drops its payload exactly once, including concurrent final drops.
+        // HTTP runs on a detached thread because Drop may run on an async worker.
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        let account_id = self.account_id;
+        let pin_id = self.pin_id;
+        if let Err(error) = std::thread::Builder::new()
+            .name("engram-pin-release".into())
+            .spawn(move || {
+                if let Err(error) = target.restore_pin_release(account_id, pin_id) {
+                    eprintln!("engram: restore pin release failed (pin will expire): {error:?}");
+                }
+            })
         {
-            let _ = self.release_id(self.pin_id);
+            eprintln!("engram: restore pin release thread unavailable (pin will expire): {error}");
         }
     }
 }
@@ -2363,25 +2396,35 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-#[allow(dead_code)]
 pub(crate) fn hex_decode_public(s: &str) -> Option<Vec<u8>> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
     if !s.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some(nibble(pair[0])? * 16 + nibble(pair[1])?))
         .collect()
 }
 
-fn hex_to_array(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
+pub(crate) fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N.checked_mul(2)? {
         return None;
     }
-    let mut result = [0u8; 16];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(result)
+    hex_decode_public(s)?.try_into().ok()
+}
+
+fn hex_to_array(s: &str) -> Option<[u8; 16]> {
+    hex_array(s)
 }
 
 /// The calling device's head as `/state` reports it: manifest id and head hash,
@@ -2422,14 +2465,7 @@ fn validate_page_cursor(next_cursor: u64, expected_next: u64) -> Result<u64, Str
 }
 
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut result = [0u8; 32];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(result)
+    hex_array(s)
 }
 
 pub(crate) fn base64url_decode(value: &str) -> Option<Vec<u8>> {
@@ -5785,5 +5821,147 @@ mod tests {
             ["Reserve", "HeadCasBegin", "HeadCasPage"],
             "a refusal is a verdict and is never resent"
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_hex_tests {
+    use super::*;
+    #[test]
+    fn hex_decoders_reject_signs_unicode_and_wrong_lengths() {
+        for value in ["+1", "é0", "0é", "GG", "0"] {
+            assert_eq!(hex_decode_public(value), None, "accepted {value}");
+        }
+        for value in [
+            format!("0é{}", "0".repeat(29)),
+            format!("+1{}", "0".repeat(30)),
+        ] {
+            assert_eq!(hex_to_array(&value), None);
+        }
+        assert_eq!(hex_to_array(&"aA".repeat(16)), Some([0xaa; 16]));
+        assert_eq!(hex_to_32(&"Ff".repeat(32)), Some([0xff; 32]));
+        assert_eq!(hex_to_32(&"00".repeat(31)), None);
+    }
+    #[test]
+    fn hex_decoders_never_slice_through_unicode() {
+        assert_eq!(hex_decode_public("0é0"), None);
+        assert_eq!(crate::hex_decode("0é0"), None);
+        let id = format!("0é{}", "0".repeat(29));
+        assert_eq!(hex_to_array(&id), None);
+        assert_eq!(crate::hex_to_16(&id), None);
+        let hash = format!("0é{}", "0".repeat(61));
+        assert_eq!(hex_to_32(&hash), None);
+        assert_eq!(crate::hex_to_32(&hash), None);
+    }
+}
+
+#[cfg(test)]
+mod paging_and_pin_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    #[test]
+    fn chain_cursor_is_encoded_and_multistep_cycles_are_rejected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (index, cursor) in ["A&x=1", "B", "A&x=1"].iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let count = stream.read(&mut request).unwrap();
+                let request = std::str::from_utf8(&request[..count]).unwrap();
+                if index == 1 {
+                    assert!(request.contains("cursor=A%26x%3D1"), "{request}");
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nx-engram-next-cursor: {cursor}\r\n\r\n").unwrap();
+            }
+        });
+        let target = CloudTarget::new(format!("http://{addr}"), "jwt".into(), None);
+        let error = target.get_chain_with_account_jwt(&[1; 16], 0).unwrap_err();
+        assert!(
+            matches!(error, CloudError::Http(ref message) if message.contains("cycle")),
+            "{error:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_restore_pin_drop_releases_once_without_blocking_async_worker() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut requests = 0;
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                            .unwrap();
+                        let mut request = [0; 4096];
+                        let _ = stream.read(&mut request).unwrap();
+                        requests += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        sent.send(requests).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+                if requests == 1 {
+                    break;
+                }
+            }
+            requests
+        });
+        let target = CloudTarget::new(format!("http://{addr}"), String::new(), None);
+        let credentials = MintCreds {
+            device_seed: [4; 32],
+            account_id: [1; 16],
+            control_head: [5; 32],
+            account_generation: 0,
+            device_pseudonym: [3; 16],
+        };
+        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+        *target.token.lock().unwrap() = Some(TokenState {
+            token: "test-token".into(),
+            exp_unix: u64::MAX,
+            credentials,
+        });
+        let released = std::sync::Arc::new(RestorePinRelease {
+            target: Some(target),
+            account_id: [1; 16],
+            pin_id: [2; 16],
+            finished: std::sync::atomic::AtomicBool::new(false),
+        });
+        let pin = CloudRestorePin {
+            account_id: [1; 16],
+            device: [3; 16],
+            rank: 1,
+            pin_id: [2; 16],
+            last_renewed: Default::default(),
+            released,
+        };
+        let clone = pin.clone();
+        drop(clone);
+        assert!(received.try_recv().is_err());
+        let start = std::time::Instant::now();
+        drop(pin);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+        let count = tokio::task::spawn_blocking(move || {
+            received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(server.join().unwrap(), 1);
     }
 }

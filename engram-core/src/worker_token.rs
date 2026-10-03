@@ -210,7 +210,7 @@ pub fn verify(
     if exp <= now_ms / 1_000 {
         return Err(WorkerTokenError::Expired);
     }
-    if exp < iat || exp - iat > MAX_TTL_S {
+    if iat > now_ms / 1_000 || exp < iat || exp - iat > MAX_TTL_S {
         return Err(WorkerTokenError::TtlTooLong);
     }
     Ok(WorkerTokenClaims {
@@ -304,5 +304,21 @@ mod tests {
             verify(&keys(seed), &tampered, 1_000_001),
             Err(WorkerTokenError::BadType)
         );
+    }
+}
+
+#[cfg(test)]
+mod issuance_tests {
+    use super::*;
+    #[test]
+    fn future_issued_token_is_rejected() {
+        let seed = [7; 32];
+        let key = SigningKey::from_bytes(&seed).verifying_key();
+        let keys = vec![JwksKey {
+            kid: key_id(&key),
+            key,
+        }];
+        let token = mint(seed, [1; 16], [2; 16], 0, 2_000_000, 900, [3; 16]);
+        assert!(verify(&keys, &token, 1_999_000).is_err());
     }
 }

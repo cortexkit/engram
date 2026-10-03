@@ -95,7 +95,7 @@ pub fn normalize_code(input: &str) -> Result<String, WrapperError> {
             'O' => '0',
             c => c,
         };
-        if !CROCKFORD.contains(&(c as u8)) {
+        if !c.is_ascii() || !CROCKFORD.contains(&(c as u8)) {
             return Err(WrapperError::BadCode);
         }
         symbols.push(c as u8);
@@ -174,7 +174,13 @@ pub fn seal_wrapper(
     nonce: [u8; 24],
     payload: &[u8],
 ) -> Result<Vec<u8>, WrapperError> {
-    if params.m_kib < ARGON_M_FLOOR_KIB || params.t < ARGON_T_FLOOR || params.p < ARGON_P_FLOOR {
+    if params.m_kib < ARGON_M_FLOOR_KIB
+        || params.t < ARGON_T_FLOOR
+        || params.p < ARGON_P_FLOOR
+        || params.m_kib > ARGON_M_CEIL_KIB
+        || params.t > ARGON_T_CEIL
+        || params.p > 8
+    {
         return Err(WrapperError::ParamsOutOfBounds);
     }
     let canonical = normalize_code(code)?;
@@ -453,5 +459,47 @@ mod tests {
         let (epoch, pt) = open_wrapper(&code, &[1; 16], &[2; 16], &wire).unwrap();
         assert_eq!(epoch, 1);
         assert_eq!(pt, b"production-payload");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test]
+    fn seal_rejects_parameters_above_open_ceiling() {
+        for params in [
+            ArgonParams {
+                m_kib: ARGON_M_CEIL_KIB + 1,
+                ..Default::default()
+            },
+            ArgonParams {
+                t: ARGON_T_CEIL + 1,
+                ..Default::default()
+            },
+            ArgonParams {
+                p: 9,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                seal_wrapper("invalid", &[0; 16], &[0; 16], 0, params, [0; 16], [0; 24], b""),
+                Err(WrapperError::ParamsOutOfBounds)
+            );
+        }
+    }
+    #[test]
+    fn non_ascii_recovery_symbols_are_rejected() {
+        let payload = "A".repeat(26);
+        let digest = blake3::hash(payload.as_bytes());
+        let code = format!(
+            "{payload}{}{}",
+            CROCKFORD[(digest.as_bytes()[0] & 31) as usize] as char,
+            CROCKFORD[(digest.as_bytes()[1] & 31) as usize] as char
+        );
+        assert!(normalize_code(&code).is_ok());
+        assert_eq!(
+            normalize_code(&code.replacen('A', "Ł", 1)),
+            Err(WrapperError::BadCode)
+        );
     }
 }

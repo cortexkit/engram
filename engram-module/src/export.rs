@@ -46,11 +46,6 @@ pub enum ExportError {
     },
     #[error("manifest for generation {generation} is invalid: {detail}")]
     ManifestInvalid { generation: u64, detail: String },
-    #[error("fetching object {object_id}: {error:?}")]
-    ObjectFetch {
-        object_id: String,
-        error: cloud::CloudError,
-    },
 }
 
 fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
@@ -98,6 +93,7 @@ pub fn export_generation(
         return Err(ExportError::InsideStaging);
     }
     create_private_directory(dir)?;
+    let mut unfinished = UnfinishedExport(Some(dir));
 
     let staging_dir = staging_root.join(hex16(&generation.pub_id));
     let manifest_name = hex16(&generation.manifest_object_id);
@@ -144,12 +140,15 @@ pub fn export_generation(
             let local_path = staging_dir.join(&name);
             match fs::read(&local_path) {
                 Ok(wire) => Some(wire),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => target
-                    .get_object(&object_id)
-                    .map_err(|error| ExportError::ObjectFetch {
-                        object_id: name.clone(),
-                        error,
-                    })?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match target.get_object(&object_id) {
+                        Ok(wire) => wire,
+                        Err(error) => {
+                            eprintln!("engram export: object {name} unavailable: {error:?}");
+                            None
+                        }
+                    }
+                }
                 Err(error) => return Err(io(local_path, error)),
             }
         };
@@ -167,12 +166,12 @@ pub fn export_generation(
     let keystore_destination = dir.join(KEYSTORE_EXPORT_NAME);
     let keystore_bytes = fs::read(&keystore_source).map_err(|error| io(&keystore_source, error))?;
     write_new_file(&keystore_destination, &keystore_bytes)?;
-    set_file_mode_0600(&keystore_destination)?;
 
     let digest = sha256(&manifest_wire);
     let record = format!("{}  {}\n", hex(&digest), manifest_name);
     write_new_file(&dir.join(MANIFEST_SHA256_RECORD), record.as_bytes())?;
 
+    unfinished.0 = None;
     Ok(ExportResult {
         objects,
         bytes,
@@ -200,23 +199,33 @@ fn create_private_directory(dir: &Path) -> Result<(), ExportError> {
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| io(path, error))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| io(path, error))?;
     file.write_all(bytes).map_err(|error| io(path, error))?;
     file.sync_all().map_err(|error| io(path, error))
 }
 
-fn set_file_mode_0600(path: &Path) -> Result<(), ExportError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| io(path, error))?;
+struct UnfinishedExport<'a>(Option<&'a Path>);
+
+impl Drop for UnfinishedExport<'_> {
+    fn drop(&mut self) {
+        // Only the directory created by this export is removed on failure;
+        // pre-existing destinations never acquire this guard.
+        if let Some(dir) = self.0 {
+            if let Err(error) = fs::remove_dir_all(dir) {
+                eprintln!(
+                    "engram export: failed to remove incomplete export {}: {error}",
+                    dir.display()
+                );
+            }
+        }
     }
-    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -238,5 +247,134 @@ mod tests {
             hex(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn exported_secret_is_private_at_creation() {
+        let dir = std::env::temp_dir().join(format!("engram-export-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        create_private_directory(&dir).unwrap();
+        let path = dir.join("secret");
+        write_new_file(&path, b"secret").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    fn fixture() -> (PathBuf, crate::EngramState, engram_store::GenerationRow) {
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "engram-export-transport-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: "engram-export-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        let state = crate::EngramState {
+            store: Some(store),
+            keystore: Some(keystore::KeystoreFile::new(&path)),
+            connection_file_path: path.join("connection.json"),
+            run_slot: Default::default(),
+            active_run: Default::default(),
+            run_acquisitions: Default::default(),
+            capture_environment_derivations: Default::default(),
+            verify_cloud_override: Default::default(),
+            health_cache: Default::default(),
+            capture_failure_gate: Default::default(),
+            in_flight_ops: Default::default(),
+            consecutive_stale_dedup_self_heals: Default::default(),
+        };
+        state
+            .enroll(&serde_json::json!({"localOnly": true}))
+            .unwrap();
+        let source = path.join("source");
+        fs::create_dir_all(source.join("tree")).unwrap();
+        fs::write(source.join("tree/data"), b"payload").unwrap();
+        let descriptor = path.join("catalog.json");
+        fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        state.backup_run_management(&serde_json::json!({"descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true})).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        (path, state, generation)
+    }
+    struct Offline;
+    impl CloudObjectReader for Offline {
+        fn get_object(&self, _: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+            Err(cloud::CloudError::Http("transport offline".into()))
+        }
+    }
+    #[test]
+    fn export_accumulates_payload_transport_failure_as_missing() {
+        let (path, state, generation) = fixture();
+        let staging = path.join("staging").join(hex16(&generation.pub_id));
+        let wire = fs::read(staging.join(hex16(&generation.manifest_object_id))).unwrap();
+        let ks = state.enrollment().unwrap();
+        let entries = crate::decode_generation_manifest(&generation, &ks, &wire).unwrap();
+        let data = &entries[0].items[0].data[0];
+        let id = match data {
+            DataRef::Whole { obj } => obj.object_id,
+            DataRef::Slice { slab, .. } => slab.object_id,
+        };
+        fs::remove_file(staging.join(hex16(&id))).unwrap();
+        let result = export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &Offline,
+            generation.device_seq,
+            &path.join("export"),
+        )
+        .unwrap();
+        assert_eq!(result.missing, vec![hex16(&id)]);
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn failed_manifest_export_leaves_destination_rerunnable() {
+        let (path, state, generation) = fixture();
+        let output = path.join("export");
+        fs::remove_file(
+            path.join("staging")
+                .join(hex16(&generation.pub_id))
+                .join(hex16(&generation.manifest_object_id)),
+        )
+        .unwrap();
+        assert!(export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &state.enrollment().unwrap(),
+            &Offline,
+            generation.device_seq,
+            &output
+        )
+        .is_err());
+        assert!(!output.exists());
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
     }
 }

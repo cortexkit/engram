@@ -1260,13 +1260,15 @@ pub fn mint_device_auth(
         jti,
         suffix,
     );
-    let exp_ms = now_do_ms.saturating_add(ttl_s.saturating_mul(1_000));
+    let exp_ms = (now_do_ms / 1_000)
+        .saturating_add(ttl_s)
+        .saturating_mul(1_000);
     Ok(DeviceAuthMint {
         token,
         receipt: IssuedToken {
             jti,
             device_pseudonym,
-            iat_ms: now_do_ms,
+            iat_ms: (now_do_ms / 1_000).saturating_mul(1_000),
             exp_ms,
         },
     })
@@ -3034,4 +3036,52 @@ pub struct BootstrapAuthz {
     /// The genesis_hash the Worker extracted from a VERIFIED
     /// engram-enable attestation on this request (None if none present).
     pub verified_genesis_hash: Option<[u8; 32]>,
+}
+
+#[cfg(test)]
+mod mint_receipt_tests {
+    use super::*;
+    #[test]
+    fn minted_receipt_expiry_matches_token_at_subsecond_clock() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let mut roster = RosterState {
+            account_id: [2; 16],
+            head: [3; 32],
+            ..Default::default()
+        };
+        roster
+            .devices
+            .insert(key.verifying_key().to_bytes(), [4; 16]);
+        let mut body = vec![13];
+        body.extend_from_slice(b"engram-worker");
+        body.extend_from_slice(&900u32.to_le_bytes());
+        let req = crate::signed_req::sign_req(
+            &key,
+            roster.account_id,
+            Operation::DeviceAuth,
+            [0; 32],
+            &body,
+            [5; 16],
+            [6; 24],
+            2_001_000,
+            roster.head,
+            0,
+        );
+        let seed = [7; 32];
+        let minted = mint_device_auth(&req, &body, &roster, 0, 2_000_999, Some(seed)).unwrap();
+        let verifying = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+        let keys = vec![crate::jwt::JwksKey {
+            kid: serde_json::from_slice::<serde_json::Value>(
+                &crate::jwt::b64url_decode(minted.token.split('.').next().unwrap()).unwrap(),
+            )
+            .unwrap()["kid"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            key: verifying,
+        }];
+        let claims = crate::worker_token::verify(&keys, &minted.token, 2_000_999).unwrap();
+        assert_eq!(minted.receipt.exp_ms, claims.exp_ms);
+        assert_eq!(minted.receipt.iat_ms, claims.iat_ms);
+    }
 }

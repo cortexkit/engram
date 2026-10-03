@@ -635,12 +635,14 @@ pub enum ChainError {
 /// Incremental verifier for a control chain.
 ///
 /// Callers that only need the current roster can feed one record at a time and
-/// retain O(roster) memory instead of materializing the whole chain.
+/// retain the current roster and historical pseudonyms instead of materializing
+/// the whole chain; revoked pseudonyms cannot be rebound to new devices.
 #[derive(Debug, Default)]
 pub struct RosterFold {
     state: RosterState,
     next_seq: u64,
     expected_parent: [u8; 32],
+    used_pseudonyms: std::collections::BTreeSet<[u8; 16]>,
 }
 
 impl RosterFold {
@@ -684,6 +686,7 @@ impl RosterFold {
                 // Genesis self-signs: the signer becomes the first
                 // roster device. (The step-up attestation that gates
                 // genesis server-side is REQ-2A-8 — Worker territory.)
+                self.used_pseudonyms.insert(*device_pseudonym);
                 self.state.account_id = *account_id;
                 self.state.keyset_id = *keyset_id;
                 self.state
@@ -708,7 +711,7 @@ impl RosterFold {
                         why: "key already enrolled",
                     });
                 }
-                if self.state.devices.values().any(|p| p == device_pseudonym) {
+                if !self.used_pseudonyms.insert(*device_pseudonym) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "pseudonym already bound",
@@ -778,7 +781,7 @@ impl RosterFold {
                         why: "reset key already enrolled",
                     });
                 }
-                if self.state.devices.values().any(|p| p == device_pseudonym) {
+                if !self.used_pseudonyms.insert(*device_pseudonym) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "reset pseudonym must be fresh",
@@ -914,6 +917,61 @@ pub fn roster_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_pseudonym_cannot_be_reenrolled() {
+        let d1 = key(1);
+        let d2 = key(2);
+        let rec = key(9);
+        for recovery in [false, true] {
+            let mut chain = vec![genesis(&d1, &rec)];
+            extend(
+                &mut chain,
+                &d1,
+                RecordBody::RosterAdd {
+                    new_pubkey: pk(&d2),
+                    device_pseudonym: [2; 16],
+                    ts: 2,
+                },
+            );
+            extend(
+                &mut chain,
+                &d1,
+                RecordBody::RosterRevoke {
+                    revoked_pubkey: pk(&d2),
+                    reason_class: 0,
+                    ts: 3,
+                },
+            );
+            if recovery {
+                extend(
+                    &mut chain,
+                    &rec,
+                    RecordBody::RecoveryReset {
+                        new_device_pubkey: pk(&key(3)),
+                        device_pseudonym: [2; 16],
+                        recovery_authority_pubkey: pk(&rec),
+                        wrapper_epoch: 0,
+                        ts: 4,
+                    },
+                );
+            } else {
+                extend(
+                    &mut chain,
+                    &d1,
+                    RecordBody::RosterAdd {
+                        new_pubkey: pk(&key(3)),
+                        device_pseudonym: [2; 16],
+                        ts: 4,
+                    },
+                );
+            }
+            assert!(matches!(
+                verify_chain(&chain),
+                Err(ChainError::Invalid { seq: 3, .. })
+            ));
+        }
+    }
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
