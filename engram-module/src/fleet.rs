@@ -155,6 +155,19 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
         };
         match entry.file_type() {
             Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
+            Ok(file_type) if file_type.is_symlink() => match std::fs::metadata(entry.path()) {
+                Ok(metadata) if metadata.is_dir() => dirs.push(entry.path()),
+                Ok(_) => {}
+                Err(error) => {
+                    return FleetDiscovery {
+                        modules: Vec::new(),
+                        error: Some(format!(
+                            "reading fleet symlink target for {}: {error}",
+                            entry.path().display()
+                        )),
+                    }
+                }
+            },
             Ok(_) => {}
             Err(error) => {
                 return FleetDiscovery {
@@ -327,6 +340,20 @@ mod tests {
             diag.contains("trusts HELLO_ACK"),
             "states which side wins: {diag}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_follows_symlinked_module_directory() {
+        let home = tempdir();
+        let data = tempdir();
+        std::fs::write(data.join("store.db"), b"x").unwrap();
+        std::os::unix::fs::symlink(&data, home.join("linked-module")).unwrap();
+        let found = discover(&home);
+        assert!(found.error.is_none(), "{found:?}");
+        assert_eq!(found.modules.len(), 1);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     fn tempdir() -> PathBuf {
