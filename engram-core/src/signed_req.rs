@@ -464,47 +464,6 @@ fn verify_req_crypto(req: &SignedReq, body: &[u8], roster: &RosterState) -> Resu
     Ok(())
 }
 
-/// Verify a request signed by an EXPLICIT key (not roster membership) —
-/// used where the authorized signer is a role key, e.g. the recovery
-/// authority for RESEED_OVERRIDE. Checks generation but not control-head or
-/// expiry freshness: callers must enforce those against authoritative state.
-pub fn verify_req_by_key(
-    req: &SignedReq,
-    body: &[u8],
-    expected_key: &[u8; 32],
-    current_generation: u32,
-) -> Result<(), ReqError> {
-    if req.signer_pubkey != *expected_key {
-        return Err(ReqError::UnauthorizedSigner);
-    }
-    // account_id is bound in the signature; verify crypto against a
-    // roster-shaped view built from the request's own account.
-    if *blake3::hash(body).as_bytes() != req.body_digest {
-        return Err(ReqError::BodyMismatch);
-    }
-    let canonical = encode(
-        &req.account_id,
-        req.operation,
-        &req.resource_id,
-        &req.body_digest,
-        &req.idempotency_key,
-        &req.nonce,
-        req.expiry_do_ms,
-        &req.control_head,
-        req.account_generation,
-        &req.signer_pubkey,
-    );
-    let vk = VerifyingKey::from_bytes(expected_key).map_err(|_| ReqError::BadSignature)?;
-    let sig = Signature::from_slice(&req.sig).map_err(|_| ReqError::BadSignature)?;
-    if vk.verify(&digest(&canonical), &sig).is_err() {
-        return Err(ReqError::BadSignature);
-    }
-    if req.account_generation != current_generation {
-        return Err(ReqError::StaleGeneration);
-    }
-    Ok(())
-}
-
 pub fn verify_req(
     req: &SignedReq,
     body: &[u8],

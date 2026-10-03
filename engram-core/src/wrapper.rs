@@ -463,7 +463,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod audit_tests {
+mod regression_tests {
     use super::*;
     #[test]
     fn seal_rejects_parameters_above_open_ceiling() {

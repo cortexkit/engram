@@ -1376,13 +1376,19 @@ fn publish_stale_loud_label() -> String {
     format!("STALE: nothing reached the cloud within {PUBLISH_LOUD_STALE_DAYS} days")
 }
 
+/// Published rows the saturation alarm reads; the store's aggregate count and
+/// interval check stand in for older history.
+const SATURATION_HISTORY_ROWS: usize = 3;
+
 fn saturation_history_status(
     history: Option<&engram_store::PublishedHistory>,
     capture_gated: bool,
     kf: Option<&keystore::KeystoreFile>,
     ks: Option<&keystore::Keystore>,
 ) -> serde_json::Value {
-    let rows = history.map(|h| h.recent.as_slice()).unwrap_or_default();
+    let rows = history
+        .map(|h| &h.recent[h.recent.len().saturating_sub(SATURATION_HISTORY_ROWS)..])
+        .unwrap_or_default();
     let mut status = saturation_status(rows, capture_gated, kf, ks);
     if status["sampleCount"].as_u64().unwrap_or(0) > 0 {
         if let Some(history) = history {
@@ -3361,10 +3367,13 @@ impl EngramState {
             .as_ref()
             .and_then(|store| store.generation_stats().ok())
             .unwrap_or_default();
-        let published_history = self
-            .store
-            .as_ref()
-            .and_then(|store| store.published_history().ok());
+        let published_history = self.store.as_ref().and_then(|store| {
+            store
+                .published_history(
+                    SATURATION_HISTORY_ROWS.max(engram_core::reference_budget::RATE_WINDOW_SAMPLES),
+                )
+                .ok()
+        });
         let saturation_alarm = saturation_history_status(
             published_history.as_ref(),
             generation_stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
@@ -3910,7 +3919,10 @@ impl EngramState {
             "excludedEntries": excluded,
             "gc": gc,
             "saturationAlarm": saturation_alarm,
-            "generationClosure": generation_closure_status(&published_generations, latest_row.as_ref()),
+            "generationClosure": generation_closure_status(
+                published_history.as_ref().map(|h| h.recent.as_slice()).unwrap_or_default(),
+                latest_row.as_ref(),
+            ),
             "settlementBlockers": settlement_blockers,
             "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),

@@ -258,10 +258,9 @@ impl DedupMap {
                         });
                     }
                     // A manifest Slice carries the slab digest, not the page
-                    // digest used as the map key. Production rebuilds MUST also
-                    // call `warm_page_db_slices`, which authenticates and hashes
-                    // the referenced slab ranges; guessing the key here would
-                    // poison the next generation.
+                    // digest used as the map key, so it is not added here:
+                    // guessing the key would poison the next generation. PageDb
+                    // capture reuses slabs through the previous page map instead.
                 }
             }
         }

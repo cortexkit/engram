@@ -2048,7 +2048,7 @@ mod resume_tests {
     }
 
     #[test]
-    fn audit_unknown_journal_schema_survives_sweep() {
+    fn unknown_journal_schema_survives_sweep() {
         let root = tempdir("future-schema");
         let bmk = [0x30; 32];
         let staging = staging(&bmk, root.join("stage"));
@@ -4562,7 +4562,7 @@ mod capture_hold_tests {
 }
 
 #[cfg(test)]
-mod audit_tests {
+mod regression_tests {
     use super::*;
 
     fn directory(label: &str) -> PathBuf {
@@ -4613,7 +4613,7 @@ mod audit_tests {
 
     #[cfg(unix)]
     #[test]
-    fn audit_unrepresentable_names_skip_only_their_files() {
+    fn unrepresentable_names_skip_only_their_files() {
         use std::os::unix::ffi::OsStringExt;
         let root = directory("names");
         fs::create_dir_all(root.join("tree")).unwrap();
@@ -4654,7 +4654,7 @@ mod audit_tests {
 
     #[cfg(unix)]
     #[test]
-    fn audit_capture_publishes_real_permission_bits() {
+    fn capture_publishes_real_permission_bits() {
         use std::os::unix::fs::PermissionsExt;
         let root = directory("modes");
         fs::create_dir_all(root.join("tree")).unwrap();
@@ -4689,7 +4689,7 @@ mod audit_tests {
     }
 
     #[test]
-    fn audit_repack_projection_counts_every_copy_of_shared_ranges() {
+    fn repack_projection_counts_every_copy_of_shared_ranges() {
         let root = directory("shared-ranges");
         let key = [3; 32];
         let staging = Staging {
@@ -4771,7 +4771,7 @@ mod audit_tests {
     }
 
     #[test]
-    fn audit_chunk_identity_survives_write_key_rotation() {
+    fn chunk_identity_survives_write_key_rotation() {
         let root = directory("rotation");
         fs::create_dir_all(root.join("tree")).unwrap();
         let bytes = (0..12 * 1024 * 1024u32)

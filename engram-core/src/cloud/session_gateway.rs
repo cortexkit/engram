@@ -2076,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_second_lease_renew_with_fresh_handle_is_not_wedged() {
+    fn second_lease_renew_with_fresh_handle_is_not_wedged() {
         let (mut gateway, wire) = lease_renew_process_fixture(50_000);
         gateway.process(&wire, 50_000).unwrap();
         let req_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
@@ -2092,7 +2092,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_batch_floor_waits_for_oldest_not_newest_timestamp() {
+    fn batch_floor_waits_for_oldest_not_newest_timestamp() {
         let mut gateway = SessionGateway::fresh();
         gateway.state.batch_timestamps = (0..8).map(|n| n * 1000).collect();
         assert_eq!(

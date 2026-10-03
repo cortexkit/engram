@@ -3390,7 +3390,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_fragmented_head_projection_admits_repacking() {
+    fn fragmented_head_projection_admits_repacking() {
         let mut map = shape_map(126_000);
         for (index, row) in map.rows.iter_mut().enumerate() {
             let slab = std::sync::Arc::make_mut(row.slab.as_mut().unwrap());

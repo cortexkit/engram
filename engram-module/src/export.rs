@@ -303,6 +303,7 @@ mod transport_tests {
             capture_failure_gate: Default::default(),
             in_flight_ops: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
+            session_lane: Default::default(),
         };
         state
             .enroll(&serde_json::json!({"localOnly": true}))

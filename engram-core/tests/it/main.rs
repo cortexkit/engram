@@ -1,5 +1,6 @@
 mod cap_escalation;
 mod ckcred_contract;
+mod cloud_rows_regressions;
 mod device_lifecycle_e2e;
 mod filetree_packing;
 mod golden_vectors;

@@ -1346,7 +1346,7 @@ mod decode_tests {
 }
 
 #[cfg(test)]
-mod audit_tests {
+mod regression_tests {
     use super::*;
 
     fn entry() -> Entry {
@@ -1379,21 +1379,21 @@ mod audit_tests {
     }
 
     #[test]
-    fn audit_page_db_whole_reference_is_page_map() {
+    fn page_db_whole_reference_is_page_map() {
         let mut refs = Vec::new();
         entry().visit_refs(&mut |r| refs.push(r));
         assert_eq!(refs[0].object_type, crate::envelope::ObjectType::PageMap);
     }
 
     #[test]
-    fn audit_encoder_refuses_decoder_incompatible_strings() {
+    fn encoder_refuses_decoder_incompatible_strings() {
         let mut en = entry();
         en.items[0].path = "x".repeat(4097);
         assert!(std::panic::catch_unwind(|| encode_body(&[en])).is_err());
     }
 
     #[test]
-    fn audit_encoder_refuses_decoder_incompatible_ref_count() {
+    fn encoder_refuses_decoder_incompatible_ref_count() {
         let mut en = entry();
         en.items[0].data = vec![en.items[0].data[0].clone(); 65_537];
         assert!(std::panic::catch_unwind(|| encode_body(&[en])).is_err());

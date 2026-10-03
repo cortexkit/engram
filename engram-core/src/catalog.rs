@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_nonportable_page_db_needs_no_reader_consent() {
+    fn nonportable_page_db_needs_no_reader_consent() {
         for class in ["device-local", "rebuild", "excluded"] {
             let json = base(&format!(
                 r#"{{"entry_id":"db","class":"{class}","mechanism":"page-db","path":"state.db","reason":"not captured"}}"#

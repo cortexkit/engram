@@ -3181,10 +3181,14 @@ impl EngramStore {
     /// with the total sample count and whether all published capture timestamps
     /// increase. Saturation classification needs only the newest two intervals,
     /// but an invalid older interval must still make the reported trend unknown.
-    pub fn published_history(&self) -> Result<PublishedHistory, EngramStoreError> {
+    pub fn published_history(
+        &self,
+        recent_rows: usize,
+    ) -> Result<PublishedHistory, EngramStoreError> {
+        let limit = i64::try_from(recent_rows).unwrap_or(i64::MAX);
         let (seqs, sample_count, intervals_valid) = self.inner.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT device_seq FROM generations WHERE published = 1 ORDER BY device_seq DESC LIMIT 3")?;
-            let seqs = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+            let mut stmt = conn.prepare("SELECT device_seq FROM generations WHERE published = 1 ORDER BY device_seq DESC LIMIT ?1")?;
+            let seqs = stmt.query_map(params![limit], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
             let count = conn.query_row("SELECT COUNT(*) FROM generations WHERE published = 1", [], |r| r.get::<_, i64>(0))?;
             let invalid = conn.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT created_at, LAG(created_at) OVER (ORDER BY device_seq) AS previous FROM generations WHERE published = 1) WHERE created_at <= previous)", [], |r| r.get::<_, bool>(0))?;
             Ok((seqs, count as usize, !invalid))
@@ -7682,7 +7686,7 @@ mod tests {
         );
     }
 
-    fn audit_generation(s: &EngramStore, id: u8) -> u64 {
+    fn seed_generation(s: &EngramStore, id: u8) -> u64 {
         s.record_generation(
             s.reserve_generation().unwrap(),
             [id; 16],
@@ -7696,7 +7700,7 @@ mod tests {
         .unwrap()
     }
 
-    fn audit_publication(s: &EngramStore, seq: u64, id: u8) {
+    fn seed_publication(s: &EngramStore, seq: u64, id: u8) {
         s.put_publication_attempt(&PublicationAttemptRow {
             generation_seq: seq,
             pub_id: [id; 16],
@@ -7716,8 +7720,8 @@ mod tests {
     #[test]
     fn retirement_cleans_rotated_publication_and_preserves_live_restore() {
         let (_dir, s) = store();
-        let seq = audit_generation(&s, 1);
-        audit_publication(&s, seq, 2);
+        let seq = seed_generation(&s, 1);
+        seed_publication(&s, seq, 2);
         s.create_restore_unit_run(&RestoreUnitRow {
             run_id: [3; 16],
             kind: "session".into(),
@@ -7743,8 +7747,8 @@ mod tests {
     #[test]
     fn publication_completion_cleans_bookkeeping_and_replay_cannot_rewind() {
         let (_dir, s) = store();
-        let seq = audit_generation(&s, 1);
-        audit_publication(&s, seq, 2);
+        let seq = seed_generation(&s, 1);
+        seed_publication(&s, seq, 2);
         s.put_publication_replan_exclusions(&[[3; 16]]).unwrap();
         s.complete_publication(seq, 7, 8, 9, [9; 16]).unwrap();
         assert!(s.publication_attempt(seq).unwrap().is_none());
@@ -7772,7 +7776,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_read_errors_are_not_absence() {
+    fn read_errors_are_not_absence() {
         let (_dir, s) = store();
         s.inner.with_conn_fenced(|conn| {
             conn.execute_batch("DROP TABLE staging_journal; DROP TABLE dedup_map; DROP TABLE generations; DROP TABLE journal_chain; DROP TABLE root_store; DROP TABLE session_watermarks; DROP TABLE writer_claim_watermarks; DROP TABLE session_roots; DROP TABLE lease_state; DROP TABLE writer_upload_watermarks;")?;
@@ -7802,7 +7806,7 @@ mod tests {
     #[test]
     fn generation_reservation_never_parents_an_unpublished_row() {
         let (_dir, s) = store();
-        let first = audit_generation(&s, 1);
+        let first = seed_generation(&s, 1);
         let second = s.reserve_generation().unwrap();
         assert_eq!(second.parent_commit_hash(), None);
         let second_seq = second.device_seq();
@@ -7866,8 +7870,8 @@ mod tests {
             return;
         };
         let s = EngramStore::open(&descriptor_at(std::path::Path::new(&dir))).unwrap();
-        let seq = audit_generation(&s, 1);
-        audit_publication(&s, seq, 2);
+        let seq = seed_generation(&s, 1);
+        seed_publication(&s, seq, 2);
         s.delete_generation(seq, "crash_test").unwrap();
         panic!("crash hook was not reached");
     }
@@ -7895,7 +7899,7 @@ mod tests {
     #[test]
     fn corrupt_read_rows_return_errors_without_panicking() {
         let (_dir, s) = store();
-        let seq = audit_generation(&s, 1);
+        let seq = seed_generation(&s, 1);
         s.put_staging_journal([1; 16], [1; 16], b"journal").unwrap();
         s.put_dedup_map([1; 16], b"map").unwrap();
         s.put_session_root(&SessionRootRow {
@@ -7937,7 +7941,7 @@ mod tests {
     fn published_history_bounds_decoding_and_preserves_aggregate_facts() {
         let (_dir, s) = store();
         for id in 1..=8 {
-            let seq = audit_generation(&s, id);
+            let seq = seed_generation(&s, id);
             s.complete_publication(seq, 1, 1, seq, [id; 16]).unwrap();
         }
         s.inner.with_conn_fenced(|conn| {
@@ -7945,7 +7949,7 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(s.list_published_generations().is_err());
-        let history = s.published_history().unwrap();
+        let history = s.published_history(3).unwrap();
         assert_eq!(
             history
                 .recent
@@ -7966,7 +7970,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(!s.published_history().unwrap().intervals_valid);
+        assert!(!s.published_history(3).unwrap().intervals_valid);
     }
 
     #[test]

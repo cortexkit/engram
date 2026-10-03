@@ -340,8 +340,10 @@ fn settlement_accepts_1024_roots_but_refuses_1025() {
 #[test]
 fn superseded_acquire_is_not_evidence_of_a_fork() {
     use engram_core::cloud::session_lease::*;
-    let mut state = ClientState::default();
-    state.lease = LeaseState::AcquireAmbiguous;
+    let state = ClientState {
+        lease: LeaseState::AcquireAmbiguous,
+        ..ClientState::default()
+    };
     let transition = transition(state, LeaseEvent::AcquireSuperseded);
     assert_ne!(transition.state.lease, LeaseState::Forked);
     assert!(!transition.effects.contains(&LeaseEffect::SurfaceFork));

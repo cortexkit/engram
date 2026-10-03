@@ -239,7 +239,7 @@ mod tests {
     const T: u64 = PACK_TARGET;
 
     #[test]
-    fn audit_unreachable_target_does_not_rewrite_full_packs() {
+    fn unreachable_target_does_not_rewrite_full_packs() {
         let head = vec![pack(1, T, 0), pack(2, T, 0)];
         let selected = select_repack(
             &head,

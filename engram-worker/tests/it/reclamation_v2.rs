@@ -638,7 +638,7 @@ fn demote_entry_refuses_an_entry_whose_support_spans_more_than_one_page() {
     );
 }
 
-fn audit_stores() -> (MemRows, SqlRows<C9SqlEnvironment>) {
+fn paired_stores() -> (MemRows, SqlRows<C9SqlEnvironment>) {
     let counters =
         RequestCounters::new(Arc::new(InstanceGauge::new("audit-read-comparison".into())));
     let sql = SqlRows::new(CountingSql::new(
@@ -648,14 +648,14 @@ fn audit_stores() -> (MemRows, SqlRows<C9SqlEnvironment>) {
     sql.prepare_publish_schema().unwrap();
     (MemRows::new(), sql)
 }
-fn audit_key(n: u16) -> [u8; 16] {
+fn paired_key(n: u16) -> [u8; 16] {
     let mut key = [0; 16];
     key[..2].copy_from_slice(&n.to_be_bytes());
     key
 }
 #[test]
-fn audit_shared_latest_captured_rank() {
-    let (mut mem, mut sql) = audit_stores();
+fn backends_agree_on_latest_captured_rank() {
+    let (mut mem, mut sql) = paired_stores();
     for rank in 1..=4 {
         let row = GenerationEntryRow {
             device: [1; 16],
@@ -680,11 +680,11 @@ fn audit_shared_latest_captured_rank() {
 }
 
 #[test]
-fn audit_shared_unreferenced_objects_states_and_paging() {
-    let (mut mem, mut sql) = audit_stores();
+fn backends_agree_on_unreferenced_objects_states_and_paging() {
+    let (mut mem, mut sql) = paired_stores();
     for n in 0..600 {
         let mut row = page_map(1, 1);
-        row.object_id = audit_key(n);
+        row.object_id = paired_key(n);
         row.refcount = 0;
         row.unreferenced_since = Some(1);
         row.state = match n % 5 {
@@ -710,18 +710,18 @@ fn audit_shared_unreferenced_objects_states_and_paging() {
             None => break,
         }
     }
-    let expected: Vec<_> = (0..600).filter(|n| n % 5 >= 2).map(audit_key).collect();
+    let expected: Vec<_> = (0..600).filter(|n| n % 5 >= 2).map(paired_key).collect();
     assert_eq!(actual, expected);
 }
 #[test]
-fn audit_shared_entry_support_pages() {
-    let (mut mem, mut sql) = audit_stores();
+fn backends_agree_on_entry_support_pages() {
+    let (mut mem, mut sql) = paired_stores();
     for n in 0..300 {
         let effects = [Effect::InsertEntrySupport {
             dev: [1; 16],
             rank: 1,
             entry: [2; 16],
-            id: audit_key(n),
+            id: paired_key(n),
         }];
         mem.apply(&effects).unwrap();
         sql.apply(&effects).unwrap();
@@ -740,11 +740,11 @@ fn audit_shared_entry_support_pages() {
     }
 }
 #[test]
-fn audit_shared_pins_on_pages() {
-    let (mut mem, mut sql) = audit_stores();
+fn backends_agree_on_pins_on_pages() {
+    let (mut mem, mut sql) = paired_stores();
     for n in 0..300 {
         let effects = [Effect::InsertPin(PinRow {
-            pin_id: audit_key(n),
+            pin_id: paired_key(n),
             device: [1; 16],
             rank: 1,
             created_at: 1,
@@ -765,8 +765,8 @@ fn audit_shared_pins_on_pages() {
     }
 }
 #[test]
-fn audit_shared_retirement_candidates_filter_state_and_deadline() {
-    let (mut mem, mut sql) = audit_stores();
+fn backends_agree_on_retirement_candidates_filter_state_and_deadline() {
+    let (mut mem, mut sql) = paired_stores();
     for rank in 1..=600 {
         let effects = [Effect::InsertGeneration(GenerationRow {
             device: [1; 16],
@@ -818,8 +818,8 @@ fn audit_shared_retirement_candidates_filter_state_and_deadline() {
 }
 
 #[test]
-fn audit_shared_rate_counter_uses_absolute_cutoff() {
-    let (mut mem, mut sql) = audit_stores();
+fn backends_agree_on_rate_counter_uses_absolute_cutoff() {
+    let (mut mem, mut sql) = paired_stores();
     let key = RateKey { key: "sync".into() };
     let effects = [
         Effect::RecordRate {
@@ -841,7 +841,7 @@ fn audit_shared_rate_counter_uses_absolute_cutoff() {
 }
 
 #[test]
-fn audit_quota_observation_propagates_failed_refund_read() {
+fn quota_observation_propagates_failed_refund_read() {
     let backend = Arc::new(C9SqlEnvironment {
         fail_refund_reads: true,
         ..C9SqlEnvironment::new()

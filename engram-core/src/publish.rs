@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_legacy_wire_facts_return_error_instead_of_panicking() {
+    fn legacy_wire_facts_return_error_instead_of_panicking() {
         for missing_length in [true, false] {
             let mut journal = journal();
             let reference = &mut journal.entries.get_mut("configs/tree").unwrap()[0].chunks[0];
