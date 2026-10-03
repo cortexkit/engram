@@ -1375,6 +1375,27 @@ fn publish_stale_loud_label() -> String {
     format!("STALE: nothing reached the cloud within {PUBLISH_LOUD_STALE_DAYS} days")
 }
 
+fn saturation_history_status(
+    history: Option<&engram_store::PublishedHistory>,
+    capture_gated: bool,
+    kf: Option<&keystore::KeystoreFile>,
+    ks: Option<&keystore::Keystore>,
+) -> serde_json::Value {
+    let rows = history.map(|h| h.recent.as_slice()).unwrap_or_default();
+    let mut status = saturation_status(rows, capture_gated, kf, ks);
+    if status["sampleCount"].as_u64().unwrap_or(0) > 0 {
+        if let Some(history) = history {
+            status["sampleCount"] = json!(history.sample_count);
+            if !history.intervals_valid {
+                status["state"] = json!("unknown");
+                status["intervalSeconds"] = serde_json::Value::Null;
+                status["intervalTrend"] = json!("unknown");
+            }
+        }
+    }
+    status
+}
+
 fn saturation_status(
     rows: &[engram_store::GenerationRow],
     capture_gated: bool,
@@ -1877,6 +1898,7 @@ fn capture_standing_cost(
 /// failure this classification exists to prevent.
 fn capture_outcome_class(code: &str) -> &'static str {
     match code {
+        "running" => "running",
         // The loop ran and had nothing to do. Not a refusal; its TIMESTAMP is
         // the live-producer proof that the capture loop is reaching the funnel.
         "nothing_to_capture" => "routine",
@@ -2587,7 +2609,7 @@ fn recover_stale_publish_plan(
     kf: &keystore::KeystoreFile,
     ks: &keystore::Keystore,
     generation: &engram_store::GenerationRow,
-    attempted_pub_ids: &[[u8; 16]],
+    _attempted_pub_ids: &[[u8; 16]],
     code: &str,
     object_ids: &[[u8; 16]],
 ) -> Result<String, (String, String)> {
@@ -2615,18 +2637,6 @@ fn recover_stale_publish_plan(
         format!("evicted {removed} matching dedup-map entries")
     };
 
-    for pub_id in attempted_pub_ids {
-        store
-            .clear_publication_claim_batches(*pub_id)
-            .map_err(|error| {
-                repair_failed(format!("clearing durable claim batches failed: {error:?}"))
-            })?;
-    }
-    store
-        .clear_publication_attempt(generation.device_seq)
-        .map_err(|error| {
-            repair_failed(format!("clearing publication attempt failed: {error:?}"))
-        })?;
     store
         .delete_generation(generation.device_seq, "stale_dedup_plan")
         .map_err(|error| repair_failed(format!("deleting staged generation failed: {error:?}")))?;
@@ -3344,13 +3354,12 @@ impl EngramState {
             .as_ref()
             .and_then(|store| store.generation_stats().ok())
             .unwrap_or_default();
-        let published_generations = self
+        let published_history = self
             .store
             .as_ref()
-            .and_then(|store| store.list_published_generations().ok())
-            .unwrap_or_default();
-        let saturation_alarm = saturation_status(
-            &published_generations,
+            .and_then(|store| store.published_history().ok());
+        let saturation_alarm = saturation_history_status(
+            published_history.as_ref(),
             generation_stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
             self.keystore.as_ref(),
             enrollment.as_ref(),
@@ -11346,17 +11355,6 @@ impl EngramState {
                 advanced_cursor.1,
             )
             .map_err(store_error)?;
-        for pub_id in attempted_pub_ids {
-            store
-                .clear_publication_claim_batches(pub_id)
-                .map_err(store_error)?;
-        }
-        store
-            .clear_publication_attempt(generation.device_seq)
-            .map_err(store_error)?;
-        store
-            .clear_publication_replan_exclusions()
-            .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
         // stale plan starts its bound from zero.
@@ -11840,18 +11838,11 @@ impl EngramState {
         let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
             return Vec::new();
         };
-        let (Ok(published), Ok(unpublished)) = (
-            store.list_published_generations(),
-            store.list_unpublished_generations(),
-        ) else {
+        let Ok(pub_ids) = store.generation_pub_ids() else {
             // A partial view of the ledger cannot authorize deletion.
             return Vec::new();
         };
-        let indexed: std::collections::BTreeSet<[u8; 16]> = published
-            .into_iter()
-            .chain(unpublished)
-            .map(|generation| generation.pub_id)
-            .collect();
+        let indexed: std::collections::BTreeSet<[u8; 16]> = pub_ids.into_iter().collect();
         let staging_root = kf.data_dir().join("staging");
         let Ok(entries) = std::fs::read_dir(&staging_root) else {
             return Vec::new();
@@ -14788,6 +14779,66 @@ mod tests {
             failed.1
         );
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn bounded_saturation_history_preserves_status_output() {
+        let (path, state) = three_published_generations();
+        let mut rows = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_published_generations()
+            .unwrap();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.created_at = (index as u64 + 1) * 100;
+            row.staged_bytes = 100;
+            row.uploaded_bytes = Some(92);
+        }
+        let mut old = rows[0].clone();
+        old.created_at = 0;
+        rows.insert(0, old);
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        for valid in [true, false] {
+            if !valid {
+                rows[0].created_at = rows[1].created_at;
+            }
+            let history = engram_store::PublishedHistory {
+                recent: rows[1..].to_vec(),
+                sample_count: rows.len(),
+                intervals_valid: valid,
+            };
+            let full = saturation_status(&rows, false, Some(kf), Some(&ks));
+            assert_eq!(
+                full["sampleCount"], 4,
+                "the latest manifest must be exercised"
+            );
+            assert_eq!(
+                saturation_history_status(Some(&history), false, Some(kf), Some(&ks)),
+                full
+            );
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn fresh_capture_phase_renders_running_then_completed_outcome() {
+        let (path, state, _source, _descriptor) = backup_test_fixture();
+        let store = state.store.as_ref().unwrap();
+        store.record_capture_phase("staging").unwrap();
+        let status = state.status(&json!({}));
+        assert_eq!(status["captureAttempt"]["class"], "running");
+        assert_eq!(status["captureAttempt"]["phase"], "staging");
+        store
+            .record_capture_attempt(None, None, engram_store::CaptureCaller::Management)
+            .unwrap();
+        let status = state.status(&json!({}));
+        assert_eq!(status["captureAttempt"]["class"], "ok");
+        assert!(status["captureAttempt"]["phase"].is_null());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
@@ -23210,7 +23261,7 @@ mod tests {
     }
 
     #[test]
-    fn captures_without_deletion_sign_consecutive_sequences_with_latest_parent() {
+    fn outage_captures_sign_consecutive_sequences_without_unpublished_parents() {
         let (path, state, source, descriptor) = backup_test_fixture();
         let capture = json!({
             "descriptorPath": descriptor,
@@ -23244,10 +23295,25 @@ mod tests {
             "ordinary captures must reserve consecutive identities"
         );
         assert!(first_commit.header.parents.is_empty());
-        assert_eq!(second_commit.header.parents.len(), 1);
-        assert_eq!(
-            second_commit.header.parents[0].commit_hash, generations[0].commit_hash,
-            "the next capture must parent the latest surviving commit"
+        assert!(
+            second_commit.header.parents.is_empty(),
+            "a staged predecessor is not a cloud parent"
+        );
+        let store = state.store.as_ref().unwrap();
+        store
+            .complete_publication(generations[0].device_seq, 0, 0, 1, [1; 16])
+            .unwrap();
+        state.sweep_stale_generations(store, state.keystore.as_ref().unwrap());
+        assert!(store
+            .generation(Some(generations[1].device_seq))
+            .unwrap()
+            .is_none());
+        assert!(
+            store
+                .generation(Some(generations[0].device_seq))
+                .unwrap()
+                .unwrap()
+                .published
         );
 
         drop(state);

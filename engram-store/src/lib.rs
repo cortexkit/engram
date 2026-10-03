@@ -946,6 +946,12 @@ const MIGRATIONS: &[Migration] = &[
             CHECK (generation_entry_new_json IS NULL OR length(generation_entry_new_json) > 0);
         "#,
     },
+    Migration {
+        version: 42,
+        // Status reads only the newest three published rows; retention and
+        // reconciliation also filter by publication state and sequence.
+        statements: "CREATE INDEX generations_published_seq ON generations(published, device_seq);",
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -956,6 +962,8 @@ pub enum EngramStoreError {
     Db(#[from] rusqlite::Error),
     #[error("invalid stored data: {0}")]
     InvalidData(String),
+    #[error("pending legacy control appends: let the older binary finish recovery before upgrading across schema 36")]
+    PendingLegacyControlAppends,
     #[error("GC inventory walk busy, held by {holder}")]
     GcPreviewWalkBusy { holder: String },
 }
@@ -1698,6 +1706,12 @@ pub struct PendingWriterFold {
     pub archive_index: Vec<u8>,
 }
 
+pub struct PublishedHistory {
+    pub recent: Vec<GenerationRow>,
+    pub sample_count: usize,
+    pub intervals_valid: bool,
+}
+
 pub struct EngramStore {
     inner: SqliteStore,
 }
@@ -1711,21 +1725,74 @@ pub struct EngramStore {
 /// mistakes from each other.
 pub type StoredDedupMap = ([u8; 16], Vec<Vec<u8>>, [u8; 32]);
 
+const LEASE_SELECT: &str = "SELECT session_ref, state, classification_blob, classification_term, classification_token_hash, classification_cloud_durable, last_token_hash, acquire_id, ack_through_seq, pub_ok, renewal_deadline_unix_ms FROM lease_state";
+
+fn decode_lease_row(r: &rusqlite::Row<'_>) -> Result<LeaseRow, rusqlite::Error> {
+    Ok(LeaseRow {
+        session_ref: fixed_bytes::<16>(r.get(0)?, "lease session reference must be 16 bytes")?,
+        state: LeaseState::parse(&r.get::<_, String>(1)?).ok_or(rusqlite::Error::InvalidQuery)?,
+        classification_blob: r.get(2)?,
+        classification_term: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+        classification_token_hash: r
+            .get::<_, Option<Vec<u8>>>(4)?
+            .map(|v| fixed_bytes::<32>(v, "classification hash must be 32 bytes"))
+            .transpose()?,
+        classification_cloud_durable: r.get::<_, Option<i64>>(5)?.map(|v| v != 0),
+        last_token_hash: r
+            .get::<_, Option<Vec<u8>>>(6)?
+            .map(|v| fixed_bytes::<32>(v, "token hash must be 32 bytes"))
+            .transpose()?,
+        acquire_id: r
+            .get::<_, Option<Vec<u8>>>(7)?
+            .map(|v| fixed_bytes::<16>(v, "acquire id must be 16 bytes"))
+            .transpose()?,
+        ack_through_seq: r.get::<_, i64>(8)? as u64,
+        pub_ok: LeasePubOk::parse(&r.get::<_, String>(9)?).ok_or(rusqlite::Error::InvalidQuery)?,
+        renewal_deadline_unix_ms: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+    })
+}
+
+fn clear_publication_rows(
+    conn: &rusqlite::Connection,
+    device_seq: u64,
+) -> Result<(), rusqlite::Error> {
+    for table in ["publication_claim_batches", "publication_reservations"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE pub_id IN (SELECT pub_id FROM generations WHERE device_seq = ?1 UNION SELECT pub_id FROM publication_attempts WHERE generation_seq = ?1)"), params![device_seq as i64])?;
+    }
+    // Exit without unwinding to exercise SQLite's recovery of an interrupted
+    // retirement after reservation deletion but before attempt deletion.
+    #[cfg(test)]
+    if std::env::var_os("ENGRAM_RETIREMENT_CRASH_DIR").is_some() {
+        std::process::exit(73);
+    }
+    conn.execute(
+        "DELETE FROM publication_attempts WHERE generation_seq = ?1",
+        params![device_seq as i64],
+    )?;
+    Ok(())
+}
+
 impl EngramStore {
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, EngramStoreError> {
         let inner = open_sqlite(descriptor)?;
+        // Migration 36 removed the generic append journal. An unfinished old
+        // operation must be recovered by its original binary before that journal
+        // can be dropped; a later migration cannot rescue already-deleted bytes.
+        let pending_legacy = inner.with_conn(|conn| {
+            let exists = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_control_appends')", [], |row| row.get::<_, bool>(0))?;
+            if exists { conn.query_row("SELECT EXISTS(SELECT 1 FROM pending_control_appends)", [], |row| row.get::<_, bool>(0)) } else { Ok(false) }
+        })?;
+        if pending_legacy {
+            return Err(EngramStoreError::PendingLegacyControlAppends);
+        }
         let outcome = inner.migrate(NS, MIGRATIONS)?;
-        // A store written by a longer chain than this binary carries is the
-        // rollback path, and it is supported: every engram migration is
-        // additive by policy, so an older binary still reads the newer store.
-        // It is also the one condition a placement card has had to state by
-        // hand ("schema 33 under a 31-chain binary"). Log it so the daemon
-        // itself is the witness rather than the operator's memory -- and so a
-        // rollback that was NOT intended reads as one on first start.
+        // Schema 36 is the current rollback floor: earlier migrations renamed
+        // columns and dropped tables. A newer schema is not proof of compatibility
+        // with an older binary, and serialized values may raise that floor further.
         if outcome.store_ahead() {
             eprintln!(
                 "engram store: store_ahead -- schema {} recorded, binary chain max {} \
-                 (rollback path; additive migrations, proceeding)",
+                 (store ahead; compatibility is not guaranteed, schema 36 rollback floor)",
                 outcome.recorded, outcome.chain_max
             );
         }
@@ -1787,19 +1854,15 @@ impl EngramStore {
         pub_id: [u8; 16],
     ) -> Result<Option<SealedBlob>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT object_id, journal_blob FROM staging_journal WHERE pub_id = ?1",
-                    params![pub_id],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .ok())
+            conn.query_row(
+                "SELECT object_id, journal_blob FROM staging_journal WHERE pub_id = ?1",
+                params![pub_id],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
         })?;
-        Ok(row.map(|(oid, blob)| {
-            let mut object_id = [0u8; 16];
-            object_id.copy_from_slice(&oid);
-            (object_id, blob)
-        }))
+        row.map(|(oid, blob)| Ok((fixed_bytes::<16>(oid, "object id must be 16 bytes")?, blob)))
+            .transpose()
     }
 
     pub fn delete_staging_journal(&self, pub_id: [u8; 16]) -> Result<(), EngramStoreError> {
@@ -1816,17 +1879,17 @@ impl EngramStore {
     // ---- generations (§6 device chain, local ledger) --------------------
 
     /// Reserve the next signed generation identity and snapshot its parent in
-    /// one fenced transaction. The parent is deliberately the newest surviving
-    /// ledger row: a swept generation is no longer a usable local parent, while
-    /// its sequence remains permanently consumed by the separate watermark.
+    /// one writer-fenced transaction. Use the last reconciled cloud head, not an
+    /// unpublished predecessor, so the signed parent is the same cloud head
+    /// that publication expects to replace even during an outage.
     pub fn reserve_generation(&self) -> Result<GenerationReservation, EngramStoreError> {
         self.inner
             .with_conn_fenced(|conn| {
                 let parent_commit_hash = conn
                     .query_row(
                         "SELECT commit_hash FROM (
-                             SELECT device_seq, commit_hash FROM generations
-                             UNION ALL
+                             SELECT device_seq, commit_hash FROM generations WHERE published = 1
+                              UNION ALL
                              SELECT device_seq, commit_hash FROM generation_retirement_tombstones
                              WHERE landed_object_id IS NOT NULL
                          ) ORDER BY device_seq DESC LIMIT 1",
@@ -2141,39 +2204,13 @@ impl EngramStore {
             };
             Self::absent_or_error(row)
         })?;
-        Ok(row.map(
-            |(
-                seq,
-                pub_id,
-                hash,
-                moid,
-                key_epoch,
-                chunk_policy,
-                entry_count,
-                staged_bytes,
-                uploaded_bytes,
-                uploaded_objects,
-                capture_skips,
-                created_at,
-                published,
-                generation_closure_objects,
-                generation_closure_entries,
-                reused_objects,
-                new_objects,
-                new_bytes,
-                entry_new,
-            )| {
-                let mut p = [0u8; 16];
-                p.copy_from_slice(&pub_id);
-                let mut h = [0u8; 32];
-                h.copy_from_slice(&hash);
-                let mut m = [0u8; 16];
-                m.copy_from_slice(&moid);
-                GenerationRow {
-                    device_seq: seq,
-                    pub_id: p,
-                    commit_hash: h,
-                    manifest_object_id: m,
+        Ok(row
+            .map(
+                |(
+                    seq,
+                    pub_id,
+                    hash,
+                    moid,
                     key_epoch,
                     chunk_policy,
                     entry_count,
@@ -2181,17 +2218,42 @@ impl EngramStore {
                     uploaded_bytes,
                     uploaded_objects,
                     capture_skips,
+                    created_at,
+                    published,
                     generation_closure_objects,
                     generation_closure_entries,
                     reused_objects,
-                    created_at,
-                    published,
                     new_objects,
                     new_bytes,
                     entry_new,
-                }
-            },
-        ))
+                )| {
+                    let p = fixed_bytes::<16>(pub_id, "generation pub_id must be 16 bytes")?;
+                    let h = fixed_bytes::<32>(hash, "generation hash must be 32 bytes")?;
+                    let m = fixed_bytes::<16>(moid, "generation manifest id must be 16 bytes")?;
+                    Ok::<_, rusqlite::Error>(GenerationRow {
+                        device_seq: seq,
+                        pub_id: p,
+                        commit_hash: h,
+                        manifest_object_id: m,
+                        key_epoch,
+                        chunk_policy,
+                        entry_count,
+                        staged_bytes,
+                        uploaded_bytes,
+                        uploaded_objects,
+                        capture_skips,
+                        generation_closure_objects,
+                        generation_closure_entries,
+                        reused_objects,
+                        created_at,
+                        published,
+                        new_objects,
+                        new_bytes,
+                        entry_new,
+                    })
+                },
+            )
+            .transpose()?)
     }
 
     /// The newest published predecessor of `device_seq`, if one exists.
@@ -2206,9 +2268,7 @@ impl EngramStore {
                      WHERE published = 1 AND device_seq < ?1",
                     params![device_seq as i64],
                     |row| row.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
+                )?
                 .map(|value| value as u64))
         })?;
         match seq {
@@ -2287,26 +2347,28 @@ impl EngramStore {
     /// The latest generation row: (device_seq, commit_hash, published).
     pub fn latest_generation(&self) -> Result<Option<(u64, [u8; 32], bool)>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT device_seq, commit_hash, published FROM generations
+            conn.query_row(
+                "SELECT device_seq, commit_hash, published FROM generations
                      ORDER BY device_seq DESC LIMIT 1",
-                    [],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, Vec<u8>>(1)?,
-                            r.get::<_, i64>(2)? != 0,
-                        ))
-                    },
-                )
-                .ok())
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .optional()
         })?;
-        Ok(row.map(|(seq, hash, published)| {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&hash);
-            (seq, h, published)
-        }))
+        row.map(|(seq, hash, published)| {
+            Ok((
+                seq,
+                fixed_bytes::<32>(hash, "commit hash must be 32 bytes")?,
+                published,
+            ))
+        })
+        .transpose()
     }
 
     /// pub_ids of PUBLISHED generations strictly older than the given
@@ -2326,26 +2388,30 @@ impl EngramStore {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(ids)
         })?;
-        Ok(rows.into_iter().filter_map(|v| v.try_into().ok()).collect())
+        rows.into_iter()
+            .map(|v| fixed_bytes::<16>(v, "publication id must be 16 bytes").map_err(Into::into))
+            .collect()
     }
 
     /// This device's §12.4 journal-chain cursor: (next_seq,
     /// prev_record_object_id). Zeros before the first record.
     pub fn journal_cursor(&self) -> Result<(u64, [u8; 16]), EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT next_seq, prev_object_id FROM journal_chain WHERE id = 1",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .ok())
+            conn.query_row(
+                "SELECT next_seq, prev_object_id FROM journal_chain WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
         })?;
         Ok(row
-            .and_then(|(seq, prev)| {
-                let prev: [u8; 16] = prev.try_into().ok()?;
-                Some((seq, prev))
+            .map(|(seq, prev)| {
+                Ok::<_, rusqlite::Error>((
+                    seq,
+                    fixed_bytes::<16>(prev, "journal cursor must be 16 bytes")?,
+                ))
             })
+            .transpose()?
             .unwrap_or((0, [0; 16])))
     }
 
@@ -2369,7 +2435,7 @@ impl EngramStore {
                     "UPDATE generations
                      SET published = 1, uploaded_bytes = ?2, uploaded_objects = ?3,
                          published_at = unixepoch()
-                     WHERE device_seq = ?1",
+                     WHERE device_seq = ?1 AND published = 0",
                     params![
                         device_seq as i64,
                         uploaded_bytes as i64,
@@ -2387,6 +2453,8 @@ impl EngramStore {
                        prev_object_id = excluded.prev_object_id",
                     params![next_journal_seq as i64, previous_journal_object_id],
                 )?;
+                clear_publication_rows(conn, device_seq)?;
+                conn.execute("DELETE FROM publication_replan_exclusions", [])?;
                 // Publication completes the cloud half of an already-staged
                 // capture. Clear its failure circuit in this same transaction so
                 // a recovered backlog cannot remain published yet capture-gated.
@@ -2406,86 +2474,6 @@ impl EngramStore {
                     [],
                 )?;
                 Ok(())
-            })
-            .map_err(Into::into)
-    }
-
-    /// Reconcile an exact cloud-head match against one staged generation.
-    ///
-    /// The matched row becomes published while every later unpublished row and
-    /// its store-level dependents are retired in the same fenced transaction.
-    /// Later plans cannot be retargeted: their immutable reservation digest
-    /// includes the stale expected head. The caller removes their staging
-    /// directories after this transaction commits; a crash before commit changes
-    /// nothing, while startup's unindexed-staging reclaim finishes a crash after
-    /// commit.
-    pub fn reconcile_observed_staged_head(
-        &self,
-        device_seq: u64,
-        commit_hash: [u8; 32],
-    ) -> Result<Vec<(u64, [u8; 16])>, EngramStoreError> {
-        self.inner
-            .with_conn_fenced(|conn| {
-                let retired = {
-                    let mut stmt = conn.prepare(
-                        "SELECT device_seq, pub_id, commit_hash FROM generations
-                         WHERE published = 0 AND device_seq > ?1
-                         ORDER BY device_seq ASC",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![device_seq as i64], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)? as u64,
-                                fixed_bytes::<16>(
-                                    row.get::<_, Vec<u8>>(1)?,
-                                    "generation pub_id must be 16 bytes",
-                                )?,
-                                fixed_bytes::<32>(
-                                    row.get::<_, Vec<u8>>(2)?,
-                                    "generation commit_hash must be 32 bytes",
-                                )?,
-                            ))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    rows
-                };
-
-                let changed = conn.execute(
-                    "UPDATE generations SET published = 1, published_at = unixepoch()
-                     WHERE device_seq = ?1 AND commit_hash = ?2 AND published = 0",
-                    params![device_seq as i64, commit_hash],
-                )?;
-                if changed != 1 {
-                    return Err(rusqlite::Error::QueryReturnedNoRows);
-                }
-
-                for (retired_seq, pub_id, retired_commit_hash) in &retired {
-                    conn.execute(
-                        "INSERT INTO generation_retirement_tombstones
-                         (device_seq, pub_id, commit_hash, retired_at, cause)
-                         VALUES (?1, ?2, ?3, unixepoch(), 'head_adoption_reconciliation')",
-                        params![*retired_seq as i64, pub_id, retired_commit_hash],
-                    )?;
-                    conn.execute(
-                        "DELETE FROM staging_journal WHERE pub_id = ?1",
-                        params![pub_id],
-                    )?;
-                    conn.execute(
-                        "DELETE FROM restore_unit_runs WHERE generation = ?1",
-                        params![*retired_seq as i64],
-                    )?;
-                    let changed = conn.execute(
-                        "DELETE FROM generations WHERE device_seq = ?1 AND published = 0",
-                        params![*retired_seq as i64],
-                    )?;
-                    if changed != 1 {
-                        return Err(rusqlite::Error::QueryReturnedNoRows);
-                    }
-                }
-                Ok(retired
-                    .into_iter()
-                    .map(|(device_seq, pub_id, _)| (device_seq, pub_id))
-                    .collect())
             })
             .map_err(Into::into)
     }
@@ -2625,9 +2613,7 @@ impl EngramStore {
             Ok(conn
                 .query_row("SELECT MAX(created_at) FROM generations", [], |r| {
                     r.get::<_, Option<i64>>(0)
-                })
-                .ok()
-                .flatten()
+                })?
                 .unwrap_or(0) as u64)
         })?;
         Ok(v)
@@ -2802,24 +2788,17 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Record the phase a RUNNING capture has entered.
-    ///
-    /// Same row and same funnel as the outcome write, so "what is happening
-    /// now" and "how did the last attempt end" cannot drift apart. Deliberately
-    /// does not touch the streak: a phase transition is not an attempt, and
-    /// counting it as one would reset a real failure streak mid-run.
-    ///
-    /// It leaves `caller` alone for the same reason. While a run is in flight the
-    /// outcome fields describe the PREVIOUS attempt, and the caller is one of
-    /// them; the running attempt's caller lands with its outcome. When this write
-    /// is what creates the row, the column takes its 'unknown' default, which is
-    /// accurate: no attempt has finished on this store yet.
+    /// Record the phase of a running capture in the same row as its last outcome.
+    /// Do not change the consecutive-failure count or caller during a phase
+    /// update: those fields still describe the previous completed attempt.
+    /// The running capture's caller is recorded with its outcome. When no row
+    /// exists, create one with outcome `running`, not a successful completion.
     pub fn record_capture_phase(&self, phase: &str) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO capture_attempt_latch
                      (id, outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at)
-                 VALUES (1, NULL, NULL, unixepoch(), 0, ?1, unixepoch())
+                 VALUES (1, 'running', NULL, unixepoch(), 0, ?1, unixepoch())
                  ON CONFLICT(id) DO UPDATE SET
                      phase = excluded.phase,
                      phase_at = excluded.phase_at",
@@ -3140,6 +3119,7 @@ impl EngramStore {
                     params![commit_hash, object_id, key_epoch as i64, encoding_id as i64],
                 )?;
                 for (device_seq, pub_id, later_commit_hash) in &later {
+                    clear_publication_rows(conn, *device_seq)?;
                     conn.execute(
                         "INSERT INTO generation_retirement_tombstones
                          (device_seq, pub_id, commit_hash, retired_at, cause)
@@ -3151,7 +3131,7 @@ impl EngramStore {
                         params![pub_id],
                     )?;
                     conn.execute(
-                        "DELETE FROM restore_unit_runs WHERE generation = ?1",
+                        "DELETE FROM restore_unit_runs WHERE generation = ?1 AND state = 'completed'",
                         params![*device_seq as i64],
                     )?;
                     let changed = conn.execute(
@@ -3166,6 +3146,51 @@ impl EngramStore {
                     .into_iter()
                     .map(|(device_seq, pub_id, _)| (device_seq, pub_id))
                     .collect())
+            })
+            .map_err(Into::into)
+    }
+
+    /// Return the newest three decoded published generations for status, along
+    /// with the total sample count and whether all published capture timestamps
+    /// increase. Saturation classification needs only the newest two intervals,
+    /// but an invalid older interval must still make the reported trend unknown.
+    pub fn published_history(&self) -> Result<PublishedHistory, EngramStoreError> {
+        let (seqs, sample_count, intervals_valid) = self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT device_seq FROM generations WHERE published = 1 ORDER BY device_seq DESC LIMIT 3")?;
+            let seqs = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+            let count = conn.query_row("SELECT COUNT(*) FROM generations WHERE published = 1", [], |r| r.get::<_, i64>(0))?;
+            let invalid = conn.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT created_at, LAG(created_at) OVER (ORDER BY device_seq) AS previous FROM generations WHERE published = 1) WHERE created_at <= previous)", [], |r| r.get::<_, bool>(0))?;
+            Ok((seqs, count as usize, !invalid))
+        })?;
+        let recent = seqs
+            .into_iter()
+            .rev()
+            .map(|seq| {
+                self.generation(Some(seq as u64))?.ok_or_else(|| {
+                    EngramStoreError::InvalidData("published history row disappeared".into())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PublishedHistory {
+            recent,
+            sample_count,
+            intervals_valid,
+        })
+    }
+
+    /// Return publication IDs whose staging directories are still reachable
+    /// from the ledger. Boot cleanup uses this membership evidence without
+    /// decoding optional accounting fields or serialized generation metadata.
+    pub fn generation_pub_ids(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT pub_id FROM generations")?;
+                let ids = stmt
+                    .query_map([], |r| {
+                        fixed_bytes::<16>(r.get(0)?, "generation publication id must be 16 bytes")
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ids)
             })
             .map_err(Into::into)
     }
@@ -3239,13 +3264,11 @@ impl EngramStore {
                     new_bytes,
                     entry_new,
                 )| {
-                    let mut p = [0u8; 16];
-                    p.copy_from_slice(&pub_id);
-                    let mut h = [0u8; 32];
-                    h.copy_from_slice(&hash);
-                    let mut m = [0u8; 16];
-                    m.copy_from_slice(&manifest_id);
-                    GenerationRow {
+                    let p = fixed_bytes::<16>(pub_id, "generation pub_id must be 16 bytes")?;
+                    let h = fixed_bytes::<32>(hash, "generation hash must be 32 bytes")?;
+                    let m =
+                        fixed_bytes::<16>(manifest_id, "generation manifest id must be 16 bytes")?;
+                    Ok::<_, rusqlite::Error>(GenerationRow {
                         device_seq: seq,
                         pub_id: p,
                         commit_hash: h,
@@ -3265,10 +3288,10 @@ impl EngramStore {
                         new_objects,
                         new_bytes,
                         entry_new,
-                    }
+                    })
                 },
             )
-            .collect())
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Every staged-unpublished generation in ascending device_seq order.
@@ -3340,13 +3363,10 @@ impl EngramStore {
                     new_bytes,
                     entry_new,
                 )| {
-                    let mut p = [0u8; 16];
-                    p.copy_from_slice(&pub_id);
-                    let mut h = [0u8; 32];
-                    h.copy_from_slice(&hash);
-                    let mut m = [0u8; 16];
-                    m.copy_from_slice(&moid);
-                    GenerationRow {
+                    let p = fixed_bytes::<16>(pub_id, "generation pub_id must be 16 bytes")?;
+                    let h = fixed_bytes::<32>(hash, "generation hash must be 32 bytes")?;
+                    let m = fixed_bytes::<16>(moid, "generation manifest id must be 16 bytes")?;
+                    Ok::<_, rusqlite::Error>(GenerationRow {
                         device_seq: seq,
                         pub_id: p,
                         commit_hash: h,
@@ -3366,20 +3386,20 @@ impl EngramStore {
                         new_objects,
                         new_bytes,
                         entry_new,
-                    }
+                    })
                 },
             )
-            .collect())
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Retire a staged-unpublished generation: DELETE the generations row
     /// plus every store-level dependent keyed to it. Dependents cleaned:
     ///
     /// - `staging_journal` rows keyed by `pub_id` (the sealed resume journal);
-    /// - `restore_unit_runs` rows whose `generation` column names this
-    ///   device_seq (a restore run targeting an unpublished generation can
-    ///   never have made progress — unpublished generations are never
-    ///   restorable — but the rows are removed so no orphan survives).
+    /// - publication attempts, reservations, and claim batches, including a
+    ///   rotated attempt's publication identity;
+    /// - terminal restore-unit runs. Live runs retain their command identity
+    ///   and outcomes so retries cannot start a second owner operation.
     ///
     /// The on-disk staging dir is removed by the caller (it holds ~1.1 GB
     /// of sealed chunks per generation). `generation_seq_watermark` remains
@@ -3393,7 +3413,7 @@ impl EngramStore {
         self.inner.with_conn_fenced(|conn| {
             let generation = conn
                 .query_row(
-                    "SELECT pub_id, commit_hash FROM generations WHERE device_seq = ?1",
+                    "SELECT pub_id, commit_hash, published FROM generations WHERE device_seq = ?1",
                     params![device_seq as i64],
                     |row| {
                         Ok((
@@ -3405,13 +3425,18 @@ impl EngramStore {
                                 row.get::<_, Vec<u8>>(1)?,
                                 "generation commit_hash must be 32 bytes",
                             )?,
+                            row.get::<_, bool>(2)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((pub_id, commit_hash)) = generation else {
+            let Some((pub_id, commit_hash, published)) = generation else {
                 return Ok(());
             };
+            if published {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            clear_publication_rows(conn, device_seq)?;
             // The tombstone and DELETE share this fenced transaction. Any error
             // after the insert rolls both back rather than leaving an identity
             // gap that a cloud readback could misclassify as foreign.
@@ -3426,7 +3451,7 @@ impl EngramStore {
                 params![pub_id],
             )?;
             conn.execute(
-                "DELETE FROM restore_unit_runs WHERE generation = ?1",
+                "DELETE FROM restore_unit_runs WHERE generation = ?1 AND state = 'completed'",
                 params![device_seq as i64],
             )?;
             let changed = conn.execute(
@@ -3568,19 +3593,15 @@ impl EngramStore {
 
     pub fn get_dedup_map(&self) -> Result<Option<SealedBlob>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT object_id, map_blob FROM dedup_map WHERE id = 1",
-                    [],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .ok())
+            conn.query_row(
+                "SELECT object_id, map_blob FROM dedup_map WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
         })?;
-        Ok(row.map(|(oid, blob)| {
-            let mut object_id = [0u8; 16];
-            object_id.copy_from_slice(&oid);
-            (object_id, blob)
-        }))
+        row.map(|(oid, blob)| Ok((fixed_bytes::<16>(oid, "object id must be 16 bytes")?, blob)))
+            .transpose()
     }
 
     /// DELETE the single dedup_map row. The map is a CACHE (§5.3: rebuildable
@@ -3898,23 +3919,15 @@ impl EngramStore {
     }
 
     pub fn lease_states(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
-        let refs = self.inner.with_conn(|conn| {
-            let mut statement =
-                conn.prepare("SELECT session_ref FROM lease_state ORDER BY session_ref")?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })?;
-        refs.into_iter()
-            .map(|value| {
-                let session_ref: [u8; 16] = value.try_into().map_err(|_| {
-                    EngramStoreError::InvalidData("invalid session reference".into())
-                })?;
-                self.get_lease_state(session_ref)?
-                    .ok_or_else(|| EngramStoreError::InvalidData("lease row disappeared".into()))
+        self.inner
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(&format!("{LEASE_SELECT} ORDER BY session_ref"))?;
+                let rows = stmt
+                    .query_map([], decode_lease_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             })
-            .collect()
+            .map_err(Into::into)
     }
 
     pub fn put_root_set(&self, roots_blob: &[u8]) -> Result<(), EngramStoreError> {
@@ -3932,11 +3945,10 @@ impl EngramStore {
     pub fn root_set(&self) -> Result<Option<Vec<u8>>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
-                Ok(conn
-                    .query_row("SELECT roots_blob FROM root_store WHERE id=1", [], |r| {
-                        r.get(0)
-                    })
-                    .ok())
+                conn.query_row("SELECT roots_blob FROM root_store WHERE id=1", [], |r| {
+                    r.get(0)
+                })
+                .optional()
             })
             .map_err(Into::into)
     }
@@ -3969,7 +3981,7 @@ impl EngramStore {
                         params![session_ref],
                         |r| r.get::<_, i64>(0),
                     )
-                    .ok()
+                    .optional()?
                     .map(|value| value as u64))
             })
             .map_err(Into::into)
@@ -4040,7 +4052,7 @@ impl EngramStore {
 
     pub fn put_session_root(&self, row: &SessionRootRow) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
-            let current = conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![row.session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))).ok();
+            let current = conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![row.session_ref], |r| Ok((fixed_bytes::<32>(r.get::<_, Vec<u8>>(0)?, "session root hash must be 32 bytes")?, r.get::<_, i64>(1)?))).optional()?;
             if let Some((hash, seq)) = current {
                 if row.token_seq < seq as u64 || (row.token_seq == seq as u64 && hash != row.last_verified_token_hash) {
                     return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session root regression"))));
@@ -4056,7 +4068,7 @@ impl EngramStore {
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<SessionRootRow>, EngramStoreError> {
-        self.inner.with_conn(|conn| Ok(conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))).ok().map(|(hash, seq)| SessionRootRow { session_ref, last_verified_token_hash: hash.try_into().unwrap_or([0; 32]), token_seq: seq as u64 }))).map_err(Into::into)
+        self.inner.with_conn(|conn| conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![session_ref], |r| Ok(SessionRootRow { session_ref, last_verified_token_hash: fixed_bytes::<32>(r.get::<_, Vec<u8>>(0)?, "session root hash must be 32 bytes")?, token_seq: r.get::<_, i64>(1)? as u64 })).optional()).map_err(Into::into)
     }
 
     pub fn fork_nonce(
@@ -4104,7 +4116,7 @@ impl EngramStore {
                         params![session_ref],
                         |row| row.get::<_, i64>(0),
                     )
-                    .ok()
+                    .optional()?
                     .map(|value| value as u64))
             })
             .map_err(Into::into)
@@ -4239,7 +4251,7 @@ impl EngramStore {
                         params![session_ref],
                         |row| row.get::<_, i64>(0),
                     )
-                    .ok()
+                    .optional()?
                     .map(|value| value as u64))
             })
             .map_err(Into::into)
@@ -5593,54 +5605,12 @@ impl EngramStore {
     ) -> Result<Option<LeaseRow>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT state, classification_blob, classification_term,
-                            classification_token_hash, classification_cloud_durable,
-                            last_token_hash, acquire_id, ack_through_seq, pub_ok,
-                            renewal_deadline_unix_ms
-                     FROM lease_state WHERE session_ref = ?1",
-                        params![session_ref],
-                        |r| {
-                            let state_s: String = r.get(0)?;
-                            let hash: Option<Vec<u8>> = r.get(5)?;
-                            let acq: Option<Vec<u8>> = r.get(6)?;
-                            let classification_hash: Option<Vec<u8>> = r.get(3)?;
-                            let pub_ok: String = r.get(8)?;
-                            Ok(LeaseRow {
-                                session_ref,
-                                state: LeaseState::parse(&state_s)
-                                    .expect("CHECK constraint guarantees a known state"),
-                                classification_blob: r.get(1)?,
-                                classification_term: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-                                classification_token_hash: classification_hash.map(|h| {
-                                    let mut a = [0u8; 32];
-                                    a.copy_from_slice(&h);
-                                    a
-                                }),
-                                classification_cloud_durable: r
-                                    .get::<_, Option<i64>>(4)?
-                                    .map(|v| v != 0),
-                                pub_ok: LeasePubOk::parse(&pub_ok)
-                                    .ok_or(rusqlite::Error::InvalidQuery)?,
-                                last_token_hash: hash.map(|h| {
-                                    let mut a = [0u8; 32];
-                                    a.copy_from_slice(&h);
-                                    a
-                                }),
-                                acquire_id: acq.map(|h| {
-                                    let mut a = [0u8; 16];
-                                    a.copy_from_slice(&h);
-                                    a
-                                }),
-                                ack_through_seq: r.get::<_, i64>(7)? as u64,
-                                renewal_deadline_unix_ms: r
-                                    .get::<_, Option<i64>>(9)?
-                                    .map(|value| value as u64),
-                            })
-                        },
-                    )
-                    .ok())
+                conn.query_row(
+                    &format!("{LEASE_SELECT} WHERE session_ref = ?1"),
+                    params![session_ref],
+                    decode_lease_row,
+                )
+                .optional()
             })
             .map_err(Into::into)
     }
@@ -6174,7 +6144,10 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert_eq!(store.schema_head().unwrap(), 41);
+        assert_eq!(
+            store.schema_head().unwrap(),
+            EngramStore::binary_schema_head()
+        );
         let row = store.generation(Some(measured)).unwrap().unwrap();
         assert_eq!(row.generation_closure_objects, Some(10));
         assert_eq!(
@@ -6222,7 +6195,10 @@ mod tests {
         }
 
         let store = EngramStore::open(&descriptor).unwrap();
-        assert_eq!(store.schema_head().unwrap(), 41);
+        assert_eq!(
+            store.schema_head().unwrap(),
+            EngramStore::binary_schema_head()
+        );
         let row = store.generation(Some(1)).unwrap().unwrap();
         assert_eq!(row.new_objects, None);
         assert_eq!(row.new_bytes, None);
@@ -6554,8 +6530,8 @@ mod tests {
         );
         assert_eq!(
             reservation.parent_commit_hash(),
-            Some([2; 32]),
-            "the parent remains the newest surviving generation"
+            None,
+            "a surviving unpublished row cannot be a signed cloud parent"
         );
         let seq = s
             .record_generation(
@@ -7326,7 +7302,10 @@ mod tests {
         let (_dir, store) = store();
         // Scheduled-verify migrations must preserve v2 publication-resume rows
         // while advancing the schema.
-        assert_eq!(store.schema_head().unwrap(), 41);
+        assert_eq!(
+            store.schema_head().unwrap(),
+            EngramStore::binary_schema_head()
+        );
         let dropped = store
             .inner
             .with_conn(|conn| {
@@ -7553,6 +7532,293 @@ mod tests {
             std::collections::BTreeSet::from([0]),
             "deleting one publication's batches must leave another's markers"
         );
+    }
+
+    fn audit_generation(s: &EngramStore, id: u8) -> u64 {
+        s.record_generation(
+            s.reserve_generation().unwrap(),
+            [id; 16],
+            [id; 32],
+            [id; 16],
+            0,
+            ChunkPolicy::ContentDefined,
+            1,
+            1,
+        )
+        .unwrap()
+    }
+
+    fn audit_publication(s: &EngramStore, seq: u64, id: u8) {
+        s.put_publication_attempt(&PublicationAttemptRow {
+            generation_seq: seq,
+            pub_id: [id; 16],
+            attempt: 1,
+        })
+        .unwrap();
+        s.put_publication_reservation(&PublicationReservationRow {
+            pub_id: [id; 16],
+            bytes: 1,
+            expires_at: 100,
+        })
+        .unwrap();
+        s.put_publication_claim_batch(&claim_batch([id; 16], 0))
+            .unwrap();
+    }
+
+    #[test]
+    fn retirement_cleans_rotated_publication_and_preserves_live_restore() {
+        let (_dir, s) = store();
+        let seq = audit_generation(&s, 1);
+        audit_publication(&s, seq, 2);
+        s.create_restore_unit_run(&RestoreUnitRow {
+            run_id: [3; 16],
+            kind: "session".into(),
+            unit_id: "unit".into(),
+            generation: seq,
+            command_id: [4; 16],
+            participant_plan_digest: Some([5; 32]),
+            state: "persisted".into(),
+            owner_outcomes_json: b"[]".to_vec(),
+            created_at: 1,
+        })
+        .unwrap();
+        s.delete_generation(seq, "test").unwrap();
+        assert!(s.publication_attempt(seq).unwrap().is_none());
+        assert!(s.publication_reservation([2; 16]).unwrap().is_none());
+        assert!(s.publication_claim_batches([2; 16]).unwrap().is_empty());
+        assert_eq!(
+            s.restore_unit_run([3; 16]).unwrap().unwrap().command_id,
+            [4; 16]
+        );
+    }
+
+    #[test]
+    fn publication_completion_cleans_bookkeeping_and_replay_cannot_rewind() {
+        let (_dir, s) = store();
+        let seq = audit_generation(&s, 1);
+        audit_publication(&s, seq, 2);
+        s.put_publication_replan_exclusions(&[[3; 16]]).unwrap();
+        s.complete_publication(seq, 7, 8, 9, [9; 16]).unwrap();
+        assert!(s.publication_attempt(seq).unwrap().is_none());
+        assert!(s.publication_reservation([2; 16]).unwrap().is_none());
+        assert!(s.publication_claim_batches([2; 16]).unwrap().is_empty());
+        assert!(s.publication_replan_exclusions().unwrap().is_empty());
+        assert!(s.complete_publication(seq, 0, 0, 0, [0; 16]).is_err());
+        assert_eq!(s.journal_cursor().unwrap(), (9, [9; 16]));
+        assert!(s.delete_generation(seq, "test").is_err());
+    }
+
+    #[test]
+    fn capture_phase_records_running_not_success() {
+        let (_dir, s) = store();
+        assert!(s.capture_attempt().unwrap().is_none());
+        s.record_capture_phase("staging").unwrap();
+        assert_eq!(
+            s.capture_attempt()
+                .unwrap()
+                .unwrap()
+                .outcome_code
+                .as_deref(),
+            Some("running")
+        );
+    }
+
+    #[test]
+    fn audit_read_errors_are_not_absence() {
+        let (_dir, s) = store();
+        s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("DROP TABLE staging_journal; DROP TABLE dedup_map; DROP TABLE generations; DROP TABLE journal_chain; DROP TABLE root_store; DROP TABLE session_watermarks; DROP TABLE writer_claim_watermarks; DROP TABLE session_roots; DROP TABLE lease_state; DROP TABLE writer_upload_watermarks;")?;
+            Ok(())
+        }).unwrap();
+        assert!(s.get_staging_journal([0; 16]).is_err());
+        assert!(s.get_dedup_map().is_err());
+        assert!(s.published_generation_before(2).is_err());
+        assert!(s.latest_generation().is_err());
+        assert!(s.latest_capture_unix().is_err());
+        assert!(s.journal_cursor().is_err());
+        assert!(s.root_set().is_err());
+        assert!(s.durable_watermark([0; 16]).is_err());
+        assert!(s.writer_claim_seq([0; 16]).is_err());
+        assert!(s.writer_uploaded_through([0; 16]).is_err());
+        assert!(s.session_root([0; 16]).is_err());
+        assert!(s
+            .put_session_root(&SessionRootRow {
+                session_ref: [0; 16],
+                last_verified_token_hash: [0; 32],
+                token_seq: 1
+            })
+            .is_err());
+        assert!(s.get_lease_state([0; 16]).is_err());
+    }
+
+    #[test]
+    fn generation_reservation_never_parents_an_unpublished_row() {
+        let (_dir, s) = store();
+        let first = audit_generation(&s, 1);
+        let second = s.reserve_generation().unwrap();
+        assert_eq!(second.parent_commit_hash(), None);
+        let second_seq = second.device_seq();
+        s.record_generation(
+            second,
+            [2; 16],
+            [2; 32],
+            [2; 16],
+            0,
+            ChunkPolicy::ContentDefined,
+            1,
+            1,
+        )
+        .unwrap();
+        s.delete_generation(first, "outage").unwrap();
+        s.complete_publication(second_seq, 0, 0, 1, [1; 16])
+            .unwrap();
+        assert_eq!(
+            s.reserve_generation().unwrap().parent_commit_hash(),
+            Some([2; 32])
+        );
+    }
+
+    #[test]
+    fn upgrade_preserves_pending_control_witness_at_schema_35() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        let old = open_sqlite(&descriptor).unwrap();
+        old.migrate(NS, migrations_before(36)).unwrap();
+        old.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO pending_control_appends VALUES(1, ?1, 1)",
+                params![vec![7u8; 100]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+        assert!(matches!(
+            EngramStore::open(&descriptor),
+            Err(EngramStoreError::PendingLegacyControlAppends)
+        ));
+        let old = open_sqlite(&descriptor).unwrap();
+        old.with_conn(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT control_record FROM pending_control_appends",
+                    [],
+                    |r| r.get::<_, Vec<u8>>(0)
+                )?,
+                vec![7; 100]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn retirement_crash_child() {
+        let Ok(dir) = std::env::var("ENGRAM_RETIREMENT_CRASH_DIR") else {
+            return;
+        };
+        let s = EngramStore::open(&descriptor_at(std::path::Path::new(&dir))).unwrap();
+        let seq = audit_generation(&s, 1);
+        audit_publication(&s, seq, 2);
+        s.delete_generation(seq, "crash_test").unwrap();
+        panic!("crash hook was not reached");
+    }
+
+    #[test]
+    fn retirement_crash_after_reservation_delete_preserves_retry_identity() {
+        let dir = store_dir();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::retirement_crash_child"])
+            .env("ENGRAM_RETIREMENT_CRASH_DIR", &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(s.generation(Some(1)).unwrap().is_some());
+        assert_eq!(s.publication_attempt(1).unwrap().unwrap().pub_id, [2; 16]);
+        assert!(s.publication_reservation([2; 16]).unwrap().is_some());
+        assert_eq!(s.publication_claim_batches([2; 16]).unwrap().len(), 1);
+        assert!(s
+            .generation_retirement_tombstone([1; 32])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn corrupt_read_rows_return_errors_without_panicking() {
+        let (_dir, s) = store();
+        let seq = audit_generation(&s, 1);
+        s.put_staging_journal([1; 16], [1; 16], b"journal").unwrap();
+        s.put_dedup_map([1; 16], b"map").unwrap();
+        s.put_session_root(&SessionRootRow {
+            session_ref: [1; 16],
+            last_verified_token_hash: [1; 32],
+            token_seq: 1,
+        })
+        .unwrap();
+        s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE staging_journal SET object_id=x'01'; UPDATE dedup_map SET object_id=x'01'; UPDATE generations SET commit_hash=x'01'; UPDATE session_roots SET last_verified_token_hash=x'01'; INSERT INTO journal_chain VALUES(1, 1, x'01'); INSERT INTO lease_state(session_ref, state, last_token_hash, updated_at) VALUES(zeroblob(16), 'unknown', x'01', 1);")?;
+            Ok(())
+        }).unwrap();
+        assert!(s.get_staging_journal([1; 16]).is_err());
+        assert!(s.get_dedup_map().is_err());
+        assert!(s.latest_generation().is_err());
+        assert!(s.generation(Some(seq)).is_err());
+        assert!(s.list_unpublished_generations().is_err());
+        assert!(s.journal_cursor().is_err());
+        assert!(s.session_root([1; 16]).is_err());
+        assert!(s.get_lease_state([0; 16]).is_err());
+        assert!(s.lease_states().is_err());
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute("UPDATE lease_state SET state='active'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(s.get_lease_state([0; 16]).is_err());
+        assert!(s
+            .put_session_root(&SessionRootRow {
+                session_ref: [1; 16],
+                last_verified_token_hash: [1; 32],
+                token_seq: 2
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn published_history_bounds_decoding_and_preserves_aggregate_facts() {
+        let (_dir, s) = store();
+        for id in 1..=8 {
+            let seq = audit_generation(&s, id);
+            s.complete_publication(seq, 1, 1, seq, [id; 16]).unwrap();
+        }
+        s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("UPDATE generations SET created_at=device_seq * 10; UPDATE generations SET capture_skips_json=x'00' WHERE device_seq=1;")?;
+            Ok(())
+        }).unwrap();
+        assert!(s.list_published_generations().is_err());
+        let history = s.published_history().unwrap();
+        assert_eq!(
+            history
+                .recent
+                .iter()
+                .map(|r| r.device_seq)
+                .collect::<Vec<_>>(),
+            vec![6, 7, 8]
+        );
+        assert_eq!(history.sample_count, 8);
+        assert!(history.intervals_valid);
+        assert_eq!(s.generation_pub_ids().unwrap().len(), 8);
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE generations SET created_at=20 WHERE device_seq=1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!s.published_history().unwrap().intervals_valid);
     }
 
     #[test]
