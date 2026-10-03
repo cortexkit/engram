@@ -100,6 +100,7 @@ fn backup_then_restore_round_trips_byte_identical() {
     let stage_dir = tempdir("stage");
     let staging = Staging {
         bmk: &bmk,
+        chunker_bmk_epoch0: &bmk,
         account_id: [0xA1; 16],
         keyset_id: [0xB2; 16],
         key_epoch: 0,
@@ -158,7 +159,8 @@ fn backup_then_restore_round_trips_byte_identical() {
         0,
         1_752_300_000_000_000,
         genesis_head,
-    );
+    )
+    .unwrap();
     assert!(commit.verify(&key.verifying_key()));
     assert!(commit.body_matches(&split.entries));
     assert_eq!(intent.object_count, wire_lens.len() as u64);

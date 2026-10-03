@@ -3248,6 +3248,7 @@ impl EngramState {
                 Some(bmk) => {
                     let staging = engram_core::staging::Staging {
                         bmk: &bmk,
+                        chunker_bmk_epoch0: &bmk,
                         account_id: ks.account_id,
                         keyset_id: ks.keyset_id,
                         key_epoch: row.key_epoch,
@@ -10304,6 +10305,10 @@ impl EngramState {
             .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
         let staging = engram_core::staging::Staging {
             bmk: &write_bmk,
+            chunker_bmk_epoch0: &ks.bmk_for_epoch(0).ok_or((
+                "keystore_corrupt".to_string(),
+                "epoch-zero BMK required for stable chunk boundaries".to_string(),
+            ))?,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: write_epoch,
@@ -10507,6 +10512,9 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::NonRegularFilesystemEntry => {
                         engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry
                     }
+                    engram_core::staging::CaptureSkipCause::UnrepresentableItemPath => {
+                        engram_store::GenerationCaptureSkipCause::UnrepresentableItemPath
+                    }
                     engram_core::staging::CaptureSkipCause::UnimplementedMechanism => {
                         engram_store::GenerationCaptureSkipCause::UnimplementedMechanism
                     }
@@ -10623,7 +10631,8 @@ impl EngramState {
             staging.key_epoch,
             ts,
             expected_head,
-        );
+        )
+        .map_err(|error| ("publication_invalid".to_string(), error))?;
         let planned_expected_head = store
             .publication_head_before(device_seq)
             .map_err(store_error)?
@@ -11035,6 +11044,7 @@ impl EngramState {
         }
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,
@@ -11918,6 +11928,7 @@ impl EngramState {
                 Some(bmk) => {
                     let staging = engram_core::staging::Staging {
                         bmk: &bmk,
+                        chunker_bmk_epoch0: &bmk,
                         account_id: ks.account_id,
                         keyset_id: ks.keyset_id,
                         key_epoch: generation.key_epoch,
@@ -20291,6 +20302,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         let journal = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,
@@ -20318,6 +20330,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,
@@ -21722,6 +21735,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let staging = engram_core::staging::Staging {
                 bmk: &bmk,
+                chunker_bmk_epoch0: &bmk,
                 account_id: ks.account_id,
                 keyset_id: ks.keyset_id,
                 key_epoch,
@@ -21798,6 +21812,7 @@ mod tests {
         let path = ceremony_test_dir();
         let staging = engram_core::staging::Staging {
             bmk: &[0x31; 32],
+            chunker_bmk_epoch0: &[0x31; 32],
             account_id: [0x32; 16],
             keyset_id: [0x33; 16],
             key_epoch: 0,
@@ -22223,6 +22238,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(patch.key_epoch).unwrap();
         let journal = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: patch.key_epoch,
@@ -22988,6 +23004,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,
@@ -23036,6 +23053,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,
@@ -23270,6 +23288,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,
@@ -25191,6 +25210,7 @@ mod tests {
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
+            chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch: generation.key_epoch,

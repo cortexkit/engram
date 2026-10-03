@@ -233,7 +233,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let stage_dir = std::fs::read_dir(daemon.temp_dir.join("data/cortexkit/engram/staging"))
         .unwrap().map(|entry| entry.unwrap().path()).find(|path| path.join("journal.bin").exists()).unwrap();
     let staged = engram_core::staging::Staging {
-        dir: stage_dir, bmk: &bmk, account_id,
+        dir: stage_dir, bmk: &bmk, chunker_bmk_epoch0: &bmk, account_id,
         keyset_id: bytes(&capture_keys, "keyset_id"), key_epoch: 0,
     }.resume().unwrap();
     let declaration = &staged.publication.as_ref().unwrap().declaration;
@@ -694,7 +694,7 @@ fn pagedb_second_capture_patches_the_published_head(trial: HeadMapTrial) {
         );
         let journal = engram_core::staging::Staging {
             dir: journals[0].clone(),
-            bmk: &bmk,
+            bmk: &bmk, chunker_bmk_epoch0: &bmk,
             account_id,
             keyset_id: bytes(&keys, "keyset_id"),
             key_epoch: 0,
@@ -860,7 +860,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         assert_eq!(gen2_journals.len(), 1, "only gen 2 should have staging");
         let gen2_journal = engram_core::staging::Staging {
             dir: gen2_journals[0].clone(),
-            bmk: &bmk,
+            bmk: &bmk, chunker_bmk_epoch0: &bmk,
             account_id,
             keyset_id: bytes(&keys, "keyset_id"),
             key_epoch: 0,
@@ -907,7 +907,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         assert_eq!(gen3_journals.len(), 1);
         let gen3_journal = engram_core::staging::Staging {
             dir: gen3_journals[0].clone(),
-            bmk: &bmk,
+            bmk: &bmk, chunker_bmk_epoch0: &bmk,
             account_id,
             keyset_id: bytes(&keys, "keyset_id"),
             key_epoch: 0,

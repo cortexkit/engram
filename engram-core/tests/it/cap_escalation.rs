@@ -57,6 +57,7 @@ fn mint() -> [u8; 16] {
 fn staging(dir: &Path) -> Staging<'static> {
     Staging {
         bmk: &BMK,
+        chunker_bmk_epoch0: &BMK,
         account_id: [0; 16],
         keyset_id: [0; 16],
         key_epoch: 1,

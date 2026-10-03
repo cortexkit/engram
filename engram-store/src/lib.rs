@@ -1154,6 +1154,7 @@ pub enum GenerationCaptureSkipCause {
     ExcludedRootSymlink,
     ExcludedPathAbsent,
     NonRegularFilesystemEntry,
+    UnrepresentableItemPath,
     UnimplementedMechanism,
 }
 
@@ -1163,6 +1164,7 @@ impl GenerationCaptureSkipCause {
             Self::ExcludedRootSymlink => "excluded_root_symlink",
             Self::ExcludedPathAbsent => "excluded_path_absent",
             Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
+            Self::UnrepresentableItemPath => "unrepresentable_item_path",
             Self::UnimplementedMechanism => "unimplemented_mechanism",
         }
     }

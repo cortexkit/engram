@@ -45,109 +45,112 @@ pub fn journal_to_entries(
     dedup: &DedupMap,
     key_epoch: u32,
     capture_stamp: u64,
-) -> DedupSplit {
+) -> Result<DedupSplit, String> {
     let mut upload_ids = Vec::new();
     let mut pin_ids = Vec::new();
     let mut entries: Vec<Entry> = journal
         .entries
         .iter()
-        .map(|(entry_id, items)| Entry {
-            entry_id: entry_id.clone(),
-            adapter_version: 1,
-            // Class 2 identifies filetree/database entries. Log and store
-            // mechanisms will use their own classes when implemented.
-            class: 2,
-            capture_stamp,
-            cursor_authority: 0,
-            items: items
-                .iter()
-                .map(|staged| {
-                    let data = staged
-                        .chunks
-                        .iter()
-                        .map(|reference| {
-                            // Three routes, keyed on the reference itself and
-                            // mirroring `publication_closure`, so the manifest
-                            // and the closure always name the same ids:
-                            //
-                            // 1. A slice (a page-db run or a filetree pack
-                            //    member) is published as a `Slice` of exactly
-                            //    the object staged. Substituting by digest would
-                            //    be wrong: the digest is the whole slab's.
-                            // 2. A page-db item's whole reference is its page
-                            //    map tip, published as staged.
-                            // 3. Any other whole reference is substituted with
-                            //    the dedup map's remote object only when it is a
-                            //    Chunk, the one type `publication_closure`
-                            //    substitutes.
-                            //
-                            // Routing on `is_db` alone would publish a pack
-                            // member as `Whole{pack}`: the ids still match the
-                            // closure, but restore opens the pack as a Chunk
-                            // and fails authenticated decryption.
-                            let object = ObjRef {
-                                object_id: reference.object_id,
-                                digest: reference.digest,
-                                encoding_id: reference.encoding_id,
-                                key_epoch: reference.key_epoch,
-                                raw_len: reference.raw_len,
-                                wire_len: reference
-                                    .wire_len
-                                    .expect("v2 staged reference has a sealed wire length"),
-                                wire_b3: reference
-                                    .wire_b3
-                                    .expect("v2 staged reference has a sealed wire digest"),
-                            };
-                            // An object this capture sealed carries the
-                            // capture's epoch; a reused one keeps the epoch it
-                            // was sealed under.
-                            let epoch_resolved = ObjRef {
-                                key_epoch: if reference.staged_locally {
-                                    key_epoch
-                                } else {
-                                    reference.key_epoch
-                                },
-                                ..object.clone()
-                            };
-                            if let Some(slice) = reference.slice {
-                                DataRef::Slice {
-                                    slab: epoch_resolved,
-                                    offset: slice.offset,
-                                    len: slice.len,
-                                }
-                            } else if staged.is_db {
-                                DataRef::Whole { obj: object }
-                            } else if reference.object_type == ObjectType::Chunk {
-                                match dedup.to_objref(&reference.digest) {
-                                    Some(remote) => DataRef::Whole { obj: remote },
-                                    None => DataRef::Whole {
-                                        obj: epoch_resolved,
+        .map(|(entry_id, items)| {
+            Ok(Entry {
+                entry_id: entry_id.clone(),
+                adapter_version: 1,
+                // Class 2 identifies filetree/database entries. Log and store
+                // mechanisms will use their own classes when implemented.
+                class: 2,
+                capture_stamp,
+                cursor_authority: 0,
+                items: items
+                    .iter()
+                    .map(|staged| {
+                        let data = staged
+                            .chunks
+                            .iter()
+                            .map(|reference| {
+                                // Three routes, keyed on the reference itself and
+                                // mirroring `publication_closure`, so the manifest
+                                // and the closure always name the same ids:
+                                //
+                                // 1. A slice (a page-db run or a filetree pack
+                                //    member) is published as a `Slice` of exactly
+                                //    the object staged. Substituting by digest would
+                                //    be wrong: the digest is the whole slab's.
+                                // 2. A page-db item's whole reference is its page
+                                //    map tip, published as staged.
+                                // 3. Any other whole reference is substituted with
+                                //    the dedup map's remote object only when it is a
+                                //    Chunk, the one type `publication_closure`
+                                //    substitutes.
+                                //
+                                // Routing on `is_db` alone would publish a pack
+                                // member as `Whole{pack}`: the ids still match the
+                                // closure, but restore opens the pack as a Chunk
+                                // and fails authenticated decryption.
+                                let object = ObjRef {
+                                    object_id: reference.object_id,
+                                    digest: reference.digest,
+                                    encoding_id: reference.encoding_id,
+                                    key_epoch: reference.key_epoch,
+                                    raw_len: reference.raw_len,
+                                    wire_len: reference
+                                        .wire_len
+                                        .ok_or("publication_wire_length_missing")?,
+                                    wire_b3: reference
+                                        .wire_b3
+                                        .ok_or("publication_wire_digest_missing")?,
+                                };
+                                // An object this capture sealed carries the
+                                // capture's epoch; a reused one keeps the epoch it
+                                // was sealed under.
+                                let epoch_resolved = ObjRef {
+                                    key_epoch: if reference.staged_locally {
+                                        key_epoch
+                                    } else {
+                                        reference.key_epoch
                                     },
-                                }
+                                    ..object.clone()
+                                };
+                                let data = if let Some(slice) = reference.slice {
+                                    DataRef::Slice {
+                                        slab: epoch_resolved,
+                                        offset: slice.offset,
+                                        len: slice.len,
+                                    }
+                                } else if staged.is_db {
+                                    DataRef::Whole { obj: object }
+                                } else if reference.object_type == ObjectType::Chunk {
+                                    match dedup.to_objref(&reference.digest) {
+                                        Some(remote) => DataRef::Whole { obj: remote },
+                                        None => DataRef::Whole {
+                                            obj: epoch_resolved,
+                                        },
+                                    }
+                                } else {
+                                    DataRef::Whole {
+                                        obj: epoch_resolved,
+                                    }
+                                };
+                                Ok(data)
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(Item {
+                            path: staged.path.clone(),
+                            kind: if staged.is_db {
+                                ItemKind::Db
                             } else {
-                                DataRef::Whole {
-                                    obj: epoch_resolved,
-                                }
-                            }
+                                ItemKind::File
+                            },
+                            mode: staged.mode,
+                            raw_len: staged.raw_len,
+                            digest: staged.digest,
+                            data,
+                            symlink_target: String::new(),
                         })
-                        .collect();
-                    Item {
-                        path: staged.path.clone(),
-                        kind: if staged.is_db {
-                            ItemKind::Db
-                        } else {
-                            ItemKind::File
-                        },
-                        mode: 0o644,
-                        raw_len: staged.raw_len,
-                        digest: staged.digest,
-                        data,
-                        symlink_target: String::new(),
-                    }
-                })
-                .collect(),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     let closure = publication_closure(journal, dedup);
     for reference in closure.values().flatten() {
         if reference.staged_locally {
@@ -161,12 +164,12 @@ pub fn journal_to_entries(
     upload_ids.dedup();
     pin_ids.sort();
     pin_ids.dedup();
-    DedupSplit {
+    Ok(DedupSplit {
         entries,
         closure,
         upload_ids,
         pin_ids,
-    }
+    })
 }
 
 /// Resolve the full typed per-entry support once for declaration and closure
@@ -340,8 +343,9 @@ pub fn build_publication(
     key_epoch: u32,
     capture_stamp: u64,
     expected_head: CommitRef,
-) -> (SignedCommit, DedupSplit, PublicationIntent) {
-    let split = journal_to_entries(journal, dedup, key_epoch, capture_stamp);
+) -> Result<(SignedCommit, DedupSplit, PublicationIntent), String> {
+    let split = journal_to_entries(journal, dedup, key_epoch, capture_stamp)?;
+    crate::commit::validate_body_limits(&split.entries).map_err(str::to_string)?;
     let commit = SignedCommit::build(header, &split.entries, signing_key);
     validate_reference_inventory(
         &commit,
@@ -349,8 +353,7 @@ pub fn build_publication(
         &split.upload_ids,
         &split.pin_ids,
         &split.closure,
-    )
-    .expect("publication reference inventory diverged from manifest resolver");
+    )?;
     let manifest = CommitRef {
         object_id: manifest_object_id,
         commit_hash: commit.commit_hash(),
@@ -359,7 +362,7 @@ pub fn build_publication(
     };
     let upload_set: Vec<([u8; 16], u64)> = staged_wire_lens
         .iter()
-        .filter(|(id, _)| split.upload_ids.contains(id))
+        .filter(|(id, _)| split.upload_ids.binary_search(id).is_ok())
         .copied()
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_iter()
@@ -374,7 +377,7 @@ pub fn build_publication(
         total_bytes,
         object_count,
     };
-    (commit, split, intent)
+    Ok((commit, split, intent))
 }
 
 /// Require every manifest reference in the typed closure and require the upload
@@ -419,6 +422,7 @@ mod tests {
         entries.insert(
             "configs/tree".to_string(),
             vec![StagedItem {
+                mode: 0o644,
                 closure_only: Vec::new(),
                 path: "a.toml".into(),
                 raw_len: 10,
@@ -488,10 +492,35 @@ mod tests {
     }
 
     #[test]
+    fn audit_legacy_wire_facts_return_error_instead_of_panicking() {
+        for missing_length in [true, false] {
+            let mut journal = journal();
+            let reference = &mut journal.entries.get_mut("configs/tree").unwrap()[0].chunks[0];
+            if missing_length {
+                reference.wire_len = None;
+            } else {
+                reference.wire_b3 = None;
+            }
+            let error = journal_to_entries(&journal, &DedupMap::default(), 0, 0)
+                .err()
+                .unwrap();
+            assert_eq!(
+                error,
+                if missing_length {
+                    "publication_wire_length_missing"
+                } else {
+                    "publication_wire_digest_missing"
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_pack_member_publishes_as_a_slice_with_its_epoch_and_no_substitution() {
         let mut journal = journal();
         let items = journal.entries.get_mut("configs/tree").unwrap();
         items.push(StagedItem {
+            mode: 0o644,
             closure_only: Vec::new(),
             path: "fresh".into(),
             raw_len: 10,
@@ -500,6 +529,7 @@ mod tests {
             chunks: vec![member(7, 0, true, 0)],
         });
         items.push(StagedItem {
+            mode: 0o644,
             closure_only: Vec::new(),
             path: "reused".into(),
             raw_len: 10,
@@ -522,7 +552,7 @@ mod tests {
                 wire_b3: Some([1; 32]),
             },
         );
-        let split = journal_to_entries(&journal, &dedup, 5, 1);
+        let split = journal_to_entries(&journal, &dedup, 5, 1).unwrap();
         let data = |path: &str| {
             split.entries[0]
                 .items
@@ -555,7 +585,7 @@ mod tests {
     fn legacy_page_db_publication_requires_recapture() {
         let mut journal = journal();
         journal.entries.values_mut().next().unwrap()[0].is_db = true;
-        let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0);
+        let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0).unwrap();
         assert_eq!(
             publication_declaration(&split, &[0; 32]),
             Err("publication_pagedb_closure_unavailable")
@@ -570,7 +600,7 @@ mod tests {
         indirect.object_id = [9; 16];
         indirect.object_type = ObjectType::Slab;
         item.closure_only.push(indirect);
-        let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0);
+        let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0).unwrap();
         let commit =
             SignedCommit::build(header(), &split.entries, &SigningKey::from_bytes(&[1; 32]));
         assert!(validate_reference_inventory(
@@ -613,7 +643,7 @@ mod tests {
 
     #[test]
     fn publication_declaration_binds_wire_objects_per_entry() {
-        let split = journal_to_entries(&journal(), &DedupMap::default(), 0, 123);
+        let split = journal_to_entries(&journal(), &DedupMap::default(), 0, 123).unwrap();
         let declaration = publication_declaration(&split, &[0x42; 32]).unwrap();
         assert_eq!(declaration.entries.len(), 1);
         assert_eq!(declaration.entries[0].object_count, 1);
@@ -640,7 +670,8 @@ mod tests {
             0,
             123,
             head(0xE0),
-        );
+        )
+        .unwrap();
         assert!(commit.verify(&key.verifying_key()));
         assert!(commit.body_matches(&split.entries));
         assert_eq!(intent.manifest.commit_hash, commit.commit_hash());
@@ -678,7 +709,8 @@ mod tests {
             0,
             123,
             head(0xE0),
-        );
+        )
+        .unwrap();
         assert!(commit.verify(&key.verifying_key()));
         assert!(intent.upload_set.is_empty(), "hit chunk must not upload");
         assert_eq!(intent.pin_set, vec![[0xEE; 16]]);
@@ -701,7 +733,8 @@ mod tests {
             0,
             123,
             head(0xE0),
-        );
+        )
+        .unwrap();
         assert_ne!(intent.digest(), intent2.digest());
     }
 
@@ -723,6 +756,7 @@ mod tests {
                 123,
                 head(head_fill),
             )
+            .unwrap()
             .2
             .digest()
         };
@@ -750,6 +784,7 @@ mod tests {
         j.entries.insert(
             "alfonso/docs".to_string(),
             vec![StagedItem {
+                mode: 0o644,
                 closure_only: Vec::new(),
                 path: "d.md".into(),
                 raw_len: 1,
@@ -758,7 +793,7 @@ mod tests {
                 chunks: vec![],
             }],
         );
-        let split = journal_to_entries(&j, &DedupMap::default(), 0, 1);
+        let split = journal_to_entries(&j, &DedupMap::default(), 0, 1).unwrap();
         let ids: Vec<_> = split.entries.iter().map(|e| e.entry_id.as_str()).collect();
         assert_eq!(ids, vec!["alfonso/docs", "configs/tree"]);
     }

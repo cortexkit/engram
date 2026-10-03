@@ -483,7 +483,7 @@ fn project_page_map_closure(
     entry_id: &str,
     pages: u64,
     page_bytes: u32,
-    head: Option<&MaterializedPageMap>,
+    _head: Option<&MaterializedPageMap>,
 ) -> Result<(), DbCaptureError> {
     let slab = SlabRef {
         object_id: [255; 16],
@@ -495,31 +495,14 @@ fn project_page_map_closure(
         wire_b3: [255; 32],
     };
     let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
-    let retained_head = head;
-    let head = head.filter(|h| h.header.seq < 30 && h.header.page_bytes == page_bytes);
-    let rows = pages.max(head.map_or(0, |h| h.header.page_count as u64));
-    let mut level = rows.div_ceil(PAGE_MAP_LEAF_ROWS as u64);
-    let mut chunks = level;
-    while level > PAGE_MAP_FANOUT as u64 {
-        level = level.div_ceil(PAGE_MAP_FANOUT as u64);
-        chunks += level;
-    }
-    let retained_maps = head.map_or(0, |h| h.map_object_count);
-    let retained_slabs = retained_head.map_or(0, |h| {
-        h.rows
-            .values()
-            .filter_map(|r| r.slab.as_ref().map(|s| s.object_id))
-            .collect::<BTreeSet<_>>()
-            .len() as u64
-    });
-    let slabs = pages.div_ceil(slab_pages_for(page_bytes as usize) as u64);
-    // Reserve a root even when the eventual map fits inline. Dirty-page and
-    // dedup decisions can only reduce this full-rewrite projection.
-    let counts = BTreeMap::from([(
+    // A new Base map can discard every old slab and map. Before reading pages,
+    // reject only if that fully rewritten database cannot fit the object limit;
+    // the later planner decides which old objects can actually be retained.
+    check_page_map_closure(&BTreeMap::from([(
         entry_id.to_string(),
-        slabs + retained_slabs + retained_maps + 1 + chunks,
-    )]);
-    check_page_map_closure(&counts)?;
+        page_db_minimum_closure(pages, page_bytes),
+    )]))?;
+
     // Distinct slabs and oversized entry ids can exceed the plaintext budget.
     // Validate a leaf with maximum-width references before scanning or staging
     // pages, so an impossible map is refused without staging its database.
@@ -2169,6 +2152,7 @@ impl Staging<'_> {
                 Some(_) => repack.unescalated_closure,
                 None => projected_closure,
             };
+            check_page_map_closure(&BTreeMap::from([(entry_id.to_string(), projected_closure)]))?;
             if let Some(cap) = cap {
                 if projected_closure > cap.limit {
                     return Err(DbCaptureError::GenerationClosureOverCap(
@@ -2609,6 +2593,7 @@ impl Staging<'_> {
             }));
             let staged_item = StagedItem {
                 path: entry_id.to_string(),
+                mode: crate::staging::captured_mode(&fs::metadata(source_db)?),
                 raw_len: (page_count as u64) * (page_size as u64),
                 digest: map_tip.digest,
                 is_db: true,
@@ -2687,7 +2672,8 @@ impl Staging<'_> {
             let snap = snap_dir.join("db-snapshot");
             snapshot_db(source_db, &snap, crate::staging::CAPTURE_HOLD_DEADLINE)?;
             integrity_check(&snap)?;
-            let item = self.stage_file(entry_id, &snap, mint_object_id, dedup)?;
+            let mut item = self.stage_file(entry_id, &snap, mint_object_id, dedup)?;
+            item.mode = crate::staging::captured_mode(&fs::metadata(source_db)?);
             Ok(vec![item])
         })();
 
@@ -2852,6 +2838,7 @@ mod tests {
     fn staging<'a>(bmk: &'a [u8; 32], dir: &Path) -> Staging<'a> {
         Staging {
             bmk,
+            chunker_bmk_epoch0: bmk,
             account_id: [0xA1; 16],
             keyset_id: [0xB2; 16],
             key_epoch: 0,
@@ -2973,6 +2960,7 @@ mod tests {
             ..Default::default()
         };
         crate::publish::journal_to_entries(&journal, &crate::dedup::DedupMap::default(), 0, 0)
+            .unwrap()
     }
 
     #[test]
@@ -3056,7 +3044,8 @@ mod tests {
             ..Default::default()
         };
         let files =
-            crate::publish::journal_to_entries(&journal, &crate::dedup::DedupMap::default(), 0, 0);
+            crate::publish::journal_to_entries(&journal, &crate::dedup::DedupMap::default(), 0, 0)
+                .unwrap();
         split.entries.extend(files.entries);
         split.closure.extend(files.closure);
         let declaration = crate::publish::publication_declaration(&split, &[0; 32]).unwrap();
@@ -3401,6 +3390,43 @@ mod tests {
     }
 
     #[test]
+    fn audit_fragmented_head_projection_admits_repacking() {
+        let mut map = shape_map(126_000);
+        for (index, row) in map.rows.iter_mut().enumerate() {
+            let slab = std::sync::Arc::make_mut(row.slab.as_mut().unwrap());
+            slab.object_id[..4].copy_from_slice(&((index % 65_000) as u32).to_le_bytes());
+        }
+        let head = MaterializedPageMap {
+            header: map.header,
+            rows: map.rows.into_iter().map(|r| (r.page_index, r)).collect(),
+            tip_ref: shape_map(1).rows[0].slab.as_ref().unwrap().to_obj_ref(),
+            map_objects: Vec::new(),
+            map_object_count: 1,
+        };
+        assert_eq!(
+            head.rows
+                .values()
+                .map(|r| r.slab.as_ref().unwrap().object_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            65_000
+        );
+        assert_eq!(page_db_minimum_closure(126_000, 4096), 556);
+        project_page_map_closure("db", 126_000, 4096, Some(&head)).unwrap();
+        let selection = plan_repack_selection(
+            &head,
+            &BTreeSet::new(),
+            None,
+            126_000,
+            4096,
+            slab_pages_for(4096),
+            Some(556),
+        );
+        assert_eq!(selection.projected_closure, 556);
+        assert_eq!(selection.selected_slabs.len(), 65_000);
+    }
+
+    #[test]
     fn impossible_map_refused_in_projection() {
         assert!(matches!(
             project_page_map_closure("db", u32::MAX as u64, 4096, None),
@@ -3624,6 +3650,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_failure_refuses_success_and_names_plaintext_snapshot_cleanup() {
+        // Root bypasses discretionary permission checks, so chmod cannot provoke denial.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root bypasses filesystem permission denial");
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir("cleanup-denied");
@@ -3673,6 +3704,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn staging_and_cleanup_failures_are_both_returned() {
+        // Root bypasses discretionary permission checks, so chmod cannot provoke denial.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root bypasses filesystem permission denial");
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir("capture-and-cleanup-fail");

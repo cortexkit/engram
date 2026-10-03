@@ -60,6 +60,7 @@ fn report(step: &str) {
 fn staging(dir: &Path) -> Staging<'static> {
     Staging {
         bmk: &BMK,
+        chunker_bmk_epoch0: &BMK,
         account_id: [0x11; 16],
         keyset_id: [0x22; 16],
         key_epoch: 0,

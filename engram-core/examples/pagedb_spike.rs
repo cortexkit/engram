@@ -70,6 +70,7 @@ fn main() {
     let bmk = [0x5au8; 32];
     let capture = Staging {
         bmk: &bmk,
+        chunker_bmk_epoch0: &bmk,
         account_id: [0x11; 16],
         keyset_id: [0x22; 16],
         key_epoch: 0,
