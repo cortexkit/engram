@@ -63,6 +63,13 @@ fn decode_entry_references(bytes: Vec<u8>) -> Result<BTreeMap<String, u64>, rusq
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(10, Type::Blob, Box::new(error)))
 }
 
+fn decode_generation_entry_new(
+    bytes: Vec<u8>,
+) -> Result<BTreeMap<String, GenerationEntryNew>, rusqlite::Error> {
+    serde_json::from_slice(&bytes)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(18, Type::Blob, Box::new(error)))
+}
+
 /// Prefix owning the tables `cortexkit-store` maintains for itself: the
 /// migration ledger (clearing it would re-run every migration) and the lease
 /// fence. Matching on OWNERSHIP rather than on a list of names is what keeps
@@ -924,6 +931,21 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE scheduled_verify_runs ADD COLUMN encodings_json BLOB;
         "#,
     },
+    Migration {
+        version: 41,
+        // Churn observability: records per-generation and per-entry fresh capture
+        // accounting so backup.status can report newly written objects and ciphertext
+        // bytes without decoding manifests. Older generations without this data read
+        // NULL (honest absence, never a false zero).
+        statements: r#"
+        ALTER TABLE generations ADD COLUMN new_objects INTEGER
+            CHECK (new_objects IS NULL OR new_objects >= 0);
+        ALTER TABLE generations ADD COLUMN new_bytes INTEGER
+            CHECK (new_bytes IS NULL OR new_bytes >= 0);
+        ALTER TABLE generations ADD COLUMN generation_entry_new_json BLOB
+            CHECK (generation_entry_new_json IS NULL OR length(generation_entry_new_json) > 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1101,8 +1123,8 @@ impl GenerationReservation {
 /// commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
 /// staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at,
 /// published, generation_closure_objects, generation_closure_entries_json,
-/// reused_objects. Named so the absent-versus-error helper has one type to speak
-/// about instead of repeating a sixteen-element tuple.
+/// reused_objects, new_objects, new_bytes, generation_entry_new_json. Named so the absent-versus-error helper has one type to speak
+/// about instead of repeating a nineteen-element tuple.
 type GenerationTuple = (
     u64,
     Vec<u8>,
@@ -1120,6 +1142,9 @@ type GenerationTuple = (
     Option<u64>,
     Option<BTreeMap<String, u64>>,
     Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<BTreeMap<String, GenerationEntryNew>>,
 );
 
 /// The capture code path that emitted a skip persisted with the generation.
@@ -1151,6 +1176,27 @@ pub struct GenerationCaptureSkip {
     pub reason: String,
 }
 
+/// Fresh capture accounting for an entry.
+///
+/// "New" means sealed fresh into staging during this capture: objects in this
+/// entry's closure that were not satisfied by the dedup map (for chunks), by
+/// the previous page map (for PageDb slabs and map objects), or by parent-head
+/// pack reuse (for filetree packing), and `new_bytes` is their total wire
+/// (ciphertext) bytes.
+///
+/// Note that "new at capture" is measured locally before publication and can
+/// differ from what the cloud's claim step later classifies as Upload vs Reuse
+/// (for example, if another device published the same object concurrently, or
+/// an earlier failed publication left unreferenced objects in cloud storage).
+/// It must not be read as the upload count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationEntryNew {
+    #[serde(alias = "newObjects")]
+    pub new_objects: u64,
+    #[serde(alias = "newBytes")]
+    pub new_bytes: u64,
+}
+
 /// Closure occupancy and reuse recorded atomically with a generation. `objects`
 /// and `entry_objects` come from the single projection used to decide which
 /// objects capture may include.
@@ -1159,6 +1205,9 @@ pub struct GenerationClosureAccounting {
     pub objects: u64,
     pub entry_objects: BTreeMap<String, u64>,
     pub reused_objects: u64,
+    pub entry_new: Option<BTreeMap<String, GenerationEntryNew>>,
+    pub new_objects: Option<u64>,
+    pub new_bytes: Option<u64>,
 }
 
 /// One generation-ledger row.
@@ -1200,6 +1249,16 @@ pub struct GenerationRow {
     /// publication interval trends.
     pub created_at: u64,
     pub published: bool,
+    /// Objects in this generation's closure that this capture sealed fresh
+    /// (not reused from the dedup map / previous page map / previous pack lookup).
+    /// `None` means the generation predates this measurement.
+    pub new_objects: Option<u64>,
+    /// Total wire (ciphertext) bytes of `new_objects`.
+    /// `None` means the generation predates this measurement.
+    pub new_bytes: Option<u64>,
+    /// Per-entry breakdown of fresh objects and ciphertext bytes.
+    /// `None` means the generation predates this measurement.
+    pub entry_new: Option<BTreeMap<String, GenerationEntryNew>>,
 }
 
 /// Durable identity of a generation whose ledger row was retired.
@@ -1892,14 +1951,44 @@ impl EngramStore {
         let generation_closure_objects =
             closure_accounting.map(|accounting| accounting.objects as i64);
         let reused_objects = closure_accounting.map(|accounting| accounting.reused_objects as i64);
+        let entry_new_json = closure_accounting
+            .and_then(|accounting| accounting.entry_new.as_ref())
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|error| {
+                EngramStoreError::InvalidData(format!(
+                    "serializing entry fresh accounting: {error}"
+                ))
+            })?;
+        let new_objects = closure_accounting
+            .and_then(|accounting| {
+                accounting.new_objects.or_else(|| {
+                    accounting
+                        .entry_new
+                        .as_ref()
+                        .map(|map| map.values().map(|e| e.new_objects).sum::<u64>())
+                })
+            })
+            .map(|value| value as i64);
+        let new_bytes = closure_accounting
+            .and_then(|accounting| {
+                accounting.new_bytes.or_else(|| {
+                    accounting
+                        .entry_new
+                        .as_ref()
+                        .map(|map| map.values().map(|e| e.new_bytes).sum::<u64>())
+                })
+            })
+            .map(|value| value as i64);
         self.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
                    (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                     entry_count, staged_bytes, published, created_at, capture_skips_json,
-                     generation_closure_objects, generation_closure_entries_json, reused_objects)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11, ?12)",
+                     generation_closure_objects, generation_closure_entries_json, reused_objects,
+                     new_objects, new_bytes, generation_entry_new_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         device_seq as i64,
                         pub_id,
@@ -1913,6 +2002,9 @@ impl EngramStore {
                         generation_closure_objects,
                         closure_entries_json,
                         reused_objects,
+                        new_objects,
+                        new_bytes,
+                        entry_new_json,
                     ],
                 )?;
                 Ok(device_seq)
@@ -1995,6 +2087,11 @@ impl EngramStore {
                         .map(decode_entry_references)
                         .transpose()?,
                     r.get::<_, Option<i64>>(15)?.map(|value| value as u64),
+                    r.get::<_, Option<i64>>(16)?.map(|value| value as u64),
+                    r.get::<_, Option<i64>>(17)?.map(|value| value as u64),
+                    r.get::<_, Option<Vec<u8>>>(18)?
+                        .map(decode_generation_entry_new)
+                        .transpose()?,
                 ))
             };
             // Each arm yields a Result so a failed read stays distinguishable
@@ -2006,7 +2103,7 @@ impl EngramStore {
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
                          created_at, published, generation_closure_objects, generation_closure_entries_json,
-                          reused_objects
+                          reused_objects, new_objects, new_bytes, generation_entry_new_json
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
@@ -2016,7 +2113,7 @@ impl EngramStore {
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
                          created_at, published, generation_closure_objects, generation_closure_entries_json,
-                          reused_objects
+                          reused_objects, new_objects, new_bytes, generation_entry_new_json
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -2026,7 +2123,7 @@ impl EngramStore {
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
                          created_at, published, generation_closure_objects, generation_closure_entries_json,
-                          reused_objects
+                          reused_objects, new_objects, new_bytes, generation_entry_new_json
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -2036,7 +2133,7 @@ impl EngramStore {
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
                          created_at, published, generation_closure_objects, generation_closure_entries_json,
-                          reused_objects
+                          reused_objects, new_objects, new_bytes, generation_entry_new_json
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -2062,6 +2159,9 @@ impl EngramStore {
                 generation_closure_objects,
                 generation_closure_entries,
                 reused_objects,
+                new_objects,
+                new_bytes,
+                entry_new,
             )| {
                 let mut p = [0u8; 16];
                 p.copy_from_slice(&pub_id);
@@ -2086,6 +2186,9 @@ impl EngramStore {
                     reused_objects,
                     created_at,
                     published,
+                    new_objects,
+                    new_bytes,
+                    entry_new,
                 }
             },
         ))
@@ -3076,7 +3179,7 @@ impl EngramStore {
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                           entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
                           created_at, published, generation_closure_objects, generation_closure_entries_json,
-                          reused_objects
+                          reused_objects, new_objects, new_bytes, generation_entry_new_json
                  FROM generations WHERE published = 1 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -3102,6 +3205,11 @@ impl EngramStore {
                             .map(decode_entry_references)
                             .transpose()?,
                         r.get::<_, Option<i64>>(15)?.map(|value| value as u64),
+                        r.get::<_, Option<i64>>(16)?.map(|value| value as u64),
+                        r.get::<_, Option<i64>>(17)?.map(|value| value as u64),
+                        r.get::<_, Option<Vec<u8>>>(18)?
+                            .map(decode_generation_entry_new)
+                            .transpose()?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -3127,6 +3235,9 @@ impl EngramStore {
                     generation_closure_objects,
                     generation_closure_entries,
                     reused_objects,
+                    new_objects,
+                    new_bytes,
+                    entry_new,
                 )| {
                     let mut p = [0u8; 16];
                     p.copy_from_slice(&pub_id);
@@ -3151,6 +3262,9 @@ impl EngramStore {
                         reused_objects,
                         created_at,
                         published: true,
+                        new_objects,
+                        new_bytes,
+                        entry_new,
                     }
                 },
             )
@@ -3166,7 +3280,7 @@ impl EngramStore {
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                           entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
                           created_at, published, generation_closure_objects, generation_closure_entries_json,
-                          reused_objects
+                          reused_objects, new_objects, new_bytes, generation_entry_new_json
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -3192,6 +3306,11 @@ impl EngramStore {
                             .map(decode_entry_references)
                             .transpose()?,
                         r.get::<_, Option<i64>>(15)?.map(|value| value as u64),
+                        r.get::<_, Option<i64>>(16)?.map(|value| value as u64),
+                        r.get::<_, Option<i64>>(17)?.map(|value| value as u64),
+                        r.get::<_, Option<Vec<u8>>>(18)?
+                            .map(decode_generation_entry_new)
+                            .transpose()?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -3217,6 +3336,9 @@ impl EngramStore {
                     generation_closure_objects,
                     generation_closure_entries,
                     reused_objects,
+                    new_objects,
+                    new_bytes,
+                    entry_new,
                 )| {
                     let mut p = [0u8; 16];
                     p.copy_from_slice(&pub_id);
@@ -3241,6 +3363,9 @@ impl EngramStore {
                         reused_objects,
                         created_at,
                         published: false,
+                        new_objects,
+                        new_bytes,
+                        entry_new,
                     }
                 },
             )
@@ -5953,6 +6078,9 @@ mod tests {
         assert!(columns.contains(&"generation_closure_objects".to_string()));
         assert!(columns.contains(&"generation_closure_entries_json".to_string()));
         assert!(columns.contains(&"reused_objects".to_string()));
+        assert!(columns.contains(&"new_objects".to_string()));
+        assert!(columns.contains(&"new_bytes".to_string()));
+        assert!(columns.contains(&"generation_entry_new_json".to_string()));
         assert!(columns
             .iter()
             .filter(|column| column.as_str() != "manifest_object_id")
@@ -5974,6 +6102,9 @@ mod tests {
         let row = store.generation(Some(legacy)).unwrap().unwrap();
         assert_eq!(row.generation_closure_objects, None);
         assert_eq!(row.generation_closure_entries, None);
+        assert_eq!(row.new_objects, None);
+        assert_eq!(row.new_bytes, None);
+        assert_eq!(row.entry_new, None);
 
         // A measured generation with no entries is a real zero, not unknown.
         let empty = store
@@ -5991,6 +6122,9 @@ mod tests {
                     objects: 0,
                     entry_objects: BTreeMap::new(),
                     reused_objects: 0,
+                    entry_new: None,
+                    new_objects: None,
+                    new_bytes: None,
                 }),
             )
             .unwrap();
@@ -6002,6 +6136,22 @@ mod tests {
         let entry_references = BTreeMap::from([
             ("alpha/tree".to_string(), 7u64),
             ("beta/db".to_string(), 3u64),
+        ]);
+        let entry_new_accounting = BTreeMap::from([
+            (
+                "alpha/tree".to_string(),
+                GenerationEntryNew {
+                    new_objects: 6,
+                    new_bytes: 600,
+                },
+            ),
+            (
+                "beta/db".to_string(),
+                GenerationEntryNew {
+                    new_objects: 0,
+                    new_bytes: 0,
+                },
+            ),
         ]);
         let measured = store
             .record_generation_full(
@@ -6018,9 +6168,13 @@ mod tests {
                     objects: 10,
                     entry_objects: entry_references.clone(),
                     reused_objects: 4,
+                    entry_new: Some(entry_new_accounting.clone()),
+                    new_objects: None,
+                    new_bytes: None,
                 }),
             )
             .unwrap();
+        assert_eq!(store.schema_head().unwrap(), 41);
         let row = store.generation(Some(measured)).unwrap().unwrap();
         assert_eq!(row.generation_closure_objects, Some(10));
         assert_eq!(
@@ -6028,6 +6182,9 @@ mod tests {
             Some(entry_references.clone())
         );
         assert_eq!(row.reused_objects, Some(4));
+        assert_eq!(row.new_objects, Some(6));
+        assert_eq!(row.new_bytes, Some(600));
+        assert_eq!(row.entry_new, Some(entry_new_accounting.clone()));
         // The listing paths used by backup.status must carry the same values.
         let unpublished = store.list_unpublished_generations().unwrap();
         let row = unpublished
@@ -6037,6 +6194,39 @@ mod tests {
         assert_eq!(row.generation_closure_objects, Some(10));
         assert_eq!(row.generation_closure_entries, Some(entry_references));
         assert_eq!(row.reused_objects, Some(4));
+        assert_eq!(row.new_objects, Some(6));
+        assert_eq!(row.new_bytes, Some(600));
+        assert_eq!(row.entry_new, Some(entry_new_accounting));
+    }
+
+    #[test]
+    fn generations_recorded_before_migration_41_read_new_objects_and_bytes_as_none() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        // A store at schema version 40 before migration 41.
+        {
+            let older = open_sqlite(&descriptor).unwrap();
+            older.migrate(NS, migrations_before(41)).unwrap();
+            older
+                .with_conn_fenced(|conn| {
+                    conn.execute(
+                        "INSERT INTO generations
+                         (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
+                          entry_count, staged_bytes, published, created_at)
+                         VALUES (1, ?1, ?2, ?3, 0, 'cdc', 1, 100, 1, 1000)",
+                        params![[0x11u8; 16], [0x22u8; 32], [0x33u8; 16]],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let store = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(store.schema_head().unwrap(), 41);
+        let row = store.generation(Some(1)).unwrap().unwrap();
+        assert_eq!(row.new_objects, None);
+        assert_eq!(row.new_bytes, None);
+        assert_eq!(row.entry_new, None);
     }
 
     #[test]
@@ -7136,7 +7326,7 @@ mod tests {
         let (_dir, store) = store();
         // Scheduled-verify migrations must preserve v2 publication-resume rows
         // while advancing the schema.
-        assert_eq!(store.schema_head().unwrap(), 40);
+        assert_eq!(store.schema_head().unwrap(), 41);
         let dropped = store
             .inner
             .with_conn(|conn| {
