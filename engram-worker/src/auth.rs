@@ -95,7 +95,7 @@ enum VerifyFailure {
 }
 
 /// Verify against the cached trust root, and on an unknown `kid` retry
-/// ONCE against a forced refetch.
+/// ONCE against a forced refetch, subject to an isolate-wide one-minute budget.
 ///
 /// A rotation publishes a new key immediately, but the JWKS is served
 /// with a five-minute cache TTL, so between those two moments every
@@ -116,13 +116,22 @@ async fn verify_with_rotation_retry<T, F>(
 where
     F: Fn(&[JwksKey]) -> std::result::Result<T, JwtError>,
 {
-    rotation_retry(|force_refresh| load_jwks(env, force_refresh), verify).await
+    rotation_retry(
+        |force_refresh| load_jwks(env, force_refresh),
+        verify,
+        || JWKS_REFRESH_GATE.allow(Date::now().as_millis()),
+    )
+    .await
 }
 
 /// The retry rule itself, separated from how the trust root is fetched
 /// so it can be driven on the host: `load` is called with `false` first
 /// and, only on `UnknownKid`, once more with `true`.
-async fn rotation_retry<T, F, L, Fut>(load: L, verify: F) -> std::result::Result<T, VerifyFailure>
+async fn rotation_retry<T, F, L, Fut>(
+    load: L,
+    verify: F,
+    allow_refresh: impl Fn() -> bool,
+) -> std::result::Result<T, VerifyFailure>
 where
     F: Fn(&[JwksKey]) -> std::result::Result<T, JwtError>,
     L: Fn(bool) -> Fut,
@@ -133,7 +142,7 @@ where
         .map_err(VerifyFailure::TrustRootUnavailable)?;
     match verify(&jwks) {
         Ok(value) => Ok(value),
-        Err(JwtError::UnknownKid) => {
+        Err(JwtError::UnknownKid) if allow_refresh() => {
             let jwks = load(true)
                 .await
                 .map_err(VerifyFailure::TrustRootUnavailable)?;
@@ -407,6 +416,7 @@ mod tests {
                     .map(|candidate| candidate.kid.clone())
                     .ok_or(JwtError::UnknownKid)
             },
+            || true,
         ));
 
         assert_eq!(result.ok(), Some("acct-new".to_string()));
@@ -438,6 +448,7 @@ mod tests {
                     std::future::ready(Ok(vec![key("acct-old", 1)]))
                 },
                 |_| Err(refused.clone()),
+                || true,
             ));
 
             assert!(matches!(result, Err(VerifyFailure::Rejected(_))));
@@ -457,5 +468,48 @@ mod tests {
         for off in ["0", "false", "off", "no", ""] {
             assert!(!is_truthy(off), "{off:?} must not enable enforcement");
         }
+    }
+}
+
+struct RefreshGate(std::sync::Mutex<Option<u64>>);
+static JWKS_REFRESH_GATE: RefreshGate = RefreshGate(std::sync::Mutex::new(None));
+impl RefreshGate {
+    fn allow(&self, now: u64) -> bool {
+        let Ok(mut last) = self.0.lock() else {
+            return false;
+        };
+        if last.is_some_and(|previous| now < previous.saturating_add(60_000)) {
+            return false;
+        }
+        // Reserve the refresh before awaiting the origin: simultaneous unknown
+        // key ids share one refresh budget, including failed origin requests.
+        *last = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[test]
+    fn repeated_unknown_kids_cannot_force_unbounded_origin_fetches() {
+        let gate = RefreshGate(std::sync::Mutex::new(None));
+        let loads = std::cell::RefCell::new(Vec::new());
+        for now in [1000, 1001, 61_000] {
+            let result: std::result::Result<(), VerifyFailure> =
+                futures_executor::block_on(rotation_retry(
+                    |force| {
+                        loads.borrow_mut().push(force);
+                        std::future::ready(Ok(Vec::new()))
+                    },
+                    |_| Err(JwtError::UnknownKid),
+                    || gate.allow(now),
+                ));
+            assert!(matches!(
+                result,
+                Err(VerifyFailure::Rejected(JwtError::UnknownKid))
+            ));
+        }
+        assert_eq!(*loads.borrow(), vec![false, true, false, false, true]);
     }
 }
