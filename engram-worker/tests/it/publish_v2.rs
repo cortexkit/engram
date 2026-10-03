@@ -1102,10 +1102,12 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
                 support: vec![],
             },
             mismatched_pub,
-            [0x7e; 16],
-            1,
+            // The token's own device, on top of the head committed above, so
+            // the only thing wrong with this publication is the R2 object.
+            pseudonym,
+            2,
             bad_size_id,
-            None,
+            Some(manifest_id),
             [0x7f; 32],
         )
         .unwrap(),

@@ -224,7 +224,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             rows.request_time()
                                 .saturating_add(crate::MAX_EDGE_UPLOAD_MS),
                         );
-                        if let Err(error) = rows.record_receipt_expiry(expires_at) {
+                        if let Err(error) = rows.refuse_receipt_while_purging() {
                             return Some(match error {
                                 RowsError::Conflict(code) => typed_error(409, &code),
                                 error => Response::error(error.to_string(), 500),

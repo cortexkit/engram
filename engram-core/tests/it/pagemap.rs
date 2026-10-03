@@ -1304,7 +1304,7 @@ fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
             page_digest: [0xaa; 32], // planted wrong digest
             slab: Some(std::sync::Arc::new(SlabRef {
                 object_id: slab_id,
-                digest: [0; 32],
+                digest: *blake3::hash(&[0x55; 4096]).as_bytes(), // the slab itself is intact
                 encoding_id: 1,
                 key_epoch: 1,
                 raw_len: 4096,

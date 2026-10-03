@@ -1786,8 +1786,10 @@ fn clear_publication_rows(
     for table in ["publication_claim_batches", "publication_reservations"] {
         conn.execute(&format!("DELETE FROM {table} WHERE pub_id IN (SELECT pub_id FROM generations WHERE device_seq = ?1 UNION SELECT pub_id FROM publication_attempts WHERE generation_seq = ?1)"), params![device_seq as i64])?;
     }
-    // Exit without unwinding to exercise SQLite's recovery of an interrupted
-    // retirement after reservation deletion but before attempt deletion.
+    // Test hook: exit without unwinding between deleting a retired
+    // generation's reservations and deleting its publication attempts, so the
+    // test can reopen the store and check that the whole retirement
+    // transaction rolled back and can be retried with the same identities.
     #[cfg(test)]
     if std::env::var_os("ENGRAM_RETIREMENT_CRASH_DIR").is_some() {
         std::process::exit(73);
@@ -1813,9 +1815,11 @@ impl EngramStore {
             return Err(EngramStoreError::PendingLegacyControlAppends);
         }
         let outcome = inner.migrate(NS, MIGRATIONS)?;
-        // Schema 36 is the current rollback floor: earlier migrations renamed
-        // columns and dropped tables. A newer schema is not proof of compatibility
-        // with an older binary, and serialized values may raise that floor further.
+        // An older binary can open this store only if it knows every table and
+        // column the store now uses. Migrations up to 36 renamed columns and
+        // dropped tables, so no binary older than schema 36 can. Above that,
+        // a newer schema still guarantees nothing: a later version may also
+        // write serialized values an older binary cannot decode.
         if outcome.store_ahead() {
             eprintln!(
                 "engram store: store_ahead -- schema {} recorded, binary chain max {} \

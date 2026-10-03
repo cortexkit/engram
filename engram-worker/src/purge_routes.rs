@@ -25,16 +25,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .find(|(name, _)| name == "cursor")
             .map(|(_, value)| value.into_owned())
     });
-    let latest_expiry = match rows.latest_receipt_expiry() {
-        Ok(expiry) => expiry,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
-    };
-    // No new receipts can be issued while purging. Start the final listing only
-    // after the latest old receipt's deadline plus the in-flight PUT window.
-    let can_complete =
-        rows.request_time() >= latest_expiry.saturating_add(crate::MAX_EDGE_UPLOAD_MS);
     Some(
-        match execute_purge_slice(account_do, &prefix, cursor.as_deref(), can_complete).await {
+        match execute_purge_slice(account_do, &prefix, cursor.as_deref()).await {
             Ok(progress) => {
                 // A completed purge has already deleted this object's storage,
                 // usage buffer included, so its final slice goes unrecorded.

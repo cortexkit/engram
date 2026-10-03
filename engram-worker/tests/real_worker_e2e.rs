@@ -2995,12 +2995,15 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         now_ms().saturating_add(1_000),
         expiring_claims.clone(),
     )?;
+    // A receipt is a hard upload deadline: one that has not yet expired is
+    // admitted, so wait until this one has.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
     let expired = account.client.put_object(
         &real_worker::hex(&expiring_id),
         &expiring_wire,
         Some((&expiring_receipt, &expiring_claims)),
     )?;
-    assert_status(expired.status, 409, "expiring claim receipt")?;
+    assert_status(expired.status, 409, "expired claim receipt")?;
     assert_equal(
         expired.json()?["code"].as_str(),
         Some("claim_receipt_expired"),
@@ -3098,15 +3101,6 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
         200,
         "purge residue fixture PUT",
     )?;
-    let horizons = harness.account_rows(
-        account.id,
-        "SELECT expiry FROM v2_receipt_horizon WHERE id=1",
-    )?;
-    if horizons != vec![vec![Some(receipt.expires_at.to_string())]] {
-        return Err(format!(
-            "issued receipt horizon not durably recorded: {horizons:?}"
-        ));
-    }
     let before = harness
         .v2_row_residue(account.id)?
         .ok_or_else(|| "populated account has no Durable Object database".to_string())?;
@@ -3118,55 +3112,20 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     }
     let requested = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
     assert_status(requested.status, 200, "purge request")?;
-    let early = account
-        .client
-        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-    assert_status(early.status, 200, "pre-deadline purge slice")?;
-    if early.json()?["complete"] != false {
-        return Err("purge completed while an upload receipt remained usable".into());
-    }
-    let http = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let landed = http
-        .put(format!(
-            "{}/o/{}",
-            harness.base_url(),
-            real_worker::hex(&object_id)
-        ))
-        .bearer_auth(account.client.worker_token().ok_or("missing token")?)
-        .header("x-engram-test-now-ms", (receipt.expires_at - 1).to_string())
-        .header("x-engram-claim-domain", "publish")
-        .header(
-            "x-engram-claim-receipt",
-            engram_core::jwt::b64url_encode(&serde_json::to_vec(&receipt).unwrap()),
-        )
-        .header(
-            "x-engram-claim-batch",
-            engram_core::jwt::b64url_encode(&serde_json::to_vec(&claims).unwrap()),
-        )
-        .body(wire.clone())
-        .send()
-        .map_err(|error| error.to_string())?;
-    assert_status(
-        landed.status().as_u16(),
-        200,
-        "receipted PUT at the last admissible instant",
-    )?;
     let mut completed = false;
     for _ in 0..32 {
-        let executed = purge_at(&account, &harness.base_url(), receipt.expires_at + 180_000)?;
+        let executed = account
+            .client
+            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
         assert_status(executed.status, 200, "purge execution slice")?;
-        let body: serde_json::Value = serde_json::from_slice(&executed.body)
-            .map_err(|error| format!("purge slice body: {error}"))?;
+        let body = executed.json()?;
         if body["complete"].as_bool() == Some(true) {
             completed = true;
             break;
         }
     }
     if !completed {
-        return Err("purge did not converge after the receipt horizon".into());
+        return Err("purge did not converge".into());
     }
     assert_status(
         account
@@ -3174,7 +3133,7 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
             .get_object(&real_worker::hex(&object_id))?
             .status,
         404,
-        "late PUT absent after final purge listing",
+        "receipted object absent after purge",
     )?;
     if let Some(after) = harness.v2_row_residue(account.id)? {
         let residue: Vec<&(String, i64)> = after.iter().filter(|(_, count)| *count > 0).collect();
@@ -5633,7 +5592,9 @@ fn two_device_account(
 fn device_tokens_cannot_publish_as_another_device(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
-    let (mut account, other_id) = two_device_account(harness, 0xBA)?;
+    // Account markers must be unique across the suite: tests share one Worker
+    // and run concurrently, so a reused marker means a shared account.
+    let (mut account, other_id) = two_device_account(harness, 0xE4)?;
     for request in [
         PublishRequest::JournalAppend {
             device: other_id,
@@ -5850,37 +5811,6 @@ fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
         }
     }
     Ok(())
-}
-
-fn purge_at(
-    account: &V2Account,
-    base_url: &str,
-    now: u64,
-) -> Result<real_worker::HttpResponse, String> {
-    let http = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = http
-        .delete(format!(
-            "{base_url}/a/{}/purge",
-            real_worker::hex(&account.id)
-        ))
-        .bearer_auth(account.client.worker_token().ok_or("missing token")?)
-        .header("x-engram-test-now-ms", now.to_string())
-        .send()
-        .map_err(|error| error.to_string())?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let body = response
-        .bytes()
-        .map_err(|error| error.to_string())?
-        .to_vec();
-    Ok(real_worker::HttpResponse {
-        status,
-        headers,
-        body,
-    })
 }
 
 fn test_clock_reaches_the_do_and_is_refused_without_its_binding(

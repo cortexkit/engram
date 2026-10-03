@@ -169,7 +169,7 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
                 *pub_id,
                 reservation.expires_at,
             );
-            rows.record_receipt_expiry(reservation.expires_at)
+            rows.refuse_receipt_while_purging()
                 .map_err(|error| Error::RustError(error.to_string()))?;
             let receipt = ClaimReceipt::sign(
                 &key,

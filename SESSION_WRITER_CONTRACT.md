@@ -18,9 +18,9 @@ pub enum UploadError {
 }
 ```
 
-`Rejected(String)` survives for failures that are not members of the terminal set, including transport failures, malformed error responses, and unknown server codes. It is not a terminal refusal and never consumes a pending tail claim. The terminal set remains enforceable because every known terminal wire code has an explicit enum variant, the decoder matches those codes before the catch-all, and `session_upload_refusals_keep_the_closed_typed_contract` pins their wire mappings. The scenario table below describes how the writer schedules retries and handles each upload refusal.
+`Rejected(String)` survives for failures that are not members of the terminal set, including transport failures, malformed error responses, and unknown server codes. It is not a terminal refusal and never consumes a pending tail claim. The terminal set remains enforceable because every known terminal wire code has an explicit enum variant, the decoder matches those codes before the catch-all, and `session_upload_refusals_keep_the_closed_typed_contract` checks that each known terminal wire code decodes to its own variant. The scenario table below describes how the writer schedules retries and handles each upload refusal.
 
-`cloud_plane_version_mismatch` is a member of this closed typed set. The module-side version preflight is implemented by the cutover-tooling slice, but its wire and writer contract is fixed here.
+`cloud_plane_version_mismatch` is a member of this closed typed set. The module-side version preflight produces it; its wire and writer contract is fixed here.
 
 ## Status and body mapping
 
@@ -114,15 +114,13 @@ The contract and scenario matrix stay green under:
 cargo gate -p engram-module --bin ck-engram session
 ```
 
-The real-Worker lifecycle gate includes both `host` and `mc` labels without
-interpreting either producer's payload:
+The real-Worker lifecycle test admits records on two streams, `host` (the host
+harness's transcript) and `mc` (Magic Context's session state), and checks that
+both replay byte for byte without engram interpreting either payload:
 
 ```text
 ENGRAM_REQUIRE_WORKER_RUNTIME=1 cargo gate -p engram-module --test it session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker
 ```
-
-This checkout has no `broca_harness` example; the concrete
-gates above exercise the shipped writer and real Worker instead.
 
 ## Opaque producer records and cloud replay
 
@@ -132,9 +130,9 @@ Engram length-frames the label, stream byte offset, and payload; neither packing
 nor folding relies on a producer's bytes being self-delimiting. `durableOffset`
 is the stream's locally durable byte end. An optional `fromOffset` must equal
 that end; `offset_mismatch` returns `expectedOffset` and `stream` without appending.
-Oversized records are refused before claim allocation or network I/O; the slab
-plaintext ceiling is 3 MiB including engram's record framing (leaving room
-under the 4 MiB sealed-wire cap).
+A record is oversized when, with engram's framing, it exceeds the 3 MiB slab
+plaintext ceiling (which leaves room under the 4 MiB sealed-wire cap); it is
+refused before claim allocation or network I/O.
 
 `session.read` reads the authenticated cloud copy, not local admission state.
 It returns ordered `{stream, offset, walBytes}` records and `durableOffsets`,

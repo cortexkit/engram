@@ -1192,9 +1192,12 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 ))),
             };
         }
-        // Settlement protects object ids for the current lease holder.
-        // Replace those stored roots with all objects referenced by this
-        // confirmed token, so earlier token and tail ids cannot accumulate.
+        // The account protects the holder's session objects from reclamation
+        // through a stored root set, which grows as uploaded tails are
+        // confirmed. After each accepted token CAS, attest (SessionRootsAttest)
+        // that the roots are exactly the objects this token references, so
+        // ids from earlier tokens and tails stop accumulating against the
+        // account's bound.
         self.target
             .session_request(
                 self.account_id,

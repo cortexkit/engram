@@ -216,9 +216,10 @@ pub trait TailUploader {
 }
 
 pub trait TokenCasPublisher {
-    /// Publish and reconcile a token replacement. The v2 Worker authenticates
-    /// the device at the edge, without issuing account authorization handles;
-    /// its adapter returns the unchanged legacy acknowledgement cursor.
+    /// Publish and reconcile a token replacement. The cloud authenticates the
+    /// device from its worker token at the edge, so there is no per-operation
+    /// authorization step whose acknowledgement could advance; the HTTP
+    /// adapter returns `ack_through_seq` unchanged.
     fn cas(&mut self, request: TokenCasRequest, ack_through_seq: u64) -> Result<u64, UploadError>;
 }
 
@@ -836,8 +837,9 @@ pub fn token_cas_request_with_ack(
     }
 }
 
-/// Request framing for transports that implement the core model's account
-/// authorization handles. The v2 HTTP transport does not issue those handles.
+/// Request framing for a transport that authorizes each operation separately
+/// and acknowledges it by sequence (the in-memory model in engram-core does).
+/// The HTTP transport authenticates by worker token instead and never uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedOperation {
     pub ack_through_seq: u64,

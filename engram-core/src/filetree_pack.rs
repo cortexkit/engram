@@ -202,8 +202,10 @@ pub fn select_repack(
     let mut projected_packs = unescalated_packs;
     let mut escalated = false;
     if let Some(cap) = cap {
-        // Do not chase a target below the all-new packing bound: selecting
-        // every old pack would still project more objects than that target.
+        // `bound` is the pack count when every file is repacked into new
+        // packs, the fewest this pass can reach. A cap target below it is
+        // unreachable: selecting every old pack still projects `bound`, so
+        // aiming lower would rewrite full packs for nothing.
         let target = cap.target.max(bound);
         if projected_packs > target {
             for pack in &order {

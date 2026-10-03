@@ -58,7 +58,6 @@ async fn execute_purge_slice<B: PurgeBackend>(
     backend: &B,
     prefix: &str,
     cursor: Option<&str>,
-    can_complete: bool,
 ) -> Result<PurgeProgress> {
     let normalized_cursor = cursor.filter(|value| !value.is_empty());
     let mut r2_lists = 1;
@@ -72,14 +71,6 @@ async fn execute_purge_slice<B: PurgeBackend>(
             .await?;
     }
     if page.keys.is_empty() {
-        if !can_complete {
-            return Ok(PurgeProgress {
-                objects_deleted: 0,
-                complete: false,
-                cursor: Some(String::new()),
-                r2_lists,
-            });
-        }
         backend.delete_all_state().await?;
         return Ok(PurgeProgress {
             objects_deleted: 0,
@@ -111,7 +102,7 @@ async fn execute_purge_slice<B: PurgeBackend>(
     let completion = backend
         .list_purge_page(prefix, None, PURGE_COMPLETION_PROBE_LIMIT)
         .await?;
-    if completion.keys.is_empty() && can_complete {
+    if completion.keys.is_empty() {
         backend.delete_all_state().await?;
         Ok(PurgeProgress {
             objects_deleted,
@@ -1080,63 +1071,4 @@ fn hex_to_array<const N: usize>(value: &str) -> Option<[u8; N]> {
         *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
     }
     Some(output)
-}
-
-#[cfg(test)]
-mod purge_deadline_tests {
-    use super::*;
-    #[derive(Default)]
-    struct Backend {
-        keys: RefCell<Vec<String>>,
-        state_deletions: std::cell::Cell<usize>,
-    }
-    impl PurgeBackend for Backend {
-        async fn list_purge_page(
-            &self,
-            _prefix: &str,
-            _cursor: Option<&str>,
-            _limit: u32,
-        ) -> Result<PurgePage> {
-            Ok(PurgePage {
-                keys: self.keys.borrow().clone(),
-                truncated: false,
-                cursor: None,
-            })
-        }
-        async fn delete_purge_keys(&self, keys: Vec<String>) -> Result<()> {
-            self.keys.borrow_mut().retain(|key| !keys.contains(key));
-            Ok(())
-        }
-        async fn delete_all_state(&self) -> Result<()> {
-            self.state_deletions.set(self.state_deletions.get() + 1);
-            Ok(())
-        }
-    }
-    #[test]
-    fn purge_waits_for_receipted_puts_before_its_final_listing() {
-        futures_executor::block_on(async {
-            let backend = Backend::default();
-            let first = execute_purge_slice(&backend, "account/", None, false)
-                .await
-                .unwrap();
-            assert!(!first.complete);
-            assert_eq!(backend.state_deletions.get(), 0);
-            backend
-                .keys
-                .borrow_mut()
-                .push("account/late-receipted-put".into());
-            let second = execute_purge_slice(&backend, "account/", first.cursor.as_deref(), false)
-                .await
-                .unwrap();
-            assert!(!second.complete);
-            assert_eq!(backend.state_deletions.get(), 0);
-            let final_slice =
-                execute_purge_slice(&backend, "account/", second.cursor.as_deref(), true)
-                    .await
-                    .unwrap();
-            assert!(final_slice.complete);
-            assert!(backend.keys.borrow().is_empty());
-            assert_eq!(backend.state_deletions.get(), 1);
-        });
-    }
 }

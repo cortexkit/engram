@@ -12226,8 +12226,10 @@ impl EngramState {
 
     /// `backup.status.preRestoreCopies`: every directory under
     /// `restore-backups/`, the state of its run, and when retention removes it.
-    /// `expiresUnix` is null when the copy is never removed automatically
-    /// (its run is not fully Committed, or readable keepBackup consent is absent).
+    /// `expiresUnix` is null when the copy is never removed automatically:
+    /// its restore run has not reached the Committed state, or the run's
+    /// recovery record cannot be read or does not record `keepBackup: true`
+    /// (the user's consent to a temporary copy).
     fn pre_restore_copies_status(&self) -> serde_json::Value {
         let Some(kf) = self.keystore.as_ref() else {
             return json!([]);
@@ -14353,10 +14355,12 @@ fn retry_session_claim_cursor<T>(
             "session claim sequence exhausted".into(),
         ));
     }
-    // A new device may not know the account-wide claim sequence. Advance it
-    // only when the server rejects a claim and returns its current watermark.
-    // Persist before clearing the pending upload, then retry once; return a
-    // second refusal to the caller instead of looping.
+    // The account numbers every session claim (SessionClaimBatch) and refuses
+    // a claim_seq at or below the highest it has accepted for this session. A
+    // device taking over a session starts its own counter at 1, so the
+    // account's refusal carries that high-water mark. Persist it before
+    // clearing the pending upload, then retry once; a second refusal goes to
+    // the caller rather than looping.
     store
         .put_writer_claim_seq(session_ref, cursor)
         .map_err(store_error)?;
@@ -24632,7 +24636,9 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // A skewed server clock makes any client-wall-clock expiry observable.
+        // The server's clock runs two hours ahead of this machine's, so a lease
+        // expiry computed from the local clock instead of server time would
+        // lapse, and the test would see it.
         let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
             session_wall_now_ms() + 2 * 60 * 60 * 1000,
         ));
@@ -24685,8 +24691,10 @@ mod tests {
             operations
         });
         let target = cloud::CloudTarget::new(url, "test-jwt".into(), None);
-        // Advance the server clock across four renewal periods while each
-        // capture/publication guard remains held for longer than one lease.
+        // Hold the backup run guard, then the publish run guard, while the
+        // server clock advances through four session-lease renewal periods: the
+        // session lease must keep renewing even though a long run holds the
+        // guard for longer than one lease.
         for kind in [RunKind::Backup, RunKind::Publish] {
             let guard = RunGuard::acquire(&state, kind).unwrap();
             for _ in 0..4 {

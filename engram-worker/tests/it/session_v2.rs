@@ -104,7 +104,7 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
                 "account_generation": 1,
                 "key_epoch": 0
             },
-            "claim_expiry": 2_000_000_000_000u64
+            "claim_expiry": now_ms() + 60 * 60 * 1000
         }
     });
     let account_client = harness.client_for_account(account).unwrap();
@@ -225,7 +225,7 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
                 "account_generation": 1,
                 "key_epoch": 0
             },
-            "claim_expiry": 2_000_000_000_000u64
+            "claim_expiry": now_ms() + 60 * 60 * 1000
         }
     });
     let replacement = worker
@@ -271,7 +271,7 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
     // The replaced object becomes claimable once its session claim expires.
     // The route decides on the Durable Object's clock (a caller-supplied
     // `now_ms` is ignored), so move the account's stored times past that
-    // expiry instead: 2_000_000_000_000 is about seven years ahead.
+    // expiry instead; the claim expires within an hour, so years is ample.
     harness
         .age_account_clock(account, 8 * 365 * 24 * 60 * 60 * 1000)
         .unwrap();
@@ -342,7 +342,7 @@ fn two_session_claims_compete_in_one_account_quota_transaction() {
                     "account_generation": 1,
                     "key_epoch": 0
                 },
-                "claim_expiry": 2_000_000_000_000u64
+                "claim_expiry": now_ms() + 60 * 60 * 1000
             }
         })
     };
