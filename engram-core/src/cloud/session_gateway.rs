@@ -433,10 +433,11 @@ pub mod state {
     use super::*;
     use serde::{Deserialize, Serialize};
 
-    /// Coalesced persistence intent for append-only ancestry headers.
+    /// Coalesced persistence intent for live and retained ancestry headers.
     ///
     /// The worker uses this delta to persist only newly appended interval rows
-    /// and newly sealed archives while the gateway remains free of storage I/O.
+    /// and newly sealed archives, and delete archives omitted by the retained
+    /// index, while the gateway remains free of storage I/O.
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HeaderDelta {
         /// Earliest live-interval ordinal appended since the previous drain.
@@ -446,6 +447,9 @@ pub mod state {
         pub interval_replaced: bool,
         /// Immutable archives created since the previous drain.
         pub archives_added: BTreeSet<[u8; 16]>,
+        /// Previously persisted archives omitted by the latest fold index.
+        #[serde(default)]
+        pub archives_removed: BTreeSet<[u8; 16]>,
     }
 
     impl HeaderDelta {
@@ -453,6 +457,7 @@ pub mod state {
             self.interval_appended_from.is_none()
                 && !self.interval_replaced
                 && self.archives_added.is_empty()
+                && self.archives_removed.is_empty()
         }
 
         pub(super) fn append_interval(&mut self, ordinal: u32) {
@@ -1391,6 +1396,27 @@ impl SessionGateway {
                 .dirty
                 .headers
                 .replace_interval_with_fold(marker.archive.object_id);
+            // The cumulative index is the retained archive set, not a history
+            // of every archive ever produced. Prune both memory and the next
+            // persistence delta so a bounded session remains reloadable.
+            let retained: BTreeSet<_> = marker
+                .cumulative_index
+                .iter()
+                .map(|reference| reference.object_id)
+                .collect();
+            let removed: Vec<_> = self
+                .state
+                .header_archives
+                .keys()
+                .filter(|id| !retained.contains(*id))
+                .copied()
+                .collect();
+            for id in removed {
+                self.state.header_archives.remove(&id);
+                if !self.state.dirty.headers.archives_added.remove(&id) {
+                    self.state.dirty.headers.archives_removed.insert(id);
+                }
+            }
             self.state.header_interval.clear();
             self.state.header_interval.push(header_bytes);
         } else {

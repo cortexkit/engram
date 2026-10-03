@@ -245,6 +245,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             "claim_receipt": receipt,
                         }))
                     }
+                    Err(RowsError::SessionClaimSeqConflict { watermark }) => Response::from_json(
+                        &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
+                    )
+                    .map(|response| response.with_status(409)),
                     Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
                         typed_error(409, &code)
                     }

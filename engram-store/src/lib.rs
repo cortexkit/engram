@@ -952,6 +952,19 @@ const MIGRATIONS: &[Migration] = &[
         // reconciliation also filter by publication state and sequence.
         statements: "CREATE INDEX generations_published_seq ON generations(published, device_seq);",
     },
+    Migration {
+        version: 43,
+        // Stream byte ends outlive uploaded WAL payload pruning. Admission
+        // advances them in the same fenced transaction as the record append.
+        statements: r#"
+        CREATE TABLE session_stream_offsets (
+            session_ref BLOB NOT NULL CHECK(length(session_ref) = 16),
+            stream TEXT NOT NULL CHECK(length(CAST(stream AS BLOB)) BETWEEN 1 AND 64),
+            end_offset INTEGER NOT NULL CHECK(end_offset >= 0),
+            PRIMARY KEY(session_ref, stream)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -966,6 +979,18 @@ pub enum EngramStoreError {
     PendingLegacyControlAppends,
     #[error("GC inventory walk busy, held by {holder}")]
     GcPreviewWalkBusy { holder: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRecordAppend {
+    Appended {
+        seq: u64,
+        offset: u64,
+        end_offset: u64,
+    },
+    OffsetMismatch {
+        expected_offset: u64,
+    },
 }
 
 /// The ten §16.2 lease states as stored. Conversions are total in both
@@ -4157,6 +4182,62 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Atomically compare a producer's byte cursor, append one framed record,
+    /// and advance its stream end. The callback frames the assigned offset;
+    /// pruning uploaded WAL payloads never changes these durable stream ends.
+    pub fn append_session_record(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        from_offset: Option<u64>,
+        payload_len: u64,
+        frame: impl Fn(u64) -> Result<Vec<u8>, String>,
+    ) -> Result<SessionRecordAppend, EngramStoreError> {
+        if stream.is_empty() || stream.len() > 64 {
+            return Err(EngramStoreError::InvalidData(
+                "invalid session stream label".into(),
+            ));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            let offset = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![session_ref, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
+            if from_offset.is_some_and(|from| from != offset) { return Ok(SessionRecordAppend::OffsetMismatch { expected_offset: offset }); }
+            let end_offset = offset.checked_add(payload_len).and_then(|end| i64::try_from(end).ok()).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session stream offset overflow"))))?;
+            let bytes = frame(offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error))))?;
+            let previous = conn.query_row("SELECT MAX(COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),COALESCE((SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1),0))", params![session_ref], |row| row.get::<_, i64>(0))?;
+            let seq = previous.checked_add(1).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session sequence overflow"))))?;
+            conn.execute("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)", params![session_ref, seq, bytes])?;
+            conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, end_offset])?;
+            Ok(SessionRecordAppend::Appended { seq: seq as u64, offset, end_offset: end_offset as u64 })
+        }).map_err(Into::into)
+    }
+
+    pub fn session_stream_offsets(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<std::collections::BTreeMap<String, u64>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT stream,end_offset FROM session_stream_offsets WHERE session_ref=?1 ORDER BY stream")?;
+            let offsets = statement.query_map(params![session_ref], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)))?.collect::<Result<_, _>>()?;
+            Ok(offsets)
+        }).map_err(Into::into)
+    }
+
+    /// Merge verified cloud stream ends during takeover; local admission can
+    /// already extend that prefix, so importing it must never rewind a cursor.
+    pub fn import_session_stream_offsets(
+        &self,
+        session_ref: [u8; 16],
+        offsets: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            for (stream, offset) in offsets {
+                let end = i64::try_from(*offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=MAX(end_offset,excluded.end_offset)", params![session_ref, stream, end])?;
+            }
+            Ok(())
+        }).map_err(Into::into)
+    }
+
     pub fn session_wal_watermark(&self, session_ref: [u8; 16]) -> Result<u64, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
@@ -7107,6 +7188,71 @@ mod tests {
         s.put_durable_watermark([1; 16], 12).unwrap();
         s.put_durable_watermark([1; 16], 4).unwrap();
         assert_eq!(s.durable_watermark([1; 16]).unwrap(), Some(12));
+    }
+
+    #[test]
+    fn session_stream_offsets_survive_restart_and_wal_pruning() {
+        let (dir, s) = store();
+        let session = [0xA8; 16];
+        assert_eq!(
+            s.append_session_record(session, "host", Some(0), 3, |_| Ok(b"one".to_vec()))
+                .unwrap(),
+            SessionRecordAppend::Appended {
+                seq: 1,
+                offset: 0,
+                end_offset: 3
+            }
+        );
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.session_stream_offsets(session).unwrap()["host"],
+            3,
+            "the local append survives without an upload"
+        );
+        s.append_session_record(session, "mc", Some(0), 4, |_| Ok(b"snap".to_vec()))
+            .unwrap();
+        s.append_session_record(session, "host", Some(3), 3, |_| Ok(b"two".to_vec()))
+            .unwrap();
+        s.put_writer_uploaded_through(session, 3).unwrap();
+        let before = session_wal_rows(&s, session);
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            s.append_session_record(session, "host", Some(0), 5, |_| panic!(
+                "mismatch must not invoke the encoder"
+            ))
+            .unwrap(),
+            SessionRecordAppend::OffsetMismatch { expected_offset: 6 }
+        );
+        assert_eq!(session_wal_rows(&s, session), before);
+        assert_eq!(
+            s.session_stream_offsets(session).unwrap(),
+            std::collections::BTreeMap::from([("host".into(), 6), ("mc".into(), 4)])
+        );
+        assert_eq!(
+            s.append_session_record(session, "host", Some(6), 1, |_| Ok(b"x".to_vec()))
+                .unwrap(),
+            SessionRecordAppend::Appended {
+                seq: 4,
+                offset: 6,
+                end_offset: 7
+            }
+        );
+    }
+
+    #[test]
+    fn session_record_and_stream_offset_commit_atomically() {
+        let (_dir, s) = store();
+        let session = [0xA9; 16];
+        s.inner.with_conn_fenced(|conn| conn.execute_batch("CREATE TRIGGER refuse_stream_offset BEFORE INSERT ON session_stream_offsets BEGIN SELECT RAISE(ABORT, 'injected stream offset failure'); END")).unwrap();
+        assert!(s
+            .append_session_record(session, "host", Some(0), 3, |_| Ok(b"one".to_vec()))
+            .is_err());
+        assert!(s.session_stream_offsets(session).unwrap().is_empty());
+        assert!(
+            session_wal_rows(&s, session).is_empty(),
+            "failure writing the offset must roll back the record too"
+        );
     }
 
     #[test]

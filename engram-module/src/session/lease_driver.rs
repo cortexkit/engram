@@ -699,8 +699,8 @@ fn to_store_pub_ok(value: PubOk) -> engram_store::LeasePubOk {
     }
 }
 
-/// HTTP adapter for the worker routes. It signs the exact operation once,
-/// obtains a one-shot account assertion, and submits the handle-bound wire.
+/// HTTP lease adapter for v2 device-token routes. Each mutation is followed
+/// by an authoritative lease read, including after transport failures.
 pub struct CloudLeaseTransport {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
@@ -722,7 +722,13 @@ impl LeaseTransport for CloudLeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError> {
-        let expires_at = wall_now_ms().saturating_add(LEASE_TTL_MS);
+        let expires_at = self
+            .target
+            .session_status(self.account_id, self.session_ref)
+            .map_err(cloud_transport_error)?["nowDoMs"]
+            .as_u64()
+            .ok_or_else(|| TransportError::Rejected("session status omitted server time".into()))?
+            .saturating_add(LEASE_TTL_MS);
         let mutation = self.target.session_request(
             self.account_id,
             &serde_json::json!({
@@ -760,7 +766,13 @@ impl LeaseTransport for CloudLeaseTransport {
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
-        let expires_at = wall_now_ms().saturating_add(LEASE_TTL_MS);
+        let expires_at = self
+            .target
+            .session_status(self.account_id, self.session_ref)
+            .map_err(cloud_transport_error)?["nowDoMs"]
+            .as_u64()
+            .ok_or_else(|| TransportError::Rejected("session status omitted server time".into()))?
+            .saturating_add(LEASE_TTL_MS);
         let mutation = self.target.session_request(
             self.account_id,
             &serde_json::json!({
@@ -861,6 +873,12 @@ impl LeaseTransport for CloudLeaseTransport {
         let term = status
             .get("term")
             .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                (status["term"].is_null()
+                    && status["holder"].is_null()
+                    && status["unexpired"] == false)
+                    .then_some(0)
+            })
             .ok_or_else(|| TransportError::Rejected("session status has no term".into()))?;
         let acquire_id = status
             .get("currentAcquireId")
@@ -872,10 +890,14 @@ impl LeaseTransport for CloudLeaseTransport {
             .and_then(serde_json::Value::as_str)
             .and_then(crate::cloud::hex_decode_public)
             .and_then(|bytes| bytes.try_into().ok())
+            .or_else(|| {
+                (status["holder"].is_null() && status["unexpired"] == false).then_some([0; 16])
+            })
             .ok_or_else(|| TransportError::Rejected("session status has no holder".into()))?;
         let expiry_do_ms = status
             .get("expiryDoMs")
             .and_then(serde_json::Value::as_u64)
+            .or_else(|| (term == 0 && status["expiryDoMs"].is_null()).then_some(0))
             .ok_or_else(|| TransportError::Rejected("session status has no expiry".into()))?;
         let unexpired = status
             .get("unexpired")
@@ -914,10 +936,11 @@ impl LeaseTransport for CloudLeaseTransport {
     }
 }
 
-/// Token-CAS adapter sharing the account authorization and session-DO
-/// framing used by lease operations. The acknowledgement is encoded into
-/// the exact signed operation body before the handle is requested.
+/// Publish token replacements using compare-and-swap. Include the signed
+/// ancestry header with the object protection request, then read the exact
+/// cloud token head to classify success even after a lost HTTP response.
 pub struct CloudTokenCasPublisher<'a> {
+    pub token_claim_seq: u64,
     pub store: &'a EngramStore,
     pub target: CloudTarget,
     pub account_id: [u8; 16],
@@ -947,7 +970,21 @@ impl TailUploader for CloudTailUploader {
         )
     }
 
+    fn wire_metadata(&self, upload: &TailUpload) -> Result<(u64, [u8; 32]), UploadError> {
+        let wire = self.seal_tail(upload)?;
+        Ok((wire.len() as u64, *blake3::hash(&wire).as_bytes()))
+    }
+
     fn put_tail(&mut self, mut upload: TailUpload) -> Result<(), UploadError> {
+        upload.bytes = self.seal_tail(&upload)?;
+        self.target
+            .put_session_tail(self.account_id, self.account_generation, upload)
+            .map_err(upload_cloud_error)
+    }
+}
+
+impl CloudTailUploader {
+    pub fn seal_tail(&self, upload: &TailUpload) -> Result<Vec<u8>, UploadError> {
         let context = engram_core::envelope::ObjectContext {
             account_id: self.account_id,
             keyset_id: self.keyset_id,
@@ -965,11 +1002,8 @@ impl TailUploader for CloudTailUploader {
         nonce_material.extend_from_slice(&upload.claim_seq.to_le_bytes());
         let nonce_digest = blake3::hash(&nonce_material);
         let nonce: [u8; 24] = nonce_digest.as_bytes()[..24].try_into().unwrap();
-        upload.bytes = engram_core::envelope::seal(&self.bmk, &context, &nonce, &upload.bytes)
-            .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
-        self.target
-            .put_session_tail(self.account_id, self.account_generation, upload)
-            .map_err(upload_cloud_error)
+        engram_core::envelope::seal(&self.bmk, &context, &nonce, &upload.bytes)
+            .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))
     }
 }
 
@@ -1080,6 +1114,20 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
             .ancestry_header
             .hash()
             .map_err(|error| UploadError::Rejected(format!("token header: {error:?}")))?;
+        self.target
+            .put_session_tail(
+                self.account_id,
+                self.account_generation,
+                TailUpload {
+                    object_id,
+                    session_ref: self.session_ref,
+                    claim_seq: self.token_claim_seq,
+                    first_seq: 0,
+                    last_seq: 0,
+                    bytes: request.new_blob.wire.clone(),
+                },
+            )
+            .map_err(upload_cloud_error)?;
         let outbox_payload = request
             .encode_with_ack(ack_through_seq)
             .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
@@ -1098,7 +1146,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 "object_id": object_id,
                 "holder": request.ancestry_header.body.holder,
                 "term": request.expected_term,
-                "expected_seq": seq.checked_sub(1),
+                "expected_seq": if request.expected_blob_b3 == [0; 32] { None } else { seq.checked_sub(1) },
                 "seq": seq,
                 "blob_b3": blob_b3,
                 "header_hash": header_hash,
@@ -1144,6 +1192,18 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 ))),
             };
         }
+        // Settlement protects object ids for the current lease holder.
+        // Replace those stored roots with all objects referenced by this
+        // confirmed token, so earlier token and tail ids cannot accumulate.
+        self.target
+            .session_request(
+                self.account_id,
+                &serde_json::json!({
+                    "operation": "session_roots_attest", "session_ref": self.session_ref,
+                    "device": request.ancestry_header.body.holder, "roots": request.protected_union,
+                }),
+            )
+            .map_err(upload_cloud_error)?;
         self.store
             .ack_through_seq(self.session_ref, ack_through_seq)
             .map_err(|error| {
@@ -1155,7 +1215,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     }
 }
 
-fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError {
+pub(crate) fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError {
     match &error {
         crate::cloud::CloudError::Rejected(status, body) => {
             UploadError::from_status_body(*status, body)
@@ -1226,7 +1286,8 @@ fn classify_renewal_readback(
 /// wrong: on the cleared-holder branch there is no holder left to match,
 /// and on the advanced-term branch the holder is someone else.
 fn release_landed(read: LeaseRead, _holder: [u8; 16], term: u64) -> bool {
-    read.term > term || (read.term == term && read.holder == [0; 16])
+    read.term > term
+        || (read.holder == [0; 16] && !read.unexpired && (read.term == term || read.term == 0))
 }
 
 /// True when the readback proves the release did NOT land: this device
