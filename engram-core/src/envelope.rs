@@ -382,7 +382,10 @@ pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
     let ct_len = u64::from_le_bytes(wire[35..43].try_into().unwrap());
 
     // Cap check BEFORE any allocation sized by ct_len (§4.3).
-    if fmt::OBJECT_HEADER_LEN as u64 + ct_len > wire_cap(object_type) {
+    if (fmt::OBJECT_HEADER_LEN as u64)
+        .checked_add(ct_len)
+        .is_none_or(|len| len > wire_cap(object_type))
+    {
         return Err(EnvelopeError::OverCap);
     }
     Ok(Header {
@@ -646,5 +649,21 @@ mod tests {
         let mut fake = encode_header(&c, &NONCE, 6 * 1024 * 1024);
         fake.extend_from_slice(&[0u8; 64]);
         assert_eq!(parse_header(&fake).unwrap_err(), EnvelopeError::OverCap);
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+    #[test]
+    fn hostile_ciphertext_length_is_over_cap() {
+        let mut wire = vec![0; crate::fmt::OBJECT_HEADER_LEN];
+        wire[..4].copy_from_slice(&crate::fmt::OBJECT_MAGIC);
+        wire[4] = crate::fmt::ENGRAM_FMT;
+        wire[5] = ObjectType::Token as u8;
+        wire[10] = Encoding::Raw as u8;
+        wire[35..43].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(parse_header(&wire), Err(EnvelopeError::OverCap)));
+        assert!(crate::cloud::token::TokenBlob::from_wire([1; 16], wire).is_err());
     }
 }

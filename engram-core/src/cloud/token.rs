@@ -334,7 +334,9 @@ impl TokenBlob {
         if header.object_type != crate::envelope::ObjectType::Token {
             return Err(TokenError::InvalidObjectType);
         }
-        if wire.len() as u64 != crate::fmt::OBJECT_HEADER_LEN as u64 + header.ct_len {
+        if Some(wire.len() as u64)
+            != (crate::fmt::OBJECT_HEADER_LEN as u64).checked_add(header.ct_len)
+        {
             return Err(TokenError::Malformed);
         }
         if wire.len() % 4096 != crate::fmt::OBJECT_HEADER_LEN % 4096 {
