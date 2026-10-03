@@ -24,6 +24,10 @@ const SAS_INFO: &[u8] = b"engram/enroll/sas-key/v2";
 const TRANSFER_INFO: &[u8] = b"engram/enroll/transfer-key/v2";
 const SAS_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const MAX_RECORDS: usize = 4096;
+// The paged-record sentinel exceeds the v2 reader's record-count limit, so
+// readers without paging support return OverLimit before interpreting page bytes.
+const PAGED_RECORDS: u32 = u32::MAX;
+const RECORD_PAGES_VERSION: u8 = 1;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_EPOCHS: usize = 4096;
 const MAX_ROOTS: usize = 256;
@@ -35,6 +39,8 @@ pub enum EnrollmentCodecError {
     Malformed,
     #[error("enrollment blob exceeds a safety limit")]
     OverLimit,
+    #[error("unsupported enrollment record-pages version")]
+    UnsupportedRecordPagesVersion,
     #[error("enrollment blob authentication failed")]
     Authentication,
     #[error("enrollment account binding failed")]
@@ -456,6 +462,7 @@ pub fn responder_signing_public(approve_wire: &[u8]) -> Result<[u8; 32], Enrollm
     c.fixed16()?;
     c.fixed32()?;
     c.fixed32()?;
+    c.fixed32()?;
     c.fixed32()
 }
 
@@ -584,8 +591,9 @@ impl Drop for BmkDecodeGuard {
 impl EnrollmentTransfer {
     pub fn encode(&self) -> Result<Vec<u8>, EnrollmentCodecError> {
         if self.bmks.len() > MAX_EPOCHS
-            || self.control_records.len() > MAX_RECORDS
             || self.genesis_wire.len() > MAX_RECORD_BYTES
+            || self.last_data_root.len() > MAX_ROOT_BLOB
+            || self.control_records.len().div_ceil(MAX_RECORDS) > u32::MAX as usize
             || self.token_roots.len() > MAX_ROOTS
             || self.retired_terminal_roots.len() > MAX_ROOTS
             || self
@@ -606,9 +614,21 @@ impl EnrollmentTransfer {
             out.extend_from_slice(bmk);
         }
         put_bytes(&mut out, &self.genesis_wire);
-        put_u32(&mut out, self.control_records.len());
-        for record in &self.control_records {
-            put_bytes(&mut out, record);
+        if self.control_records.len() <= MAX_RECORDS {
+            put_u32(&mut out, self.control_records.len());
+            for record in &self.control_records {
+                put_bytes(&mut out, record);
+            }
+        } else {
+            out.extend_from_slice(&PAGED_RECORDS.to_le_bytes());
+            out.push(RECORD_PAGES_VERSION);
+            put_u32(&mut out, self.control_records.len().div_ceil(MAX_RECORDS));
+            for page in self.control_records.chunks(MAX_RECORDS) {
+                put_u32(&mut out, page.len());
+                for record in page {
+                    put_bytes(&mut out, record);
+                }
+            }
         }
         put_bytes(&mut out, &self.last_data_root);
         out.extend_from_slice(&self.last_control_root);
@@ -640,10 +660,37 @@ impl EnrollmentTransfer {
             bmk_guard.0.push((c.u32()?, c.fixed32()?));
         }
         let genesis_wire = c.bytes(MAX_RECORD_BYTES)?;
-        let record_count = c.count(MAX_RECORDS)?;
-        let mut control_records = Vec::with_capacity(record_count);
-        for _ in 0..record_count {
-            control_records.push(c.bytes(MAX_RECORD_BYTES)?);
+        let count = c.u32()?;
+        let mut control_records = Vec::new();
+        if count == PAGED_RECORDS {
+            if c.u8()? != RECORD_PAGES_VERSION {
+                return Err(EnrollmentCodecError::UnsupportedRecordPagesVersion);
+            }
+            let pages = c.u32()? as usize;
+            // Each page requires a count and at least one length-prefixed record.
+            // Bound iteration by bytes already received, never by a claimed count.
+            if pages == 0 || pages > (c.bytes.len() - c.at) / 8 {
+                return Err(EnrollmentCodecError::OverLimit);
+            }
+            for page in 0..pages {
+                let record_count = c.count(MAX_RECORDS)?;
+                if record_count == 0 || (page + 1 < pages && record_count != MAX_RECORDS) {
+                    return Err(EnrollmentCodecError::Malformed);
+                }
+                for _ in 0..record_count {
+                    control_records.push(c.bytes(MAX_RECORD_BYTES)?);
+                }
+            }
+            if control_records.len() <= MAX_RECORDS {
+                return Err(EnrollmentCodecError::Malformed);
+            }
+        } else {
+            if count as usize > MAX_RECORDS {
+                return Err(EnrollmentCodecError::OverLimit);
+            }
+            for _ in 0..count {
+                control_records.push(c.bytes(MAX_RECORD_BYTES)?);
+            }
         }
         let last_data_root = c.bytes(MAX_ROOT_BLOB)?;
         let last_control_root = c.fixed32()?;
@@ -778,6 +825,109 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn approval_identity_is_the_responder_key() {
+        let (request_wire, secret) = request();
+        let challenge = build_challenge(&request_wire, [15; 32], [16; 32]).unwrap();
+        let approve = seal_approve_blob(
+            &request_wire,
+            &challenge.challenge_wire,
+            [16; 32],
+            &transfer([1; 16]),
+        )
+        .unwrap();
+        assert!(
+            open_approve_blob(&request_wire, secret, &challenge.challenge_wire, &approve).is_ok()
+        );
+        assert_eq!(responder_signing_public(&approve).unwrap(), [15; 32]);
+    }
+
+    #[test]
+    fn transfer_rejects_oversized_root_on_encode() {
+        let mut value = transfer([1; 16]);
+        value.last_data_root = vec![0; MAX_ROOT_BLOB + 1];
+        assert_eq!(value.encode(), Err(EnrollmentCodecError::OverLimit));
+    }
+
+    #[test]
+    fn enrollment_approval_transfers_chain_past_4096_records() {
+        use crate::control::{
+            bmk_commitment, record_hash, record_to_bytes, sign_record, verify_chain, RecordBody,
+        };
+        let key = SigningKey::from_bytes(&[15; 32]);
+        let mut chain = vec![sign_record(
+            [0; 32],
+            0,
+            &key,
+            RecordBody::Genesis {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: key.verifying_key().to_bytes(),
+                bmk_commitment: bmk_commitment(&[2; 16], 0, &[3; 32]),
+                wrapper_locator: [4; 32],
+                ts: 0,
+            },
+        )];
+        for seq in 1..4100 {
+            chain.push(sign_record(
+                record_hash(chain.last().unwrap()),
+                seq,
+                &key,
+                RecordBody::GcPlan {
+                    plan_digest: [5; 32],
+                    sweep_epoch: seq,
+                    ts: seq,
+                },
+            ));
+        }
+        let roster = verify_chain(&chain).unwrap();
+        let mut value = transfer([1; 16]);
+        value.genesis_wire = record_to_bytes(&chain[0]);
+        value.control_records = chain.iter().map(record_to_bytes).collect();
+        value.last_control_root = roster.head;
+        let (request_wire, secret) = request();
+        let challenge =
+            build_challenge(&request_wire, key.verifying_key().to_bytes(), [16; 32]).unwrap();
+        let approve =
+            seal_approve_blob(&request_wire, &challenge.challenge_wire, [16; 32], &value).unwrap();
+        let opened =
+            open_approve_blob(&request_wire, secret, &challenge.challenge_wire, &approve).unwrap();
+        assert_eq!(opened.control_records, value.control_records);
+        let decoded: Vec<_> = opened
+            .control_records
+            .iter()
+            .map(|wire| crate::control::record_from_bytes(wire).unwrap())
+            .collect();
+        assert_eq!(
+            verify_chain(&decoded).unwrap().head,
+            opened.last_control_root
+        );
+    }
+
+    #[test]
+    fn paged_transfer_has_version_and_named_legacy_refusal() {
+        let mut value = transfer([1; 16]);
+        value.control_records = vec![vec![6, 7]; MAX_RECORDS + 1];
+        let mut wire = value.encode().unwrap();
+        let mut old_reader = Cursor::new(&wire);
+        old_reader.take(8 + 1 + 16 + 16).unwrap();
+        let epochs = old_reader.count(MAX_EPOCHS).unwrap();
+        old_reader.take(epochs * 36).unwrap();
+        old_reader.bytes(MAX_RECORD_BYTES).unwrap();
+        assert_eq!(
+            old_reader.count(MAX_RECORDS),
+            Err(EnrollmentCodecError::OverLimit)
+        );
+        let version_at = old_reader.at;
+        assert!(EnrollmentTransfer::decode(&wire).is_ok());
+        wire[version_at] = RECORD_PAGES_VERSION + 1;
+        assert!(matches!(
+            EnrollmentTransfer::decode(&wire),
+            Err(EnrollmentCodecError::UnsupportedRecordPagesVersion)
+        ));
+    }
 
     fn request() -> (Vec<u8>, [u8; 32]) {
         let initiator_secret = [7u8; 32];
