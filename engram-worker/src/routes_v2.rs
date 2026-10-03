@@ -81,6 +81,9 @@ async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
 ) -> std::result::Result<(), rows_sql::RowsError> {
     account_do
         .in_row_transaction(rows, move |write_rows| {
+            if write_rows.registers()?.purging {
+                return Err(rows_sql::RowsError::Conflict("purge_in_progress".into()));
+            }
             let effects = rows_sql::session_claim(&*write_rows, claim, now)?;
             write_rows.apply(&effects)
         })
@@ -166,6 +169,8 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
                 *pub_id,
                 reservation.expires_at,
             );
+            rows.record_receipt_expiry(reservation.expires_at)
+                .map_err(|error| Error::RustError(error.to_string()))?;
             let receipt = ClaimReceipt::sign(
                 &key,
                 engram_core::client_ops::ReceiptDomain::Publish,
@@ -327,6 +332,29 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(_) => return Some(Response::error("malformed publish request", 400)),
         };
         drop(body);
+        let authenticated_device = req
+            .headers()
+            .get(crate::DEVICE_PSEUDONYM_HEADER)
+            .ok()
+            .flatten()
+            .and_then(|value| hex_to_array::<16>(&value));
+        let Some(authenticated_device) = authenticated_device else {
+            return Some(
+                Response::from_json(&serde_json::json!({"code":"device_token_required"}))
+                    .map(|response| response.with_status(403)),
+            );
+        };
+        if let rows_sql::PublishRequest::HeadCasBegin { device, .. }
+        | rows_sql::PublishRequest::HeadCasCommit { device, .. }
+        | rows_sql::PublishRequest::JournalAppend { device, .. } = &envelope.request
+        {
+            if *device != authenticated_device {
+                return Some(
+                    Response::from_json(&serde_json::json!({"code":"publish_device_mismatch"}))
+                        .map(|response| response.with_status(403)),
+                );
+            }
+        }
         let lookups_started = rows_sql::wall_clock_ms();
         timing.decode_ms = lookups_started.saturating_sub(decode_started);
         let control_head = match rows.control_head() {
@@ -485,6 +513,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let transaction_started = rows_sql::wall_clock_ms();
         let result = account_do
             .in_row_transaction(rows, move |publish_rows| {
+                if publish_rows.registers()?.purging {
+                    return Err(rows_sql::RowsError::Conflict("purge_in_progress".into()));
+                }
                 if publish_rows.control_head()? != expected_head {
                     return Err(rows_sql::RowsError::Conflict(
                         "control_head_mismatch".into(),

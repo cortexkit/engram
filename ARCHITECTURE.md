@@ -178,8 +178,10 @@ materialization and reservation sweeps (which also retire expired session claims
 
 **Lifecycle, enrollment, recovery.**
 - **Genesis.** Genesis is `POST /a/:id/lifecycle` `genesis_create` under an
-  account JWT only. If an engram-enable attestation header is present, the
-  account object verifies it. The same route
+  account JWT. With `ENGRAM_ENFORCE_ATTESTATION=1`, an engram-enable attestation
+  is required; every supplied attestation is verified and bound to the account,
+  genesis record hash (including device and recovery keys), and wrapper locator.
+  With enforcement unset, the attestation remains optional. The same route
   carries reseed and its confirm/override, purge request, quota, retention
   policy, entry-floor release and reclaim-unknown.
 - **Purge.** `DELETE /a/:id/purge` (worker token) deletes R2 objects in

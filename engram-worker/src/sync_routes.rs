@@ -197,7 +197,7 @@ fn account_from_path(path: &str) -> Result<[u8; 16]> {
 }
 
 fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 {
+    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut bytes = [0u8; N];
@@ -209,4 +209,14 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 
 fn typed_error(status: u16, code: &str) -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({"code":code}))?.with_status(status))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn non_ascii_device_key_is_refused_without_a_panic() {
+        let value = format!("a{}a", "é".repeat(31));
+        assert_eq!(value.len(), 64);
+        assert_eq!(super::decode_hex::<32>(&value), None);
+    }
 }

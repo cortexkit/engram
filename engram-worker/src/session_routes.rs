@@ -139,20 +139,43 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Post || !req.path().ends_with("/session") {
         return None;
     }
-    if req
+    let authenticated_device = req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)
         .ok()
         .flatten()
-        .and_then(|value| hex_to_array::<16>(&value))
-        .is_none()
-    {
+        .and_then(|value| hex_to_array::<16>(&value));
+    let Some(authenticated_device) = authenticated_device else {
         return Some(typed_error(403, "device_token_required"));
-    }
+    };
     let request = match req.json::<SessionRouteRequest>().await {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_session_request")),
     };
+    let owner = match &request {
+        SessionRouteRequest::LeaseAcquire { holder, .. }
+        | SessionRouteRequest::LeaseRenew { holder, .. }
+        | SessionRouteRequest::LeaseRelease { holder, .. }
+        | SessionRouteRequest::TokenHeadCas { holder, .. } => Some(*holder),
+        SessionRouteRequest::SessionRootsAttest { device, .. } => Some(*device),
+        SessionRouteRequest::LeaseRead { device, .. } => *device,
+        _ => None,
+    };
+    if owner.is_some_and(|owner| owner != authenticated_device) {
+        return Some(typed_error(403, "session_device_mismatch"));
+    }
+    if let SessionRouteRequest::TokenHeadCas { outbox_payload, .. } = &request {
+        let payload =
+            engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
+                outbox_payload,
+            );
+        let Ok(payload) = payload else {
+            return Some(typed_error(400, "outbox_payload_malformed"));
+        };
+        if payload.ancestry_header.body.holder != authenticated_device {
+            return Some(typed_error(403, "session_device_mismatch"));
+        }
+    }
     let request = match request {
         SessionRouteRequest::SessionClaimBatch { claim } => {
             let account = req
@@ -197,6 +220,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             Ok(key) => key,
                             Err(error) => return Some(Err(error)),
                         };
+                        let expires_at = expires_at.min(
+                            rows.request_time()
+                                .saturating_add(crate::MAX_EDGE_UPLOAD_MS),
+                        );
+                        if let Err(error) = rows.record_receipt_expiry(expires_at) {
+                            return Some(match error {
+                                RowsError::Conflict(code) => typed_error(409, &code),
+                                error => Response::error(error.to_string(), 500),
+                            });
+                        }
                         let receipt = engram_core::client_ops::ClaimReceipt::sign(
                             &receipt_key,
                             engram_core::client_ops::ReceiptDomain::Session,

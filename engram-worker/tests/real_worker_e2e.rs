@@ -24,6 +24,36 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "test_clock_reaches_the_do_and_is_refused_without_its_binding",
+        test_clock_reaches_the_do_and_is_refused_without_its_binding,
+        &["session"],
+    ),
+    (
+        "session_receipts_are_server_bounded_and_expired_puts_are_refused",
+        session_receipts_are_server_bounded_and_expired_puts_are_refused,
+        &["session", "object"],
+    ),
+    (
+        "chunked_session_requests_are_bounded_at_the_edge",
+        chunked_session_requests_are_bounded_at_the_edge,
+        &["session"],
+    ),
+    (
+        "noncanonical_accounts_are_refused_before_sync_or_auth",
+        noncanonical_accounts_are_refused_before_sync_or_auth,
+        &["sync", "auth"],
+    ),
+    (
+        "device_tokens_cannot_publish_as_another_device",
+        device_tokens_cannot_publish_as_another_device,
+        &["publish", "roster"],
+    ),
+    (
+        "device_tokens_cannot_mutate_sessions_as_another_device",
+        device_tokens_cannot_mutate_sessions_as_another_device,
+        &["session", "roster"],
+    ),
+    (
         "publish_page_heads_are_concurrent_and_counted",
         publish_page_heads_are_concurrent_and_counted,
         &["publish"],
@@ -3068,6 +3098,15 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
         200,
         "purge residue fixture PUT",
     )?;
+    let horizons = harness.account_rows(
+        account.id,
+        "SELECT expiry FROM v2_receipt_horizon WHERE id=1",
+    )?;
+    if horizons != vec![vec![Some(receipt.expires_at.to_string())]] {
+        return Err(format!(
+            "issued receipt horizon not durably recorded: {horizons:?}"
+        ));
+    }
     let before = harness
         .v2_row_residue(account.id)?
         .ok_or_else(|| "populated account has no Durable Object database".to_string())?;
@@ -3079,17 +3118,64 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     }
     let requested = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
     assert_status(requested.status, 200, "purge request")?;
-    loop {
-        let executed = account
-            .client
-            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    let early = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_status(early.status, 200, "pre-deadline purge slice")?;
+    if early.json()?["complete"] != false {
+        return Err("purge completed while an upload receipt remained usable".into());
+    }
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let landed = http
+        .put(format!(
+            "{}/o/{}",
+            harness.base_url(),
+            real_worker::hex(&object_id)
+        ))
+        .bearer_auth(account.client.worker_token().ok_or("missing token")?)
+        .header("x-engram-test-now-ms", (receipt.expires_at - 1).to_string())
+        .header("x-engram-claim-domain", "publish")
+        .header(
+            "x-engram-claim-receipt",
+            engram_core::jwt::b64url_encode(&serde_json::to_vec(&receipt).unwrap()),
+        )
+        .header(
+            "x-engram-claim-batch",
+            engram_core::jwt::b64url_encode(&serde_json::to_vec(&claims).unwrap()),
+        )
+        .body(wire.clone())
+        .send()
+        .map_err(|error| error.to_string())?;
+    assert_status(
+        landed.status().as_u16(),
+        200,
+        "receipted PUT at the last admissible instant",
+    )?;
+    let mut completed = false;
+    for _ in 0..32 {
+        let executed = purge_at(&account, &harness.base_url(), receipt.expires_at + 180_000)?;
         assert_status(executed.status, 200, "purge execution slice")?;
         let body: serde_json::Value = serde_json::from_slice(&executed.body)
             .map_err(|error| format!("purge slice body: {error}"))?;
         if body["complete"].as_bool() == Some(true) {
+            completed = true;
             break;
         }
     }
+    if !completed {
+        return Err("purge did not converge after the receipt horizon".into());
+    }
+    assert_status(
+        account
+            .client
+            .get_object(&real_worker::hex(&object_id))?
+            .status,
+        404,
+        "late PUT absent after final purge listing",
+    )?;
     if let Some(after) = harness.v2_row_residue(account.id)? {
         let residue: Vec<&(String, i64)> = after.iter().filter(|(_, count)| *count > 0).collect();
         if !residue.is_empty() {
@@ -5508,4 +5594,337 @@ fn object_get_is_served_when_the_meter_post_fails(
         expected.len() as u64,
         "only the unrefused GET is metered",
     )
+}
+
+fn two_device_account(
+    harness: &ScenarioMutex<WorkerHarness>,
+    marker: u8,
+) -> Result<(V2Account, [u8; 16]), String> {
+    use engram_core::control::{record_hash, sign_record, RecordBody};
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, marker, 1_000_000)?;
+    let other = SigningKey::from_bytes(&[0xC1; 32]);
+    let other_id = engram_core::cloud::sync::device_pseudonym(&other.verifying_key().to_bytes());
+    let add = sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        RecordBody::RosterAdd {
+            new_pubkey: other.verifying_key().to_bytes(),
+            device_pseudonym: other_id,
+            ts: 2,
+        },
+    );
+    assert_status(
+        roster_append(&account, &add, &[account.pseudonym, other_id])?.status,
+        200,
+        "enroll second device",
+    )?;
+    account.control_head = record_hash(&add);
+    account
+        .client
+        .mint_worker_token(account.id, &other, account.control_head, 1)?;
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    Ok((account, other_id))
+}
+
+fn device_tokens_cannot_publish_as_another_device(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let (mut account, other_id) = two_device_account(harness, 0xBA)?;
+    for request in [
+        PublishRequest::JournalAppend {
+            device: other_id,
+            seq: 1,
+            object_id: [7; 16],
+            kind: 1,
+            body_hash: [8; 32],
+        },
+        PublishRequest::HeadCasCommit {
+            pub_id: [7; 16],
+            device: other_id,
+            rank: 1,
+            manifest_id: [8; 16],
+            head_hash: [9; 32],
+        },
+        PublishRequest::HeadCasBegin {
+            entry_count: 0,
+            object_count: 0,
+            support_count: 0,
+            commitment: [0; 32],
+            pub_id: [7; 16],
+            device: other_id,
+            rank: 1,
+            manifest_id: [8; 16],
+            expected_manifest_id: None,
+            head_hash: [9; 32],
+        },
+    ] {
+        assert_refusal(
+            &account.publish(&request)?,
+            403,
+            "publish_device_mismatch",
+            "another enrolled device's publication",
+        )?;
+    }
+    Ok(())
+}
+
+fn device_tokens_cannot_mutate_sessions_as_another_device(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let (account, other_id) = two_device_account(harness, 0xBC)?;
+    for body in [
+        serde_json::json!({"operation":"lease_acquire", "session_ref":([7;16]), "acquire_id":([8;16]), "holder":other_id, "expires_at":now_ms()+60_000, "force":true}),
+        serde_json::json!({"operation":"lease_renew", "session_ref":([7;16]), "holder":other_id, "term":1, "expires_at":now_ms()+60_000}),
+        serde_json::json!({"operation":"lease_release", "session_ref":([7;16]), "holder":other_id, "term":1}),
+        serde_json::json!({"operation":"session_roots_attest", "session_ref":([7;16]), "device":other_id, "roots":([[8;16]])}),
+        serde_json::json!({"operation":"token_head_cas", "session_ref":([7;16]), "holder":other_id, "term":1, "object_id":([8;16]), "expected_seq":null, "seq":1, "blob_b3":([0;32]), "header_hash":([0;32]), "outbox_payload":[]}),
+    ] {
+        assert_refusal(
+            &account
+                .client
+                .post_v2(account.id, "session", &body, V2Credential::WorkerToken)?,
+            403,
+            "session_device_mismatch",
+            "another enrolled device's session mutation",
+        )?;
+    }
+    let own = serde_json::json!({"operation":"lease_acquire", "session_ref":([7;16]), "acquire_id":([8;16]), "holder":account.pseudonym, "expires_at":now_ms()+60_000, "force":false});
+    assert_status(
+        account
+            .client
+            .post_v2(account.id, "session", &own, V2Credential::WorkerToken)?
+            .status,
+        200,
+        "own lease remains available",
+    )
+}
+
+fn noncanonical_accounts_are_refused_before_sync_or_auth(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| error.to_string())?;
+    for account in [
+        "not-an-account",
+        "ABCDEF0123456789ABCDEF0123456789",
+        "0123",
+        "0123456789abcdef0123456789abcdef00",
+    ] {
+        for (method, route) in [
+            (reqwest::Method::GET, "sync-challenge"),
+            (reqwest::Method::POST, "sync"),
+            (reqwest::Method::POST, "auth"),
+        ] {
+            let response = client
+                .request(
+                    method,
+                    format!("{}/a/{account}/{route}", harness.base_url()),
+                )
+                .body("{}")
+                .send()
+                .map_err(|error| error.to_string())?;
+            assert_status(
+                response.status().as_u16(),
+                400,
+                "noncanonical account before DO admission",
+            )?;
+            let body: serde_json::Value =
+                serde_json::from_str(&response.text().map_err(|error| error.to_string())?)
+                    .map_err(|error| error.to_string())?;
+            if body["code"] != "bad_account_id" {
+                return Err(format!("wrong admission refusal: {body}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn chunked_session_requests_are_bounded_at_the_edge(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xB8, 1_000_000)?;
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = http
+        .post(format!(
+            "{}/a/{}/session",
+            harness.base_url(),
+            account
+                .id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ))
+        .bearer_auth(account.client.worker_token().ok_or("missing token")?)
+        .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+            vec![b' '; 16 * 1024 * 1024 + 65],
+        )))
+        .send()
+        .map_err(|error| error.to_string())?;
+    assert_status(
+        response.status().as_u16(),
+        413,
+        "chunked request exceeds edge ceiling",
+    )
+}
+
+fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xB6, 1_000_000)?;
+    for (seq, lifetime) in [(1u64, 600_000u64), (2, 1500)] {
+        let object_id = [seq as u8; 16];
+        let wire = object_wire(account.id, object_id, seq as u8, ObjectType::Slab);
+        let claim = PublishClaim {
+            object_id,
+            object_type: ObjectType::Slab as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        };
+        let before = now_ms();
+        let expiry = before + lifetime;
+        let response = account.client.post_v2(account.id, "session", &serde_json::json!({
+            "operation":"session_claim_batch", "claim": {
+                "object_id": object_id, "object_type": claim.object_type, "state":"Claimed",
+                "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":seq, "refcount":0,
+                "unreferenced_since":null, "claim_expiry":expiry,
+                "session_provenance":{"session_ref":([0xB6;16]), "claim_seq":seq, "first_seq":seq, "last_seq":seq, "account_generation":1, "key_epoch":0}
+            }
+        }), V2Credential::WorkerToken)?;
+        assert_status(response.status, 200, "session claim")?;
+        let receipt: ClaimReceipt =
+            serde_json::from_value(response.json()?["claim_receipt"].clone())
+                .map_err(|error| error.to_string())?;
+        if lifetime > 180_000 {
+            if receipt.expires_at < before + 180_000 || receipt.expires_at > now_ms() + 180_000 {
+                return Err(format!(
+                    "receipt not server-bounded: {}",
+                    receipt.expires_at
+                ));
+            }
+            assert_status(
+                account
+                    .client
+                    .put_object_with_domain(
+                        &object_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                        &wire,
+                        Some((&receipt, &[claim])),
+                        Some("session"),
+                    )?
+                    .status,
+                200,
+                "bounded receipt permits immediate PUT",
+            )?;
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(
+                expiry.saturating_sub(now_ms()) + 50,
+            ));
+            assert_refusal(
+                &account.client.put_object_with_domain(
+                    &object_id
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                    &wire,
+                    Some((&receipt, &[claim])),
+                    Some("session"),
+                )?,
+                409,
+                "claim_receipt_expired",
+                "expired receipt cannot upload",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn purge_at(
+    account: &V2Account,
+    base_url: &str,
+    now: u64,
+) -> Result<real_worker::HttpResponse, String> {
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = http
+        .delete(format!(
+            "{base_url}/a/{}/purge",
+            real_worker::hex(&account.id)
+        ))
+        .bearer_auth(account.client.worker_token().ok_or("missing token")?)
+        .header("x-engram-test-now-ms", now.to_string())
+        .send()
+        .map_err(|error| error.to_string())?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response
+        .bytes()
+        .map_err(|error| error.to_string())?
+        .to_vec();
+    Ok(real_worker::HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xB4, 1_000_000)?;
+    let clock = now_ms() + 2500;
+    let response = account.client.post_v2_with_header(account.id, "session", &serde_json::json!({
+        "operation":"session_claim_batch", "claim": {
+            "object_id": ([1;16]), "object_type":ObjectType::Slab as u8, "state":"Claimed", "wire_len":100, "wire_b3":([2;32]),
+            "upload_seq":1, "refcount":0, "unreferenced_since":null, "claim_expiry":clock+600_000,
+            "session_provenance":{"session_ref":([3;16]), "claim_seq":1, "first_seq":1, "last_seq":1, "account_generation":1, "key_epoch":0}
+        }
+    }), V2Credential::WorkerToken, "x-engram-test-now-ms", &clock.to_string())?;
+    assert_status(response.status, 200, "claim at test clock")?;
+    let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
+        .map_err(|error| error.to_string())?;
+    if receipt.expires_at != clock + 180_000 {
+        return Err("test clock did not reach the account object".into());
+    }
+    let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
+        return Err("required runtime unavailable".into());
+    };
+    let production = WorkerHarness::start_without_test_clock(wrangler, &[])?;
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = http
+        .get(format!("{}/health", production.base_url()))
+        .header("x-engram-test-now-ms", clock.to_string())
+        .send()
+        .map_err(|error| error.to_string())?;
+    assert_status(
+        response.status().as_u16(),
+        403,
+        "production configuration refuses a clock override",
+    )?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.bytes().map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    if body["code"] != "test_clock_not_enabled" {
+        return Err(format!("wrong clock refusal: {body}"));
+    }
+    Ok(())
 }
