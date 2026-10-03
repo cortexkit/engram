@@ -2531,13 +2531,16 @@ impl Staging<'_> {
                 let map_tip = self.seal_pagemap(&map_plaintext, mint_object_id)?;
                 (map_tip, emitted_maps)
             };
-            let total_map_objects = 1
-                + emitted_maps.len() as u64
-                + if is_base {
-                    0
-                } else {
-                    head_map.unwrap().map_object_count
-                };
+            let total_map_objects = if map_reused {
+                head_map.unwrap().map_object_count
+            } else {
+                1 + emitted_maps.len() as u64
+                    + if is_base {
+                        0
+                    } else {
+                        head_map.unwrap().map_object_count
+                    }
+            };
             let closure_objects = total_slabs_count + total_map_objects;
             let mut entries_counts = BTreeMap::new();
             entries_counts.insert(entry_id.to_string(), closure_objects);
@@ -2587,6 +2590,7 @@ impl Staging<'_> {
                         .unwrap()
                         .map_objects
                         .iter()
+                        .filter(|obj| obj.object_id != map_tip.object_id)
                         .map(|obj| reference(obj, ObjectType::PageMap, false)),
                 );
             }

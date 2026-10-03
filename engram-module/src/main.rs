@@ -1294,14 +1294,12 @@ fn published_manifest_coverage(
                 format!("manifest byte total overflows for entry {}", entry.entry_id)
             })
         })?;
-        let (new_objects, new_bytes) = match row.entry_new.as_ref() {
-            Some(entry_new) => {
-                let item = entry_new.get(&entry.entry_id);
-                (
-                    json!(item.map(|i| i.new_objects).unwrap_or(0)),
-                    json!(item.map(|i| i.new_bytes).unwrap_or(0)),
-                )
-            }
+        let (new_objects, new_bytes) = match row
+            .entry_new
+            .as_ref()
+            .and_then(|entry_new| entry_new.get(&entry.entry_id))
+        {
+            Some(item) => (json!(item.new_objects), json!(item.new_bytes)),
             None => (serde_json::Value::Null, serde_json::Value::Null),
         };
         coverage.push(json!({
@@ -10663,12 +10661,18 @@ impl EngramState {
                 if reference.staged_locally {
                     let wire_len = if let Some(len) = reference.wire_len {
                         len
-                    } else if let Ok(meta) =
-                        std::fs::metadata(staging_dir.join(hex16(&reference.object_id)))
-                    {
-                        meta.len()
                     } else {
-                        0
+                        std::fs::metadata(staging_dir.join(hex16(&reference.object_id)))
+                            .map(|meta| meta.len())
+                            .map_err(|error| {
+                                (
+                                    "capture_failed".to_string(),
+                                    format!(
+                                        "reading wire length for staged object {}: {error}",
+                                        hex16(&reference.object_id)
+                                    ),
+                                )
+                            })?
                     };
                     fresh_objects.entry(reference.object_id).or_insert(wire_len);
                 }
