@@ -760,7 +760,8 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
     let worker_client = worker
         .client_for_account(account_id)
         .expect("account client");
-    let worker_url = worker.base_url();
+    let proxy = RecordingProxy::start(worker.base_url()).expect("start recording proxy");
+    let proxy_url = proxy.url();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -823,7 +824,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         let cloud_params = json!({
             "descriptorPath": descriptor,
             "sourceRoot": source,
-            "workerUrl": worker_url,
+            "workerUrl": proxy_url,
             "accountJwt": worker_client.account_jwt(),
         });
 
@@ -843,6 +844,48 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
 
         let expected_db = std::fs::read(source.join("pages.db")).unwrap();
 
+        // Read gen 2's published chain map objects from its staging journal
+        let data_dir = daemon.temp_dir.join("data/cortexkit/engram");
+        let keys: Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("keystore.json")).unwrap())
+                .unwrap();
+        let bmk = bytes::<32>(&json!({"bmk": keys["bmks"][0][1]}), "bmk");
+        let staging_root = data_dir.join("staging");
+        let gen2_journals: Vec<_> = std::fs::read_dir(&staging_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("journal.bin").exists())
+            .collect();
+        assert_eq!(gen2_journals.len(), 1, "only gen 2 should have staging");
+        let gen2_journal = engram_core::staging::Staging {
+            dir: gen2_journals[0].clone(),
+            bmk: &bmk,
+            account_id,
+            keyset_id: bytes(&keys, "keyset_id"),
+            key_epoch: 0,
+        }
+        .resume()
+        .unwrap();
+        let gen2_pages_item = &gen2_journal.entries["configs/pages"][0];
+        let gen2_tip_ref = &gen2_pages_item.chunks[0];
+        let gen2_tip_hex = object_id_hex(&json!(gen2_tip_ref.object_id));
+        let mut gen2_chain_map_objects = BTreeSet::new();
+        gen2_chain_map_objects.insert(gen2_tip_hex.clone());
+        for reference in &gen2_pages_item.closure_only {
+            if reference.object_type == engram_core::envelope::ObjectType::PageMap {
+                gen2_chain_map_objects.insert(object_id_hex(&json!(reference.object_id)));
+            }
+        }
+        assert!(
+            gen2_chain_map_objects.len() >= 2,
+            "gen 2 patched map chain must have at least 2 map objects (base and patch tip), got {:?}",
+            gen2_chain_map_objects
+        );
+
+        // Clear proxy requests so we record gen 3's exact wire declaration
+        proxy.take_requests();
+
         // Generation 3:
         // configs/pages is UNCHANGED (reuses Gen 2's patch map, whose chain includes Gen 1's base map).
         // configs/file has CHANGED content so generation 3 has work to commit.
@@ -851,6 +894,84 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         let third = rpc(&mut consumer, route, 14, "backup.run", cloud_params.clone()).await;
         assert_eq!(third["result"]["published"], true, "{third}");
         let third_generation = third["result"]["generation"].as_u64().unwrap();
+
+        let gen3_requests = proxy.take_requests();
+
+        // Verify gen 3 took the reused branch in its staging journal: tip equals gen 2's tip
+        let gen3_journals: Vec<_> = std::fs::read_dir(&staging_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("journal.bin").exists())
+            .collect();
+        assert_eq!(gen3_journals.len(), 1);
+        let gen3_journal = engram_core::staging::Staging {
+            dir: gen3_journals[0].clone(),
+            bmk: &bmk,
+            account_id,
+            keyset_id: bytes(&keys, "keyset_id"),
+            key_epoch: 0,
+        }
+        .resume()
+        .unwrap();
+        let gen3_pages_item = &gen3_journal.entries["configs/pages"][0];
+        let gen3_tip_ref = &gen3_pages_item.chunks[0];
+        let gen3_tip_hex = object_id_hex(&json!(gen3_tip_ref.object_id));
+        assert_eq!(
+            gen3_tip_hex, gen2_tip_hex,
+            "gen 3 must reuse gen 2's page map tip"
+        );
+        assert!(
+            !gen3_tip_ref.staged_locally,
+            "gen 3 reused map tip must have staged_locally == false"
+        );
+
+        // Collect what gen 3 declared on the wire in head_cas_page and claim_batch
+        let mut gen3_declared_object_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for request in &gen3_requests {
+            if let Some(body) = request.json_body.as_ref() {
+                if body["op"] == "head_cas_page" {
+                    if let Some(records) = body["records"].as_array() {
+                        for record in records {
+                            if record["kind"] == "object" {
+                                let id = object_id_hex(&record["row"]["object_id"]);
+                                *gen3_declared_object_counts.entry(id).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut gen3_claim_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for request in &gen3_requests {
+            if let Some(body) = request.json_body.as_ref() {
+                if body["op"] == "claim_batch" {
+                    if let Some(claims) = body["claims"].as_array() {
+                        for claim in claims {
+                            let id = object_id_hex(&claim["object_id"]);
+                            *gen3_claim_counts.entry(id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assert gen 3's closure contains every PageDb map object of gen 2's published chain,
+        // each exactly once
+        for map_obj in &gen2_chain_map_objects {
+            assert_eq!(
+                gen3_declared_object_counts.get(map_obj).copied(),
+                Some(1),
+                "gen 3 declaration must contain gen 2 chain map object {map_obj} exactly once, declared: {gen3_declared_object_counts:?}"
+            );
+            assert_eq!(
+                gen3_claim_counts.get(map_obj).copied(),
+                Some(1),
+                "gen 3 claims must contain gen 2 chain map object {map_obj} exactly once, claims: {gen3_claim_counts:?}"
+            );
+        }
 
         // Query backup.status and verify entry newObjects == 0 for the unchanged PageDb entry
         let status = rpc(&mut consumer, route, 15, "backup.status", cloud_params.clone()).await;
@@ -880,10 +1001,8 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
         assert!(file_entry["newBytes"].as_u64().unwrap() > 0);
 
         // Move local staging and page-map cache aside so restore is forced to read from the cloud
-        let data_dir = daemon.temp_dir.join("data/cortexkit/engram");
-        let staging_root = data_dir.join("staging");
-        let cache_dir = data_dir.join("page-map-cache");
         std::fs::rename(&staging_root, daemon.temp_dir.join("staging-moved-aside")).unwrap();
+        let cache_dir = data_dir.join("page-map-cache");
         if cache_dir.exists() {
             std::fs::rename(&cache_dir, daemon.temp_dir.join("cache-moved-aside")).unwrap();
         }
@@ -897,7 +1016,7 @@ fn pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud(
             json!({
                 "generation": third_generation,
                 "targetRoot": restored,
-                "workerUrl": worker_url,
+                "workerUrl": proxy_url,
                 "accountJwt": worker_client.account_jwt(),
             }),
         )
