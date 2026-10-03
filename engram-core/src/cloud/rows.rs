@@ -54,6 +54,7 @@ pub enum RowsError {
     CapacityExceeded { cap: usize, actual: usize },
     NotFound(String),
     Conflict(String),
+    SessionClaimSeqConflict { watermark: u64 },
     InvalidInput(String),
     Unimplemented(&'static str),
     Storage(String),
@@ -67,6 +68,9 @@ impl std::fmt::Display for RowsError {
             }
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::SessionClaimSeqConflict { watermark } => {
+                write!(f, "conflict: claim_seq_conflict (watermark {watermark})")
+            }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::Unimplemented(method) => write!(f, "unimplemented row read: {method}"),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
@@ -1856,11 +1860,12 @@ pub fn session_claim<S: AccountRows>(
         effects.insert(0, Effect::InsertObject(claim));
         return Ok(effects);
     }
-    if rows
-        .session_watermark(&provenance.session_ref)?
-        .is_some_and(|watermark| provenance.claim_seq <= watermark.watermark)
-    {
-        return Err(RowsError::Conflict("claim_seq_conflict".into()));
+    if let Some(watermark) = rows.session_watermark(&provenance.session_ref)? {
+        if provenance.claim_seq <= watermark.watermark {
+            return Err(RowsError::SessionClaimSeqConflict {
+                watermark: watermark.watermark,
+            });
+        }
     }
     registers.used_bytes = registers
         .used_bytes

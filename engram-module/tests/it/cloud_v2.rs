@@ -5039,3 +5039,110 @@ fn a_head_saved_ahead_of_its_sequence_number_is_repaired_and_a_rollback_is_still
         daemon
     });
 }
+
+#[test]
+fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account = [0xD7; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let url = worker.base_url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (a, _a_module, mut a_stream, a_route) = open_engram_route_with_storage().await;
+        let (code, a_keys) = enroll_and_publish_for_recovery(&mut a_stream, a_route, &a.temp_dir, &url, &jwt).await;
+        let config_dir = a.temp_dir.join("config/cortexkit");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let jwt_path = config_dir.join("account.jwt");
+        std::fs::write(&jwt_path, &jwt).unwrap();
+        std::fs::write(config_dir.join("engram.jsonc"), serde_json::to_vec(&json!({"workerUrl": url.replace("127.0.0.1", "localhost"), "jwtPath": jwt_path})).unwrap()).unwrap();
+        let session = hex(&[0x73; 16]);
+        let params = json!({"sessionRef": session, "workerUrl": url, "accountJwt": jwt});
+        rpc(&mut a_stream, a_route, 40, "session.register", params.clone()).await;
+        let mut take = params.clone(); take["confirm"] = true.into();
+        let taken = rpc(&mut a_stream, a_route, 41, "session.force_take", take.clone()).await;
+        assert_eq!(taken["result"]["leaseState"], "active", "{taken}");
+        let mut offsets = std::collections::BTreeMap::from([("host", 0u64), ("mc", 0u64)]);
+        let mut expected = Vec::new();
+        for turn in 0..270u64 {
+            let label = if turn % 3 == 0 { "mc" } else { "host" };
+            let raw = [turn.to_le_bytes().to_vec(), vec![0, 255, 0]].concat();
+            let encoded = hex(&raw);
+            let offset = offsets[label];
+            let mut admit = params.clone(); admit["stream"] = label.into(); admit["fromOffset"] = offset.into(); admit["walBytes"] = encoded.clone().into();
+            let reply = rpc(&mut a_stream, a_route, 100 + turn, "session.admit", admit).await;
+            assert!(reply["result"]["writerUpload"]["error"].is_null(), "turn {turn}: {reply}");
+            let uploaded = reply["result"]["writerUpload"]["uploaded"].as_u64().unwrap();
+            assert!(uploaded <= 1, "turn {turn}: {reply}");
+            if uploaded == 0 {
+                // Renewal may temporarily mark the lease uncertain; the WAL
+                // append is durable but publication waits for lease readback.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let progress = rpc(&mut a_stream, a_route, 10_000 + turn, "session.admit", params.clone()).await;
+                    assert!(progress["result"]["writerUpload"]["error"].is_null(), "{progress}");
+                    if progress["result"]["classification"]["cloudDurable"] == true { break; }
+                    assert!(tokio::time::Instant::now() < deadline, "turn {turn} never became cloud durable: {progress}");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+            assert_eq!(reply["result"]["classification"]["cloudDurable"], false, "new record cannot already be covered by the previous token");
+            offsets.insert(label, offset + raw.len() as u64);
+            assert_eq!(reply["result"]["durableOffset"], offsets[label]);
+            expected.push(json!({"stream": label, "offset": offset, "walBytes": encoded}));
+        }
+        let covered = rpc(&mut a_stream, a_route, 400, "session.admit", params.clone()).await;
+        assert_eq!(covered["result"]["classification"]["cloudDurable"], true, "{covered}");
+        let mut mismatch = params.clone(); mismatch["stream"] = "mc".into(); mismatch["fromOffset"] = 0.into(); mismatch["walBytes"] = "00".into();
+        let error = rpc_error(&mut a_stream, a_route, 401, "session.admit", mismatch).await;
+        assert_eq!(error["code"], "offset_mismatch", "{error}");
+        assert_eq!(error["expectedOffset"], offsets["mc"], "{error}");
+        tokio::task::block_in_place(|| {
+            client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&a_keys, "device_seed")), bytes::<32>(&a_keys, "control_head"), a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+            let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&a_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap().json().unwrap();
+            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() >= 4, "folds must land before takeover: {status}");
+            let roots = status["attestedRoots"].as_array().expect("each CAS must attest the current holder's roots");
+            assert!(!roots.is_empty() && roots.len() < 64, "obsolete roots must not accumulate during the original writer's life: {status}");
+            assert_eq!(status["outboxRefused"], json!([]), "{status}");
+        });
+        let handed = rpc(&mut a_stream, a_route, 402, "session.handoff", params.clone()).await;
+        assert_eq!(handed["result"]["leaseState"], "inactive", "{handed}");
+        let (b, _b_module, mut b_stream, b_route, b_log) = open_engram_route_with_storage_logged().await;
+        recover_on_fresh_machine(&mut b_stream, b_route, &url, &jwt, account, &code).await;
+        let b_keys: Value = serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        assert_ne!(bytes::<16>(&a_keys, "device_pseudonym"), bytes::<16>(&b_keys, "device_pseudonym"));
+        rpc(&mut b_stream, b_route, 403, "session.register", params.clone()).await;
+        let taken = rpc(&mut b_stream, b_route, 404, "session.force_take", take).await;
+        assert_eq!(taken["result"]["leaseState"], "active", "{taken}");
+        let read = rpc(&mut b_stream, b_route, 405, "session.read", params.clone()).await;
+        assert_eq!(read["result"]["records"], json!(expected), "cloud replay must preserve both stream labels and record boundaries");
+        let mut filtered = params.clone(); filtered["stream"] = "mc".into();
+        let read = rpc(&mut b_stream, b_route, 406, "session.read", filtered).await;
+        assert_eq!(read["result"]["records"], json!(expected.iter().filter(|record| record["stream"] == "mc").collect::<Vec<_>>()));
+        let mut next = params.clone(); next["stream"] = "mc".into(); next["fromOffset"] = offsets["mc"].into(); next["walBytes"] = "aa00ff".into();
+        let continued = rpc(&mut b_stream, b_route, 407, "session.admit", next).await;
+        assert!(continued["result"]["writerUpload"]["error"].is_null(), "{continued}");
+        assert_eq!(continued["result"]["durableOffset"], offsets["mc"] + 3, "takeover must import stream cursors: {continued}");
+        assert_eq!(b_log.lines().iter().filter(|line| line.contains("session claim cursor advanced to")).count(), 1, "the fresh device must learn the account watermark from exactly one refusal");
+        let read = rpc(&mut b_stream, b_route, 408, "session.read", params.clone()).await;
+        expected.push(json!({"stream": "mc", "offset": offsets["mc"], "walBytes": "aa00ff"}));
+        assert_eq!(read["result"]["records"], json!(expected));
+        tokio::task::block_in_place(|| {
+            client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&b_keys, "device_seed")), bytes::<32>(&b_keys, "control_head"), b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+            let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&b_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap();
+            assert_eq!(status.status, 200, "{}", status.text());
+            let status = status.json().unwrap();
+            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() >= 4, "folds must land: {status}");
+            assert_eq!(status["outboxRefused"], json!([]), "settlement must not hit the root bound: {status}");
+            assert!(status["attestedRoots"].as_array().unwrap().len() < 64, "folds must compact the protected closure: {status}");
+        });
+    });
+}

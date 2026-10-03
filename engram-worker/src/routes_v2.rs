@@ -547,6 +547,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(
                 rows_sql::RowsError::NotFound(message) | rows_sql::RowsError::Conflict(message),
             ) => Response::error(message, 409),
+            Err(rows_sql::RowsError::SessionClaimSeqConflict { watermark }) => Response::from_json(
+                &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
+            )
+            .map(|response| response.with_status(409)),
             Err(rows_sql::RowsError::Unimplemented(method)) => {
                 Response::error(format!("publish row read is not routed: {method}"), 500)
             }

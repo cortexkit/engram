@@ -12,13 +12,13 @@ pub enum UploadError {
     DeletePendingReuse,
     RetiredId,
     ObjectIdBoundDifferently,
-    ClaimSeqConflict,
+    ClaimSeqConflict { watermark: u64 },
     CloudPlaneVersionMismatch,
     Rejected(String),
 }
 ```
 
-`Rejected(String)` survives for failures that are not members of the terminal set, including transport failures, malformed error responses, and unknown server codes. It is not a terminal refusal and never consumes a pending tail claim. The terminal set remains enforceable because every known terminal wire code has an explicit enum variant, the decoder matches those codes before the catch-all, and the exhaustive Broca scenario test compares this variant list with the scenario table below. Adding a server terminal code, an enum variant, or a scenario row alone therefore fails CI.
+`Rejected(String)` survives for failures that are not members of the terminal set, including transport failures, malformed error responses, and unknown server codes. It is not a terminal refusal and never consumes a pending tail claim. The terminal set remains enforceable because every known terminal wire code has an explicit enum variant, the decoder matches those codes before the catch-all, and `session_upload_refusals_keep_the_closed_typed_contract` pins their wire mappings. The scenario table below describes how the writer schedules retries and handles each upload refusal.
 
 `cloud_plane_version_mismatch` is a member of this closed typed set. The module-side version preflight is implemented by the cutover-tooling slice, but its wire and writer contract is fixed here.
 
@@ -32,11 +32,17 @@ An error body is JSON with a required string field named `code`. The writer deco
 | `409` | `{"code":"delete_pending_reuse"}` | `DeletePendingReuse` |
 | `409` | `{"code":"retired_id"}` | `RetiredId` |
 | `409` | `{"code":"object_id_bound_differently"}` | `ObjectIdBoundDifferently` |
-| `409` | `{"code":"claim_seq_conflict"}` | `ClaimSeqConflict` |
+| `409` | `{"code":"claim_seq_conflict","watermark":N}` | `ClaimSeqConflict { watermark: N }` |
 | `426` | `{"code":"cloud_plane_version_mismatch"}` | `CloudPlaneVersionMismatch` |
 | any other status/body pair, including a known code under the wrong status | arbitrary | `Rejected(String)` |
 
 A `429` `batch_floor` body without a positive integer `retryAfterDoMs` is malformed and maps to `Rejected(String)`; there is no guessed retry delay. Each typed refusal test observes both the wire status/body and the resulting enum variant.
+
+A `claim_seq_conflict` without an unsigned integer `watermark` is malformed.
+The writer persists `max(local, watermark)` and rebuilds with fresh immutable
+object ids, retrying the session operation once. A second conflict is an error,
+not a loop. This lets a newly enrolled device continue a session without a
+cross-object watermark read on every lease observation.
 
 The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectIdBoundDifferently`, and `ClaimSeqConflict`) consume `PendingTailClaim` and advance `claim_seq`, forcing the next attempt to derive a fresh object id. `CloudPlaneVersionMismatch` also stops the current attempt but does not advance `claim_seq`: the client must upgrade before retrying. `BatchFloor` and `Rejected` preserve the pending attempt for retry.
 
@@ -77,6 +83,11 @@ pub struct PendingTailClaim {
 }
 ```
 
+The historical pending-row names `wire_len` and `wire_b3` hold the immutable
+WAL plaintext length and digest. `TailUploader::wire_metadata` derives the exact
+sealed-wire length and digest under the persisted generation and key epoch;
+those sealed values go into the account claim and the token's `ObjRef`.
+
 Ambiguous PUT and finalize retries reuse all nine fields byte-for-byte. Frames made durable after installation wait for the next claim. A key rotation invalidates the attempt through `ObjectIdBoundDifferently`; it never reseals new bytes under the old object id.
 
 ## Broca scenario matrix
@@ -85,7 +96,7 @@ The scenario is the owner of the named variant and must assert the status, `code
 
 | variant | `broca_harness` scenario | required schedule/assertion |
 |---|---|---|
-| `BatchFloor` | S1 | `429` plus retry delay preserves the pending claim and schedules retry at `retry_after_do_ms`. |
+| `BatchFloor` | S1 | `429` plus retry delay preserves the pending claim and schedules retry after the server delay, capped at 30 seconds before re-observation. |
 | `Rejected` | S2 | an unknown refusal remains retryable and preserves the immutable pending claim across restart. |
 | `ClaimSeqConflict` | S3 | abort followed by retry consumes the stale pending claim, advances `claim_seq`, and reaches `Live` within the second sequence. |
 | `ObjectIdBoundDifferently` | S4 | rotation between claim and retry consumes the pending claim and derives a fresh object id before resealing. |
@@ -100,11 +111,73 @@ The deterministic schedule test additionally pins abort/retry (S3), key rotation
 The contract and scenario matrix stay green under:
 
 ```text
-cargo test --locked -p engram-module --example broca_harness
+cargo gate -p engram-module --bin ck-engram session
 ```
 
-The deployment pairing command remains an operational check, not a hermetic CI dependency:
+The real-Worker lifecycle gate includes both `host` and `mc` labels without
+interpreting either producer's payload:
 
 ```text
-cargo run --locked -p engram-module --example broca_harness -- --all --worker-url <dev-worker-url> --jwt-seed .dev-secrets/jwt-seed
+ENGRAM_REQUIRE_WORKER_RUNTIME=1 cargo gate -p engram-module --test it session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker
 ```
+
+This checkout has no `broca_harness` example; the concrete
+gates above exercise the shipped writer and real Worker instead.
+
+## Opaque producer records and cloud replay
+
+`session.admit` retains `walBytes` (hexadecimal bytes) and accepts an optional
+`stream` label (1–64 UTF-8 bytes, default `host`). One admission is one record.
+Engram length-frames the label, stream byte offset, and payload; neither packing
+nor folding relies on a producer's bytes being self-delimiting. `durableOffset`
+is the stream's locally durable byte end. An optional `fromOffset` must equal
+that end; `offset_mismatch` returns `expectedOffset` and `stream` without appending.
+Oversized records are refused before claim allocation or network I/O; the slab
+plaintext ceiling is 3 MiB including engram's record framing (leaving room
+under the 4 MiB sealed-wire cap).
+
+`session.read` reads the authenticated cloud copy, not local admission state.
+It returns ordered `{stream, offset, walBytes}` records and `durableOffsets`,
+optionally filtered by `stream`. Takeover verifies the token, signed folds, and
+every referenced object before importing the records to the new device's WAL.
+Local records that disagree with the cloud prefix refuse takeover.
+
+Cloud durability is a separate position from the locally fsynced watermark.
+The checkpoint's `last_seq` advances only through uploaded records, including
+when batch-floor backpressure interrupts a backlog. An admission containing a
+new record cannot report that record already covered by the preceding token.
+Unknown cloud observations never prove durability.
+
+## Checkpoints, folds, and bounded roots
+
+The writer uploads the token object before replacing its cloud head. Tail
+references retain both plaintext digest/length and sealed-wire digest/length.
+Claim sequences are consumed durably before clearing successful or terminal
+upload intent, independently of token replacement. A lost replacement response
+is reconciled from the cloud head before local WAL replay.
+
+A fold is a signed commit whose items are opaque `WalSegment` data references.
+It is stored in a **Slab envelope**, not a generation Manifest, and referenced
+by `TokenBody::folded_commit`. The module repacks records into new data slabs,
+clears the token's individual tails, and protects the complete fold closure.
+This does not interpret transcript kinds or snapshot contents. The signed
+ancestry-header archive remains a separate `TokenHeaderArchive` object.
+
+The Worker stores live signed headers and archived signed headers as per-fact
+rows, bounded by the core model's interval and cumulative archive limits.
+`lease_read` returns `headerInterval`, `cumulativeArchiveIndex`, and
+`lastCasWasFold`; a fold archives only prior headers and starts the live interval
+with its own header. Archives omitted by a new cumulative index are removed
+from both the model and SQL persistence. After every confirmed token replacement,
+the writer re-attests the current full protected set, replacing obsolete roots.
+
+The v2 HTTP path authenticates devices at the edge and does not mint the core
+model's account authorization handles. The legacy acknowledgement cursor and
+handle helpers are compatibility/model infrastructure, not a live HTTP
+acknowledgement protocol.
+
+Lease renewal runs independently of the capture/publication guard and the
+session upload lock. It mints credentials once with a five-second deadline and
+uses server time for lease expiry; it does not replay the control chain or
+re-attest roots on each tick. Slow uploads run in a separate job. Released leases
+retain their fencing term, and the next acquire advances it.

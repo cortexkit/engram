@@ -2,7 +2,9 @@
 
 use crate::account_do::rows_sql::{SqlBackend, SqlParam};
 use engram_core::cloud::gateway::SESSION_ATTEST_DEVICE_CAP;
-use engram_core::cloud::token::MAX_PROTECTED_UNION;
+use engram_core::cloud::token::{
+    HEADER_INTERVAL_LIMIT, MAX_CUMULATIVE_ARCHIVES, MAX_PROTECTED_UNION,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -68,6 +70,21 @@ pub struct SessionOutboxRefusalRow {
 pub enum SessionEffect {
     SetLease(Option<SessionLeaseRow>),
     SetTokenHead(SessionTokenHeadRow),
+    AppendHeader {
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    ClearHeaderInterval,
+    AppendArchiveHeader {
+        archive_id: [u8; 16],
+        ordinal: u32,
+        bytes: Vec<u8>,
+    },
+    RemoveArchive([u8; 16]),
+    SetFoldRegisters {
+        last_cas_was_fold: bool,
+        archive_ids: Vec<[u8; 16]>,
+    },
     SetRoots(SessionRootsRow),
     SetOutbox(SessionOutboxRow),
     RemoveOutbox(u64),
@@ -102,6 +119,8 @@ impl std::error::Error for SessionRowsError {}
 pub trait SessionRows {
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError>;
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError>;
+    fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError>;
+    fn fold_registers(&self) -> std::result::Result<(bool, Vec<[u8; 16]>), SessionRowsError>;
     fn roots(
         &self,
         device: &[u8; 16],
@@ -131,6 +150,10 @@ pub trait SessionRows {
 pub struct MemSessionRows {
     pub lease: Option<SessionLeaseRow>,
     pub token_head: Option<SessionTokenHeadRow>,
+    pub headers: std::collections::BTreeMap<u64, Vec<u8>>,
+    pub archives: std::collections::BTreeMap<([u8; 16], u32), Vec<u8>>,
+    pub last_cas_was_fold: bool,
+    pub archive_ids: Vec<[u8; 16]>,
     pub roots: std::collections::BTreeMap<[u8; 16], SessionRootsRow>,
     pub outbox: std::collections::BTreeMap<u64, SessionOutboxRow>,
     pub outbox_refusals: std::collections::BTreeMap<u64, SessionOutboxRefusalRow>,
@@ -139,6 +162,12 @@ pub struct MemSessionRows {
 }
 
 impl SessionRows for MemSessionRows {
+    fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError> {
+        Ok(self.headers.values().cloned().collect())
+    }
+    fn fold_registers(&self) -> std::result::Result<(bool, Vec<[u8; 16]>), SessionRowsError> {
+        Ok((self.last_cas_was_fold, self.archive_ids.clone()))
+    }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError> {
         Ok(self.lease.clone())
     }
@@ -195,6 +224,27 @@ impl SessionRows for MemSessionRows {
             match effect {
                 SessionEffect::SetLease(lease) => self.lease = lease.clone(),
                 SessionEffect::SetTokenHead(head) => self.token_head = Some(head.clone()),
+                SessionEffect::AppendHeader { seq, bytes } => {
+                    self.headers.insert(*seq, bytes.clone());
+                }
+                SessionEffect::ClearHeaderInterval => self.headers.clear(),
+                SessionEffect::AppendArchiveHeader {
+                    archive_id,
+                    ordinal,
+                    bytes,
+                } => {
+                    self.archives.insert((*archive_id, *ordinal), bytes.clone());
+                }
+                SessionEffect::RemoveArchive(id) => {
+                    self.archives.retain(|(archive_id, _), _| archive_id != id)
+                }
+                SessionEffect::SetFoldRegisters {
+                    last_cas_was_fold,
+                    archive_ids,
+                } => {
+                    self.last_cas_was_fold = *last_cas_was_fold;
+                    self.archive_ids = archive_ids.clone();
+                }
                 SessionEffect::SetRoots(roots) => {
                     self.roots.insert(roots.device, roots.clone());
                 }
@@ -257,6 +307,74 @@ pub enum SessionRequest {
     OutboxRead,
 }
 
+fn token_header_effects(
+    rows: &impl SessionRows,
+    payload: &[u8],
+    seq: u64,
+    term: u64,
+    holder: [u8; 16],
+    header_hash: [u8; 32],
+    blob_b3: [u8; 32],
+) -> std::result::Result<Vec<SessionEffect>, SessionRowsError> {
+    use engram_core::cloud::session_gateway::TokenCasRequest;
+    let request = TokenCasRequest::decode_with_optional_ack(payload)
+        .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
+    let header = &request.ancestry_header;
+    if header.body.token_seq != seq
+        || header.body.term != term
+        || header.body.holder != holder
+        || header.hash().ok() != Some(header_hash)
+        || request.new_blob.wire_b3() != blob_b3
+    {
+        return Err(SessionRowsError::Conflict("token_header_binding_mismatch"));
+    }
+    let interval = rows.header_interval()?;
+    if interval.len() >= HEADER_INTERVAL_LIMIT && request.fold_marker.is_none() {
+        return Err(SessionRowsError::Conflict("header_interval_requires_fold"));
+    }
+    let (_, mut archive_ids) = rows.fold_registers()?;
+    let mut effects = Vec::new();
+    if let Some(marker) = &request.fold_marker {
+        if marker.cumulative_index.len() > MAX_CUMULATIVE_ARCHIVES
+            || !marker
+                .cumulative_index
+                .iter()
+                .any(|reference| reference.object_id == marker.archive.object_id)
+            || archive_ids.contains(&marker.archive.object_id)
+        {
+            return Err(SessionRowsError::Conflict("invalid_fold"));
+        }
+        let retained: Vec<_> = marker
+            .cumulative_index
+            .iter()
+            .map(|reference| reference.object_id)
+            .collect();
+        for id in archive_ids.iter().filter(|id| !retained.contains(id)) {
+            effects.push(SessionEffect::RemoveArchive(*id));
+        }
+        for (ordinal, bytes) in interval.into_iter().enumerate() {
+            effects.push(SessionEffect::AppendArchiveHeader {
+                archive_id: marker.archive.object_id,
+                ordinal: ordinal as u32,
+                bytes,
+            });
+        }
+        archive_ids = retained;
+        effects.push(SessionEffect::ClearHeaderInterval);
+    }
+    effects.push(SessionEffect::AppendHeader {
+        seq,
+        bytes: header
+            .canonical_bytes()
+            .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?,
+    });
+    effects.push(SessionEffect::SetFoldRegisters {
+        last_cas_was_fold: request.fold_marker.is_some(),
+        archive_ids,
+    });
+    Ok(effects)
+}
+
 pub fn process_session_request(
     rows: &impl SessionRows,
     request: SessionRequest,
@@ -315,7 +433,12 @@ pub fn process_session_request(
             if lease.holder != holder || lease.term != term {
                 return Err(SessionRowsError::Conflict("lease_mismatch"));
             }
-            Ok(vec![SessionEffect::SetLease(None)])
+            // Keep the term after release so a successor cannot reuse an old
+            // fencing term when it acquires this session.
+            let mut released = lease;
+            released.holder = [0; 16];
+            released.expires_at = 0;
+            Ok(vec![SessionEffect::SetLease(Some(released))])
         }
         SessionRequest::TokenHeadCas {
             object_id,
@@ -342,10 +465,19 @@ pub fn process_session_request(
             if rows.token_head()?.as_ref().map(|head| head.seq) != expected_seq {
                 return Err(SessionRowsError::Conflict("token_head_mismatch"));
             }
-            if expected_seq.map_or(seq != 0, |expected| seq != expected.saturating_add(1)) {
+            if expected_seq.map_or(seq > 1, |expected| seq != expected.saturating_add(1)) {
                 return Err(SessionRowsError::Conflict("token_sequence_gap"));
             }
-            Ok(vec![
+            let mut effects = token_header_effects(
+                rows,
+                &outbox_payload,
+                seq,
+                term,
+                holder,
+                header_hash,
+                blob_b3,
+            )?;
+            effects.extend([
                 SessionEffect::SetTokenHead(SessionTokenHeadRow {
                     object_id,
                     seq,
@@ -356,7 +488,8 @@ pub fn process_session_request(
                     seq,
                     payload: outbox_payload,
                 }),
-            ])
+            ]);
+            Ok(effects)
         }
         SessionRequest::SessionRootsAttest { device, mut roots } => {
             roots.sort_unstable();
@@ -566,6 +699,8 @@ pub fn lease_status(
 ) -> std::result::Result<serde_json::Value, SessionRowsError> {
     let lease = rows.lease()?;
     let token = rows.token_head()?;
+    let headers = rows.header_interval()?;
+    let (last_cas_was_fold, archive_ids) = rows.fold_registers()?;
     let attested_roots = roots_device
         .map(|device| rows.roots(&device))
         .transpose()?
@@ -589,7 +724,8 @@ pub fn lease_status(
         .collect::<Vec<_>>();
     let mut status = serde_json::json!({
         "currentAcquireId": lease.as_ref().map(|row| hex(&row.acquire_id)),
-        "holder": lease.as_ref().map(|row| hex(&row.holder)),
+        "holder": lease.as_ref().filter(|row| row.holder != [0; 16]).map(|row| hex(&row.holder)),
+        "nowDoMs": now,
         "term": lease.as_ref().map(|row| row.term),
         "expiryDoMs": lease.as_ref().map(|row| row.expires_at),
         "unexpired": lease.as_ref().is_some_and(|row| row.expires_at > now),
@@ -597,6 +733,9 @@ pub fn lease_status(
         "currentObjectId": token.as_ref().map(|row| hex(&row.object_id)),
         "currentBlobB3": token.as_ref().map(|row| hex(&row.blob_b3)),
         "currentHeaderHash": token.as_ref().map(|row| hex(&row.header_hash)),
+        "headerInterval": headers.iter().map(|header| hex(header)).collect::<Vec<_>>(),
+        "cumulativeArchiveIndex": archive_ids.iter().map(|id| hex(id)).collect::<Vec<_>>(),
+        "lastCasWasFold": last_cas_was_fold,
         "attestedRoots": attested_roots,
         "outboxRefused": refused,
     });
@@ -641,6 +780,9 @@ const DROP_V2_SESSION_SNAPSHOT_TABLE: &str = "DROP TABLE IF EXISTS v2_session_ro
 
 const KIND_LEASE: &str = "lease";
 const KIND_TOKEN_HEAD: &str = "token_head";
+const KIND_HEADER: &str = "header";
+const KIND_ARCHIVE_HEADER: &str = "archive_header";
+const KIND_FOLD: &str = "fold";
 const KIND_ROOTS: &str = "roots";
 const KIND_OUTBOX: &str = "outbox";
 const KIND_OUTBOX_REFUSED: &str = "outbox_refused";
@@ -760,6 +902,22 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError> {
         self.read_json(KIND_TOKEN_HEAD)
     }
+    fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError> {
+        let (rows, _) = self
+            .sql
+            .query_typed::<V2SessionValue>(
+                "SELECT value FROM v2_session_facts WHERE kind=? ORDER BY row_key LIMIT ?",
+                &[
+                    SqlParam::Text(KIND_HEADER.into()),
+                    SqlParam::Integer(HEADER_INTERVAL_LIMIT as i64),
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok(rows.into_iter().map(|row| row.value).collect())
+    }
+    fn fold_registers(&self) -> std::result::Result<(bool, Vec<[u8; 16]>), SessionRowsError> {
+        Ok(self.read_json(KIND_FOLD)?.unwrap_or_default())
+    }
 
     fn roots(
         &self,
@@ -862,6 +1020,37 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 SessionEffect::SetLease(Some(row)) => self.write_json(KIND_LEASE, row)?,
                 SessionEffect::SetLease(None) => self.delete_value(KIND_LEASE, &SINGLETON_KEY)?,
                 SessionEffect::SetTokenHead(row) => self.write_json(KIND_TOKEN_HEAD, row)?,
+                SessionEffect::AppendHeader { seq, bytes } => {
+                    self.write_value(KIND_HEADER, &seq.to_be_bytes(), bytes.clone())?
+                }
+                SessionEffect::AppendArchiveHeader {
+                    archive_id,
+                    ordinal,
+                    bytes,
+                } => {
+                    let mut key = archive_id.to_vec();
+                    key.extend_from_slice(&ordinal.to_be_bytes());
+                    self.write_value(KIND_ARCHIVE_HEADER, &key, bytes.clone())?;
+                }
+                SessionEffect::RemoveArchive(id) => {
+                    let mut start = id.to_vec();
+                    start.extend_from_slice(&0u32.to_be_bytes());
+                    let mut end = id.to_vec();
+                    end.extend_from_slice(&u32::MAX.to_be_bytes());
+                    self.sql.execute("DELETE FROM v2_session_facts WHERE kind=? AND row_key>=? AND row_key<=?", &[SqlParam::Text(KIND_ARCHIVE_HEADER.into()), SqlParam::Blob(start), SqlParam::Blob(end)]).map_err(storage_error)?;
+                }
+                SessionEffect::ClearHeaderInterval => {
+                    self.sql
+                        .execute(
+                            "DELETE FROM v2_session_facts WHERE kind=?",
+                            &[SqlParam::Text(KIND_HEADER.into())],
+                        )
+                        .map_err(storage_error)?;
+                }
+                SessionEffect::SetFoldRegisters {
+                    last_cas_was_fold,
+                    archive_ids,
+                } => self.write_json(KIND_FOLD, &(*last_cas_was_fold, archive_ids))?,
                 SessionEffect::SetRoots(row) => {
                     self.write_value(KIND_ROOTS, &row.device, row.roots.concat())?
                 }
@@ -891,10 +1080,136 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
 }
 
 #[cfg(test)]
+fn test_cas_request(
+    holder: [u8; 16],
+    term: u64,
+    seq: u64,
+    expected_seq: Option<u64>,
+) -> SessionRequest {
+    use engram_core::cloud::session_gateway::TokenCasRequest;
+    use engram_core::cloud::token::{AncestryHeader, TokenBlob, TokenBody, TokenHints, TOKEN_FMT};
+    use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let body = TokenBody {
+        fmt: TOKEN_FMT,
+        account_id: [1; 16],
+        session_ref: [2; 16],
+        term,
+        account_generation: 1,
+        holder,
+        token_seq: seq,
+        predecessor_token_hash: [0; 32],
+        control_head: [0; 32],
+        lineage_id: [2; 16],
+        last_seq: 0,
+        fence_epoch: term,
+        folded_commit: None,
+        tails: vec![],
+        hints: TokenHints {
+            segment_id: [0; 16],
+            end_offset: 0,
+            end_hash: [0; 32],
+        },
+    };
+    let mut object_id = [1; 16];
+    object_id[8..].copy_from_slice(&seq.to_le_bytes());
+    let blob = TokenBlob::seal(
+        object_id,
+        &[8; 32],
+        &ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [3; 16],
+            object_id,
+            object_type: ObjectType::Token,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        },
+        &[9; 24],
+        &body.sign(&key).unwrap(),
+    )
+    .unwrap();
+    let header =
+        AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &key).unwrap();
+    let blob_b3 = blob.wire_b3();
+    let header_hash = header.hash().unwrap();
+    let outbox_payload = TokenCasRequest {
+        expected_term: term,
+        expected_blob_b3: [0; 32],
+        new_blob: blob,
+        ancestry_header: header,
+        fold_marker: None,
+        protected_union: vec![],
+    }
+    .encode_with_ack(0)
+    .unwrap();
+    SessionRequest::TokenHeadCas {
+        object_id,
+        holder,
+        term,
+        expected_seq,
+        seq,
+        blob_b3,
+        header_hash,
+        outbox_payload,
+    }
+}
+
+#[cfg(test)]
 mod v2_row_tests {
     use super::{
         process_session_request, MemSessionRows, SessionRequest, SessionRows, SessionRowsError,
     };
+
+    #[test]
+    fn released_lease_keeps_fencing_term_for_readback_and_successor() {
+        let mut rows = MemSessionRows::default();
+        for request in [
+            SessionRequest::LeaseAcquire {
+                acquire_id: [1; 16],
+                holder: [2; 16],
+                force: false,
+                expires_at: 60_001,
+            },
+            SessionRequest::LeaseRelease {
+                holder: [2; 16],
+                term: 1,
+            },
+        ] {
+            let effects = process_session_request(&rows, request, 1).unwrap();
+            rows.apply(&effects).unwrap();
+        }
+        let read = super::lease_status(&rows, 1, None, false).unwrap();
+        assert_eq!(
+            read["term"], 1,
+            "release readback must identify the released term"
+        );
+        assert_eq!(read["unexpired"], false);
+        let effects = process_session_request(
+            &rows,
+            SessionRequest::LeaseAcquire {
+                acquire_id: [3; 16],
+                holder: [4; 16],
+                force: false,
+                expires_at: 60_002,
+            },
+            2,
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(
+            super::lease_status(&rows, 2, None, false).unwrap()["term"],
+            2
+        );
+    }
+
+    #[test]
+    fn empty_session_exposes_fold_registers() {
+        let rows = MemSessionRows::default();
+        let status = super::lease_status(&rows, 1, None, false).unwrap();
+        assert_eq!(status["headerInterval"], serde_json::json!([]));
+        assert_eq!(status["cumulativeArchiveIndex"], serde_json::json!([]));
+        assert_eq!(status["lastCasWasFold"], serde_json::json!(false));
+    }
 
     #[test]
     fn session_rows_apply_lease_token_roots_and_outbox_atomically() {
@@ -911,24 +1226,17 @@ mod v2_row_tests {
         )
         .unwrap();
         rows.apply(&effects).unwrap();
-        let effects = process_session_request(
-            &rows,
-            SessionRequest::TokenHeadCas {
-                object_id: [8; 16],
-                holder: [1; 16],
-                term: 1,
-                expected_seq: None,
-                seq: 0,
-                blob_b3: [2; 32],
-                header_hash: [3; 32],
-                outbox_payload: vec![4],
-            },
-            2,
-        )
-        .unwrap();
+        let effects =
+            process_session_request(&rows, super::test_cas_request([1; 16], 1, 0, None), 2)
+                .unwrap();
         rows.apply(&effects).unwrap();
         assert_eq!(rows.token_head().unwrap().unwrap().seq, 0);
-        assert_eq!(rows.outbox(0).unwrap().unwrap().payload, vec![4]);
+        let SessionRequest::TokenHeadCas { outbox_payload, .. } =
+            super::test_cas_request([1; 16], 1, 0, None)
+        else {
+            unreachable!()
+        };
+        assert_eq!(rows.outbox(0).unwrap().unwrap().payload, outbox_payload);
 
         let effects = process_session_request(
             &rows,
@@ -1214,22 +1522,18 @@ mod sql_fact_row_tests {
                 } else {
                     rng.below(6)
                 };
-                SessionRequest::TokenHeadCas {
-                    object_id: [rng.below(3) as u8; 16],
-                    holder: lease
+                super::test_cas_request(
+                    lease
                         .as_ref()
                         .filter(|_| current)
                         .map_or_else(|| holder(rng), |lease| lease.holder),
-                    term: lease
+                    lease
                         .as_ref()
                         .filter(|_| current)
                         .map_or_else(|| rng.below(4), |lease| lease.term),
-                    expected_seq,
                     seq,
-                    blob_b3: [rng.below(2) as u8; 32],
-                    header_hash: [rng.below(2) as u8; 32],
-                    outbox_payload: vec![rng.below(256) as u8; rng.below(5) as usize],
-                }
+                    expected_seq,
+                )
             }
             5 => SessionRequest::SessionRootsAttest {
                 device: [rng.below(4) as u8; 16],
@@ -1351,6 +1655,192 @@ mod sql_fact_row_tests {
     }
 
     #[test]
+    fn sql_and_memory_fold_registers_match_core_gateway_past_513_folds() {
+        use engram_core::cloud::session_gateway::{
+            request_wire, SessionGateway, SessionHandle, SessionResult, TokenCasRequest,
+            OP_CLASS_TOKEN_CAS,
+        };
+        use engram_core::cloud::token::{AncestryHeader, FoldMarker, ObjRef};
+        use engram_core::signed_req::{sign_req, Operation};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let handle_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let mut model = SessionGateway::fresh();
+        model
+            .register_session(
+                [1; 16],
+                [2; 16],
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        model
+            .register_device([1; 16], key.verifying_key().to_bytes())
+            .unwrap();
+        model.acquire([8; 16], [1; 16], false, 0).unwrap();
+        let mut memory = MemSessionRows::default();
+        let (_, mut sql) = sql_rows();
+        for rows in [
+            &mut memory as &mut dyn SessionRows,
+            &mut sql as &mut dyn SessionRows,
+        ] {
+            rows.apply(&[SessionEffect::SetLease(Some(super::SessionLeaseRow {
+                acquire_id: [8; 16],
+                holder: [1; 16],
+                term: 1,
+                expires_at: 5_000_000,
+            }))])
+            .unwrap();
+        }
+        for seq in 1..=600u64 {
+            let SessionRequest::TokenHeadCas {
+                object_id,
+                blob_b3,
+                outbox_payload,
+                ..
+            } = super::test_cas_request([1; 16], 1, seq, (seq > 1).then_some(seq - 1))
+            else {
+                unreachable!()
+            };
+            let mut request = TokenCasRequest::decode_with_optional_ack(&outbox_payload).unwrap();
+            request.expected_blob_b3 = model.state().registers.current_blob_b3;
+            request.ancestry_header.body.predecessor_header_hash =
+                model.state().registers.current_header_hash;
+            let mut archive_id = [0xA0; 16];
+            archive_id[8..].copy_from_slice(&seq.to_le_bytes());
+            if seq > 1 {
+                let archive = ObjRef {
+                    object_id: archive_id,
+                    digest: [1; 32],
+                    encoding_id: 0,
+                    key_epoch: 0,
+                    raw_len: 1,
+                    wire_len: 1,
+                    wire_b3: [1; 32],
+                };
+                request.fold_marker =
+                    Some(FoldMarker::new(archive.clone(), vec![archive]).unwrap());
+                request.protected_union = vec![archive_id];
+            }
+            request.ancestry_header = AncestryHeader::sign(
+                request.ancestry_header.body.clone(),
+                blob_b3,
+                request.fold_marker.as_ref(),
+                &key,
+            )
+            .unwrap();
+            let payload = request.encode_with_ack(seq - 1).unwrap();
+            let row_request = SessionRequest::TokenHeadCas {
+                object_id,
+                holder: [1; 16],
+                term: 1,
+                expected_seq: (seq > 1).then_some(seq - 1),
+                seq,
+                blob_b3,
+                header_hash: request.ancestry_header.hash().unwrap(),
+                outbox_payload: payload.clone(),
+            };
+            let now = seq * 2500;
+            model.renew([1; 16], 1, now).unwrap();
+            let mut nonce = [0; 24];
+            nonce[..8].copy_from_slice(&seq.to_le_bytes());
+            let signed = sign_req(
+                &key,
+                [1; 16],
+                Operation::TokenHeadCas,
+                [2; 32],
+                &payload,
+                [3; 16],
+                nonce,
+                now + 60_000,
+                [0; 32],
+                1,
+            );
+            let handle = SessionHandle::sign(
+                SessionHandle {
+                    handle_id: object_id,
+                    authorization_seq: seq,
+                    signer_pseudonym: [1; 16],
+                    account_generation: 1,
+                    op_class: OP_CLASS_TOKEN_CAS,
+                    session_ref: [2; 16],
+                    request_digest: SessionHandle::digest_for(&signed, &payload),
+                    expiry_do_ms: now + 60_000,
+                    handle_key_generation: 1,
+                    sig: [0; 64],
+                },
+                &handle_key,
+            );
+            assert_eq!(
+                model.process(&request_wire(&signed, &handle, &payload), now),
+                Ok(SessionResult::TokenCasAccepted { token_seq: seq })
+            );
+            model.ack_settlement(seq).unwrap();
+            for status in [
+                {
+                    step(&mut memory, row_request.clone(), now).unwrap();
+                    lease_status(&memory, now, None, false).unwrap()
+                },
+                {
+                    step(&mut sql, row_request, now).unwrap();
+                    lease_status(&sql, now, None, false).unwrap()
+                },
+            ] {
+                let snapshot = model.snapshot();
+                assert_eq!(
+                    status["headerInterval"],
+                    serde_json::json!(snapshot
+                        .header_interval
+                        .iter()
+                        .map(|bytes| super::hex(bytes))
+                        .collect::<Vec<_>>())
+                );
+                assert_eq!(
+                    status["cumulativeArchiveIndex"],
+                    serde_json::json!(snapshot
+                        .registers
+                        .cumulative_archive_index
+                        .iter()
+                        .map(|id| super::hex(id))
+                        .collect::<Vec<_>>())
+                );
+                assert_eq!(
+                    status["lastCasWasFold"],
+                    snapshot.registers.last_cas_was_fold
+                );
+            }
+            let snapshot = model.snapshot();
+            assert!(snapshot.header_archives.len() <= 1);
+            engram_core::cloud::session_gateway::SessionGateway::load(
+                engram_core::cloud::session_gateway::SessionState::from_hydration(snapshot.clone()),
+            )
+            .unwrap();
+            let (stored, _) = sql
+                .sql
+                .query_typed::<super::V2SessionValue>(
+                    "SELECT value FROM v2_session_facts WHERE kind=? ORDER BY row_key",
+                    &[SqlParam::Text(super::KIND_ARCHIVE_HEADER.into())],
+                )
+                .unwrap();
+            let expected: Vec<_> = snapshot
+                .header_archives
+                .values()
+                .flatten()
+                .cloned()
+                .collect();
+            assert_eq!(
+                stored.into_iter().map(|row| row.value).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                memory.archives.values().cloned().collect::<Vec<_>>(),
+                expected
+            );
+            model.drain_committed();
+        }
+    }
+
+    #[test]
     fn attest_roots_cap_refuses_one_root_over_by_name() {
         roots_cap_refuses_one_root_over(&mut MemSessionRows::default());
         roots_cap_refuses_one_root_over(&mut sql_rows().1);
@@ -1378,18 +1868,16 @@ mod sql_fact_row_tests {
         for seq in 0..32u64 {
             step(
                 &mut rows,
-                SessionRequest::TokenHeadCas {
-                    object_id: [3; 16],
-                    holder: [2; 16],
-                    term: 1,
-                    expected_seq: seq.checked_sub(1),
-                    seq,
-                    blob_b3: [4; 32],
-                    header_hash: [5; 32],
-                    outbox_payload: vec![0xAB; LARGE_OUTBOX_PAYLOAD],
-                },
+                super::test_cas_request([2; 16], 1, seq, seq.checked_sub(1)),
                 2,
             )
+            .unwrap();
+            // Payload size is a storage-layout probe, independent of the
+            // valid header used to exercise the CAS transition above.
+            rows.apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                seq,
+                payload: vec![0xAB; LARGE_OUTBOX_PAYLOAD],
+            })])
             .unwrap();
         }
         for index in 0..SESSION_ATTEST_DEVICE_CAP {

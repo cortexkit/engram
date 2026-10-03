@@ -74,6 +74,7 @@ const PURGE_OP: &str = "engram.purge";
 const UNENROLL_OP: &str = "engram.unenroll";
 const QUOTA_SET_OP: &str = "engram.quota_set";
 const SESSION_ADMIT_OP: &str = "session.admit";
+const SESSION_READ_OP: &str = "session.read";
 const SESSION_STOP_EVAL_OP: &str = "session.stop_eval";
 const SESSION_SEED_FENCE_OP: &str = "session.seed_fence";
 const SESSION_STATUS_OP: &str = "session.status";
@@ -1788,6 +1789,7 @@ struct EngramState {
     /// instead of being discovered by a waiting client. Microsecond
     /// lock discipline: insert/remove/scan only, never held across work.
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
+    session_lane: std::sync::Mutex<()>,
 }
 
 #[cfg(test)]
@@ -1808,6 +1810,7 @@ impl Default for EngramState {
             ),
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_lane: Default::default(),
         }
     }
 }
@@ -5958,8 +5961,29 @@ impl EngramState {
                 row
             }
         };
-        // Broca supplies the just-fsynced turn increment as hexadecimal
-        // bytes; SQLite commits it before the writer may read its watermark.
+        // Producer records are length-framed by engram; opaque payloads need
+        // not be self-delimiting for another device to replay them exactly.
+        let stream = params.get("stream").map_or(Ok("host"), |value| {
+            value
+                .as_str()
+                .ok_or(("invalid_request".into(), "stream must be a string".into()))
+        })?;
+        let local_end = store
+            .session_wal_watermark(session_ref)
+            .map_err(store_error)?;
+        let ends = store
+            .session_stream_offsets(session_ref)
+            .map_err(store_error)?;
+        let offset = ends.get(stream).copied().unwrap_or(0);
+        if let Some(from) = params.get("fromOffset") {
+            if from.as_u64() != Some(offset) {
+                return Err((
+                    "offset_mismatch".into(),
+                    json!({"expectedOffset": offset, "stream": stream}).to_string(),
+                ));
+            }
+        }
+        let mut durable_offset = offset;
         let admitted_wal_seq = params
             .get("walBytes")
             .and_then(serde_json::Value::as_str)
@@ -5968,9 +5992,45 @@ impl EngramState {
                     "invalid_request".to_string(),
                     "walBytes must be hexadecimal".to_string(),
                 ))?;
-                store
-                    .append_session_wal(session_ref, &bytes)
-                    .map_err(store_error)
+                let record = session::records::Record {
+                    stream: stream.into(),
+                    offset,
+                    bytes,
+                };
+                let encoded = session::records::encode(&record)
+                    .map_err(|error| ("invalid_request".into(), error))?;
+                if encoded.len() > session::writer::MAX_RECORD_BYTES {
+                    return Err((
+                        "record_too_large".into(),
+                        "record exceeds the slab plaintext ceiling".into(),
+                    ));
+                }
+                match store
+                    .append_session_record(
+                        session_ref,
+                        stream,
+                        params.get("fromOffset").and_then(serde_json::Value::as_u64),
+                        record.bytes.len() as u64,
+                        |offset| {
+                            session::records::encode(&session::records::Record {
+                                offset,
+                                ..record.clone()
+                            })
+                        },
+                    )
+                    .map_err(store_error)?
+                {
+                    engram_store::SessionRecordAppend::Appended {
+                        seq, end_offset, ..
+                    } => {
+                        durable_offset = end_offset;
+                        Ok(seq)
+                    }
+                    engram_store::SessionRecordAppend::OffsetMismatch { expected_offset } => Err((
+                        "offset_mismatch".into(),
+                        json!({"expectedOffset": expected_offset, "stream": stream}).to_string(),
+                    )),
+                }
             })
             .transpose()?;
         let token_seq = store
@@ -5978,7 +6038,6 @@ impl EngramState {
             .map_err(store_error)?
             .map(|root| root.token_seq)
             .unwrap_or(0);
-        let watermark = store.durable_watermark(session_ref).map_err(store_error)?;
         let cloud = self.enrollment().zip(cloud_target(params));
         let worker_token = cloud
             .as_ref()
@@ -5990,28 +6049,21 @@ impl EngramState {
         // token_seq is a chain counter and is not comparable to the local
         // write-ahead log's sequence. Only the decrypted token's last_seq is
         // in that domain.
-        let covered = match (watermark, token_last_seq) {
-            (None, _) => true,
-            (Some(watermark), Some(last_seq)) => last_seq >= watermark,
-            (Some(_), None) => false,
-        };
-        let wall_clock_expired = cloud
-            .as_ref()
-            .map(|(ks, target)| {
-                // Instant drives the renewal cadence. This one admission-only
-                // wall-clock check prevents a suspended process from claiming
-                // ACTIVE after the cloud lease has already expired.
-                target
-                    .session_status(ks.account_id, session_ref)
-                    .ok()
-                    .and_then(|view| view["expiryDoMs"].as_u64())
-                    .is_some_and(|expiry| expiry != 0 && expiry <= session_wall_now_ms())
-            })
-            .unwrap_or(false);
+        let required_seq = admitted_wal_seq.unwrap_or(local_end);
+        let covered =
+            required_seq == 0 || token_last_seq.is_some_and(|last_seq| last_seq >= required_seq);
+        let lease_is_current = cloud.as_ref().is_some_and(|(ks, target)| {
+            target
+                .session_status(ks.account_id, session_ref)
+                .is_ok_and(|view| {
+                    view["unexpired"] == true
+                        && view["holder"].as_str() == Some(hex16(&ks.device_pseudonym).as_str())
+                })
+        });
         let cloud_durable = row.state == engram_store::LeaseState::Active
             && row.pub_ok == engram_store::LeasePubOk::Ok
             && covered
-            && !wall_clock_expired;
+            && lease_is_current;
         let term = row.classification_term.unwrap_or(0);
         let base_token_hash = row
             .classification_token_hash
@@ -6051,14 +6103,73 @@ impl EngramState {
             "durableWatermark": durable_watermark,
             "tokenSeq": token_seq,
             "admittedWalSeq": admitted_wal_seq,
+            "stream": stream,
+            "durableOffset": durable_offset,
             "writerUpload": writer_upload,
         }))
+    }
+
+    fn session_read(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let ks = self.enrollment().ok_or((
+            "not_enrolled".into(),
+            "session read requires enrollment".into(),
+        ))?;
+        let target = cloud_worker_target(params, &ks, self.keystore.as_ref()).ok_or((
+            "cloud_target_required".into(),
+            "session read requires cloud credentials".into(),
+        ))?;
+        let records = match read_current_session_token(&target, &ks, session_ref)
+            .map_err(|error| ("session_read_failed".into(), error))?
+        {
+            None => Vec::new(),
+            Some((_, token)) => {
+                if !ks.roster_devices.iter().any(|(key, _)| {
+                    ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
+                }) {
+                    return Err((
+                        "session_read_failed".into(),
+                        "session token signature is invalid".into(),
+                    ));
+                }
+                let bytes = session::state::read_bytes(&target, &ks, &token.body)
+                    .map_err(|error| ("session_read_failed".into(), error))?;
+                session::records::decode(&bytes)
+                    .map_err(|error| ("session_read_failed".into(), error))?
+            }
+        };
+        let offsets = session::records::stream_ends(&records)
+            .map_err(|error| ("session_read_failed".into(), error))?;
+        let filter = params.get("stream").and_then(serde_json::Value::as_str);
+        Ok(
+            json!({"sessionRef": hex16(&session_ref), "durableOffsets": offsets,
+            "records": records.into_iter().filter(|record| filter.is_none_or(|stream| stream == record.stream)).map(|record| json!({"stream": record.stream, "offset": record.offset, "walBytes": record.bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()})).collect::<Vec<_>>() }),
+        )
     }
 
     /// `force_fold` drives a final fold CAS even when no new tail bytes are
     /// pending — the handoff path requires the LAST CAS to be a fold, and
     /// waiting for the fold triggers would strand an idle handoff forever.
     fn drive_session_writer(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+    ) -> Result<usize, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session writer requires the module store".into(),
+        ))?;
+        retry_session_claim_cursor(store, session_ref, || {
+            self.drive_session_writer_once(target, ks, session_ref, force_fold)
+        })
+    }
+
+    fn drive_session_writer_once(
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
@@ -6080,6 +6191,69 @@ impl EngramState {
         }
         reconcile_pending_fold(store, target, ks, session_ref)
             .map_err(|error| ("writer_fold_failed".into(), error))?;
+        if let Some(pending) = store
+            .pending_writer_fold(session_ref)
+            .map_err(store_error)?
+        {
+            // The cloud token does not list this pending fold's archive ids.
+            // Advance the stored claim sequence and rebuild with new ids:
+            // compaction uploads advance the account's minimum accepted
+            // sequence, so an older archive claim could fail repeatedly.
+            let consumed = store
+                .writer_claim_seq(session_ref)
+                .map_err(store_error)?
+                .unwrap_or(0)
+                .max(pending.claim_seq);
+            store
+                .put_writer_claim_seq(session_ref, consumed)
+                .map_err(store_error)?;
+            store
+                .clear_pending_writer_fold(session_ref)
+                .map_err(store_error)?;
+        }
+        // A lost CAS response does not mean the cloud head stayed unchanged.
+        // Read the confirmed token's last_seq before uploading local WAL records
+        // again, or a landed replacement could make those records appear twice.
+        if let Some((blob, token)) = read_current_session_token(target, ks, session_ref)
+            .map_err(|error| ("writer_token_failed".into(), error))?
+        {
+            let root_seq = store
+                .session_root(session_ref)
+                .map_err(store_error)?
+                .map(|root| root.token_seq)
+                .unwrap_or(0);
+            if token.body.token_seq > root_seq {
+                if let Some(intent) = store
+                    .session_protected_union(session_ref)
+                    .map_err(store_error)?
+                {
+                    if intent.token_object_id == blob.object_id
+                        && intent.token_seq == token.body.token_seq
+                    {
+                        target.session_request(ks.account_id, &json!({"operation": "session_roots_attest", "session_ref": session_ref, "device": ks.device_pseudonym, "roots": intent.roots}))
+                            .map_err(|error| ("writer_cloud_failed".into(), format!("root reconciliation: {error:?}")))?;
+                        store
+                            .put_session_root(&engram_store::SessionRootRow {
+                                session_ref,
+                                token_seq: token.body.token_seq,
+                                last_verified_token_hash: token.body.plaintext_hash().map_err(
+                                    |error| ("writer_token_failed".into(), format!("{error:?}")),
+                                )?,
+                            })
+                            .map_err(store_error)?;
+                    }
+                }
+            }
+            let local = store
+                .writer_uploaded_through(session_ref)
+                .map_err(store_error)?
+                .unwrap_or(0);
+            if token.body.last_seq > local {
+                store
+                    .put_writer_uploaded_through(session_ref, token.body.last_seq)
+                    .map_err(store_error)?;
+            }
+        }
         let account_generation = target
             .current_generation(&ks.account_id)
             .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
@@ -6126,9 +6300,9 @@ impl EngramState {
         writer.persist_watermark(store).map_err(store_error)?;
         let uploaded = writer
             .upload_after_barrier(store, now)
-            .map_err(|error| ("writer_upload_failed".into(), error.to_string()))?;
+            .map_err(|error| session_writer_error(error, "writer_upload_failed"))?;
         let completed = writer.take_completed_uploads();
-        if completed.is_empty() && !force_fold {
+        if completed.is_empty() && !force_fold && !writer.fold_due(now) {
             writer.persist_fold_state(store).map_err(store_error)?;
             return Ok(uploaded);
         }
@@ -6190,26 +6364,12 @@ impl EngramState {
         body.account_generation = account_generation;
         body.holder = ks.device_pseudonym;
         body.control_head = ks.control_head;
-        body.last_seq = writer.durable_watermark();
-        for upload in &completed {
-            body.tails.push(engram_core::cloud::token::ObjRef {
-                object_id: upload.object_id,
-                digest: upload.digest,
-                encoding_id: engram_core::envelope::Encoding::Raw as u8,
-                key_epoch,
-                raw_len: upload.len,
-                wire_len: upload.len,
-                wire_b3: upload.digest,
-            });
-        }
+        writer.extend_checkpoint(&mut body, &completed, key_epoch);
         if let Some(last) = completed.last() {
             body.hints.segment_id = last.object_id;
             body.hints.end_offset = last.last_seq;
             body.hints.end_hash = last.digest;
         }
-        let root_hash = body
-            .plaintext_hash()
-            .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
         let token_seq = body.token_seq;
         let build_context = session::writer::TokenBuildContext {
             account_id: ks.account_id,
@@ -6221,7 +6381,25 @@ impl EngramState {
             predecessor_header_hash,
         };
         let mut fold_marker = None;
-        if writer.fold_due(now) || force_fold {
+        let fold_due = writer.fold_due(now) || force_fold;
+        let folded_ids = if fold_due {
+            session::state::compact(target, ks, &mut body, &mut writer, store)
+                .map_err(session_fold_error)?
+        } else {
+            body.folded_commit
+                .as_ref()
+                .map(|reference| session::state::fold_refs(target, ks, reference))
+                .transpose()
+                .map_err(|error| ("writer_fold_failed".into(), error))?
+                .unwrap_or_default()
+                .iter()
+                .map(|reference| reference.object_id)
+                .collect()
+        };
+        let root_hash = body
+            .plaintext_hash()
+            .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        if fold_due {
             let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             // A fold archives only previous headers. The current fold header
@@ -6242,14 +6420,7 @@ impl EngramState {
                     .map(|reference| reference.object_id)
                     .collect();
                 if stored_ids != server_ids {
-                    if !stored_ids.is_empty() {
-                        return Err((
-                            "writer_fold_failed".into(),
-                            "local cumulative archive index disagrees with the session status"
-                                .into(),
-                        ));
-                    }
-                    cumulative_index = reconstruct_archive_index(target, &server_ids)
+                    cumulative_index = reconstruct_archive_index(target, ks, &server_ids)
                         .map_err(|error| ("writer_fold_failed".into(), error))?;
                     store
                         .put_writer_cumulative_archive_index(
@@ -6260,7 +6431,14 @@ impl EngramState {
                         .map_err(store_error)?;
                 }
 
-                let claim_seq = writer.consume_claim_seq();
+                let claim_seq = if let Some(pending) = store
+                    .pending_writer_fold(session_ref)
+                    .map_err(store_error)?
+                {
+                    pending.claim_seq
+                } else {
+                    writer.consume_claim_seq()
+                };
                 let (archive_upload, archive_ref) = prepare_header_archive_upload(
                     ks.account_id,
                     ks.keyset_id,
@@ -6291,9 +6469,15 @@ impl EngramState {
                         .put_pending_writer_fold(session_ref, claim_seq, &encoded_index)
                         .map_err(store_error)?;
                 }
+                writer.persist_claim_seq(store).map_err(store_error)?;
                 target
                     .put_session_tail(ks.account_id, account_generation, archive_upload)
-                    .map_err(|error| ("writer_fold_failed".into(), format!("{error:?}")))?;
+                    .map_err(|error| {
+                        session_upload_error(
+                            session::lease_driver::upload_cloud_error(error),
+                            "writer_fold_failed",
+                        )
+                    })?;
                 fold_marker = Some(
                     engram_core::cloud::token::FoldMarker::new(archive_ref, cumulative_index)
                         .map_err(|error| ("writer_fold_failed".into(), format!("{error:?}")))?,
@@ -6307,12 +6491,19 @@ impl EngramState {
             fold_marker.as_ref(),
         )
         .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
-        let protected_union =
+        let mut protected_union =
             engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
                 &token.body,
                 fold_marker.as_ref(),
             )
             .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        protected_union.extend(folded_ids);
+        protected_union.extend(
+            session_archive_ids(&status).map_err(|error| ("writer_fold_failed".into(), error))?,
+        );
+        protected_union.push(token.blob.object_id);
+        protected_union.sort_unstable();
+        protected_union.dedup();
         let request = session::writer::token_cas_request(
             term,
             expected_blob_b3,
@@ -6320,7 +6511,10 @@ impl EngramState {
             fold_marker.clone(),
             protected_union,
         );
+        let token_claim_seq = writer.consume_claim_seq();
+        writer.persist_claim_seq(store).map_err(store_error)?;
         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+            token_claim_seq,
             store,
             target: target.clone(),
             account_id: ks.account_id,
@@ -6331,7 +6525,7 @@ impl EngramState {
         };
         writer
             .cas_token(&mut publisher, request, row.ack_through_seq, now)
-            .map_err(|error| ("writer_token_failed".into(), error.to_string()))?;
+            .map_err(|error| session_writer_error(error, "writer_token_failed"))?;
         store
             .put_session_root(&engram_store::SessionRootRow {
                 session_ref,
@@ -6895,13 +7089,106 @@ impl EngramState {
             // Empty session: nothing to verify — a fresh lineage's first
             // holder is trivially at the head.
             Ok(None) => true,
-            Ok(Some((_, token))) => {
+            Ok(Some((blob, token))) => {
                 let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
                     ed25519_dalek::VerifyingKey::from_bytes(pubkey)
                         .map(|key| token.verify(&key))
                         .unwrap_or(false)
                 });
-                roster_ok && token.body.session_ref == session_ref
+                if roster_ok && token.body.session_ref == session_ref {
+                    let bytes = session::state::read_bytes(target, ks, &token.body)
+                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                    let records = session::records::decode(&bytes)
+                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                    let offsets = session::records::stream_ends(&records)
+                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                    if records.len() as u64 != token.body.last_seq {
+                        return Err((
+                            "takeover_verification_failed".into(),
+                            "cloud record count disagrees with token".into(),
+                        ));
+                    }
+                    let local_end = store
+                        .session_wal_watermark(session_ref)
+                        .map_err(store_error)?;
+                    let floor = store
+                        .writer_uploaded_through(session_ref)
+                        .map_err(store_error)?
+                        .unwrap_or(0);
+                    if floor > token.body.last_seq {
+                        return Err((
+                            "takeover_verification_failed".into(),
+                            "cloud session coverage regressed".into(),
+                        ));
+                    }
+                    for (index, record) in records.iter().enumerate() {
+                        let encoded = session::records::encode(record)
+                            .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                        let seq = index as u64 + 1;
+                        if seq <= floor {
+                            continue;
+                        }
+                        if seq <= local_end {
+                            if store
+                                .read_session_wal(session_ref, seq, seq)
+                                .map_err(store_error)?
+                                != encoded
+                            {
+                                return Err((
+                                    "takeover_verification_failed".into(),
+                                    "local session records diverge from cloud".into(),
+                                ));
+                            }
+                        } else {
+                            store
+                                .append_session_wal(session_ref, &encoded)
+                                .map_err(store_error)?;
+                        }
+                    }
+                    store
+                        .import_session_stream_offsets(session_ref, &offsets)
+                        .map_err(store_error)?;
+                    store
+                        .put_writer_uploaded_through(session_ref, token.body.last_seq)
+                        .map_err(store_error)?;
+                    let status = target
+                        .session_status(ks.account_id, session_ref)
+                        .map_err(cloud_route_error)?;
+                    let mut union =
+                        engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+                            &token.body,
+                            None,
+                        )
+                        .map_err(|error| {
+                            ("takeover_verification_failed".into(), format!("{error:?}"))
+                        })?;
+                    union.push(blob.object_id);
+                    union.extend(
+                        session_archive_ids(&status)
+                            .map_err(|error| ("takeover_verification_failed".into(), error))?,
+                    );
+                    if let Some(reference) = &token.body.folded_commit {
+                        union.extend(
+                            session::state::fold_refs(target, ks, reference)
+                                .map_err(|error| ("takeover_verification_failed".into(), error))?
+                                .iter()
+                                .map(|reference| reference.object_id),
+                        );
+                    }
+                    union.sort_unstable();
+                    union.dedup();
+                    store
+                        .put_session_protected_union(
+                            session_ref,
+                            blob.object_id,
+                            token.body.token_seq,
+                            &union,
+                        )
+                        .map_err(store_error)?;
+                    true
+                } else {
+                    false
+                }
             }
             // An unreadable/undecryptable head is a verification FAILURE
             // (fail closed), not a transport hiccup to retry through.
@@ -6939,8 +7226,14 @@ impl EngramState {
         let state = target
             .get_state(&ks.account_id)
             .map_err(|error| ("cloud_unreachable".into(), format!("{error:?}")))?;
-        let used = state["usedBytes"].as_u64().unwrap_or(0);
-        let quota = state["quotaBytes"].as_u64().unwrap_or(0);
+        let used = state["used_bytes"].as_u64().ok_or((
+            "cloud_state_invalid".into(),
+            "account state omitted used_bytes".into(),
+        ))?;
+        let quota = state["quota_bytes"].as_u64().ok_or((
+            "cloud_state_invalid".into(),
+            "account state omitted quota_bytes".into(),
+        ))?;
         if used < quota {
             driver
                 .publication_cleared()
@@ -6949,6 +7242,13 @@ impl EngramState {
             driver
                 .publication_quota_blocked()
                 .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
+        }
+        if store
+            .session_protected_union(session_ref)
+            .map_err(store_error)?
+            .is_some()
+        {
+            self.attest_reseed_session_index(target)?;
         }
         Ok(())
     }
@@ -6984,9 +7284,8 @@ impl EngramState {
         }) {
             return;
         }
-        let Ok(_guard) = RunGuard::acquire(self, RunKind::Backup) else {
-            return;
-        };
+        // Do not acquire RunGuard here: a backup may hold it for minutes,
+        // while the cloud lease expires after sixty seconds without renewal.
         let Some(target) = target() else {
             return;
         };
@@ -7002,14 +7301,14 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return;
         };
-        let account_generation = self
-            .attest_reseed_session_index(target)
-            .or_else(|_| {
-                target
-                    .current_generation(&ks.account_id)
-                    .map_err(|error| ("generation_unavailable".to_string(), format!("{error:?}")))
-            })
-            .ok();
+        // Mint a device token using this machine's enrolled signing key, then
+        // extend only its existing leases. Replaying all control records and
+        // checking every protected object could exceed the lease's lifetime.
+        let Ok(renewal_target) = target.session_renewal_target(&ks) else {
+            return;
+        };
+        let target = &renewal_target;
+        let account_generation = Some(ks.account_generation);
         for row in rows.into_iter().filter(|row| {
             matches!(
                 row.state,
@@ -7039,11 +7338,9 @@ impl EngramState {
                     engram_store::LeaseState::Uncertain => driver.resume_renewal(now_unix_ms),
                     _ => unreachable!("scheduler filter admits only renewable lease states"),
                 };
-                if renewal.is_ok()
-                    && driver.state().lease == engram_core::cloud::session_lease::LeaseState::Active
-                {
-                    let _ = self.drive_session_writer(target, &ks, row.session_ref, false);
-                }
+                let _ = renewal;
+                // Admission and the writer upload encrypted session records
+                // separately. Renewal never waits for those network uploads.
             }
         }
     }
@@ -8285,7 +8582,7 @@ fn prepare_header_archive_upload(
         .map_err(|error| format!("header archive sealing failed: {error:?}"))?;
     let reference = engram_core::cloud::token::ObjRef {
         object_id,
-        digest: *blake3::hash(&sealed).as_bytes(),
+        digest: *blake3::hash(archive).as_bytes(),
         encoding_id: engram_core::envelope::Encoding::Raw as u8,
         key_epoch,
         raw_len: archive.len() as u64,
@@ -8307,6 +8604,7 @@ fn prepare_header_archive_upload(
 
 fn reconstruct_archive_index(
     target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
     archive_ids: &[[u8; 16]],
 ) -> Result<Vec<engram_core::cloud::token::ObjRef>, String> {
     let mut references = Vec::with_capacity(archive_ids.len());
@@ -8322,12 +8620,25 @@ fn reconstruct_archive_index(
         {
             return Err("header archive has an unexpected envelope context".into());
         }
+        let bmk = ks
+            .bmk_for_epoch(header.key_epoch)
+            .ok_or("header archive key is unavailable")?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: *object_id,
+            object_type: header.object_type,
+            key_epoch: header.key_epoch,
+            encoding: header.encoding,
+        };
+        let raw = engram_core::envelope::open(&bmk, &context, &wire)
+            .map_err(|error| format!("header archive authentication failed: {error:?}"))?;
         references.push(engram_core::cloud::token::ObjRef {
             object_id: *object_id,
-            digest: *blake3::hash(&wire).as_bytes(),
+            digest: *blake3::hash(&raw).as_bytes(),
             encoding_id: header.encoding as u8,
             key_epoch: header.key_epoch,
-            raw_len: wire.len() as u64,
+            raw_len: raw.len() as u64,
             wire_len: wire.len() as u64,
             wire_b3: *blake3::hash(&wire).as_bytes(),
         });
@@ -8357,7 +8668,7 @@ fn reconcile_pending_fold(
         .iter()
         .map(|reference| reference.object_id)
         .collect();
-    if status["lastCasWasFold"] != serde_json::Value::Bool(true) || status_ids != expected_ids {
+    if !expected_ids.iter().all(|id| status_ids.contains(id)) {
         return Ok(());
     }
     let token_seq = status["tokenSeq"]
@@ -8379,14 +8690,29 @@ fn reconcile_pending_fold(
         })
         .map_err(|error| format!("fold reconciliation root write failed: {error:?}"))?;
     store
-        .put_writer_claim_seq(session_ref, pending.claim_seq)
+        .put_writer_claim_seq(
+            session_ref,
+            pending.claim_seq.max(
+                store
+                    .writer_claim_seq(session_ref)
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or(0),
+            ),
+        )
         .map_err(|error| format!("fold reconciliation claim write failed: {error:?}"))?;
     store
         .put_writer_uploaded_through(session_ref, token.body.last_seq)
         .map_err(|error| format!("fold reconciliation watermark write failed: {error:?}"))?;
+    let current_index = reconstruct_archive_index(target, ks, &status_ids)?;
     store
-        .commit_pending_writer_fold(session_ref)
+        .put_writer_cumulative_archive_index(
+            session_ref,
+            &encode_cumulative_archive_index(&current_index)?,
+        )
         .map_err(|error| format!("fold reconciliation index write failed: {error:?}"))?;
+    store
+        .clear_pending_writer_fold(session_ref)
+        .map_err(|error| format!("fold reconciliation intent clear failed: {error:?}"))?;
     store
         .put_writer_fold_state(&engram_store::WriterFoldState {
             session_ref,
@@ -8444,8 +8770,20 @@ fn read_current_session_token(
     let token = blob
         .open(&bmk, &context)
         .map_err(|error| format!("current token authenticated open failed: {error:?}"))?;
-    if token.body.session_ref != session_ref {
-        return Err("current token names a different session".into());
+    if token.body.session_ref != session_ref
+        || token.body.account_id != ks.account_id
+        || header.object_type != engram_core::envelope::ObjectType::Token
+    {
+        return Err(
+            "current token names a different session or account, or has the wrong envelope type"
+                .into(),
+        );
+    }
+    if !ks.roster_devices.iter().any(|(key, holder)| {
+        *holder == token.body.holder
+            && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| token.verify(&key))
+    }) {
+        return Err("current token holder signature is invalid".into());
     }
     Ok(Some((blob, token)))
 }
@@ -12887,6 +13225,7 @@ where
         health_cache: Default::default(),
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
+        session_lane: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
     });
     state.refresh_health_cache();
@@ -13028,6 +13367,7 @@ where
 async fn session_scheduler_loop(state: Arc<EngramState>) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
     let mut ticks = 0u32;
+    let mut writer_job: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         ticker.tick().await;
         ticks = ticks.wrapping_add(1);
@@ -13037,6 +13377,35 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
         // health probes miss their 5s deadline under load.
         let tick_state = Arc::clone(&state);
         let _ = tokio::task::spawn_blocking(move || tick_state.session_scheduler_tick()).await;
+        if writer_job.as_ref().is_none_or(|job| job.is_finished()) {
+            let writer_state = Arc::clone(&state);
+            writer_job = Some(tokio::task::spawn_blocking(move || {
+                let Ok(_lane) = writer_state.session_lane.try_lock() else {
+                    return;
+                };
+                let Some(ks) = writer_state.enrollment() else {
+                    return;
+                };
+                let Some(target) = cloud_target(&json!({})) else {
+                    return;
+                };
+                if target.ensure_worker_token(&ks).is_err() {
+                    return;
+                }
+                let Some(store) = writer_state.store.as_ref() else {
+                    return;
+                };
+                let Ok(rows) = store.lease_states() else {
+                    return;
+                };
+                for row in rows
+                    .into_iter()
+                    .filter(|row| row.state == engram_store::LeaseState::Active)
+                {
+                    let _ = writer_state.drive_session_writer(&target, &ks, row.session_ref, false);
+                }
+            }));
+        }
         if ticks.is_multiple_of(20) {
             // A live writer consumes this sweep through its fold trigger; the
             // scheduler only wakes the session lane and never invents a fold.
@@ -13801,14 +14170,89 @@ impl Drop for InFlightOp<'_> {
     }
 }
 
+fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> (String, String) {
+    match error {
+        session::writer::UploadError::ClaimSeqConflict { watermark } => {
+            ("claim_seq_conflict".into(), watermark.to_string())
+        }
+        other => (fallback.into(), format!("{other:?}")),
+    }
+}
+fn session_writer_error(error: session::writer::WriterError, fallback: &str) -> (String, String) {
+    match error {
+        session::writer::WriterError::Upload(error) => session_upload_error(error, fallback),
+        other => (fallback.into(), other.to_string()),
+    }
+}
+fn session_fold_error(error: session::state::FoldError) -> (String, String) {
+    match error {
+        session::state::FoldError::ClaimConflict { watermark } => {
+            ("claim_seq_conflict".into(), watermark.to_string())
+        }
+        session::state::FoldError::Invalid(error) => ("writer_fold_failed".into(), error),
+    }
+}
+
+fn retry_session_claim_cursor<T>(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    mut attempt: impl FnMut() -> Result<T, (String, String)>,
+) -> Result<T, (String, String)> {
+    let first = attempt();
+    let Err((code, message)) = &first else {
+        return first;
+    };
+    if code != "claim_seq_conflict" {
+        return first;
+    }
+    let watermark = message.parse::<u64>().map_err(|_| {
+        (
+            "writer_claim_failed".into(),
+            "claim refusal omitted its sequence watermark".into(),
+        )
+    })?;
+    let cursor = store
+        .writer_claim_seq(session_ref)
+        .map_err(store_error)?
+        .unwrap_or(0)
+        .max(watermark);
+    if cursor >= i64::MAX as u64 {
+        return Err((
+            "writer_claim_failed".into(),
+            "session claim sequence exhausted".into(),
+        ));
+    }
+    // A new device may not know the account-wide claim sequence. Advance it
+    // only when the server rejects a claim and returns its current watermark.
+    // Persist before clearing the pending upload, then retry once; return a
+    // second refusal to the caller instead of looping.
+    store
+        .put_writer_claim_seq(session_ref, cursor)
+        .map_err(store_error)?;
+    store
+        .clear_pending_tail_claim(session_ref)
+        .map_err(store_error)?;
+    store
+        .clear_pending_writer_fold(session_ref)
+        .map_err(store_error)?;
+    eprintln!("engram: session claim cursor advanced to {cursor}; retrying once");
+    attempt()
+}
+
 fn session_mutation(
     state: &EngramState,
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (String, String)> {
-    let _guard = RunGuard::acquire(state, RunKind::Backup)?;
+    let _guard = state.session_lane.lock().map_err(|_| {
+        (
+            "session_lane_failed".into(),
+            "session lane lock is poisoned".into(),
+        )
+    })?;
     match method {
         SESSION_ADMIT_OP => state.session_admit(params),
+        SESSION_READ_OP => state.session_read(params),
         SESSION_STOP_EVAL_OP => state.session_stop_eval(params),
         SESSION_SEED_FENCE_OP => state.session_seed_fence(params),
         SESSION_REGISTER_OP => state.session_register(params),
@@ -13888,6 +14332,7 @@ async fn handle_management_request(
             }
         }
         SESSION_ADMIT_OP
+        | SESSION_READ_OP
         | SESSION_STOP_EVAL_OP
         | SESSION_SEED_FENCE_OP
         | SESSION_REGISTER_OP
@@ -14226,7 +14671,15 @@ async fn send_route_error(
     code: &str,
     message: &str,
 ) -> Result<(), ModuleError> {
-    let body = serde_json::to_vec(&ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
+    let mut error =
+        serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
+    if code == "offset_mismatch" {
+        if let Ok(offset) = serde_json::from_str::<serde_json::Value>(message) {
+            error["expectedOffset"] = offset["expectedOffset"].clone();
+            error["stream"] = offset["stream"].clone();
+        }
+    }
+    let body = serde_json::to_vec(&error).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,
         FrameType::Error,
@@ -14372,6 +14825,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     name: SESSION_ADMIT_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Admit a session for durable streaming under this device's lease.".to_string()),
+                },
+                ManagementOperation {
+                    name: SESSION_READ_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Read authenticated session records from the cloud, optionally filtered by stream.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_STOP_EVAL_OP.to_string(),
@@ -22736,6 +23194,7 @@ mod tests {
                 health_cache: Default::default(),
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
+                session_lane: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
             },
         )
@@ -23727,13 +24186,47 @@ mod tests {
     }
 
     #[test]
-    fn session_scheduler_tick_with_active_lease_enters_guarded_cloud_path() {
+    fn session_claim_cursor_retries_once_and_persists_server_watermark() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let session = [0x7D; 16];
+        let mut calls = 0;
+        let result = retry_session_claim_cursor(store, session, || {
+            calls += 1;
+            if calls == 1 {
+                Err(("claim_seq_conflict".into(), "400".into()))
+            } else {
+                Ok(store.writer_claim_seq(session).unwrap().unwrap() + 1)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, 401);
+        assert_eq!(calls, 2);
+        assert_eq!(store.writer_claim_seq(session).unwrap(), Some(400));
+        let mut calls = 0;
+        let result = retry_session_claim_cursor::<()>(store, session, || {
+            calls += 1;
+            Err(("claim_seq_conflict".into(), "402".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            calls, 2,
+            "a second conflict must be an error, never a retry loop"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_renewal_survives_long_capture_and_publish_without_chain_sync() {
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
         let store = state.store.as_ref().unwrap();
+        let session_ref = [0xA1; 16];
         store
             .put_lease_state(&engram_store::LeaseRow {
-                session_ref: [0xA1; 16],
+                session_ref,
                 state: engram_store::LeaseState::Active,
                 classification_blob: None,
                 classification_term: Some(1),
@@ -23743,54 +24236,95 @@ mod tests {
                 last_token_hash: None,
                 acquire_id: None,
                 ack_through_seq: 0,
-                renewal_deadline_unix_ms: Some(0),
+                renewal_deadline_unix_ms: Some(session_wall_now_ms() + 60_000),
             })
             .unwrap();
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = std::sync::Arc::clone(&stop);
+        // A skewed server clock makes any client-wall-clock expiry observable.
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            session_wall_now_ms() + 2 * 60 * 60 * 1000,
+        ));
+        let stopped = stop.clone();
+        let server_clock = clock.clone();
+        let holder = hex16(&ks.device_pseudonym);
         let server = std::thread::spawn(move || {
             let mut operations = Vec::new();
+            let mut expiry = server_clock.load(std::sync::atomic::Ordering::SeqCst) + 60_000;
             while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                     continue;
                 };
-                let (method, route, body) = mock_read_request(&mut stream);
-                operations.push(format!("{method} {route}"));
-                if method == "POST" {
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
-                        if let Some(operation) = value["operation"].as_str() {
-                            operations.push(operation.to_string());
-                        }
-                    }
+                let (_, route, body) = mock_read_request(&mut stream);
+                let now = server_clock.load(std::sync::atomic::Ordering::SeqCst);
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let operation = value["operation"].as_str().unwrap_or("auth");
+                operations.push(format!("{route} {operation}"));
+                if route.contains("/chain") {
+                    mock_respond(&mut stream, "application/octet-stream", b"");
+                    continue;
                 }
+                let reply = if route.ends_with("/auth") {
+                    let payload = engram_core::jwt::b64url_encode(
+                        &serde_json::to_vec(&json!({"exp": now / 1000 + 3600})).unwrap(),
+                    );
+                    json!({"token": format!("x.{payload}.x")})
+                } else {
+                    assert!(
+                        route.ends_with("/session"),
+                        "renewal attempted chain/sync work: {route}"
+                    );
+                    if operation == "lease_renew" {
+                        assert!(
+                            expiry > now,
+                            "lease expired while the capture/publish guard was held"
+                        );
+                        expiry = value["expires_at"].as_u64().unwrap();
+                    }
+                    json!({"term": 1, "holder": holder, "currentAcquireId": null, "nowDoMs": now,
+                        "expiryDoMs": expiry, "unexpired": expiry > now, "tokenSeq": 0, "currentBlobB3": null})
+                };
                 mock_respond(
                     &mut stream,
                     "application/json",
-                    if method == "GET" {
-                        br#"{"account_generation":0}"#
-                    } else {
-                        br#"{}"#
-                    },
+                    &serde_json::to_vec(&reply).unwrap(),
                 );
             }
             operations
         });
-        state.session_scheduler_tick_with_target(|| {
-            Some(cloud::CloudTarget::new(url, "test-jwt".into(), None))
-        });
+        let target = cloud::CloudTarget::new(url, "test-jwt".into(), None);
+        // Advance the server clock across four renewal periods while each
+        // capture/publication guard remains held for longer than one lease.
+        for kind in [RunKind::Backup, RunKind::Publish] {
+            let guard = RunGuard::acquire(&state, kind).unwrap();
+            for _ in 0..4 {
+                clock.fetch_add(30_000, std::sync::atomic::Ordering::SeqCst);
+                state.session_scheduler_tick_with_target(|| Some(target.clone()));
+                assert_eq!(
+                    store.get_lease_state(session_ref).unwrap().unwrap().state,
+                    engram_store::LeaseState::Active
+                );
+            }
+            drop(guard);
+        }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let operations = server.join().unwrap();
         assert!(
-            operations.iter().any(|op| op.contains("/sync-challenge")),
-            "{operations:?}"
+            !operations
+                .iter()
+                .any(|operation| operation.contains("/chain")),
+            "renewal must not fetch the control chain: {operations:?}"
         );
         assert_eq!(
-            state.run_acquisitions.lock().unwrap().as_slice(),
-            &[RunKind::Backup]
+            operations
+                .iter()
+                .filter(|operation| operation.ends_with("lease_renew"))
+                .count(),
+            8,
+            "{operations:?}"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(path);

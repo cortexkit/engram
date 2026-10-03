@@ -1503,6 +1503,45 @@ impl CloudTarget {
         )
     }
 
+    /// Prepare a renewal-only client: mint once with a five-second deadline,
+    /// without control-chain synchronization or transport retry sleeps.
+    pub fn session_renewal_target(
+        &self,
+        ks: &crate::keystore::Keystore,
+    ) -> Result<Self, CloudError> {
+        let mut target = self.clone();
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        target.client = std::sync::Arc::new(std::sync::OnceLock::from(client));
+        let creds = MintCreds {
+            device_seed: ks.device_seed,
+            account_id: ks.account_id,
+            control_head: ks.control_head,
+            account_generation: ks.account_generation,
+            device_pseudonym: ks.device_pseudonym,
+        };
+        *target
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("session credential cache poisoned".into()))? =
+            Some(creds.clone());
+        let cached = target
+            .token
+            .lock()
+            .map_err(|_| CloudError::Http("session token cache poisoned".into()))?
+            .as_ref()
+            .is_some_and(|state| {
+                state.exp_unix >= (now_ms() / 1000).saturating_add(60) && state.credentials == creds
+            });
+        if !cached {
+            target.mint_worker_token_attempts(&creds, false)?;
+        }
+        Ok(target)
+    }
+
     /// Send one `/session` operation. Operations whose exact replay the Worker
     /// answers as success are retried after a transport loss; the rest are sent
     /// once (see `session_operation_replays`).
@@ -1515,6 +1554,14 @@ impl CloudTarget {
             .get("operation")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        // The lease adapter reads holder, term, and expiry after each send
+        // to decide whether renewal landed. A single short attempt leaves
+        // enough of the 60-second lifetime for that authoritative read.
+        if operation.starts_with("lease_") {
+            return self
+                .session_once(account_id, body)
+                .map_err(AttemptError::into_cloud_error);
+        }
         if session_operation_replays(operation) {
             retrying(&format!("session {operation}"), || {
                 self.session_once(account_id, body)
@@ -1543,6 +1590,16 @@ impl CloudTarget {
         let reply = exchange(
             self.client()
                 .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
+                .timeout(
+                    if body["operation"]
+                        .as_str()
+                        .is_some_and(|operation| operation.starts_with("lease_"))
+                    {
+                        std::time::Duration::from_secs(5)
+                    } else {
+                        std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS)
+                    },
+                )
                 .bearer_auth(self.bearer())
                 .header("content-type", "application/json")
                 .header("x-engram-device-pseudonym", hex(&pseudonym))
@@ -1574,13 +1631,14 @@ impl CloudTarget {
         account_id: [u8; 16],
         session_ref: [u8; 16],
     ) -> Result<serde_json::Value, CloudError> {
-        let status = self.session_status(account_id, session_ref)?;
+        let mut status = self.session_status(account_id, session_ref)?;
         let Some(object_id) = status
             .get("currentObjectId")
             .and_then(serde_json::Value::as_str)
             .and_then(hex_to_array)
         else {
-            return Ok(serde_json::json!({ "current": null }));
+            status["current"] = serde_json::Value::Null;
+            return Ok(status);
         };
         let wire = self
             .get_object(&object_id)?
@@ -1589,7 +1647,8 @@ impl CloudTarget {
             engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
                 CloudError::Http(format!("session token blob is malformed: {error:?}"))
             })?;
-        Ok(serde_json::json!({ "current": hex(&blob.encoded()) }))
+        status["current"] = hex(&blob.encoded()).into();
+        Ok(status)
     }
 
     /// GET one object's wire bytes (restore path). 404 → None so the
@@ -2707,7 +2766,9 @@ impl CloudTarget {
         let expires_at = now_ms().saturating_add(10 * 60 * 1000);
         let claim = engram_core::client_ops::PublishClaim {
             object_id,
-            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            object_type: engram_core::envelope::parse_header(&bytes)
+                .map_err(|_| CloudError::Http("session object envelope is malformed".into()))?
+                .object_type as u8,
             wire_len: bytes.len() as u64,
             wire_b3,
         };
@@ -2738,18 +2799,10 @@ impl CloudTarget {
                 },
             }),
         );
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                let readback = self.get_object(&object_id)?;
-                if readback.as_deref().is_some_and(|wire| {
-                    wire.len() == bytes.len() && blake3::hash(wire).as_bytes() == &wire_b3
-                }) {
-                    return Ok(());
-                }
-                return Err(error);
-            }
-        };
+        // The account must accept the claim before stored bytes may become
+        // token roots. DeletePending objects still have readable R2 bytes,
+        // so an object GET cannot overturn the account's refusal.
+        let response = response?;
         let receipt: engram_core::client_ops::ClaimReceipt =
             serde_json::from_value(response.get("claim_receipt").cloned().ok_or_else(|| {
                 CloudError::Http("session claim reply omitted claim_receipt".into())
@@ -5489,6 +5542,51 @@ mod tests {
             exp_unix: u64::MAX,
             credentials,
         });
+    }
+
+    #[test]
+    fn session_claim_refusal_is_not_overruled_by_existing_bytes() {
+        let context = engram_core::envelope::ObjectContext {
+            account_id: [2; 16],
+            keyset_id: [3; 16],
+            object_id: [4; 16],
+            object_type: engram_core::envelope::ObjectType::Slab,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Raw,
+        };
+        let wire = engram_core::envelope::seal(&[5; 32], &context, &[6; 24], b"record").unwrap();
+        for (status, code) in [(409, "delete_pending_reuse"), (429, "batch_floor")] {
+            let refusal = serde_json::json!({"code": code, "retryAfterDoMs": 20});
+            let (target, server) = scripted_server(vec![
+                json_step(status, refusal),
+                Step::Reply(200, wire.clone()),
+            ]);
+            with_cached_worker_token(&target);
+            let error = target
+                .put_session_tail(
+                    [2; 16],
+                    4,
+                    crate::session::writer::TailUpload {
+                        object_id: [4; 16],
+                        session_ref: [7; 16],
+                        claim_seq: 1,
+                        first_seq: 1,
+                        last_seq: 1,
+                        bytes: wire.clone(),
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, CloudError::Rejected(actual, ref body) if actual == status && body.contains(code)),
+                "{error:?}"
+            );
+            let seen = server.join().unwrap();
+            assert_eq!(
+                seen.len(),
+                1,
+                "a refused claim must not be replaced by an object GET: {seen:?}"
+            );
+        }
     }
 
     #[test]
