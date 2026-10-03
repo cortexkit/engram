@@ -28,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
 
+#[cfg(test)]
 const ABSENT_MARKER: &str = ".engram-was-absent";
 const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
 
@@ -37,6 +38,10 @@ const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
 pub trait RestoreJournal {
     fn record(&mut self, entry_id: &str, state: RestoreState);
     fn states(&self) -> BTreeMap<String, RestoreState>;
+    /// A failed durable read must not be interpreted as an empty journal.
+    fn try_states(&self) -> Result<BTreeMap<String, RestoreState>, RestoreError> {
+        Ok(self.states())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +400,15 @@ impl SlabCache {
         let DataRef::Slice { slab, offset, len } = data else {
             return fetch_data_piece(source, data, item_path);
         };
+        let bytes = self.bytes(source, slab)?;
+        Ok(data_piece_range(&bytes, *offset, Some(*len), item_path)?.to_vec())
+    }
+
+    fn bytes(
+        &mut self,
+        source: &dyn ChunkSource,
+        slab: &ObjRef,
+    ) -> Result<std::rc::Rc<Vec<u8>>, RestoreError> {
         let bytes = match self.slabs.iter().position(|(cached, _)| cached == slab) {
             Some(position) => {
                 let hit = self.slabs.remove(position);
@@ -417,7 +431,7 @@ impl SlabCache {
                 bytes
             }
         };
-        Ok(data_piece_range(&bytes, *offset, Some(*len), item_path)?.to_vec())
+        Ok(bytes)
     }
 }
 
@@ -538,25 +552,14 @@ pub fn restore_page_db(
     let mut file = fs::File::create(dest)?;
     set_private_file(dest)?;
 
-    let mut slab_cache: std::collections::HashMap<[u8; 16], Vec<u8>> =
-        std::collections::HashMap::new();
+    let mut slab_cache = SlabCache::default();
 
     for idx in 0..map.header.page_count {
         let (row, slab_ref) = page_map_row(&map, idx)?;
 
-        let slab_bytes = if let Some(cached) = slab_cache.get(&slab_ref.object_id) {
-            cached
-        } else {
-            let fetched = fetch_page_slab(source, slab_ref).map_err(|e| {
-                RestoreError::PageMap(crate::capture_db::PageMapError::ChainBroken(format!(
-                    "fetch slab: {e:?}"
-                )))
-            })?;
-            slab_cache.insert(slab_ref.object_id, fetched);
-            slab_cache.get(&slab_ref.object_id).unwrap()
-        };
+        let slab_bytes = slab_cache.bytes(source, &slab_ref.to_obj_ref())?;
 
-        crate::capture_db::verify_page_row(page_bytes, slab_bytes, row)
+        crate::capture_db::verify_page_row(page_bytes, &slab_bytes, row)
             .map_err(RestoreError::PageMap)?;
 
         let offset = row.offset as usize;
@@ -1185,6 +1188,8 @@ pub struct InstallOutcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryOutcome {
+    /// Entries requiring operator inspection; their trees and journal are intact.
+    pub ambiguous_entries: Vec<String>,
     pub rolled_back: Vec<String>,
     pub retained_unconsented_data: Vec<RetainedUnconsentedData>,
 }
@@ -1262,7 +1267,26 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
             fs::read_link(path)?.into_os_string().into_encoded_bytes(),
         )
     } else if metadata.is_file() {
-        (b"file\0".as_slice(), fs::read(path)?)
+        use std::io::Read as _;
+        let mut file = fs::File::open(path)?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"file\0");
+        let mut bytes = 0u64;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+            bytes = bytes
+                .checked_add(count as u64)
+                .ok_or_else(|| std::io::Error::other("restore fingerprint length overflow"))?;
+        }
+        return Ok(Some(PathFingerprint {
+            digest: *hasher.finalize().as_bytes(),
+            bytes,
+        }));
     } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1273,6 +1297,132 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
         digest: fingerprint_bytes(domain, &content),
         bytes: content.len() as u64,
     }))
+}
+
+fn sync_rename_parents(from: &Path, to: &Path) -> std::io::Result<()> {
+    for parent in [from.parent(), to.parent()].into_iter().flatten() {
+        // A destination parent may itself have just been created. Persist its
+        // ancestors too, or the parked tree can disappear with that new parent.
+        for directory in parent.ancestors() {
+            let directory = if directory.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                directory
+            };
+            fs::File::open(directory)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_prepared_directories(root: &Path) -> std::io::Result<()> {
+    let mut directories = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if fs::symlink_metadata(&path)?.is_dir() {
+                stack.push(path);
+            }
+        }
+        directories.push(directory);
+    }
+    // File contents are already synced. Persist their directory entries from
+    // children to parents before Prepared can certify the complete temp tree.
+    for directory in directories.into_iter().rev() {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    sync_rename_parents(root, root)
+}
+
+fn ensure_same_filesystem(prepared: &Path, live: &Path) -> Result<(), RestoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let source_device = fs::metadata(prepared)?.dev();
+        let mut ancestor = live;
+        loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    if source_device != metadata.dev() {
+                        return Err(RestoreError::ValidationFailed("restore target and work directory must share a filesystem; no live data was parked".into()));
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or_else(|| {
+                        RestoreError::ValidationFailed(
+                            "restore target has no existing ancestor".into(),
+                        )
+                    })?;
+                }
+                Err(error) => return Err(RestoreError::Io(error)),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (prepared, live);
+    Ok(())
+}
+
+fn set_item_mode(path: &Path, mode: u16) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Restore ordinary permission bits, never set-id privileges from data.
+        fs::set_permissions(path, fs::Permissions::from_mode(u32::from(mode & 0o777)))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => {
+            return Err(RestoreError::TargetRead {
+                path: root.into(),
+                source,
+            })
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(RestoreError::TargetRead {
+                path: root.into(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    "restore target is not a directory",
+                ),
+            })
+        }
+    }
+    let mut nodes = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            // A symlink is a leaf even when its target is a directory. This also
+            // prevents a manifest link to '.' from revisiting the prepared tree.
+            if fs::symlink_metadata(&path)?.is_dir() {
+                stack.push(path);
+            } else if let Some(fingerprint) =
+                fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
+                    path: path.clone(),
+                    source,
+                })?
+            {
+                nodes.insert(
+                    path.strip_prefix(root)
+                        .expect("walk stays below root")
+                        .to_string_lossy()
+                        .into_owned(),
+                    fingerprint,
+                );
+            }
+        }
+    }
+    Ok(nodes)
 }
 
 fn preimage_mismatches(
@@ -1371,12 +1521,8 @@ impl RestoreRun<'_> {
             let tmp = self.temp_root(&entry.entry_id)?;
             refuse_symlinks_beneath(&self.work_dir, &tmp)?;
             fs::create_dir_all(&tmp)?;
-            // Decrypted content lands here, and this tree is later renamed into
-            // the retained pre-restore backup, so its modes outlive the run.
-            // Without this the mode is whatever the process umask allows, which
-            // on a normal account is world-readable -- `materialize_selected`
-            // already sets 0700/0600 for exactly this reason and this path was
-            // simply never given the same treatment.
+            // This private root prevents access to decrypted content while the
+            // files beneath it receive the modes they will have after install.
             set_private_dir(&tmp)?;
             let mut slabs = SlabCache::default();
             for index in pack_grouped_order(&entry.items) {
@@ -1391,6 +1537,7 @@ impl RestoreRun<'_> {
                         || target.is_empty();
                     if escapes {
                         fs::write(&dest, target)?;
+                        fs::File::open(&dest)?.sync_all()?;
                         report.push(format!(
                             "{}: symlink '{}' target escapes root; materialized as placeholder",
                             entry.entry_id, item.path
@@ -1417,9 +1564,18 @@ impl RestoreRun<'_> {
                 if item.kind == crate::commit::ItemKind::Tombstone {
                     continue; // deliberate absence — nothing materializes
                 }
+                let dropped = item.mode & 0o7000;
+                if dropped != 0 {
+                    report.push(format!(
+                        "{}: '{}' dropped privileged mode bits {dropped:05o}",
+                        entry.entry_id, item.path
+                    ));
+                }
                 #[cfg(feature = "capture-db")]
                 if let Some(tip) = page_map_tip(item) {
                     restore_page_db(self.source, tip, &dest)?;
+                    set_item_mode(&dest, item.mode)?;
+                    fs::File::open(&dest)?.sync_all()?;
                     continue;
                 }
                 // Stream chunk-by-chunk into the temp file with a
@@ -1459,11 +1615,13 @@ impl RestoreRun<'_> {
                         entry.entry_id, item.path
                     )));
                 }
+                set_item_mode(&dest, item.mode)?;
                 fh.sync_all()?;
                 if item.kind == crate::commit::ItemKind::Db {
                     verify_page_db(&dest)?;
                 }
             }
+            sync_prepared_directories(&tmp)?;
             journal.record(&entry.entry_id, RestoreState::Prepared);
         }
         Ok(report)
@@ -1521,6 +1679,12 @@ impl RestoreRun<'_> {
         // untouched and nothing for crash recovery to act on; a refusal after
         // Installing would leave recovery to repair a half-done swap.
         self.refuse_symlinks_on_install_paths(entry_id, &live)?;
+        ensure_same_filesystem(&tmp, &live)?;
+        if self.original_was_absent(entry_id)? {
+            return Err(RestoreError::ValidationFailed(
+                "existing absence metadata must be recovered before another install".into(),
+            ));
+        }
         before_installing();
 
         // INTENT BEFORE MUTATION (§9): record Installing while the
@@ -1530,74 +1694,101 @@ impl RestoreRun<'_> {
         // prior state and leaving the live path empty (data loss).
         journal.record(entry_id, RestoreState::Installing);
 
-        // INSTALL: park the prior state, swap the temp tree in.
-        if let Some(parent) = undo.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let original_was_absent = match fs::metadata(&live) {
-            Ok(metadata) if metadata.is_dir() => {
-                fs::rename(&live, &undo)?;
-                let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
-                if !consequences.is_empty() {
-                    match fs::metadata(&live) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            fs::rename(&undo, &live)?;
-                            journal.record(entry_id, RestoreState::RolledBack);
-                            return Err(RestoreError::PlanChanged {
-                                entry_id: entry_id.to_string(),
-                                consequences,
-                            });
+        // If a swap fails, reconcile now while the owner is still stopped;
+        // boot recovery is only the fallback for a process crash.
+        let mut installed = false;
+        let swap = (|| -> Result<bool, RestoreError> {
+            // INSTALL: park the prior state, swap the temp tree in.
+            if let Some(parent) = undo.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let original_was_absent = match fs::metadata(&live) {
+                Ok(metadata) if metadata.is_dir() => {
+                    fs::rename(&live, &undo)?;
+                    sync_rename_parents(&live, &undo)?;
+                    let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
+                    if !consequences.is_empty() {
+                        match fs::metadata(&live) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                fs::rename(&undo, &live)?;
+                                sync_rename_parents(&undo, &live)?;
+                                journal.record(entry_id, RestoreState::RolledBack);
+                                return Err(RestoreError::PlanChanged {
+                                    entry_id: entry_id.to_string(),
+                                    consequences,
+                                });
+                            }
+                            Ok(_) => {
+                                return Err(RestoreError::AmbiguousRollback {
+                                    entry_id: entry_id.to_string(),
+                                    live_path: live.clone(),
+                                    undo_path: undo.clone(),
+                                })
+                            }
+                            Err(source) => {
+                                return Err(RestoreError::TargetRead {
+                                    path: live.clone(),
+                                    source,
+                                })
+                            }
                         }
-                        Ok(_) => {
-                            return Err(RestoreError::AmbiguousRollback {
-                                entry_id: entry_id.to_string(),
-                                live_path: live,
-                                undo_path: undo,
-                            })
-                        }
-                        Err(source) => return Err(RestoreError::TargetRead { path: live, source }),
                     }
+                    false
                 }
-                false
-            }
-            Ok(_) => {
-                journal.record(entry_id, RestoreState::RolledBack);
-                return Err(RestoreError::TargetRead {
-                    path: live,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::NotADirectory,
-                        "restore target is not a directory",
-                    ),
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let consequences = consented_plan
-                    .iter()
-                    .filter(|change| {
-                        change.entry_id == entry_id && change.target_fingerprint.is_some()
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !consequences.is_empty() {
+                Ok(_) => {
                     journal.record(entry_id, RestoreState::RolledBack);
-                    return Err(RestoreError::PlanChanged {
-                        entry_id: entry_id.to_string(),
-                        consequences,
+                    return Err(RestoreError::TargetRead {
+                        path: live.clone(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotADirectory,
+                            "restore target is not a directory",
+                        ),
                     });
                 }
-                // A present original needs one atomic rename, but absence needs a
-                // directory plus its marker. Publish both with one atomic rename so
-                // observing `undo` always means the marker is complete.
-                self.publish_absent_undo(entry_id, |_| Ok(()))?;
-                true
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let consequences = consented_plan
+                        .iter()
+                        .filter(|change| {
+                            change.entry_id == entry_id && change.target_fingerprint.is_some()
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !consequences.is_empty() {
+                        journal.record(entry_id, RestoreState::RolledBack);
+                        return Err(RestoreError::PlanChanged {
+                            entry_id: entry_id.to_string(),
+                            consequences,
+                        });
+                    }
+                    // A present original needs one atomic rename, but absence needs a
+                    // directory plus its marker. Publish both with one atomic rename so
+                    // observing `undo` always means the marker is complete.
+                    self.publish_absent_undo(entry_id, |_| Ok(()))?;
+                    true
+                }
+                Err(source) => {
+                    return Err(RestoreError::TargetRead {
+                        path: live.clone(),
+                        source,
+                    })
+                }
+            };
+            if let Some(parent) = live.parent() {
+                fs::create_dir_all(parent)?;
             }
-            Err(source) => return Err(RestoreError::TargetRead { path: live, source }),
+            fs::rename(&tmp, &live)?;
+            installed = true;
+            sync_rename_parents(&tmp, &live)?;
+            journal.record(entry_id, RestoreState::Installed);
+            Ok(original_was_absent)
+        })();
+        let original_was_absent = match swap {
+            Ok(absent) => absent,
+            Err(error) => {
+                self.rollback_entry_against_plan(entry_id, None, installed, journal)?;
+                return Err(error);
+            }
         };
-        if let Some(parent) = live.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&tmp, &live)?;
-        journal.record(entry_id, RestoreState::Installed);
 
         // VALIDATE (offline).
         match offline_validate(&live) {
@@ -1646,10 +1837,22 @@ impl RestoreRun<'_> {
         }
         fs::create_dir(&incomplete)?;
         after_staging_created(&incomplete)?;
-        fs::write(incomplete.join(ABSENT_MARKER), b"1")?;
-        // The staging path is a sibling of `undo`, so publication stays on one
-        // filesystem and the rename exposes the directory and marker together.
-        fs::rename(incomplete, undo)?;
+        let marker = self.absence_marker(entry_id)?;
+        let marker_root = marker.parent().expect("absence marker has a parent");
+        refuse_symlinks_beneath(&self.work_dir, &marker)?;
+        fs::create_dir_all(marker_root)?;
+        fs::write(&marker, b"1")?;
+        fs::File::open(&marker)?.sync_all()?;
+        fs::File::open(marker_root)?.sync_all()?;
+        fs::File::open(&self.work_dir)?.sync_all()?;
+        // The marker records that the original live path did not exist. It is
+        // outside the parked user tree so no user filename can authorize deleting
+        // that tree. In this case undo is an empty directory, not a prior tree.
+        // Its staging directory is a sibling of undo on the same filesystem;
+        // publish undo only after the separate absence marker is durable.
+        fs::File::open(&incomplete)?.sync_all()?;
+        fs::rename(&incomplete, &undo)?;
+        sync_rename_parents(&incomplete, &undo)?;
         Ok(())
     }
 
@@ -1671,6 +1874,15 @@ impl RestoreRun<'_> {
         if !undo.exists() {
             return Ok(None);
         }
+        if self.original_was_absent(entry_id)? {
+            if fs::read_dir(&undo)?.next().transpose()?.is_some() {
+                return Err(RestoreError::ValidationFailed("absence metadata contradicts a nonempty parked tree; preserved for operator inspection".into()));
+            }
+            fs::remove_dir_all(&undo)?;
+            fs::File::open(undo.parent().expect("undo has a parent"))?.sync_all()?;
+            self.clear_absence_marker(entry_id)?;
+            return Ok(None);
+        }
         if let Some(dir) = &self.retain_backup_dir {
             let kept = entry_child_root(dir, entry_id)?;
             // Install already checked this before Installing, but recovery
@@ -1684,6 +1896,7 @@ impl RestoreRun<'_> {
                 fs::remove_dir_all(&kept)?;
             }
             fs::rename(&undo, &kept)?;
+            sync_rename_parents(&undo, &kept)?;
             return Ok(None);
         }
 
@@ -1706,6 +1919,7 @@ impl RestoreRun<'_> {
                     fs::create_dir_all(parent)?;
                 }
                 fs::rename(&undo, &kept)?;
+                sync_rename_parents(&undo, &kept)?;
                 kept
             }
         } else {
@@ -1732,116 +1946,44 @@ impl RestoreRun<'_> {
         Ok(mismatches.into_iter().map(|change| change.path).collect())
     }
 
-    /// DRY RUN: compare the PREPARED temp tree against the live target
-    /// and report what an install WOULD do — per file: add / replace /
-    /// delete / unchanged (digest compare). Touches nothing outside work_dir;
-    /// call after `prepare`.
+    /// Compare prepared and live leaf nodes without following directory links.
     pub fn plan_entry(&self, entry_id: &str) -> Result<Vec<PlannedChange>, RestoreError> {
         let tmp = self.temp_root(entry_id)?;
         let live = self
             .targets
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
-        // A linked live target would be read through here and then replaced by
-        // a real directory at install, silently changing the owner's layout. A
-        // linked prepared tree would report someone else's files as restored
-        // content and later be swapped in as the live tree.
         refuse_symlinks_beneath(live, live)?;
         refuse_symlinks_beneath(&self.work_dir, &tmp)?;
+        let target_nodes = fingerprint_tree(live)?;
+        let prepared_nodes = fingerprint_tree(&tmp)?;
         let mut plan = Vec::new();
-        let mut prepared_paths = BTreeSet::new();
-        let mut stack = vec![tmp.clone()];
-        while let Some(dir) = stack.pop() {
-            for e in fs::read_dir(&dir)? {
-                let path = e?.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(&tmp)
-                    .expect("under tmp")
-                    .to_string_lossy()
-                    .into_owned();
-                prepared_paths.insert(rel.clone());
-                let staged_fingerprint = fingerprint_path(&path)
-                    .map_err(RestoreError::Io)?
-                    .expect("prepared traversal yielded an existing file or symlink");
-                let target = live.join(&rel);
-                let target_fingerprint =
-                    fingerprint_path(&target).map_err(|source| RestoreError::TargetRead {
-                        path: target.clone(),
-                        source,
-                    })?;
-                let action = match target_fingerprint {
-                    None => PlannedAction::Add,
-                    Some(existing) if existing.digest == staged_fingerprint.digest => {
-                        PlannedAction::Unchanged
-                    }
-                    Some(_) => PlannedAction::Replace,
-                };
+        for (path, staged) in &prepared_nodes {
+            let target = target_nodes.get(path);
+            let action = match target {
+                None => PlannedAction::Add,
+                Some(existing) if existing.digest == staged.digest => PlannedAction::Unchanged,
+                Some(_) => PlannedAction::Replace,
+            };
+            plan.push(PlannedChange {
+                entry_id: entry_id.to_string(),
+                path: path.clone(),
+                action,
+                bytes: staged.bytes,
+                target_fingerprint: target.map(|value| value.digest),
+            });
+        }
+        for (path, target) in target_nodes {
+            if !prepared_nodes.contains_key(&path) {
                 plan.push(PlannedChange {
                     entry_id: entry_id.to_string(),
-                    path: rel,
-                    action,
-                    bytes: staged_fingerprint.bytes,
-                    target_fingerprint: target_fingerprint.map(|value| value.digest),
+                    path,
+                    action: PlannedAction::Delete,
+                    bytes: target.bytes,
+                    target_fingerprint: Some(target.digest),
                 });
             }
         }
-
-        let live_is_dir = match fs::metadata(live) {
-            Ok(metadata) if metadata.is_dir() => true,
-            Ok(_) => {
-                return Err(RestoreError::TargetRead {
-                    path: live.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::NotADirectory,
-                        "restore target is not a directory",
-                    ),
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(source) => {
-                return Err(RestoreError::TargetRead {
-                    path: live.clone(),
-                    source,
-                })
-            }
-        };
-        if live_is_dir {
-            let mut stack = vec![live.clone()];
-            while let Some(dir) = stack.pop() {
-                for e in fs::read_dir(&dir)? {
-                    let path = e?.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                        continue;
-                    }
-                    let rel = path
-                        .strip_prefix(live)
-                        .expect("under live")
-                        .to_string_lossy()
-                        .into_owned();
-                    if prepared_paths.contains(&rel) {
-                        continue;
-                    }
-                    let fingerprint =
-                        fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
-                            path: path.clone(),
-                            source,
-                        })?;
-                    plan.push(PlannedChange {
-                        entry_id: entry_id.to_string(),
-                        path: rel,
-                        action: PlannedAction::Delete,
-                        bytes: fingerprint.map_or(0, |value| value.bytes),
-                        target_fingerprint: fingerprint.map(|value| value.digest),
-                    });
-                }
-            }
-        }
-
         plan.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(plan)
     }
@@ -1871,23 +2013,21 @@ impl RestoreRun<'_> {
         match fs::metadata(&undo) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.clear_absence_marker(entry_id)?;
                 journal.record(entry_id, RestoreState::RolledBack);
                 return Ok(());
             }
             Err(source) => return Err(RestoreError::TargetRead { path: undo, source }),
         }
 
-        let absent_marker = undo.join(ABSENT_MARKER);
-        let original_was_recorded_absent = match fs::metadata(&absent_marker) {
-            Ok(_) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(source) => {
-                return Err(RestoreError::TargetRead {
-                    path: absent_marker,
-                    source,
-                })
-            }
-        };
+        let original_was_recorded_absent = self.original_was_absent(entry_id)?;
+        if original_was_recorded_absent && fs::read_dir(&undo)?.next().transpose()?.is_some() {
+            return Err(RestoreError::AmbiguousRollback {
+                entry_id: entry_id.into(),
+                live_path: live.clone(),
+                undo_path: undo,
+            });
+        }
 
         if !installed_state_recorded {
             match fs::metadata(live) {
@@ -1942,8 +2082,10 @@ impl RestoreRun<'_> {
         }
         if original_was_recorded_absent {
             fs::remove_dir_all(&undo)?;
+            self.clear_absence_marker(entry_id)?;
         } else {
             fs::rename(&undo, live)?;
+            sync_rename_parents(&undo, live)?;
         }
         journal.record(entry_id, RestoreState::RolledBack);
         Ok(())
@@ -1960,40 +2102,92 @@ impl RestoreRun<'_> {
         consented_plan: &[PlannedChange],
         journal: &mut dyn RestoreJournal,
     ) -> Result<RecoveryOutcome, RestoreError> {
-        let states = journal.states();
+        let states = journal.try_states()?;
         validate_restore_entry_ids(states.keys().map(String::as_str))?;
         let mut outcome = RecoveryOutcome::default();
         for (entry_id, state) in states {
-            match state {
-                RestoreState::Installing => {
-                    self.rollback_entry_against_plan(
-                        &entry_id,
-                        Some(consented_plan),
-                        false,
-                        journal,
-                    )?;
-                    outcome.rolled_back.push(entry_id);
-                }
-                RestoreState::Installed | RestoreState::ValidatedOffline => {
-                    self.rollback_entry_against_plan(
-                        &entry_id,
-                        Some(consented_plan),
-                        true,
-                        journal,
-                    )?;
-                    outcome.rolled_back.push(entry_id);
-                }
-                RestoreState::Committed => {
-                    if let Some(retained) =
-                        self.finish_commit(&entry_id, Some(consented_plan), None)?
-                    {
-                        outcome.retained_unconsented_data.push(retained);
+            let result = (|| -> Result<(), RestoreError> {
+                match state {
+                    RestoreState::Installing => {
+                        self.rollback_entry_against_plan(
+                            &entry_id,
+                            Some(consented_plan),
+                            false,
+                            journal,
+                        )?;
+                        outcome.rolled_back.push(entry_id.clone());
                     }
+                    RestoreState::Installed | RestoreState::ValidatedOffline => {
+                        self.rollback_entry_against_plan(
+                            &entry_id,
+                            Some(consented_plan),
+                            true,
+                            journal,
+                        )?;
+                        outcome.rolled_back.push(entry_id.clone());
+                    }
+                    RestoreState::Committed => {
+                        if let Some(retained) =
+                            self.finish_commit(&entry_id, Some(consented_plan), None)?
+                        {
+                            outcome.retained_unconsented_data.push(retained);
+                        }
+                    }
+                    RestoreState::Prepared | RestoreState::RolledBack => {}
                 }
-                RestoreState::Prepared | RestoreState::RolledBack => {}
+                Ok(())
+            })();
+            match result {
+                Err(RestoreError::AmbiguousRollback { .. }) => {
+                    outcome.ambiguous_entries.push(entry_id)
+                }
+                Err(error) => return Err(error),
+                Ok(()) => {}
             }
         }
         Ok(outcome)
+    }
+
+    fn absence_marker(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
+        entry_child_root(&self.work_dir.join("absence"), entry_id)
+    }
+
+    fn original_was_absent(&self, entry_id: &str) -> Result<bool, RestoreError> {
+        let marker = self.absence_marker(entry_id)?;
+        refuse_symlinks_beneath(&self.work_dir, &marker)?;
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) if metadata.is_file() => {
+                if fs::read(&marker)? != b"1" {
+                    return Err(RestoreError::ValidationFailed(
+                        "incomplete absence metadata; parked data was preserved".into(),
+                    ));
+                }
+                Ok(true)
+            }
+            Ok(_) => Err(RestoreError::ValidationFailed(
+                "absence metadata is not a file".into(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(RestoreError::TargetRead {
+                path: self.absence_marker(entry_id)?,
+                source,
+            }),
+        }
+    }
+
+    fn clear_absence_marker(&self, entry_id: &str) -> Result<(), RestoreError> {
+        let marker = self.absence_marker(entry_id)?;
+        refuse_symlinks_beneath(&self.work_dir, &marker)?;
+        if self.original_was_absent(entry_id)? {
+            fs::remove_file(&marker)?;
+            let root = marker.parent().expect("absence marker has a parent");
+            fs::File::open(root)?.sync_all()?;
+            if fs::read_dir(root)?.next().is_none() {
+                fs::remove_dir(root)?;
+                fs::File::open(&self.work_dir)?.sync_all()?;
+            }
+        }
+        Ok(())
     }
 
     fn temp_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
@@ -2012,6 +2206,7 @@ impl RestoreRun<'_> {
     ) -> Result<(), RestoreError> {
         refuse_symlinks_beneath(&self.work_dir, &self.temp_root(entry_id)?)?;
         refuse_symlinks_beneath(&self.work_dir, &self.undo_root(entry_id)?)?;
+        refuse_symlinks_beneath(&self.work_dir, &self.absence_marker(entry_id)?)?;
         refuse_symlinks_beneath(&self.work_dir, &self.incomplete_absent_undo_root(entry_id)?)?;
         for dir in [&self.retain_backup_dir, &self.unconsented_backup_dir]
             .into_iter()
@@ -2484,6 +2679,358 @@ mod tests {
             ),
             Err(RestoreError::HostilePath(_))
         ));
+    }
+
+    #[cfg(unix)]
+    fn symlink_plan_fixture(label: &str, target: &Path, manifest_link: bool) {
+        let (work, live, source, mut entries) = run_setup(label);
+        fs::create_dir_all(live.join("sub")).unwrap();
+        fs::write(live.join("sub/f.txt"), b"original").unwrap();
+        std::os::unix::fs::symlink(target, live.join("cur")).unwrap();
+        if manifest_link {
+            let mut link = entries[0].items[0].clone();
+            link.path = "self".into();
+            link.kind = ItemKind::Symlink;
+            link.symlink_target = ".".into();
+            link.data.clear();
+            entries[0].items.push(link);
+        }
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        let paths = plan
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            if manifest_link {
+                vec!["a.toml", "cur", "self", "sub/f.txt"]
+            } else {
+                vec!["a.toml", "cur", "sub/f.txt"]
+            }
+        );
+        run.install_entry("configs/tree", &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(journal.0["configs/tree"], RestoreState::Committed);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn planner_does_not_walk_external_directory_symlink() {
+        let outside = tempdir("external");
+        fs::write(outside.join("private"), b"secret").unwrap();
+        symlink_plan_fixture("external-link", &outside, false);
+        assert_eq!(fs::read(outside.join("private")).unwrap(), b"secret");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restore_over_in_root_directory_symlink_succeeds() {
+        symlink_plan_fixture("internal-link", Path::new("sub"), false);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn manifest_self_link_is_a_single_plan_node() {
+        symlink_plan_fixture("self-link", Path::new("sub"), true);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn installed_file_honors_manifest_executable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (work, live, source, mut entries) = run_setup("executable-mode");
+        entries[0].items[0].mode = 0o751;
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut journal,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(live.join("a.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn privileged_manifest_mode_is_reported_and_restored_without_privileges() {
+        use std::os::unix::fs::PermissionsExt;
+        let (work, live, source, mut entries) = run_setup("privileged-mode");
+        entries[0].items[0].mode = 0o4751;
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        let report = run.prepare(&entries, &mut journal).unwrap();
+        assert_eq!(
+            report,
+            vec!["configs/tree: 'a.toml' dropped privileged mode bits 04000"]
+        );
+        run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut journal,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(live.join("a.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o751
+        );
+    }
+
+    #[test]
+    fn failed_swap_restores_parked_live_tree_immediately() {
+        let (work, live, source, entries) = run_setup("failed-swap");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"original").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        let error = run
+            .install_entry_with_handoff(
+                "configs/tree",
+                &plan,
+                &mut journal,
+                || fs::remove_dir_all(run.temp_root("configs/tree").unwrap()).unwrap(),
+                &|_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(error, RestoreError::Io(_)));
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"original");
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+    }
+
+    #[test]
+    fn ambiguous_recovery_reports_entry_and_continues_other_entries() {
+        let (work, live, source, _) = run_setup("ambiguous-sibling");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("original"), b"keep live").unwrap();
+        fs::create_dir_all(work.join("undo/configs_tree")).unwrap();
+        fs::write(work.join("undo/configs_tree/original"), b"keep undo").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([
+                ("configs/tree".into(), live.clone()),
+                ("other/tree".into(), live.with_extension("other")),
+            ]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::from([
+            ("configs/tree".into(), RestoreState::Installing),
+            ("other/tree".into(), RestoreState::Installing),
+        ]));
+        let outcome = run.recover(&[], &mut journal).unwrap();
+        assert_eq!(outcome.rolled_back, vec!["other/tree"]);
+        assert_eq!(outcome.ambiguous_entries, vec!["configs/tree"]);
+        assert_eq!(journal.0["configs/tree"], RestoreState::Installing);
+        assert_eq!(fs::read(live.join("original")).unwrap(), b"keep live");
+        assert_eq!(
+            fs::read(work.join("undo/configs_tree/original")).unwrap(),
+            b"keep undo"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cross_filesystem_restore_is_refused_before_installing_or_parking() {
+        use std::os::unix::fs::MetadataExt;
+        let (work, _, source, entries) = run_setup("cross-filesystem");
+        if fs::metadata(&work).unwrap().dev() == fs::metadata("/dev").unwrap().dev() {
+            return; // No distinct mounted filesystem is available in this fixture.
+        }
+        let live = PathBuf::from("/dev").join(work.file_name().unwrap());
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let error = run
+            .install_entry(
+                "configs/tree",
+                &run.plan_entry("configs/tree").unwrap(),
+                &mut journal,
+                &|_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, RestoreError::ValidationFailed(ref message) if message.contains("share a filesystem"))
+        );
+        assert_eq!(journal.0["configs/tree"], RestoreState::Prepared);
+        assert!(!run.undo_root("configs/tree").unwrap().exists());
+        assert!(!live.exists());
+    }
+
+    #[test]
+    fn marker_named_user_file_survives_rollback() {
+        let (work, live, source, entries) = run_setup("user-marker");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join(ABSENT_MARKER), b"user data").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        let error = run
+            .install_entry("configs/tree", &plan, &mut journal, &|_| {
+                Err("invalid restored data".into())
+            })
+            .unwrap_err();
+        assert!(matches!(error, RestoreError::ValidationFailed(_)));
+        assert_eq!(fs::read(live.join(ABSENT_MARKER)).unwrap(), b"user data");
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+    }
+
+    #[test]
+    fn absence_metadata_cannot_authorize_deleting_nonempty_undo() {
+        let (work, live, source, entries) = run_setup("contradictory-absence");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"original").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let undo = run.undo_root("configs/tree").unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        fs::rename(&live, &undo).unwrap();
+        fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
+        let marker = run.absence_marker("configs/tree").unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(marker, b"1").unwrap();
+        journal.record("configs/tree", RestoreState::Installed);
+        let outcome = run.recover(&[], &mut journal).unwrap();
+        assert_eq!(outcome.ambiguous_entries, vec!["configs/tree"]);
+        assert_eq!(fs::read(undo.join("a.toml")).unwrap(), b"original");
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
+    }
+
+    #[test]
+    fn committed_absent_recovery_does_not_retain_metadata_as_user_data() {
+        let (work, live, source, entries) = run_setup("absent-recovery-metadata");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap()).unwrap();
+        run.publish_absent_undo("configs/tree", |_| Ok(())).unwrap();
+        fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
+        journal.record("configs/tree", RestoreState::Committed);
+        assert!(run
+            .recover(&plan, &mut journal)
+            .unwrap()
+            .retained_unconsented_data
+            .is_empty());
+        assert!(!run.undo_root("configs/tree").unwrap().exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rename_parent_sync_propagates_fsync_failure() {
+        // A character device opens successfully but cannot be fsynced. The
+        // error therefore proves the sync primitive ran, not merely the open.
+        let expected = fs::File::open("/dev/null").unwrap().sync_all().unwrap_err();
+        let actual = sync_rename_parents(Path::new("/dev/null/from"), Path::new("/dev/null/to"))
+            .unwrap_err();
+        assert_eq!(actual.kind(), expected.kind());
+    }
+
+    #[test]
+    fn streamed_fingerprint_matches_independent_domain_hash() {
+        let dir = tempdir("streamed-fingerprint");
+        let content = vec![17u8; 3 * 64 * 1024 + 7];
+        let path = dir.join("large");
+        fs::write(&path, &content).unwrap();
+        let fingerprint = fingerprint_path(&path).unwrap().unwrap();
+        assert_eq!(fingerprint.bytes, content.len() as u64);
+        assert_eq!(fingerprint.digest, fingerprint_bytes(b"file\0", &content));
+    }
+
+    #[test]
+    fn page_slab_cache_evicts_before_retaining_more_than_four_slabs() {
+        let mut objects = HashMap::new();
+        let mut refs = Vec::new();
+        for id in 1..=6u8 {
+            let bytes = vec![id; 64];
+            let (item, _) = item_for("file", &bytes, [id; 16]);
+            let DataRef::Whole { obj } = &item.data[0] else {
+                unreachable!()
+            };
+            refs.push(obj.clone());
+            objects.insert([id; 16], bytes);
+        }
+        let source = MemSource(objects);
+        let mut cache = SlabCache::default();
+        for obj in &refs {
+            assert_eq!(
+                cache.bytes(&source, obj).unwrap().as_slice(),
+                &[obj.object_id[0]; 64]
+            );
+            assert!(cache.slabs.len() <= 4);
+        }
+        assert_eq!(cache.slabs[0].0.object_id, [3; 16]);
+        assert_eq!(cache.bytes(&source, &refs[0]).unwrap().as_slice(), &[1; 64]);
+        assert_eq!(cache.slabs.len(), 4);
     }
 
     #[test]
@@ -3048,10 +3595,7 @@ mod tests {
 
         let recovery = run.recover(&consented_plan, &mut journal);
 
-        assert!(matches!(
-            recovery,
-            Err(RestoreError::AmbiguousRollback { .. })
-        ));
+        assert_eq!(recovery.unwrap().ambiguous_entries, vec!["configs/tree"]);
         assert_eq!(journal.0["configs/tree"], RestoreState::Installing);
         assert_eq!(
             fs::read(live.join("owner-write.log")).unwrap(),
@@ -3211,10 +3755,7 @@ mod tests {
 
         let recovery = run.recover(&consented_plan, &mut journal);
 
-        assert!(matches!(
-            recovery,
-            Err(RestoreError::AmbiguousRollback { .. })
-        ));
+        assert_eq!(recovery.unwrap().ambiguous_entries, vec!["configs/tree"]);
         assert_eq!(journal.0["configs/tree"], RestoreState::Installed);
         assert_eq!(
             fs::read(live.join("owner-write.log")).unwrap(),
@@ -3226,11 +3767,7 @@ mod tests {
             b"alpha = 2\n",
             "refusing ambiguous rollback must leave the current live tree intact"
         );
-        assert!(run
-            .undo_root("configs/tree")
-            .unwrap()
-            .join(ABSENT_MARKER)
-            .exists());
+        assert!(run.absence_marker("configs/tree").unwrap().exists());
     }
 
     /// F21: hostile manifest paths abort before any byte lands.
@@ -3653,8 +4190,9 @@ mod safety_tests {
         };
         let mut journal = MemJournal(BTreeMap::new());
         let undo = simulate_crash_after_install(&run, &entries, &mut journal);
-        let marker = undo.join(ABSENT_MARKER);
-        let mut unreadable = UnreadablePathGuard::new(&undo);
+        let marker = run.absence_marker("e").unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let mut unreadable = UnreadablePathGuard::new(marker.parent().unwrap());
 
         let error = run
             .recover(&[], &mut journal)
@@ -3679,22 +4217,12 @@ mod safety_tests {
         );
     }
 
-    /// COMMITTED with a retain dir keeps the pre-restore state
-    /// (including the was-absent marker for un-restore semantics).
-    /// Decrypted content written by `prepare` must not be world-readable.
-    ///
-    /// The temp tree is renamed into the retained pre-restore backup, which has
-    /// no reaper, so whatever mode it is created with is the mode it keeps
-    /// indefinitely. `materialize_selected` already set 0700/0600; this path did
-    /// not, and the entry on the production machine was drwxr-xr-x with a
-    /// -rw-r--r-- file inside.
-    ///
-    /// Asserts the modes on the PREPARED tree rather than after install, because
-    /// that is where they are established -- a rename preserves them, so testing
-    /// only the destination would pass on a fix applied at the wrong site.
+    /// Prepared content is isolated by owner-only entry and parent directories.
+    /// Files already carry their manifest modes because the prepared tree becomes
+    /// the live tree at install, while retained backups hold the displaced original.
     #[cfg(unix)]
     #[test]
-    fn prepared_plaintext_is_not_world_readable() {
+    fn prepared_tree_is_private_while_files_keep_manifest_modes() {
         use std::os::unix::fs::PermissionsExt;
 
         // A NESTED item, so the tmp-root chmod and the parent chmod are
@@ -3735,8 +4263,8 @@ mod safety_tests {
         let file = tmp.join("sub").join("deep").join("f");
         let file_mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(
-            file_mode, 0o600,
-            "decrypted files must be owner-only, got {file_mode:o}"
+            file_mode, 0o644,
+            "files must keep manifest modes behind the private tree root, got {file_mode:o}"
         );
 
         // The retained backup is deliberately NOT asserted here, and that is a

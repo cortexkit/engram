@@ -624,12 +624,33 @@ fn execute_with_caller(
     ))?;
     let resolved_plan = resolve_participant_plan(participants, id)
         .map_err(|error| ("template_invalid".into(), error))?;
-    let plan_digest = participant_plan_digest(&resolved_plan);
+    if let Some(participant) = resolved_plan
+        .iter()
+        .find(|participant| participant.paths.is_none())
+    {
+        return Err(("paths_required".into(), format!("{}: explicit paths are required because the manifest does not record entry ownership", participant.module)));
+    }
+    let mut request_hasher = blake3::Hasher::new();
+    request_hasher.update(b"engram/restore-unit/request-plan/v2");
+    request_hasher.update(&participant_plan_digest(&resolved_plan));
+    match params.get("mode") {
+        None => {
+            request_hasher.update(&[0]);
+        }
+        Some(mode) => {
+            request_hasher.update(&[1]);
+            hash_framed_bytes(
+                &mut request_hasher,
+                &serde_json::to_vec(mode).expect("JSON mode serializes"),
+            );
+        }
+    }
+    let plan_digest = *request_hasher.finalize().as_bytes();
 
     let run_id = match params.get("runId").and_then(Value::as_str) {
         Some(value) => id_from_param(Some(value))?,
         None => store
-            .pending_restore_unit_run(kind, id, generation)
+            .pending_restore_unit_run_for_plan(kind, id, generation, Some(plan_digest))
             .map_err(|error| ("store_failed".into(), error.to_string()))?
             .map(|row| row.run_id)
             .unwrap_or(id_from_param(None)?),
@@ -1224,6 +1245,96 @@ mod tests {
     }
 
     #[test]
+    fn participant_without_paths_is_refused_before_plaintext_or_owner_calls() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut cfg = broca_only_config();
+        cfg.restore_kinds.get_mut("session").unwrap()[0].paths = None;
+        let mut owners = SimOwners::with([]);
+        let error = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "paths_required");
+        assert!(owners.calls.is_empty());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn explicit_run_refuses_changed_mode_before_returning_completed_outcomes() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([]);
+        let cfg = broca_only_config();
+        let result = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        let mut retry = params();
+        retry["runId"] = result["runId"].clone();
+        retry["mode"] = json!("replace");
+        let error = execute_with_caller(
+            &retry,
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "run_mismatch");
+        assert_eq!(owners.calls.len(), 1);
+    }
+
+    #[test]
+    fn implicit_retry_with_changed_plan_starts_distinct_run() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([("subconscious-broca".into(), SimResponse::Transport)]);
+        let mut cfg = broca_only_config();
+        let first = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        cfg.restore_kinds.get_mut("session").unwrap()[0].source = None;
+        let second = execute_with_caller(
+            &params(),
+            &cfg,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        assert_ne!(first["runId"], second["runId"]);
+        assert_ne!(first["commandId"], second["commandId"]);
+        assert_eq!(owners.calls.len(), 2);
+    }
+
+    #[test]
     fn id_and_template_validation_happens_before_substitution() {
         assert!(sanitize_unit_id("session_01.ok").is_ok());
         assert!(sanitize_unit_id("session/01").is_err());
@@ -1574,8 +1685,10 @@ mod tests {
         let mut changed_config = config();
         changed_config.restore_kinds.get_mut("session").unwrap()[0].paths =
             Some(vec!["wal/renamed-s-1.wal".into()]);
+        let mut retry = params();
+        retry["runId"] = json!(command_hex(&pending.run_id));
         let error = execute_with_caller(
-            &params(),
+            &retry,
             &changed_config,
             &entries,
             &source,
@@ -1627,8 +1740,10 @@ mod tests {
             ("magic-context".into(), SimResponse::Value(imported_mc())),
         ]);
 
+        let mut retry = params();
+        retry["runId"] = json!(command_hex(&pending.run_id));
         let error = execute_with_caller(
-            &params(),
+            &retry,
             &restore_config,
             &entries,
             &source,
@@ -1668,8 +1783,10 @@ mod tests {
         let mut owners =
             SimOwners::with([("magic-context".into(), SimResponse::Value(imported_mc()))]);
 
+        let mut retry = params();
+        retry["runId"] = json!(command_hex(&pending.run_id));
         let error = execute_with_caller(
-            &params(),
+            &retry,
             &config(),
             &entries,
             &source,

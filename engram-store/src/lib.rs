@@ -3812,14 +3812,26 @@ impl EngramStore {
         unit_id: &str,
         generation: u64,
     ) -> Result<Option<RestoreUnitRow>, EngramStoreError> {
+        self.pending_restore_unit_run_for_plan(kind, unit_id, generation, None)
+    }
+
+    /// Optionally constrain pending-run selection to the recorded request plan.
+    pub fn pending_restore_unit_run_for_plan(
+        &self,
+        kind: &str,
+        unit_id: &str,
+        generation: u64,
+        plan_digest: Option<[u8; 32]>,
+    ) -> Result<Option<RestoreUnitRow>, EngramStoreError> {
         let run_id = self.inner.with_conn(|conn| {
             let value = conn
                 .query_row(
                     "SELECT run_id FROM restore_unit_runs
                          WHERE kind = ?1 AND unit_id = ?2 AND generation = ?3
-                           AND state <> 'completed'
-                         ORDER BY created_at DESC LIMIT 1",
-                    params![kind, unit_id, generation as i64],
+                            AND state <> 'completed'
+                            AND (?4 IS NULL OR participant_plan_digest = ?4)
+                          ORDER BY created_at DESC, run_id DESC LIMIT 1",
+                    params![kind, unit_id, generation as i64, plan_digest],
                     |row| row.get::<_, Vec<u8>>(0),
                 )
                 .optional()?;
@@ -6828,6 +6840,34 @@ mod tests {
         assert_eq!(row.staged_bytes, 123);
         assert_eq!(row.uploaded_bytes, None);
         assert_eq!(row.created_at, 7);
+    }
+
+    #[test]
+    fn pending_restore_unit_selection_breaks_timestamp_ties_by_run_id() {
+        let (_dir, store) = store();
+        for id in [1, 2] {
+            store
+                .create_restore_unit_run(&RestoreUnitRow {
+                    run_id: [id; 16],
+                    kind: "session".into(),
+                    unit_id: "s-1".into(),
+                    generation: 7,
+                    command_id: [id; 16],
+                    participant_plan_digest: Some([3; 32]),
+                    state: "persisted".into(),
+                    owner_outcomes_json: b"[]".to_vec(),
+                    created_at: 11,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .pending_restore_unit_run("session", "s-1", 7)
+                .unwrap()
+                .unwrap()
+                .run_id,
+            [2; 16]
+        );
     }
 
     #[test]
