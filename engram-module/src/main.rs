@@ -233,12 +233,22 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
     }
 
     fn states(&self) -> std::collections::BTreeMap<String, engram_core::restore::RestoreState> {
+        self.try_states()
+            .expect("restore journal read must succeed")
+    }
+
+    fn try_states(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<String, engram_core::restore::RestoreState>,
+        engram_core::restore::RestoreError,
+    > {
         use engram_core::restore::RestoreState as S;
         self.store
             .restore_rows(self.restore_id)
             .map(|rows| {
                 rows.into_iter()
-                    .filter_map(|r| {
+                    .map(|r| {
                         let s = match r.state.as_str() {
                             "prepared" => S::Prepared,
                             "installing" => S::Installing,
@@ -246,13 +256,21 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                             "validated_offline" => S::ValidatedOffline,
                             "committed" => S::Committed,
                             "rolled_back" => S::RolledBack,
-                            _ => return None,
+                            _ => {
+                                return Err(engram_core::restore::RestoreError::ValidationFailed(
+                                    format!("unknown restore journal state: {}", r.state),
+                                ))
+                            }
                         };
-                        Some((r.entry_id, s))
+                        Ok((r.entry_id, s))
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .map_err(|error| {
+                engram_core::restore::RestoreError::ValidationFailed(format!(
+                    "read restore journal: {error}"
+                ))
+            })?
     }
 }
 
@@ -3912,6 +3930,7 @@ impl EngramState {
             // Pre-restore copies under restore-backups/ and when retention
             // removes each one (null: never removed automatically).
             "preRestoreCopies": self.pre_restore_copies_status(),
+            "unconsentedRestoreCopies": self.unconsented_restore_copies_status(),
             "unprotectedModules": unprotected_modules,
             "invalidDescriptors": invalid_descriptor_count,
             "skippedDescriptorCopies": skipped_descriptor_copies,
@@ -11775,9 +11794,9 @@ impl EngramState {
         }
     }
 
-    /// Remove restore scratch trees that cannot contain parked live data. An
-    /// empty journal means preparation died before its first Prepared record;
-    /// Prepared-only rows mean installation never began. Keeping this policy in
+    /// Remove restore scratch trees that cannot contain parked live data.
+    /// Rows whose only state is Prepared mean installation never began. A missing journal is
+    /// not evidence of that: a reset store can orphan parked live data. Keeping this policy in
     /// the module avoids weakening the engine's deliberate rule that `recover`
     /// never mutates a Prepared entry.
     fn reclaim_preinstall_restore_work_dirs(&self) -> Vec<PathBuf> {
@@ -11811,7 +11830,9 @@ impl EngramState {
                 // their scratch intact is safer than deriving a deletion path.
                 continue;
             }
-            if rows.iter().all(|row| row.state == "prepared")
+            if !rows.is_empty()
+                && rows.iter().all(|row| row.state == "prepared")
+                && matches!(restore_undo_root_has_entries(&path.join("undo")), Ok(false))
                 && std::fs::remove_dir_all(&path).is_ok()
             {
                 removed.push(path);
@@ -11973,7 +11994,11 @@ impl EngramState {
                 work_dir,
                 source: &source,
                 retain_backup_dir: detail.keep_backup.then_some(backup_dir.clone()),
-                unconsented_backup_dir: Some(backup_dir),
+                unconsented_backup_dir: Some(
+                    data_dir
+                        .join("restore-unconsented")
+                        .join(hex16(&restore_id)),
+                ),
             };
             let mut journal = StoreJournal {
                 store,
@@ -11987,6 +12012,9 @@ impl EngramState {
                     hex16(&restore_id)
                 ))
             })?;
+            for entry_id in &outcome.ambiguous_entries {
+                eprintln!("engram: restore run {} entry {} requires operator inspection; live and undo trees were preserved", hex16(&restore_id), entry_id);
+            }
             recovered.push(RecoveredRestoreRun {
                 restore_id,
                 rolled_back: outcome.rolled_back,
@@ -11996,16 +12024,9 @@ impl EngramState {
         Ok(recovered)
     }
 
-    /// Resolve runs whose every row is still `prepared` and whose work
-    /// directory is gone. A dry run, an overwrite refusal, or a failed prepare
-    /// removes the work directory on return but leaves the Prepared rows, and
-    /// the engine's `recover` deliberately never acts on Prepared, so those
-    /// rows used to stay forever. Prepared means installation never began, so
-    /// the live tree was never touched; with no work directory there is also
-    /// nothing parked. Recording RolledBack ("the live tree holds its
-    /// pre-restore state") is therefore exactly true, and it makes the run
-    /// finished so journal retention can later prune it. Boot-only: a restore in
-    /// flight also has Prepared rows, and no request can run during boot.
+    /// At boot, resolve Prepared rows whose temp and undo paths are both absent.
+    /// This is safe even in a mixed run: only that entry is marked RolledBack,
+    /// while committed siblings and their retained data remain untouched.
     fn resolve_abandoned_prepared_restore_runs(&self) -> Vec<[u8; 16]> {
         let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
             return Vec::new();
@@ -12016,46 +12037,64 @@ impl EngramState {
         let restore_root = kf.data_dir().join("restore");
         let mut resolved = Vec::new();
         for summary in summaries {
-            if !summary.states.iter().all(|state| state == "prepared") {
+            if !summary.states.contains("prepared") {
                 continue;
-            }
-            // Only a definite NotFound proves nothing is on disk; a link, a
-            // file, or an unreadable path leaves the run for an operator.
-            match std::fs::symlink_metadata(restore_root.join(hex16(&summary.restore_id))) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => continue,
             }
             let Ok(rows) = store.restore_rows(summary.restore_id) else {
                 continue;
             };
-            let all_written = rows.into_iter().all(|row| {
-                store
-                    .put_restore_state(&engram_store::RestoreRow {
-                        state: "rolled_back".to_string(),
-                        ..row
-                    })
-                    .is_ok()
-            });
-            if all_written {
+            if validate_restore_journal_rows(summary.restore_id, &rows).is_err() {
+                continue;
+            }
+            let work = restore_root.join(hex16(&summary.restore_id));
+            let safe_parents = [&work, &work.join("tmp"), &work.join("undo")]
+                .into_iter()
+                .all(|path| match std::fs::symlink_metadata(path) {
+                    Ok(metadata) => metadata.is_dir() && !metadata.file_type().is_symlink(),
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                });
+            if !safe_parents {
+                continue;
+            }
+            let mut changed = false;
+            for row in rows.into_iter().filter(|row| row.state == "prepared") {
+                let key = engram_core::restore::restore_entry_key(&row.entry_id)
+                    .expect("validated entry ID");
+                let absent = [work.join("tmp").join(&key), work.join("undo").join(&key)].into_iter().all(|path| {
+                    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                });
+                if absent
+                    && store
+                        .put_restore_state(&engram_store::RestoreRow {
+                            state: "rolled_back".into(),
+                            ..row
+                        })
+                        .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
                 resolved.push(summary.restore_id);
             }
         }
         resolved
     }
 
-    /// Remove what finished restore runs leave behind, following the retention
-    /// rule documented where `restore_run` names `restore-backups/<id>/`:
+    /// Remove finished restore-run artifacts according to these retention rules:
     ///
     /// - the work directory `restore/<id>/` of a run whose every entry is
     ///   Committed or RolledBack, but only while it holds nothing but the empty
     ///   `tmp` and `undo` directories (anything else is refused and logged);
     /// - the pre-restore copy `restore-backups/<id>/` of a run whose every entry
-    ///   is Committed, once `PRE_RESTORE_COPY_RETENTION_SECS` have passed since
-    ///   the run committed. A copy whose run rolled back or is unresolved is
-    ///   never removed;
+    ///   is Committed and whose journal positively records keepBackup consent,
+    ///   once PRE_RESTORE_COPY_RETENTION_SECS have passed since commit. A copy
+    ///   without readable consent, or whose run rolled back or is unresolved,
+    ///   is never removed. Safety copies under restore-unconsented are not swept;
     /// - the journal rows of a finished run older than the same period, once
-    ///   neither of its directories exists. Rows are kept while a directory
-    ///   remains, because they are what ties that directory to its run's state.
+    ///   neither its work directory nor its expiring backup directory exists.
+    ///   Rows are kept while either remains to associate it with the run's state.
+    ///   Never-swept safety copies retain their run ID in their directory name.
     ///
     /// Every deletion is one path component beneath its root and refuses links.
     fn sweep_restore_retention(&self, now_unix: i64) -> RestoreRetentionSweep {
@@ -12088,7 +12127,9 @@ impl EngramState {
             if !expired {
                 continue;
             }
-            if restore_run_is_committed(&summary.states) {
+            if restore_run_is_committed(&summary.states)
+                && self.restore_backup_has_recorded_retention(summary.restore_id) == Ok(true)
+            {
                 match engram_core::restore::remove_pre_restore_copy(&backup_root, &name) {
                     Ok(Some(path)) => sweep.removed_pre_restore_copies.push(path),
                     Ok(None) => {}
@@ -12110,10 +12151,83 @@ impl EngramState {
         sweep
     }
 
+    fn restore_backup_has_recorded_retention(&self, restore_id: [u8; 16]) -> Result<bool, String> {
+        let store = self.store.as_ref().ok_or("restore store unavailable")?;
+        let rows = store
+            .restore_rows(restore_id)
+            .map_err(|error| error.to_string())?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        for row in rows {
+            let blob = row
+                .detail_blob
+                .as_deref()
+                .ok_or("restore retention consent unavailable")?;
+            let detail: RestoreJournalDetail =
+                serde_json::from_slice(blob).map_err(|error| error.to_string())?;
+            if !detail.keep_backup {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Safety copies have no expiry; expose their size and creation time so an
+    /// operator can inspect and remove them without guessing at hidden storage.
+    fn unconsented_restore_copies_status(&self) -> serde_json::Value {
+        fn bytes_beneath(path: &std::path::Path) -> std::io::Result<u64> {
+            let metadata = std::fs::symlink_metadata(path)?;
+            if !metadata.is_dir() {
+                return Ok(metadata.len());
+            }
+            let mut bytes = 0u64;
+            for entry in std::fs::read_dir(path)? {
+                bytes = bytes
+                    .checked_add(bytes_beneath(&entry?.path())?)
+                    .ok_or_else(|| std::io::Error::other("restore copy size overflow"))?;
+            }
+            Ok(bytes)
+        }
+        let Some(kf) = &self.keystore else {
+            return json!([]);
+        };
+        let root = kf.data_dir().join("restore-unconsented");
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return json!([]),
+            Err(error) => return json!({"error": error.to_string()}),
+        };
+        let mut copies = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return json!({"error": error.to_string()}),
+            };
+            let path = entry.path();
+            let size = bytes_beneath(&path);
+            let created = std::fs::symlink_metadata(&path)
+                .and_then(|metadata| metadata.created())
+                .and_then(|time| {
+                    time.duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .map_err(std::io::Error::other)
+                });
+            copies.push(json!({
+                "restoreId": entry.file_name().to_string_lossy(), "path": path,
+                "sizeBytes": size.as_ref().ok(), "sizeError": size.as_ref().err().map(ToString::to_string),
+                "createdUnix": created.as_ref().ok(), "createdError": created.as_ref().err().map(ToString::to_string),
+                "expiresUnix": null,
+            }));
+        }
+        copies.sort_by(|left, right| left["restoreId"].as_str().cmp(&right["restoreId"].as_str()));
+        json!(copies)
+    }
+
     /// `backup.status.preRestoreCopies`: every directory under
     /// `restore-backups/`, the state of its run, and when retention removes it.
     /// `expiresUnix` is null when the copy is never removed automatically
-    /// (its run is not fully Committed, or it has no journal rows).
+    /// (its run is not fully Committed, or readable keepBackup consent is absent).
     fn pre_restore_copies_status(&self) -> serde_json::Value {
         let Some(kf) = self.keystore.as_ref() else {
             return json!([]);
@@ -12148,14 +12262,10 @@ impl EngramState {
                 });
                 let (run_state, expires) = match summary {
                     None => ("unjournaled", None),
-                    Some(summary) if restore_run_is_committed(&summary.states) => (
-                        "committed",
-                        Some(
-                            summary
-                                .last_updated_at
-                                .saturating_add(PRE_RESTORE_COPY_RETENTION_SECS),
-                        ),
-                    ),
+                    Some(summary) if restore_run_is_committed(&summary.states) => {
+                        let expiry = (self.restore_backup_has_recorded_retention(summary.restore_id) == Ok(true)).then(|| summary.last_updated_at.saturating_add(PRE_RESTORE_COPY_RETENTION_SECS));
+                        ("committed", expiry)
+                    }
                     Some(summary) if summary.states.iter().all(|state| state == "rolled_back") => {
                         ("rolled_back", None)
                     }
@@ -12169,6 +12279,7 @@ impl EngramState {
                         .filter(|summary| restore_run_is_committed(&summary.states))
                         .map(|summary| summary.last_updated_at),
                     "expiresUnix": expires,
+                    "retentionError": summary.and_then(|summary| self.restore_backup_has_recorded_retention(summary.restore_id).err()),
                 })
             })
             .collect()
@@ -12929,14 +13040,17 @@ impl EngramState {
         let overwrite = params["overwrite"].as_bool().unwrap_or(false);
         let keep_backup = params["keepBackup"].as_bool().unwrap_or(true);
         let restore_hex: String = restore_id.iter().map(|b| format!("{b:02x}")).collect();
-        // Retention of this directory: the pre-restore copy exists so an
-        // operator can undo a bad restore by hand, which only matters for a
-        // while after it. Once every entry of this run is Committed, the copy is
+        // The restore-backups/<id> directory holds the pre-restore copy so an
+        // operator can undo a bad restore by hand, most usefully shortly after
+        // the restore. Once every entry of this run is Committed, the copy is
         // kept for PRE_RESTORE_COPY_RETENTION_SECS (7 days) after the commit and
         // then removed by `sweep_restore_retention` at boot or on a scheduler
         // pass. A copy whose run rolled back or never resolved is never removed
         // automatically, since it may be the only record of the prior state.
-        // `backup.status.preRestoreCopies` lists each copy and its expiry.
+        // The seven-day expiry requires recorded keepBackup consent. Unconsented safety
+        // copies go to restore-unconsented/<id> and are never removed automatically;
+        // backup.status.unconsentedRestoreCopies exposes them for operator cleanup.
+        // backup.status.preRestoreCopies lists opted-in copies and their expiry.
         let backup_dir = kf.data_dir().join("restore-backups").join(&restore_hex);
 
         let run = engram_core::restore::RestoreRun {
@@ -12944,7 +13058,9 @@ impl EngramState {
             work_dir: kf.data_dir().join("restore").join(&restore_hex),
             source: &source,
             retain_backup_dir: keep_backup.then(|| backup_dir.clone()),
-            unconsented_backup_dir: Some(backup_dir.clone()),
+            unconsented_backup_dir: Some(
+                kf.data_dir().join("restore-unconsented").join(&restore_hex),
+            ),
         };
         let mut work_cleanup = ProvisionalDirectory::new(run.work_dir.clone());
         let mut journal = StoreJournal {
@@ -19580,6 +19696,178 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn unjournaled_restore_work_with_parked_data_is_not_reclaimed() {
+        let restore_id = [0xBE; 16];
+        let (path, descriptor, _) = startup_restore_fixture(restore_id, "installing", true, true);
+        let state = startup_restore_state(&path, &descriptor);
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .delete_restore_run(restore_id)
+            .unwrap();
+        let undo = path
+            .join("restore")
+            .join(hex16(&restore_id))
+            .join("undo/configs_tree/data.bin");
+        assert!(state.reclaim_preinstall_restore_work_dirs().is_empty());
+        assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+    }
+
+    #[test]
+    fn store_journal_read_failure_is_not_an_empty_success() {
+        use engram_core::restore::RestoreJournal;
+        let restore_id = [0xBF; 16];
+        let (path, descriptor, _) = startup_restore_fixture(restore_id, "prepared", false, true);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let detail = serde_json::from_slice(
+            &store.restore_rows(restore_id).unwrap()[0]
+                .detail_blob
+                .clone()
+                .unwrap(),
+        )
+        .unwrap();
+        let journal = StoreJournal {
+            store: &store,
+            restore_id,
+            detail,
+        };
+        rusqlite::Connection::open(path.join("store.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE restore_journal")
+            .unwrap();
+        assert!(journal.try_states().is_err());
+    }
+
+    #[test]
+    fn mixed_committed_and_prepared_run_resolves_after_temp_reclaim() {
+        let restore_id = [0xC1; 16];
+        let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+        add_startup_restore_row(&descriptor, restore_id, "other/tree", "prepared");
+        let temp = path
+            .join("restore")
+            .join(hex16(&restore_id))
+            .join("tmp/other_tree/file");
+        std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+        std::fs::write(&temp, b"prepared").unwrap();
+        let state = startup_restore_state(&path, &descriptor);
+        assert_eq!(state.reclaim_prepared_restore_entry_temp_dirs().len(), 1);
+        assert_eq!(
+            state.resolve_abandoned_prepared_restore_runs(),
+            vec![restore_id]
+        );
+        let rows = state
+            .store
+            .as_ref()
+            .unwrap()
+            .restore_rows(restore_id)
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.entry_id == "configs/tree")
+                .unwrap()
+                .state,
+            "committed"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.entry_id == "other/tree")
+                .unwrap()
+                .state,
+            "rolled_back"
+        );
+        assert_eq!(
+            state
+                .sweep_restore_retention(unix_now_secs())
+                .removed_work_dirs
+                .len(),
+            1
+        );
+    }
+
+    fn assert_legacy_safety_copy_never_expires(unreadable: bool) {
+        let restore_id = [if unreadable { 0xC2 } else { 0xC3 }; 16];
+        let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+        let state = startup_restore_state(&path, &descriptor);
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.restore_rows(restore_id).unwrap().remove(0);
+        if unreadable {
+            row.detail_blob = Some(b"unreadable".to_vec());
+        } else {
+            let mut detail: RestoreJournalDetail =
+                serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+            detail.keep_backup = false;
+            row.detail_blob = Some(serde_json::to_vec(&detail).unwrap());
+        }
+        store.put_restore_state(&row).unwrap();
+        let backup = path.join("restore-backups").join(hex16(&restore_id));
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("private"), b"irreplaceable").unwrap();
+        assert!(state
+            .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
+            .removed_pre_restore_copies
+            .is_empty());
+        assert_eq!(
+            std::fs::read(backup.join("private")).unwrap(),
+            b"irreplaceable"
+        );
+        assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_null());
+        assert_eq!(
+            state.pre_restore_copies_status()[0]["runState"],
+            "committed"
+        );
+    }
+
+    #[test]
+    fn legacy_unconsented_restore_copy_is_never_swept() {
+        assert_legacy_safety_copy_never_expires(false);
+    }
+
+    #[test]
+    fn legacy_restore_copy_with_unreadable_consent_is_never_swept() {
+        assert_legacy_safety_copy_never_expires(true);
+    }
+
+    #[test]
+    fn recorded_keep_backup_copy_expires_after_retention() {
+        let restore_id = [0xC4; 16];
+        let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+        let state = startup_restore_state(&path, &descriptor);
+        let backup = path.join("restore-backups").join(hex16(&restore_id));
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("original"), b"consented copy").unwrap();
+        assert!(state.pre_restore_copies_status()[0]["expiresUnix"].is_number());
+        assert_eq!(
+            state
+                .sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1)
+                .removed_pre_restore_copies,
+            vec![backup.clone()]
+        );
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn unconsented_restore_copies_are_visible_with_size_creation_and_no_expiry() {
+        let restore_id = [0xC5; 16];
+        let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
+        let state = startup_restore_state(&path, &descriptor);
+        let backup = path.join("restore-unconsented").join(hex16(&restore_id));
+        std::fs::create_dir_all(backup.join("entry")).unwrap();
+        std::fs::write(backup.join("entry/private"), b"secret").unwrap();
+        let status = state.unconsented_restore_copies_status();
+        assert_eq!(status[0]["restoreId"], hex16(&restore_id));
+        assert_eq!(status[0]["path"], backup.to_string_lossy().as_ref());
+        assert_eq!(status[0]["sizeBytes"], 6);
+        assert!(status[0]["createdUnix"].is_number() || status[0]["createdError"].is_string());
+        assert!(status[0]["expiresUnix"].is_null());
+        state.sweep_restore_retention(unix_now_secs() + PRE_RESTORE_COPY_RETENTION_SECS + 1);
+        assert_eq!(
+            std::fs::read(backup.join("entry/private")).unwrap(),
+            b"secret"
+        );
+    }
+
     fn startup_restore_state(
         path: &std::path::Path,
         descriptor: &cortexkit_store_types::StorageDescriptor,
@@ -19628,7 +19916,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_removes_prepared_and_unjournaled_restore_work_trees() {
+    async fn startup_removes_prepared_but_preserves_unjournaled_restore_work_trees() {
         let restore_id = [0xA0; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "prepared", false, true);
@@ -19648,8 +19936,8 @@ mod tests {
         drive_production_startup(&descriptor).await;
 
         assert!(
-            !prepared_work.exists() && !unjournaled_work.exists(),
-            "startup must remove work trees that never reached Installing"
+            !prepared_work.exists() && unjournaled_work.exists(),
+            "only positive journal evidence authorizes removing a whole work tree"
         );
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
@@ -19677,12 +19965,10 @@ mod tests {
             b"pre-restore data"
         );
 
-        let error = production_startup_result(&descriptor).await.unwrap_err();
-
-        assert!(error.to_string().contains("AmbiguousRollback"));
+        production_startup_result(&descriptor).await.unwrap();
         assert!(
             !prepared_temp_root.exists(),
-            "startup may reclaim an independent Prepared sibling before recovery refuses"
+            "startup may reclaim an independent Prepared sibling while retaining ambiguous trees"
         );
         assert!(
             !live_entry.parent().unwrap().join("secrets_second").exists(),
@@ -19727,8 +20013,8 @@ mod tests {
             "startup must reclaim the Prepared temp tree even when recovery skips the run"
         );
         assert!(
-            work_dir.is_dir(),
-            "per-entry reclaim must not remove the mixed run directory"
+            !work_dir.exists(),
+            "after resolving the abandoned Prepared sibling, the empty finished work directory can be removed"
         );
         assert_eq!(
             std::fs::read(&retained_backup).unwrap(),
@@ -20234,7 +20520,12 @@ mod tests {
         let restore_id = [0xC7; 16];
         let (path, descriptor, _live_entry) =
             startup_restore_fixture(restore_id, "prepared", false, true);
-        std::fs::create_dir_all(path.join("restore").join(hex16(&restore_id)).join("tmp")).unwrap();
+        let temp = path
+            .join("restore")
+            .join(hex16(&restore_id))
+            .join("tmp/configs_tree");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("prepared"), b"still materialized").unwrap();
         let state = startup_restore_state(&path, &descriptor);
         assert!(state.resolve_abandoned_prepared_restore_runs().is_empty());
         assert_eq!(
