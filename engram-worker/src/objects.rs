@@ -206,11 +206,8 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     {
         return typed_upload_error(403, "claim_receipt_invalid");
     }
-    let now = Date::now().as_millis();
-    if now
-        .checked_add(crate::MAX_EDGE_UPLOAD_MS)
-        .is_none_or(|latest_start| latest_start > receipt.expires_at)
-    {
+    let now = crate::request_now(&req, env)?;
+    if receipt_deadline_elapsed(receipt.expires_at, now) {
         return typed_upload_error(409, "claim_receipt_expired");
     }
 
@@ -259,7 +256,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             return typed_upload_error(400, "content_length_mismatch");
         }
         body.extend_from_slice(&chunk);
-        if Date::now().as_millis() > receipt.expires_at.saturating_add(crate::MAX_EDGE_UPLOAD_MS) {
+        if receipt_deadline_elapsed(receipt.expires_at, crate::request_now(&req, env)?) {
             return typed_upload_error(409, "claim_receipt_expired");
         }
     }
@@ -301,6 +298,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Some(true) => false,
         Some(false) => return typed_upload_error(409, "object_id_bound_differently"),
         None => {
+            // A write may start only before the signed deadline. Deletion waits
+            // an additional upload window for an already-started R2 PUT to land.
+            if receipt_deadline_elapsed(receipt.expires_at, crate::request_now(&req, env)?) {
+                return typed_upload_error(409, "claim_receipt_expired");
+            }
             let written = objects
                 .put(&key, body)
                 .only_if(Conditional {
@@ -532,5 +534,19 @@ mod tests {
             engram_core::envelope::ObjectType::Chunk
         )));
         assert!(exceeds_edge_buffer_limit(5_242_924));
+    }
+}
+
+fn receipt_deadline_elapsed(expiry: u64, now: u64) -> bool {
+    now >= expiry
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    #[test]
+    fn receipt_deadline_disallows_writes_at_or_after_expiry() {
+        assert!(!super::receipt_deadline_elapsed(1000, 999));
+        assert!(super::receipt_deadline_elapsed(1000, 1000));
+        assert!(super::receipt_deadline_elapsed(1000, 1001));
     }
 }

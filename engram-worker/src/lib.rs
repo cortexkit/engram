@@ -146,6 +146,9 @@ pub(crate) const DEVICE_PSEUDONYM_HEADER: &str = "x-engram-device-pseudonym";
 /// Client headers that carry AUTHORIZATION the Durable Object re-verifies for
 /// itself, and must therefore survive the edge's request rebuild.
 ///
+pub(crate) const TEST_CLOCK_HEADER: &str = "x-engram-test-now-ms";
+pub(crate) const TEST_CLOCK_BINDING: &str = "TEST_CLOCK";
+
 /// The edge cannot forward the inbound request object (Workers requests are
 /// immutable), so it constructs a fresh one and copies what the DO needs. That
 /// rebuild is a SILENT DROP for anything not listed here: the header simply is
@@ -157,7 +160,7 @@ pub(crate) const DEVICE_PSEUDONYM_HEADER: &str = "x-engram-device-pseudonym";
 /// PUT, is minted per ceremony against one specific wrapper, and is verified
 /// INSIDE the DO — so dropping it here makes account creation unreachable
 /// while every individual component reads as correct.
-pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[auth::ATTESTATION_HEADER];
+pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[auth::ATTESTATION_HEADER, TEST_CLOCK_HEADER];
 
 /// Copy the authorization headers a rebuilt internal request must preserve.
 ///
@@ -165,8 +168,11 @@ pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[auth::ATTESTATION_HEADER];
 /// the worker-token path build their forwarded request separately, so a header
 /// added to one is silently absent from the other, and any rebuild site added
 /// later inherits the omission by default.
-fn forward_authz_headers(source: &Request, forwarded: &mut Request) -> Result<()> {
+fn forward_authz_headers(source: &Request, forwarded: &mut Request, env: &Env) -> Result<()> {
     for name in FORWARDED_AUTHZ_HEADERS {
+        if *name == TEST_CLOCK_HEADER && env.var(TEST_CLOCK_BINDING).is_err() {
+            continue;
+        }
         if let Ok(Some(value)) = source.headers().get(name) {
             forwarded.headers_mut()?.set(name, &value)?;
         }
@@ -200,7 +206,18 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 }
 
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
-    matches!(route, "op" | "publish").then_some(MAX_SIGNED_OP_BYTES)
+    matches!(
+        route,
+        "op" | "publish"
+            | "lifecycle"
+            | "roster"
+            | "recovery"
+            | "restore"
+            | "session"
+            | "reclamation"
+            | "purge"
+    )
+    .then_some(MAX_SIGNED_OP_BYTES)
 }
 
 #[cfg(test)]
@@ -788,10 +805,32 @@ async fn fetch_inner(req: Request, env: Env, _ctx: Context) -> Result<Response> 
     // even health traffic, so a missing deployment secret never degrades into a
     // partially available upload plane.
     let _ = receipt_key(&env)?;
+    if let Err(code) = test_clock_value(
+        req.headers().get(TEST_CLOCK_HEADER)?.as_deref(),
+        env.var(TEST_CLOCK_BINDING).is_ok(),
+    ) {
+        return Ok(
+            Response::from_json(&serde_json::json!({"code":code}))?.with_status(
+                if code == "test_clock_not_enabled" {
+                    403
+                } else {
+                    400
+                },
+            ),
+        );
+    }
     let url = req.url()?;
     let path = url.path().to_string();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
+    if let ["a", account_id, ..] = segments.as_slice() {
+        if !canonical_account_id(account_id) {
+            return Ok(
+                Response::from_json(&serde_json::json!({"code":"bad_account_id"}))?
+                    .with_status(400),
+            );
+        }
+    }
     match classify_edge_route(&req.method(), &segments) {
         EdgeRoute::Health => Response::from_json(&serde_json::json!({
             "status": "ok",
@@ -981,10 +1020,12 @@ async fn forward_to_account_do(
         let device_key = req.headers().get("x-engram-device-key")?;
         let method = req.method();
         let body = if method == Method::Post {
-            let bytes = req.bytes().await?;
-            if bytes.len() > 64 * 1024 {
-                return Response::error("sync request exceeds maximum size", 413);
+            if let Some(response) = precheck_content_length(&req, 64 * 1024) {
+                return response;
             }
+            let Some(bytes) = read_limited_body(&mut req, 64 * 1024).await? else {
+                return Response::error("sync request exceeds maximum size", 413);
+            };
             Some(bytes)
         } else {
             None
@@ -1056,10 +1097,9 @@ async fn forward_to_account_do(
         }
     }
     if claims.is_worker_token() && route == "op" {
-        let body = req.bytes().await?;
-        if body.len() as u64 > MAX_SIGNED_OP_BYTES {
+        let Some(body) = read_limited_body(&mut req, MAX_SIGNED_OP_BYTES).await? else {
             return Response::error("body exceeds maximum request size", 413);
-        }
+        };
         let forbidden = body
             .get(0..4)
             .and_then(|prefix| prefix.try_into().ok())
@@ -1083,7 +1123,7 @@ async fn forward_to_account_do(
             &init,
         )?;
         forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
-        forward_authz_headers(&req, &mut forwarded)?;
+        forward_authz_headers(&req, &mut forwarded, env)?;
         let ns = env.durable_object("ENGRAM_ACCOUNT")?;
         let stub = ns.id_from_name(account_id)?.get_stub()?;
         return stub.fetch_with_request(forwarded).await;
@@ -1100,10 +1140,10 @@ async fn forward_to_account_do(
     let mut init = RequestInit::new();
     init.with_method(req.method());
     if !matches!(req.method(), Method::Get | Method::Head) {
-        let body = req.bytes().await?;
-        if route == "op" && body.len() as u64 > MAX_SIGNED_OP_BYTES {
+        let limit = account_route_content_length_limit(route).unwrap_or(MAX_SIGNED_OP_BYTES);
+        let Some(body) = read_limited_body(&mut req, limit).await? else {
             return Response::error("body exceeds maximum request size", 413);
-        }
+        };
         init.with_body(Some(body.into()));
     }
     let mut forwarded = Request::new_with_init(
@@ -1111,7 +1151,7 @@ async fn forward_to_account_do(
         &init,
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
-    forward_authz_headers(&req, &mut forwarded)?;
+    forward_authz_headers(&req, &mut forwarded, env)?;
     if let Some(worker) = claims.worker.as_ref() {
         let pseudonym = worker
             .device_pseudonym
@@ -1140,10 +1180,9 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
     if account_id.len() != 32 || !account_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Response::error("malformed account identity", 400);
     }
-    let body = req.bytes().await?;
-    if body.len() > 4096 {
+    let Some(body) = read_limited_body(&mut req, 4096).await? else {
         return Response::error("device-auth request exceeds size cap", 413);
-    }
+    };
     let Some(req_len) = body
         .get(0..4)
         .and_then(|prefix| prefix.try_into().ok())
@@ -1212,4 +1251,48 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
         response.headers_mut().set(name, &value)?;
     }
     Ok(response)
+}
+
+fn canonical_account_id(account: &str) -> bool {
+    account.len() == 32
+        && account
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Bound accumulation even when a chunked request has no declared length.
+async fn read_limited_body(req: &mut Request, limit: u64) -> Result<Option<Vec<u8>>> {
+    use futures_util::StreamExt;
+    let mut stream = req.stream()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) as u64 > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+fn test_clock_value(
+    value: Option<&str>,
+    enabled: bool,
+) -> std::result::Result<Option<u64>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !enabled {
+        return Err("test_clock_not_enabled");
+    }
+    value.parse().map(Some).map_err(|_| "invalid_test_clock")
+}
+
+pub(crate) fn request_now(req: &Request, env: &Env) -> Result<u64> {
+    test_clock_value(
+        req.headers().get(TEST_CLOCK_HEADER)?.as_deref(),
+        env.var(TEST_CLOCK_BINDING).is_ok(),
+    )
+    .map(|now| now.unwrap_or_else(|| Date::now().as_millis()))
+    .map_err(|code| Error::RustError(code.into()))
 }

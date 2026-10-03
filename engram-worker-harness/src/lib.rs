@@ -787,6 +787,7 @@ pub struct WorkerHarness {
     /// How many times this harness has started Wrangler; every start after
     /// the first is a restart and is marked as one in the log.
     wrangler_starts: usize,
+    test_clock: bool,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -795,6 +796,21 @@ pub struct WorkerHarness {
 
 impl WorkerHarness {
     pub fn start(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
+        Self::start_with_clock(wrangler, fixtures, true)
+    }
+
+    pub fn start_without_test_clock(
+        wrangler: PathBuf,
+        fixtures: &[R2Fixture],
+    ) -> Result<Self, String> {
+        Self::start_with_clock(wrangler, fixtures, false)
+    }
+
+    fn start_with_clock(
+        wrangler: PathBuf,
+        fixtures: &[R2Fixture],
+        test_clock: bool,
+    ) -> Result<Self, String> {
         // Build before creating any state, so a build failure fails the test
         // with the build output rather than as a Wrangler startup error.
         worker_build()?;
@@ -826,6 +842,7 @@ impl WorkerHarness {
             jwks: Some(jwks),
             worker: None,
             wrangler_starts: 0,
+            test_clock,
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1586,6 +1603,9 @@ impl WorkerHarness {
             )
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
+        if self.test_clock {
+            command.arg("--var").arg("TEST_CLOCK:1");
+        }
         // miniflare runs `MINIFLARE_WORKERD_PATH` in place of its bundled
         // workerd; the wrapper copies workerd's raw output, which Wrangler
         // filters, into `workerd.log`.

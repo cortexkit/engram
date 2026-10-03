@@ -371,7 +371,7 @@ fn repeat_acquire_is_idempotent_and_lost_response_retry_converges() {
         "operation": "lease_acquire",
         "session_ref": vec![0xA1u8; 16],
         "acquire_id": vec![0xA2u8; 16],
-        "holder": vec![0xA3u8; 16],
+        "holder": engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes()),
         "expires_at": 2_000_000_000_000u64,
         "force": false,
     });
@@ -405,12 +405,34 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
     client
         .mint_worker_token(account, &device, control_head, 1)
         .unwrap();
+    let first_holder =
+        engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let second = SigningKey::from_bytes(&[0xB5; 32]);
+    let second_holder =
+        engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
+    let add = engram_core::control::sign_record(
+        control_head,
+        1,
+        &device,
+        engram_core::control::RecordBody::RosterAdd {
+            new_pubkey: second.verifying_key().to_bytes(),
+            device_pseudonym: second_holder,
+            ts: 2,
+        },
+    );
+    let head = engram_core::control::record_hash(&add);
+    let added = client.post_v2(account, "roster", &serde_json::json!({
+        "operation":"control_head_cas", "expected_head":control_head, "new_head":head, "seq":1,
+        "record":engram_core::control::record_to_bytes(&add), "devices":[first_holder, second_holder],
+    }), V2Credential::WorkerToken).unwrap();
+    assert_eq!(added.status, 200, "{}", added.text());
+    client.mint_worker_token(account, &device, head, 1).unwrap();
     let session_ref = [0xB1u8; 16];
     let first = serde_json::json!({
         "operation": "lease_acquire",
         "session_ref": session_ref,
         "acquire_id": vec![0xB2u8; 16],
-        "holder": vec![0xB3u8; 16],
+        "holder": first_holder,
         "expires_at": 2_000_000_000_000u64,
         "force": false,
     });
@@ -429,22 +451,26 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "operation": "lease_acquire",
         "session_ref": session_ref,
         "acquire_id": vec![0xB4u8; 16],
-        "holder": vec![0xB5u8; 16],
+        "holder": second_holder,
         "expires_at": 2_000_000_100_000u64,
         "force": true,
     });
-    let taken = client
+    let mut takeover_client = harness.client_for_account(account).unwrap();
+    takeover_client
+        .mint_worker_token(account, &second, head, 1)
+        .unwrap();
+    let taken = takeover_client
         .post_v2(account, "session", &takeover, V2Credential::WorkerToken)
         .unwrap();
     assert_eq!(taken.status, 200, "{}", taken.text());
     let taken_status: serde_json::Value = taken.json().unwrap();
     assert_eq!(taken_status["term"], 2);
-    assert_eq!(taken_status["holder"], hex16([0xB5u8; 16]));
+    assert_eq!(taken_status["holder"], hex16(second_holder));
 
     let old_renew = serde_json::json!({
         "operation": "lease_renew",
         "session_ref": session_ref,
-        "holder": vec![0xB3u8; 16],
+        "holder": first_holder,
         "term": 1,
         "expires_at": 2_000_000_200_000u64,
     });

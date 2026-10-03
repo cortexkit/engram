@@ -76,17 +76,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     {
         return Some(typed_error(403, "account_jwt_required"));
     }
-    if req
+    let attestation = if req
         .headers()
         .get(crate::auth::ATTESTATION_HEADER)
         .ok()
         .flatten()
         .is_some()
     {
-        if let Err(response) = crate::auth::verify_request_attestation(req, &account_do.env).await {
-            return Some(response);
+        match crate::auth::verify_request_attestation(req, &account_do.env).await {
+            Ok(attestation) => attestation,
+            Err(response) => return Some(response),
         }
-    }
+    } else {
+        None
+    };
     let body = match req.json::<serde_json::Value>().await {
         Ok(body) => body,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
@@ -123,6 +126,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             })),
             Err(error) => refusal(error),
         });
+    }
+    if let LifecycleRequest::GenesisCreate { control_record, .. } = &request {
+        if let Err(code) = genesis_attestation_binding(
+            attestation.as_ref(),
+            crate::auth::attestation_enforced(&account_do.env),
+            account_id,
+            control_record,
+        ) {
+            return Some(typed_error(403, code));
+        }
     }
     let bindings = match &request {
         LifecycleRequest::GenesisCreate { control_record, .. } => {
@@ -876,5 +889,107 @@ mod tests {
                 ObjectState::DeletePending
             );
         }
+    }
+}
+
+fn genesis_attestation_binding(
+    attestation: Option<&engram_core::jwt::Attestation>,
+    enforced: bool,
+    account: [u8; 16],
+    wire: &[u8],
+) -> std::result::Result<(), &'static str> {
+    let Some(attestation) = attestation else {
+        return if enforced {
+            Err("engram_enable_attestation_required")
+        } else {
+            Ok(())
+        };
+    };
+    let mismatch = "engram_enable_attestation_binding_mismatch";
+    let record = engram_core::control::record_from_bytes(wire).ok_or(mismatch)?;
+    let engram_core::control::RecordBody::Genesis {
+        account_id,
+        wrapper_locator,
+        ..
+    } = &record.body
+    else {
+        return Err(mismatch);
+    };
+    // The attested record hash binds the signing device, recovery key and all
+    // genesis fields; wrapper ciphertext is bound separately on wrapper PUT.
+    if *account_id != account
+        || crate::auth::account_hex_from_sub(&attestation.sub).as_deref()
+            != Some(hex(&account).as_str())
+        || attestation.genesis_hash != engram_core::control::record_hash(&record)
+        || attestation.wrapper_locator != *wrapper_locator
+    {
+        return Err(mismatch);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use super::genesis_attestation_binding;
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+    use engram_core::jwt::Attestation;
+    #[test]
+    fn genesis_requires_a_bound_attestation_when_enforced() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let record = sign_record(
+            [0; 32],
+            0,
+            &key,
+            RecordBody::Genesis {
+                account_id: [2; 16],
+                keyset_id: [3; 16],
+                device_pseudonym: [4; 16],
+                recovery_authority_pubkey: [5; 32],
+                bmk_commitment: [6; 32],
+                wrapper_locator: [7; 32],
+                ts: 1,
+            },
+        );
+        let wire = record_to_bytes(&record);
+        assert_eq!(
+            genesis_attestation_binding(None, false, [2; 16], &wire),
+            Ok(())
+        );
+        assert_eq!(
+            genesis_attestation_binding(None, true, [2; 16], &wire),
+            Err("engram_enable_attestation_required")
+        );
+        let attestation = || Attestation {
+            sub: super::hex(&[2; 16]),
+            wrapper_locator: [7; 32],
+            wrapper_ct_hash: [8; 32],
+            genesis_hash: record_hash(&record),
+        };
+        assert_eq!(
+            genesis_attestation_binding(Some(&attestation()), true, [2; 16], &wire),
+            Ok(())
+        );
+        let mut bad = attestation();
+        bad.sub = super::hex(&[9; 16]);
+        assert_eq!(
+            genesis_attestation_binding(Some(&bad), true, [2; 16], &wire),
+            Err("engram_enable_attestation_binding_mismatch")
+        );
+        let mut bad = attestation();
+        bad.genesis_hash = [9; 32];
+        assert_eq!(
+            genesis_attestation_binding(Some(&bad), true, [2; 16], &wire),
+            Err("engram_enable_attestation_binding_mismatch")
+        );
+        let mut bad = attestation();
+        bad.wrapper_locator = [9; 32];
+        assert_eq!(
+            genesis_attestation_binding(Some(&bad), true, [2; 16], &wire),
+            Err("engram_enable_attestation_binding_mismatch")
+        );
+        assert_eq!(
+            genesis_attestation_binding(Some(&bad), false, [2; 16], &wire),
+            Err("engram_enable_attestation_binding_mismatch")
+        );
     }
 }

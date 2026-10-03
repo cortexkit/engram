@@ -941,79 +941,6 @@ fn publish_invalid(message: impl Into<String>) -> RowsError {
     RowsError::InvalidInput(message.into())
 }
 
-/// Check the signed publication envelope against current account rows.
-/// The caller must perform this check and consume the returned nonce in the
-/// same transaction as settlement; a successful read alone does not reserve it.
-///
-/// `bound_device` maps the signer's key to the roster pseudonym the control
-/// chain bound it to (`SqlRows::resolve_bound_device` in the Worker). The
-/// pseudonym is never derived from the key; see `SqlRows::bound_device`.
-pub fn verify_signed_publish<S: AccountRows>(
-    rows: &S,
-    wire: &[u8],
-    account: &[u8; 16],
-    now: u64,
-    bound_device: impl FnOnce(&[u8; 32]) -> R<Option<[u8; 16]>>,
-) -> R<(engram_core::signed_req::SignedReq, PublishEnvelope)> {
-    use engram_core::signed_req::{req_from_bytes, verify_req_by_key};
-    let length: [u8; 4] = wire
-        .get(..4)
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
-    let end = 4usize
-        .checked_add(u32::from_le_bytes(length) as usize)
-        .filter(|end| *end <= wire.len())
-        .ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
-    let signed =
-        req_from_bytes(&wire[4..end]).ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
-    let body = &wire[end..];
-    let envelope: PublishEnvelope =
-        serde_json::from_slice(body).map_err(|error: serde_json::Error| {
-            if engram_core::wire_hex::is_legacy_encoding_error(&error.to_string()) {
-                publish_invalid(engram_core::wire_hex::LEGACY_ENCODING)
-            } else {
-                publish_invalid("malformed_publish_request")
-            }
-        })?;
-    if signed.account_id != *account {
-        return Err(publish_conflict("account_mismatch"));
-    }
-    if signed.operation != envelope.request.signed_operation() || signed.resource_id != [0; 32] {
-        return Err(publish_conflict("publish_operation_mismatch"));
-    }
-    let current_head = rows.control_head()?;
-    if signed.control_head != current_head || envelope.control_head != current_head {
-        return Err(publish_conflict("control_head_mismatch"));
-    }
-    if signed.expiry_do_ms <= now {
-        return Err(publish_conflict("publish_request_expired"));
-    }
-    let generation = u32::try_from(rows.registers()?.account_generation)
-        .map_err(|_| publish_invalid("account_generation_overflow"))?;
-    verify_req_by_key(&signed, body, &signed.signer_pubkey, generation)
-        .map_err(|_| publish_conflict("invalid_publish_signature"))?;
-    let Some(device) = bound_device(&signed.signer_pubkey)? else {
-        return Err(publish_conflict("device_not_enrolled"));
-    };
-    if !rows.roster()?.devices.contains(&device) {
-        return Err(publish_conflict("device_not_enrolled"));
-    }
-    match &envelope.request {
-        PublishRequest::HeadCasBegin { device: owner, .. }
-        | PublishRequest::HeadCasCommit { device: owner, .. }
-        | PublishRequest::JournalAppend { device: owner, .. }
-            if *owner != device =>
-        {
-            return Err(publish_conflict("publish_device_mismatch"));
-        }
-        _ => {}
-    }
-    if rows.nonce_seen(&signed.nonce)? {
-        return Err(publish_conflict("publish_nonce_replayed"));
-    }
-    Ok((signed, envelope))
-}
-
 /// Settle one publish request, refusing it with a plain `Err` when nothing
 /// was written. See [`process_publish_outcome`] for the one refusal that
 /// writes: a caller running inside a storage transaction must use that and
@@ -2491,6 +2418,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_publication_pages (pub_id BLOB NOT NULL, page_index INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(pub_id, page_index))",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER NOT NULL, task_key TEXT NOT NULL, cursor TEXT, deadline INTEGER NOT NULL, PRIMARY KEY(kind, task_key))",
             "CREATE INDEX IF NOT EXISTS v2_tasks_due ON v2_tasks(kind, deadline)",
+            "CREATE TABLE IF NOT EXISTS v2_receipt_horizon (id INTEGER PRIMARY KEY CHECK(id = 1), expiry INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
@@ -4456,4 +4384,38 @@ pub fn expire_staged_publication_page<S: AccountRows>(
     ]);
     rows.apply(&effects)?;
     Ok(None)
+}
+
+impl<B: SqlBackend> SqlRows<B> {
+    /// Preserve the latest issued upload deadline until purge clears storage.
+    /// This synchronous write also refuses issuance once purge has started.
+    pub fn record_receipt_expiry(&self, expiry: u64) -> R<()> {
+        if self.registers()?.purging {
+            return Err(RowsError::Conflict("purge_in_progress".into()));
+        }
+        let expiry = i64::try_from(expiry)
+            .map_err(|_| RowsError::InvalidInput("receipt_expiry_overflow".into()))?;
+        self.counting.exec_direct(
+            "INSERT INTO v2_receipt_horizon(id,expiry) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET expiry=MAX(expiry,excluded.expiry)",
+            &[SqlParam::Integer(expiry)],
+        ).map(|_| ()).map_err(RowsError::Storage)
+    }
+
+    pub fn latest_receipt_expiry(&self) -> R<u64> {
+        #[derive(Deserialize)]
+        struct Expiry {
+            expiry: Option<i64>,
+        }
+        // Existing claim deadlines also protect accounts created before the
+        // explicit receipt horizon was stored.
+        let rows = self.counting.query_typed::<Expiry>(
+            "SELECT MAX(expiry) AS expiry FROM (SELECT expiry FROM v2_receipt_horizon UNION ALL SELECT claim_expiry AS expiry FROM v2_objects WHERE claim_expiry IS NOT NULL)", &[],
+        ).map_err(RowsError::Storage)?;
+        rows.first()
+            .and_then(|row| row.expiry)
+            .map_or(Ok(0), |expiry| {
+                u64::try_from(expiry)
+                    .map_err(|_| RowsError::Storage("negative receipt expiry".into()))
+            })
+    }
 }

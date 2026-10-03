@@ -91,20 +91,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_reclamation_request")),
     };
-    // The account alarm's scheduler owns demotion, delete claim, delete
-    // execution and generation deletion in production. These operations stay
-    // reachable only on a Worker started with the test binding, where the
-    // real-Worker suite drives them directly.
-    if matches!(
-        request,
-        ReclamationRequest::Demote { .. }
-            | ReclamationRequest::DeleteClaim { .. }
-            | ReclamationRequest::DeleteExecute { .. }
-            | ReclamationRequest::GenerationDelete { .. }
-    ) && account_do
-        .env
-        .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
-        .is_err()
+    // Device tokens must not replace the roster, attest on behalf of other
+    // devices, or invoke scheduler-owned deletions. These operations are
+    // rejected unless TEST_ROW_COUNTERS is present; the runtime suite supplies
+    // that binding to drive the server's internal operations directly.
+    if scheduler_owned(&request)
+        && account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_err()
     {
         return Some(typed_error(403, "reclamation_owned_by_scheduler"));
     }
@@ -358,5 +353,41 @@ mod tests {
             prepare_delete_execute(&rows, &token, G + 4),
             Err(rows_sql::RowsError::Conflict(_))
         ));
+    }
+}
+
+fn scheduler_owned(request: &ReclamationRequest) -> bool {
+    matches!(
+        request,
+        ReclamationRequest::Demote { .. }
+            | ReclamationRequest::DeleteClaim { .. }
+            | ReclamationRequest::DeleteExecute { .. }
+            | ReclamationRequest::GenerationDelete { .. }
+            | ReclamationRequest::ReconstructionBegin { .. }
+            | ReclamationRequest::ReconstructionReattest { .. }
+    )
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    #[test]
+    fn reconstruction_begin_is_scheduler_owned() {
+        let request = serde_json::from_value(serde_json::json!({
+            "operation": "reconstruction_begin", "account_generation": 1, "episode_seq": 1,
+            "required_devices": [], "payload": {"object_id": ([1;16]), "object_type": 1,
+                "wire_len": 100, "wire_b3": ([2;32])},
+        }))
+        .unwrap();
+        assert!(super::scheduler_owned(&request));
+    }
+
+    #[test]
+    fn reconstruction_reattest_is_scheduler_owned() {
+        let request = serde_json::from_value(serde_json::json!({
+            "operation": "reconstruction_reattest", "device": ([1;16]), "rank": 1,
+            "entry": ([2;16]), "object_id": ([3;16]), "pin_id": ([4;16]), "expires_at": 1000,
+        }))
+        .unwrap();
+        assert!(super::scheduler_owned(&request));
     }
 }
