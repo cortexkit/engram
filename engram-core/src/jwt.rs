@@ -319,10 +319,18 @@ pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
                 out.push(acc as u8);
             }
             3 => {
+                if acc & 0xff != 0 {
+                    return None;
+                }
                 out.push((acc >> 16) as u8);
                 out.push((acc >> 8) as u8);
             }
-            2 => out.push((acc >> 16) as u8),
+            2 => {
+                if acc & 0xffff != 0 {
+                    return None;
+                }
+                out.push((acc >> 16) as u8);
+            }
             _ => return None, // length ≡ 1 (mod 4) is invalid
         }
     }
@@ -717,5 +725,17 @@ mod tests {
         }
         assert!(b64url_decode("a").is_none(), "len 1 mod 4 invalid");
         assert!(b64url_decode("ab=d").is_none(), "padding chars invalid");
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn base64url_rejects_nonzero_unused_bits() {
+        assert_eq!(b64url_decode("AA"), Some(vec![0]));
+        assert_eq!(b64url_decode("AAA"), Some(vec![0, 0]));
+        assert_eq!(b64url_decode("AB"), None);
+        assert_eq!(b64url_decode("AAB"), None);
     }
 }

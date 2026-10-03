@@ -466,16 +466,14 @@ fn verify_req_crypto(req: &SignedReq, body: &[u8], roster: &RosterState) -> Resu
 
 /// Verify a request signed by an EXPLICIT key (not roster membership) —
 /// used where the authorized signer is a role key, e.g. the recovery
-/// authority for RESEED_OVERRIDE. Enforces head + generation freshness
-/// like an ordinary op.
+/// authority for RESEED_OVERRIDE. Checks generation but not control-head or
+/// expiry freshness: callers must enforce those against authoritative state.
 pub fn verify_req_by_key(
     req: &SignedReq,
     body: &[u8],
     expected_key: &[u8; 32],
     current_generation: u32,
 ) -> Result<(), ReqError> {
-    // A minimal roster carrying just the account + head is enough for
-    // the crypto check; the key match is explicit below.
     if req.signer_pubkey != *expected_key {
         return Err(ReqError::UnauthorizedSigner);
     }
