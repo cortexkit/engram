@@ -1294,10 +1294,20 @@ fn published_manifest_coverage(
                 format!("manifest byte total overflows for entry {}", entry.entry_id)
             })
         })?;
+        let (new_objects, new_bytes) = match row
+            .entry_new
+            .as_ref()
+            .and_then(|entry_new| entry_new.get(&entry.entry_id))
+        {
+            Some(item) => (json!(item.new_objects), json!(item.new_bytes)),
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+        };
         coverage.push(json!({
             "entryId": entry.entry_id,
             "objects": objects.len(),
             "bytes": bytes,
+            "newObjects": new_objects,
+            "newBytes": new_bytes,
         }));
     }
     coverage.sort_by(|left, right| left["entryId"].as_str().cmp(&right["entryId"].as_str()));
@@ -3835,6 +3845,8 @@ impl EngramState {
                 // capture measured no omissions.
                 "skippedEntries": row.capture_skips.as_ref().map(Vec::len),
                 "skips": skips,
+                "newObjects": row.new_objects,
+                "newBytes": row.new_bytes,
             });
             rendered[BACKUP_STATUS_REUSED_OBJECTS_PATH[1]] = json!(row.reused_objects);
             rendered
@@ -10641,10 +10653,50 @@ impl EngramState {
         // these values instead of constructing another closure count. Reuse
         // records the objects already pinned by this publication, using the
         // immutable pin inventory admitted during capture.
+        let mut entry_new: std::collections::BTreeMap<String, engram_store::GenerationEntryNew> =
+            std::collections::BTreeMap::new();
+        for (entry_id, items) in &journal.entries {
+            let mut fresh_objects = std::collections::BTreeMap::<[u8; 16], u64>::new();
+            for reference in engram_core::staging::entry_closure(items) {
+                if reference.staged_locally {
+                    let wire_len = if let Some(len) = reference.wire_len {
+                        len
+                    } else {
+                        std::fs::metadata(staging_dir.join(hex16(&reference.object_id)))
+                            .map(|meta| meta.len())
+                            .map_err(|error| {
+                                (
+                                    "capture_failed".to_string(),
+                                    format!(
+                                        "reading wire length for staged object {}: {error}",
+                                        hex16(&reference.object_id)
+                                    ),
+                                )
+                            })?
+                    };
+                    fresh_objects.entry(reference.object_id).or_insert(wire_len);
+                }
+            }
+            let new_objects = fresh_objects.len() as u64;
+            let new_bytes: u64 = fresh_objects.values().copied().sum();
+            entry_new.insert(
+                entry_id.clone(),
+                engram_store::GenerationEntryNew {
+                    new_objects,
+                    new_bytes,
+                },
+            );
+        }
+        let total_new_objects: u64 = entry_new.values().map(|e| e.new_objects).sum();
+        let total_new_bytes: u64 = entry_new.values().map(|e| e.new_bytes).sum();
+
         let closure_accounting = engram_store::GenerationClosureAccounting {
             objects: closure_projection.used,
             entry_objects: closure_by_entry.clone(),
             reused_objects: split.pin_ids.len() as u64,
+            entry_new: Some(entry_new.clone()),
+            new_objects: Some(total_new_objects),
+            new_bytes: Some(total_new_bytes),
         };
 
         // Seal the manifest into staging alongside the chunks — it IS
@@ -10798,6 +10850,9 @@ impl EngramState {
             reused_objects: Some(closure_accounting.reused_objects),
             created_at: 0,
             published: false,
+            new_objects: Some(total_new_objects),
+            new_bytes: Some(total_new_bytes),
+            entry_new: Some(entry_new),
         };
         // Publishing is the longest phase and the one an operator is most
         // likely to mistake for a stall: the upload sidecar advances but the
@@ -14754,6 +14809,9 @@ mod tests {
             reused_objects: None,
             created_at: 1,
             published: true,
+            new_objects: None,
+            new_bytes: None,
+            entry_new: None,
         }];
         assert_eq!(
             saturation_status(&rows, false, None, None),
@@ -14885,6 +14943,9 @@ mod tests {
             reused_objects: None,
             created_at: at,
             published: true,
+            new_objects: None,
+            new_bytes: None,
+            entry_new: None,
         }
     }
 
@@ -18148,6 +18209,260 @@ mod tests {
             0,
             "validation must precede every restore journal write"
         );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn status_reports_new_objects_and_bytes_for_filetree_packed_and_pagedb_entries() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let module_dir = data_home.join("demo");
+        std::fs::create_dir_all(&module_dir).unwrap();
+
+        // 1. Filetree entry with large file (>64KB so it gets chunked)
+        std::fs::create_dir_all(module_dir.join("large")).unwrap();
+        std::fs::write(module_dir.join("large/data.bin"), vec![0x11; 96_000]).unwrap();
+
+        // 2. Packed small-file entry (<64KB so it gets packed)
+        std::fs::create_dir_all(module_dir.join("small")).unwrap();
+        std::fs::write(module_dir.join("small/f1.txt"), vec![0x22; 200]).unwrap();
+        std::fs::write(module_dir.join("small/f2.txt"), vec![0x33; 300]).unwrap();
+
+        // 3. PageDb entry (SQLite database in WAL mode)
+        let db_path = module_dir.join("store.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;\nCREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\nINSERT INTO t (v) VALUES ('hello');",
+        )
+        .unwrap();
+
+        write_fleet_descriptor(
+            &data_home,
+            "demo",
+            r#"{"schema_version":1,"module_id":"demo","entries":[
+                {"entry_id":"demo/large","class":"portable","mechanism":"filetree","path":"large"},
+                {"entry_id":"demo/small","class":"portable","mechanism":"filetree","path":"small"},
+                {"entry_id":"demo/db","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live"}
+            ]}"#,
+        );
+
+        // Generation 1: fresh capture of all three entries.
+        let _gen1 = publish_status_generation(&state, &json!({"captureOnly": true}));
+        let status1 = state.status(&json!({}));
+        let entries1 = status1["lastGeneration"]["entries"].as_array().unwrap();
+        assert_eq!(entries1.len(), 3);
+        let mut gen1_new_objects_sum = 0u64;
+        let mut gen1_new_bytes_sum = 0u64;
+        for entry in entries1 {
+            let objs = entry["newObjects"].as_u64().unwrap();
+            let bytes = entry["newBytes"].as_u64().unwrap();
+            assert!(
+                objs > 0,
+                "gen 1 entry {} must have newObjects > 0",
+                entry["entryId"]
+            );
+            assert!(
+                bytes > 0,
+                "gen 1 entry {} must have newBytes > 0",
+                entry["entryId"]
+            );
+            gen1_new_objects_sum += objs;
+            gen1_new_bytes_sum += bytes;
+        }
+        assert_eq!(
+            status1["lastGeneration"]["newObjects"],
+            json!(gen1_new_objects_sum)
+        );
+        assert_eq!(
+            status1["lastGeneration"]["newBytes"],
+            json!(gen1_new_bytes_sum)
+        );
+
+        // Generation 2:
+        // - demo/small and demo/db are UNCHANGED
+        // - demo/large is CHANGED
+        std::fs::write(module_dir.join("large/data.bin"), vec![0x99; 96_000]).unwrap();
+        let gen2 = publish_status_generation(&state, &json!({"captureOnly": true}));
+        let status2 = state.status(&json!({}));
+        let entries2 = status2["lastGeneration"]["entries"].as_array().unwrap();
+        assert_eq!(entries2.len(), 3);
+
+        let small_entry = entries2
+            .iter()
+            .find(|e| e["entryId"] == "demo/small")
+            .unwrap();
+        let db_entry = entries2.iter().find(|e| e["entryId"] == "demo/db").unwrap();
+        let large_entry = entries2
+            .iter()
+            .find(|e| e["entryId"] == "demo/large")
+            .unwrap();
+
+        // The unchanged entries must report newObjects == 0 and newBytes == 0
+        assert_eq!(
+            small_entry["newObjects"],
+            json!(0),
+            "unchanged packed small-file entry must have newObjects == 0"
+        );
+        assert_eq!(
+            small_entry["newBytes"],
+            json!(0),
+            "unchanged packed small-file entry must have newBytes == 0"
+        );
+        assert_eq!(
+            db_entry["newObjects"],
+            json!(0),
+            "unchanged PageDb entry must have newObjects == 0"
+        );
+        assert_eq!(
+            db_entry["newBytes"],
+            json!(0),
+            "unchanged PageDb entry must have newBytes == 0"
+        );
+
+        // The changed entry must report newObjects > 0 and newBytes > 0
+        let large_new_objs = large_entry["newObjects"].as_u64().unwrap();
+        let large_new_bytes = large_entry["newBytes"].as_u64().unwrap();
+        assert!(
+            large_new_objs > 0,
+            "changed large entry must have newObjects > 0"
+        );
+        assert!(
+            large_new_bytes > 0,
+            "changed large entry must have newBytes > 0"
+        );
+
+        // Totals on lastGeneration must equal the sums over entries
+        assert_eq!(
+            status2["lastGeneration"]["newObjects"],
+            json!(large_new_objs)
+        );
+        assert_eq!(
+            status2["lastGeneration"]["newBytes"],
+            json!(large_new_bytes)
+        );
+
+        // Wire size check: the sealed object's file on disk matches newBytes
+        let staging_gen2 = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&gen2.pub_id));
+        let manifest_id_hex = hex16(&gen2.manifest_object_id);
+        let mut total_wire_on_disk = 0u64;
+        for file in std::fs::read_dir(&staging_gen2).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name().to_string_lossy().to_string();
+            // Manifest and journal/journal.id are staging metadata, not payload objects
+            if name != manifest_id_hex && name != "journal.bin" && name != "journal.id" {
+                total_wire_on_disk += file.metadata().unwrap().len();
+            }
+        }
+        assert_eq!(
+            large_new_bytes, total_wire_on_disk,
+            "newBytes must match the sealed objects' wire sizes"
+        );
+
+        // Generation 3:
+        // - demo/large is UNCHANGED
+        // - demo/small and demo/db are CHANGED
+        std::fs::write(module_dir.join("small/f1.txt"), vec![0x44; 250]).unwrap();
+        conn.execute("INSERT INTO t (v) VALUES ('world')", [])
+            .unwrap();
+
+        let _gen3 = publish_status_generation(&state, &json!({"captureOnly": true}));
+        let status3 = state.status(&json!({}));
+        let entries3 = status3["lastGeneration"]["entries"].as_array().unwrap();
+
+        let large_entry3 = entries3
+            .iter()
+            .find(|e| e["entryId"] == "demo/large")
+            .unwrap();
+        let small_entry3 = entries3
+            .iter()
+            .find(|e| e["entryId"] == "demo/small")
+            .unwrap();
+        let db_entry3 = entries3.iter().find(|e| e["entryId"] == "demo/db").unwrap();
+
+        assert_eq!(
+            large_entry3["newObjects"],
+            json!(0),
+            "unchanged large filetree entry must have newObjects == 0"
+        );
+        assert_eq!(
+            large_entry3["newBytes"],
+            json!(0),
+            "unchanged large filetree entry must have newBytes == 0"
+        );
+
+        let small_objs = small_entry3["newObjects"].as_u64().unwrap();
+        let small_bytes = small_entry3["newBytes"].as_u64().unwrap();
+        assert!(small_objs > 0);
+        assert!(small_bytes > 0);
+
+        let db_objs = db_entry3["newObjects"].as_u64().unwrap();
+        let db_bytes = db_entry3["newBytes"].as_u64().unwrap();
+        assert!(db_objs > 0);
+        assert!(db_bytes > 0);
+
+        assert_eq!(
+            status3["lastGeneration"]["newObjects"],
+            json!(small_objs + db_objs)
+        );
+        assert_eq!(
+            status3["lastGeneration"]["newBytes"],
+            json!(small_bytes + db_bytes)
+        );
+
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn status_renders_null_not_zero_for_pre_migration_generation() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let generation = stage_historical_colliding_manifest(&state);
+        let store = state.store.as_ref().unwrap();
+        store
+            .complete_publication(
+                generation.device_seq,
+                generation.staged_bytes,
+                generation.entry_count,
+                1,
+                [0xB1; 16],
+            )
+            .unwrap();
+
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["lastGeneration"]["newObjects"],
+            serde_json::Value::Null,
+            "pre-migration generation must render newObjects as null, not zero"
+        );
+        assert_eq!(
+            status["lastGeneration"]["newBytes"],
+            serde_json::Value::Null,
+            "pre-migration generation must render newBytes as null, not zero"
+        );
+        let entries = status["lastGeneration"]["entries"]
+            .as_array()
+            .expect("entries must be present");
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert_eq!(
+                entry["newObjects"],
+                serde_json::Value::Null,
+                "pre-migration entry must render newObjects as null, not zero"
+            );
+            assert_eq!(
+                entry["newBytes"],
+                serde_json::Value::Null,
+                "pre-migration entry must render newBytes as null, not zero"
+            );
+        }
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
@@ -23204,14 +23519,31 @@ mod tests {
             json!(generation.device_seq)
         );
         assert_eq!(status["lastGeneration"]["entryCount"], json!(entries.len()));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["entryId"], "visual/alpha");
+        assert_eq!(entries[0]["objects"], 1);
+        assert_eq!(entries[0]["bytes"], 96_000);
+        assert_eq!(entries[0]["newObjects"], 1);
+        let alpha_new_bytes = entries[0]["newBytes"].as_u64().unwrap();
+        assert!(alpha_new_bytes > 0);
+
+        assert_eq!(entries[1]["entryId"], "visual/empty");
+        assert_eq!(entries[1]["objects"], 0);
+        assert_eq!(entries[1]["bytes"], 0);
+        assert_eq!(entries[1]["newObjects"], 0);
+        assert_eq!(entries[1]["newBytes"], 0);
+
+        assert_eq!(entries[2]["entryId"], "visual/zeta");
+        assert_eq!(entries[2]["objects"], 1);
+        assert_eq!(entries[2]["bytes"], 96_000);
+        assert_eq!(entries[2]["newObjects"], 1);
+        let zeta_new_bytes = entries[2]["newBytes"].as_u64().unwrap();
+        assert!(zeta_new_bytes > 0);
+
+        assert_eq!(status["lastGeneration"]["newObjects"], json!(2));
         assert_eq!(
-            entries,
-            &vec![
-                json!({"entryId":"visual/alpha","objects":1,"bytes":96_000}),
-                json!({"entryId":"visual/empty","objects":0,"bytes":0}),
-                json!({"entryId":"visual/zeta","objects":1,"bytes":96_000}),
-            ],
-            "coverage must preserve empty manifest entries and use sorted per-entry object refs and raw lengths"
+            status["lastGeneration"]["newBytes"],
+            json!(alpha_new_bytes + zeta_new_bytes)
         );
         assert!(entries.iter().all(|entry| entry.get("mechanism").is_none()),
             "the current manifest format does not carry capture mechanisms, so status must not guess them");

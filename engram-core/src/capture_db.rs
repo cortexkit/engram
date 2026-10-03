@@ -2452,8 +2452,8 @@ impl Staging<'_> {
                 Some(_) => repack.is_base,
             };
 
-            let (kind, seq, prev, rows_to_emit) = if is_base {
-                (PageMapKind::Base, 0, None, final_rows.clone())
+            let (kind, seq, prev, rows_to_emit, map_reused) = if is_base {
+                (PageMapKind::Base, 0, None, final_rows.clone(), false)
             } else {
                 let head = head_map.unwrap();
                 for row in &final_rows {
@@ -2482,44 +2482,65 @@ impl Staging<'_> {
                     }
                 }
                 patch_rows.sort_by_key(|r| r.page_index);
-                (
-                    PageMapKind::Patch,
-                    head.header.seq + 1,
-                    Some(head.tip_ref.clone()),
-                    patch_rows,
-                )
-            };
-
-            let map_slabs = collect_page_map_slab_refs(&rows_to_emit)?;
-            let map = PageMap {
-                header: PageMapHeader {
-                    format_version: PAGE_MAP_FORMAT_VERSION,
-                    kind,
-                    entry_id: entry_id.to_string(),
-                    page_bytes: page_size as u32,
-                    page_count: page_count as u32,
-                    seq,
-                    prev,
-                    chunks: Vec::new(),
-                    slabs: map_slabs,
-                },
-                rows: rows_to_emit,
+                if patch_rows.is_empty() {
+                    (
+                        head.header.kind,
+                        head.header.seq,
+                        head.header.prev.clone(),
+                        Vec::new(),
+                        true,
+                    )
+                } else {
+                    (
+                        PageMapKind::Patch,
+                        head.header.seq + 1,
+                        Some(head.tip_ref.clone()),
+                        patch_rows,
+                        false,
+                    )
+                }
             };
 
             let total_slabs_count = final_live_slabs.len() as u64;
-            let mut emitted_maps = Vec::new();
-            let map = split_page_map(map, |chunk| {
-                let obj = self.seal_pagemap(chunk, mint_object_id)?;
-                emitted_maps.push(obj.clone());
-                Ok(obj)
-            })?;
-            let total_map_objects = 1
-                + emitted_maps.len() as u64
-                + if is_base {
-                    0
-                } else {
-                    head_map.unwrap().map_object_count
+            let (map_tip, emitted_maps) = if map_reused {
+                (head_map.unwrap().tip_ref.clone(), Vec::new())
+            } else {
+                let map_slabs = collect_page_map_slab_refs(&rows_to_emit)?;
+                let map = PageMap {
+                    header: PageMapHeader {
+                        format_version: PAGE_MAP_FORMAT_VERSION,
+                        kind,
+                        entry_id: entry_id.to_string(),
+                        page_bytes: page_size as u32,
+                        page_count: page_count as u32,
+                        seq,
+                        prev,
+                        chunks: Vec::new(),
+                        slabs: map_slabs,
+                    },
+                    rows: rows_to_emit,
                 };
+
+                let mut emitted_maps = Vec::new();
+                let map = split_page_map(map, |chunk| {
+                    let obj = self.seal_pagemap(chunk, mint_object_id)?;
+                    emitted_maps.push(obj.clone());
+                    Ok(obj)
+                })?;
+                let map_plaintext = map.encode()?;
+                let map_tip = self.seal_pagemap(&map_plaintext, mint_object_id)?;
+                (map_tip, emitted_maps)
+            };
+            let total_map_objects = if map_reused {
+                head_map.unwrap().map_object_count
+            } else {
+                1 + emitted_maps.len() as u64
+                    + if is_base {
+                        0
+                    } else {
+                        head_map.unwrap().map_object_count
+                    }
+            };
             let closure_objects = total_slabs_count + total_map_objects;
             let mut entries_counts = BTreeMap::new();
             entries_counts.insert(entry_id.to_string(), closure_objects);
@@ -2547,9 +2568,6 @@ impl Staging<'_> {
                 }
             }
 
-            let map_plaintext = map.encode()?;
-            let map_tip = self.seal_pagemap(&map_plaintext, mint_object_id)?;
-
             let reference = |obj: &ObjRef, object_type, staged_locally| ChunkRef {
                 object_type,
                 object_id: obj.object_id,
@@ -2572,6 +2590,7 @@ impl Staging<'_> {
                         .unwrap()
                         .map_objects
                         .iter()
+                        .filter(|obj| obj.object_id != map_tip.object_id)
                         .map(|obj| reference(obj, ObjectType::PageMap, false)),
                 );
             }
@@ -2593,7 +2612,7 @@ impl Staging<'_> {
                 raw_len: (page_count as u64) * (page_size as u64),
                 digest: map_tip.digest,
                 is_db: true,
-                chunks: vec![reference(&map_tip, ObjectType::PageMap, true)],
+                chunks: vec![reference(&map_tip, ObjectType::PageMap, !map_reused)],
                 closure_only,
             };
 
