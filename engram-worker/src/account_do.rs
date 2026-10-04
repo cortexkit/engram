@@ -327,12 +327,23 @@ impl EngramAccountDo {
             return Response::error("purge follow-up in progress", 503);
         }
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
+        // A KV wipe page can erase the ordinary freeze key. The surviving
+        // checkpoint fences enrollment until the whole wipe is marked ready.
+        let followup = self
+            .state
+            .storage()
+            .get::<purge_lifecycle::Followup>("purge_followup")
+            .await?;
+        let wiping = followup
+            .as_ref()
+            .is_some_and(|f| !f.ready && f.wipe.is_some());
         let frozen = self
             .state
             .storage()
             .get::<bool>("purge_usage_frozen")
             .await?
-            == Some(true);
+            == Some(true)
+            || wiping;
         if frozen && !purge_request && !req.path().ends_with("/test-usage") {
             return if req.path().ends_with("/meter") || req.path().ends_with("/session-meter") {
                 Response::ok("purging")
@@ -348,13 +359,14 @@ impl EngramAccountDo {
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
             .with_request_time(request_now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
+        if purge_request && wiping {
+            // The registers and migration markers may already be erased. Do
+            // not bootstrap schema or consult account state between wipe pages.
+            let response = self.resume_purge_wipe(&rows).await?;
+            return self.attach_test_counters(response, &counters);
+        }
         if (req.path().ends_with("/meter") || req.path().ends_with("/session-meter"))
-            && self
-                .state
-                .storage()
-                .get::<purge_lifecycle::Followup>("purge_followup")
-                .await?
-                .is_some()
+            && followup.is_some()
             && rows
                 .registers()
                 .map_err(|e| Error::RustError(e.to_string()))?
@@ -467,6 +479,15 @@ impl EngramAccountDo {
             .map_err(|error| Error::RustError(error.to_string()))?;
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("seed_purge_kv") => {
+                for index in 0..150 {
+                    self.state
+                        .storage()
+                        .put(&format!("zz_purge_fixture_{index:03}"), true)
+                        .await?;
+                }
+                Response::from_json(&serde_json::json!({"seeded":150}))
+            }
             Some("session_alarm") => {
                 let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
                 let session = body["session"].as_str().unwrap_or_default();

@@ -9,6 +9,8 @@ pub(super) struct Followup {
     pub deadline: u64,
     pub cursor: Option<String>,
     pub ready: bool,
+    #[serde(default)]
+    pub wipe: Option<rows_sql::purge_rows::WipeProgress>,
 }
 
 #[derive(Deserialize)]
@@ -19,11 +21,6 @@ struct Deadline {
 struct Session {
     #[serde(with = "serde_bytes")]
     session_ref: Vec<u8>,
-}
-#[cfg(target_arch = "wasm32")]
-#[derive(Deserialize)]
-struct Table {
-    name: String,
 }
 #[derive(Deserialize)]
 struct OwnedObject {
@@ -45,6 +42,7 @@ impl EngramAccountDo {
     ) -> Result<bool> {
         use rows_sql::usage_rows as usage;
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        rows.prepare_purge_schema().map_err(failed)?;
         // Each session name is recorded before its first forwarded request.
         // Clear these independent stores before sealing usage, so their final
         // invocations and earlier meter reports belong to the terminal snapshot.
@@ -182,6 +180,7 @@ impl EngramAccountDo {
                     deadline,
                     cursor: None,
                     ready: false,
+                    wipe: Some(rows_sql::purge_rows::WipeProgress::default()),
                 },
             )
             .await?;
@@ -189,50 +188,99 @@ impl EngramAccountDo {
             .storage()
             .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
             .await?;
-        self.delete_all_state(rows).await?;
-        Ok(true)
+        self.delete_all_state(rows).await
     }
 
-    /// Clear account state without erasing the already persisted final-sweep
-    /// obligation. SQL and KV cleanup commit together; a crash cannot create
-    /// an interval in which old receipts remain valid but no sweep is stored.
+    /// Wipe one bounded SQL/KV page while retaining the armed final-sweep
+    /// obligation. Deletes and progress commit together, so a restart resumes
+    /// the wipe rather than treating partially erased account state as absent.
     async fn delete_all_state<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &rows_sql::SqlRows<B>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         #[cfg(target_arch = "wasm32")]
-        {
+        let complete = {
             let counting = rows.fork();
-            self.state.storage().transaction(move |txn| async move {
-                counting.counting().exec_direct("DROP TRIGGER IF EXISTS v2_usage_origin_kept", &[]).map_err(Error::RustError)?;
-                let tables = counting.counting().query_typed::<Table>("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3)='v2_'", &[]).map_err(Error::RustError)?;
-                for table in tables {
-                    let name = table.name.replace('"', "\"\"");
-                    counting.counting().exec_direct(&format!("DELETE FROM \"{name}\""), &[]).map_err(Error::RustError)?;
-                }
-                let entries = txn.list().await?;
-                let mut keys = Vec::new();
-                let iterator = worker::js_sys::try_iter(&entries.keys())?.ok_or_else(|| Error::RustError("storage keys are not iterable".into()))?;
-                for key in iterator {
-                    let key = key?.as_string().ok_or_else(|| Error::RustError("non-string storage key".into()))?;
-                    if key != "purge_followup" { keys.push(key); }
-                }
-                for page in keys.chunks(90) { txn.delete_multiple(page.to_vec()).await?; }
-                let mut followup: Followup = txn.get("purge_followup").await?;
-                followup.ready = true;
-                txn.put("purge_followup", followup).await?;
-                Ok(())
-            }).await?;
-        }
+            let completed = std::rc::Rc::new(RefCell::new(false));
+            let captured = std::rc::Rc::clone(&completed);
+            self.state
+                .storage()
+                .transaction(move |txn| async move {
+                    let mut followup: Followup = txn.get("purge_followup").await?;
+                    let progress = followup
+                        .wipe
+                        .as_mut()
+                        .ok_or_else(|| Error::RustError("purge wipe progress missing".into()))?;
+                    rows_sql::purge_rows::wipe_sql_page(&counting, progress)
+                        .map_err(|e| Error::RustError(e.to_string()))?;
+                    if progress.sql_done {
+                        let entries = txn.list_with_options(ListOptions::new().limit(91)).await?;
+                        let iterator =
+                            worker::js_sys::try_iter(&entries.keys())?.ok_or_else(|| {
+                                Error::RustError("storage keys are not iterable".into())
+                            })?;
+                        let mut keys = Vec::new();
+                        for key in iterator {
+                            let key = key?
+                                .as_string()
+                                .ok_or_else(|| Error::RustError("non-string storage key".into()))?;
+                            if key != "purge_followup" {
+                                keys.push(key);
+                            }
+                        }
+                        keys.truncate(90);
+                        if !keys.is_empty() {
+                            txn.delete_multiple(keys).await?;
+                        }
+                        let residue = txn.list_with_options(ListOptions::new().limit(2)).await?;
+                        followup.ready =
+                            residue.size() == 1 && residue.has(&"purge_followup".into());
+                    }
+                    *captured.borrow_mut() = followup.ready;
+                    txn.put("purge_followup", followup).await?;
+                    Ok(())
+                })
+                .await?;
+            let done = *completed.borrow();
+            done
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        let complete = {
             let _ = rows;
+            true
+        };
+        if complete {
+            // Cleanup dropped a schema trigger. Prepare again on this instance
+            // only after the wipe has finished, never between deletion pages.
+            self.publish_schema_ready
+                .store(false, std::sync::atomic::Ordering::Release);
+            let followup = self
+                .state
+                .storage()
+                .get::<Followup>("purge_followup")
+                .await?
+                .ok_or_else(|| Error::RustError("purge follow-up missing after wipe".into()))?;
+            self.state
+                .storage()
+                .set_alarm(
+                    followup
+                        .deadline
+                        .saturating_sub(Date::now().as_millis())
+                        .max(1) as i64,
+                )
+                .await?;
         }
-        // Schema preparation also recreates triggers this cleanup dropped, so
-        // the next request on this instance must prepare again.
-        self.publish_schema_ready
-            .store(false, std::sync::atomic::Ordering::Release);
-        Ok(())
+        Ok(complete)
+    }
+
+    pub(super) async fn resume_purge_wipe<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<Response> {
+        let complete = self.delete_all_state(rows).await?;
+        Response::from_json(
+            &serde_json::json!({"objects_deleted":0,"complete":complete,"cursor":null}),
+        )
     }
 
     pub(super) async fn purge_followup(

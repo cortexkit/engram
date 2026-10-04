@@ -384,11 +384,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let Err(error) = rows.refuse_receipt_while_purging() {
         return Some(Response::error(error.to_string(), 409));
     }
-    if let Err(error) = rows.counting().exec_direct(
-        "INSERT OR IGNORE INTO v2_session_objects(session_ref) VALUES(?)",
-        &[rows_sql::SqlParam::Blob(session_ref.to_vec())],
-    ) {
-        return Some(Response::error(error, 500));
+    if let Err(error) = rows.record_session_object(&session_ref) {
+        return Some(crate::internal_error("session registry", &error));
     }
     let session_name = format!("{account}:{}", hex(&session_ref));
     let namespace = match account_do.env.durable_object("ENGRAM_SESSION") {
