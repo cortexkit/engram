@@ -64,12 +64,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let (effects, bindings) = match recovery_effects(rows, request.record) {
         Ok(result) => result,
         Err(Ok(refusal)) => return Some(typed_error(refusal.status, refusal.code)),
-        Err(Err(error)) => return Some(Response::error(error.to_string(), 500)),
+        Err(Err(error)) => return Some(crate::internal_error("recovery", &error)),
     };
     Some(
         match apply_control_append(rows, account_do, effects, bindings).await {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-            Err(error) => Response::error(error.to_string(), 500),
+            Err(error) => crate::internal_error("recovery", &error),
         },
     )
 }

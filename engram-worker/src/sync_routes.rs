@@ -75,9 +75,9 @@ async fn rate_charge<B: rows_sql::SqlBackend + 'static>(
         .await
         {
             Ok(()) => Response::from_json(&serde_json::json!({"charged":true})),
-            Err(error) => Response::error(error.to_string(), 500),
+            Err(error) => crate::internal_error("sync", &error),
         },
-        Err(error) => Response::error(error.to_string(), 500),
+        Err(error) => crate::internal_error("sync", &error),
     }
 }
 
@@ -124,7 +124,7 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     match rows.nonce_seen(&nonce) {
         Ok(true) => return typed_error(409, "challenge_consumed"),
         Ok(false) => {}
-        Err(error) => return Response::error(error.to_string(), 500),
+        Err(error) => return crate::internal_error("sync", &error),
     }
     // Enrollment is decided here, by the key's chain binding. The shared
     // verifier below still expresses membership as "the key's derived
@@ -134,15 +134,15 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     let roster = match rows.resolve_bound_device(&request.device_public) {
         Ok(Some(_)) => BTreeSet::from([device_pseudonym(&request.device_public)]),
         Ok(None) => return typed_error(403, "device_not_enrolled"),
-        Err(error) => return Response::error(error.to_string(), 500),
+        Err(error) => return crate::internal_error("sync", &error),
     };
     let account_generation = match rows.registers() {
         Ok(registers) => registers.account_generation,
-        Err(error) => return Response::error(error.to_string(), 500),
+        Err(error) => return crate::internal_error("sync", &error),
     };
     let current_head = match rows.control_head() {
         Ok(head) => head,
-        Err(error) => return Response::error(error.to_string(), 500),
+        Err(error) => return crate::internal_error("sync", &error),
     };
     let do_key = sync_key(account_do);
     let mut server_secret = [0u8; 32];
@@ -174,7 +174,7 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     )
     .await
     {
-        return Response::error(error.to_string(), 500);
+        return crate::internal_error("sync", &error);
     }
     Response::from_json(&sealed)
 }

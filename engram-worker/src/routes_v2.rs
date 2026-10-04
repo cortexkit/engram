@@ -216,7 +216,7 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
 fn named(route: &str, response: Result<Response>) -> Result<Response> {
     match response {
         Ok(response) => Ok(response),
-        Err(error) => Response::error(format!("v2 {route} route failed: {error}"), 500),
+        Err(error) => crate::internal_error(route, &error),
     }
 }
 
@@ -257,10 +257,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     let path = req.path();
     if let Err(error) = rows.prepare_publish_schema() {
-        return Some(Response::error(
-            format!("v2 row storage unavailable: {error}"),
-            500,
-        ));
+        return Some(crate::internal_error(&path, &error));
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
@@ -359,7 +356,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         timing.decode_ms = lookups_started.saturating_sub(decode_started);
         let control_head = match rows.control_head() {
             Ok(control_head) => control_head,
-            Err(error) => return Some(Response::error(error.to_string(), 500)),
+            Err(error) => return Some(crate::internal_error(&path, &error)),
         };
         if control_head != envelope.control_head {
             return Some(Response::error("control_head_mismatch", 409));
@@ -402,11 +399,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             };
             let objects = match rows.objects(&ids) {
                 Ok(objects) => objects,
-                Err(error) => return Some(Response::error(error.to_string(), 500)),
+                Err(error) => return Some(crate::internal_error(&path, &error)),
             };
             let pending = match rows.pending_bindings(&ids) {
                 Ok(pending) => pending,
-                Err(error) => return Some(Response::error(error.to_string(), 500)),
+                Err(error) => return Some(crate::internal_error(&path, &error)),
             };
             timing.sql_read_ms = timing
                 .sql_read_ms
@@ -497,7 +494,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 )
                 .await
                 {
-                    return Some(Response::error(error.to_string(), 500));
+                    return Some(crate::internal_error(&path, &error));
                 }
             }
         }
@@ -583,10 +580,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             )
             .map(|response| response.with_status(409)),
             Err(rows_sql::RowsError::Unimplemented(method)) => {
-                Response::error(format!("publish row read is not routed: {method}"), 500)
+                crate::internal_error("publish", &format!("row read is not routed: {method}"))
             }
             Err(rows_sql::RowsError::Storage(message)) => {
-                Response::error(format!("publish storage failed: {message}"), 500)
+                crate::internal_error("publish", &message)
             }
         });
     }
@@ -595,11 +592,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     let registers = match rows.registers() {
         Ok(registers) => registers,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let roster = match rows.roster() {
         Ok(roster) => roster,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let calling_device = req
         .headers()
@@ -617,22 +614,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     "head_hash": hex(&head.head_hash),
                 })
             }),
-            Err(error) => return Some(Response::error(error.to_string(), 500)),
+            Err(error) => return Some(crate::internal_error(&path, &error)),
         },
         None => None,
     };
     let state_counts = match rows.read_state_counts() {
         Ok(Some(counts)) => counts,
         Ok(None) => return Some(Response::error("state_counts_unavailable", 500)),
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let reclamation_tasks = match rows_sql::reclamation_tasks::task_summary(rows) {
         Ok(tasks) => tasks,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let usage = match rows_sql::usage_rows::usage_summary(rows) {
         Ok(usage) => usage,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let control_head = rows
         .control_head()
@@ -641,7 +638,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let session_reseed_unacked = rows.session_reseed_unacked().unwrap_or(true);
     let reseed_pending = match rows.reseed_pending() {
         Ok(devices) => devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error(&path, &error)),
     };
     let payload = serde_json::json!({
         "account_generation": registers.account_generation,

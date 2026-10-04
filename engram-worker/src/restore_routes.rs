@@ -79,7 +79,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => typed_error(409, &code),
         Err(RowsError::NotFound(code)) => typed_error(404, &code),
-        Err(error) => Response::error(error.to_string(), 500),
+        Err(error) => crate::internal_error("restore", &error),
     })
 }
 

@@ -324,10 +324,13 @@ fn test_builder_keyed_lookup_boundary_vs_over_cap_parity() {
 #[test]
 fn test_builder_keyed_update_boundary_vs_over_cap_parity() {
     let cap = 90;
-    let over_cap = build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 100, cap);
+    let boundary = build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 89, cap);
+    assert_eq!(boundary.len(), 1);
+    assert_eq!(boundary[0].bind_count, 90);
+    let over_cap = build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 90, cap);
     assert_eq!(over_cap.len(), 2);
-    assert_eq!(over_cap[0].bind_count, 91); // 90 keys + 1 updated_at param
-    assert_eq!(over_cap[1].bind_count, 11);
+    assert_eq!(over_cap[0].bind_count, 90);
+    assert_eq!(over_cap[1].bind_count, 2);
 }
 
 #[test]

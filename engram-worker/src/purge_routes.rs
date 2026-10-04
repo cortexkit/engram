@@ -12,7 +12,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     let registers = match rows.registers() {
         Ok(registers) => registers,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error("purge", &error)),
     };
     if !registers.purging {
         return Some(typed_error(409, "purge_not_requested"));

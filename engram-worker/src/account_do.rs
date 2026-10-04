@@ -125,6 +125,7 @@ pub struct EngramAccountDo {
     pub(super) state: State,
     pub(super) env: Env,
     instance_gauge: Arc<rows_sql::InstanceGauge>,
+    publish_schema_ready: Arc<std::sync::atomic::AtomicBool>,
     test_retained_rows: RefCell<Vec<rows_sql::Tracked<Vec<u8>>>>,
     /// Set only through the test route: the edge meter post is refused, so
     /// the real-Worker suite can show a GET survives a failed meter post.
@@ -253,6 +254,7 @@ impl DurableObject for EngramAccountDo {
             state,
             env,
             instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
+            publish_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
         }
@@ -267,19 +269,20 @@ impl DurableObject for EngramAccountDo {
     /// the only tool that would show it is `wrangler tail`, whose endpoint is not
     /// always reachable. That combination cost an afternoon on a stalled publish.
     ///
-    /// Every failure now leaves here as a 500 carrying its own message. The text
-    /// is ours, never caller data.
+    /// Failures return the route and an opaque correlation id; the matching
+    /// log line retains the internal detail without exposing it to clients.
     async fn fetch(&self, req: Request) -> Result<Response> {
+        let route = req.path();
         match self.fetch_inner(req).await {
             Ok(response) => Ok(response),
-            Err(error) => Response::error(format!("account object failed: {error}"), 500),
+            Err(error) => crate::internal_error(&format!("account {route}"), &error),
         }
     }
 
     async fn alarm(&self) -> Result<Response> {
         match self.alarm_inner().await {
             Ok(response) => Ok(response),
-            Err(error) => Response::error(format!("account alarm failed: {error}"), 500),
+            Err(error) => crate::internal_error("account alarm", &error),
         }
     }
 }
@@ -293,7 +296,8 @@ impl EngramAccountDo {
         #[cfg(not(target_arch = "wasm32"))]
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
-            .with_request_time(request_now);
+            .with_request_time(request_now)
+            .with_schema_state(Arc::clone(&self.publish_schema_ready));
 
         // A client request the edge forwarded (it marks them), or the first of
         // the two hops an unauthenticated sync request makes. Internal hops
@@ -367,7 +371,7 @@ impl EngramAccountDo {
             if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, request_now) {
                 console_error!("usage not recorded: {error}");
                 if meter_post {
-                    response = Response::error(format!("meter not recorded: {error}"), 500);
+                    response = crate::internal_error("meter", &error);
                 }
             }
         }
@@ -430,7 +434,8 @@ impl EngramAccountDo {
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
         let mut rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
-            .with_request_time(now);
+            .with_request_time(now)
+            .with_schema_state(Arc::clone(&self.publish_schema_ready));
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
@@ -602,7 +607,7 @@ impl EngramAccountDo {
                 Ok(serde_json::json!({
                     "sealed": sealed.facts_added,
                     "sent": batch.events.len(),
-                    "error": error.to_string(),
+                    "error": crate::internal_error_details("usage ingest", &error)?,
                 }))
             }
         }
@@ -1054,7 +1059,9 @@ impl PurgeBackend for EngramAccountDo {
     }
 
     async fn delete_all_state(&self) -> Result<()> {
-        self.state.storage().delete_all().await
+        self.state.storage().delete_all().await?;
+        self.publish_schema_ready.store(false, Ordering::Release);
+        Ok(())
     }
 }
 

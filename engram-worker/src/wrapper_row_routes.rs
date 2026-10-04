@@ -28,7 +28,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         Ok(Some(_)) => return Some(typed_error(409, "wrapper_locator_bound_differently")),
         Ok(None) => {}
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error("wrapper_row", &error)),
     }
     let row = WrapperRow {
         locator: request.locator,
@@ -38,7 +38,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     Some(
         match apply_effects(rows, account_do, vec![Effect::UpsertWrapper(row)]).await {
             Ok(()) => Response::from_json(&serde_json::json!({"ok":"bound"})),
-            Err(error) => Response::error(error.to_string(), 500),
+            Err(error) => crate::internal_error("wrapper_row", &error),
         },
     )
 }

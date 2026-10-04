@@ -153,7 +153,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     Some(match applied {
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-        Err(error) => Response::error(error.to_string(), 500),
+        Err(error) => crate::internal_error("lifecycle", &error),
     })
 }
 
@@ -169,7 +169,7 @@ fn refusal(error: RowsError) -> Result<Response> {
             };
             typed_error(status, &code)
         }
-        error => Response::error(error.to_string(), 500),
+        error => crate::internal_error("lifecycle", &error),
     }
 }
 
@@ -197,6 +197,8 @@ fn lifecycle_effects(
             control_record,
             device,
         } => {
+            u32::try_from(account_generation)
+                .map_err(|_| RowsError::InvalidInput("account_generation_overflow".into()))?;
             if rows.control_head()? != [0; 32] || !rows.roster()?.devices.is_empty() {
                 return Err(RowsError::Conflict("genesis_exists".into()));
             }
@@ -463,6 +465,46 @@ mod tests {
         match result {
             Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => code,
             other => panic!("expected a typed refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audit_genesis_generation_is_u32_bounded() {
+        let device = SigningKey::from_bytes(&[0x11; 32]);
+        let record = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: ACCOUNT,
+                keyset_id: [0x22; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: [0x33; 32],
+                bmk_commitment: [0x44; 32],
+                wrapper_locator: [0x55; 32],
+                ts: 1,
+            },
+        );
+        for generation in [u32::MAX as u64, u32::MAX as u64 + 1, u64::MAX] {
+            let result = lifecycle_effects(
+                &MemRows::new(),
+                ACCOUNT,
+                LifecycleRequest::GenesisCreate {
+                    account_generation: generation,
+                    quota_bytes: 100,
+                    control_head: record_hash(&record),
+                    control_record: record_to_bytes(&record),
+                    device: [1; 16],
+                },
+            );
+            if generation <= u32::MAX as u64 {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(RowsError::InvalidInput(ref code)) if code == "account_generation_overflow"),
+                    "{result:?}"
+                );
+            }
         }
     }
 

@@ -34,7 +34,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     let roster = match rows.roster() {
         Ok(roster) => roster,
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error("roster", &error)),
     };
     if !roster.devices.contains(&caller) {
         return Some(typed_error(403, "device_not_enrolled"));
@@ -48,12 +48,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
             return Some(typed_error(409, &code));
         }
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error("roster", &error)),
     };
     Some(
         match apply_control_append(rows, account_do, effects, bindings).await {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-            Err(error) => Response::error(error.to_string(), 500),
+            Err(error) => crate::internal_error("roster", &error),
         },
     )
 }

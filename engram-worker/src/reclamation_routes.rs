@@ -237,7 +237,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .to_owned();
             let io = match DoDeleteIo::new(account_do, rows.counting().counters().clone()) {
                 Ok(io) => io,
-                Err(error) => return Some(Response::error(error.to_string(), 500)),
+                Err(error) => return Some(crate::internal_error("reclamation", &error)),
             };
             return Some(
                 match execute_delete_token(&io, rows, &account, token, now).await {
@@ -250,7 +250,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     Ok(TokenOutcome::NotConfirmed) => typed_error(409, "delete_token_mismatch"),
                     Ok(TokenOutcome::ConfirmRefused(code)) => typed_error(409, &code),
                     Err(rows_sql::RowsError::Conflict(code)) => typed_error(409, &code),
-                    Err(error) => Response::error(error.to_string(), 500),
+                    Err(error) => crate::internal_error("reclamation", &error),
                 },
             );
         }
@@ -268,7 +268,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(()) => {
             Response::from_json(&serde_json::json!({"applied":true, "delete_token":delete_token}))
         }
-        Err(error) => Response::error(error.to_string(), 500),
+        Err(error) => crate::internal_error("reclamation", &error),
     })
 }
 
@@ -308,7 +308,7 @@ fn reconstruction_error(error: ReconstructionError) -> Result<Response> {
     let error = reconstruction_rows_error(error);
     match error {
         rows_sql::RowsError::Conflict(code) => typed_error(409, &code),
-        other => Response::error(other.to_string(), 500),
+        other => crate::internal_error("reclamation", &other),
     }
 }
 
