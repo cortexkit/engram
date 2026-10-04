@@ -788,6 +788,7 @@ pub struct WorkerHarness {
     /// the first is a restart and is marked as one in the log.
     wrangler_starts: usize,
     test_clock: bool,
+    session_databases: std::collections::BTreeMap<String, PathBuf>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
     /// the log.
@@ -843,6 +844,7 @@ impl WorkerHarness {
             worker: None,
             wrangler_starts: 0,
             test_clock,
+            session_databases: std::collections::BTreeMap::new(),
             workerd_wrapper,
         };
         for fixture in fixtures {
@@ -1028,6 +1030,42 @@ impl WorkerHarness {
         let value = result?;
         restart?;
         Ok(value)
+    }
+
+    /// Count session rows from the stored schema. Remember the database path
+    /// before purge: deleteAll can erase Miniflare's name row along with data,
+    /// so rediscovering by name afterwards would mistake lost identity for proof
+    /// that every application row was deleted.
+    pub fn session_row_residue(
+        &mut self,
+        account: [u8; 16],
+        session: [u8; 16],
+    ) -> Result<Vec<(String, i64)>, String> {
+        let name = format!("{}:{}", hex(&account), hex(&session));
+        let known = self.session_databases.get(&name).cloned();
+        let (path, counts) = self.with_worker_stopped(|persist_dir| {
+            let (connection, path) = match known {
+                Some(path) => {
+                    match fs::metadata(&path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((path, Vec::new())),
+                        Err(error) => return Err(error.to_string()),
+                        Ok(_) => {}
+                    }
+                    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+                    (connection, path)
+                }
+                None => open_named_do(persist_dir, &name)?,
+            };
+            let mut statement = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3)='v2_' ORDER BY name").map_err(|e| e.to_string())?;
+            let names = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            let counts = names.into_iter().map(|name| {
+                let count = connection.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")), [], |row| row.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+                Ok((name, count))
+            }).collect::<Result<Vec<_>, String>>()?;
+            Ok((path, counts))
+        })?;
+        self.session_databases.insert(name, path);
+        Ok(counts)
     }
 
     pub fn set_restore_pin_object_state(
@@ -1727,6 +1765,15 @@ impl WorkerHarness {
             evidence::timeline(&self.root),
             evidence::workerd_tail(&self.root, self.port),
         )
+    }
+
+    /// Land bytes independently of an upload response, with the runtime
+    /// stopped so its R2 cache cannot hide the newly written fixture.
+    pub fn put_r2_fixture(&mut self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        self.stop_worker();
+        let result = self.r2_put(key, bytes);
+        let restart = self.spawn_worker();
+        result.and(restart)
     }
 
     fn r2_put(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
@@ -2577,7 +2624,10 @@ pub fn open_account_do(
     persist_dir: &Path,
     account_id: [u8; 16],
 ) -> Result<(Connection, PathBuf), String> {
-    let account_name = hex(&account_id);
+    open_named_do(persist_dir, &hex(&account_id))
+}
+
+fn open_named_do(persist_dir: &Path, account_name: &str) -> Result<(Connection, PathBuf), String> {
     let mut files = Vec::new();
     collect_files(persist_dir, &mut files)?;
     let mut matched = None;
@@ -2599,7 +2649,7 @@ pub fn open_account_do(
                 |row| row.get::<_, String>(0),
             )
             .optional();
-        if !matches!(stored_name, Ok(Some(ref name)) if name == &account_name) {
+        if !matches!(stored_name, Ok(Some(ref name)) if name == account_name) {
             continue;
         }
         if matched.is_some() {

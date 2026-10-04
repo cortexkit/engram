@@ -230,6 +230,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                                 error => Response::error(error.to_string(), 500),
                             });
                         }
+                        if let Err(error) = rows.record_receipt_deadline(expires_at) {
+                            return Some(Response::error(error.to_string(), 500));
+                        }
                         let receipt = engram_core::client_ops::ClaimReceipt::sign(
                             &receipt_key,
                             engram_core::client_ops::ReceiptDomain::Session,
@@ -316,6 +319,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .buffer_unordered(crate::objects::R2_HEAD_CONCURRENCY)
                 .collect::<Vec<_>>()
                 .await;
+            rows.counting()
+                .counters()
+                .add_usage(rows_sql::metering::MeterDelta {
+                    r2_class_b_ops: results.len() as u64,
+                    ..Default::default()
+                });
             // Prefer a transient R2 error to a refusal when both occur, so the
             // client retries. All HEADs finish before any decision is recorded.
             if let Some(index) = results.iter().position(|(_, result)| result.is_err()) {
@@ -372,6 +381,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     let path = req.path();
     let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+    if let Err(error) = rows.refuse_receipt_while_purging() {
+        return Some(Response::error(error.to_string(), 409));
+    }
+    if let Err(error) = rows.counting().exec_direct(
+        "INSERT OR IGNORE INTO v2_session_objects(session_ref) VALUES(?)",
+        &[rows_sql::SqlParam::Blob(session_ref.to_vec())],
+    ) {
+        return Some(Response::error(error, 500));
+    }
     let session_name = format!("{account}:{}", hex(&session_ref));
     let namespace = match account_do.env.durable_object("ENGRAM_SESSION") {
         Ok(namespace) => namespace,

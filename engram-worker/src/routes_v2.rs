@@ -171,6 +171,8 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
             );
             rows.refuse_receipt_while_purging()
                 .map_err(|error| Error::RustError(error.to_string()))?;
+            rows.record_receipt_deadline(reservation.expires_at)
+                .map_err(|error| Error::RustError(error.to_string()))?;
             let receipt = ClaimReceipt::sign(
                 &key,
                 engram_core::client_ops::ReceiptDomain::Publish,
@@ -231,6 +233,12 @@ async fn record_edge_meter<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Result<Response> {
+    if account_do.test_meter_delay_ms.get() > 0 {
+        worker::Delay::from(std::time::Duration::from_millis(
+            account_do.test_meter_delay_ms.get(),
+        ))
+        .await;
+    }
     if account_do.test_refuse_meter.get() {
         return Response::error("meter refused for the test", 503);
     }
@@ -264,6 +272,30 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
+    }
+    if req.method() == Method::Post && path.ends_with("/session-meter") {
+        let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+        return Some(
+            async {
+                let bytes = req.bytes().await?;
+                let mac = req
+                    .headers()
+                    .get(crate::SESSION_SETTLE_MAC_HEADER)?
+                    .unwrap_or_default();
+                if !crate::session_settle_mac_valid(
+                    &crate::receipt_key(&account_do.env)?,
+                    account,
+                    &bytes,
+                    &mac,
+                ) {
+                    return Response::error("invalid session meter", 403);
+                }
+                let delta = serde_json::from_slice::<rows_sql::metering::MeterDelta>(&bytes)?;
+                rows.counting().counters().add_usage(delta);
+                Response::ok("metered")
+            }
+            .await,
+        );
     }
     if req.method() == Method::Post && path.ends_with("/session-settle") {
         return Some(named(

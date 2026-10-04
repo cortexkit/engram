@@ -437,3 +437,45 @@ fn state_counts_use_the_v2_spelling_and_explicit_migration_zero() {
     assert_eq!(counts["migration_pending_count"], 0);
     assert!(counts.get("pendingDeletion").is_none());
 }
+
+#[test]
+fn worker_integrity_lazy_cursor_billing_counts_rows_after_materialization() {
+    let read = std::cell::Cell::new(0);
+    let (rows, billed) = consume_metered_cursor(
+        || {
+            read.set(7);
+            Ok(vec![1, 2])
+        },
+        || read.get(),
+    )
+    .unwrap();
+    assert_eq!(rows, vec![1, 2]);
+    assert_eq!(
+        billed, 7,
+        "bill scanned rows, not the pre-iteration counter or result length"
+    );
+}
+
+#[test]
+fn worker_integrity_session_executor_counts_sql_work() {
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session-test".into())));
+    let backend = Arc::new(MockSqlBackend::with_rows(vec![
+        serde_json::to_vec(&serde_json::json!({"n":1})).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"n":2})).unwrap(),
+    ]));
+    let executor = CountingSql::new(backend, counters.clone());
+    SqlBackend::execute(
+        &executor,
+        "INSERT INTO facts VALUES(?)",
+        &[SqlParam::Integer(1)],
+    )
+    .unwrap();
+    let (rows, read) =
+        SqlBackend::query_typed::<serde_json::Value>(&executor, "SELECT * FROM facts", &[])
+            .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(read, 2);
+    let usage = counters.metered_usage();
+    assert_eq!(usage.do_sql_rows_read, 2);
+    assert_eq!(usage.do_sql_rows_written, 1);
+}

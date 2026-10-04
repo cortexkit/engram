@@ -1,0 +1,342 @@
+//! Terminal purge billing and the delayed sweep for receipted uploads.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Followup {
+    pub account: String,
+    pub deadline: u64,
+    pub cursor: Option<String>,
+    pub ready: bool,
+}
+
+#[derive(Deserialize)]
+struct Deadline {
+    expires_at: u64,
+}
+#[derive(Deserialize)]
+struct Session {
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct Table {
+    name: String,
+}
+#[derive(Deserialize)]
+struct OwnedObject {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct OwnedWrapper {
+    #[serde(with = "serde_bytes")]
+    locator: Vec<u8>,
+}
+
+impl EngramAccountDo {
+    pub(super) async fn finish_purge<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        account: &str,
+        r2_lists: u64,
+    ) -> Result<bool> {
+        use rows_sql::usage_rows as usage;
+        let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        // Each session name is recorded before its first forwarded request.
+        // Clear these independent stores before sealing usage, so their final
+        // invocations and earlier meter reports belong to the terminal snapshot.
+        let sessions = rows
+            .counting()
+            .query_typed::<Session>(
+                "SELECT session_ref FROM v2_session_objects ORDER BY session_ref LIMIT 90",
+                &[],
+            )
+            .map_err(Error::RustError)?;
+        for session in &sessions {
+            let name = format!("{account}:{}", hex(&session.session_ref));
+            let stub = self
+                .env
+                .durable_object("ENGRAM_SESSION")?
+                .id_from_name(&name)?
+                .get_stub()?;
+            let request = Request::new(
+                &format!(
+                    "https://do/session/{account}/{}/purge",
+                    hex(&session.session_ref)
+                ),
+                Method::Delete,
+            )?;
+            let mut response = stub.fetch_with_request(request).await?;
+            if response.status_code() != 200 {
+                return Err(Error::RustError(format!(
+                    "session purge was not acknowledged: {} {}",
+                    response.status_code(),
+                    response.text().await?
+                )));
+            }
+            rows.counting()
+                .exec_direct(
+                    "DELETE FROM v2_session_objects WHERE session_ref=?",
+                    &[rows_sql::SqlParam::Blob(session.session_ref.clone())],
+                )
+                .map_err(Error::RustError)?;
+        }
+        if sessions.len() == 90 {
+            rows.counting()
+                .counters()
+                .add_usage(rows_sql::metering::MeterDelta {
+                    r2_class_a_ops: r2_lists,
+                    ..Default::default()
+                });
+            usage::flush_request(
+                rows,
+                rows_sql::metering::MeterDelta {
+                    do_requests: 1,
+                    worker_requests: 1,
+                    ..Default::default()
+                },
+                rows.request_time(),
+            )
+            .map_err(failed)?;
+            return Ok(false);
+        }
+        let frozen_at = match self
+            .state
+            .storage()
+            .get::<u64>("purge_usage_frozen_at")
+            .await?
+        {
+            Some(now) => now,
+            None => {
+                let now = rows.request_time();
+                // Retries awaiting ledger acknowledgement are metering
+                // overhead, like hourly drains, and must not perpetually
+                // create new hourly usage periods after user work is fenced.
+                rows.record_account_identity(account).map_err(failed)?;
+                rows.counting()
+                    .counters()
+                    .add_usage(rows_sql::metering::MeterDelta {
+                        r2_class_a_ops: r2_lists,
+                        ..Default::default()
+                    });
+                let snapshot = rows.fork();
+                self.state
+                    .storage()
+                    .transaction(move |txn| async move {
+                        txn.put("purge_usage_frozen", true).await?;
+                        txn.put("purge_usage_frozen_at", now).await?;
+                        usage::flush_request(
+                            &snapshot,
+                            rows_sql::metering::MeterDelta {
+                                do_requests: 1,
+                                worker_requests: 1,
+                                ..Default::default()
+                            },
+                            now,
+                        )
+                        .map_err(|e| Error::RustError(e.to_string()))?;
+                        Ok(())
+                    })
+                    .await?;
+                now
+            }
+        };
+        self.in_row_transaction(rows, move |page| usage::seal_for_purge(page, frozen_at))
+            .await
+            .map_err(failed)?;
+        let mut drain_rows = rows.fork();
+        self.usage_drain(&mut drain_rows, frozen_at).await?;
+        let meta = rows.usage_meta().map_err(failed)?;
+        let open = rows
+            .counting()
+            .query_typed::<serde_json::Value>("SELECT hour FROM v2_usage_open LIMIT 1", &[])
+            .map_err(Error::RustError)?;
+        if meta.pending_facts != 0 || meta.flagged_facts != 0 || !open.is_empty() {
+            self.rearm_publish_alarm(rows).await?;
+            return Ok(false);
+        }
+        let deadline = rows
+            .counting()
+            .query_typed::<Deadline>("SELECT expires_at FROM v2_receipt_deadline WHERE id=1", &[])
+            .map_err(Error::RustError)?;
+        let prior = self
+            .state
+            .storage()
+            .get::<Followup>("purge_followup")
+            .await?;
+        let expiry = deadline.first().map_or(0, |row| {
+            row.expires_at.saturating_add(crate::MAX_EDGE_UPLOAD_MS)
+        });
+        let deadline = expiry
+            .max(prior.as_ref().map_or(0, |f| f.deadline))
+            .max(Date::now().as_millis() + 1);
+        self.state
+            .storage()
+            .put(
+                "purge_followup",
+                Followup {
+                    account: account.to_owned(),
+                    deadline,
+                    cursor: None,
+                    ready: false,
+                },
+            )
+            .await?;
+        self.state
+            .storage()
+            .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
+            .await?;
+        self.delete_all_state(rows).await?;
+        Ok(true)
+    }
+
+    /// Clear account state without erasing the already persisted final-sweep
+    /// obligation. SQL and KV cleanup commit together; a crash cannot create
+    /// an interval in which old receipts remain valid but no sweep is stored.
+    async fn delete_all_state<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let counting = rows.fork();
+            self.state.storage().transaction(move |txn| async move {
+                counting.counting().exec_direct("DROP TRIGGER IF EXISTS v2_usage_origin_kept", &[]).map_err(Error::RustError)?;
+                let tables = counting.counting().query_typed::<Table>("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3)='v2_'", &[]).map_err(Error::RustError)?;
+                for table in tables {
+                    let name = table.name.replace('"', "\"\"");
+                    counting.counting().exec_direct(&format!("DELETE FROM \"{name}\""), &[]).map_err(Error::RustError)?;
+                }
+                let entries = txn.list().await?;
+                let mut keys = Vec::new();
+                let iterator = worker::js_sys::try_iter(&entries.keys())?.ok_or_else(|| Error::RustError("storage keys are not iterable".into()))?;
+                for key in iterator {
+                    let key = key?.as_string().ok_or_else(|| Error::RustError("non-string storage key".into()))?;
+                    if key != "purge_followup" { keys.push(key); }
+                }
+                for page in keys.chunks(90) { txn.delete_multiple(page.to_vec()).await?; }
+                let mut followup: Followup = txn.get("purge_followup").await?;
+                followup.ready = true;
+                txn.put("purge_followup", followup).await?;
+                Ok(())
+            }).await?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = rows;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn purge_followup(
+        &self,
+        mut followup: Followup,
+        now: u64,
+    ) -> Result<Response> {
+        if !followup.ready {
+            self.state.storage().set_alarm(60_000i64).await?;
+            return Response::ok("purge cleanup still pending");
+        }
+        self.followup_sweeping.set(true);
+        let result = self.purge_followup_page(&mut followup, now).await;
+        self.followup_sweeping.set(false);
+        result
+    }
+
+    async fn purge_followup_page(&self, followup: &mut Followup, now: u64) -> Result<Response> {
+        #[cfg(target_arch = "wasm32")]
+        let backend = Arc::new(self.state.storage().sql());
+        #[cfg(not(target_arch = "wasm32"))]
+        let backend = Arc::new(rows_sql::MockSqlBackend::new());
+        let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(
+            backend,
+            rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
+        ))
+        .with_request_time(now);
+        rows.prepare_publish_schema()
+            .map_err(|e| Error::RustError(e.to_string()))?;
+        let page = self
+            .list_purge_page(
+                &format!("{}/", followup.account),
+                followup.cursor.as_deref(),
+                PURGE_DELETE_BATCH_SIZE,
+            )
+            .await?;
+        let prefix = format!("{}/", followup.account);
+        let mut object_ids = Vec::new();
+        let mut wrapper_ids = Vec::new();
+        for key in &page.keys {
+            let suffix = key
+                .strip_prefix(&prefix)
+                .ok_or_else(|| Error::RustError("foreign key in purge listing".into()))?;
+            if let Some(id) = hex_to_array::<16>(suffix) {
+                object_ids.push(id);
+            }
+            if let Some(id) = suffix.strip_prefix("wrapper/").and_then(hex_to_array::<32>) {
+                wrapper_ids.push(id);
+            }
+        }
+        let mut owned = BTreeSet::new();
+        // Positive, keyed ownership protects a newly enrolled account, even
+        // when its upload has been claimed but its PUT is still in flight.
+        for ids in object_ids.chunks(90) {
+            let marks = vec!["?"; ids.len()].join(",");
+            let params = ids
+                .iter()
+                .map(|id| rows_sql::SqlParam::Blob(id.to_vec()))
+                .collect::<Vec<_>>();
+            for row in rows
+                .counting()
+                .query_typed::<OwnedObject>(
+                    &format!("SELECT object_id FROM v2_objects WHERE object_id IN ({marks})"),
+                    &params,
+                )
+                .map_err(Error::RustError)?
+            {
+                owned.insert(format!("{prefix}{}", hex(&row.object_id)));
+            }
+        }
+        for ids in wrapper_ids.chunks(90) {
+            let marks = vec!["?"; ids.len()].join(",");
+            let params = ids
+                .iter()
+                .map(|id| rows_sql::SqlParam::Blob(id.to_vec()))
+                .collect::<Vec<_>>();
+            for row in rows
+                .counting()
+                .query_typed::<OwnedWrapper>(
+                    &format!("SELECT locator FROM v2_wrappers WHERE locator IN ({marks})"),
+                    &params,
+                )
+                .map_err(Error::RustError)?
+            {
+                owned.insert(format!("{prefix}wrapper/{}", hex(&row.locator)));
+            }
+        }
+        let deletes = page
+            .keys
+            .into_iter()
+            .filter(|key| !owned.contains(key))
+            .collect::<Vec<_>>();
+        if !deletes.is_empty() {
+            self.delete_purge_keys(deletes).await?;
+        }
+        if page.truncated {
+            followup.cursor =
+                Some(page.cursor.ok_or_else(|| {
+                    Error::RustError("truncated follow-up without cursor".into())
+                })?);
+            self.state
+                .storage()
+                .put("purge_followup", &*followup)
+                .await?;
+            self.state.storage().set_alarm(1i64).await?;
+        } else {
+            self.state.storage().delete("purge_followup").await?;
+            self.rearm_publish_alarm(&rows).await?;
+        }
+        Response::ok("purge follow-up page complete")
+    }
+}

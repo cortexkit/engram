@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use worker::*;
 
+#[path = "purge_lifecycle.rs"]
+mod purge_lifecycle;
 #[path = "routes_v2.rs"]
 mod routes_v2;
 #[path = "rows_sql.rs"]
@@ -51,7 +53,6 @@ trait PurgeBackend {
         limit: u32,
     ) -> Result<PurgePage>;
     async fn delete_purge_keys(&self, keys: Vec<String>) -> Result<()>;
-    async fn delete_all_state(&self) -> Result<()>;
 }
 
 async fn execute_purge_slice<B: PurgeBackend>(
@@ -71,7 +72,6 @@ async fn execute_purge_slice<B: PurgeBackend>(
             .await?;
     }
     if page.keys.is_empty() {
-        backend.delete_all_state().await?;
         return Ok(PurgeProgress {
             objects_deleted: 0,
             complete: true,
@@ -103,7 +103,6 @@ async fn execute_purge_slice<B: PurgeBackend>(
         .list_purge_page(prefix, None, PURGE_COMPLETION_PROBE_LIMIT)
         .await?;
     if completion.keys.is_empty() {
-        backend.delete_all_state().await?;
         Ok(PurgeProgress {
             objects_deleted,
             complete: true,
@@ -129,6 +128,8 @@ pub struct EngramAccountDo {
     /// Set only through the test route: the edge meter post is refused, so
     /// the real-Worker suite can show a GET survives a failed meter post.
     test_refuse_meter: Cell<bool>,
+    test_meter_delay_ms: Cell<u64>,
+    followup_sweeping: Cell<bool>,
 }
 
 impl EngramAccountDo {
@@ -170,6 +171,19 @@ impl EngramAccountDo {
         &self,
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<()> {
+        if self
+            .state
+            .storage()
+            .get::<bool>("purge_usage_frozen")
+            .await?
+            == Some(true)
+        {
+            self.state
+                .storage()
+                .set_alarm(rows_sql::usage_rows::DRAIN_RETRY_MS as i64)
+                .await?;
+            return Ok(());
+        }
         let expiry = match rows.task(rows_sql::TaskKind::ExpirySweep) {
             Ok(task) => task,
             Err(_) => {
@@ -202,6 +216,12 @@ impl EngramAccountDo {
             Ok(None) => console_log!("reservation sweep not armed: no open reservation"),
             Err(error) => console_error!("reservation sweep arming unreadable: {error}"),
         }
+        let followup_deadline = self
+            .state
+            .storage()
+            .get::<purge_lifecycle::Followup>("purge_followup")
+            .await?
+            .map(|f| f.deadline);
         let immediate = expiry.is_some()
             || rows
                 .task(rows_sql::TaskKind::PublicationMaterialize)
@@ -232,6 +252,7 @@ impl EngramAccountDo {
             rows_sql::reclamation_tasks::pin_sweep_deadline(rows)
                 .map_err(|error| Error::RustError(error.to_string()))?,
         )
+        .chain(followup_deadline)
         .min()
         {
             // workers-rs interprets integer alarm times as delays, not Unix timestamps.
@@ -255,6 +276,8 @@ impl DurableObject for EngramAccountDo {
             instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
+            test_meter_delay_ms: Cell::new(0),
+            followup_sweeping: Cell::new(false),
         }
     }
 
@@ -279,7 +302,17 @@ impl DurableObject for EngramAccountDo {
     async fn alarm(&self) -> Result<Response> {
         match self.alarm_inner().await {
             Ok(response) => Ok(response),
-            Err(error) => Response::error(format!("account alarm failed: {error}"), 500),
+            Err(error) => {
+                console_error!("account /alarm failed: {error}");
+                // When a schema read fails, the next task's deadline may be
+                // unavailable. Arm a fallback wake before returning the error.
+                if let Err(rearm_error) = self.state.storage().set_alarm(1000i64).await {
+                    console_error!("account /alarm retry could not be armed: {rearm_error}");
+                }
+                // Cloudflare retries uncaught alarm exceptions with backoff
+                // (starting at two seconds, up to six retries).
+                Err(error)
+            }
         }
     }
 }
@@ -287,6 +320,23 @@ impl DurableObject for EngramAccountDo {
 impl EngramAccountDo {
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = crate::request_now(&req, &self.env)?;
+        if self.followup_sweeping.get() {
+            return Response::error("purge follow-up in progress", 503);
+        }
+        let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
+        let frozen = self
+            .state
+            .storage()
+            .get::<bool>("purge_usage_frozen")
+            .await?
+            == Some(true);
+        if frozen && !purge_request && !req.path().ends_with("/test-usage") {
+            return if req.path().ends_with("/meter") || req.path().ends_with("/session-meter") {
+                Response::ok("purging")
+            } else {
+                Response::error("account purge awaits usage acknowledgement", 409)
+            };
+        }
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
         #[cfg(target_arch = "wasm32")]
         let backend = Arc::new(self.state.storage().sql());
@@ -294,6 +344,21 @@ impl EngramAccountDo {
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
             .with_request_time(request_now);
+        if (req.path().ends_with("/meter") || req.path().ends_with("/session-meter"))
+            && self
+                .state
+                .storage()
+                .get::<purge_lifecycle::Followup>("purge_followup")
+                .await?
+                .is_some()
+            && rows
+                .registers()
+                .map_err(|e| Error::RustError(e.to_string()))?
+                .quota_bytes
+                == 0
+        {
+            return Response::ok("purged");
+        }
 
         // A client request the edge forwarded (it marks them), or the first of
         // the two hops an unauthenticated sync request makes. Internal hops
@@ -347,9 +412,11 @@ impl EngramAccountDo {
         };
         // The alarm has no request path, yet the delete executor needs the
         // account's R2 prefix; keep the id the first request names.
-        if let Some(account) = req.path().split('/').nth(2).and_then(hex_to_array::<16>) {
-            rows.record_account_identity(&hex(&account))
-                .map_err(|error| Error::RustError(error.to_string()))?;
+        if !purge_request {
+            if let Some(account) = req.path().split('/').nth(2).and_then(hex_to_array::<16>) {
+                rows.record_account_identity(&hex(&account))
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+            }
         }
         // Metering never fails the user's request: an unrecorded request is
         // logged and served. Only the edge's meter post, whose whole purpose
@@ -361,8 +428,10 @@ impl EngramAccountDo {
         };
         // The quiet-drain test route invokes the alarm without manufacturing
         // a metered request in the account hour under test.
-        if !req.path().ends_with("/test-usage")
-            || !req.url()?.query().unwrap_or_default().contains("quiet=1")
+        if !purge_request
+            && !frozen
+            && (!req.path().ends_with("/test-usage")
+                || !req.url()?.query().unwrap_or_default().contains("quiet=1"))
         {
             if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, request_now) {
                 console_error!("usage not recorded: {error}");
@@ -371,7 +440,9 @@ impl EngramAccountDo {
                 }
             }
         }
-        self.rearm_publish_alarm(&rows).await?;
+        if !purge_request {
+            self.rearm_publish_alarm(&rows).await?;
+        }
         let response = attach_publish_timing(response?, &counters, request_now)?;
         self.attach_test_counters(response, &counters)
     }
@@ -392,6 +463,70 @@ impl EngramAccountDo {
             .map_err(|error| Error::RustError(error.to_string()))?;
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("session_alarm") => {
+                let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
+                let session = body["session"].as_str().unwrap_or_default();
+                let stub = self
+                    .env
+                    .durable_object("ENGRAM_SESSION")?
+                    .id_from_name(&format!("{account}:{session}"))?
+                    .get_stub()?;
+                let mut response = stub
+                    .fetch_with_request(Request::new(
+                        &format!("https://do/session/{account}/{session}/test-alarm"),
+                        if body["arm"].as_bool() == Some(true) {
+                            Method::Post
+                        } else {
+                            Method::Get
+                        },
+                    )?)
+                    .await?;
+                let status = response.status_code();
+                Ok(Response::from_bytes(response.bytes().await?)?.with_status(status))
+            }
+            Some("followup") => {
+                let Some(followup) = self
+                    .state
+                    .storage()
+                    .get::<purge_lifecycle::Followup>("purge_followup")
+                    .await?
+                else {
+                    return Response::from_json(&serde_json::json!({"ran":false,"pending":false}));
+                };
+                let ran = rows.request_time() >= followup.deadline;
+                if ran {
+                    self.purge_followup(followup, rows.request_time()).await?;
+                }
+                Response::from_json(&serde_json::json!({"ran":ran,"pending":true}))
+            }
+            Some("alarm_fail_once") => {
+                self.state
+                    .storage()
+                    .put("test_alarm_attempts", 0u64)
+                    .await?;
+                self.state
+                    .storage()
+                    .put("test_alarm_fail_once", true)
+                    .await?;
+                self.state.storage().put("test_alarm_probe", true).await?;
+                rows_sql::usage_rows::set_drain_deadline(rows, Some(Date::now().as_millis() + 100))
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                Response::from_json(&serde_json::json!({"status":"armed"}))
+            }
+            Some("alarm_attempts") => Response::from_json(
+                &serde_json::json!({"attempts": self.state.storage().get::<u64>("test_alarm_attempts").await?.unwrap_or(0)}),
+            ),
+            Some("publication_failure") => {
+                let sql = if body["on"].as_bool() == Some(true) {
+                    "CREATE TRIGGER test_refuse_expiry BEFORE UPDATE ON v2_reservations BEGIN SELECT RAISE(ABORT, 'injected mid-page expiry failure'); END"
+                } else {
+                    "DROP TRIGGER test_refuse_expiry"
+                };
+                rows.counting()
+                    .exec_direct(sql, &[])
+                    .map_err(Error::RustError)?;
+                Response::from_json(&serde_json::json!({"status":"set"}))
+            }
             Some("drain") => {
                 let now = body["now"]
                     .as_u64()
@@ -401,6 +536,8 @@ impl EngramAccountDo {
                 Response::from_json(&serde_json::json!({ "report": report }))
             }
             Some("refuse_meter") => {
+                self.test_meter_delay_ms
+                    .set(body["delay_ms"].as_u64().unwrap_or(0));
                 self.test_refuse_meter
                     .set(body["on"].as_bool().unwrap_or(false));
                 Response::from_json(&serde_json::json!({ "status": "set" }))
@@ -423,7 +560,44 @@ impl EngramAccountDo {
     }
 
     async fn alarm_inner(&self) -> Result<Response> {
+        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
+            && self.state.storage().get::<bool>("test_alarm_probe").await? == Some(true)
+        {
+            let attempts = self
+                .state
+                .storage()
+                .get::<u64>("test_alarm_attempts")
+                .await?
+                .unwrap_or(0)
+                + 1;
+            self.state
+                .storage()
+                .put("test_alarm_attempts", attempts)
+                .await?;
+            if self
+                .state
+                .storage()
+                .get::<bool>("test_alarm_fail_once")
+                .await?
+                == Some(true)
+            {
+                self.state.storage().delete("test_alarm_fail_once").await?;
+                return Err(Error::RustError("injected early alarm failure".into()));
+            }
+            self.state.storage().delete("test_alarm_probe").await?;
+            return Response::ok("alarm retry completed");
+        }
         let now = Date::now().as_millis();
+        if let Some(followup) = self
+            .state
+            .storage()
+            .get::<purge_lifecycle::Followup>("purge_followup")
+            .await?
+        {
+            if followup.deadline <= now {
+                return self.purge_followup(followup, now).await;
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         let backend = Arc::new(self.state.storage().sql());
         #[cfg(not(target_arch = "wasm32"))]
@@ -434,6 +608,19 @@ impl EngramAccountDo {
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
+        if let Some(frozen_at) = self
+            .state
+            .storage()
+            .get::<u64>("purge_usage_frozen_at")
+            .await?
+        {
+            self.usage_drain(&mut rows, frozen_at).await?;
+            self.state
+                .storage()
+                .set_alarm(rows_sql::usage_rows::DRAIN_RETRY_MS as i64)
+                .await?;
+            return Response::ok("terminal purge usage retry");
+        }
 
         let due = rows_sql::reclamation_tasks::due_reclamation_task(&rows, now)
             .map_err(|error| Error::RustError(error.to_string()))?;
@@ -448,7 +635,14 @@ impl EngramAccountDo {
         let message = if due == Some(rows_sql::TaskKind::Retirement) {
             self.run_reclamation_page(&mut rows, rows_sql::TaskKind::Retirement, now)
                 .await?
-        } else if let Some(message) = self.publish_page(&mut rows, now)? {
+        } else if let Some(message) = self
+            .in_row_transaction(&rows, move |page| {
+                Self::publish_page(page, now)
+                    .map_err(|error| rows_sql::RowsError::Storage(error.to_string()))
+            })
+            .await
+            .map_err(|error| Error::RustError(error.to_string()))?
+        {
             message.to_owned()
         } else if pin_sweep_due {
             // Ahead of the claim walk, so a claim that runs next already sees
@@ -640,7 +834,6 @@ impl EngramAccountDo {
     /// of the §7.4 order: staged-publication rollback, HeadCas expiry,
     /// publication materialization, then the reservation sweep.
     fn publish_page<B: rows_sql::SqlBackend>(
-        &self,
         rows: &mut rows_sql::SqlRows<B>,
         now: u64,
     ) -> Result<Option<&'static str>> {
@@ -1051,10 +1244,6 @@ impl PurgeBackend for EngramAccountDo {
             .bucket("ENGRAM_OBJECTS")?
             .delete_multiple(keys)
             .await
-    }
-
-    async fn delete_all_state(&self) -> Result<()> {
-        self.state.storage().delete_all().await
     }
 }
 

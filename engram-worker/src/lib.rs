@@ -800,7 +800,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
 }
 
-async fn fetch_inner(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // Every isolate proves the shared edge/DO receipt authority before serving
     // even health traffic, so a missing deployment secret never degrades into a
     // partially available upload plane.
@@ -844,9 +844,11 @@ async fn fetch_inner(req: Request, env: Env, _ctx: Context) -> Result<Response> 
             }
         },
         EdgeRoute::PutObject(object_id) => objects::put_object(req, &env, object_id).await,
-        EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, object_id).await,
+        EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, &ctx, object_id).await,
         EdgeRoute::PutWrapper(locator) => wrapper_routes::put_wrapper(req, &env, locator).await,
-        EdgeRoute::GetWrapper(locator) => wrapper_routes::get_wrapper(req, &env, locator).await,
+        EdgeRoute::GetWrapper(locator) => {
+            wrapper_routes::get_wrapper(req, &env, &ctx, locator).await
+        }
         EdgeRoute::AccountDo {
             account_id,
             route,
@@ -949,12 +951,20 @@ pub(crate) fn account_route_credential_denial(
     }
 }
 
-/// Post usage the edge incurred without the account Durable Object (an
-/// object or wrapper GET, a wrapper PUT) to that object's buffer.
-///
-/// Callers must treat an error as fail-open: log it and serve the user's
-/// response anyway. A lost post undercounts one request; failing the request
-/// over it would make metering an availability dependency of every read.
+/// Keep metering alive after a streamed GET is returned, without making the
+/// account object's availability or latency part of the read's critical path.
+pub(crate) fn defer_edge_meter(ctx: &Context, env: &Env, account: &str, meter: MeterDelta) {
+    let env = env.clone();
+    let account = account.to_owned();
+    ctx.wait_until(async move {
+        if let Err(error) = record_edge_meter(&env, &account, meter).await {
+            console_error!("GET measurement skipped for account {account}: {error}");
+        }
+    });
+}
+
+/// Post edge-only usage to the account buffer. Callers log errors but serve
+/// the user's response regardless: metering must not gate read availability.
 pub(crate) async fn record_edge_meter(
     env: &Env,
     account_id: &str,
@@ -970,6 +980,40 @@ pub(crate) async fn record_edge_meter(
     if response.status_code() != 200 {
         return Err(Error::RustError(format!(
             "edge meter request returned {}",
+            response.status_code()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn record_session_meter(
+    env: &Env,
+    account: &str,
+    meter: MeterDelta,
+) -> Result<()> {
+    let body = serde_json::to_vec(&meter)?;
+    let headers = Headers::new();
+    headers.set(
+        SESSION_SETTLE_MAC_HEADER,
+        &session_settle_mac(&receipt_key(env)?, account, &body),
+    )?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(body.into()));
+    let request = Request::new_with_init(
+        &format!("https://do/account/{account}/session-meter"),
+        &init,
+    )?;
+    let response = env
+        .durable_object("ENGRAM_ACCOUNT")?
+        .id_from_name(account)?
+        .get_stub()?
+        .fetch_with_request(request)
+        .await?;
+    if response.status_code() != 200 {
+        return Err(Error::RustError(format!(
+            "session meter request returned {}",
             response.status_code()
         )));
     }

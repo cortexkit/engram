@@ -5809,6 +5809,7 @@ impl EngramState {
         // management request, and the returned resume hint stays accurate
         // because the sweep is idempotent and R2 listing is ground truth.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut incomplete_slices = 0;
         loop {
             let result = match target.purge_execute(ks.account_id) {
                 Ok(result) => result,
@@ -5860,7 +5861,8 @@ impl EngramState {
                     json!({ "purged": false, "complete": false, "status": "in_progress", "resume": "re-run engram.purge with the same confirmation phrase to resume polling", "job": status }),
                 );
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(purge_slice_backoff(incomplete_slices));
+            incomplete_slices = incomplete_slices.saturating_add(1);
         }
     }
 
@@ -8085,6 +8087,12 @@ fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
 /// Err rather than "absent", and a response with NO roster field returns Err
 /// rather than reading a missing field as an empty roster. The caller deletes
 /// the only copy of a device key on the strength of this answer.
+// Incomplete slices can mean the account is waiting on remote work, not
+// merely that another object page is ready. Bound the poll rate in that case.
+fn purge_slice_backoff(incomplete_slices: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((250u64 << incomplete_slices.min(5)).min(5000))
+}
+
 fn purge_account_absent(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
@@ -24069,6 +24077,19 @@ mod tests {
         assert!(retained.genesis_recovery_confirmed);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn purge_incomplete_slices_back_off_to_a_bounded_delay() {
+        let delays: Vec<_> = (0..8).map(purge_slice_backoff).collect();
+        assert_eq!(
+            delays.iter().map(|d| d.as_millis()).collect::<Vec<_>>(),
+            vec![250, 500, 1000, 2000, 4000, 5000, 5000, 5000]
+        );
+        assert_eq!(
+            purge_slice_backoff(u32::MAX),
+            std::time::Duration::from_secs(5)
+        );
     }
 
     #[test]

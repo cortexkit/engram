@@ -27,15 +27,37 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     });
     Some(
         match execute_purge_slice(account_do, &prefix, cursor.as_deref()).await {
-            Ok(progress) => {
-                // A completed purge has already deleted this object's storage,
-                // usage buffer included, so its final slice goes unrecorded.
-                rows.counting()
-                    .counters()
-                    .add_usage(rows_sql::metering::MeterDelta {
-                        r2_class_a_ops: progress.r2_lists,
-                        ..Default::default()
-                    });
+            Ok(mut progress) => {
+                if progress.complete {
+                    match account_do
+                        .finish_purge(rows, account, progress.r2_lists)
+                        .await
+                    {
+                        Ok(acknowledged) => progress.complete = acknowledged,
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else {
+                    rows.counting()
+                        .counters()
+                        .add_usage(rows_sql::metering::MeterDelta {
+                            r2_class_a_ops: progress.r2_lists,
+                            ..Default::default()
+                        });
+                    if let Err(error) = rows_sql::usage_rows::flush_request(
+                        rows,
+                        rows_sql::metering::MeterDelta {
+                            do_requests: 1,
+                            worker_requests: 1,
+                            ..Default::default()
+                        },
+                        rows.request_time(),
+                    ) {
+                        return Some(Err(worker::Error::RustError(error.to_string())));
+                    }
+                    if let Err(error) = account_do.rearm_publish_alarm(rows).await {
+                        return Some(Err(error));
+                    }
+                }
                 Response::from_json(&serde_json::json!({
                     "objects_deleted": progress.objects_deleted,
                     "complete": progress.complete,
