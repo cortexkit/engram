@@ -357,7 +357,12 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     Ok(response)
 }
 
-pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Response> {
+pub async fn get_object(
+    req: Request,
+    env: &Env,
+    ctx: &Context,
+    object_id: &str,
+) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(claims) => claims,
         Err(response) => return response,
@@ -369,53 +374,45 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
     let Some(object_path) = canonical_object_path(&account_hex, object_id) else {
         return Response::error("object id must be 32 lowercase hex chars", 400);
     };
-    let key = object_path.r2_key;
-    match bucket(env)?.get(&key).execute().await? {
+    let object = bucket(env)?.get(&object_path.r2_key).execute().await?;
+    let mut egress_bytes = 0;
+    let response = match object {
         Some(object) => {
+            let size = object.size();
             let body = object
                 .body()
-                .ok_or_else(|| Error::RustError("R2 object has no body".into()))?
-                .bytes()
-                .await?;
-            let retired = retired_object_tombstone_token(&body).is_some();
-            if let Err(error) = crate::record_edge_meter(
-                env,
-                &account_hex,
-                crate::metering::MeterDelta {
-                    r2_class_b_ops: 1,
-                    worker_requests: 1,
-                    egress_bytes: if retired { 0 } else { body.len() as u64 },
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                console_error!("object GET measurement skipped: {error}");
-            }
-            if retired {
-                Response::error("not found", 404)
+                .ok_or_else(|| Error::RustError("R2 object has no body".into()))?;
+            // Only the fixed-size retirement fence needs inspection. Ordinary
+            // encrypted objects are handed directly to the runtime's stream.
+            let tombstone_size =
+                engram_core::cloud::gateway::retired_object_tombstone([0; 16]).len() as u64;
+            if size == tombstone_size {
+                let bytes = body.bytes().await?;
+                if retired_object_tombstone_token(&bytes).is_some() {
+                    Response::error("not found", 404)?
+                } else {
+                    egress_bytes = size;
+                    Response::from_bytes(bytes)?
+                }
             } else {
-                Response::from_bytes(body)
+                egress_bytes = size;
+                Response::from_body(body.response_body()?)?
             }
         }
-        None => {
-            // A miss is still a billed R2 GET.
-            if let Err(error) = crate::record_edge_meter(
-                env,
-                &account_hex,
-                crate::metering::MeterDelta {
-                    r2_class_b_ops: 1,
-                    worker_requests: 1,
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                console_error!("object GET measurement skipped: {error}");
-            }
-            Response::error("not found", 404)
-        }
-    }
+        None => Response::error("not found", 404)?,
+    };
+    crate::defer_edge_meter(
+        ctx,
+        env,
+        &account_hex,
+        crate::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            worker_requests: 1,
+            egress_bytes,
+            ..Default::default()
+        },
+    );
+    Ok(response)
 }
 
 /// Decode a base64url JSON publish header. `Ok(None)` for a value that is not

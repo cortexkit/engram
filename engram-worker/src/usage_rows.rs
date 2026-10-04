@@ -793,6 +793,16 @@ fn fold_into_buffer<B: SqlBackend>(
 /// Turn every completed hour into pending facts: fold storage up to `now`
 /// and seal the open counter rows of hours before `now`'s hour.
 pub fn seal_and_fold<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealReport> {
+    seal_counters(rows, now, false)
+}
+
+/// Seal a terminal snapshot, including the partial current hour. The caller
+/// fences further account work before taking it; retries only send its facts.
+pub fn seal_for_purge<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealReport> {
+    seal_counters(rows, now, true)
+}
+
+fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool) -> R<SealReport> {
     let mut meta = rows.usage_meta_at(now)?;
     let used_bytes = rows
         .usage_scalar(
@@ -805,10 +815,30 @@ pub fn seal_and_fold<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealRe
         ..SealReport::default()
     };
     let current_hour = metering::hour_start(now as i64);
+    if terminal && meta.fold.pending_byte_ms > 0 {
+        let quantity = metering::quantity_from_byte_ms(meta.fold.pending_byte_ms);
+        report.facts_added += usize::from(rows.insert_emission(
+            &mut meta,
+            UsageResource::R2StorageByteHours,
+            current_hour,
+            quantity,
+            Some("partial hour at account purge".into()),
+            now,
+        )?);
+        meta.fold.pending_byte_ms = 0;
+    }
+    if terminal {
+        meta.fold.gauge_at_fold = 0;
+    }
+    let cutoff = if terminal {
+        current_hour + HOUR_MS
+    } else {
+        current_hour
+    };
     let open = rows.usage_query::<OpenRow>(
         "SELECT hour,r2_class_a_ops,r2_class_b_ops,do_sql_rows_written,do_sql_rows_read,do_requests,worker_requests,egress_bytes FROM v2_usage_open WHERE hour<? ORDER BY hour LIMIT ?",
         &[
-            SqlParam::Integer(current_hour),
+            SqlParam::Integer(cutoff),
             int(SEAL_PAGE_HOURS as u64),
         ],
     )?;

@@ -184,7 +184,12 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     attach_row_counters(Response::ok("stored")?, &counter_headers)
 }
 
-pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Response> {
+pub async fn get_wrapper(
+    req: Request,
+    env: &Env,
+    ctx: &Context,
+    locator: &str,
+) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -196,52 +201,33 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
     if !locator_ok(locator) {
         return Response::error("locator must be 64 lowercase hex chars", 400);
     }
-    match env
+    let object = env
         .bucket("ENGRAM_OBJECTS")?
         .get(key(&account_hex, locator))
         .execute()
-        .await?
-    {
-        Some(obj) => {
-            let body = obj
+        .await?;
+    let (response, egress_bytes) = match object {
+        Some(object) => {
+            let size = object.size();
+            let body = object
                 .body()
-                .ok_or_else(|| Error::RustError("wrapper R2 object has no body".into()))?
-                .bytes()
-                .await?;
-            if let Err(error) = crate::record_edge_meter(
-                env,
-                &account_hex,
-                crate::metering::MeterDelta {
-                    r2_class_b_ops: 1,
-                    worker_requests: 1,
-                    egress_bytes: body.len() as u64,
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                console_error!("wrapper GET measurement skipped: {error}");
-            }
-            Response::from_bytes(body)
+                .ok_or_else(|| Error::RustError("wrapper R2 object has no body".into()))?;
+            (Response::from_body(body.response_body()?)?, size)
         }
-        None => {
-            // A miss is still a billed R2 GET.
-            if let Err(error) = crate::record_edge_meter(
-                env,
-                &account_hex,
-                crate::metering::MeterDelta {
-                    r2_class_b_ops: 1,
-                    worker_requests: 1,
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                console_error!("wrapper GET measurement skipped: {error}");
-            }
-            Response::error("not found", 404)
-        }
-    }
+        None => (Response::error("not found", 404)?, 0),
+    };
+    crate::defer_edge_meter(
+        ctx,
+        env,
+        &account_hex,
+        crate::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            worker_requests: 1,
+            egress_bytes,
+            ..Default::default()
+        },
+    );
+    Ok(response)
 }
 
 #[cfg(test)]

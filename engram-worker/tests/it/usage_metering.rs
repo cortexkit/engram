@@ -1118,3 +1118,46 @@ fn the_reseat_is_refused_when_the_gauge_disagrees_with_the_fold() {
     );
     assert!(facts(&rows).is_empty());
 }
+
+#[test]
+fn worker_integrity_terminal_usage_seals_only_the_elapsed_partial_hour() {
+    let mut rows = account_rows(T0);
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        used_bytes: 3600,
+        quota_bytes: 10000,
+        ..Registers::default()
+    })])
+    .unwrap();
+    usage::flush_request(
+        &rows,
+        MeterDelta {
+            r2_class_b_ops: 7,
+            ..Default::default()
+        },
+        T0,
+    )
+    .unwrap();
+    usage::seal_for_purge(&mut rows, T0 + H / 2).unwrap();
+    let facts = fact_keys(&rows);
+    assert!(facts
+        .iter()
+        .any(|(key, quantity, _)| key == &format!("r2_class_b_ops@{T0}") && quantity == "7"));
+    assert!(
+        facts.iter().any(
+            |(key, quantity, _)| key == &format!("r2_storage_byte_hours@{T0}")
+                && quantity == "1800"
+        ),
+        "partial storage is the elapsed integral, not a whole-hour charge: {facts:?}"
+    );
+    assert_eq!(
+        rows.usage_meta().unwrap().watermark,
+        T0 as i64,
+        "purge cannot claim the current hour is already complete"
+    );
+    usage::seal_for_purge(&mut rows, T0 + H / 2).unwrap();
+    assert_eq!(
+        fact_keys(&rows),
+        facts,
+        "a terminal snapshot is retry-idempotent"
+    );
+}

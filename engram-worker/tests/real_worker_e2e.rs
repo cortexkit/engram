@@ -24,6 +24,36 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts",
+        worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts,
+        &["purge"],
+    ),
+    (
+        "worker_integrity_session_and_reconstruction_usage_is_billed",
+        worker_integrity_session_and_reconstruction_usage_is_billed,
+        &["session", "reclamation"],
+    ),
+    (
+        "worker_integrity_alarm_retries_an_early_failure",
+        worker_integrity_alarm_retries_an_early_failure,
+        &["state"],
+    ),
+    (
+        "worker_integrity_publication_page_rolls_back_mid_page_failure",
+        worker_integrity_publication_page_rolls_back_mid_page_failure,
+        &["publish", "state"],
+    ),
+    (
+        "worker_integrity_late_upload_sweep_preserves_new_account_objects",
+        worker_integrity_late_upload_sweep_preserves_new_account_objects,
+        &["purge", "publish", "object"],
+    ),
+    (
+        "worker_integrity_get_does_not_wait_for_a_failing_meter",
+        worker_integrity_get_does_not_wait_for_a_failing_meter,
+        &["object", "wrapper"],
+    ),
+    (
         "test_clock_reaches_the_do_and_is_refused_without_its_binding",
         test_clock_reaches_the_do_and_is_refused_without_its_binding,
         &["session"],
@@ -4711,7 +4741,11 @@ fn test_usage(account: &V2Account, body: serde_json::Value) -> Result<serde_json
         account
             .client
             .post_v2(account.id, "test-usage", &body, V2Credential::AccountJwt)?;
-    assert_status(response.status, 200, &format!("test-usage {body}"))?;
+    assert_status(
+        response.status,
+        200,
+        &format!("test-usage {body}: {}", response.text()),
+    )?;
     response.json()
 }
 
@@ -5857,4 +5891,405 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
         return Err(format!("wrong clock refusal: {body}"));
     }
     Ok(())
+}
+
+fn worker_integrity_alarm_retries_an_early_failure(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xc1, 1_000_000)?;
+    test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let response = account.client.post_v2(
+        account.id,
+        "test-usage?quiet=1",
+        &serde_json::json!({"op":"alarm_attempts"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(response.status, 200, "alarm probe")?;
+    assert_equal(
+        response.json()?["attempts"].as_u64(),
+        Some(2),
+        "failed alarm runs again without a client rearming it",
+    )
+}
+
+fn worker_integrity_publication_page_rolls_back_mid_page_failure(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xc2, 1_000_000)?;
+    let response = account.publish(&PublishRequest::Reserve {
+        pub_id: [0xc2; 16],
+        bytes: 1234,
+        expires_at: now_ms() + 1500,
+    })?;
+    assert_status(response.status, 200, "reserve atomicity fixture")?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"publication_failure","on":true}),
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    assert_equal(
+        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
+        Some(1234),
+        "failed expiry page rolls back its earlier quota refund",
+    )?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"publication_failure","on":false}),
+    )?;
+    wait_for(&account, "one eventual refund", |account| {
+        Ok(account.client.state(account.id)?.json()?["used_bytes"].as_u64() == Some(0))
+    })?;
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert_equal(
+        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
+        Some(0),
+        "expiry retry refunds exactly once",
+    )
+}
+
+fn worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    for refused in [false, true] {
+        let mut account =
+            V2Account::create(&harness, if refused { 0xc4 } else { 0xc3 }, 1_000_000)?;
+        stub(&account, "reset", serde_json::json!({}))?;
+        if refused {
+            stub(
+                &account,
+                "rules",
+                serde_json::json!({"worker_requests":"rejected"}),
+            )?;
+        }
+        let current_hour = hour_of(now_ms());
+        assert_status(
+            account.client.state(account.id)?.status,
+            200,
+            "request just before purge",
+        )?;
+        assert_status(
+            account
+                .lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?
+                .status,
+            200,
+            "purge request",
+        )?;
+        let response = account
+            .client
+            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+        assert_status(response.status, 200, "purge final slice")?;
+        assert_equal(
+            response.json()?["complete"].as_bool(),
+            Some(!refused),
+            "purge completion requires every fact's acknowledgement",
+        )?;
+        let events = received_events(&account)?;
+        let state = harness.account_rows(account.id, "SELECT COUNT(*) FROM v2_control_chain")?;
+        let count = state[0][0]
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|e| e.to_string())?;
+        assert_equal(count > 0, refused, "account state survives refused ingest")?;
+        let partial = events_for(&events, "worker_requests")
+            .filter(|event| event["periodStart"].as_str() == Some(iso_hour(current_hour).as_str()))
+            .collect::<Vec<_>>();
+        if partial.is_empty() || total(&events, "worker_requests")? == 0 {
+            return Err(format!(
+                "purge did not deliver its partial-hour usage: {events:?}"
+            ));
+        }
+        if refused {
+            let retry = account
+                .client
+                .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+            assert_status(retry.status, 200, "refused purge retry")?;
+            assert_equal(
+                retry.json()?["complete"].as_bool(),
+                Some(false),
+                "flagged facts are never deleted by a retry",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn worker_integrity_late_upload_sweep_preserves_new_account_objects(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    for reenroll in [false, true] {
+        let marker = if reenroll { 0xc6 } else { 0xc5 };
+        let mut old = V2Account::create(&harness, marker, 1_000_000)?;
+        stub(&old, "reset", serde_json::json!({}))?;
+        let object_id = [marker; 16];
+        let wire = object_wire(old.id, object_id, marker, ObjectType::Chunk);
+        let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+        let expiry = now_ms() + 600_000;
+        let _receipt = old.reserve_and_claim([marker.wrapping_add(1); 16], expiry, claims)?;
+        let session = [marker; 16];
+        let lease = old.client.post_v2(old.id, "session", &serde_json::json!({"operation":"lease_acquire", "session_ref":session, "acquire_id":([marker;16]), "holder":old.pseudonym, "expires_at":now_ms()+60_000, "force":false}), V2Credential::WorkerToken)?;
+        assert_status(lease.status, 200, "session residue fixture")?;
+        let alarm = test_usage(
+            &old,
+            serde_json::json!({"op":"session_alarm", "session":real_worker::hex(&session), "arm":true}),
+        )?;
+        assert_equal(
+            alarm["alarm"].is_null(),
+            false,
+            "session alarm fixture is scheduled",
+        )?;
+        let before = harness.session_row_residue(old.id, session)?;
+        if !before.iter().any(|(_, count)| *count > 0) {
+            return Err("session residue fixture was empty".into());
+        }
+        assert_status(
+            old.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?
+                .status,
+            200,
+            "late-upload purge request",
+        )?;
+        let purged = old
+            .client
+            .delete_v2(old.id, "purge", V2Credential::WorkerToken)?;
+        assert_status(
+            purged.status,
+            200,
+            &format!(
+                "purge does not wait for outstanding receipt expiry: {}",
+                purged.text()
+            ),
+        )?;
+        assert_equal(
+            purged.json()?["complete"].as_bool(),
+            Some(true),
+            "user purge completes before receipt expires",
+        )?;
+        let after = harness.session_row_residue(old.id, session)?;
+        if after.iter().any(|(_, count)| *count != 0) {
+            return Err(format!("purge left session residue: {after:?}"));
+        }
+        let alarm = old.client.post_v2(
+            old.id,
+            "test-usage?quiet=1",
+            &serde_json::json!({"op":"session_alarm", "session":real_worker::hex(&session)}),
+            V2Credential::AccountJwt,
+        )?;
+        assert_status(alarm.status, 200, "session alarm after purge")?;
+        assert_equal(
+            alarm.json()?["alarm"].is_null(),
+            true,
+            "purge clears session alarms",
+        )?;
+        let new_id = [marker.wrapping_add(2); 16];
+        if reenroll {
+            let mut new = V2Account::create(&harness, marker, 1_000_000)?;
+            let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
+            let new_claims = vec![claim_for(new_id, ObjectType::Chunk, &new_wire)];
+            let receipt = new.reserve_and_claim(
+                [marker.wrapping_add(3); 16],
+                expiry + 600_000,
+                new_claims.clone(),
+            )?;
+            assert_status(
+                new.client
+                    .put_object(
+                        &real_worker::hex(&new_id),
+                        &new_wire,
+                        Some((&receipt, &new_claims)),
+                    )?
+                    .status,
+                200,
+                "new account's claimed upload",
+            )?;
+        }
+        // Model a receipted PUT whose R2 write completes after the last purge
+        // listing. The upload was admitted earlier; only its landing is delayed.
+        let late_key = format!(
+            "{}/{}",
+            real_worker::hex(&old.id),
+            real_worker::hex(&object_id)
+        );
+        harness.put_r2_fixture(&late_key, &wire)?;
+        let before = old.client.post_v2_with_header(
+            old.id,
+            "test-usage?quiet=1",
+            &serde_json::json!({"op":"followup"}),
+            V2Credential::AccountJwt,
+            "x-engram-test-now-ms",
+            &(expiry + 179_999).to_string(),
+        )?;
+        assert_status(before.status, 200, "follow-up before final deadline")?;
+        assert_equal(
+            before.json()?["ran"].as_bool(),
+            Some(false),
+            "sweep waits through edge upload bound",
+        )?;
+        let after = old.client.post_v2_with_header(
+            old.id,
+            "test-usage?quiet=1",
+            &serde_json::json!({"op":"followup"}),
+            V2Credential::AccountJwt,
+            "x-engram-test-now-ms",
+            &(expiry + 180_001).to_string(),
+        )?;
+        assert_status(after.status, 200, "follow-up after final deadline")?;
+        assert_equal(
+            after.json()?["ran"].as_bool(),
+            Some(true),
+            "stored follow-up survives purge",
+        )?;
+        if old.r2_object(&object_id)?.is_some() {
+            return Err("late pre-purge upload survived the final sweep".into());
+        }
+        if reenroll && old.r2_object(&new_id)?.is_none() {
+            return Err("follow-up deleted the new account's owned upload".into());
+        }
+    }
+    Ok(())
+}
+
+fn worker_integrity_get_does_not_wait_for_a_failing_meter(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xc7, 1_000_000)?;
+    let id = [0xc7; 16];
+    let bytes = vec![0x57; 1024 * 1024];
+    let key = format!(
+        "{}/{}",
+        real_worker::hex(&account.id),
+        real_worker::hex(&id)
+    );
+    harness.put_r2_fixture(&key, &bytes)?;
+    let locator = [0xc8; 32];
+    harness.put_r2_fixture(
+        &format!(
+            "{}/wrapper/{}",
+            real_worker::hex(&account.id),
+            real_worker::hex(&locator)
+        ),
+        &bytes,
+    )?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"refuse_meter","on":true,"delay_ms":5000}),
+    )?;
+    let mut delays = Vec::new();
+    for wrapper in [false, true] {
+        let started = std::time::Instant::now();
+        let response = if wrapper {
+            account
+                .client
+                .get_wrapper(&locator, V2Credential::AccountJwt)?
+        } else {
+            account.client.get_object(&real_worker::hex(&id))?
+        };
+        assert_status(response.status, 200, "GET with delayed failing meter")?;
+        assert_equal(response.body, bytes.clone(), "streamed body is unchanged")?;
+        if started.elapsed() >= std::time::Duration::from_millis(3000) {
+            delays.push(format!("GET waited for its meter (wrapper={wrapper})"));
+        }
+    }
+    if delays.is_empty() {
+        Ok(())
+    } else {
+        Err(delays.join("; "))
+    }
+}
+
+fn worker_integrity_session_and_reconstruction_usage_is_billed(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xc9, 1_000_000)?;
+    let session = [0xc9; 16];
+    let object_id = [0xca; 16];
+    let wire = object_wire(account.id, object_id, 0xc9, ObjectType::Slab);
+    let claim = claim_for(object_id, ObjectType::Slab, &wire);
+    let response = account.client.post_v2(account.id, "session", &serde_json::json!({
+        "operation":"session_claim_batch", "claim": {
+            "object_id":object_id, "object_type":claim.object_type, "state":"Claimed", "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":1, "refcount":0, "unreferenced_since":null,
+            "claim_expiry":now_ms()+600_000, "session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
+        }
+    }), V2Credential::WorkerToken)?;
+    assert_status(response.status, 200, "billing session claim")?;
+    let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
+        .map_err(|e| e.to_string())?;
+    assert_status(
+        account
+            .client
+            .put_object_with_domain(
+                &real_worker::hex(&object_id),
+                &wire,
+                Some((&receipt, &[claim])),
+                Some("session"),
+            )?
+            .status,
+        200,
+        "billing session PUT",
+    )?;
+    let before = integrity_usage_totals(&mut harness, account.id)?;
+    let response = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_roots_attest", "session_ref":session, "device":account.pseudonym, "roots":[object_id]}), V2Credential::WorkerToken)?;
+    assert_status(
+        response.status,
+        200,
+        "billing roots HEAD and session-object work",
+    )?;
+    let after = integrity_usage_totals(&mut harness, account.id)?;
+    assert_equal(
+        after[0] - before[0],
+        1,
+        "session attestation bills every HEAD",
+    )?;
+    assert_equal(
+        after[1] - before[1],
+        3,
+        "account, session and session meter are each DO requests",
+    )?;
+    if after[2] <= before[2] || after[3] <= before[3] {
+        return Err(format!(
+            "session SQL was not metered: before={before:?} after={after:?}"
+        ));
+    }
+    let missing = [0xcb; 16];
+    let intent = serde_json::json!({"object_id":missing,"wire_b3":([0;32]),"episode_seq":77});
+    harness.put_r2_fixture(
+        &format!("{}/retired/1/77", real_worker::hex(&account.id)),
+        &serde_json::to_vec(&intent).unwrap(),
+    )?;
+    let before = integrity_usage_totals(&mut harness, account.id)?;
+    let response = account.client.post_v2(account.id, "reclamation", &serde_json::json!({"operation":"reconstruction_begin","account_generation":1,"episode_seq":77,"payload":{"object_id":missing,"object_type":ObjectType::Chunk as u8,"wire_len":1,"wire_b3":([0;32])}}), V2Credential::WorkerToken)?;
+    assert_refusal(
+        &response,
+        409,
+        "inventory_payload_missing",
+        "reconstruction miss",
+    )?;
+    let after = integrity_usage_totals(&mut harness, account.id)?;
+    assert_equal(
+        after[0] - before[0],
+        2,
+        "reconstruction bills both the intent GET and the payload miss",
+    )
+}
+
+fn integrity_usage_totals(
+    harness: &mut WorkerHarness,
+    account: [u8; 16],
+) -> Result<[u64; 4], String> {
+    let rows = harness.account_rows(account, "SELECT COALESCE(SUM(r2_class_b_ops),0), COALESCE(SUM(do_requests),0), COALESCE(SUM(do_sql_rows_read),0), COALESCE(SUM(do_sql_rows_written),0) FROM v2_usage_open")?;
+    let mut totals = [0; 4];
+    for (index, value) in rows[0].iter().enumerate() {
+        totals[index] = value
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(totals)
 }

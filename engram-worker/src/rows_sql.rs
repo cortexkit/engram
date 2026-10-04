@@ -626,10 +626,21 @@ impl SqlBackend for worker::SqlStorage {
             Some(params.iter().map(|p| p.to_storage_value()).collect())
         };
         let cursor = self.exec(sql, args).map_err(|e| e.to_string())?;
-        let read = cursor.rows_read();
-        let rows: Vec<T> = cursor.to_array().map_err(|e| e.to_string())?;
-        Ok((rows, read))
+        consume_metered_cursor(
+            || cursor.to_array::<T>().map_err(|e| e.to_string()),
+            || cursor.rows_read(),
+        )
     }
+}
+
+/// Materialize the cursor, then return the number of rows read for billing.
+pub fn consume_metered_cursor<T>(
+    materialize: impl FnOnce() -> Result<Vec<T>, String>,
+    rows_read: impl FnOnce() -> usize,
+) -> Result<(Vec<T>, usize), String> {
+    let rows = materialize()?;
+    let read = rows_read();
+    Ok((rows, read))
 }
 
 /// In-memory host-side SQL mock backend for testing.
@@ -826,6 +837,41 @@ impl<B: SqlBackend> CountingSql<B> {
         params: &[SqlParam],
     ) -> Result<Vec<Tracked<serde_json::Value>>, String> {
         self.query_typed::<serde_json::Value>(sql, params)
+    }
+}
+
+// Session rows use the executor trait directly rather than AccountRows. Keep
+// their SQL on the same counting boundary as account-object row work.
+impl<B: SqlBackend> SqlBackend for CountingSql<B> {
+    fn begin_atomic(&self) -> Result<(), String> {
+        self.backend.begin_atomic()
+    }
+    fn commit_atomic(&self) -> Result<(), String> {
+        self.backend.commit_atomic()
+    }
+    fn rollback_atomic(&self) -> Result<(), String> {
+        self.backend.rollback_atomic()
+    }
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        self.exec_direct(sql, params)
+    }
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        let rows = self.backend.query_rows(sql, params)?;
+        self.counters
+            .rows_read
+            .fetch_add(rows.len() as u64, Ordering::SeqCst);
+        Ok(rows)
+    }
+    fn query_typed<T: for<'de> Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<(Vec<T>, usize), String> {
+        let (rows, read) = self.backend.query_typed(sql, params)?;
+        self.counters
+            .rows_read
+            .fetch_add(read as u64, Ordering::SeqCst);
+        Ok((rows, read))
     }
 }
 
@@ -2409,6 +2455,13 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
+    /// Track the latest receipt expiration in one row keyed by a fixed ID,
+    /// separately from claims whose expiry remains after they become live.
+    pub fn record_receipt_deadline(&self, expires_at: u64) -> R<()> {
+        self.counting.exec_direct("INSERT INTO v2_receipt_deadline(id,expires_at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET expires_at=MAX(expires_at,excluded.expires_at)", &[SqlParam::Integer(expires_at as i64)]).map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
     pub fn prepare_publish_schema(&self) -> R<()> {
         if self.schema_ready.load(Ordering::Acquire) {
             return Ok(());
@@ -2477,6 +2530,8 @@ impl<B: SqlBackend> SqlRows<B> {
             // Which device key the control chain binds to each roster
             // pseudonym. See `SqlRows::bound_device`.
             "CREATE TABLE IF NOT EXISTS v2_roster_keys (device BLOB PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE)",
+            "CREATE TABLE IF NOT EXISTS v2_receipt_deadline (id INTEGER PRIMARY KEY CHECK(id=1), expires_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_session_objects (session_ref BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             // The devices that must still confirm the latest reseed. The
             // `reseed_unacked` flag above is kept equal to "this table is

@@ -6,12 +6,13 @@
 //! the session's claimed tails `Live` (`CLOUD_PLANE_V2.md` §5, step 7). The
 //! alarm is this object's own scheduler, separate from the account's.
 
-use crate::account_do::rows_sql::SqlBackend;
+use crate::account_do::rows_sql::{CountingSql, InstanceGauge, RequestCounters, SqlBackend};
 use crate::session_sql_state::{
     drain_outbox, lease_status, outbox_plan, process_session_request, AlarmNext, DeliveryOutcome,
     SessionEffect, SessionIdentity, SessionRequest, SessionRows, SessionRowsError, SettleDelivery,
     SqlSessionRows,
 };
+use std::sync::Arc;
 use worker::*;
 
 #[durable_object]
@@ -25,7 +26,76 @@ impl DurableObject for EngramSessionDo {
         Self { state, env }
     }
 
-    async fn fetch(&self, mut req: Request) -> Result<Response> {
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        if req.path().ends_with("/test-alarm")
+            && self
+                .env
+                .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
+                .is_ok()
+        {
+            if req.method() == Method::Post {
+                self.state.storage().set_alarm(600_000i64).await?;
+            }
+            return Response::from_json(
+                &serde_json::json!({"alarm":self.state.storage().get_alarm().await?}),
+            );
+        }
+        if req.method() == Method::Delete && req.path().ends_with("/purge") {
+            let outcome: Result<Response> = async {
+                let path = req.path();
+                let account = path.split('/').nth(2).unwrap_or_default();
+                crate::record_session_meter(
+                    &self.env,
+                    account,
+                    crate::metering::MeterDelta {
+                        do_requests: 1,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                self.state.storage().delete_alarm().await?;
+                self.state.storage().delete_all().await?;
+                self.state.storage().delete_alarm().await?;
+                Response::ok("session purged")
+            }
+            .await;
+            return match outcome {
+                Ok(response) => Ok(response),
+                Err(error) => Response::error(format!("session /purge failed: {error}"), 500),
+            };
+        }
+        let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session".into())));
+        let account = identity_from_path(&req.path()).map(|identity| identity.account);
+        if let Some(account) = &account {
+            self.state.storage().put("meter_account", account).await?;
+        }
+        let response = self.fetch_inner(req, counters.clone()).await;
+        if let Some(account) = account {
+            self.report_usage(&account, &counters).await;
+        }
+        response
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session".into())));
+        let response = self.alarm_inner(counters.clone()).await;
+        if let Some(account) = self.state.storage().get::<String>("meter_account").await? {
+            self.report_usage(&account, &counters).await;
+        }
+        response
+    }
+}
+
+impl EngramSessionDo {
+    async fn report_usage(&self, account: &str, counters: &RequestCounters) {
+        let mut usage = counters.metered_usage();
+        usage.do_requests += 1;
+        if let Err(error) = crate::record_session_meter(&self.env, account, usage).await {
+            console_error!("session usage not recorded for {account}: {error}");
+        }
+    }
+
+    async fn fetch_inner(&self, mut req: Request, counters: RequestCounters) -> Result<Response> {
         if req.method() != Method::Post || !req.path().ends_with("/rows-op") {
             return Response::error("not found", 404);
         }
@@ -40,7 +110,7 @@ impl DurableObject for EngramSessionDo {
             _ => (None, false),
         };
         let now = Date::now().as_millis();
-        let backend = self.backend();
+        let backend = Arc::new(CountingSql::new(self.backend(), counters));
         let result = self
             .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
             .await;
@@ -60,8 +130,9 @@ impl DurableObject for EngramSessionDo {
         }
     }
 
-    async fn alarm(&self) -> Result<Response> {
-        let rows = SqlSessionRows::new(self.backend()).map_err(rows_error)?;
+    async fn alarm_inner(&self, counters: RequestCounters) -> Result<Response> {
+        let backend = Arc::new(CountingSql::new(self.backend(), counters));
+        let rows = SqlSessionRows::new(Arc::clone(&backend)).map_err(rows_error)?;
         let Some(identity) = rows.identity().map_err(rows_error)? else {
             self.state.storage().delete_alarm().await?;
             return Response::ok("no session outbox");
@@ -76,7 +147,7 @@ impl DurableObject for EngramSessionDo {
             plan,
             async |delivery: &SettleDelivery| self.deliver(&identity, &receipt_key, delivery).await,
             async |effects: Vec<SessionEffect>| {
-                self.in_transaction(self.backend(), move |rows| rows.apply(&effects))
+                self.in_transaction(Arc::clone(&backend), move |rows| rows.apply(&effects))
                     .await
             },
         )

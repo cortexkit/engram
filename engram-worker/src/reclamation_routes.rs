@@ -141,6 +141,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Err(error) => return Some(Err(error)),
             };
             let intent_key = format!("{account}/retired/{account_generation}/{episode_seq}");
+            rows.counting()
+                .counters()
+                .add_usage(rows_sql::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    ..Default::default()
+                });
             let intent_object = match bucket.get(&intent_key).execute().await {
                 Ok(Some(object)) => object,
                 Ok(None) => return Some(typed_error(409, "delete_intent_missing")),
@@ -159,6 +165,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             };
 
             let payload_key = crate::objects::object_key(&account, &payload.object_id);
+            rows.counting()
+                .counters()
+                .add_usage(rows_sql::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    ..Default::default()
+                });
             let payload_object = match bucket.get(&payload_key).execute().await {
                 Ok(Some(object)) => object,
                 Ok(None) => return Some(typed_error(409, "inventory_payload_missing")),

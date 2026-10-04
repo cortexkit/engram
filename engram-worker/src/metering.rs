@@ -319,7 +319,7 @@ pub fn byte_hours(gauge: u64, duration_ms: i64) -> String {
     quantity_from_byte_ms(gauge as u128 * duration_ms.max(0) as u128)
 }
 
-fn quantity_from_byte_ms(byte_ms: u128) -> String {
+pub(crate) fn quantity_from_byte_ms(byte_ms: u128) -> String {
     if byte_ms == 0 {
         return "0".to_string();
     }
