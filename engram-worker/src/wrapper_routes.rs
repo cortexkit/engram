@@ -247,7 +247,7 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
 #[cfg(test)]
 mod locator_tests {
     #[test]
-    fn audit_wrapper_locator_requires_canonical_lowercase_hex() {
+    fn wrapper_locator_requires_canonical_lowercase_hex() {
         assert!(super::locator_ok(&"ab".repeat(32)));
         for invalid in [
             "AB".repeat(32),

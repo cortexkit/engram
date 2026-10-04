@@ -857,7 +857,7 @@ fn quota_observation_propagates_failed_refund_read() {
 }
 
 #[test]
-fn audit_manifest_cursor_keeps_same_device_ranks() {
+fn manifest_cursor_keeps_same_device_ranks() {
     let (mut mem, mut sql) = paired_stores();
     for rank in 0..600 {
         let effects = [Effect::InsertGeneration(GenerationRow {
@@ -892,7 +892,7 @@ fn audit_manifest_cursor_keeps_same_device_ranks() {
 }
 
 #[test]
-fn audit_sql_expiry_signed_boundaries() {
+fn sql_expiry_signed_boundaries() {
     let (_, mut sql) = paired_stores();
     for expiry in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
         let reservation = Effect::InsertReservation(ReservationRow {
@@ -927,7 +927,7 @@ fn audit_sql_expiry_signed_boundaries() {
 }
 
 #[test]
-fn audit_rate_check_prunes_bounded_expired_rows_and_nonces() {
+fn rate_check_prunes_bounded_expired_rows_and_nonces() {
     let backend = Arc::new(C9SqlEnvironment::new());
     let mut sql = SqlRows::new(CountingSql::new(
         backend.clone(),
@@ -979,7 +979,7 @@ fn audit_rate_check_prunes_bounded_expired_rows_and_nonces() {
 }
 
 #[test]
-fn audit_schema_prepares_once_and_recreates_after_storage_reset() {
+fn schema_prepares_once_and_recreates_after_storage_reset() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let backend = Arc::new(C9SqlEnvironment::new());
     let ready = Arc::new(AtomicBool::new(false));
@@ -1020,7 +1020,7 @@ fn audit_schema_prepares_once_and_recreates_after_storage_reset() {
 }
 
 #[test]
-fn audit_objects_page_uses_batched_reads() {
+fn objects_page_uses_batched_reads() {
     use std::sync::atomic::Ordering;
     let (_, mut sql) = paired_stores();
     let ids = (0..256).map(paired_key).collect::<Vec<_>>();

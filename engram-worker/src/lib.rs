@@ -1113,7 +1113,7 @@ pub(crate) fn internal_error(route: &str, error: &dyn std::fmt::Display) -> Resu
 #[cfg(test)]
 mod internal_failure_tests {
     #[test]
-    fn audit_internal_error_body_is_opaque_and_traceable() {
+    fn internal_error_body_is_opaque_and_traceable() {
         let (log, body) =
             super::internal_failure("publish", &"SQL table v2_secrets failed", "abc123");
         assert_eq!(body["code"], "internal_error");

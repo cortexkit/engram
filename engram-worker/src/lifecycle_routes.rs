@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_genesis_generation_is_u32_bounded() {
+    fn genesis_generation_is_u32_bounded() {
         let device = SigningKey::from_bytes(&[0x11; 32]);
         let record = sign_record(
             [0; 32],
