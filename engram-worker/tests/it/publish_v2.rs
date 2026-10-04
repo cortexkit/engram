@@ -484,8 +484,20 @@ fn routed_sql_reads_decode_empty_result_sets_and_count_each_query() {
 
     let after = rows.counting().counters().snapshot();
     assert_eq!(after.rows_read, before.rows_read);
-    assert_eq!(after.rows_written, before.rows_written);
-    assert_eq!(backend.statement_log.lock().unwrap().len(), 25);
+    // The rate read now runs two bounded cleanup statements. This mock
+    // reports one affected row per write, regardless of its empty read fixture.
+    // The SQLite-backed rate cleanup test checks the actual expired row counts.
+    assert_eq!(after.rows_written, before.rows_written + 2);
+    let statements = backend.statement_log.lock().unwrap();
+    assert_eq!(statements.len(), 27);
+    assert_eq!(
+        statements
+            .iter()
+            .filter(|(sql, _)| sql.starts_with("DELETE FROM v2_rates")
+                || sql.starts_with("DELETE FROM v2_nonces"))
+            .count(),
+        2
+    );
 }
 
 #[test]

@@ -1272,10 +1272,13 @@ fn a_wrong_refund_marker_only_over_charges_and_never_advances_deletion() {
         Effect::InsertObject(row(unmarked)),
     ])
     .unwrap();
-    // Run the one-time backfill as an account that predates it would.
+    // A legacy account first runs the one-time backfill on a fresh object
+    // instance. Clear the instance-local flag recording completed schema
+    // preparation, as well as the persisted marker, to simulate that restart.
     rows.counting()
         .exec_direct("DELETE FROM v2_reclamation_meta", &[])
         .unwrap();
+    rows = rows.with_schema_state(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     rows.prepare_publish_schema().unwrap();
     assert!(rows.object_refunded(&wrongly_marked).unwrap());
     assert!(!rows.object_refunded(&unmarked).unwrap());
