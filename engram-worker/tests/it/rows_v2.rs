@@ -442,7 +442,7 @@ fn state_counts_use_the_v2_spelling_and_explicit_migration_zero() {
 }
 
 #[test]
-fn worker_integrity_lazy_cursor_billing_counts_rows_after_materialization() {
+fn lazy_cursor_billing_counts_rows_after_materialization() {
     let read = std::cell::Cell::new(0);
     let (rows, billed) = consume_metered_cursor(
         || {
@@ -460,7 +460,7 @@ fn worker_integrity_lazy_cursor_billing_counts_rows_after_materialization() {
 }
 
 #[test]
-fn worker_integrity_session_executor_counts_sql_work() {
+fn session_executor_counts_sql_work() {
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session-test".into())));
     let backend = Arc::new(MockSqlBackend::with_rows(vec![
         serde_json::to_vec(&serde_json::json!({"n":1})).unwrap(),

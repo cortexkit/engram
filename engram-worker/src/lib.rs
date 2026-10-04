@@ -658,7 +658,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
 /// at the client. The only witness is `wrangler tail`, and its endpoint is not
 /// always reachable.
 ///
-/// This cost most of a day on a stalled publish. The client classifies an object
+/// The client classifies an object
 /// PUT failure as a publish refusal (`cloud.rs`, the `/o/` PUT arm), so a bare
 /// 500 from THIS handler reads as a failure of the publish route and sends the
 /// reader to the wrong plane entirely -- the object route is edge-only and never

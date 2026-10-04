@@ -1120,7 +1120,7 @@ fn the_reseat_is_refused_when_the_gauge_disagrees_with_the_fold() {
 }
 
 #[test]
-fn worker_integrity_terminal_usage_seals_only_the_elapsed_partial_hour() {
+fn terminal_usage_seals_only_the_elapsed_partial_hour() {
     let mut rows = account_rows(T0);
     rows.apply(&[Effect::UpdateRegisters(Registers {
         used_bytes: 3600,

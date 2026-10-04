@@ -8073,6 +8073,15 @@ fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
     }
 }
 
+/// Delay before re-sending `DELETE /purge` after the cloud reports the purge
+/// incomplete for the `incomplete_slices`-th time in a row. An incomplete
+/// answer does not always mean another page of objects is ready: the account
+/// may be waiting for the billing service to acknowledge its final usage, so
+/// re-sending at once only spins. Doubles from 250 ms, capped at 5 s.
+fn purge_slice_backoff(incomplete_slices: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((250u64 << incomplete_slices.min(5)).min(5000))
+}
+
 /// Is this device's enrollment gone from the cloud?
 ///
 /// Not "does the account exist": a purged account and a never-used one are
@@ -8087,12 +8096,6 @@ fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
 /// Err rather than "absent", and a response with NO roster field returns Err
 /// rather than reading a missing field as an empty roster. The caller deletes
 /// the only copy of a device key on the strength of this answer.
-// Incomplete slices can mean the account is waiting on remote work, not
-// merely that another object page is ready. Bound the poll rate in that case.
-fn purge_slice_backoff(incomplete_slices: u32) -> std::time::Duration {
-    std::time::Duration::from_millis((250u64 << incomplete_slices.min(5)).min(5000))
-}
-
 fn purge_account_absent(
     target: &cloud::CloudTarget,
     account_id: [u8; 16],

@@ -24,33 +24,33 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
-        "worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts",
-        worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts,
+        "purge_drains_partial_hour_and_keeps_refused_facts",
+        purge_drains_partial_hour_and_keeps_refused_facts,
         &["purge"],
     ),
     (
-        "worker_integrity_session_and_reconstruction_usage_is_billed",
-        worker_integrity_session_and_reconstruction_usage_is_billed,
+        "session_and_reconstruction_usage_is_billed",
+        session_and_reconstruction_usage_is_billed,
         &["session", "reclamation"],
     ),
     (
-        "worker_integrity_alarm_retries_an_early_failure",
-        worker_integrity_alarm_retries_an_early_failure,
+        "alarm_retries_an_early_failure",
+        alarm_retries_an_early_failure,
         &["state"],
     ),
     (
-        "worker_integrity_publication_page_rolls_back_mid_page_failure",
-        worker_integrity_publication_page_rolls_back_mid_page_failure,
+        "publication_page_rolls_back_mid_page_failure",
+        publication_page_rolls_back_mid_page_failure,
         &["publish", "state"],
     ),
     (
-        "worker_integrity_late_upload_sweep_preserves_new_account_objects",
-        worker_integrity_late_upload_sweep_preserves_new_account_objects,
+        "late_upload_sweep_preserves_new_account_objects",
+        late_upload_sweep_preserves_new_account_objects,
         &["purge", "publish", "object"],
     ),
     (
-        "worker_integrity_get_does_not_wait_for_a_failing_meter",
-        worker_integrity_get_does_not_wait_for_a_failing_meter,
+        "get_does_not_wait_for_a_failing_meter",
+        get_does_not_wait_for_a_failing_meter,
         &["object", "wrapper"],
     ),
     (
@@ -5893,11 +5893,9 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
     Ok(())
 }
 
-fn worker_integrity_alarm_retries_an_early_failure(
-    harness: &ScenarioMutex<WorkerHarness>,
-) -> Result<(), String> {
+fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xc1, 1_000_000)?;
+    let account = V2Account::create(&harness, 0xa4, 1_000_000)?;
     test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
     std::thread::sleep(std::time::Duration::from_millis(3500));
     let response = account.client.post_v2(
@@ -5914,7 +5912,7 @@ fn worker_integrity_alarm_retries_an_early_failure(
     )
 }
 
-fn worker_integrity_publication_page_rolls_back_mid_page_failure(
+fn publication_page_rolls_back_mid_page_failure(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
@@ -5950,7 +5948,7 @@ fn worker_integrity_publication_page_rolls_back_mid_page_failure(
     )
 }
 
-fn worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts(
+fn purge_drains_partial_hour_and_keeps_refused_facts(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
@@ -6018,7 +6016,7 @@ fn worker_integrity_purge_drains_partial_hour_and_keeps_refused_facts(
     Ok(())
 }
 
-fn worker_integrity_late_upload_sweep_preserves_new_account_objects(
+fn late_upload_sweep_preserves_new_account_objects(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
@@ -6153,12 +6151,12 @@ fn worker_integrity_late_upload_sweep_preserves_new_account_objects(
     Ok(())
 }
 
-fn worker_integrity_get_does_not_wait_for_a_failing_meter(
+fn get_does_not_wait_for_a_failing_meter(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xc7, 1_000_000)?;
-    let id = [0xc7; 16];
+    let account = V2Account::create(&harness, 0xa8, 1_000_000)?;
+    let id = [0xa8; 16];
     let bytes = vec![0x57; 1024 * 1024];
     let key = format!(
         "{}/{}",
@@ -6202,7 +6200,7 @@ fn worker_integrity_get_does_not_wait_for_a_failing_meter(
     }
 }
 
-fn worker_integrity_session_and_reconstruction_usage_is_billed(
+fn session_and_reconstruction_usage_is_billed(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;

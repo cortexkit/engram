@@ -290,7 +290,7 @@ impl DurableObject for EngramAccountDo {
     /// the invocation as a SUCCESS because the script itself did not throw -- so
     /// the failure is invisible from both the client side and the dashboard, and
     /// the only tool that would show it is `wrangler tail`, whose endpoint is not
-    /// always reachable. That combination cost an afternoon on a stalled publish.
+    /// always reachable.
     ///
     /// Failures return the route and an opaque correlation id; the matching
     /// log line retains the internal detail without exposing it to clients.
