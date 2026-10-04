@@ -1,0 +1,68 @@
+//! Embeds the commit this binary was built from, so `ck provenance engram`
+//! and the placement gate can tell which source is running.
+//!
+//! Sets two optional compile-time variables: `ENGRAM_BUILD_REV` (the
+//! 40-character HEAD commit) and `ENGRAM_BUILD_TREE` (`clean` or `dirty`).
+//! Both stay unset when git is unavailable (a source tarball, a vendored
+//! copy), and the module then declares the commit absent with a reason rather
+//! than a placeholder that two unidentified builds would share.
+
+use std::path::Path;
+use std::process::Command;
+
+fn main() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let workspace = Path::new(&manifest_dir).join("..");
+    // HEAD and the branch ref move on a commit, checkout or fast-forward, and
+    // the index on `git add`. `--git-path` resolves them inside linked
+    // worktrees too, where `.git` is a file.
+    for path in ["HEAD", "packed-refs", "index"] {
+        if let Some(resolved) = git(&manifest_dir, &["rev-parse", "--git-path", path]) {
+            println!("cargo:rerun-if-changed={resolved}");
+        }
+    }
+    if let Some(branch_ref) = git(&manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(resolved) = git(&manifest_dir, &["rev-parse", "--git-path", &branch_ref]) {
+            println!("cargo:rerun-if-changed={resolved}");
+        }
+    }
+    // An unstaged edit moves none of those, and a cached "clean" stamp over
+    // edited sources would attest code HEAD does not describe. So the sources
+    // this binary is built from also rerun the script.
+    for path in [
+        "engram-core",
+        "engram-store",
+        "engram-module",
+        "Cargo.toml",
+        "Cargo.lock",
+    ] {
+        println!("cargo:rerun-if-changed={}", workspace.join(path).display());
+    }
+
+    let Some(revision) = git(&manifest_dir, &["rev-parse", "HEAD"]) else {
+        return;
+    };
+    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    // A dirty tree runs code HEAD does not describe, so the tree state travels
+    // with the commit and the provenance helper declines to attest it.
+    let Some(status) = git(&manifest_dir, &["status", "--porcelain"]) else {
+        return;
+    };
+    let tree = if status.is_empty() { "clean" } else { "dirty" };
+    println!("cargo:rustc-env=ENGRAM_BUILD_REV={revision}");
+    println!("cargo:rustc-env=ENGRAM_BUILD_TREE={tree}");
+}
+
+fn git(dir: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+}

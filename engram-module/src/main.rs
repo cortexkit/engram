@@ -15094,23 +15094,47 @@ fn manifest(module_id: &str) -> ModuleManifest {
     .build()
 }
 
-/// Build facts this binary can state without a build pipeline. Every value
-/// comes from the binary itself: `wire_crate_version` is the linked
-/// subc-protocol constant, filled in by the helper, and `store_schema_version`
+/// Build facts this binary can state about itself. `wire_crate_version` is the
+/// linked subc-protocol constant, filled in by the helper; `store_schema_version`
 /// is the newest migration compiled in, so a supervisor comparing it with the
-/// live store sees a stale binary directly. No build step captures the git
-/// commit or the lock digest, so the commit is declared never derived and the
-/// digest is omitted rather than read from the source tree beside the binary,
-/// which would describe that tree, not this build.
+/// live store sees a stale binary directly; and the commit is the one build.rs
+/// read at compile time, attested only when the tree was clean. The lock digest
+/// is omitted rather than read from the source tree beside the binary, which
+/// would describe that tree, not this build.
 fn manifest_provenance() -> ManifestProvenance {
-    build_provenance_from_source(
-        BuildGitShaSource::NeverDerived,
-        None,
-        Some(&engram_store::EngramStore::binary_schema_head().to_string()),
-    )
-    // Only the SHA and the lock digest are form-checked, and both are None
-    // here, so this cannot fail.
-    .expect("provenance with no SHA and no lock digest has nothing to reject")
+    let schema = engram_store::EngramStore::binary_schema_head().to_string();
+    let source = build_git_sha_source(
+        option_env!("ENGRAM_BUILD_REV"),
+        option_env!("ENGRAM_BUILD_TREE"),
+    );
+    build_provenance_from_source(source, None, Some(&schema))
+        // build.rs only stamps a 40-character hex commit, so this should not
+        // fail; if it ever does, declare the commit absent rather than refuse
+        // to start.
+        .or_else(|_| {
+            build_provenance_from_source(BuildGitShaSource::NeverDerived, None, Some(&schema))
+        })
+        .expect("provenance with no SHA and no lock digest has nothing to reject")
+}
+
+/// Map build.rs's stamps to a provenance source. No commit means the build had
+/// no git checkout; a tree state other than `clean` is treated as dirty, so an
+/// unexpected value can never attest a commit.
+fn build_git_sha_source<'a>(
+    revision: Option<&'a str>,
+    tree: Option<&str>,
+) -> BuildGitShaSource<'a> {
+    match revision {
+        None => BuildGitShaSource::NoGitDir,
+        Some(revision) => BuildGitShaSource::Git {
+            revision,
+            tree_state: if tree == Some("clean") {
+                subc_protocol::manifest::GitTreeState::Clean
+            } else {
+                subc_protocol::manifest::GitTreeState::Dirty
+            },
+        },
+    }
 }
 
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
@@ -15262,7 +15286,7 @@ mod tests {
     /// head, not from the migration list the implementation reads, so a
     /// constructor that reported some other number would be caught.
     #[test]
-    fn manifest_provenance_declares_wire_version_and_schema_head_and_no_commit() {
+    fn manifest_provenance_declares_wire_version_schema_head_and_the_built_commit() {
         let wire = serde_json::to_value(manifest("engram")).unwrap();
         let provenance = &wire["provenance"];
         assert!(
@@ -15281,20 +15305,60 @@ mod tests {
             json!(live_head.to_string()),
             "the declared schema must equal a freshly migrated store's head"
         );
-        // No build step captures the commit or the lock digest, so neither
-        // may appear, and the commit's absence is explained, not silent.
-        assert!(provenance.get("build_git_sha").is_none(), "{provenance}");
+        // The lock digest is never captured. The commit is the one build.rs
+        // stamped, and only a clean tree may attest it.
         assert!(
             provenance.get("build_lock_digest").is_none(),
             "{provenance}"
         );
-        assert_eq!(
-            provenance["build_git_sha_absence_reason"],
-            json!("never_derived"),
-            "{provenance}"
-        );
+        match (
+            option_env!("ENGRAM_BUILD_REV"),
+            option_env!("ENGRAM_BUILD_TREE"),
+        ) {
+            (Some(revision), Some("clean")) => {
+                assert_eq!(provenance["build_git_sha"], json!(revision), "{provenance}");
+                assert!(provenance.get("build_git_sha_absence_reason").is_none());
+            }
+            (Some(_), _) => assert_eq!(
+                provenance["build_git_sha_absence_reason"],
+                json!("declined_dirty"),
+                "{provenance}"
+            ),
+            (None, _) => assert_eq!(
+                provenance["build_git_sha_absence_reason"],
+                json!("no_git_dir"),
+                "{provenance}"
+            ),
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Each build.rs outcome maps to its own provenance answer, and only an
+    /// exact `clean` stamp attests the commit.
+    #[test]
+    fn build_stamps_map_to_attested_declined_or_absent_commit() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let declared = |revision, tree| {
+            serde_json::to_value(
+                build_provenance_from_source(build_git_sha_source(revision, tree), None, None)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let clean = declared(Some(sha), Some("clean"));
+        assert_eq!(clean["build_git_sha"], json!(sha), "{clean}");
+        for tree in [Some("dirty"), Some("Clean"), None] {
+            let refused = declared(Some(sha), tree);
+            assert!(refused.get("build_git_sha").is_none(), "{refused}");
+            assert_eq!(
+                refused["build_git_sha_absence_reason"],
+                json!("declined_dirty")
+            );
+        }
+        let absent = declared(None, None);
+        assert!(absent.get("build_git_sha").is_none(), "{absent}");
+        assert_eq!(absent["build_git_sha_absence_reason"], json!("no_git_dir"));
     }
 
     /// HELLO carries the nonce startup read, and the provenance names the
