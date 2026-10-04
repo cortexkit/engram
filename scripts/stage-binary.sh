@@ -76,5 +76,11 @@ mv "$staged.tmp" "$staged"
 (cd "$staging_dir" && shasum -a 256 "$(basename "$staged")" > "$(basename "$staged").sha256" \
   && shasum -a 256 -c "$(basename "$staged").sha256" >/dev/null)
 
+# The placement gate places only the build that `ck-engram.current` names, by
+# checksum, so a card staged without updating it is refused. Write it last,
+# through a rename, so it never names a binary whose sidecar has not passed.
+(cd "$staging_dir" && printf '%s  %s\n' "$(cat "$(basename "$staged").sha256" | cut -d' ' -f1)  $(basename "$staged")" \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > ck-engram.current.tmp && mv ck-engram.current.tmp ck-engram.current)
+
 echo "staged $staged ($flags)"
 dwarfdump --uuid "$staged"
