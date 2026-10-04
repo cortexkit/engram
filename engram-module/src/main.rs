@@ -14276,9 +14276,37 @@ async fn handle_control_request(
         }
     };
     let response_body = match request {
-        ModuleControlRequest::RouteBind { .. } => {
-            // Project-scoped binds arrive with capture wiring; the spike
-            // surface serves the same honest status to every bind.
+        ModuleControlRequest::RouteBind {
+            scope, principal, ..
+        } => {
+            // Accept unscoped direct binds because the operator CLI has no way to
+            // attest a human operator yet. Direct proves only possession of the
+            // connection key; another local process can hold it too.
+            let reason = if scope.is_some() {
+                Some("engram management refuses scoped binds".to_string())
+            } else if let Some(subc_protocol::Principal::Reserved { module_id }) = principal {
+                Some(format!(
+                    "engram management refuses reserved principal {module_id}"
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                eprintln!("engram: route.bind refused: {reason}");
+                let body = serde_json::to_vec(&ErrorBody::new("management_bind_forbidden", reason))
+                    .map_err(ModuleError::Json)?;
+                let refusal = Frame::build_with_version(
+                    frame.header.ver,
+                    FrameType::Error,
+                    control_flags(),
+                    0,
+                    0,
+                    frame.header.corr,
+                    body,
+                )
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+                return send(writer, refusal).await;
+            }
             ModuleControlResponse::RouteBindAck {}
         }
         ModuleControlRequest::HealthCheck {} => {
@@ -15902,6 +15930,115 @@ mod tests {
         let answer = rx.try_recv().expect("the module still answers health");
         assert_eq!(answer.header.ty, FrameType::Response);
         assert_eq!(answer.header.corr, 8);
+    }
+
+    fn management_bind_frame(principal: serde_json::Value, scope: serde_json::Value) -> Frame {
+        let request: ModuleControlRequest = serde_json::from_value(json!({
+            "op": "route.bind",
+            "route_channel": 9,
+            "epoch": 3,
+            "target": {"kind": "management_surface", "module_id": "engram"},
+            "identity": subc_protocol::BindIdentity::new("/tmp", "engram-test", "session-1"),
+            "principal": principal,
+            "scope": scope
+        }))
+        .expect("fixture is a valid protocol bind, not a decode refusal");
+        Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            control_flags(),
+            0,
+            0,
+            42,
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn management_bind_refusal(frame: Frame) -> ErrorBody {
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        assert!(handle_frame(frame, &tx, &Arc::new(EngramState::default()))
+            .await
+            .unwrap());
+        let response = rx.try_recv().expect("bind receives a refusal");
+        assert_eq!(response.header.ty, FrameType::Error);
+        assert_eq!(response.header.channel, 0);
+        assert_eq!(response.header.epoch, 0);
+        assert_eq!(response.header.corr, 42);
+        assert_eq!(response.header.ver, PROTOCOL_VERSION);
+        let error: ErrorBody = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(error.code, "management_bind_forbidden");
+        assert!(rx.try_recv().is_err(), "refusal must not also ack the bind");
+        error
+    }
+
+    #[tokio::test]
+    async fn management_scoped_bind_is_refused() {
+        let frame = management_bind_frame(
+            json!({"kind": "direct"}),
+            json!({
+                "owner": {"kind": "reserved", "module_id": "alfonso"},
+                "ref": "head-session",
+                "scope_epoch": 1,
+                "kind": "head",
+                "owner_authorized": true
+            }),
+        );
+        let error = management_bind_refusal(frame).await;
+        assert_eq!(error.message, "engram management refuses scoped binds");
+    }
+
+    #[tokio::test]
+    async fn management_reserved_bind_is_refused() {
+        for module_id in ["alfonso", "quota", "engram"] {
+            let frame = management_bind_frame(
+                json!({"kind": "reserved", "module_id": module_id}),
+                serde_json::Value::Null,
+            );
+            let error = management_bind_refusal(frame).await;
+            assert_eq!(
+                error.message,
+                format!("engram management refuses reserved principal {module_id}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn management_direct_unscoped_bind_is_acked_and_serves_status() {
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        let state = Arc::new(EngramState::default());
+        let bind = management_bind_frame(json!({"kind": "direct"}), serde_json::Value::Null);
+        assert!(handle_frame(bind, &tx, &state).await.unwrap());
+        let response = rx.try_recv().expect("bind receives an ack");
+        assert_eq!(response.header.ty, FrameType::Response);
+        assert_eq!(response.header.channel, 0);
+        assert_eq!(response.header.corr, 42);
+        assert!(matches!(
+            serde_json::from_slice::<ModuleControlResponse>(&response.body).unwrap(),
+            ModuleControlResponse::RouteBindAck {}
+        ));
+
+        let request = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            control_flags(),
+            9,
+            3,
+            43,
+            serde_json::to_vec(&json!({"method": "backup.status", "params": {}})).unwrap(),
+        )
+        .unwrap();
+        assert!(handle_frame(request, &tx, &state).await.unwrap());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("management call completes")
+            .unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        assert_eq!(response.header.channel, 9);
+        assert_eq!(response.header.epoch, 3);
+        assert_eq!(response.header.corr, 43);
+        let status: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(status["result"]["enrolled"], json!(false));
     }
 
     #[tokio::test]
