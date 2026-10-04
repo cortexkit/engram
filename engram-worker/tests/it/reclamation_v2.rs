@@ -855,3 +855,198 @@ fn quota_observation_propagates_failed_refund_read() {
         matches!(quota_observation(&sql, &IdSet::new(vec![[1;16]]).unwrap()), Err(RowsError::Storage(message)) if message == "injected refund read failure")
     );
 }
+
+#[test]
+fn audit_manifest_cursor_keeps_same_device_ranks() {
+    let (mut mem, mut sql) = paired_stores();
+    for rank in 0..600 {
+        let effects = [Effect::InsertGeneration(GenerationRow {
+            device: [1; 16],
+            rank,
+            manifest_id: [2; 16],
+            commit_hash: [3; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 0,
+            state: GenerationState::Retained,
+            retire_after: None,
+        })];
+        mem.apply(&effects).unwrap();
+        sql.apply(&effects).unwrap();
+    }
+    let mut cursor = None;
+    let mut ranks = Vec::new();
+    loop {
+        let memory_page = mem
+            .generations_by_manifest(&[2; 16], cursor.clone())
+            .unwrap();
+        let page = sql.generations_by_manifest(&[2; 16], cursor).unwrap();
+        assert_eq!(memory_page, page);
+        ranks.extend(page.rows.into_iter().map(|(_, rank)| rank));
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(ranks, (0..600).collect::<Vec<_>>());
+}
+
+#[test]
+fn audit_sql_expiry_signed_boundaries() {
+    let (_, mut sql) = paired_stores();
+    for expiry in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+        let reservation = Effect::InsertReservation(ReservationRow {
+            pub_id: [4; 16],
+            state: ReservationState::Open,
+            bytes: 0,
+            unspent_allotment: 0,
+            created_at: 0,
+            expires_at: expiry,
+        });
+        let pin = Effect::InsertPin(PinRow {
+            pin_id: [5; 16],
+            device: [1; 16],
+            rank: 0,
+            created_at: 0,
+            expires_at: expiry,
+        });
+        let mut object = page_map(6, 1);
+        object.claim_expiry = Some(expiry);
+        for effect in [reservation, pin, Effect::InsertObject(object)] {
+            let result = sql.apply(&[effect]);
+            if expiry <= i64::MAX as u64 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(RowsError::InvalidInput(_))),
+                    "{expiry}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_rate_check_prunes_bounded_expired_rows_and_nonces() {
+    let backend = Arc::new(C9SqlEnvironment::new());
+    let mut sql = SqlRows::new(CountingSql::new(
+        backend.clone(),
+        RequestCounters::new(Arc::new(InstanceGauge::new("prune".into()))),
+    ))
+    .with_request_time(1_000_000);
+    sql.prepare_publish_schema().unwrap();
+    let key = RateKey {
+        key: "sync:test".into(),
+    };
+    for n in 0..300_u16 {
+        let mut nonce = [0; 24];
+        nonce[..2].copy_from_slice(&n.to_be_bytes());
+        sql.apply(&[
+            Effect::RecordRate {
+                key: if n < 150 {
+                    RateKey {
+                        key: "sync:inactive-source".into(),
+                    }
+                } else {
+                    key.clone()
+                },
+                timestamp: 1,
+            },
+            Effect::RecordNonce { nonce, seen_at: 1 },
+        ])
+        .unwrap();
+    }
+    sql.apply(&[
+        Effect::RecordRate {
+            key: key.clone(),
+            timestamp: 999_999,
+        },
+        Effect::RecordNonce {
+            nonce: [255; 24],
+            seen_at: 999_999,
+        },
+    ])
+    .unwrap();
+    assert_eq!(sql.rate_counter(&key, 940_000).unwrap(), 1);
+    let connection = backend.connection.lock().unwrap();
+    let rates: i64 = connection
+        .query_row("SELECT count(*) FROM v2_rates", [], |r| r.get(0))
+        .unwrap();
+    let nonces: i64 = connection
+        .query_row("SELECT count(*) FROM v2_nonces", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((rates, nonces), (45, 45));
+}
+
+#[test]
+fn audit_schema_prepares_once_and_recreates_after_storage_reset() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let backend = Arc::new(C9SqlEnvironment::new());
+    let ready = Arc::new(AtomicBool::new(false));
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("schema".into())));
+    let make_rows = || {
+        SqlRows::new(CountingSql::new(backend.clone(), counters.clone()))
+            .with_schema_state(ready.clone())
+    };
+    let mut rows = make_rows();
+    rows.prepare_publish_schema().unwrap();
+    let before = counters.phases.sql_statements.load(Ordering::SeqCst);
+    rows.apply(&[Effect::RecordRate {
+        key: RateKey { key: "test".into() },
+        timestamp: 1,
+    }])
+    .unwrap();
+    make_rows().prepare_publish_schema().unwrap();
+    assert_eq!(
+        counters.phases.sql_statements.load(Ordering::SeqCst) - before,
+        1
+    );
+    backend.execute("DROP TABLE v2_rates", &[]).unwrap();
+    ready.store(false, Ordering::Release);
+    let mut reenrolled = make_rows();
+    reenrolled.prepare_publish_schema().unwrap();
+    reenrolled
+        .apply(&[Effect::RecordRate {
+            key: RateKey { key: "test".into() },
+            timestamp: 2,
+        }])
+        .unwrap();
+    assert_eq!(
+        reenrolled
+            .rate_counter(&RateKey { key: "test".into() }, 0)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn audit_objects_page_uses_batched_reads() {
+    use std::sync::atomic::Ordering;
+    let (_, mut sql) = paired_stores();
+    let ids = (0..256).map(paired_key).collect::<Vec<_>>();
+    for id in &ids {
+        let mut object = page_map(1, 1);
+        object.object_id = *id;
+        sql.apply(&[Effect::InsertObject(object)]).unwrap();
+    }
+    let expected = ids
+        .iter()
+        .map(|id| sql.object(id).unwrap())
+        .collect::<Vec<_>>();
+    let before = sql
+        .counting()
+        .counters()
+        .phases
+        .sql_statements
+        .load(Ordering::SeqCst);
+    assert_eq!(sql.objects(&IdSet::new(ids).unwrap()).unwrap(), expected);
+    assert_eq!(
+        sql.counting()
+            .counters()
+            .phases
+            .sql_statements
+            .load(Ordering::SeqCst)
+            - before,
+        3
+    );
+}

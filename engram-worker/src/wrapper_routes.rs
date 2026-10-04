@@ -17,7 +17,9 @@ fn key(account: &str, locator: &str) -> String {
 }
 
 fn locator_ok(l: &str) -> bool {
-    l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit())
+    l.len() == 64
+        && l.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Decode a 64-hex string to 32 bytes (the wrapper locator).
@@ -55,7 +57,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         None => return Response::error("malformed account identity", 401),
     };
     if !locator_ok(locator) {
-        return Response::error("locator must be 64 hex chars", 400);
+        return Response::error("locator must be 64 lowercase hex chars", 400);
     }
     // Pre-buffer guard: the wrapper caps at 1 MiB, so refuse an
     // advertised-larger body before reading it (audit #2).
@@ -192,7 +194,7 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
         None => return Response::error("malformed account identity", 401),
     };
     if !locator_ok(locator) {
-        return Response::error("locator must be 64 hex chars", 400);
+        return Response::error("locator must be 64 lowercase hex chars", 400);
     }
     match env
         .bucket("ENGRAM_OBJECTS")?
@@ -238,6 +240,23 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
                 console_error!("wrapper GET measurement skipped: {error}");
             }
             Response::error("not found", 404)
+        }
+    }
+}
+
+#[cfg(test)]
+mod locator_tests {
+    #[test]
+    fn audit_wrapper_locator_requires_canonical_lowercase_hex() {
+        assert!(super::locator_ok(&"ab".repeat(32)));
+        for invalid in [
+            "AB".repeat(32),
+            "aB".repeat(32),
+            "gh".repeat(32),
+            "ab".repeat(31),
+            "é".repeat(32),
+        ] {
+            assert!(!super::locator_ok(&invalid), "{invalid}");
         }
     }
 }

@@ -1050,14 +1050,25 @@ impl AccountRows for MemRows {
     fn generations_by_manifest(
         &self,
         manifest: &ObjectId,
-        _after: Option<Cursor>,
+        after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        let rows = self
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let rows: Vec<(Pseudonym, u64)> = self
             .manifest_generations
             .get(manifest)
-            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|key| after.is_none_or(|after| *key > after))
+                    .take(PAGE_CAP)
+                    .collect()
+            })
             .unwrap_or_default();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP).then(|| {
+            let (device, rank) = rows.last().expect("full page");
+            generation_key_cursor(device, *rank)
+        });
+        Page::new(rows, next)
     }
 
     fn object_generations(

@@ -21,7 +21,6 @@
 //!   GET  /account/:account_id/state — read view (heads, quota, GC alerts; JWT)
 //!   GET  /account/:account_id/inventory — lease-cut accounting inventory (JWT)
 //!   GET  /account/:account_id/gc-plan/:digest — immutable plan preimage (JWT)
-//!   POST /account/:account_id/gc-delete — resume fenced explicit-key deletes (JWT)
 //!   DELETE /account/:account_id/purge — §13 purge job (JWT + purge
 //!                                     flag set by the signed request)
 //!
@@ -208,7 +207,7 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
     matches!(
         route,
-        "op" | "publish"
+        "publish"
             | "lifecycle"
             | "roster"
             | "recovery"
@@ -225,11 +224,10 @@ mod guard_tests {
     use super::{
         account_do_url, account_route_content_length_limit, account_route_credential_denial,
         classify_edge_route, content_length_exceeds, is_unauthenticated_sync_route,
-        operation_credential_denial, receipt_key_from_hex, session_settle_mac,
-        session_settle_mac_valid, EdgeRoute, MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
+        receipt_key_from_hex, session_settle_mac, session_settle_mac_valid, EdgeRoute,
+        MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
-    use engram_core::signed_req::Operation;
     use worker::Method;
 
     #[test]
@@ -264,7 +262,7 @@ mod guard_tests {
         const SIGNED_OP_ENVELOPE_BYTES: u64 = 266;
         let migration_body_budget = MAX_PUT_BYTES - SIGNED_OP_ENVELOPE_BYTES;
         assert_eq!(
-            account_route_content_length_limit("op"),
+            account_route_content_length_limit("publish"),
             Some(MAX_SIGNED_OP_BYTES)
         );
         assert!(MAX_SIGNED_OP_BYTES > migration_body_budget);
@@ -312,123 +310,6 @@ mod guard_tests {
         }
     }
 
-    /// The denied set, written from the POLICY rather than from the
-    /// implementation. The previous version of this test restated the
-    /// implementation's `matches!` literal character for character, so it had
-    /// exactly one possible verdict under every content change: it pinned the
-    /// table's SHAPE and could never object to WHICH operations were in it.
-    /// That is how ops 22-27 were swept into the destruction class in one
-    /// keystroke while the suite stayed green, leaving retention unreachable
-    /// by the only daemon that runs it. Each entry below names an operation
-    /// and the reason it is denied, so changing the table forces a reviewer to
-    /// change a stated decision rather than a range.
-    const DENIED_TO_WORKER_TOKENS: &[(u8, &str)] = &[
-        (0, "GenesisCreate: account bootstrap"),
-        (12, "DoReseed: account lifecycle"),
-        (13, "AccountPurgeRequest: destruction"),
-        (16, "ReseedConfirm: §12.4 reopen authority"),
-        (17, "ReseedOverride: §12.4 reopen authority"),
-        (
-            Operation::QuotaAdjust as u8,
-            "QuotaAdjust: fleet management, human-gated",
-        ),
-        (
-            24,
-            "RetentionPolicySet: sets the bound ManifestRetire destroys to",
-        ),
-        (
-            27,
-            "MigrationExclude: recovery-authority escape hatch for unreachable devices",
-        ),
-    ];
-
-    /// Operations a worker token MUST be able to carry. Asserting these
-    /// explicitly is what makes the proof two-directional: without them a
-    /// mutation that denies everything passes, and fail-open is not the only
-    /// failure that matters here — fail-CLOSED is what broke retention.
-    const ADMITTED_TO_WORKER_TOKENS: &[(u8, &str)] = &[
-        (2, "ManifestHeadCas: every publish"),
-        (3, "ObjectReserve: every publish"),
-        (5, "GcPlanSubmit: scheduled sweep"),
-        (7, "LeaseAcquire: scheduled sweep"),
-        (14, "RestorePin: restore path"),
-        (20, "DeviceAuth: the mint itself"),
-        (22, "ManifestRetire: the scheduler calls it every tick"),
-        (23, "ManifestRescue: un-quarantine only, safe direction"),
-        (
-            25,
-            "RegisterHistorical: every publish adds protection to pre-upgrade history",
-        ),
-        (
-            26,
-            "RegistrationComplete: every publish finishes the local device's migration",
-        ),
-    ];
-
-    #[test]
-    fn worker_token_denials_catch_fail_open_policy_mutations() {
-        for (operation, reason) in DENIED_TO_WORKER_TOKENS {
-            assert_eq!(
-                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
-                Some("worker_token_forbidden"),
-                "fail-open policy mutation admitted operation {operation} ({reason})"
-            );
-        }
-    }
-
-    #[test]
-    fn worker_token_admissions_catch_fail_closed_policy_mutations() {
-        for (operation, reason) in ADMITTED_TO_WORKER_TOKENS {
-            assert_eq!(
-                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
-                None,
-                "fail-closed policy mutation denied operation {operation} ({reason})"
-            );
-        }
-    }
-
-    #[test]
-    fn every_operation_has_the_exact_worker_token_capability_split() {
-        for (operation, reason) in DENIED_TO_WORKER_TOKENS {
-            assert_eq!(
-                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
-                Some("worker_token_forbidden"),
-                "operation {operation} must be denied to worker tokens ({reason})"
-            );
-        }
-        for (operation, reason) in ADMITTED_TO_WORKER_TOKENS {
-            assert_eq!(
-                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
-                None,
-                "operation {operation} must be admitted to worker tokens ({reason})"
-            );
-        }
-        // Exhaustive over the operation space: every byte is either named
-        // above or admitted by default, and no byte may be both.
-        for operation in 0..=27u8 {
-            let named_denied = DENIED_TO_WORKER_TOKENS
-                .iter()
-                .any(|(byte, _)| *byte == operation);
-            let named_admitted = ADMITTED_TO_WORKER_TOKENS
-                .iter()
-                .any(|(byte, _)| *byte == operation);
-            assert!(
-                !(named_denied && named_admitted),
-                "operation {operation} is listed in both tables"
-            );
-            assert_eq!(
-                operation_credential_denial(CredentialProfile::WorkerToken, operation).is_some(),
-                named_denied,
-                "operation {operation} denial must match the named policy"
-            );
-            assert_eq!(
-                operation_credential_denial(CredentialProfile::AccountJwt, operation),
-                None,
-                "account-JWT policy for operation byte {operation}"
-            );
-        }
-    }
-
     #[test]
     fn purge_execution_accepts_worker_tokens_while_lifecycle_authority_stays_denied() {
         let account = "0123456789abcdef0123456789abcdef";
@@ -466,12 +347,6 @@ mod guard_tests {
     /// from the policy rather than from the `match` it checks. `None` means
     /// the credential is admitted to the route.
     const ROUTE_CREDENTIAL_POLICY: &[(CredentialProfile, &str, Option<&str>, &str)] = &[
-        (
-            CredentialProfile::WorkerToken,
-            "gc-delete",
-            Some("worker_token_forbidden"),
-            "irreversible deletion authority",
-        ),
         (
             CredentialProfile::WorkerToken,
             "lifecycle",
@@ -789,14 +664,14 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
 /// reader to the wrong plane entirely -- the object route is edge-only and never
 /// touches the Durable Object.
 ///
-/// The text is ours: route and error, never caller data.
+/// Internal details are logged with the same correlation id returned to the client.
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let method = req.method().to_string();
     let path = req.path();
     match fetch_inner(req, env, ctx).await {
         Ok(response) => Ok(response),
-        Err(error) => Response::error(format!("edge {method} {path} failed: {error}"), 500),
+        Err(error) => internal_error(&format!("edge {method} {path}"), &error),
     }
 }
 
@@ -857,87 +732,27 @@ async fn fetch_inner(req: Request, env: Env, _ctx: Context) -> Result<Response> 
     }
 }
 
-/// Return the credential-layer denial for an operation before the request is
-/// sent to the account DO. The signed operation remains the DO's authority;
-/// this only expresses the worker-token capability boundary.
+/// Route-level credential boundary for the v2 account-DO forwarding path.
+/// Purge execution requires a device token and a prior lifecycle request from
+/// an account JWT, so neither credential can request and execute it alone.
+/// Publication and roster operations require a device token; lifecycle and
+/// total-loss recovery require an account JWT.
 ///
-/// THE DISCRIMINATOR: admit an operation the unattended scheduler must call on
-/// a tick; deny an operation that sets the bounds the scheduler operates
-/// within. A daemon running the collapsed device-auth profile has no account
-/// JWT at all, so denying a scheduled operation does not gate it behind a
-/// human — it makes the feature unreachable in the only deployment it has.
-///
-/// Denied, each for its own reason rather than by adjacency:
-/// - `GenesisCreate` (0), `DoReseed` (12), `AccountPurgeRequest` (13):
-///   account-lifecycle acts, bootstrap or destruction.
-/// - `ReseedConfirm` (16), `ReseedOverride` (17): after a reseed, account
-///   writes stay frozen until every unrevoked device confirms its own head
-///   cell, or the recovery authority overrides devices that will never
-///   return. These two decide when writes reopen and on whose word.
-/// - `QuotaAdjust` (21): fleet management, deliberately human-gated.
-/// - `RetentionPolicySet` (24): sets the retention window that
-///   `ManifestRetire` destroys against. Neither op is destructive alone, but
-///   the pair is: admitting both would let one credential choose its own
-///   destruction bound and then sweep to it, so retirement's signed plan,
-///   lease, grace window and gateway revalidation would all be evaluating a
-///   bound the same credential just picked. It has no scheduler caller; its
-///   only production path is the operator wire dispatch.
-/// - `MigrationExclude` (27): an operator escape hatch signed by the recovery
-///   authority, not an ordinary roster device. Excluding an unreachable device
-///   deliberately leaves its superseded generations without new protection,
-///   and no scheduler path calls it.
-///
-/// Admitted despite arriving in the same slice as the denials above:
-/// - `ManifestRetire` (22): the scheduler calls it every tick. Its safety is
-///   the signed plan, the GC lease, the grace window, and the gateway's
-///   revalidation at execution time — never the bearer type.
-/// - `ManifestRescue` (23): can only UN-quarantine, so it cannot be composed
-///   into destruction in either direction.
-/// - `RegisterHistorical` (25), `RegistrationComplete` (26): every publish
-///   invokes retention migration from the unattended scheduler. Registration
-///   only adds immediate protection to authenticated historical closures, and
-///   completion revalidates those closures before lifting the migration freeze;
-///   neither operation can choose or widen a destruction bound.
-pub(crate) fn operation_credential_denial(
-    profile: auth::CredentialProfile,
-    operation: u8,
-) -> Option<&'static str> {
-    (profile == auth::CredentialProfile::WorkerToken
-        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21 | 24 | 27))
-    .then_some("worker_token_forbidden")
-}
-
-/// Route-level deny table for the account-DO forwarding path. Publication
-/// requires a device-scoped Worker token, while Worker tokens remain refused on
-/// gc-delete and DELETE purge because both exercise irreversible deletion
-/// authority. Purge execution still requires the lifecycle request recorded by
-/// an account JWT, but only a device token may continue that decision.
-///
-/// This follows the same discriminator as the signed-operation table: admit
-/// what an unattended daemon must call on a tick, and deny what sets the bounds
-/// it operates within. The composition check is also closed: no worker-token-
-/// admitted operation sets `purging`; `AccountPurgeRequest`, `GenesisCreate`,
-/// and `DoReseed` remain denied, while gc-delete remains denied at this table.
-/// Therefore neither credential can both request and execute purge by itself.
-/// Typed alias routes also stay admitted because a forbidden operation byte on
-/// them cannot reach the generic signed-operation dispatcher.
-///
-/// Total-loss recovery runs on a machine with no roster key, so the only
-/// credential it has is the account JWT:
+/// After losing every enrolled device, the recovering machine has no device
+/// signing key. It can authenticate only with the account JWT:
 /// - `chain` (GET) is admitted to account JWTs. It is a read of signed control
 ///   records the account owner is entitled to see, and the recovering machine
-///   needs it to build its RECOVERY_RESET (parent head, next sequence, current
-///   recovery authority).
-/// - `recovery` (POST) is admitted ONLY to account JWTs. It appends a
-///   RECOVERY_RESET, which the account object verifies is signed by the
-///   current recovery authority. A roster device has no business there; it
-///   appends through `roster`.
+///   needs the current chain head to construct a recovery reset record. It
+///   derives the key that signs that record from the user's recovery code.
+/// - `recovery` (POST) is admitted only to account JWTs. The account object
+///   separately verifies that the reset record is signed by the recovery
+///   authority. Enrolled devices append ordinary records through `roster`.
 pub(crate) fn account_route_credential_denial(
     profile: auth::CredentialProfile,
     route: &str,
 ) -> Option<&'static str> {
     match (profile, route) {
-        (auth::CredentialProfile::WorkerToken, "gc-delete" | "lifecycle" | "recovery") => {
+        (auth::CredentialProfile::WorkerToken, "lifecycle" | "recovery") => {
             Some("worker_token_forbidden")
         }
         (
@@ -1095,38 +910,6 @@ async fn forward_to_account_do(
         if let Some(response) = precheck_content_length(&req, limit) {
             return response;
         }
-    }
-    if claims.is_worker_token() && route == "op" {
-        let Some(body) = read_limited_body(&mut req, MAX_SIGNED_OP_BYTES).await? else {
-            return Response::error("body exceeds maximum request size", 413);
-        };
-        let forbidden = body
-            .get(0..4)
-            .and_then(|prefix| prefix.try_into().ok())
-            .map(u32::from_le_bytes)
-            .and_then(|length| {
-                let length = length as usize;
-                body.get(4..4 + length)
-                    .and_then(engram_core::signed_req::req_from_bytes)
-            })
-            .and_then(|request| {
-                operation_credential_denial(claims.profile, request.operation as u8)
-            });
-        if let Some(code) = forbidden {
-            return Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(403));
-        }
-        let mut init = RequestInit::new();
-        init.with_method(Method::Post);
-        init.with_body(Some(body.into()));
-        let mut forwarded = Request::new_with_init(
-            &account_do_url(account_id, route, trailing_segment, ""),
-            &init,
-        )?;
-        forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
-        forward_authz_headers(&req, &mut forwarded, env)?;
-        let ns = env.durable_object("ENGRAM_ACCOUNT")?;
-        let stub = ns.id_from_name(account_id)?.get_stub()?;
-        return stub.fetch_with_request(forwarded).await;
     }
     // Incoming requests are immutable in the Workers runtime — build a
     // fresh internal request (same method, query string for cursor'd
@@ -1295,4 +1078,49 @@ pub(crate) fn request_now(req: &Request, env: &Env) -> Result<u64> {
     )
     .map(|now| now.unwrap_or_else(|| Date::now().as_millis()))
     .map_err(|code| Error::RustError(code.into()))
+}
+
+fn internal_failure(
+    route: &str,
+    error: &dyn std::fmt::Display,
+    correlation_id: &str,
+) -> (String, serde_json::Value) {
+    let log = format!("internal failure route={route} correlation_id={correlation_id}: {error}");
+    let body = serde_json::json!({"code": "internal_error", "route": route, "correlationId": correlation_id});
+    (log, body)
+}
+
+pub(crate) fn internal_error_details(
+    route: &str,
+    error: &dyn std::fmt::Display,
+) -> Result<serde_json::Value> {
+    let mut random = [0_u8; 16];
+    getrandom::getrandom(&mut random)
+        .map_err(|_| Error::RustError("correlation_id_unavailable".into()))?;
+    let id = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let (log, body) = internal_failure(route, error, &id);
+    console_error!("{log}");
+    Ok(body)
+}
+
+pub(crate) fn internal_error(route: &str, error: &dyn std::fmt::Display) -> Result<Response> {
+    Ok(Response::from_json(&internal_error_details(route, error)?)?.with_status(500))
+}
+
+#[cfg(test)]
+mod internal_failure_tests {
+    #[test]
+    fn audit_internal_error_body_is_opaque_and_traceable() {
+        let (log, body) =
+            super::internal_failure("publish", &"SQL table v2_secrets failed", "abc123");
+        assert_eq!(body["code"], "internal_error");
+        assert_eq!(body["route"], "publish");
+        assert_eq!(body["correlationId"], "abc123");
+        assert!(!body.to_string().contains("SQL"));
+        assert!(!body.to_string().contains("v2_secrets"));
+        assert!(log.contains("abc123") && log.contains("SQL table v2_secrets failed"));
+    }
 }

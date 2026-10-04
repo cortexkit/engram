@@ -50,6 +50,7 @@ fn deleted_symbols() -> Vec<String> {
         joined(&["object_", "reserve"]),
         joined(&["manifest_head_", "cas"]),
         joined(&["journal_intent_", "append"]),
+        joined(&["operation_credential_", "denial"]),
     ]
 }
 

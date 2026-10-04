@@ -199,9 +199,10 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
 }
 
 fn row_error(error: RowsError) -> Result<Response> {
-    let status = match &error {
-        RowsError::InvalidInput(_) | RowsError::CapacityExceeded { .. } => 400,
-        _ => 500,
-    };
-    Response::error(error.to_string(), status)
+    match &error {
+        RowsError::InvalidInput(_) | RowsError::CapacityExceeded { .. } => {
+            Response::error(error.to_string(), 400)
+        }
+        _ => crate::internal_error("read", &error),
+    }
 }

@@ -34,7 +34,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
             return Some(typed_error(409, &code));
         }
-        Err(error) => return Some(Response::error(error.to_string(), 500)),
+        Err(error) => return Some(crate::internal_error("auth", &error)),
     };
     Some(
         match apply_effects(
@@ -48,7 +48,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         .await
         {
             Ok(()) => Response::from_json(&serde_json::json!({"token": token})),
-            Err(error) => Response::error(error.to_string(), 500),
+            Err(error) => crate::internal_error("auth", &error),
         },
     )
 }

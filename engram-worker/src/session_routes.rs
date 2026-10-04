@@ -208,7 +208,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     Ok(()) => {
                         let generation = match rows.registers() {
                             Ok(registers) => registers.account_generation,
-                            Err(error) => return Some(Response::error(error.to_string(), 500)),
+                            Err(error) => return Some(crate::internal_error("session", &error)),
                         };
                         let mut digest_input = Vec::with_capacity(48);
                         digest_input.extend_from_slice(b"engram/v2/session-receipt");
@@ -227,7 +227,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         if let Err(error) = rows.refuse_receipt_while_purging() {
                             return Some(match error {
                                 RowsError::Conflict(code) => typed_error(409, &code),
-                                error => Response::error(error.to_string(), 500),
+                                error => crate::internal_error("session", &error),
                             });
                         }
                         let receipt = engram_core::client_ops::ClaimReceipt::sign(
@@ -252,7 +252,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
                         typed_error(409, &code)
                     }
-                    Err(error) => Response::error(error.to_string(), 500),
+                    Err(error) => crate::internal_error("session", &error),
                 },
             );
         }
@@ -279,7 +279,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 let object = match rows.object(object_id) {
                     Ok(Some(object)) => object,
                     Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
-                    Err(error) => return Some(Response::error(error.to_string(), 500)),
+                    Err(error) => return Some(crate::internal_error("session", &error)),
                 };
                 if object
                     .session_provenance
@@ -356,7 +356,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             {
                 Ok(()) => {}
                 Err(RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
-                Err(error) => return Some(Response::error(error.to_string(), 500)),
+                Err(error) => return Some(crate::internal_error("session", &error)),
             }
             SessionRouteRequest::SessionRootsAttest {
                 session_ref,
@@ -427,7 +427,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             };
             Response::from_bytes(body).map(|response| response.with_status(status))
         }
-        Err(error) => Response::error(format!("session authority failed: {error}"), 500),
+        Err(error) => crate::internal_error("session", &error),
     })
 }
 
