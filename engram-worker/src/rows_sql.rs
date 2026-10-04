@@ -875,6 +875,9 @@ impl<B: SqlBackend> SqlBackend for CountingSql<B> {
     }
 }
 
+#[path = "purge_rows.rs"]
+pub mod purge_rows;
+
 pub const PUBLISH_BATCH_CAP: usize = 256;
 pub const PUBLISH_RESERVE_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_RESERVE_ROWS_WRITTEN_MAX: u64 = 2;
@@ -2458,7 +2461,42 @@ impl<B: SqlBackend> SqlRows<B> {
     /// Track the latest receipt expiration in one row keyed by a fixed ID,
     /// separately from claims whose expiry remains after they become live.
     pub fn record_receipt_deadline(&self, expires_at: u64) -> R<()> {
+        self.ensure_receipt_schema()?;
         self.counting.exec_direct("INSERT INTO v2_receipt_deadline(id,expires_at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET expires_at=MAX(expires_at,excluded.expires_at)", &[SqlParam::Integer(expires_at as i64)]).map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
+    fn ensure_receipt_schema(&self) -> R<()> {
+        self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_receipt_deadline (id INTEGER PRIMARY KEY CHECK(id=1), expires_at INTEGER NOT NULL)", &[]).map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
+    fn ensure_session_registry_schema(&self) -> R<()> {
+        self.counting
+            .exec_direct(
+                "CREATE TABLE IF NOT EXISTS v2_session_objects (session_ref BLOB PRIMARY KEY)",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
+    /// Receipt and session bookkeeping is created when first used, not during
+    /// genesis. Purge also needs to probe these families on accounts that never
+    /// issued a receipt or forwarded a session request.
+    pub fn prepare_purge_schema(&self) -> R<()> {
+        self.ensure_receipt_schema()?;
+        self.ensure_session_registry_schema()
+    }
+
+    pub fn record_session_object(&self, session_ref: &[u8; 16]) -> R<()> {
+        self.ensure_session_registry_schema()?;
+        self.counting
+            .exec_direct(
+                "INSERT OR IGNORE INTO v2_session_objects(session_ref) VALUES(?)",
+                &[SqlParam::Blob(session_ref.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
         Ok(())
     }
 
@@ -2530,8 +2568,6 @@ impl<B: SqlBackend> SqlRows<B> {
             // Which device key the control chain binds to each roster
             // pseudonym. See `SqlRows::bound_device`.
             "CREATE TABLE IF NOT EXISTS v2_roster_keys (device BLOB PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE)",
-            "CREATE TABLE IF NOT EXISTS v2_receipt_deadline (id INTEGER PRIMARY KEY CHECK(id=1), expires_at INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_session_objects (session_ref BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             // The devices that must still confirm the latest reseed. The
             // `reseed_unacked` flag above is kept equal to "this table is

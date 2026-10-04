@@ -1161,3 +1161,67 @@ fn terminal_usage_seals_only_the_elapsed_partial_hour() {
         "a terminal snapshot is retry-idempotent"
     );
 }
+
+#[test]
+fn purge_wipe_pages_are_bounded_and_resume_without_skipping_rows() {
+    for size in [5_000, 50_000] {
+        let rows = account_rows(T0);
+        rows.counting()
+            .exec_direct(
+                "CREATE TABLE v2_wipe_fixture (id INTEGER PRIMARY KEY, value TEXT)",
+                &[],
+            )
+            .unwrap();
+        rows.counting().exec_direct("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?) INSERT INTO v2_wipe_fixture SELECT x,'payload' FROM n", &[SqlParam::Integer(size)]).unwrap();
+        let mut progress = purge_rows::WipeProgress::default();
+        let mut pages = 0;
+        while !progress.sql_done {
+            // This host backend reports SQLite changes(), which retains the
+            // preceding DML count through DDL. Clear that count so dropping
+            // the purge trigger cannot be mistaken for fixture insertions.
+            rows.counting()
+                .exec_direct("DELETE FROM v2_wipe_fixture WHERE id<0", &[])
+                .unwrap();
+            let before = rows
+                .counting()
+                .counters()
+                .metered_usage()
+                .do_sql_rows_written;
+            purge_rows::wipe_sql_page(&rows, &mut progress).unwrap();
+            let written = rows
+                .counting()
+                .counters()
+                .metered_usage()
+                .do_sql_rows_written
+                - before;
+            assert!(
+                written <= purge_rows::WIPE_ROWS_PER_SLICE as u64,
+                "one wipe page wrote {written} rows for size {size}"
+            );
+            // A serialized checkpoint models a new object instance resuming.
+            progress = serde_json::from_str(&serde_json::to_string(&progress).unwrap()).unwrap();
+            pages += 1;
+            assert!(pages < 250);
+        }
+        assert!(pages >= (size as usize).div_ceil(purge_rows::WIPE_ROWS_PER_SLICE));
+        let residue = rows
+            .counting()
+            .query_typed::<serde_json::Value>("SELECT id FROM v2_wipe_fixture LIMIT 1", &[])
+            .unwrap();
+        assert!(residue.is_empty());
+    }
+}
+
+#[test]
+fn genesis_does_not_prepare_unused_receipt_or_session_bookkeeping() {
+    let rows = account_rows(T0);
+    let absent = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE name IN ('v2_receipt_deadline','v2_session_objects')", &[]).unwrap();
+    assert!(
+        absent.is_empty(),
+        "genesis must not prepare receipt/session storage it does not use"
+    );
+    rows.record_receipt_deadline(T0 + H).unwrap();
+    rows.record_session_object(&[0x19; 16]).unwrap();
+    let present = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE name IN ('v2_receipt_deadline','v2_session_objects')", &[]).unwrap();
+    assert_eq!(present.len(), 2);
+}

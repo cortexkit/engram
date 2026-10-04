@@ -24,6 +24,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "purge_wipe_resumes_after_restart_with_bounded_slices",
+        purge_wipe_resumes_after_restart_with_bounded_slices,
+        &["purge"],
+    ),
+    (
         "purge_drains_partial_hour_and_keeps_refused_facts",
         purge_drains_partial_hour_and_keeps_refused_facts,
         &["purge"],
@@ -3499,7 +3504,10 @@ fn grade_row_families(
         .client
         .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
     assert_status(purge.status, 200, "graded purge execution")?;
-    graded.insert("purge", require_counters(&purge, "purge")?);
+    // Grade one bounded slice, not the sum of all slices needed to erase an
+    // account. Larger accounts need more slices, not more work in each slice.
+    assert_bounded(purge.row_counters(), 2048, 512, "graded purge slice")?;
+    graded.insert("purge slice", require_counters(&purge, "purge slice")?);
     Ok(graded)
 }
 
@@ -6290,4 +6298,94 @@ fn integrity_usage_totals(
             .map_err(|e| e.to_string())?;
     }
     Ok(totals)
+}
+
+fn purge_wipe_resumes_after_restart_with_bounded_slices(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xd9, 1_000_000)?;
+    populate_v2_entries(&mut account, 700)?;
+    test_usage(&account, serde_json::json!({"op":"seed_purge_kv"}))?;
+    let object = [0xdb; 16];
+    let wire = object_wire(account.id, object, 0xdb, ObjectType::Chunk);
+    account.reserve_and_claim(
+        [0xda; 16],
+        now_ms() + 600_000,
+        vec![claim_for(object, ObjectType::Chunk, &wire)],
+    )?;
+    assert_status(
+        account
+            .lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?
+            .status,
+        200,
+        "bounded wipe purge request",
+    )?;
+    let first = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_status(first.status, 200, "first bounded wipe slice")?;
+    assert_bounded(first.row_counters(), 2048, 512, "first bounded wipe slice")?;
+    assert_equal(
+        first.json()?["complete"].as_bool(),
+        Some(false),
+        "large wipe remains incomplete after one bounded slice",
+    )?;
+    // Stopping the Worker for the residue read discards every in-memory flag.
+    // The next DELETE must resume from the durable checkpoint without schema
+    // preparation backfilling counters from a partially deleted account.
+    let residue = harness
+        .v2_row_residue(account.id)?
+        .ok_or("wipe database vanished before completion")?;
+    if !residue
+        .iter()
+        .any(|(name, count)| name == "v2_generation_entries" && *count > 0)
+    {
+        return Err("first slice did not leave the large row family for later pages".into());
+    }
+    let mut complete = false;
+    for _ in 0..16 {
+        let response = account
+            .client
+            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+        assert_status(response.status, 200, "resumed bounded wipe slice")?;
+        assert_bounded(
+            response.row_counters(),
+            2048,
+            512,
+            "resumed bounded wipe slice",
+        )?;
+        if response.json()?["complete"].as_bool() == Some(true) {
+            complete = true;
+            break;
+        }
+        assert_status(
+            account.client.state(account.id)?.status,
+            409,
+            "account remains fenced between SQL and KV wipe pages",
+        )?;
+    }
+    if !complete {
+        return Err("bounded wipe did not converge after restart".into());
+    }
+    let residue = harness
+        .v2_row_residue(account.id)?
+        .ok_or("wipe residue database absent")?;
+    if residue.iter().any(|(_, count)| *count != 0) {
+        return Err(format!("bounded wipe left rows: {residue:?}"));
+    }
+    let response = account.client.post_v2_with_header(
+        account.id,
+        "test-usage?quiet=1",
+        &serde_json::json!({"op":"followup"}),
+        V2Credential::AccountJwt,
+        "x-engram-test-now-ms",
+        &(now_ms() + 900_000).to_string(),
+    )?;
+    assert_status(response.status, 200, "follow-up after resumed wipe")?;
+    assert_equal(
+        response.json()?["ran"].as_bool(),
+        Some(true),
+        "the follow-up obligation survived every wipe checkpoint",
+    )
 }
