@@ -869,7 +869,7 @@ impl Staging<'_> {
         )?;
         let wire_b3 = *blake3::hash(&wire).as_bytes();
         let wire_len = wire.len() as u64;
-        let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
+        let mut file = crate::private_fs::create_file(self.dir.join(hex(&object_id)))?;
         file.write_all(&wire)?;
         Ok(crate::commit::ObjRef {
             object_id,
@@ -905,7 +905,7 @@ impl Staging<'_> {
         )?;
         let wire_len = wire.len() as u64;
         let wire_b3 = *blake3::hash(&wire).as_bytes();
-        let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
+        let mut file = crate::private_fs::create_file(self.dir.join(hex(&object_id)))?;
         file.write_all(&wire)?;
         Ok(crate::commit::ObjRef {
             object_id,
@@ -979,7 +979,7 @@ impl Staging<'_> {
         pass: CapturePass,
     ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
-        fs::create_dir_all(&self.dir)?;
+        crate::private_fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.chunker_bmk_epoch0);
         let mut journal = Journal {
             module_id: plan.module_id.clone(),
@@ -1715,7 +1715,7 @@ impl Staging<'_> {
         let wire_len = wire.len() as u64;
         let wire_b3 = *blake3::hash(&wire).as_bytes();
         let f = self.dir.join(hex(&object_id));
-        let mut fh = fs::File::create(&f)?;
+        let mut fh = crate::private_fs::create_file(&f)?;
         fh.write_all(&wire)?;
         Ok(ChunkRef {
             object_type: ObjectType::Chunk,
@@ -1928,10 +1928,10 @@ impl Staging<'_> {
         // Two-file commit: id file names the journal object; both fsynced.
         let jf = self.dir.join("journal.bin");
         let idf = self.dir.join("journal.id");
-        let mut fh = fs::File::create(&jf)?;
+        let mut fh = crate::private_fs::create_file(&jf)?;
         fh.write_all(&wire)?;
         fh.sync_all()?;
-        let mut fh = fs::File::create(&idf)?;
+        let mut fh = crate::private_fs::create_file(&idf)?;
         fh.write_all(&object_id)?;
         fh.sync_all()?;
         self.sync_staging_directory()?;
@@ -3974,6 +3974,45 @@ mod dedup_skip_tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name != "journal.bin" && name != "journal.id")
             .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_directories_objects_and_journal_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let bmk = [0x41; 32];
+        let (src, plan) = write_source("private");
+        let root = tempdir("private-stage");
+        let st = staging(&bmk, root.join("staging/generation"));
+        let mut mint = seq_minter();
+        let journal = st
+            .capture_filetrees_uncommitted(&plan, CaptureRoots::data(&src), &mut mint, None)
+            .unwrap();
+        st.seal_slab(b"slab", &mut mint).unwrap();
+        #[cfg(feature = "capture-db")]
+        st.seal_pagemap(b"map", &mut mint).unwrap();
+        st.write_journal(&journal, &mut mint, &[]).unwrap();
+        for path in [root.join("staging"), st.dir.clone()] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let files: Vec<_> = fs::read_dir(&st.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(files.len() >= 4);
+        for path in files {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                path.display()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(src).unwrap();
     }
 
     #[test]

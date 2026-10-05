@@ -24,6 +24,7 @@ mod config;
 mod export;
 mod fleet;
 mod keystore;
+mod private_data;
 mod restore_unit;
 mod session;
 mod signals;
@@ -10664,7 +10665,7 @@ impl EngramState {
         let mut pub_id = [0u8; 16];
         getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
         let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
-        std::fs::create_dir_all(&staging_dir).map_err(|error| {
+        engram_core::private_fs::create_dir_all(&staging_dir).map_err(|error| {
             (
                 "capture_failed".to_string(),
                 format!("creating staging directory: {error}"),
@@ -11106,13 +11107,15 @@ impl EngramState {
             .collect();
         {
             use std::io::Write as _;
-            let mut manifest_file = std::fs::File::create(staging_dir.join(&manifest_name))
-                .map_err(|error| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("creating staged manifest: {error}"),
-                    )
-                })?;
+            let mut manifest_file = engram_core::private_fs::create_file(
+                staging_dir.join(&manifest_name),
+            )
+            .map_err(|error| {
+                (
+                    "capture_failed".to_string(),
+                    format!("creating staged manifest: {error}"),
+                )
+            })?;
             manifest_file.write_all(&manifest_wire).map_err(|error| {
                 (
                     "capture_failed".to_string(),
@@ -13355,6 +13358,20 @@ where
         session_lane: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
     });
+    if let Some(keystore) = &state.keystore {
+        let tightened = private_data::tighten_directories(&keystore.data_dir())
+            .map_err(|error| ModuleError::Message(format!("restrict data directories: {error}")))?;
+        if !tightened.is_empty() {
+            eprintln!(
+                "engram: boot restricted data directories to 0700: {}",
+                tightened
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
     state.refresh_health_cache();
 
     // Recovery runs before request handling or either scheduler starts, so no
@@ -20197,6 +20214,50 @@ mod tests {
         production_startup_result(descriptor).await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_startup_tightens_existing_data_containers() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, descriptor, _) = startup_restore_fixture([0x83; 16], "committed", false, true);
+        let directories = [
+            path.join("staging/generation"),
+            path.join("restore-backups/run"),
+        ];
+        for dir in &directories {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(
+                dir.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let original = directories[1].join("original");
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drive_production_startup(&descriptor).await;
+        for dir in &directories {
+            assert_eq!(
+                std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(dir.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(original).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(private_data::tighten_directories(&path).unwrap().is_empty());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[tokio::test]
     async fn startup_removes_prepared_but_preserves_unjournaled_restore_work_trees() {
         let restore_id = [0xA0; 16];
@@ -22765,6 +22826,25 @@ mod tests {
             staging_dir.is_dir(),
             "a successfully recorded generation must disarm provisional cleanup"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [staging_dir.parent().unwrap(), staging_dir.as_path()] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            for file in std::fs::read_dir(&staging_dir).unwrap() {
+                let path = file.unwrap().path();
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{}",
+                    path.display()
+                );
+            }
+        }
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);

@@ -281,7 +281,7 @@ fn prepare_item_destination(root: &Path, item_path: &str) -> Result<PathBuf, Res
     let dest = root.join(item_path);
     refuse_symlinks_beneath(root, &dest)?;
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        crate::private_fs::create_dir_all(parent)?;
         set_private_dir(parent)?;
     }
     Ok(dest)
@@ -545,11 +545,11 @@ pub fn restore_page_db(
     let page_count = map.header.page_count as usize;
 
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        crate::private_fs::create_dir_all(parent)?;
         set_private_dir(parent)?;
     }
 
-    let mut file = fs::File::create(dest)?;
+    let mut file = crate::private_fs::create_file(dest)?;
     set_private_file(dest)?;
 
     let mut slab_cache = SlabCache::default();
@@ -911,7 +911,7 @@ pub fn materialize_selected(
             })
         }
     }
-    fs::create_dir_all(destination)?;
+    crate::private_fs::create_dir_all(destination)?;
     set_private_dir(destination)?;
 
     let wanted = selected_paths.map(|paths| {
@@ -968,7 +968,7 @@ pub fn materialize_selected(
                 // Cross-module owner sources are always ordinary files. A
                 // symlink in a source tree could change meaning between the
                 // materializer and the owner, so preserve only its target.
-                fs::write(&dest, item.symlink_target.as_bytes())?;
+                crate::private_fs::write(&dest, item.symlink_target.as_bytes())?;
                 set_private_file(&dest)?;
                 copied.push(item.path.clone());
                 continue;
@@ -982,7 +982,7 @@ pub fn materialize_selected(
             }
 
             use std::io::Write as _;
-            let mut file = fs::File::create(&dest)?;
+            let mut file = crate::private_fs::create_file(&dest)?;
             set_private_file(&dest)?;
             let mut hasher = blake3::Hasher::new();
             let mut raw_len = 0u64;
@@ -1520,7 +1520,7 @@ impl RestoreRun<'_> {
         for entry in entries {
             let tmp = self.temp_root(&entry.entry_id)?;
             refuse_symlinks_beneath(&self.work_dir, &tmp)?;
-            fs::create_dir_all(&tmp)?;
+            crate::private_fs::create_dir_all(&tmp)?;
             // This private root prevents access to decrypted content while the
             // files beneath it receive the modes they will have after install.
             set_private_dir(&tmp)?;
@@ -1536,7 +1536,7 @@ impl RestoreRun<'_> {
                         || target.split('/').any(|s| s == "..")
                         || target.is_empty();
                     if escapes {
-                        fs::write(&dest, target)?;
+                        crate::private_fs::write(&dest, target)?;
                         fs::File::open(&dest)?.sync_all()?;
                         report.push(format!(
                             "{}: symlink '{}' target escapes root; materialized as placeholder",
@@ -1552,7 +1552,7 @@ impl RestoreRun<'_> {
                         // safe degradation if ever run elsewhere).
                         #[cfg(not(unix))]
                         {
-                            fs::write(&dest, target)?;
+                            crate::private_fs::write(&dest, target)?;
                             report.push(format!(
                                 "{}: symlink '{}' materialized as placeholder (no symlink support on this platform)",
                                 entry.entry_id, item.path
@@ -1585,7 +1585,7 @@ impl RestoreRun<'_> {
                 // tree, so a final digest mismatch aborts before any
                 // install touches live data.
                 use std::io::Write as _;
-                let mut fh = fs::File::create(&dest)?;
+                let mut fh = crate::private_fs::create_file(&dest)?;
                 set_private_file(&dest)?;
                 let mut hasher = blake3::Hasher::new();
                 let mut raw_len = 0u64;
@@ -1700,7 +1700,7 @@ impl RestoreRun<'_> {
         let swap = (|| -> Result<bool, RestoreError> {
             // INSTALL: park the prior state, swap the temp tree in.
             if let Some(parent) = undo.parent() {
-                fs::create_dir_all(parent)?;
+                crate::private_fs::create_dir_all(parent)?;
             }
             let original_was_absent = match fs::metadata(&live) {
                 Ok(metadata) if metadata.is_dir() => {
@@ -1774,7 +1774,7 @@ impl RestoreRun<'_> {
                 }
             };
             if let Some(parent) = live.parent() {
-                fs::create_dir_all(parent)?;
+                crate::private_fs::create_dir_all(parent)?;
             }
             fs::rename(&tmp, &live)?;
             installed = true;
@@ -1835,13 +1835,13 @@ impl RestoreRun<'_> {
             // user data. A later attempt can safely replace one left by a crash.
             fs::remove_dir_all(&incomplete)?;
         }
-        fs::create_dir(&incomplete)?;
+        crate::private_fs::create_dir(&incomplete)?;
         after_staging_created(&incomplete)?;
         let marker = self.absence_marker(entry_id)?;
         let marker_root = marker.parent().expect("absence marker has a parent");
         refuse_symlinks_beneath(&self.work_dir, &marker)?;
-        fs::create_dir_all(marker_root)?;
-        fs::write(&marker, b"1")?;
+        crate::private_fs::create_dir_all(marker_root)?;
+        crate::private_fs::write(&marker, b"1")?;
         fs::File::open(&marker)?.sync_all()?;
         fs::File::open(marker_root)?.sync_all()?;
         fs::File::open(&self.work_dir)?.sync_all()?;
@@ -1890,7 +1890,7 @@ impl RestoreRun<'_> {
             // parked in the work directory, where it is never deleted.
             refuse_symlinks_beneath(dir, &kept)?;
             if let Some(parent) = kept.parent() {
-                fs::create_dir_all(parent)?;
+                crate::private_fs::create_dir_all(parent)?;
             }
             if kept.exists() {
                 fs::remove_dir_all(&kept)?;
@@ -1916,7 +1916,7 @@ impl RestoreRun<'_> {
                 undo.clone()
             } else {
                 if let Some(parent) = kept.parent() {
-                    fs::create_dir_all(parent)?;
+                    crate::private_fs::create_dir_all(parent)?;
                 }
                 fs::rename(&undo, &kept)?;
                 sync_rename_parents(&undo, &kept)?;
@@ -2651,6 +2651,85 @@ mod tests {
             "a hostile Prepared row must not delete a sibling's undo tree"
         );
         let _ = fs::remove_dir_all(work);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_materialization_directories_and_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempdir("selected-private");
+        let root = base.join("work/participant");
+        let (item, (oid, bytes)) = item_for("deep/nested/file", b"secret", [9; 16]);
+        let source = MemSource(HashMap::from([(oid, bytes)]));
+        materialize_selected(&[entry("e", vec![item])], None, &source, &root).unwrap();
+        for path in [
+            base.join("work"),
+            root.clone(),
+            root.join("deep"),
+            root.join("deep/nested"),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(
+            fs::metadata(root.join("deep/nested/file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_undo_directories_and_marker_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, live, source, _) = run_setup("private-absence");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live)]),
+            work_dir: base.join("restore/run"),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        crate::private_fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap())
+            .unwrap();
+        run.publish_absent_undo("configs/tree", |path| {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            Ok(())
+        })
+        .unwrap();
+        for path in [
+            run.work_dir.clone(),
+            run.work_dir.join("undo"),
+            run.undo_root("configs/tree").unwrap(),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let marker = run.absence_marker("configs/tree").unwrap();
+        assert_eq!(
+            fs::metadata(marker.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -3408,7 +3487,7 @@ mod tests {
         let (work, live, source, entries) = run_setup("late-after-binding");
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
-        let safety_backups = tempdir("late-safety-backups").join("restore-backups");
+        let safety_backups = tempdir("late-safety-backups").join("restore-unconsented/run");
         let run = RestoreRun {
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
@@ -3439,6 +3518,16 @@ mod tests {
             .into_iter()
             .next()
             .expect("the commit guard must retain a changed undo tree");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [safety_backups.parent().unwrap(), safety_backups.as_path()] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
         assert_eq!(retained.path, safety_backups.join("configs_tree"));
         assert_eq!(retained.unconsented_paths, vec!["late.txt".to_string()]);
         assert_eq!(
@@ -4275,6 +4364,66 @@ mod safety_tests {
         // 0755 in this fixture.
         run.install_entry("e", &run.plan_entry("e").unwrap(), &mut j, &|_| Ok(()))
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_restore_containers_are_private_and_parked_modes_survive() {
+        use std::os::unix::fs::PermissionsExt;
+        let (source, entries) = fixture(b"new bytes");
+        let base = tempdir("private-containers");
+        let live = base.join("live");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("f"), b"precious original").unwrap();
+        fs::set_permissions(live.join("f"), fs::Permissions::from_mode(0o644)).unwrap();
+        let work = base.join("restore/run");
+        let backups = base.join("restore-backups/run");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".into(), live)]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: Some(backups.clone()),
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        run.install_entry("e", &run.plan_entry("e").unwrap(), &mut journal, &|_| {
+            assert_eq!(
+                fs::metadata(work.join("undo"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            Ok(())
+        })
+        .unwrap();
+        for path in [
+            base.join("restore"),
+            work.clone(),
+            work.join("tmp"),
+            work.join("undo"),
+            base.join("restore-backups"),
+            backups.clone(),
+        ] {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::metadata(backups.join("e/f"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(journal.0["e"], RestoreState::Committed);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
