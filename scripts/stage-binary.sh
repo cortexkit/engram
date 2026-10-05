@@ -70,7 +70,8 @@ if [ "$debug_map" -ne 0 ]; then
   exit 1
 fi
 
-mkdir -p "$staging_dir"
+mkdir -p -m 700 "$staging_dir"
+chmod 700 "$staging_dir"
 cp "$built" "$staged.tmp"
 mv "$staged.tmp" "$staged"
 (cd "$staging_dir" && shasum -a 256 "$(basename "$staged")" > "$(basename "$staged").sha256" \

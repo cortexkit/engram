@@ -1,8 +1,10 @@
 //! Upgrade the permission boundaries of data written by older engram versions.
 use std::path::{Path, PathBuf};
 
-/// Restrict the data root and staging/backup containers, never restored contents.
-/// Symlinks are not followed because their targets may belong to another module.
+/// Restrict the data root, every directory directly inside it, and the per-run
+/// directories inside the staging, restore-work and backup containers. Restored
+/// contents below those keep their own modes. Symlinks are not followed because
+/// their targets may belong to another module.
 pub fn tighten_directories(data: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut tightened = Vec::new();
     #[cfg(unix)]
@@ -21,9 +23,18 @@ pub fn tighten_directories(data: &Path) -> std::io::Result<Vec<PathBuf>> {
             Ok(())
         }
         tighten(data, &mut tightened)?;
-        for name in ["staging", "restore-backups", "restore-unconsented"] {
+        if std::fs::symlink_metadata(data).is_ok_and(|metadata| metadata.is_dir()) {
+            for child in std::fs::read_dir(data)? {
+                tighten(&child?.path(), &mut tightened)?;
+            }
+        }
+        for name in [
+            "staging",
+            "restore",
+            "restore-backups",
+            "restore-unconsented",
+        ] {
             let root = data.join(name);
-            tighten(&root, &mut tightened)?;
             let metadata = match std::fs::symlink_metadata(&root) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -54,10 +65,15 @@ mod tests {
         let parked = root.join("restore-backups/run/module");
         std::fs::create_dir_all(&parked).unwrap();
         std::fs::create_dir_all(root.join("staging/generation")).unwrap();
+        std::fs::create_dir_all(root.join("restore/run")).unwrap();
+        std::fs::create_dir_all(root.join("page-map-cache")).unwrap();
         for path in [
             &root,
             &root.join("staging"),
             &root.join("staging/generation"),
+            &root.join("restore"),
+            &root.join("restore/run"),
+            &root.join("page-map-cache"),
             &root.join("restore-backups"),
             &root.join("restore-backups/run"),
             &parked,
@@ -71,7 +87,7 @@ mod tests {
         std::fs::create_dir(&unreadable).unwrap();
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
         let changed = tighten_directories(&root).unwrap();
-        assert_eq!(changed.len(), 5);
+        assert_eq!(changed.len(), 8);
         for path in changed {
             assert_eq!(
                 std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
