@@ -6128,7 +6128,7 @@ impl EngramState {
         let writer_upload = match (cloud, worker_token) {
             (Some((ks, target)), Some(Ok(_))) => {
                 match self.drive_session_writer(&target, &ks, session_ref, false) {
-                    Ok(uploaded) => json!({"uploaded": uploaded}),
+                    Ok(outcome) => outcome.json(),
                     Err((code, detail)) => json!({"error": code, "detail": detail}),
                 }
             }
@@ -6205,7 +6205,7 @@ impl EngramState {
         ks: &keystore::Keystore,
         session_ref: [u8; 16],
         force_fold: bool,
-    ) -> Result<usize, (String, String)> {
+    ) -> Result<session::WriterOutcome, (String, String)> {
         let store = self.store.as_ref().ok_or((
             "no_storage".into(),
             "session writer requires the module store".into(),
@@ -6221,7 +6221,7 @@ impl EngramState {
         ks: &keystore::Keystore,
         session_ref: [u8; 16],
         force_fold: bool,
-    ) -> Result<usize, (String, String)> {
+    ) -> Result<session::WriterOutcome, (String, String)> {
         let store = self.store.as_ref().ok_or((
             "no_storage".into(),
             "session writer requires the module store".into(),
@@ -6230,10 +6230,8 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        if row.state != engram_store::LeaseState::Active
-            || row.pub_ok != engram_store::LeasePubOk::Ok
-        {
-            return Ok(0);
+        if let Some(reason) = session::WriterDeferral::for_row(&row) {
+            return Ok(session::WriterOutcome::Deferred(reason));
         }
         reconcile_pending_fold(store, target, ks, session_ref)
             .map_err(|error| ("writer_fold_failed".into(), error))?;
@@ -6350,7 +6348,7 @@ impl EngramState {
         let completed = writer.take_completed_uploads();
         if completed.is_empty() && !force_fold && !writer.fold_due(now) {
             writer.persist_fold_state(store).map_err(store_error)?;
-            return Ok(uploaded);
+            return Ok(session::WriterOutcome::Uploaded(uploaded));
         }
 
         let status = target
@@ -6590,7 +6588,7 @@ impl EngramState {
                 .map_err(store_error)?;
         }
         writer.persist_fold_state(store).map_err(store_error)?;
-        Ok(uploaded)
+        Ok(session::WriterOutcome::Uploaded(uploaded))
     }
 
     fn session_stop_eval(
@@ -6709,6 +6707,8 @@ impl EngramState {
                 "sessionRef": hex16(&row.session_ref),
                 "leaseState": row.state.as_str(),
                 "pubOk": row.pub_ok.as_str(),
+                "writerUpload": session::WriterDeferral::for_row(&row).map(|reason| reason.json()),
+                "leaseLossCause": store.lease_loss_cause(row.session_ref).map_err(store_error)?.map(|cause| cause.as_str()),
                 "term": row.classification_term.unwrap_or(0),
                 "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
                 "tokenLastHash": root.as_ref().map(|root| hex32(&root.last_verified_token_hash)),
@@ -6802,12 +6802,18 @@ impl EngramState {
             let status = target
                 .session_status(ks.account_id, session_ref)
                 .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
-            if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
+            let local_end = store
+                .session_wal_watermark(session_ref)
+                .map_err(store_error)?;
+            let covered = read_session_token_fields(&target, &ks, session_ref)
+                .is_ok_and(|(_, last_seq)| last_seq >= local_end);
+            if status["lastCasWasFold"] != serde_json::Value::Bool(true) || !covered {
                 // Drive the final fold now rather than refusing: handoff is the
                 // one caller allowed to fold on demand (§16.4 requires the
                 // released head to carry a fold so the successor seeds from a
                 // complete archive index).
-                self.drive_session_writer(&target, &ks, session_ref, true)?;
+                self.drive_session_writer(&target, &ks, session_ref, true)?
+                    .require_upload()?;
                 let refreshed = target
                     .session_status(ks.account_id, session_ref)
                     .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
@@ -6818,6 +6824,20 @@ impl EngramState {
                     ));
                 }
             }
+        }
+        // Recheck coverage even on release retries. An earlier compaction
+        // snapshot does not prove that subsequently admitted records reached
+        // the cloud; releasing without them would abandon local data.
+        let local_end = store
+            .session_wal_watermark(session_ref)
+            .map_err(store_error)?;
+        if !read_session_token_fields(&target, &ks, session_ref)
+            .is_ok_and(|(_, last_seq)| last_seq >= local_end)
+        {
+            return Err((
+                "handoff_not_covered".into(),
+                "cloud token does not cover locally admitted records".into(),
+            ));
         }
         let generation = target
             .current_generation(&ks.account_id)
@@ -7387,6 +7407,104 @@ impl EngramState {
                 let _ = renewal;
                 // Admission and the writer upload encrypted session records
                 // separately. Renewal never waits for those network uploads.
+            }
+        }
+    }
+
+    fn session_writer_scheduler_tick(
+        &self,
+        target: &cloud::CloudTarget,
+        scheduler: &mut SessionWriterScheduler,
+    ) {
+        let Ok(_lane) = self.session_lane.try_lock() else {
+            return;
+        };
+        let Some(ks) = self.enrollment() else {
+            return;
+        };
+        if target.ensure_worker_token(&ks).is_err() {
+            return;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Ok(mut rows) = store.lease_states() else {
+            return;
+        };
+        if let Some(cursor) = scheduler.recovery_cursor {
+            let start = rows
+                .iter()
+                .position(|row| row.session_ref > cursor)
+                .unwrap_or(0);
+            rows.rotate_left(start);
+        }
+        let mut recoveries = 0;
+        let now = session_wall_now_ms();
+        for mut row in rows {
+            if matches!(
+                row.state,
+                engram_store::LeaseState::LocalOnly
+                    | engram_store::LeaseState::AcquireAmbiguous
+                    | engram_store::LeaseState::TakeoverVerify
+            ) && store.lease_loss_cause(row.session_ref).ok().flatten()
+                == Some(engram_store::LeaseLossCause::Expired)
+                && store.session_wal_watermark(row.session_ref).unwrap_or(0)
+                    > store
+                        .writer_uploaded_through(row.session_ref)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                && recoveries < 4
+                && scheduler
+                    .retry_after
+                    .get(&row.session_ref)
+                    .is_none_or(|deadline| now >= *deadline)
+            {
+                recoveries += 1;
+                scheduler.recovery_cursor = Some(row.session_ref);
+                // Bound recovery work and back off between ticks. Renewal stays
+                // in its independent job and never waits for backlog uploads.
+                scheduler
+                    .retry_after
+                    .insert(row.session_ref, now.saturating_add(30_000));
+                let transport = session::lease_driver::CloudLeaseTransport {
+                    target: target.clone(),
+                    account_id: ks.account_id,
+                    session_ref: row.session_ref,
+                    device_seed: ks.device_seed,
+                    holder: ks.device_pseudonym,
+                    control_head: ks.control_head,
+                    account_generation: ks.account_generation,
+                };
+                if let Ok(mut driver) =
+                    session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
+                {
+                    let acquired = if row.state == engram_store::LeaseState::TakeoverVerify {
+                        true
+                    } else {
+                        driver.recover_expired().is_ok()
+                    };
+                    if acquired
+                        && self
+                            .complete_takeover_verify(target, &ks, row.session_ref)
+                            .is_ok()
+                    {
+                        let _ = store.put_lease_loss_cause(row.session_ref, None);
+                    }
+                }
+                if let Ok(Some(refreshed)) = store.get_lease_state(row.session_ref) {
+                    row = refreshed;
+                }
+            }
+            let reason = session::WriterDeferral::for_row(&row);
+            if scheduler.deferrals.insert(row.session_ref, reason) != Some(reason) {
+                eprintln!(
+                    "engram: session {} writer deferral: {reason:?}",
+                    hex16(&row.session_ref)
+                );
+            }
+            if reason.is_none() {
+                let _ = self.drive_session_writer(target, &ks, row.session_ref, false);
             }
         }
     }
@@ -13491,10 +13609,18 @@ where
     result
 }
 
+#[derive(Default)]
+struct SessionWriterScheduler {
+    recovery_cursor: Option<[u8; 16]>,
+    deferrals: std::collections::HashMap<[u8; 16], Option<session::WriterDeferral>>,
+    retry_after: std::collections::HashMap<[u8; 16], u64>,
+}
+
 async fn session_scheduler_loop(state: Arc<EngramState>) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
     let mut ticks = 0u32;
     let mut writer_job: Option<tokio::task::JoinHandle<()>> = None;
+    let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
     loop {
         ticker.tick().await;
         ticks = ticks.wrapping_add(1);
@@ -13506,31 +13632,15 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
         let _ = tokio::task::spawn_blocking(move || tick_state.session_scheduler_tick()).await;
         if writer_job.as_ref().is_none_or(|job| job.is_finished()) {
             let writer_state = Arc::clone(&state);
+            let scheduler = Arc::clone(&scheduler);
             writer_job = Some(tokio::task::spawn_blocking(move || {
-                let Ok(_lane) = writer_state.session_lane.try_lock() else {
-                    return;
-                };
-                let Some(ks) = writer_state.enrollment() else {
-                    return;
-                };
                 let Some(target) = cloud_target(&json!({})) else {
                     return;
                 };
-                if target.ensure_worker_token(&ks).is_err() {
-                    return;
-                }
-                let Some(store) = writer_state.store.as_ref() else {
+                let Ok(mut scheduler) = scheduler.lock() else {
                     return;
                 };
-                let Ok(rows) = store.lease_states() else {
-                    return;
-                };
-                for row in rows
-                    .into_iter()
-                    .filter(|row| row.state == engram_store::LeaseState::Active)
-                {
-                    let _ = writer_state.drive_session_writer(&target, &ks, row.session_ref, false);
-                }
+                writer_state.session_writer_scheduler_tick(&target, &mut scheduler);
             }));
         }
         if ticks.is_multiple_of(20) {
@@ -24899,6 +25009,309 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    static SESSION_FIX_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    type SessionFixFixture = (
+        engram_worker_harness::WorkerHarness,
+        std::path::PathBuf,
+        EngramState,
+        cloud::CloudTarget,
+        serde_json::Value,
+    );
+
+    fn session_fix_worker(marker: [u8; 16]) -> Option<SessionFixFixture> {
+        use engram_worker_harness::{runtime_availability, RuntimeAvailability, WorkerHarness};
+        let runtime = match runtime_availability() {
+            RuntimeAvailability::Available(path) => path,
+            RuntimeAvailability::Missing(reason) => {
+                assert_ne!(
+                    std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME")
+                        .ok()
+                        .as_deref(),
+                    Some("1"),
+                    "required Worker: {reason}"
+                );
+                eprintln!("SKIP session fix Worker: {reason}");
+                return None;
+            }
+        };
+        let worker = WorkerHarness::start(runtime, &[]).unwrap();
+        let client = worker.client_for_account(marker).unwrap();
+        let jwt = client.account_jwt().to_owned();
+        let (path, state) = ceremony_test_state();
+        let enrolled = state
+            .enroll(&json!({"accountJwt": jwt, "quotaBytes": 1_000_000_000u64}))
+            .unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let target = cloud::CloudTarget::new(worker.base_url(), jwt.clone(), None);
+        cloud::publish_genesis_blocking(
+            &target,
+            ks.account_id,
+            ks.device_seed,
+            ks.genesis_wire.clone(),
+            1_000_000_000,
+        )
+        .unwrap();
+        let params = json!({"sessionRef": hex16(&marker), "workerUrl": worker.base_url(), "accountJwt": jwt});
+        state.session_register(&params).unwrap();
+        Some((worker, path, state, target, params))
+    }
+
+    fn session_fix_acquire(
+        state: &EngramState,
+        target: &cloud::CloudTarget,
+        session_ref: [u8; 16],
+    ) {
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            device_seed: ks.device_seed,
+            holder: ks.device_pseudonym,
+            control_head: ks.control_head,
+            account_generation: ks.account_generation,
+        };
+        let store = state.store.as_ref().unwrap();
+        let mut driver =
+            session::lease_driver::LeaseDriver::load(store, session_ref, transport).unwrap();
+        driver.acquire(false).unwrap();
+        state
+            .complete_takeover_verify(target, &ks, session_ref)
+            .unwrap();
+        session_fix_pub(state, session_ref, engram_store::LeasePubOk::QuotaBlocked);
+    }
+
+    fn session_fix_pub(
+        state: &EngramState,
+        session_ref: [u8; 16],
+        value: engram_store::LeasePubOk,
+    ) {
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(session_ref).unwrap().unwrap();
+        row.pub_ok = value;
+        store.put_lease_state(&row).unwrap();
+    }
+
+    #[test]
+    fn session_writer_deferrals_surface_through_admit_and_status_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"session-fix-0001";
+        let Some((_worker, path, state, target, mut params)) = session_fix_worker(marker) else {
+            return;
+        };
+        params["walBytes"] = "aabb".into();
+        let reply = state.session_admit(&params).unwrap();
+        assert_eq!(reply["writerUpload"]["deferred"], "lease_not_active");
+        assert_eq!(reply["writerUpload"]["leaseState"], "inactive");
+        assert!(reply["writerUpload"]["uploaded"].is_null());
+        session_fix_acquire(&state, &target, marker);
+        params.as_object_mut().unwrap().remove("walBytes");
+        let reply = state.session_admit(&params).unwrap();
+        assert_eq!(reply["writerUpload"]["deferred"], "publication_blocked");
+        assert_eq!(reply["writerUpload"]["pubOk"], "quota_blocked");
+        let status = state.session_status(&params).unwrap();
+        assert_eq!(status["sessions"][0]["writerUpload"], reply["writerUpload"]);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_expired_backlog_recovers_on_writer_tick_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"session-fix-0002";
+        let Some((_worker, path, state, target, mut params)) = session_fix_worker(marker) else {
+            return;
+        };
+        let ks = state.enrollment().unwrap();
+        target.ensure_worker_token(&ks).unwrap();
+        let now = target.session_status(ks.account_id, marker).unwrap()["nowDoMs"]
+            .as_u64()
+            .unwrap();
+        let expiry = now + 1_000;
+        let acquired = target.session_request(ks.account_id, &json!({"operation": "lease_acquire", "session_ref": marker,
+            "acquire_id": vec![9; 16], "holder": ks.device_pseudonym, "expires_at": expiry, "force": false})).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let mut row = store.get_lease_state(marker).unwrap().unwrap();
+        row.state = engram_store::LeaseState::Active;
+        row.classification_term = acquired["term"].as_u64();
+        row.renewal_deadline_unix_ms = Some(expiry);
+        store.put_lease_state(&row).unwrap();
+        params["walBytes"] = "deadbeef".into();
+        let reply = state.session_admit(&params).unwrap();
+        assert_eq!(reply["writerUpload"]["deferred"], "publication_blocked");
+        // The real session DO uses wall time, not the account test clock.
+        // A short granted lease exercises sleep expiry without a minute wait.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        state.session_scheduler_tick_with_target(|| Some(target.clone()));
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::LocalOnly
+        );
+        assert_eq!(
+            store.lease_loss_cause(marker).unwrap(),
+            Some(engram_store::LeaseLossCause::Expired)
+        );
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert_eq!(store.lease_loss_cause(marker).unwrap(), None);
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"][0]["walBytes"],
+            "deadbeef"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_foreign_holder_loss_stops_recovery_real_worker() {
+        use engram_worker_harness::V2Credential;
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"session-fix-0004";
+        let Some((worker, path, state, target, mut params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        params["walBytes"] = "cafe".into();
+        state.session_admit(&params).unwrap();
+        let ks = state.enrollment().unwrap();
+        let mut client = worker.client_for_account(marker).unwrap();
+        let first = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let second = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let holder = engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
+        client
+            .mint_worker_token(marker, &first, ks.control_head, ks.account_generation)
+            .unwrap();
+        let add = engram_core::control::sign_record(
+            ks.control_head,
+            ks.control_seq + 1,
+            &first,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: second.verifying_key().to_bytes(),
+                device_pseudonym: holder,
+                ts: session_wall_now_ms(),
+            },
+        );
+        let head = engram_core::control::record_hash(&add);
+        let added = client.post_v2(marker, "roster", &json!({"operation": "control_head_cas", "expected_head": ks.control_head,
+            "new_head": head, "seq": ks.control_seq + 1, "record": engram_core::control::record_to_bytes(&add), "devices": [ks.device_pseudonym, holder]}), V2Credential::WorkerToken).unwrap();
+        assert_eq!(added.status, 200, "{}", added.text());
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .advance_control_root_with_roster(
+                head,
+                ks.control_seq + 1,
+                vec![
+                    (first.verifying_key().to_bytes(), ks.device_pseudonym),
+                    (second.verifying_key().to_bytes(), holder),
+                ],
+            )
+            .unwrap();
+        client
+            .mint_worker_token(marker, &second, head, ks.account_generation)
+            .unwrap();
+        let taken = client.post_v2(marker, "session", &json!({"operation": "lease_acquire", "session_ref": marker,
+            "acquire_id": vec![8; 16], "holder": holder, "expires_at": session_wall_now_ms() + 60_000, "force": true}), V2Credential::WorkerToken).unwrap();
+        assert_eq!(taken.status, 200, "{}", taken.text());
+        let fresh = cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
+        state.session_scheduler_tick_with_target(|| Some(fresh.clone()));
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            store.lease_loss_cause(marker).unwrap(),
+            Some(engram_store::LeaseLossCause::ForeignHolder)
+        );
+        assert_eq!(
+            state.session_status(&params).unwrap()["sessions"][0]["leaseLossCause"],
+            "foreign_holder"
+        );
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        for _ in 0..2 {
+            state.session_writer_scheduler_tick(&fresh, &mut SessionWriterScheduler::default());
+        }
+        let view = fresh.session_status(marker, marker).unwrap();
+        assert_eq!(view["holder"], hex16(&holder));
+        assert_eq!(
+            store.get_lease_state(marker).unwrap().unwrap().state,
+            engram_store::LeaseState::LocalOnly
+        );
+        assert_eq!(
+            store.writer_uploaded_through(marker).unwrap().unwrap_or(0),
+            0
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_handoff_covers_records_after_previous_fold_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let marker = *b"session-fix-0003";
+        let Some((_worker, path, state, target, mut params)) = session_fix_worker(marker) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, marker);
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        params["walBytes"] = "aa".into();
+        state.session_admit(&params).unwrap();
+        state
+            .drive_session_writer(&target, &state.enrollment().unwrap(), marker, true)
+            .unwrap()
+            .require_upload()
+            .unwrap();
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::QuotaBlocked);
+        params["walBytes"] = "bbcc".into();
+        assert_eq!(
+            state.session_admit(&params).unwrap()["writerUpload"]["deferred"],
+            "publication_blocked"
+        );
+        let blocked = state.session_handoff(&params).unwrap_err();
+        assert_eq!(blocked.0, "publication_blocked");
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .get_lease_state(marker)
+                .unwrap()
+                .unwrap()
+                .state,
+            engram_store::LeaseState::Active
+        );
+        session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+        let handed = state.session_handoff(&params).unwrap();
+        assert_eq!(handed["leaseState"], "inactive");
+        let read = state.session_read(&params).unwrap();
+        assert_eq!(read["records"].as_array().unwrap().len(), 2);
+        assert_eq!(read["records"][1]["walBytes"], "bbcc");
+        assert_eq!(
+            read_session_token_fields(&target, &state.enrollment().unwrap(), marker)
+                .unwrap()
+                .1,
+            2
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

@@ -206,6 +206,54 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         }
     }
 
+    /// Automatically reacquire only after authenticated readback showed this
+    /// device's lease expired. A different holder or fencing term means another
+    /// acquisition occurred, so automatic recovery must stop.
+    pub fn recover_expired(&mut self) -> Result<AcquireReply, DriverError> {
+        if self.store.lease_loss_cause(self.session_ref)?
+            != Some(engram_store::LeaseLossCause::Expired)
+        {
+            return Err(DriverError::AdmissionRefused);
+        }
+        if self.state.lease == LeaseState::AcquireAmbiguous {
+            let result = self.resume_acquire();
+            if result.is_ok() {
+                self.store.put_lease_loss_cause(
+                    self.session_ref,
+                    Some(engram_store::LeaseLossCause::Expired),
+                )?;
+            }
+            return result;
+        }
+        if self.state.lease != LeaseState::LocalOnly {
+            return Err(DriverError::AdmissionRefused);
+        }
+        let read = self
+            .transport
+            .signed_read(self.session_ref)
+            .map_err(DriverError::Transport)?;
+        if read.term != self.state.term || read.holder != self.transport.holder() {
+            self.store.put_lease_loss_cause(
+                self.session_ref,
+                Some(engram_store::LeaseLossCause::ForeignHolder),
+            )?;
+            return Err(DriverError::AdmissionRefused);
+        }
+        if read.unexpired {
+            return Err(DriverError::AdmissionRefused);
+        }
+        let result = self.acquire(false);
+        if result.is_ok() {
+            // Keep the Expired cause until takeover verification authenticates
+            // the cloud token and checks its records against the local prefix.
+            self.store.put_lease_loss_cause(
+                self.session_ref,
+                Some(engram_store::LeaseLossCause::Expired),
+            )?;
+        }
+        result
+    }
+
     pub fn acquire_takeover(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
         if self.state.lease != LeaseState::TakeoverVerify {
             return Err(DriverError::AdmissionRefused);
@@ -279,6 +327,10 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 }
             }
             AcquireDecision::Superseded => {
+                self.store.put_lease_loss_cause(
+                    self.session_ref,
+                    Some(engram_store::LeaseLossCause::ForeignHolder),
+                )?;
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireSuperseded).state;
                 self.persist()?;
@@ -315,7 +367,11 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 Ok(read) if read.term == term && read.holder == holder && read.unexpired => {
                     self.renewal_deadline_unix_ms = Some(read.expiry_do_ms);
                 }
-                Ok(_) => {
+                Ok(read) => {
+                    self.store.put_lease_loss_cause(
+                        self.session_ref,
+                        Some(loss_cause(read, holder, term)),
+                    )?;
                     self.renewal_deadline_unix_ms = Some(now_unix_ms);
                     self.apply(LeaseEvent::RenewalHalfTtl)?;
                     self.renewal_ttl_elapsed()?;
@@ -384,12 +440,21 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 RenewalReadback::Retryable if now_unix_ms < deadline => {
                     Err(DriverError::Transport(send_error))
                 }
-                RenewalReadback::Retryable | RenewalReadback::Lost => {
+                RenewalReadback::Retryable | RenewalReadback::Lost(_) => {
+                    let cause = match classify_renewal_readback(read, holder, term, deadline) {
+                        RenewalReadback::Lost(cause) => cause,
+                        _ => engram_store::LeaseLossCause::Expired,
+                    };
+                    self.store
+                        .put_lease_loss_cause(self.session_ref, Some(cause))?;
                     self.renewal_ttl_elapsed()?;
                     Err(DriverError::Transport(send_error))
                 }
             },
             Err(_) if now_unix_ms >= deadline => {
+                // Without signed readback, expiry is not proof that no successor
+                // exists. Keep the loss unknown and do not auto-acquire.
+                self.store.put_lease_loss_cause(self.session_ref, None)?;
                 self.renewal_ttl_elapsed()?;
                 Err(DriverError::Transport(send_error))
             }
@@ -412,6 +477,14 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             self.persist()?;
             Ok(reply)
         } else {
+            self.store.put_lease_loss_cause(
+                self.session_ref,
+                Some(if reply.term != self.state.term || !reply.same_holder {
+                    engram_store::LeaseLossCause::ForeignHolder
+                } else {
+                    engram_store::LeaseLossCause::Expired
+                }),
+            )?;
             self.renewal_ttl_elapsed()?;
             Err(DriverError::Transport(TransportError::Rejected(
                 "renewal readback no longer names this lease".into(),
@@ -605,7 +678,9 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         if self.state.lease != LeaseState::TakeoverVerify {
             return Err(DriverError::AdmissionRefused);
         }
-        self.apply(LeaseEvent::TakeoverVerified)
+        self.apply(LeaseEvent::TakeoverVerified)?;
+        self.store.put_lease_loss_cause(self.session_ref, None)?;
+        Ok(())
     }
 
     /// §16.4 verification failed — the head cannot be trusted. The lease
@@ -993,15 +1068,13 @@ impl CloudTailUploader {
             key_epoch: self.key_epoch,
             encoding: engram_core::envelope::Encoding::Raw,
         };
-        // A retry must reproduce the same immutable object bytes. Claim
-        // sequences never reuse an object id, so deriving the nonce from that
-        // identity is deterministic for retries and unique for new tails.
-        let mut nonce_material = Vec::with_capacity(41);
-        nonce_material.extend_from_slice(b"engram/tail-nonce");
+        // Repeated object IDs and claim sequences from an untrusted cloud must
+        // not reuse a key/nonce pair for different plaintext. Bind the exact
+        // bytes while preserving byte-identical retries.
+        let mut nonce_material = Vec::with_capacity(24);
         nonce_material.extend_from_slice(&upload.object_id);
         nonce_material.extend_from_slice(&upload.claim_seq.to_le_bytes());
-        let nonce_digest = blake3::hash(&nonce_material);
-        let nonce: [u8; 24] = nonce_digest.as_bytes()[..24].try_into().unwrap();
+        let nonce = super::content_nonce(b"engram/tail-nonce", &nonce_material, &upload.bytes);
         engram_core::envelope::seal(&self.bmk, &context, &nonce, &upload.bytes)
             .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))
     }
@@ -1246,7 +1319,15 @@ fn nonce() -> [u8; 24] {
 enum RenewalReadback {
     Landed,
     Retryable,
-    Lost,
+    Lost(engram_store::LeaseLossCause),
+}
+
+fn loss_cause(read: LeaseRead, holder: [u8; 16], term: u64) -> engram_store::LeaseLossCause {
+    if read.term != term || read.holder != holder {
+        engram_store::LeaseLossCause::ForeignHolder
+    } else {
+        engram_store::LeaseLossCause::Expired
+    }
 }
 
 /// Classify one signed read after a renewal send failed.
@@ -1263,13 +1344,13 @@ fn classify_renewal_readback(
     renewal_deadline_unix_ms: u64,
 ) -> RenewalReadback {
     if read.term != term || read.holder != holder || !read.unexpired {
-        RenewalReadback::Lost
+        RenewalReadback::Lost(loss_cause(read, holder, term))
     } else if read.expiry_do_ms > renewal_deadline_unix_ms {
         RenewalReadback::Landed
     } else if read.expiry_do_ms == renewal_deadline_unix_ms {
         RenewalReadback::Retryable
     } else {
-        RenewalReadback::Lost
+        RenewalReadback::Lost(engram_store::LeaseLossCause::ForeignHolder)
     }
 }
 
