@@ -6,7 +6,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 /// Limits count decoded bytes, except for the explicitly raw HTTP body limit.
@@ -48,7 +48,12 @@ pub mod limits {
 pub const LOG_DOMAIN: &[u8] = b"engram/identity-log/v1";
 pub const CLAIM_DOMAIN: &[u8] = b"engram/agent-claim/v1";
 pub const ENVELOPE_VERSION: u8 = 1;
-const DIGEST_DOMAIN: &[u8] = b"engram/agent-sync/request-digest/v1";
+// Separate HKDF labels prevent encryption and keyed hashes from sharing a key.
+// Signature and associated-data prefixes identify record types, not key purposes.
+const LOG_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v1/seal";
+const CLAIM_SEAL_KEY_INFO: &[u8] = b"engram/agent-claim/v1/seal";
+const CLAIM_ROW_KEY_INFO: &[u8] = b"engram/agent-claim/v1/row-key";
+const REQUEST_DIGEST_KEY_INFO: &[u8] = b"engram/agent-sync/v1/request-digest";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -99,7 +104,8 @@ pub struct ClaimPayload {
     pub reason: Option<String>,
 }
 
-/// A validated subject keeps the type prefix in the HMAC input.
+/// The row hash includes the `agent:` or `role:` prefix so equal names of
+/// different subject types address different rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject(String);
 impl Subject {
@@ -155,6 +161,12 @@ impl Header {
         match self {
             Self::Log { .. } => LOG_DOMAIN,
             Self::Claim { .. } => CLAIM_DOMAIN,
+        }
+    }
+    fn seal_key_info(&self) -> &'static [u8] {
+        match self {
+            Self::Log { .. } => LOG_SEAL_KEY_INFO,
+            Self::Claim { .. } => CLAIM_SEAL_KEY_INFO,
         }
     }
     pub fn ciphertext_cap(&self) -> usize {
@@ -315,7 +327,7 @@ impl Envelope {
         if header.common().signer != signer.verifying_key().to_bytes() {
             return Err(Error::VerifyFailed);
         }
-        let key = derive(bmk, header.domain());
+        let key = derive(bmk, header.seal_key_info());
         let ciphertext = XChaCha20Poly1305::new_from_slice(key.as_ref())
             .expect("32-byte key")
             .encrypt(
@@ -343,7 +355,7 @@ impl Envelope {
         let bmk = Zeroizing::new(
             key_for_epoch(self.header.common().key_id.epoch).ok_or(Error::KeyUnavailable)?,
         );
-        let key = derive(&bmk, self.header.domain());
+        let key = derive(&bmk, self.header.seal_key_info());
         XChaCha20Poly1305::new_from_slice(key.as_ref())
             .expect("32-byte key")
             .decrypt(
@@ -456,12 +468,12 @@ impl StableKeys {
     pub fn from_epoch_zero(epoch_zero: Option<&[u8; 32]>) -> Result<Self, Error> {
         let bmk = epoch_zero.ok_or(Error::KeyUnavailable)?;
         Ok(Self {
-            claim: derive(bmk, CLAIM_DOMAIN),
-            digest: derive(bmk, DIGEST_DOMAIN),
+            claim: derive(bmk, CLAIM_ROW_KEY_INFO),
+            digest: derive(bmk, REQUEST_DIGEST_KEY_INFO),
         })
     }
     pub fn row_key(&self, subject: &Subject) -> [u8; 32] {
-        hmac(&self.claim, subject.as_str().as_bytes())
+        *blake3::keyed_hash(&self.claim, subject.as_str().as_bytes()).as_bytes()
     }
     pub fn request_digest(&self, request: &DigestRequest<'_>) -> Result<[u8; 32], Error> {
         let mut out = Zeroizing::new(Vec::new());
@@ -503,7 +515,7 @@ impl StableKeys {
                 put_bytes(&mut out, &payload.cut);
             }
         }
-        Ok(hmac(&self.digest, &out))
+        Ok(*blake3::keyed_hash(&self.digest, &out).as_bytes())
     }
 }
 /// Digest inputs exclude nonce, ciphertext, key epoch and signing public key so retries survive rotation/rekey.
@@ -563,23 +575,6 @@ fn derive(bmk: &[u8; 32], domain: &[u8]) -> Zeroizing<[u8; 32]> {
         .expand(domain, key.as_mut())
         .expect("32-byte HKDF output");
     key
-}
-// HMAC-SHA256 for fixed 32-byte keys; both pads and the inner digest are erased.
-fn hmac(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    let mut inner = Zeroizing::new([0x36; 64]);
-    let mut outer = Zeroizing::new([0x5c; 64]);
-    for i in 0..32 {
-        inner[i] ^= key[i];
-        outer[i] ^= key[i];
-    }
-    let mut hash = Sha256::new();
-    hash.update(inner.as_ref());
-    hash.update(message);
-    let digest = Zeroizing::new(<[u8; 32]>::from(hash.finalize()));
-    let mut hash = Sha256::new();
-    hash.update(outer.as_ref());
-    hash.update(digest.as_ref());
-    hash.finalize().into()
 }
 fn cap(len: usize, cap: usize, field: &'static str) -> Result<(), Error> {
     if len > cap {
@@ -971,18 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn row_key_hmac_is_typed_and_opaque() {
-        // RFC 4231 case 1, zero-padded to the fixed 32-byte key accepted here.
-        let mut key = [0; 32];
-        key[..20].fill(0x0b);
-        assert_eq!(
-            hmac(&key, b"Hi There"),
-            [
-                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
-                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
-                0x2e, 0x32, 0xcf, 0xf7
-            ]
-        );
+    fn row_key_mac_is_typed_and_opaque() {
         let keys = StableKeys::from_epoch_zero(Some(&[11; 32])).unwrap();
         let subject = Subject::parse("agent:distinctive-private-agent").unwrap();
         let row = keys.row_key(&subject);
@@ -1000,6 +984,29 @@ mod tests {
         ));
         for invalid in ["", "agent:", "role:", "untyped"] {
             assert_eq!(Subject::parse(invalid), Err(Error::InvalidSubject));
+        }
+    }
+
+    #[test]
+    fn derived_keys_are_pairwise_separated() {
+        let bmk = [11; 32];
+        let stable = StableKeys::from_epoch_zero(Some(&bmk)).unwrap();
+        let log = derive(&bmk, log_header(0).seal_key_info());
+        let claim = derive(&bmk, claim_header(0, ClaimKind::Force).seal_key_info());
+        let keys = [&*log, &*claim, &*stable.claim, &*stable.digest];
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j], "derived keys {i} and {j} share a purpose");
+            }
+        }
+        for info in [
+            LOG_SEAL_KEY_INFO,
+            CLAIM_SEAL_KEY_INFO,
+            CLAIM_ROW_KEY_INFO,
+            REQUEST_DIGEST_KEY_INFO,
+        ] {
+            assert_ne!(info, LOG_DOMAIN);
+            assert_ne!(info, CLAIM_DOMAIN);
         }
     }
 
