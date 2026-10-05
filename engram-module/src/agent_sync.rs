@@ -1,0 +1,1411 @@
+//! Caller-facing identity log and claims. Receipt replies never establish ownership.
+use engram_core::agent_sync::{self as wire, *};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const SERVICE_ID: &str = "agent-sync";
+pub const METHODS: &[&str] = &[
+    "identity_log.append",
+    "identity_log.read",
+    "claim.read",
+    "claim.move",
+    "claim.force",
+];
+pub type Result<T> = std::result::Result<T, Value>;
+fn refusal(code: &str) -> Value {
+    json!({"error":code})
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn invalid() -> Value {
+    refusal("invalid_request")
+}
+fn crypto(error: wire::Error) -> Value {
+    match error {
+        wire::Error::TooLarge { field, cap } => {
+            json!({"error":"too_large","field":field,"cap":cap})
+        }
+        wire::Error::KeyUnavailable => refusal("key_unavailable"),
+        wire::Error::DecryptFailed => refusal("decrypt_failed"),
+        _ => refusal("verify_failed"),
+    }
+}
+fn number(v: &Value, field: &str) -> Result<u64> {
+    v[field].as_u64().ok_or_else(invalid)
+}
+fn text<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
+    v[field].as_str().ok_or_else(invalid)
+}
+fn bytes(v: &Value, field: &str) -> Result<Vec<u8>> {
+    let s = text(v, field)?;
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid());
+    }
+    crate::hex_decode(s).ok_or_else(invalid)
+}
+fn id(v: &Value, field: &str) -> Result<[u8; 16]> {
+    bytes(v, field)?.try_into().map_err(|_| invalid())
+}
+fn capped(v: &Value, field: &str, cap: usize) -> Result<Vec<u8>> {
+    let b = bytes(v, field)?;
+    if b.len() > cap {
+        return Err(json!({"error":"too_large","field":field,"cap":cap}));
+    }
+    Ok(b)
+}
+
+/// Principals come only from the daemon's route binding, never from params.
+const CLAIM_CALLERS: &[(&str, &str)] = &[
+    ("agent:", "prefrontal-core"),
+    ("role:connector_home", "plexus"),
+];
+pub fn admit(
+    principal: Option<&subc_protocol::Principal>,
+    scoped: bool,
+    method: &str,
+    subject: Option<&str>,
+) -> bool {
+    let Some(principal) = principal else {
+        return false;
+    };
+    if method == "claim.read" {
+        return true;
+    }
+    if scoped {
+        return false;
+    }
+    let subc_protocol::Principal::Reserved { module_id } = principal else {
+        return false;
+    };
+    let expected = if method.starts_with("identity_log.") {
+        Some("entorhinal")
+    } else if matches!(method, "claim.move" | "claim.force") {
+        subject.and_then(|s| {
+            CLAIM_CALLERS.iter().find_map(|(pattern, principal)| {
+                let matches = if pattern.ends_with(':') {
+                    s.strip_prefix(pattern).is_some_and(|id| !id.is_empty())
+                } else {
+                    s == *pattern
+                };
+                matches.then_some(*principal)
+            })
+        })
+    } else {
+        None
+    };
+    expected == Some(module_id.as_str())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Ownership {
+    Held {
+        epoch: u64,
+    },
+    Released {
+        epoch: u64,
+    },
+    ReleasePending {
+        epoch: u64,
+        request_id: [u8; 16],
+    },
+    #[default]
+    NotHeld,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Record {
+    ownership: Ownership,
+    floor: u64,
+    confirmed_at: Option<u64>,
+    view: Option<Value>,
+}
+impl Record {
+    fn held(&self) -> bool {
+        matches!(self.ownership, Ownership::Held { .. })
+    }
+}
+
+/// A short lock protects local read/modify/durable-write, never a network call.
+#[derive(Default)]
+pub struct LocalClaims {
+    lane: Mutex<()>,
+}
+impl LocalClaims {
+    fn path(root: &Path, row: &[u8; 32]) -> PathBuf {
+        root.join("claims").join(format!("{}.json", hex(row)))
+    }
+    fn load(root: &Path, row: &[u8; 32]) -> Result<Record> {
+        match std::fs::read(Self::path(root, row)) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|_| refusal("unavailable")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
+            Err(_) => Err(refusal("unavailable")),
+        }
+    }
+    fn update<T>(
+        &self,
+        root: &Path,
+        row: &[u8; 32],
+        epoch: u64,
+        change: impl FnOnce(&mut Record) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.lane.lock().map_err(|_| refusal("unavailable"))?;
+        let mut record = Self::load(root, row)?;
+        let result = change(&mut record)?;
+        record.floor = record.floor.max(epoch);
+        let path = Self::path(root, row);
+        let dir = path.parent().ok_or_else(|| refusal("unavailable"))?;
+        let persist = || -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            let temp = path.with_extension("tmp");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(&serde_json::to_vec(&record)?)?;
+            file.sync_all()?;
+            std::fs::rename(temp, &path)?;
+            std::fs::File::open(dir)?.sync_all()
+        };
+        persist().map_err(|_| refusal("unavailable"))?;
+        Ok(result)
+    }
+    fn cached(&self, root: &Path, row: &[u8; 32]) -> Result<Value> {
+        let _guard = self.lane.lock().map_err(|_| refusal("unavailable"))?;
+        let record = Self::load(root, row)?;
+        let mut view = record
+            .view
+            .clone()
+            .unwrap_or(json!({"absent":true,"epoch":0}));
+        view["held_here"] = json!(record.held());
+        view["source"] = json!("cached");
+        view["confirmed_at"] = json!(record.confirmed_at);
+        Ok(view)
+    }
+    fn pending(&self, root: &Path, row: &[u8; 32], epoch: u64, request_id: [u8; 16]) -> Result<()> {
+        self.update(root, row, epoch, |r| {
+            // A stale attempt must not replace a newer unresolved release.
+            if !matches!(r.ownership, Ownership::ReleasePending { epoch: n, .. } if n > epoch) {
+                r.ownership = Ownership::ReleasePending { epoch, request_id };
+            }
+            Ok(())
+        })
+    }
+    fn outcome(&self, root: &Path, row: &[u8; 32], epoch: u64, request_id: [u8; 16]) -> Result<()> {
+        self.update(root,row,epoch,|r| {
+            if !matches!(r.ownership, Ownership::ReleasePending { request_id: pending, .. } if pending != request_id) {
+                r.ownership = Ownership::Released { epoch };
+            }
+            Ok(())
+        })
+    }
+    fn confirmed(
+        &self,
+        root: &Path,
+        row: &[u8; 32],
+        epoch: u64,
+        here: bool,
+        mut view: Value,
+    ) -> Result<Value> {
+        self.update(root,row,epoch,|r| {
+            if epoch < r.floor { return Err(refusal("verify_failed")); }
+            let pending = matches!(r.ownership, Ownership::ReleasePending { epoch: n, .. } if epoch <= n && here);
+            if !pending { r.ownership = if here { Ownership::Held { epoch } } else { Ownership::NotHeld }; }
+            r.confirmed_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+            view["held_here"] = json!(r.held());
+            view["source"] = json!("cloud");
+            view["confirmed_at"] = json!(r.confirmed_at);
+            r.view = Some(view.clone());
+            Ok(view)
+        })
+    }
+}
+
+pub trait Transport {
+    fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value>;
+    fn chain(&self) -> Result<Vec<engram_core::control::ControlRecord>>;
+}
+pub struct Context<'a> {
+    pub ks: &'a crate::keystore::Keystore,
+    pub root: &'a Path,
+    pub local: &'a LocalClaims,
+}
+impl Context<'_> {
+    fn stable(&self) -> Result<StableKeys> {
+        StableKeys::from_epoch_zero(self.ks.bmk_for_epoch(0).as_ref()).map_err(crypto)
+    }
+    fn common(&self) -> Result<CommonHeader> {
+        let (epoch, _) = self
+            .ks
+            .write_key()
+            .ok_or_else(|| refusal("key_unavailable"))?;
+        Ok(CommonHeader {
+            envelope_version: ENVELOPE_VERSION,
+            account_id: self.ks.account_id,
+            signer: ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed)
+                .verifying_key()
+                .to_bytes(),
+            control_head: self.ks.control_head,
+            control_seq: self.ks.control_seq,
+            key_id: KeyId { epoch },
+            nonce: fresh_nonce().map_err(|_| refusal("unavailable"))?,
+        })
+    }
+    fn verify(
+        &self,
+        envelope: &Envelope,
+        chain: &[engram_core::control::ControlRecord],
+    ) -> Result<()> {
+        use engram_core::control::{roster_at, verify_chain};
+        let common = envelope.header.common();
+        let live = verify_chain(chain).map_err(|_| refusal("verify_failed"))?;
+        let anchor =
+            roster_at(chain, self.ks.control_head).map_err(|_| refusal("verify_failed"))?;
+        let signed = roster_at(chain, common.control_head).map_err(|_| refusal("verify_failed"))?;
+        if live.account_id != self.ks.account_id
+            || anchor.head_seq != self.ks.control_seq
+            || common.account_id != self.ks.account_id
+            || signed.head_seq != common.control_seq
+            || !signed.devices.contains_key(&common.signer)
+        {
+            return Err(refusal("verify_failed"));
+        }
+        envelope.verify_signature().map_err(crypto)
+    }
+    pub fn execute(
+        &self,
+        transport: &dyn Transport,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value> {
+        match method {
+            "identity_log.append" => {
+                let expected_head = number(params, "expected_head")?;
+                let id = id(params, "entry_id")?;
+                let entry = Entry {
+                    kind: match text(&params["entry"], "kind")? {
+                        "change" => EntryKind::Change,
+                        "snapshot" => EntryKind::Snapshot,
+                        _ => return Err(invalid()),
+                    },
+                    data: capped(&params["entry"], "data", limits::ENTRY_DATA_CAP).map_err(
+                        |mut e| {
+                            if e["error"] == "too_large" {
+                                e["field"] = json!("entry.data");
+                            }
+                            e
+                        },
+                    )?,
+                };
+                let digest = self
+                    .stable()?
+                    .request_digest(&DigestRequest::Append {
+                        id: &id,
+                        signer: &self.ks.device_pseudonym,
+                        expected_head,
+                        entry: &entry,
+                    })
+                    .map_err(crypto)?;
+                let envelope = seal_log(
+                    Header::Log {
+                        common: self.common()?,
+                        entry_id: id,
+                        position: expected_head.checked_add(1).ok_or_else(invalid)?,
+                    },
+                    &entry,
+                    &self
+                        .ks
+                        .write_key()
+                        .ok_or_else(|| refusal("key_unavailable"))?
+                        .1,
+                    &ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed),
+                )
+                .map_err(crypto)?;
+                let reply = transport.request(
+                    "identity-log/append",
+                    Some(
+                        MutationRequest {
+                            request_id: id,
+                            digest,
+                            envelope,
+                        }
+                        .encode(),
+                    ),
+                )?;
+                Ok(json!({"position":number(&reply,"position")?}))
+            }
+            "identity_log.read" => {
+                let after = number(params, "after")?;
+                let limit = number(params, "limit")?;
+                if !(1..=limits::PAGE_ENTRIES_CAP as u64).contains(&limit) {
+                    return Err(invalid());
+                }
+                let reply = transport
+                    .request(&format!("identity-log?after={after}&limit={limit}"), None)?;
+                let chain = transport.chain()?;
+                let mut entries = Vec::new();
+                let mut previous = after;
+                let rows = reply["entries"].as_array().ok_or_else(invalid)?;
+                if rows.len() > limit as usize {
+                    return Err(refusal("verify_failed"));
+                }
+                for row in rows {
+                    let position = number(row, "position")?;
+                    let decode = || -> Result<Value> {
+                        let envelope =
+                            Envelope::decode_log(&bytes(row, "envelope")?).map_err(crypto)?;
+                        self.verify(&envelope, &chain)?;
+                        let Header::Log {
+                            common,
+                            entry_id,
+                            position: signed,
+                        } = &envelope.header
+                        else {
+                            return Err(refusal("verify_failed"));
+                        };
+                        if *signed != position
+                            || position != previous.checked_add(1).ok_or_else(invalid)?
+                        {
+                            return Err(refusal("verify_failed"));
+                        }
+                        let entry =
+                            open_log(&envelope, |e| self.ks.bmk_for_epoch(e)).map_err(crypto)?;
+                        Ok(
+                            json!({"position":position,"entry_id":hex(entry_id),"signer":hex(&common.signer),"key_id":{"family":"bmk","epoch":common.key_id.epoch},"envelope_version":common.envelope_version,
+                            "kind":match entry.kind { EntryKind::Change => "change", EntryKind::Snapshot => "snapshot" },"entry":hex(&entry.data)}),
+                        )
+                    };
+                    entries.push(decode().map_err(|mut e| {
+                        e["position"] = json!(position);
+                        e
+                    })?);
+                    previous = position;
+                }
+                let head = number(&reply, "head")?;
+                if !entries.is_empty() && head < previous {
+                    return Err(refusal("verify_failed"));
+                }
+                Ok(json!({"head":head,"entries":entries}))
+            }
+            "claim.read" | "claim.move" | "claim.force" => {
+                let subject = Subject::parse(text(params, "subject")?).map_err(|_| invalid())?;
+                let row_key = self.stable()?.row_key(&subject);
+                let result = self.claim(transport, method, params, &row_key);
+                result.map_err(|mut e| {
+                    e["subject"] = json!(subject.as_str());
+                    e
+                })
+            }
+            _ => Err(invalid()),
+        }
+    }
+    fn claim(
+        &self,
+        transport: &dyn Transport,
+        method: &str,
+        params: &Value,
+        row_key: &[u8; 32],
+    ) -> Result<Value> {
+        if method == "claim.read" {
+            let reply = match transport.request(&format!("claim/{}", hex(row_key)), None) {
+                Err(e) if e["error"] == "unavailable" => {
+                    return self.local.cached(self.root, row_key)
+                }
+                other => other?,
+            };
+            let epoch = number(&reply, "epoch")?;
+            if epoch == 0 {
+                return self.local.confirmed(
+                    self.root,
+                    row_key,
+                    0,
+                    false,
+                    json!({"absent":true,"epoch":0}),
+                );
+            }
+            let envelope = Envelope::decode_claim(&bytes(&reply, "envelope")?).map_err(crypto)?;
+            let chain = match transport.chain() {
+                Err(e) if e["error"] == "unavailable" => {
+                    return self.local.cached(self.root, row_key)
+                }
+                other => other?,
+            };
+            self.verify(&envelope, &chain)?;
+            let Header::Claim {
+                common,
+                row_key: signed_row,
+                kind,
+                epoch: signed_epoch,
+                holder,
+            } = &envelope.header
+            else {
+                return Err(refusal("verify_failed"));
+            };
+            if signed_row != row_key || *signed_epoch != epoch {
+                return Err(refusal("verify_failed"));
+            }
+            let payload = open_claim(&envelope, |e| self.ks.bmk_for_epoch(e)).map_err(crypto)?;
+            let mut view = json!({"epoch":epoch,"holder":hex(holder),"signer":hex(&common.signer),"kind":match kind { ClaimKind::Move => "move", ClaimKind::Force => "force" },"cut":hex(&payload.cut),"key_id":{"family":"bmk","epoch":common.key_id.epoch}});
+            if let Some(reason) = payload.reason {
+                view["reason"] = json!(reason);
+            }
+            return self.local.confirmed(
+                self.root,
+                row_key,
+                epoch,
+                *holder == self.ks.device_pseudonym,
+                view,
+            );
+        }
+        let request_id = id(params, "request_id")?;
+        let holder = id(params, "to_device")?;
+        let expected_epoch = number(params, "expected_epoch")?;
+        let kind = if method == "claim.move" {
+            ClaimKind::Move
+        } else {
+            ClaimKind::Force
+        };
+        let cut = capped(params, "cut", limits::CUT_CAP)?;
+        let reason = if kind == ClaimKind::Force {
+            Some(text(params, "reason")?.to_owned())
+        } else {
+            None
+        };
+        let payload = ClaimPayload { cut, reason };
+        let digest = self
+            .stable()?
+            .request_digest(&DigestRequest::Claim {
+                id: &request_id,
+                signer: &self.ks.device_pseudonym,
+                expected_epoch,
+                row_key,
+                holder: &holder,
+                kind,
+                payload: &payload,
+            })
+            .map_err(crypto)?;
+        let envelope = seal_claim(
+            Header::Claim {
+                common: self.common()?,
+                row_key: *row_key,
+                kind,
+                epoch: expected_epoch.checked_add(1).ok_or_else(invalid)?,
+                holder,
+            },
+            &payload,
+            &self
+                .ks
+                .write_key()
+                .ok_or_else(|| refusal("key_unavailable"))?
+                .1,
+            &ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed),
+        )
+        .map_err(crypto)?;
+        if kind == ClaimKind::Move && holder != self.ks.device_pseudonym {
+            self.local
+                .pending(self.root, row_key, expected_epoch, request_id)?;
+        }
+        let reply = transport.request(
+            "claim/change",
+            Some(
+                MutationRequest {
+                    request_id,
+                    digest,
+                    envelope,
+                }
+                .encode(),
+            ),
+        )?;
+        let epoch = number(&reply, "epoch")?;
+        self.local.outcome(self.root, row_key, epoch, request_id)?;
+        Ok(json!({"epoch":epoch}))
+    }
+}
+
+struct CloudTransport<'a> {
+    params: &'a Value,
+    ks: &'a crate::keystore::Keystore,
+    kf: &'a crate::keystore::KeystoreFile,
+    target: std::cell::OnceCell<crate::cloud::CloudTarget>,
+}
+impl CloudTransport<'_> {
+    fn target(&self) -> Result<&crate::cloud::CloudTarget> {
+        if self.target.get().is_none() {
+            let target = crate::cloud_worker_target_or_reason(self.params, self.ks, Some(self.kf))
+                .map_err(|_| refusal("unavailable"))?;
+            self.target
+                .set(target)
+                .map_err(|_| refusal("unavailable"))?;
+        }
+        self.target.get().ok_or_else(|| refusal("unavailable"))
+    }
+}
+fn cloud_error(error: crate::cloud::CloudError) -> Value {
+    if let crate::cloud::CloudError::Rejected(_, body) = error {
+        if let Ok(value) = serde_json::from_str::<Value>(&body) {
+            if value["error"].is_string() {
+                return value;
+            }
+        }
+    }
+    refusal("unavailable")
+}
+impl Transport for CloudTransport<'_> {
+    fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value> {
+        self.target()?
+            .agent_sync_request(self.ks.account_id, path, body)
+            .map_err(cloud_error)
+    }
+    fn chain(&self) -> Result<Vec<engram_core::control::ControlRecord>> {
+        self.target()?
+            .get_chain(&self.ks.account_id, 0)
+            .map_err(cloud_error)?
+            .iter()
+            .map(|wire| {
+                engram_core::control::record_from_bytes(wire)
+                    .ok_or_else(|| refusal("verify_failed"))
+            })
+            .collect()
+    }
+}
+pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Result<Value> {
+    let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;
+    let kf = state
+        .keystore
+        .as_ref()
+        .ok_or_else(|| refusal("unavailable"))?;
+    let transport = CloudTransport {
+        params,
+        ks: &ks,
+        kf,
+        target: std::cell::OnceCell::new(),
+    };
+    Context {
+        ks: &ks,
+        root: &kf.data_dir(),
+        local: &state.agent_claims,
+    }
+    .execute(&transport, method, params)
+}
+
+#[derive(Clone)]
+pub struct Binding {
+    pub epoch: u32,
+    pub principal: Option<subc_protocol::Principal>,
+    pub scoped: bool,
+}
+/// The service id is the only routing distinction from management.
+pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
+    let value = serde_json::to_value(target).unwrap_or(Value::Null);
+    value["kind"] == "internal_service" && value["service_id"] == SERVICE_ID
+}
+pub async fn serve(
+    frame: subc_protocol::Frame,
+    writer: &tokio::sync::mpsc::Sender<subc_protocol::Frame>,
+    state: &std::sync::Arc<crate::EngramState>,
+) -> std::result::Result<(), crate::ModuleError> {
+    let binding = state
+        .agent_routes
+        .lock()
+        .ok()
+        .and_then(|routes| routes.get(&frame.header.channel).cloned());
+    let request = serde_json::from_slice::<crate::ManagementRequest>(&frame.body).ok();
+    let result = match (binding, request) {
+        (Some(binding), Some(request))
+            if binding.epoch == frame.header.epoch
+                && METHODS.contains(&request.method.as_str())
+                && admit(
+                    binding.principal.as_ref(),
+                    binding.scoped,
+                    &request.method,
+                    request.params["subject"].as_str(),
+                ) =>
+        {
+            let state = std::sync::Arc::clone(state);
+            tokio::task::spawn_blocking(move || execute(&state, &request.method, &request.params))
+                .await
+                .map_err(|e| crate::ModuleError::Message(e.to_string()))?
+        }
+        _ => Err(refusal("caller_forbidden")),
+    };
+    let (ty, body) = match result {
+        Ok(value) => (subc_protocol::FrameType::Response, json!({"result":value})),
+        Err(error) => {
+            let mut value = error;
+            value["code"] = value["error"].clone();
+            value["message"] = value["error"].clone();
+            (subc_protocol::FrameType::Error, value)
+        }
+    };
+    let reply = subc_protocol::Frame::build_with_version(
+        frame.header.ver,
+        ty,
+        frame.header.flags,
+        frame.header.channel,
+        frame.header.epoch,
+        frame.header.corr,
+        serde_json::to_vec(&body).map_err(crate::ModuleError::Json)?,
+    )
+    .map_err(|e| crate::ModuleError::Message(e.to_string()))?;
+    crate::send(writer, reply).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::control::{record_hash, sign_record, ControlRecord, RecordBody};
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "engram-agent-sync-{}-{}",
+                std::process::id(),
+                hex(&fresh_nonce().unwrap())
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    pub(super) struct Fixture {
+        dir: TempDir,
+        pub(super) ks: crate::keystore::Keystore,
+        chain: Vec<ControlRecord>,
+        local: LocalClaims,
+    }
+    impl Fixture {
+        pub(super) fn new() -> Self {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+            let genesis = sign_record(
+                [0; 32],
+                0,
+                &key,
+                RecordBody::Genesis {
+                    account_id: [1; 16],
+                    keyset_id: [2; 16],
+                    device_pseudonym: [3; 16],
+                    recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    bmk_commitment: engram_core::control::bmk_commitment(&[2; 16], 0, &[5; 32]),
+                    wrapper_locator: [6; 32],
+                    ts: 1,
+                },
+            );
+            let ks = crate::keystore::Keystore {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                device_pseudonym: [3; 16],
+                device_seed: [4; 32],
+                pending_device_seed: None,
+                bmks: vec![(0, [5; 32])],
+                wrapper_locator: [6; 32],
+                control_head: record_hash(&genesis),
+                control_seq: 0,
+                account_generation: 0,
+                cloud_quota_bytes: None,
+                genesis_wire: vec![],
+                wrapper_wire: vec![],
+                roster_devices: vec![(key.verifying_key().to_bytes(), [3; 16])],
+                cloud_purged: false,
+                genesis_recovery_confirmed: true,
+                unknown: Default::default(),
+            };
+            Self {
+                dir: TempDir::new(),
+                ks,
+                chain: vec![genesis],
+                local: LocalClaims::default(),
+            }
+        }
+        fn context(&self) -> Context<'_> {
+            Context {
+                ks: &self.ks,
+                root: self.dir.path(),
+                local: &self.local,
+            }
+        }
+        fn row(&self) -> [u8; 32] {
+            self.context()
+                .stable()
+                .unwrap()
+                .row_key(&Subject::parse("agent:test").unwrap())
+        }
+        fn claim(&self, epoch: u64, holder: [u8; 16]) -> Value {
+            let envelope = seal_claim(
+                Header::Claim {
+                    common: self.context().common().unwrap(),
+                    row_key: self.row(),
+                    kind: ClaimKind::Force,
+                    epoch,
+                    holder,
+                },
+                &ClaimPayload {
+                    cut: vec![8],
+                    reason: Some("take".into()),
+                },
+                &[5; 32],
+                &ed25519_dalek::SigningKey::from_bytes(&[4; 32]),
+            )
+            .unwrap();
+            json!({"epoch":epoch,"envelope":hex(&envelope.encode())})
+        }
+    }
+    type RequestHook<'a> = dyn Fn(&str, Option<Vec<u8>>) -> Result<Value> + 'a;
+    struct Stub<'a> {
+        chain: &'a [ControlRecord],
+        request: Box<RequestHook<'a>>,
+    }
+    impl Transport for Stub<'_> {
+        fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value> {
+            (self.request)(path, body)
+        }
+        fn chain(&self) -> Result<Vec<ControlRecord>> {
+            Ok(self.chain.to_vec())
+        }
+    }
+    fn read() -> Value {
+        json!({"subject":"agent:test"})
+    }
+    fn change(method: &str, expected_epoch: u64, request: u8, holder: [u8; 16]) -> Value {
+        let mut p = json!({"subject":"agent:test","expected_epoch":expected_epoch,"request_id":hex(&[request;16]),"to_device":hex(&holder),"cut":"08"});
+        if method == "claim.force" {
+            p["reason"] = json!("take");
+        }
+        p
+    }
+    #[test]
+    fn caller_check_uniform_policy() {
+        let reserved = |name: &str| subc_protocol::Principal::Reserved {
+            module_id: name.into(),
+        };
+        let direct: subc_protocol::Principal =
+            serde_json::from_value(json!({"kind":"direct"})).unwrap();
+        for method in METHODS {
+            assert!(!admit(None, false, method, Some("agent:test")));
+            assert_eq!(
+                admit(Some(&direct), false, method, Some("agent:test")),
+                *method == "claim.read"
+            );
+        }
+        assert!(admit(
+            Some(&reserved("entorhinal")),
+            false,
+            "identity_log.append",
+            None
+        ));
+        assert!(!admit(
+            Some(&reserved("prefrontal-core")),
+            false,
+            "identity_log.append",
+            None
+        ));
+        assert!(admit(
+            Some(&reserved("prefrontal-core")),
+            false,
+            "claim.move",
+            Some("agent:test")
+        ));
+        assert!(!admit(
+            Some(&reserved("entorhinal")),
+            false,
+            "claim.move",
+            Some("agent:test")
+        ));
+        assert!(admit(
+            Some(&reserved("plexus")),
+            false,
+            "claim.force",
+            Some("role:connector_home")
+        ));
+        assert!(!admit(
+            Some(&reserved("prefrontal-core")),
+            false,
+            "claim.force",
+            Some("role:connector_home")
+        ));
+        assert!(!admit(
+            Some(&reserved("entorhinal")),
+            true,
+            "identity_log.read",
+            None
+        ));
+        assert!(admit(Some(&direct), true, "claim.read", None));
+    }
+    #[test]
+    fn decoded_caps_before_network_io() {
+        let f = Fixture::new();
+        let stub = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| panic!("over-cap request reached network")),
+        };
+        let mut p = json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"snapshot","data":hex(&vec![7;limits::ENTRY_DATA_CAP+1])}});
+        assert_eq!(
+            f.context()
+                .execute(&stub, "identity_log.append", &p)
+                .unwrap_err()["error"],
+            "too_large"
+        );
+        p = change("claim.force", 0, 1, [3; 16]);
+        p["cut"] = json!(hex(&vec![0; limits::CUT_CAP + 1]));
+        assert_eq!(
+            f.context().execute(&stub, "claim.force", &p).unwrap_err()["error"],
+            "too_large"
+        );
+        p["cut"] = json!("");
+        p["reason"] = json!("x".repeat(limits::REASON_CAP + 1));
+        assert_eq!(
+            f.context().execute(&stub, "claim.force", &p).unwrap_err()["error"],
+            "too_large"
+        );
+    }
+    #[test]
+    fn both_log_kinds_round_trip_at_decoded_cap() {
+        let f = Fixture::new();
+        for kind in ["change", "snapshot"] {
+            let saved = std::cell::RefCell::new(None);
+            let stub = Stub {
+                chain: &f.chain,
+                request: Box::new(|path, body| {
+                    if path == "identity-log/append" {
+                        let request = MutationRequest::decode(&body.unwrap(), false).unwrap();
+                        *saved.borrow_mut() = Some(request.envelope);
+                        Ok(json!({"position":1,"replayed":false}))
+                    } else {
+                        Ok(
+                            json!({"head":1,"entries":[{"position":1,"envelope":hex(&saved.borrow().as_ref().unwrap().encode())}]}),
+                        )
+                    }
+                }),
+            };
+            let data = hex(&vec![7; limits::ENTRY_DATA_CAP]);
+            assert_eq!(f.context().execute(&stub,"identity_log.append",&json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":kind,"data":data}})).unwrap(),json!({"position":1}));
+            let result = f
+                .context()
+                .execute(&stub, "identity_log.read", &json!({"after":0,"limit":128}))
+                .unwrap();
+            assert_eq!(result["entries"][0]["kind"], kind);
+            assert_eq!(result["entries"][0]["entry"], data);
+        }
+    }
+    #[test]
+    fn claim_caps_round_trip_and_row_binding_is_verified() {
+        let f = Fixture::new();
+        let saved = std::cell::RefCell::new(None);
+        let stub = Stub {
+            chain: &f.chain,
+            request: Box::new(|path, body| {
+                if path == "claim/change" {
+                    let request = MutationRequest::decode(&body.unwrap(), true).unwrap();
+                    *saved.borrow_mut() = Some(request.envelope);
+                    Ok(json!({"epoch":1,"replayed":false}))
+                } else {
+                    Ok(
+                        json!({"epoch":1,"envelope":hex(&saved.borrow().as_ref().unwrap().encode())}),
+                    )
+                }
+            }),
+        };
+        let mut p = change("claim.force", 0, 1, [3; 16]);
+        p["cut"] = json!(hex(&vec![7; limits::CUT_CAP]));
+        p["reason"] = json!("x".repeat(limits::REASON_CAP));
+        f.context().execute(&stub, "claim.force", &p).unwrap();
+        assert_eq!(
+            f.local.cached(f.dir.path(), &f.row()).unwrap()["held_here"],
+            false
+        );
+        let result = f.context().execute(&stub, "claim.read", &read()).unwrap();
+        assert_eq!(result["cut"], p["cut"]);
+        assert_eq!(result["reason"], p["reason"]);
+        assert_eq!(result["held_here"], true);
+        let error = f
+            .context()
+            .execute(&stub, "claim.read", &json!({"subject":"agent:another"}))
+            .unwrap_err();
+        assert_eq!(error["error"], "verify_failed");
+        assert_eq!(error["subject"], "agent:another");
+        saved.borrow_mut().as_mut().unwrap().ciphertext[0] ^= 1;
+        assert_eq!(
+            f.context()
+                .execute(&stub, "claim.read", &read())
+                .unwrap_err()["error"],
+            "verify_failed"
+        );
+    }
+    #[test]
+    fn cached_hold_after_confirmed_read() {
+        let f = Fixture::new();
+        let stub = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
+        };
+        assert_eq!(
+            f.context().execute(&stub, "claim.read", &read()).unwrap()["held_here"],
+            true
+        );
+        let offline = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Err(refusal("unavailable"))),
+        };
+        let result = f
+            .context()
+            .execute(&offline, "claim.read", &read())
+            .unwrap();
+        assert_eq!(result["held_here"], true);
+        assert_eq!(result["source"], "cached");
+    }
+    #[test]
+    fn release_pending_in_flight_probe_and_restart() {
+        let f = Fixture::new();
+        let cloud = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
+        };
+        f.context().execute(&cloud, "claim.read", &read()).unwrap();
+        let in_flight = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| {
+                // This probe runs inside send, before a reply or transport error exists.
+                assert_eq!(
+                    f.context().execute(&cloud, "claim.read", &read()).unwrap()["held_here"],
+                    false
+                );
+                let restarted = LocalClaims::default();
+                let context = Context {
+                    ks: &f.ks,
+                    root: f.dir.path(),
+                    local: &restarted,
+                };
+                assert_eq!(
+                    context.execute(&cloud, "claim.read", &read()).unwrap()["held_here"],
+                    false
+                );
+                Err(refusal("unavailable"))
+            }),
+        };
+        assert!(f
+            .context()
+            .execute(
+                &in_flight,
+                "claim.move",
+                &change("claim.move", 1, 2, [9; 16])
+            )
+            .is_err());
+        let retry = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(json!({"epoch":2,"replayed":true}))),
+        };
+        f.context()
+            .execute(&retry, "claim.move", &change("claim.move", 1, 2, [9; 16]))
+            .unwrap();
+        assert!(matches!(
+            LocalClaims::load(f.dir.path(), &f.row()).unwrap().ownership,
+            Ownership::Released { epoch: 2 }
+        ));
+    }
+    #[test]
+    fn lost_reply_force_never_establishes_cached_hold() {
+        let f = Fixture::new();
+        let lost = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, body| {
+                assert!(body.is_some());
+                Err(refusal("unavailable"))
+            }),
+        };
+        assert!(f
+            .context()
+            .execute(&lost, "claim.force", &change("claim.force", 0, 1, [3; 16]))
+            .is_err());
+        let restarted = LocalClaims::default();
+        let context = Context {
+            ks: &f.ks,
+            root: f.dir.path(),
+            local: &restarted,
+        };
+        let retry = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(json!({"epoch":1,"replayed":true}))),
+        };
+        context
+            .execute(&retry, "claim.force", &change("claim.force", 0, 1, [3; 16]))
+            .unwrap();
+        let offline = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Err(refusal("unavailable"))),
+        };
+        assert_eq!(
+            context.execute(&offline, "claim.read", &read()).unwrap()["held_here"],
+            false
+        );
+    }
+    #[test]
+    fn floor_kept_across_stale_writes_and_restart() {
+        let f = Fixture::new();
+        let receipt = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(json!({"epoch":1,"replayed":true}))),
+        };
+        f.context()
+            .execute(
+                &receipt,
+                "claim.force",
+                &change("claim.force", 0, 1, [3; 16]),
+            )
+            .unwrap();
+        let newer = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(f.claim(2, [9; 16]))),
+        };
+        f.context().execute(&newer, "claim.read", &read()).unwrap();
+        f.context()
+            .execute(
+                &receipt,
+                "claim.force",
+                &change("claim.force", 0, 1, [3; 16]),
+            )
+            .unwrap();
+        for stale_move in [false, true] {
+            if stale_move {
+                let refused = Stub {
+                    chain: &f.chain,
+                    request: Box::new(|_, _| {
+                        Err(json!({"error":"epoch_moved","epoch":2,"holder":hex(&[9;16])}))
+                    }),
+                };
+                assert!(f
+                    .context()
+                    .execute(&refused, "claim.move", &change("claim.move", 1, 2, [9; 16]))
+                    .is_err());
+            }
+            for response in [f.claim(1, [3; 16]), json!({"epoch":0})] {
+                let stale = Stub {
+                    chain: &f.chain,
+                    request: Box::new(|_, _| Ok(response.clone())),
+                };
+                assert_eq!(
+                    f.context()
+                        .execute(&stale, "claim.read", &read())
+                        .unwrap_err()["error"],
+                    "verify_failed"
+                );
+                let restarted = LocalClaims::default();
+                assert_eq!(
+                    Context {
+                        ks: &f.ks,
+                        root: f.dir.path(),
+                        local: &restarted
+                    }
+                    .execute(&stale, "claim.read", &read())
+                    .unwrap_err()["error"],
+                    "verify_failed"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use subc_protocol::{
+        BindIdentity, Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION,
+    };
+    use subc_transport::{
+        authenticate_client, connection_file, read_frame, write_frame, ConnectionInfo, Endpoint,
+        SCHEMA_VERSION,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+    async fn connect(path: &Path) -> TcpStream {
+        let conn = connection_file::read(path).unwrap();
+        let endpoint = &conn.endpoints[0];
+        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .unwrap();
+        authenticate_client(&mut stream, &conn, Duration::from_secs(5))
+            .await
+            .unwrap();
+        stream
+    }
+    async fn receive(stream: &mut TcpStream) -> Frame {
+        tokio::time::timeout(Duration::from_secs(30), read_frame(stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+    async fn rpc(
+        stream: &mut TcpStream,
+        channel: u16,
+        epoch: u32,
+        corr: u64,
+        body: Value,
+    ) -> Frame {
+        write_frame(
+            stream,
+            &Frame::build(
+                FrameType::Request,
+                Flags::new(false, Priority::Interactive, false),
+                channel,
+                epoch,
+                corr,
+                serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        loop {
+            let frame = receive(stream).await;
+            if frame.header.corr == corr
+                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            {
+                return frame;
+            }
+        }
+    }
+    async fn open(stream: &mut TcpStream, path: &Path, consumer: Option<Value>) -> (u16, u32) {
+        let mut body = json!({"op":"route.open","target":{"kind":"internal_service","module_id":"engram","service_id":SERVICE_ID},"identity":BindIdentity::new(path,"agent-sync-test","direct")});
+        if let Some(value) = consumer {
+            body["consumer_identity"] = value;
+        }
+        let frame = rpc(stream, 0, 0, 2, body).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        let value: Value = serde_json::from_slice(&frame.body).unwrap();
+        (
+            value["route_channel"].as_u64().unwrap() as u16,
+            value["route_epoch"].as_u64().unwrap() as u32,
+        )
+    }
+    #[tokio::test]
+    #[ignore = "subprocess entry point, exercised by real_daemon_reserved_and_direct_routes"]
+    async fn reserved_client_child() {
+        let path = PathBuf::from(std::env::var("AGENT_SYNC_TEST_CONNECTION").unwrap());
+        let nonce = crate::StartupLaunchNonce::read().unwrap().unwrap();
+        let mut stream = connect(&path).await;
+        let mut manifest = crate::manifest("entorhinal");
+        manifest.provenance.as_mut().unwrap().launch_nonce_source = Some(nonce.source.clone());
+        let hello = ModuleHelloBody {
+            manifest,
+            protocol_ver: PROTOCOL_VERSION,
+            control_ops: None,
+            launch_nonce: Some(nonce.value.clone()),
+        };
+        write_frame(
+            &mut stream,
+            &Frame::build(
+                FrameType::Hello,
+                crate::control_flags(),
+                0,
+                0,
+                1,
+                serde_json::to_vec(&hello).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receive(&mut stream).await.header.ty, FrameType::HelloAck);
+        let _module_connection = stream;
+        let mut stream = connect(&path).await;
+        let (channel, epoch) = open(
+            &mut stream,
+            &path,
+            Some(json!({"kind":"module","module_id":"entorhinal","launch_nonce":nonce.value})),
+        )
+        .await;
+        let reply = rpc(
+            &mut stream,
+            channel,
+            epoch,
+            3,
+            json!({"method":"claim.read","params":{"subject":"agent:test","captureOnly":true}}),
+        )
+        .await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["result"]["held_here"], false);
+        let reply = rpc(&mut stream,channel,epoch,4,json!({"method":"identity_log.append","params":{"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"change","data":hex(&vec![0;limits::ENTRY_DATA_CAP+1])}}})).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "too_large");
+        std::fs::write(path.with_extension("reserved-ok"), b"ok").unwrap();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_daemon_reserved_and_direct_routes() {
+        use subc_daemon::{
+            serve_listener, ControlHandler, ModuleSpec, Registry, RestartPolicy, Router,
+            ServerAuth, Supervisor, SupervisorHandle,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "engram-agent-daemon-{}-{}",
+            std::process::id(),
+            hex(&fresh_nonce().unwrap())
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("connection.json");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let conn = ConnectionInfo {
+            schema: SCHEMA_VERSION,
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: subc_transport::generate_key().unwrap(),
+            daemon_id: subc_transport::generate_daemon_id().unwrap(),
+            pid: std::process::id(),
+            daemon_ver: "agent-sync-test".into(),
+            wire_version: Some(PROTOCOL_VERSION),
+        };
+        subc_transport::write_atomic(&path, &conn).unwrap();
+        let registry = Arc::new(Registry::default());
+        let handle = SupervisorHandle::new();
+        let control = ControlHandler::new(registry.clone()).with_supervisor(handle.clone());
+        let daemon = tokio::spawn(serve_listener(
+            listener,
+            Arc::new(Router::with_control_handler(Arc::new(control))),
+            ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver),
+        ));
+        let mut module = connect(&path).await;
+        let hello = ModuleHelloBody {
+            manifest: crate::manifest("engram"),
+            protocol_ver: PROTOCOL_VERSION,
+            control_ops: None,
+            launch_nonce: None,
+        };
+        write_frame(
+            &mut module,
+            &Frame::build(
+                FrameType::Hello,
+                crate::control_flags(),
+                0,
+                0,
+                1,
+                serde_json::to_vec(&hello).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receive(&mut module).await.header.ty, FrameType::HelloAck);
+        let fixture = super::tests::Fixture::new();
+        let kf = crate::keystore::KeystoreFile::new(&root.join("data"));
+        kf.store_recovered(&fixture.ks).unwrap();
+        let state = Arc::new(crate::EngramState {
+            keystore: Some(kf),
+            ..Default::default()
+        });
+        let (mut reader, mut writer) = module.into_split();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let writes = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                write_frame(&mut writer, &frame).await.unwrap();
+            }
+        });
+        let module_task = tokio::spawn(async move {
+            while let Some(frame) = read_frame(&mut reader).await.unwrap() {
+                crate::handle_frame(frame, &tx, &state).await.unwrap();
+            }
+        });
+        let executable = std::env::current_exe().unwrap();
+        let script = format!("exec '{}' --exact agent_sync::daemon_tests::reserved_client_child --ignored --nocapture",executable.display());
+        let spec = ModuleSpec {
+            module_id: "entorhinal".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+            env: vec![
+                (
+                    "AGENT_SYNC_TEST_CONNECTION".into(),
+                    path.display().to_string(),
+                ),
+                (
+                    "XDG_DATA_HOME".into(),
+                    root.join("data").display().to_string(),
+                ),
+                (
+                    "XDG_RUNTIME_DIR".into(),
+                    root.join("runtime").display().to_string(),
+                ),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    root.join("config").display().to_string(),
+                ),
+            ],
+            reserved: true,
+            reserved_prefixes: vec![],
+            protocol: Default::default(),
+            overlap: Default::default(),
+        };
+        let child = Supervisor::new(
+            registry.clone(),
+            RestartPolicy::new(0, Duration::from_millis(50)),
+        )
+        .with_handle(handle)
+        .with_connection_file_path(&path)
+        .spawn(spec)
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if path.with_extension("reserved-ok").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reserved client must finish its real route assertions");
+        let mut direct = connect(&path).await;
+        let (channel, epoch) = open(&mut direct, &path, None).await;
+        let frame = rpc(
+            &mut direct,
+            channel,
+            epoch,
+            3,
+            json!({"method":"identity_log.append","params":{"principal":"reserved:entorhinal"}}),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], "caller_forbidden");
+        let frame = rpc(
+            &mut direct,
+            channel,
+            epoch,
+            4,
+            json!({"method":"claim.read","params":{"subject":"agent:test","captureOnly":true}}),
+        )
+        .await;
+        assert_eq!(frame.header.ty, FrameType::Response);
+        drop(child);
+        module_task.abort();
+        writes.abort();
+        daemon.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

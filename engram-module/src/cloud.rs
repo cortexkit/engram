@@ -1552,6 +1552,35 @@ impl CloudTarget {
         Ok(target)
     }
 
+    /// Send an identity-log or claim request using the shared binary mutation format.
+    pub fn agent_sync_request(
+        &self,
+        account_id: [u8; 16],
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/a/{}/{}", self.base_url, hex(&account_id), path);
+        let request = match body {
+            Some(body) => self
+                .client()
+                .post(url)
+                .header("content-type", "application/octet-stream")
+                .body(body),
+            None => self.client().get(url),
+        };
+        let reply = exchange(
+            request
+                .timeout(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
+                .bearer_auth(self.bearer()),
+        )
+        .map_err(AttemptError::into_cloud_error)?;
+        if reply.status != 200 {
+            return Err(CloudError::Rejected(reply.status, reply.error_text()));
+        }
+        serde_json::from_slice(&reply.body)
+            .map_err(|error| CloudError::Http(format!("bad agent-sync response: {error}")))
+    }
+
     /// Send one `/session` operation. Operations whose exact replay the Worker
     /// answers as success are retried after a transport loss; the rest are sent
     /// once (see `session_operation_replays`).
@@ -3725,6 +3754,114 @@ mod tests {
             .unwrap();
         server.join().unwrap();
         response
+    }
+
+    #[test]
+    fn agent_sync_http_contract_binary_mutations_and_json_refusals() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (method, path, payload, status, response) in [
+                (
+                    "POST",
+                    "identity-log/append",
+                    Some(vec![0, 255, 1]),
+                    "200 OK",
+                    r#"{"position":1,"replayed":false}"#,
+                ),
+                (
+                    "GET",
+                    "identity-log?after=0&limit=128",
+                    None,
+                    "200 OK",
+                    r#"{"head":0,"entries":[]}"#,
+                ),
+                (
+                    "POST",
+                    "claim/change",
+                    Some(vec![3, 0, 255]),
+                    "409 Conflict",
+                    r#"{"error":"epoch_moved","holder":"03030303030303030303030303030303","epoch":2}"#,
+                ),
+                ("GET", "claim/abcd", None, "200 OK", r#"{"epoch":0}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 1024];
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                assert!(headers.starts_with(&format!(
+                    "{} /a/{}/{} http/1.1",
+                    method.to_ascii_lowercase(),
+                    hex(&[2; 16]),
+                    path
+                )));
+                assert!(headers.contains("authorization: bearer worker-token"));
+                if let Some(payload) = payload {
+                    assert!(headers.contains("content-type: application/octet-stream"));
+                    while request.len() < header_end + payload.len() {
+                        let mut buffer = [0; 1024];
+                        let count = stream.read(&mut buffer).unwrap();
+                        assert!(count > 0);
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    assert_eq!(&request[header_end..], payload);
+                }
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+            }
+        });
+        let target = CloudTarget::new(format!("http://{address}"), "expired-jwt".into(), None);
+        let credentials = MintCreds {
+            device_seed: [1; 32],
+            account_id: [2; 16],
+            control_head: [3; 32],
+            account_generation: 0,
+            device_pseudonym: [3; 16],
+        };
+        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+        *target.token.lock().unwrap() = Some(TokenState {
+            token: "worker-token".into(),
+            exp_unix: u64::MAX,
+            credentials,
+        });
+        assert_eq!(
+            target
+                .agent_sync_request([2; 16], "identity-log/append", Some(vec![0, 255, 1]))
+                .unwrap()["position"],
+            1
+        );
+        assert_eq!(
+            target
+                .agent_sync_request([2; 16], "identity-log?after=0&limit=128", None)
+                .unwrap()["head"],
+            0
+        );
+        let CloudError::Rejected(409, body) = target
+            .agent_sync_request([2; 16], "claim/change", Some(vec![3, 0, 255]))
+            .unwrap_err()
+        else {
+            panic!("expected typed Worker refusal");
+        };
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"], "epoch_moved");
+        assert_eq!(body["epoch"], 2);
+        assert_eq!(
+            target
+                .agent_sync_request([2; 16], "claim/abcd", None)
+                .unwrap()["epoch"],
+            0
+        );
+        server.join().unwrap();
     }
 
     #[test]

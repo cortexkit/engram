@@ -18,6 +18,7 @@
 //! surface will expose; ops answer honestly from real state or return
 //! typed not-implemented errors — never fabricated results.
 
+mod agent_sync;
 mod capture_hold;
 mod cloud;
 mod config;
@@ -1836,6 +1837,8 @@ struct EngramState {
     /// lock discipline: insert/remove/scan only, never held across work.
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
     session_lane: std::sync::Mutex<()>,
+    agent_claims: agent_sync::LocalClaims,
+    agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
 }
 
 #[cfg(test)]
@@ -1857,6 +1860,8 @@ impl Default for EngramState {
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
+            agent_claims: Default::default(),
+            agent_routes: Default::default(),
         }
     }
 }
@@ -13474,6 +13479,8 @@ where
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
+        agent_claims: Default::default(),
+        agent_routes: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
     });
     if let Some(keystore) = &state.keystore {
@@ -14347,7 +14354,12 @@ async fn handle_frame(
             Ok(true)
         }
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
-        FrameType::Goodbye => Ok(true), // route goodbye: no per-route state to tear down.
+        FrameType::Goodbye => {
+            if let Ok(mut routes) = state.agent_routes.lock() {
+                routes.remove(&frame.header.channel);
+            }
+            Ok(true)
+        }
         FrameType::Request if frame.header.channel == 0 => {
             handle_control_request(frame, writer, state).await?;
             Ok(true)
@@ -14364,8 +14376,18 @@ async fn handle_frame(
             // the runs themselves.
             let writer = writer.clone();
             let state = Arc::clone(state);
+            let agent_route = state
+                .agent_routes
+                .lock()
+                .map(|routes| routes.contains_key(&frame.header.channel))
+                .unwrap_or(false);
             tokio::spawn(async move {
-                if let Err(error) = handle_management_request(frame, &writer, &state).await {
+                let result = if agent_route {
+                    agent_sync::serve(frame, &writer, &state).await
+                } else {
+                    handle_management_request(frame, &writer, &state).await
+                };
+                if let Err(error) = result {
                     eprintln!("engram: management request handling failed: {error}");
                 }
             });
@@ -14407,8 +14429,43 @@ async fn handle_control_request(
     };
     let response_body = match request {
         ModuleControlRequest::RouteBind {
-            scope, principal, ..
+            route_channel,
+            epoch,
+            target,
+            scope,
+            principal,
+            ..
         } => {
+            if let Ok(mut routes) = state.agent_routes.lock() {
+                routes.remove(&route_channel);
+            }
+            if agent_sync::is_target(&target) {
+                state
+                    .agent_routes
+                    .lock()
+                    .map_err(|_| ModuleError::Message("agent-sync route lock poisoned".into()))?
+                    .insert(
+                        route_channel,
+                        agent_sync::Binding {
+                            epoch,
+                            principal,
+                            scoped: scope.is_some(),
+                        },
+                    );
+                let body = serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
+                    .map_err(ModuleError::Json)?;
+                let reply = Frame::build_with_version(
+                    frame.header.ver,
+                    FrameType::Response,
+                    control_flags(),
+                    0,
+                    0,
+                    frame.header.corr,
+                    body,
+                )
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+                return send(writer, reply).await;
+            }
             // Accept unscoped direct binds because the operator CLI has no way to
             // attest a human operator yet. Direct proves only possession of the
             // connection key; another local process can hold it too.
@@ -14618,6 +14675,19 @@ async fn handle_management_request(
             .await;
         }
     };
+
+    if agent_sync::METHODS.contains(&request.method.as_str()) {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "caller_forbidden",
+            "caller_forbidden",
+        )
+        .await;
+    }
 
     // Track this op for the health lane's oldest-in-flight metric; the
     // guard drops on every return path (including early errors).
@@ -15043,7 +15113,12 @@ fn manifest(module_id: &str) -> ModuleManifest {
     // self_signals did one wave ago.
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
     .protocol_ver(PROTOCOL_VERSION)
-    .provides(vec![ProviderRole::ManagementSurface {
+    .provides(vec![ProviderRole::InternalService {
+        service_id: agent_sync::SERVICE_ID.into(),
+        transport: subc_protocol::manifest::InternalTransport::Bulk,
+        agent_facing: false,
+        operations: agent_sync::METHODS.iter().map(|s| (*s).into()).collect(),
+    }, ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would
             // park channel-0 health probes behind it until the supervisor tore
@@ -24041,6 +24116,8 @@ mod tests {
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
                 session_lane: Default::default(),
+                agent_claims: Default::default(),
+                agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
             },
         )
