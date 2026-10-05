@@ -1350,6 +1350,10 @@ fn classify_renewal_readback(
     } else if read.expiry_do_ms == renewal_deadline_unix_ms {
         RenewalReadback::Retryable
     } else {
+        // Our holder and term, but an expiry earlier than one the server
+        // already signed to us: the server's state went backwards. That is
+        // not a plain expiry, so it is recorded as foreign_holder to stop
+        // automatic re-acquisition until a person looks.
         RenewalReadback::Lost(engram_store::LeaseLossCause::ForeignHolder)
     }
 }
