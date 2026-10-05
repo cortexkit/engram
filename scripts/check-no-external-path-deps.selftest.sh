@@ -45,8 +45,10 @@ expect_pass() {
 expect_fail() {
   local label="$1" expected="$2" output
   refresh_lock
-  if output="$("$checker" "$workspace" 2>&1)"; then
-    echo "self-test FAILED: $label should fail" >&2
+  local status=0
+  output="$("$checker" "$workspace" 2>&1)" || status=$?
+  if [[ "$status" -ne 3 ]]; then
+    printf 'self-test FAILED: %s should exit 3 (violation), got %s\n%s\n' "$label" "$status" "$output" >&2
     exit 1
   fi
   if [[ "$output" != *"$expected"* ]]; then

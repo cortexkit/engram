@@ -59,11 +59,18 @@ for manifest in sorted(manifests):
                     if not inside_repo(resolved):
                         violations.append(f"[{section}] {name.strip()} in {manifest}: {resolved}")
 
-print(f"Cargo path dependency packages checked: {sum(p['source'] is None for p in packages)}")
+checked = sum(p['source'] is None for p in packages)
+print(f"Cargo path dependency packages checked: {checked}")
+# Workspace members are path packages themselves, so a real run always sees
+# at least one; zero means the check looked at nothing.
+if checked == 0:
+    print("external Cargo path dependency check saw no packages")
+    sys.exit(2)
+# Violations exit 3 so that a crash (exit 1) can't pass for a refusal.
 if violations:
     print("external Cargo path dependencies FAILED:")
     for violation in violations:
         print(f"  - {violation}")
-    sys.exit(1)
+    sys.exit(3)
 print("Cargo path dependency locations are inside the repository")
 PY
