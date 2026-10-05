@@ -38,6 +38,8 @@ pub mod journal_records;
 pub mod jwt;
 pub mod path_identity;
 #[cfg(feature = "client")]
+pub mod private_fs;
+#[cfg(feature = "client")]
 pub mod publish;
 pub mod reference_budget;
 #[cfg(feature = "client")]

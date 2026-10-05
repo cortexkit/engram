@@ -13,7 +13,7 @@
 //!
 //! Serialization is serde_json (local config posture, never wire).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -282,7 +282,7 @@ impl KeystoreFile {
 
     fn write_temp(&self, body: &[u8]) -> Result<TemporaryKeystoreFile, KeystoreError> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+            engram_core::private_fs::create_dir_all(parent)?;
         }
         for _ in 0..16 {
             let mut random = [0u8; 8];
@@ -293,7 +293,10 @@ impl KeystoreFile {
                 std::process::id(),
                 u64::from_le_bytes(random)
             ));
-            let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            let mut file = match engram_core::private_fs::open_options()
+                .create_new(true)
+                .open(&tmp)
+            {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
@@ -589,6 +592,28 @@ mod tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keystore_temp_and_new_data_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir();
+        let dir = root.join("new/data");
+        let file = KeystoreFile::new(&dir);
+        let temp = file.write_temp(b"secret").unwrap();
+        for path in [root.join("new"), dir] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(temp);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn genesis() -> GenesisOutput {

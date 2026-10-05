@@ -339,7 +339,7 @@ impl DedupMap {
         dir: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<(), StageError> {
-        fs::create_dir_all(dir)?;
+        crate::private_fs::create_dir_all(dir)?;
         let body = serde_json::to_vec(self).expect("map serializes");
         let object_id = mint_object_id();
         let ctx = ObjectContext {
@@ -353,10 +353,10 @@ impl DedupMap {
         let mut nonce = [0u8; 24];
         getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
         let wire = seal(bmk, &ctx, &nonce, &body)?;
-        let mut fh = fs::File::create(dir.join("dedup.bin"))?;
+        let mut fh = crate::private_fs::create_file(dir.join("dedup.bin"))?;
         fh.write_all(&wire)?;
         fh.sync_all()?;
-        let mut fh = fs::File::create(dir.join("dedup.id"))?;
+        let mut fh = crate::private_fs::create_file(dir.join("dedup.id"))?;
         fh.write_all(&object_id)?;
         fh.sync_all()?;
         Ok(())
@@ -570,6 +570,30 @@ mod tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dedup_directory_and_sidecars_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir();
+        let dir = root.join("cache/dedup");
+        DedupMap::default()
+            .save(&[9; 32], [1; 16], [2; 16], 0, &dir, &mut || [3; 16])
+            .unwrap();
+        for path in [root.join("cache"), dir.clone()] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        for name in ["dedup.bin", "dedup.id"] {
+            assert_eq!(
+                fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

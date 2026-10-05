@@ -633,6 +633,10 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
     .map_err(|e| DbCaptureError::Open(format!("open source read-only: {e}")))?;
     src.busy_timeout(Duration::ZERO)
         .map_err(|e| DbCaptureError::Open(format!("disable source busy timeout: {e}")))?;
+    // SQLite inherits the database mode for its journal files.
+    crate::private_fs::open_options()
+        .create_new(true)
+        .open(dest)?;
     let mut dst = Connection::open(dest)
         .map_err(|e| DbCaptureError::Open(format!("open snapshot dest: {e}")))?;
 
@@ -1682,12 +1686,14 @@ impl PageMapCache<'_> {
         let Ok(bytes) = serde_json::to_vec(&outcome) else {
             return;
         };
-        if fs::create_dir_all(&self.dir).is_err() {
+        if crate::private_fs::create_dir_all(&self.dir).is_err() {
             return;
         }
         let path = Self::outcome_path(&self.dir, entry_id);
         let temporary = path.with_extension("json.tmp");
-        if fs::write(&temporary, bytes).is_err() || fs::rename(&temporary, &path).is_err() {
+        if crate::private_fs::write(&temporary, bytes).is_err()
+            || fs::rename(&temporary, &path).is_err()
+        {
             let _ = fs::remove_file(&temporary);
         }
     }
@@ -1874,7 +1880,8 @@ impl PageMapCache<'_> {
         })
         .map_err(|error| format!("encode cache file header: {error}"))?;
 
-        fs::create_dir_all(&self.dir).map_err(|error| format!("create cache dir: {error}"))?;
+        crate::private_fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("create cache dir: {error}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1884,7 +1891,7 @@ impl PageMapCache<'_> {
         let path = self.path(&key.entry_id);
         let temporary = path.with_extension("pagemap.tmp");
         let write = || -> std::io::Result<()> {
-            let mut file = fs::File::create(&temporary)?;
+            let mut file = crate::private_fs::create_file(&temporary)?;
             file.write_all(&(file_header.len() as u32).to_le_bytes())?;
             file.write_all(&file_header)?;
             file.write_all(&sealed)?;
@@ -2069,7 +2076,7 @@ impl Staging<'_> {
             })?;
             let slab_pages = slab_pages_for(page_size);
             project_page_map_closure(entry_id, page_count as u64, page_size as u32, head_map)?;
-            fs::create_dir_all(&snapshot_dir)?;
+            crate::private_fs::create_dir_all(&snapshot_dir)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2192,7 +2199,7 @@ impl Staging<'_> {
 
             // Spool the selected pages to private disk storage so sealing happens
             // after COMMIT without retaining a database-sized plaintext heap.
-            let mut copied_pages = fs::OpenOptions::new()
+            let mut copied_pages = crate::private_fs::open_options()
                 .create_new(true)
                 .read(true)
                 .write(true)
@@ -2659,9 +2666,9 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<Vec<StagedItem>, DbCaptureError> {
-        fs::create_dir_all(&self.dir)?;
+        crate::private_fs::create_dir_all(&self.dir)?;
         let snap_dir = self.dir.join("snapshot");
-        fs::create_dir_all(&snap_dir)?;
+        crate::private_fs::create_dir_all(&snap_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3261,6 +3268,82 @@ mod tests {
 
         let expected = fs::read(&db).unwrap();
         assert_restored_image(&st, &patch.map_tip, &expected, &tmp.join("restored.db"));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_scratch_and_page_map_cache_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+        let tmp = tempdir("private-db");
+        let db = tmp.join("live.db");
+        let _conn = make_page_db(&db, 50);
+        let bmk = [0x64; 32];
+        let st = staging(&bmk, &tmp.join("staging/generation"));
+        let mut ids = seq_ids();
+        let mut page_mints = 0;
+        let capture = st
+            .capture_page_db(
+                "db",
+                &db,
+                &mut || {
+                    page_mints += 1;
+                    assert_eq!(mode(&st.dir.join("snapshot")), 0o700);
+                    assert_eq!(mode(&st.dir.join("snapshot/pages")), 0o600);
+                    ids()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(page_mints > 0);
+        let mut whole_mints = 0;
+        st.capture_whole_db(
+            "db",
+            &db,
+            &mut || {
+                whole_mints += 1;
+                assert_eq!(mode(&st.dir.join("snapshot")), 0o700);
+                assert_eq!(mode(&st.dir.join("snapshot/db-snapshot")), 0o600);
+                ids()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(whole_mints > 0);
+        assert_eq!(mode(&tmp.join("staging")), 0o700);
+        assert_eq!(mode(&st.dir), 0o700);
+        let map = st.materialize_head_map(&capture.map_tip).unwrap();
+        let cache = PageMapCache {
+            dir: tmp.join("cache/page-map-cache"),
+            bmk: &bmk,
+            account_id: st.account_id,
+            keyset_id: st.keyset_id,
+        };
+        let key = PageMapCacheKey {
+            entry_id: "db".into(),
+            head_manifest_id: [7; 16],
+            tip_digest: capture.map_tip.digest,
+        };
+        cache.store(&key, &map).unwrap();
+        assert_eq!(mode(&tmp.join("cache")), 0o700);
+        assert_eq!(mode(&cache.dir), 0o700);
+        assert_eq!(mode(&cache.path("db")), 0o600);
+        assert_eq!(mode(&PageMapCache::outcome_path(&cache.dir, "db")), 0o600);
+        assert!(cache.load(&key).is_some());
+        assert!(
+            PageMapCache::last_write_outcome(&cache.dir, "db")
+                .unwrap()
+                .written
+        );
+        let destination = tmp.join("restore/deep/restored.db");
+        crate::restore::restore_page_db(&StagedPageSource(&st), &capture.map_tip, &destination)
+            .unwrap();
+        assert_eq!(mode(&tmp.join("restore")), 0o700);
+        assert_eq!(mode(&tmp.join("restore/deep")), 0o700);
+        assert_eq!(mode(&destination), 0o600);
         fs::remove_dir_all(tmp).unwrap();
     }
 

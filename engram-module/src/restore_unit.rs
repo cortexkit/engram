@@ -718,7 +718,7 @@ fn execute_with_caller(
         fs::remove_dir_all(&temp_root)
             .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
     }
-    fs::create_dir_all(&temp_root)
+    engram_core::private_fs::create_dir_all(&temp_root)
         .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
     set_private_dir(&temp_root)
         .map_err(|error| ("materialization_failed".into(), error.to_string()))?;

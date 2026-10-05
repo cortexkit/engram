@@ -184,7 +184,7 @@ fn create_private_directory(dir: &Path) -> Result<(), ExportError> {
         return Err(ExportError::DirectoryExists(dir.to_path_buf()));
     }
     if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
+        engram_core::private_fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
     }
     #[cfg(unix)]
     {
@@ -256,16 +256,23 @@ mod permission_tests {
     use std::os::unix::fs::PermissionsExt;
     #[test]
     fn exported_secret_is_private_at_creation() {
-        let dir = std::env::temp_dir().join(format!("engram-export-mode-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let base = std::env::temp_dir().join(format!("engram-export-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("parent/export");
         create_private_directory(&dir).unwrap();
+        for path in [&base, &base.join("parent"), &dir] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
         let path = dir.join("secret");
         write_new_file(&path, b"secret").unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 }
 
