@@ -774,7 +774,69 @@ fn reap_orphaned_worker_snapshots() {
     }
 }
 
+type AccountClaimMap = std::collections::HashMap<(u64, [u8; 16]), String>;
+static ACCOUNT_CLAIMS: OnceLock<Mutex<AccountClaimMap>> = OnceLock::new();
+static NEXT_CLAIM_SCOPE: AtomicU64 = AtomicU64::new(0);
+
+/// A stable identity across moves and runtime restarts, unique to one harness.
+struct AccountClaims(u64);
+
+impl AccountClaims {
+    fn new() -> Self {
+        Self(NEXT_CLAIM_SCOPE.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn claim(&self, account_id: [u8; 16]) {
+        let current = thread::current();
+        let Some(name) = current.name() else {
+            return;
+        };
+        // Libtest paths are Rust identifiers separated by `::`, including
+        // single identifiers for top-level tests. Unnamed threads and runtime
+        // workers such as `tokio-runtime-worker` are not recorded or checked.
+        if name == "main"
+            || !name.split("::").all(|part| {
+                let mut chars = part.chars();
+                chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                    && chars.all(|c| c == '_' || c.is_alphanumeric())
+            })
+        {
+            return;
+        }
+        let previous = {
+            let mut claims = ACCOUNT_CLAIMS
+                .get_or_init(|| Mutex::new(AccountClaimMap::new()))
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            claims
+                .entry((self.0, account_id))
+                .or_insert_with(|| name.to_owned())
+                .clone()
+        };
+        // Panic after releasing the registry lock so one collision cannot
+        // poison ownership checks for unrelated harnesses or accounts.
+        assert_eq!(
+            previous,
+            name,
+            "account {} claimed by tests {previous} and {name}",
+            hex(&account_id)
+        );
+    }
+}
+
+impl Drop for AccountClaims {
+    fn drop(&mut self) {
+        if let Some(claims) = ACCOUNT_CLAIMS.get() {
+            claims
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .retain(|(scope, _), _| *scope != self.0);
+        }
+    }
+}
+
 pub struct WorkerHarness {
+    account_claims: AccountClaims,
     wrangler: PathBuf,
     manifest_dir: PathBuf,
     root: PathBuf,
@@ -833,6 +895,7 @@ impl WorkerHarness {
         };
         let jwks = LocalJwks::start()?;
         let mut harness = Self {
+            account_claims: AccountClaims::new(),
             wrangler,
             manifest_dir,
             root,
@@ -879,6 +942,7 @@ impl WorkerHarness {
     }
 
     pub fn client_for_account(&self, account_id: [u8; 16]) -> Result<WorkerClient, String> {
+        self.account_claims.claim(account_id);
         WorkerClient::new(
             self.base_url(),
             mint_account_jwt(account_id),
@@ -933,6 +997,7 @@ impl WorkerHarness {
         account_id: [u8; 16],
         action: impl FnOnce(&Connection) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = open_account_do(&self.persist_dir, account_id)
             .and_then(|(connection, _)| action(&connection));
@@ -996,6 +1061,7 @@ impl WorkerHarness {
         &mut self,
         account_id: [u8; 16],
     ) -> Result<Option<Vec<(String, i64)>>, String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let opened = open_account_do(&self.persist_dir, account_id);
         let result: Result<Option<Vec<(String, i64)>>, String> = match opened {
@@ -1041,6 +1107,7 @@ impl WorkerHarness {
         account: [u8; 16],
         session: [u8; 16],
     ) -> Result<Vec<(String, i64)>, String> {
+        self.account_claims.claim(account);
         let name = format!("{}:{}", hex(&account), hex(&session));
         let known = self.session_databases.get(&name).cloned();
         let (path, counts) = self.with_worker_stopped(|persist_dir| {
@@ -1175,6 +1242,7 @@ impl WorkerHarness {
         account_id: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = poison_object_hydration(&self.persist_dir, account_id, object_id, false);
         let restart = self.spawn_worker();
@@ -1189,6 +1257,7 @@ impl WorkerHarness {
         object_id: [u8; 16],
         device: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = poison_object_hydration(&self.persist_dir, account_id, object_id, false)
             .and_then(|()| {
@@ -1207,6 +1276,7 @@ impl WorkerHarness {
         account_id: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = poison_object_hydration(&self.persist_dir, account_id, object_id, true);
         let restart = self.spawn_worker();
@@ -1220,6 +1290,7 @@ impl WorkerHarness {
         account_id: [u8; 16],
         device: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = clear_retention_registry_for_migration(&self.persist_dir, account_id, device);
         let restart = self.spawn_worker();
@@ -1234,6 +1305,7 @@ impl WorkerHarness {
         object_ids: &[[u8; 16]],
         object_type: i64,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result =
             seed_live_historical_objects(&self.persist_dir, account_id, object_ids, object_type);
@@ -1250,6 +1322,7 @@ impl WorkerHarness {
         manifest_id: [u8; 16],
         parent_manifest: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = seed_registered_parent_gap(
             &self.persist_dir,
@@ -1270,6 +1343,7 @@ impl WorkerHarness {
         quarantined_id: [u8; 16],
         delete_pending_id: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = poison_object_hydration_and_set_quarantine_states(
             &self.persist_dir,
@@ -1287,6 +1361,7 @@ impl WorkerHarness {
         object_id: [u8; 16],
         state: i64,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = update_object_field(&self.persist_dir, account_id, object_id, "state", state);
         let restart = self.spawn_worker();
@@ -1299,6 +1374,7 @@ impl WorkerHarness {
         object_id: [u8; 16],
         state: i64,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result =
             update_head_cas_object_field(&self.persist_dir, account_id, object_id, "state", state);
@@ -1312,6 +1388,7 @@ impl WorkerHarness {
         object_id: [u8; 16],
         pin_count: i64,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = update_head_cas_object_field(
             &self.persist_dir,
@@ -1329,6 +1406,7 @@ impl WorkerHarness {
         account_id: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = mismatch_head_cas_binding_attempt(&self.persist_dir, account_id, object_id);
         let restart = self.spawn_worker();
@@ -1343,6 +1421,7 @@ impl WorkerHarness {
         attempt: u32,
         pins: &[[u8; 16]],
     ) -> Result<HeadCasPersistence, String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result =
             read_head_cas_persistence(&self.persist_dir, account_id, device, pub_id, attempt, pins);
@@ -1364,6 +1443,7 @@ impl WorkerHarness {
         pins: &[[u8; 16]],
         objects: &[[u8; 16]],
     ) -> Result<ObjectReservePersistence, String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = read_object_reserve_persistence(
             &self.persist_dir,
@@ -1385,6 +1465,7 @@ impl WorkerHarness {
         account_id: [u8; 16],
         device: [u8; 16],
     ) -> Result<Vec<(u64, [u8; 16], u8)>, String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = read_journal_intents(&self.persist_dir, account_id, device);
         let restart = self.spawn_worker();
@@ -1401,6 +1482,7 @@ impl WorkerHarness {
         field: &str,
         value: i64,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = update_object_field(&self.persist_dir, account_id, object_id, field, value);
         let restart = self.spawn_worker();
@@ -1414,6 +1496,7 @@ impl WorkerHarness {
         field: &str,
         value: u64,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result =
             update_object_reserve_register(&self.persist_dir, account_id, locator, field, value);
@@ -1427,6 +1510,7 @@ impl WorkerHarness {
         locator: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = insert_retired_object_id(&self.persist_dir, account_id, locator, object_id);
         let restart = self.spawn_worker();
@@ -1477,6 +1561,7 @@ impl WorkerHarness {
         seq: u64,
         wire: &[u8],
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = append_control_record_leaving_roster_projection_stale(
             &self.persist_dir,
@@ -1500,6 +1585,7 @@ impl WorkerHarness {
         pub_id: [u8; 16],
         attempt: u32,
     ) -> Result<(), String> {
+        self.account_claims.claim(account_id);
         self.stop_worker();
         let result = (|| {
             self.r2_put(r2_key, claimed_bytes)?;
@@ -3778,6 +3864,62 @@ mod worker_build_tests {
 #[cfg(test)]
 mod cascade_tests {
     use super::*;
+
+    fn claim_on_named_thread(claims: Arc<AccountClaims>, name: &str) -> thread::Result<()> {
+        thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || claims.claim([0xBA; 16]))
+            .unwrap()
+            .join()
+    }
+
+    #[test]
+    fn different_tests_cannot_claim_the_same_account() {
+        let claims = Arc::new(AccountClaims::new());
+        claim_on_named_thread(Arc::clone(&claims), "suite::first_test").unwrap();
+        let panic = claim_on_named_thread(claims, "suite::second_test").unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("suite::first_test"), "{message}");
+        assert!(message.contains("suite::second_test"), "{message}");
+        assert!(
+            message.contains("babababababababababababababababa"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn same_test_can_claim_the_same_account_twice() {
+        let claims = Arc::new(AccountClaims::new());
+        thread::Builder::new()
+            .name("top_level_test".to_owned())
+            .spawn(move || {
+                claims.claim([0xBA; 16]);
+                claims.claim([0xBA; 16]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn different_harnesses_can_claim_the_same_account() {
+        let first = Arc::new(AccountClaims::new());
+        let second = Arc::new(AccountClaims::new());
+        claim_on_named_thread(Arc::clone(&first), "suite::first_test").unwrap();
+        claim_on_named_thread(Arc::clone(&second), "suite::second_test").unwrap();
+    }
+
+    #[test]
+    fn non_test_threads_do_not_claim_or_check_accounts() {
+        let claims = Arc::new(AccountClaims::new());
+        claim_on_named_thread(Arc::clone(&claims), "tokio-runtime-worker").unwrap();
+        let unnamed = Arc::clone(&claims);
+        thread::spawn(move || unnamed.claim([0xBA; 16]))
+            .join()
+            .unwrap();
+        claim_on_named_thread(Arc::clone(&claims), "suite::first_test").unwrap();
+        claim_on_named_thread(claims, "tokio-runtime-worker").unwrap();
+    }
 
     #[test]
     fn poisoned_scenario_names_original_panic() {
