@@ -261,14 +261,10 @@ pub fn compact<W: WalSource, U: TailUploader>(
         key_epoch: epoch,
         encoding: Encoding::Zstd,
     };
-    let nonce = blake3::hash(&material).as_bytes()[..24].try_into().unwrap();
-    let sealed = envelope::seal(
-        &bmk,
-        &context,
-        &nonce,
-        &commit.to_manifest_plaintext(&entries),
-    )
-    .map_err(|error| format!("fold commit seal: {error:?}"))?;
+    let plaintext = commit.to_manifest_plaintext(&entries);
+    let nonce = super::content_nonce(b"engram/fold-commit-nonce", &material, &plaintext);
+    let sealed = envelope::seal(&bmk, &context, &nonce, &plaintext)
+        .map_err(|error| format!("fold commit seal: {error:?}"))?;
     target
         .put_session_tail(
             ks.account_id,

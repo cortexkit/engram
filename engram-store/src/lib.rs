@@ -965,6 +965,14 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 44,
+        statements: r#"
+        -- NULL is unknown, not evidence that automatic self-succession is safe.
+        ALTER TABLE lease_state ADD COLUMN loss_cause TEXT
+            CHECK(loss_cause IS NULL OR loss_cause IN ('expired', 'foreign_holder'));
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1070,6 +1078,21 @@ impl LeaseState {
             "forked" => Self::Forked,
             _ => return None,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseLossCause {
+    Expired,
+    ForeignHolder,
+}
+
+impl LeaseLossCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::ForeignHolder => "foreign_holder",
+        }
     }
 }
 
@@ -3959,6 +3982,41 @@ impl EngramStore {
                     row.pub_ok.as_str(),
                     row.renewal_deadline_unix_ms.map(|value| value as i64)
                 ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn lease_loss_cause(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<LeaseLossCause>, EngramStoreError> {
+        let value: Option<String> = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT loss_cause FROM lease_state WHERE session_ref = ?1",
+                params![session_ref],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        })?;
+        Ok(value.map(|value| match value.as_str() {
+            "expired" => LeaseLossCause::Expired,
+            "foreign_holder" => LeaseLossCause::ForeignHolder,
+            _ => unreachable!("loss cause constrained by schema"),
+        }))
+    }
+
+    pub fn put_lease_loss_cause(
+        &self,
+        session_ref: [u8; 16],
+        cause: Option<LeaseLossCause>,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE lease_state SET loss_cause = ?2 WHERE session_ref = ?1",
+                params![session_ref, cause.map(LeaseLossCause::as_str)],
             )?;
             Ok(())
         })?;
@@ -7211,6 +7269,15 @@ mod tests {
             s.put_lease_state(&row).unwrap();
             let loaded = s.get_lease_state([i as u8; 16]).unwrap().unwrap();
             assert_eq!(loaded, row);
+            assert_eq!(s.lease_loss_cause(row.session_ref).unwrap(), None);
+            for cause in [LeaseLossCause::Expired, LeaseLossCause::ForeignHolder] {
+                s.put_lease_loss_cause(row.session_ref, Some(cause))
+                    .unwrap();
+                s.put_lease_state(&row).unwrap();
+                assert_eq!(s.lease_loss_cause(row.session_ref).unwrap(), Some(cause));
+            }
+            s.put_lease_loss_cause(row.session_ref, None).unwrap();
+            assert_eq!(s.lease_loss_cause(row.session_ref).unwrap(), None);
         }
     }
 

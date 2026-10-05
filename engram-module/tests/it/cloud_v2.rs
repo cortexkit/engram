@@ -5080,9 +5080,10 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
             let mut admit = params.clone(); admit["stream"] = label.into(); admit["fromOffset"] = offset.into(); admit["walBytes"] = encoded.clone().into();
             let reply = rpc(&mut a_stream, a_route, 100 + turn, "session.admit", admit).await;
             assert!(reply["result"]["writerUpload"]["error"].is_null(), "turn {turn}: {reply}");
-            let uploaded = reply["result"]["writerUpload"]["uploaded"].as_u64().unwrap();
-            assert!(uploaded <= 1, "turn {turn}: {reply}");
-            if uploaded == 0 {
+            let upload = &reply["result"]["writerUpload"];
+            let uploaded = upload["uploaded"].as_u64();
+            assert!(uploaded.is_some_and(|count| count <= 1) || upload["deferred"] == "lease_not_active", "turn {turn}: {reply}");
+            if uploaded != Some(1) {
                 // Renewal may temporarily mark the lease uncertain; the WAL
                 // append is durable but publication waits for lease readback.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
