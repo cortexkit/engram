@@ -41,17 +41,11 @@ manifests = {os.path.join(root, "Cargo.toml")}
 manifests.update(package["manifest_path"] for package in workspace_packages)
 for manifest in sorted(manifests):
     section = ""
-    dependency = ""
     with open(manifest, encoding="utf-8") as stream:
         for line in stream:
             header = re.match(r"^\s*\[([^]]+)\]\s*(?:#.*)?$", line)
             if header:
                 section = header.group(1)
-                dependency = ""
-                if section.startswith("patch.") or section == "replace":
-                    dependency = section
-                elif section.startswith("patch.") or section.startswith("replace."):
-                    dependency = section.rsplit(".", 1)[-1]
                 continue
             if not (section.startswith("patch.") or section == "replace" or section.startswith("replace.")):
                 continue
@@ -63,7 +57,7 @@ for manifest in sorted(manifests):
                     path = path_match.group(1)
                     resolved = os.path.realpath(os.path.join(os.path.dirname(manifest), path))
                     if not inside_repo(resolved):
-                        violations.append(f"{section} {dependency} in {manifest}: {resolved}")
+                        violations.append(f"[{section}] {name.strip()} in {manifest}: {resolved}")
 
 print(f"Cargo path dependency packages checked: {sum(p['source'] is None for p in packages)}")
 if violations:
