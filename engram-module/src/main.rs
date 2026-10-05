@@ -13477,17 +13477,20 @@ where
         consecutive_stale_dedup_self_heals: Default::default(),
     });
     if let Some(keystore) = &state.keystore {
-        let tightened = private_data::tighten_directories(&keystore.data_dir())
-            .map_err(|error| ModuleError::Message(format!("restrict data directories: {error}")))?;
-        if !tightened.is_empty() {
-            eprintln!(
+        // A data directory that can't be narrowed (another owner, a read-only
+        // mount) loses one layer of defence; the files inside are still created
+        // 0600, so this warns rather than refusing to start.
+        match private_data::tighten_directories(&keystore.data_dir()) {
+            Ok(tightened) if !tightened.is_empty() => eprintln!(
                 "engram: boot restricted data directories to 0700: {}",
                 tightened
                     .iter()
                     .map(|path| path.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
-            );
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("engram: boot could not restrict data directories: {error}"),
         }
     }
     state.refresh_health_cache();
