@@ -34,6 +34,12 @@ jobs:
       - name: Train-branch preconditions still hold
         run: scripts/check-train-preconditions.sh
 
+      - name: External Cargo path dependency self-test
+        run: scripts/check-no-external-path-deps.selftest.sh
+
+      - name: No external Cargo path dependencies
+        run: scripts/check-no-external-path-deps.sh
+
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
