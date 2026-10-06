@@ -5968,7 +5968,7 @@ fn session_claim_refresh_batch_cap_is_bounded(
         token::MAX_SESSION_CLAIM_BATCH,
     };
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xA7, 1_000_000)?;
+    let account = V2Account::create(&harness, 0xDA, 1_000_000)?;
     let expiry = now_ms() + 600_000;
     let claims: Vec<_> = (0..=MAX_SESSION_CLAIM_BATCH)
         .map(|i| SessionClaimWire {
