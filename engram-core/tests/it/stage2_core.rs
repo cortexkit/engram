@@ -257,9 +257,21 @@ fn token_bound_caps_cover_tails_archives_union_blob_and_header() {
         })
         .collect();
     let archive = index_refs[0].clone();
-    let marker = FoldMarker::new(archive, index_refs).unwrap();
-    let union_body = body(1, 1, HOLDER);
-    let union = TokenCasRequest::protected_union_for(&union_body, Some(&marker)).unwrap();
+    let marker = FoldMarker::new(archive, index_refs[..MAX_CUMULATIVE_ARCHIVES].to_vec()).unwrap();
+    assert_eq!(
+        FoldMarker::new(index_refs[0].clone(), index_refs[..63].to_vec()),
+        Err(TokenError::OverCap)
+    );
+    let mut union_body = body(1, 1, HOLDER);
+    let tail_end = MAX_CUMULATIVE_ARCHIVES + MAX_TOKEN_TAILS;
+    union_body.tails = index_refs[MAX_CUMULATIVE_ARCHIVES..tail_end].to_vec();
+    let index_ids: Vec<_> = index_refs[tail_end..]
+        .iter()
+        .map(|reference| reference.object_id)
+        .collect();
+    let union =
+        TokenCasRequest::protected_union_with_index_ids(&union_body, Some(&marker), &index_ids)
+            .unwrap();
     assert_eq!(union.len(), MAX_PROTECTED_UNION);
     let small_marker = FoldMarker::new(obj(0xFD), vec![obj(0xFD)]).unwrap();
     let mut tail_body = union_body.clone();
@@ -285,7 +297,7 @@ fn token_bound_caps_cover_tails_archives_union_blob_and_header() {
         wire_b3: [0; 32],
     });
     assert_eq!(
-        TokenCasRequest::protected_union_for(&over_body, Some(&marker)),
+        TokenCasRequest::protected_union_with_index_ids(&over_body, Some(&marker), &index_ids),
         Err(SessionError::Token(TokenError::OverCap))
     );
     let signer = key(0x42);

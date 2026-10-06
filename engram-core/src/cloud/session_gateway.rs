@@ -28,6 +28,14 @@ const BURNED_HANDLE_PRUNE_BATCH: usize = 256;
 pub const EXECUTION_ACK_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const ACQUIRE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
+/// Index-membership registration status pushed by the account to the session.
+/// A delayed declaration cannot undo the account's completed finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexMembershipState {
+    Declared,
+    Finalized,
+}
+
 pub const OP_CLASS_TOKEN_CAS: u8 = 1;
 pub const OP_CLASS_REGISTER: u8 = 2;
 pub const OP_CLASS_VOLUNTARY_RETIRE: u8 = 3;
@@ -63,6 +71,10 @@ pub struct SessionRegisters {
     /// claim-watermark push arrives.
     #[serde(default)]
     pub covered_claim_seq: u64,
+    /// Account-confirmed index membership determines whether a token may protect
+    /// each index, independently of the index list supplied by the token-CAS caller.
+    #[serde(default)]
+    pub index_membership: BTreeMap<[u8; 16], IndexMembershipState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +264,18 @@ impl TokenCasRequest {
         body: &crate::cloud::token::TokenBody,
         fold_marker: Option<&FoldMarker>,
     ) -> Result<Vec<[u8; 16]>, SessionError> {
+        Self::protected_union_with_index_ids(body, fold_marker, &[])
+    }
+
+    /// Include index objects in the authenticated closure without flattening
+    /// their slab and archive children into the token's protected union.
+    pub fn protected_union_with_index_ids(
+        body: &crate::cloud::token::TokenBody,
+        fold_marker: Option<&FoldMarker>,
+        index_ids: &[[u8; 16]],
+    ) -> Result<Vec<[u8; 16]>, SessionError> {
         let mut ids = BTreeSet::new();
+        ids.extend(index_ids.iter().copied());
         ids.extend(body.tails.iter().map(|reference| reference.object_id));
         if let Some(commit) = &body.folded_commit {
             ids.insert(commit.object_id);
@@ -302,6 +325,20 @@ impl TokenCasRequest {
         for object_id in &self.protected_union {
             out.extend_from_slice(object_id);
         }
+        put_u32(&mut out, 0);
+        Ok(out)
+    }
+
+    /// Encode the account-declared index ids alongside the opaque token closure.
+    /// The list is authenticated by the same request signature as the union.
+    pub fn encode_with_index_ids(&self, index_ids: &[[u8; 16]]) -> Result<Vec<u8>, SessionError> {
+        validate_protected_union(index_ids)?;
+        let mut out = self.encode()?;
+        out.truncate(out.len() - 4);
+        put_u32(&mut out, index_ids.len() as u32);
+        for id in index_ids {
+            out.extend_from_slice(id);
+        }
         Ok(out)
     }
 
@@ -343,6 +380,10 @@ impl TokenCasRequest {
     }
 
     fn decode_fields(body: &[u8]) -> Result<Self, SessionError> {
+        Self::decode_fields_and_indexes(body).map(|(request, _)| request)
+    }
+
+    fn decode_fields_and_indexes(body: &[u8]) -> Result<(Self, Vec<[u8; 16]>), SessionError> {
         let mut c = Cursor::new(body);
         let expected_term = c.u64()?;
         let expected_blob_b3 = c.fixed()?;
@@ -371,17 +412,29 @@ impl TokenCasRequest {
             protected_union.push(c.fixed()?);
         }
         validate_protected_union(&protected_union)?;
+        let index_count = c.u32()? as usize;
+        if index_count > MAX_PROTECTED_UNION {
+            return Err(SessionError::Token(TokenError::OverCap));
+        }
+        let mut index_ids = Vec::with_capacity(index_count);
+        for _ in 0..index_count {
+            index_ids.push(c.fixed()?);
+        }
+        validate_protected_union(&index_ids)?;
         if !c.done() {
             return Err(SessionError::Malformed);
         }
-        Ok(Self {
-            expected_term,
-            expected_blob_b3,
-            new_blob,
-            ancestry_header,
-            fold_marker,
-            protected_union,
-        })
+        Ok((
+            Self {
+                expected_term,
+                expected_blob_b3,
+                new_blob,
+                ancestry_header,
+                fold_marker,
+                protected_union,
+            },
+            index_ids,
+        ))
     }
 
     pub fn decode(body: &[u8]) -> Result<Self, SessionError> {
@@ -395,6 +448,17 @@ impl TokenCasRequest {
     /// acknowledgement trailer: the form the session object keeps in its
     /// settlement outbox.
     pub fn decode_with_optional_ack(body: &[u8]) -> Result<Self, SessionError> {
+        Self::decode_with_indexes_and_optional_ack(body).map(|(request, _)| request)
+    }
+
+    /// Read the authenticated index list with or without a signer acknowledgement.
+    pub fn index_ids_with_optional_ack(body: &[u8]) -> Result<Vec<[u8; 16]>, SessionError> {
+        Self::decode_with_indexes_and_optional_ack(body).map(|(_, ids)| ids)
+    }
+
+    fn decode_with_indexes_and_optional_ack(
+        body: &[u8],
+    ) -> Result<(Self, Vec<[u8; 16]>), SessionError> {
         if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
             return Err(SessionError::Malformed);
         }
@@ -406,10 +470,10 @@ impl TokenCasRequest {
                 return Err(SessionError::Malformed);
             }
             if trailer {
-                return Self::decode_fields(without);
+                return Self::decode_fields_and_indexes(without);
             }
         }
-        Self::decode_fields(&body[1..])
+        Self::decode_fields_and_indexes(&body[1..])
     }
 }
 
@@ -613,6 +677,11 @@ pub mod state {
         }
         out.push(u8::from(registers.retired));
         out.extend_from_slice(&registers.covered_claim_seq.to_le_bytes());
+        out.extend_from_slice(&(registers.index_membership.len() as u32).to_le_bytes());
+        for (id, status) in &registers.index_membership {
+            out.extend_from_slice(id);
+            out.push(u8::from(*status == IndexMembershipState::Finalized));
+        }
         out
     }
 }
@@ -773,6 +842,29 @@ impl SessionGateway {
     pub fn note_claim_seq(&mut self, claim_seq: u64) -> Result<(), SessionError> {
         if claim_seq > self.state.registers.covered_claim_seq {
             self.state.registers.covered_claim_seq = claim_seq;
+            self.state.dirty.registers = true;
+        }
+        Ok(())
+    }
+
+    /// Apply an account push on the same durable register path as claim watermarks.
+    /// Finalization is monotonic so reordered retries never reopen membership.
+    pub fn note_index_membership(
+        &mut self,
+        index_id: [u8; 16],
+        status: IndexMembershipState,
+    ) -> Result<(), SessionError> {
+        let old = self
+            .state
+            .registers
+            .index_membership
+            .get(&index_id)
+            .copied();
+        if old != Some(IndexMembershipState::Finalized) && old != Some(status) {
+            self.state
+                .registers
+                .index_membership
+                .insert(index_id, status);
             self.state.dirty.registers = true;
         }
         Ok(())
@@ -1274,7 +1366,7 @@ impl SessionGateway {
     }
 
     fn apply_token_cas(&mut self, body: &[u8]) -> Result<SessionResult, SessionError> {
-        let request = TokenCasRequest::decode_with_optional_ack(body)?;
+        let (request, index_ids) = TokenCasRequest::decode_with_indexes_and_optional_ack(body)?;
         let header = &request.ancestry_header;
         let registers = &self.state.registers;
         if registers.retired || request.expected_term != registers.term {
@@ -1301,6 +1393,16 @@ impl SessionGateway {
             return Err(SessionError::Token(TokenError::InvalidFold));
         }
         validate_protected_union(&request.protected_union)?;
+        if request
+            .protected_union
+            .iter()
+            .any(|id| registers.index_membership.get(id) == Some(&IndexMembershipState::Declared))
+            || index_ids.iter().any(|id| {
+                registers.index_membership.get(id) != Some(&IndexMembershipState::Finalized)
+            })
+        {
+            return Err(SessionError::Precondition("index_membership_unrecorded"));
+        }
         if let Some(marker) = &request.fold_marker {
             if !request.protected_union.contains(&marker.archive.object_id)
                 || marker
@@ -2552,6 +2654,146 @@ mod tests {
             protected_union,
         };
         (gateway, request, archive_id, archived_header)
+    }
+
+    #[test]
+    fn omitted_index_cas_refuses_declared_union_member() {
+        let id = [0xAB; 16];
+        let (mut gateway, request, _, _) = fold_request(vec![[0xAA; 16], id]);
+        gateway
+            .note_index_membership(id, IndexMembershipState::Declared)
+            .unwrap();
+        let before = gateway.snapshot();
+        assert_eq!(
+            gateway.apply_token_cas(&request.encode().unwrap()),
+            Err(SessionError::Precondition("index_membership_unrecorded"))
+        );
+        assert_eq!(gateway.snapshot(), before);
+        gateway
+            .note_index_membership(id, IndexMembershipState::Finalized)
+            .unwrap();
+        assert_eq!(
+            gateway.apply_token_cas(&request.encode().unwrap()),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+    }
+
+    #[test]
+    fn listed_index_cas_requires_finalization_even_outside_union() {
+        let id = [0xAB; 16];
+        let (mut gateway, request, _, _) = fold_request(vec![[0xAA; 16]]);
+        let mut wire = request.encode_with_index_ids(&[id]).unwrap();
+        wire.extend_from_slice(&7u64.to_le_bytes());
+        assert_eq!(TokenCasRequest::ack_through_seq(&wire), Ok(7));
+        assert_eq!(
+            TokenCasRequest::index_ids_with_optional_ack(&wire),
+            Ok(vec![id])
+        );
+        for status in [None, Some(IndexMembershipState::Declared)] {
+            if let Some(status) = status {
+                gateway.note_index_membership(id, status).unwrap();
+            }
+            assert_eq!(
+                gateway.apply_token_cas(&wire),
+                Err(SessionError::Precondition("index_membership_unrecorded"))
+            );
+        }
+        gateway
+            .note_index_membership(id, IndexMembershipState::Finalized)
+            .unwrap();
+        assert_eq!(
+            gateway.apply_token_cas(&wire),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+    }
+
+    #[test]
+    fn index_pushes_are_durable_monotonic_and_independent_of_claim_watermark() {
+        let (mut gateway, _, _, _) = fold_request(vec![[0xAA; 16]]);
+        gateway.state.clear_dirty();
+        let id = [0xAB; 16];
+        let initial_payload = gateway.prepared_drain().register_payload;
+        gateway.note_claim_seq(42).unwrap();
+        gateway
+            .note_index_membership(id, IndexMembershipState::Declared)
+            .unwrap();
+        let declared = gateway.prepared_drain();
+        assert!(declared.dirty.registers);
+        assert_ne!(declared.register_payload, initial_payload);
+        let mut gateway =
+            SessionGateway::load(SessionState::from_hydration(declared.snapshot)).unwrap();
+        assert_eq!(
+            gateway.snapshot().registers.index_membership.get(&id),
+            Some(&IndexMembershipState::Declared)
+        );
+        gateway
+            .note_index_membership(id, IndexMembershipState::Finalized)
+            .unwrap();
+        let finalized = gateway.prepared_drain();
+        assert!(finalized.dirty.registers);
+        assert_ne!(finalized.register_payload, declared.register_payload);
+        let mut gateway =
+            SessionGateway::load(SessionState::from_hydration(finalized.snapshot)).unwrap();
+        gateway
+            .note_index_membership(id, IndexMembershipState::Declared)
+            .unwrap();
+        gateway
+            .note_index_membership(id, IndexMembershipState::Finalized)
+            .unwrap();
+        gateway.note_claim_seq(41).unwrap();
+        assert!(!gateway.prepared_drain().dirty.registers);
+        assert_eq!(gateway.snapshot().registers.covered_claim_seq, 42);
+        assert_eq!(
+            gateway.snapshot().registers.index_membership.get(&id),
+            Some(&IndexMembershipState::Finalized)
+        );
+    }
+
+    #[test]
+    fn token_cas_accepts_451_protected_ids() {
+        let mut union: Vec<_> = (0u128..450).map(u128::to_be_bytes).collect();
+        union.push([0xAA; 16]);
+        let (mut gateway, request, _, _) = fold_request(union);
+        assert_eq!(MAX_PROTECTED_UNION, 512);
+        assert_eq!(request.protected_union.len(), 451);
+        assert_eq!(
+            gateway.apply_token_cas(&request.encode().unwrap()),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+    }
+
+    #[test]
+    fn fold_refuses_reused_archive_and_prunes_omitted_archive_rows() {
+        let (mut gateway, request, archive_id, archived_header) = fold_request(vec![[0xAA; 16]]);
+        gateway
+            .state
+            .header_archives
+            .insert(archive_id, vec![archived_header.clone()]);
+        assert_eq!(
+            gateway.apply_token_cas(&request.encode().unwrap()),
+            Err(SessionError::Token(TokenError::InvalidFold))
+        );
+        gateway.state.header_archives.remove(&archive_id);
+        let omitted = [0xAC; 16];
+        gateway
+            .state
+            .header_archives
+            .insert(omitted, vec![archived_header]);
+        assert_eq!(
+            gateway.apply_token_cas(&request.encode().unwrap()),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+        assert!(!gateway.snapshot().header_archives.contains_key(&omitted));
+        assert!(gateway
+            .prepared_drain()
+            .dirty
+            .headers
+            .archives_removed
+            .contains(&omitted));
+        assert_eq!(
+            gateway.snapshot().registers.cumulative_archive_index,
+            vec![archive_id]
+        );
     }
 
     #[test]
