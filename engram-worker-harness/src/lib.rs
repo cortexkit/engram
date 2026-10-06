@@ -49,12 +49,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     static SCENARIO: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static RUNTIME_ACCESS: std::cell::Cell<Option<(usize, RuntimeAccess)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Associates locks acquired by a scenario with its name, including during unwinding.
@@ -68,6 +69,63 @@ pub fn in_scenario<T>(name: &'static str, run: impl FnOnce() -> T) -> T {
     let previous = SCENARIO.replace(Some(name));
     let _reset = Reset(previous);
     run()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeAccess {
+    Shared,
+    Exclusive,
+}
+
+/// Keeps a scenario's requests on one live runtime while allowing readers to overlap.
+#[derive(Default)]
+pub struct RuntimeGate {
+    lock: RwLock<()>,
+    last_restart_owner: Mutex<Option<&'static str>>,
+}
+
+impl RuntimeGate {
+    pub fn run<T>(&self, access: RuntimeAccess, run: impl FnOnce() -> T) -> T {
+        // ScenarioMutex rejects access to a fixture poisoned by a panic. Recovering
+        // this scheduling lock does not make that poisoned fixture usable again.
+        let _read;
+        let _write;
+        match access {
+            RuntimeAccess::Shared => _read = self.lock.read().unwrap_or_else(|p| p.into_inner()),
+            RuntimeAccess::Exclusive => {
+                _write = self.lock.write().unwrap_or_else(|p| p.into_inner())
+            }
+        }
+        struct Reset(Option<(usize, RuntimeAccess)>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RUNTIME_ACCESS.set(self.0);
+            }
+        }
+        let _reset = Reset(RUNTIME_ACCESS.replace(Some((self as *const Self as usize, access))));
+        run()
+    }
+
+    fn require_exclusive(&self, operation: &str) {
+        if let Some((_, access)) = RUNTIME_ACCESS
+            .get()
+            .filter(|(gate, _)| *gate == self as *const Self as usize)
+        {
+            assert!(
+                access == RuntimeAccess::Exclusive,
+                "scenario {} requires exclusive runtime access to {operation}",
+                SCENARIO.get().unwrap_or("unknown scenario")
+            );
+        }
+        // Startup and separate, scenario-owned runtimes do not share the suite gate.
+    }
+
+    fn restart_owner(&self) -> &'static str {
+        self.last_restart_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or("initial harness startup (no scenario restart)")
+    }
 }
 
 /// A poisoned live fixture cannot safely be reused after a scenario panics.
@@ -838,6 +896,7 @@ impl Drop for AccountClaims {
 }
 
 pub struct WorkerHarness {
+    runtime_gate: Arc<RuntimeGate>,
     account_claims: AccountClaims,
     wrangler: PathBuf,
     manifest_dir: PathBuf,
@@ -897,6 +956,7 @@ impl WorkerHarness {
         };
         let jwks = LocalJwks::start()?;
         let mut harness = Self {
+            runtime_gate: Arc::new(RuntimeGate::default()),
             account_claims: AccountClaims::new(),
             wrangler,
             manifest_dir,
@@ -943,16 +1003,22 @@ impl WorkerHarness {
         }
     }
 
+    pub fn runtime_gate(&self) -> Arc<RuntimeGate> {
+        Arc::clone(&self.runtime_gate)
+    }
+
     pub fn client_for_account(&self, account_id: [u8; 16]) -> Result<WorkerClient, String> {
         self.account_claims.claim(account_id);
-        WorkerClient::new(
+        let mut client = WorkerClient::new(
             self.base_url(),
             mint_account_jwt(account_id),
             self.worker
                 .as_ref()
                 .map(|worker| Arc::downgrade(&worker.child)),
             self.log_path.clone(),
-        )
+        )?;
+        client.runtime_gate = Some(Arc::clone(&self.runtime_gate));
+        Ok(client)
     }
 
     pub fn base_url(&self) -> String {
@@ -1635,6 +1701,7 @@ impl WorkerHarness {
     }
 
     pub fn spawn_worker(&mut self) -> Result<(), String> {
+        self.runtime_gate.require_exclusive("spawn_worker");
         if self.worker.is_some() {
             return Err("Wrangler process is already running".into());
         }
@@ -1818,6 +1885,12 @@ impl WorkerHarness {
     }
 
     pub fn stop_worker(&mut self) {
+        self.runtime_gate.require_exclusive("stop_worker");
+        *self
+            .runtime_gate
+            .last_restart_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = SCENARIO.get();
         if let Some(worker) = self.worker.take() {
             let pid = worker.child.lock().unwrap_or_else(|p| p.into_inner()).id();
             evidence::record(&self.root, &format!("harness stopping wrangler pid {pid}"));
@@ -2051,6 +2124,7 @@ pub struct WorkerClient {
     nonce_counter: u64,
     worker: Option<Weak<Mutex<Child>>>,
     log_path: PathBuf,
+    runtime_gate: Option<Arc<RuntimeGate>>,
 }
 
 pub enum V2Credential {
@@ -2077,6 +2151,7 @@ impl WorkerClient {
             account_jwt,
             worker_token: None,
             nonce_counter: 0,
+            runtime_gate: None,
             worker,
             log_path,
         })
@@ -2655,7 +2730,8 @@ impl WorkerClient {
             .unwrap_or("unknown scenario");
         let kept = evidence::keep_line(root, &format!("Worker request failed during {scenario}"));
         format!(
-            "{what} during {scenario}\n{}\n--- last {count} lines of the Wrangler log ---\n{tail}\n{}\n{kept}",
+            "{what} during {scenario}; last runtime restart owner: {}\n{}\n--- last {count} lines of the Wrangler log ---\n{tail}\n{}\n{kept}",
+            self.runtime_gate.as_ref().map_or("untracked standalone runtime", |gate| gate.restart_owner()),
             evidence::timeline(root),
             evidence::workerd_tail(root, port)
         )
@@ -4161,5 +4237,119 @@ mod cascade_tests {
     fn client_error_after_kill(harness: &WorkerHarness) -> Option<String> {
         let client = harness.client_for_account([0x9A; 16]).unwrap();
         client.state([0x9A; 16]).err()
+    }
+}
+
+#[cfg(test)]
+mod runtime_gate_tests {
+    use super::*;
+
+    #[test]
+    fn shared_scenario_cannot_stop_runtime() {
+        let root = unique_temp_dir().unwrap();
+        let mut harness = WorkerHarness {
+            runtime_gate: Arc::new(RuntimeGate::default()),
+            account_claims: AccountClaims::new(),
+            wrangler: PathBuf::new(),
+            manifest_dir: PathBuf::new(),
+            persist_dir: root.join("state"),
+            log_path: root.join(evidence::WRANGLER_LOG),
+            root,
+            port: 0,
+            inspector_port: 0,
+            jwks: None,
+            worker: None,
+            wrangler_starts: 0,
+            test_clock: true,
+            session_databases: Default::default(),
+            workerd_wrapper: None,
+        };
+        let gate = harness.runtime_gate();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_scenario("misclassified_reader", || {
+                gate.run(RuntimeAccess::Shared, || harness.stop_worker());
+            });
+        }))
+        .expect_err("shared scenarios must not stop the runtime");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("misclassified_reader"), "{message}");
+        assert!(
+            message.contains("exclusive runtime access to stop_worker"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn shared_runtime_exit_names_reader_and_restart_owner() {
+        let root = unique_temp_dir().unwrap();
+        let log_path = root.join(evidence::WRANGLER_LOG);
+        fs::write(&log_path, "runtime exited\n").unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let child = Arc::new(Mutex::new(child));
+        let gate = Arc::new(RuntimeGate::default());
+        *gate.last_restart_owner.lock().unwrap() = Some("restart_scenario");
+        let mut client = WorkerClient::new(
+            "http://127.0.0.1:1".into(),
+            "token".into(),
+            Some(Arc::downgrade(&child)),
+            log_path,
+        )
+        .unwrap();
+        client.runtime_gate = Some(Arc::clone(&gate));
+        let error = in_scenario("reader_scenario", || {
+            gate.run(RuntimeAccess::Shared, || {
+                client.state([0x88; 16]).unwrap_err()
+            })
+        });
+        assert!(error.contains("during reader_scenario"), "{error}");
+        assert!(
+            error.contains("last runtime restart owner: restart_scenario"),
+            "{error}"
+        );
+        if let Some(kept) = evidence::kept_dir(&root) {
+            fs::remove_dir_all(kept).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_gate_waits_in_both_directions_and_allows_shared_overlap() {
+        let gate = Arc::new(RuntimeGate::default());
+        for (holder, waiter) in [
+            (RuntimeAccess::Shared, RuntimeAccess::Exclusive),
+            (RuntimeAccess::Exclusive, RuntimeAccess::Shared),
+        ] {
+            let (held_tx, held_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let holder_gate = Arc::clone(&gate);
+            let holding = thread::spawn(move || {
+                holder_gate.run(holder, || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if holder == RuntimeAccess::Shared {
+                gate.run(RuntimeAccess::Shared, || ());
+            }
+            let (attempt_tx, attempt_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let waiter_gate = Arc::clone(&gate);
+            let waiting = thread::spawn(move || {
+                attempt_tx.send(()).unwrap();
+                waiter_gate.run(waiter, || entered_tx.send(()).unwrap());
+            });
+            attempt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                entered_rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            release_tx.send(()).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            holding.join().unwrap();
+            waiting.join().unwrap();
+        }
     }
 }
