@@ -4,12 +4,40 @@
 use engram_core::cloud::gateway::retired_object_tombstone_token;
 
 use crate::auth;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use worker::*;
 
 // Workers allow six simultaneous outbound operations, including R2 binding
 // head() calls, while waiting for response headers. Use the same bound in the
 // account Durable Object: https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections
 pub(crate) const R2_HEAD_CONCURRENCY: usize = 6;
+
+static TEST_HEADS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static TEST_MAX_HEADS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn reset_test_head_concurrency() {
+    TEST_MAX_HEADS_IN_FLIGHT.store(0, Ordering::SeqCst);
+}
+
+pub(crate) fn test_max_heads_in_flight() -> usize {
+    TEST_MAX_HEADS_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+struct TestHeadInFlight;
+
+impl TestHeadInFlight {
+    fn start() -> Self {
+        let current = TEST_HEADS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+        TEST_MAX_HEADS_IN_FLIGHT.fetch_max(current, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for TestHeadInFlight {
+    fn drop(&mut self) {
+        TEST_HEADS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn bucket(env: &Env) -> Result<Bucket> {
     env.bucket("ENGRAM_OBJECTS")
@@ -102,9 +130,13 @@ pub(crate) async fn r2_object_matches_binding(
 ) -> Result<bool> {
     // Only the runtime test binding enables this delay; production HEADs do
     // not sleep. It makes serialized verification observable in page tests.
-    if env.var("TEST_ROW_COUNTERS").is_ok() {
+    let _test_in_flight = if env.var("TEST_ROW_COUNTERS").is_ok() {
+        let tracker = TestHeadInFlight::start();
         worker::Delay::from(std::time::Duration::from_millis(100)).await;
-    }
+        Some(tracker)
+    } else {
+        None
+    };
     let key = object_key(account, object_id);
     let Some(object) = bucket(env)?.head(key).await? else {
         return Ok(false);

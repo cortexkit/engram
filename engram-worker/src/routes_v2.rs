@@ -477,6 +477,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 checks.push((*object_id, binding));
             }
             use futures_util::StreamExt;
+            let is_test_binding = account_do.env.var("TEST_ROW_COUNTERS").is_ok();
+            if is_test_binding {
+                crate::objects::reset_test_head_concurrency();
+            }
             let r2_started = rows_sql::wall_clock_ms();
             let results =
                 futures_util::stream::iter(checks.into_iter().map(|(object_id, binding)| {
@@ -499,6 +503,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .r2_ms
                 .saturating_add(rows_sql::wall_clock_ms().saturating_sub(r2_started));
             timing.r2_calls = timing.r2_calls.saturating_add(results.len() as u64);
+            if is_test_binding {
+                timing.r2_max_in_flight = crate::objects::test_max_heads_in_flight() as u64;
+            }
             // Meter every attempted HEAD, including mismatches and errors.
             rows.counting()
                 .counters()
