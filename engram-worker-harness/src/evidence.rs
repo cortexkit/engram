@@ -306,6 +306,11 @@ pub(crate) fn timeline(root: &Path) -> String {
     )
 }
 
+/// Start a new scenario bundle without deleting earlier failure evidence.
+pub(crate) fn forget_kept_dir(root: &Path) {
+    let _ = fs::remove_file(root.join(KEPT_MARKER));
+}
+
 /// The directory a failure of this harness was already kept in, if any.
 pub(crate) fn kept_dir(root: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(root.join(KEPT_MARKER)).ok()?;
@@ -416,7 +421,8 @@ pub(crate) fn keep(root: &Path, reason: &str) -> Result<PathBuf, String> {
     for entry in entries.flatten() {
         let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
         if is_file && entry.file_name() != KEPT_MARKER {
-            let _ = fs::copy(entry.path(), kept.join(entry.file_name()));
+            fs::copy(entry.path(), kept.join(entry.file_name()))
+                .map_err(|error| format!("copy {}: {error}", entry.path().display()))?;
         }
     }
     let wrangler_log = fs::read_to_string(root.join(WRANGLER_LOG)).unwrap_or_default();
@@ -425,16 +431,19 @@ pub(crate) fn keep(root: &Path, reason: &str) -> Result<PathBuf, String> {
             continue;
         }
         if let Some(name) = path.file_name() {
-            let _ = fs::copy(&path, kept.join(name));
+            fs::copy(&path, kept.join(name))
+                .map_err(|error| format!("copy {}: {error}", path.display()))?;
         }
     }
-    if let Ok(mut reasons) = fs::OpenOptions::new()
+    fs::write(kept.join("TIMELINE.txt"), timeline(root))
+        .map_err(|error| format!("write failure timeline: {error}"))?;
+    let mut reasons = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(kept.join("REASONS.txt"))
-    {
-        let _ = writeln!(reasons, "{} {reason}", now_utc());
-    }
+        .map_err(|error| format!("open failure reasons: {error}"))?;
+    writeln!(reasons, "{} {reason}", now_utc())
+        .map_err(|error| format!("write failure reason: {error}"))?;
     eprintln!(
         "real_worker harness: kept failure evidence in {}",
         kept.display()
