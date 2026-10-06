@@ -1909,6 +1909,9 @@ impl WorkerHarness {
             .arg("--show-interactive-dev-session=false")
             .env("CI", "1")
             .env("NO_COLOR", "1")
+            .env("ENGRAM_WORKERD_LOG", self.root.join(evidence::WORKERD_LOG))
+            .env("ENGRAM_WORKERD_LOG_DIR", &self.root)
+            .env("ENGRAM_WRANGLER_LOG", &self.log_path)
             // Wrangler's timestamped debug log file, which otherwise lands
             // in the user's global Wrangler directory, goes into the harness
             // directory so a kept failure includes it. A path ending in
