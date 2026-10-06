@@ -3474,28 +3474,27 @@ fn grade_row_families(
     let session = account.client.post_v2(
         account.id,
         "session",
-        &serde_json::json!({
-            "operation": "session_claim_batch",
-            "claim": {
-                "object_id": object_id,
-                "object_type": ObjectType::Token as u8,
-                "state": "Claimed",
-                "wire_len": 1,
-                "wire_b3": wire_b3,
-                "upload_seq": 0,
-                "refcount": 0,
-                "unreferenced_since": null,
-                "session_provenance": {
-                    "session_ref": session_ref,
-                    "claim_seq": 1,
-                    "first_seq": 0,
-                    "last_seq": 0,
-                    "account_generation": 1,
-                    "key_epoch": 0
-                },
-                "claim_expiry": now_ms().saturating_add(600_000)
-            }
-        }),
+        &session_claim_request(
+            serde_json::json!({ "operation": "session_claim_batch", "claim": {
+            "object_id": object_id,
+            "object_type": ObjectType::Token as u8,
+            "state": "Claimed",
+            "wire_len": 1,
+            "wire_b3": wire_b3,
+            "upload_seq": 0,
+            "refcount": 0,
+            "unreferenced_since": null,
+            "session_provenance": {
+                "session_ref": session_ref,
+                "claim_seq": 1,
+                "first_seq": 0,
+                "last_seq": 0,
+                "account_generation": 1,
+                "key_epoch": 0
+            },
+            "claim_expiry": now_ms().saturating_add(600_000)
+        } }),
+        ),
         V2Credential::WorkerToken,
     )?;
     assert_response(&session, 200, "graded session")?;
@@ -5972,14 +5971,12 @@ fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
         };
         let before = now_ms();
         let expiry = before + lifetime;
-        let response = account.client.post_v2(account.id, "session", &serde_json::json!({
-            "operation":"session_claim_batch", "claim": {
-                "object_id": object_id, "object_type": claim.object_type, "state":"Claimed",
-                "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":seq, "refcount":0,
-                "unreferenced_since":null, "claim_expiry":expiry,
-                "session_provenance":{"session_ref":([0xB6;16]), "claim_seq":seq, "first_seq":seq, "last_seq":seq, "account_generation":1, "key_epoch":0}
-            }
-        }), V2Credential::WorkerToken)?;
+        let response = account.client.post_v2(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
+            "object_id": object_id, "object_type": claim.object_type, "state":"Claimed",
+            "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":seq, "refcount":0,
+            "unreferenced_since":null, "claim_expiry":expiry,
+            "session_provenance":{"session_ref":([0xB6;16]), "claim_seq":seq, "first_seq":seq, "last_seq":seq, "account_generation":1, "key_epoch":0}
+        } })), V2Credential::WorkerToken)?;
         assert_response(&response, 200, "session claim")?;
         let receipt: ClaimReceipt =
             serde_json::from_value(response.json()?["claim_receipt"].clone())
@@ -6033,13 +6030,11 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xB4, 1_000_000)?;
     let clock = now_ms() + 2500;
-    let response = account.client.post_v2_with_header(account.id, "session", &serde_json::json!({
-        "operation":"session_claim_batch", "claim": {
-            "object_id": ([1;16]), "object_type":ObjectType::Slab as u8, "state":"Claimed", "wire_len":100, "wire_b3":([2;32]),
-            "upload_seq":1, "refcount":0, "unreferenced_since":null, "claim_expiry":clock+600_000,
-            "session_provenance":{"session_ref":([3;16]), "claim_seq":1, "first_seq":1, "last_seq":1, "account_generation":1, "key_epoch":0}
-        }
-    }), V2Credential::WorkerToken, "x-engram-test-now-ms", &clock.to_string())?;
+    let response = account.client.post_v2_with_header(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
+        "object_id": ([1;16]), "object_type":ObjectType::Slab as u8, "state":"Claimed", "wire_len":100, "wire_b3":([2;32]),
+        "upload_seq":1, "refcount":0, "unreferenced_since":null, "claim_expiry":clock+600_000,
+        "session_provenance":{"session_ref":([3;16]), "claim_seq":1, "first_seq":1, "last_seq":1, "account_generation":1, "key_epoch":0}
+    } })), V2Credential::WorkerToken, "x-engram-test-now-ms", &clock.to_string())?;
     assert_response(&response, 200, "claim at test clock")?;
     let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
         .map_err(|error| error.to_string())?;
@@ -6382,12 +6377,10 @@ fn session_and_reconstruction_usage_is_billed(
     let object_id = [0xca; 16];
     let wire = object_wire(account.id, object_id, 0xc9, ObjectType::Slab);
     let claim = claim_for(object_id, ObjectType::Slab, &wire);
-    let response = account.client.post_v2(account.id, "session", &serde_json::json!({
-        "operation":"session_claim_batch", "claim": {
-            "object_id":object_id, "object_type":claim.object_type, "state":"Claimed", "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":1, "refcount":0, "unreferenced_since":null,
-            "claim_expiry":now_ms()+600_000, "session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
-        }
-    }), V2Credential::WorkerToken)?;
+    let response = account.client.post_v2(account.id, "session", &session_claim_request(serde_json::json!({ "operation": "session_claim_batch", "claim": {
+        "object_id":object_id, "object_type":claim.object_type, "state":"Claimed", "wire_len":claim.wire_len, "wire_b3":claim.wire_b3, "upload_seq":1, "refcount":0, "unreferenced_since":null,
+        "claim_expiry":now_ms()+600_000, "session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
+    } })), V2Credential::WorkerToken)?;
     assert_response(&response, 200, "billing session claim")?;
     let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
         .map_err(|e| e.to_string())?;
@@ -7377,4 +7370,13 @@ fn send_http(
         path,
         elapsed: started.elapsed(),
     })
+}
+
+fn session_claim_request(mut request: serde_json::Value) -> serde_json::Value {
+    let row: engram_core::cloud::rows::ObjectRow =
+        serde_json::from_value(request["claim"].take()).unwrap();
+    request["claim"] =
+        serde_json::to_value(engram_core::cloud::rows::SessionClaimWire::try_from(row).unwrap())
+            .unwrap();
+    request
 }

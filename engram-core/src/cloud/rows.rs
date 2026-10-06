@@ -230,6 +230,112 @@ pub struct ObjectRow {
     pub claim_expiry: Option<u64>,
 }
 
+/// Session claim wire binding. Constant row state and counters are supplied by
+/// the server, not repeated in every entry of a bounded fold claim batch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionClaimWire {
+    #[serde(with = "session_claim_hex")]
+    pub object_id: ObjectId,
+    pub object_type: u8,
+    pub wire_len: u64,
+    #[serde(with = "session_claim_hex")]
+    pub wire_b3: [u8; 32],
+    pub session_provenance: SessionClaimProvenanceWire,
+    pub claim_expiry: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionClaimProvenanceWire {
+    #[serde(with = "session_claim_hex")]
+    pub session_ref: SessionRef,
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub account_generation: u64,
+    pub key_epoch: u64,
+}
+
+mod session_claim_hex {
+    pub fn serialize<S: serde::Serializer, const N: usize>(
+        bytes: &[u8; N],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        s.serialize_str(&text)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>, const N: usize>(
+        d: D,
+    ) -> Result<[u8; N], D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(d)?;
+        if text.len() != N * 2
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(serde::de::Error::custom(
+                "session claim requires canonical hex",
+            ));
+        }
+        let mut bytes = [0; N];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(bytes)
+    }
+}
+
+impl TryFrom<ObjectRow> for SessionClaimWire {
+    type Error = RowsError;
+    fn try_from(row: ObjectRow) -> R<Self> {
+        let p = row
+            .session_provenance
+            .ok_or_else(|| RowsError::InvalidInput("session_claim_binding_invalid".into()))?;
+        Ok(Self {
+            object_id: row.object_id,
+            object_type: row.object_type,
+            wire_len: row.wire_len,
+            wire_b3: row.wire_b3,
+            session_provenance: SessionClaimProvenanceWire {
+                session_ref: p.session_ref,
+                claim_seq: p.claim_seq,
+                first_seq: p.first_seq,
+                last_seq: p.last_seq,
+                account_generation: p.account_generation,
+                key_epoch: p.key_epoch,
+            },
+            claim_expiry: row
+                .claim_expiry
+                .ok_or_else(|| RowsError::InvalidInput("session_claim_binding_invalid".into()))?,
+        })
+    }
+}
+
+impl From<SessionClaimWire> for ObjectRow {
+    fn from(wire: SessionClaimWire) -> Self {
+        let p = wire.session_provenance;
+        Self {
+            object_id: wire.object_id,
+            object_type: wire.object_type,
+            state: ObjectState::Claimed,
+            wire_len: wire.wire_len,
+            wire_b3: wire.wire_b3,
+            upload_seq: p.claim_seq,
+            refcount: 0,
+            unreferenced_since: None,
+            session_provenance: Some(SessionProvenance {
+                session_ref: p.session_ref,
+                claim_seq: p.claim_seq,
+                first_seq: p.first_seq,
+                last_seq: p.last_seq,
+                account_generation: p.account_generation,
+                key_epoch: p.key_epoch,
+            }),
+            claim_expiry: Some(wire.claim_expiry),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRow {
     pub in_closure: bool,
@@ -3442,5 +3548,37 @@ mod index_codec_tests {
         assert!(decode_index_chunk(&invalid).is_err());
         decode_index_finalize(&encode_index_finalize()).unwrap();
         assert!(decode_index_finalize(&[0]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_claim_wire_tests {
+    use super::*;
+    #[test]
+    fn maximum_session_claim_wire_is_within_512_bytes_and_round_trips() {
+        let wire = SessionClaimWire {
+            object_id: [255; 16],
+            object_type: u8::MAX,
+            wire_len: u64::MAX,
+            wire_b3: [255; 32],
+            session_provenance: SessionClaimProvenanceWire {
+                session_ref: [255; 16],
+                claim_seq: u64::MAX,
+                first_seq: u64::MAX,
+                last_seq: u64::MAX,
+                account_generation: u64::MAX,
+                key_epoch: u64::MAX,
+            },
+            claim_expiry: u64::MAX,
+        };
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        assert!(bytes.len() <= 512, "claim entry has {} bytes", bytes.len());
+        let decoded: SessionClaimWire = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+        let row = ObjectRow::from(decoded.clone());
+        assert_eq!(SessionClaimWire::try_from(row).unwrap(), decoded);
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old["object_id"] = serde_json::json!(([255; 16]));
+        assert!(serde_json::from_value::<SessionClaimWire>(old).is_err());
     }
 }
