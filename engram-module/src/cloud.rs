@@ -6534,10 +6534,12 @@ pub(crate) mod fold_test_server {
         },
         thread::JoinHandle,
     };
+    /// Each recorded request as (method, path, body).
+    type RecordedRequests = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
     pub struct Server {
         pub target: CloudTarget,
         pub objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
-        pub requests: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        pub requests: RecordedRequests,
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
         address: std::net::SocketAddr,
