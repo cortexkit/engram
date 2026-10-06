@@ -794,6 +794,45 @@ fn verify_index_declaration(
     .map_err(|_| "index_signature_invalid")
 }
 
+fn attest_effects<S: AccountRows>(
+    rows: &S,
+    session_ref: &[u8; 16],
+    device: &[u8; 16],
+    roots: &[[u8; 16]],
+    heads: &[rows_sql::SessionSettleHead],
+) -> std::result::Result<Vec<rows_sql::Effect>, RowsError> {
+    let (mut effects, report) =
+        rows_sql::session_settle(rows, session_ref, device, roots, heads, rows.request_time())?;
+    if let Some(refusal) = report.refused.first() {
+        return Err(RowsError::Conflict(refusal.code.clone()));
+    }
+    effects.extend(rows_sql::reclamation_tasks::session_roots_attest_effects(
+        rows,
+        session_ref,
+        device,
+        roots,
+    )?);
+    Ok(effects)
+}
+
+fn require_recorded_indexes<S: AccountRows>(
+    rows: &S,
+    ids: &[[u8; 16]],
+) -> std::result::Result<(), RowsError> {
+    if ids.len() > engram_core::cloud::token::MAX_PROTECTED_UNION {
+        return Err(RowsError::InvalidInput("index_ids_cap_exceeded".into()));
+    }
+    for id in ids {
+        if rows
+            .index_registration(id)?
+            .is_none_or(|registration| !registration.finalized)
+        {
+            return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,43 +1266,4 @@ mod tests {
             5
         );
     }
-}
-
-fn attest_effects<S: AccountRows>(
-    rows: &S,
-    session_ref: &[u8; 16],
-    device: &[u8; 16],
-    roots: &[[u8; 16]],
-    heads: &[rows_sql::SessionSettleHead],
-) -> std::result::Result<Vec<rows_sql::Effect>, RowsError> {
-    let (mut effects, report) =
-        rows_sql::session_settle(rows, session_ref, device, roots, heads, rows.request_time())?;
-    if let Some(refusal) = report.refused.first() {
-        return Err(RowsError::Conflict(refusal.code.clone()));
-    }
-    effects.extend(rows_sql::reclamation_tasks::session_roots_attest_effects(
-        rows,
-        session_ref,
-        device,
-        roots,
-    )?);
-    Ok(effects)
-}
-
-fn require_recorded_indexes<S: AccountRows>(
-    rows: &S,
-    ids: &[[u8; 16]],
-) -> std::result::Result<(), RowsError> {
-    if ids.len() > engram_core::cloud::token::MAX_PROTECTED_UNION {
-        return Err(RowsError::InvalidInput("index_ids_cap_exceeded".into()));
-    }
-    for id in ids {
-        if rows
-            .index_registration(id)?
-            .is_none_or(|registration| !registration.finalized)
-        {
-            return Err(RowsError::Conflict("index_membership_unrecorded".into()));
-        }
-    }
-    Ok(())
 }
