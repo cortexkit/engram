@@ -401,11 +401,41 @@ fn main() -> ExitCode {
     libtest_mimic::run(&arguments, trials).exit_code()
 }
 
+// Storage fixtures inspect SQLite only while Wrangler is stopped. These trials
+// own the runtime exclusively; all other trials may issue requests concurrently.
+fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
+    use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
+    match name {
+        "negative_trial_forced_restart_fails_with_nonce_mismatch"
+        | "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put"
+        | "concurrent_abandoned_publications_all_release_quota"
+        | "device_auth_cold_backfill_does_not_hydrate_populated_objects"
+        | "destructive_lifecycle_acts_need_a_device_signature"
+        | "roster_key_bindings_backfill_from_the_stored_chain"
+        | "purge_clears_every_v2_row_family_and_leaves_the_account_enrollable"
+        | "reserve_abandon_alarm_refunds_without_head_cas"
+        | "retention_scheduler_retires_generations_and_deletes_unshared_objects"
+        | "abandoned_publication_uploads_are_deleted_and_not_charged"
+        | "pinned_generation_and_last_entry_copy_survive_retention"
+        | "lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object"
+        | "state_capture_for_the_module_gc_status_matches_its_fixture"
+        | "purge_drains_partial_hour_and_keeps_refused_facts"
+        | "late_upload_sweep_preserves_new_account_objects"
+        | "get_does_not_wait_for_a_failing_meter"
+        | "session_and_reconstruction_usage_is_billed"
+        | "purge_wipe_resumes_after_restart_with_bounded_slices"
+        | "agent_sync_lifecycle_and_retries" => Exclusive,
+        _ => Shared,
+    }
+}
+
 fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> Trial {
     Trial::test(name, move || match fixture.as_ref() {
-        SuiteFixture::Available(harness) => {
-            in_scenario(name, || scenario(harness)).map_err(Failed::from)
-        }
+        SuiteFixture::Available(harness) => in_scenario(name, || {
+            let gate = harness.lock()?.runtime_gate();
+            gate.run(runtime_access(name), || scenario(harness))
+        })
+        .map_err(Failed::from),
         SuiteFixture::Missing(reason) => Err(Failed::from(format!(
             "real Worker runtime unavailable: {reason}"
         ))),
