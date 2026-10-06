@@ -325,6 +325,11 @@ pub(crate) async fn route_request_with(
         if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
+            engram_worker_harness::record_rpc_reply(
+                body["method"].as_str().unwrap_or("<unknown>"),
+                &frame.body,
+                frame.header.ty == FrameType::Error,
+            );
             return frame;
         }
     }

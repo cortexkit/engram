@@ -13,8 +13,8 @@ use engram_core::client_ops::{
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
 use real_worker::{
-    hex, in_scenario, runtime_availability, RuntimeAvailability, ScenarioMutex, V2Credential,
-    WorkerHarness,
+    assert_response, hex, in_scenario, runtime_availability, RuntimeAvailability, ScenarioMutex,
+    V2Credential, WorkerHarness,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -23,6 +23,16 @@ use std::sync::Arc;
 type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
+    (
+        "scenario_error_keeps_logs_and_reasons",
+        scenario_error_keeps_logs_and_reasons,
+        &[],
+    ),
+    (
+        "worker_500_response_keeps_route_and_body",
+        worker_500_response_keeps_route_and_body,
+        &[],
+    ),
     (
         "agent_sync_tampered_mutations_commit_nothing",
         agent_sync_tampered_mutations_commit_nothing,
@@ -406,7 +416,9 @@ fn main() -> ExitCode {
 fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
-        "negative_trial_forced_restart_fails_with_nonce_mismatch"
+        "worker_500_response_keeps_route_and_body"
+        | "scenario_error_keeps_logs_and_reasons"
+        | "negative_trial_forced_restart_fails_with_nonce_mismatch"
         | "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put"
         | "concurrent_abandoned_publications_all_release_quota"
         | "device_auth_cold_backfill_does_not_hydrate_populated_objects"
@@ -433,13 +445,20 @@ fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> 
     Trial::test(name, move || match fixture.as_ref() {
         SuiteFixture::Available(harness) => in_scenario(name, || {
             let gate = harness.lock()?.runtime_gate();
-            gate.run(runtime_access(name), || scenario(harness))
+            gate.run(runtime_access(name), || run_scenario(harness, scenario))
         })
         .map_err(Failed::from),
         SuiteFixture::Missing(reason) => Err(Failed::from(format!(
             "real Worker runtime unavailable: {reason}"
         ))),
         SuiteFixture::Failed(reason) => Err(Failed::from(reason.clone())),
+    })
+}
+
+fn run_scenario(harness: &ScenarioMutex<WorkerHarness>, scenario: Scenario) -> Result<(), String> {
+    scenario(harness).map_err(|reason| match harness.lock() {
+        Ok(mut harness) => format!("{reason}\n{}", harness.preserve_scenario_failure(&reason)),
+        Err(error) => format!("{reason}\nfailure evidence NOT kept: {error}"),
     })
 }
 
@@ -497,13 +516,12 @@ impl V2Account {
             }),
             V2Credential::AccountJwt,
         )?;
-        assert_status(
-            created.status,
+        assert_response(
+            &created,
             200,
             &format!(
-                "v2 account genesis marker {marker:#04x} (account {}), response body: {}",
+                "v2 account genesis marker {marker:#04x} (account {})",
                 real_worker::hex(&id),
-                String::from_utf8_lossy(&created.body),
             ),
         )?;
         client.mint_worker_token(id, &device, control_head, 1)?;
@@ -575,7 +593,7 @@ impl V2Account {
             &manifest,
             Some((&receipt, &claims)),
         )?;
-        assert_status(stored.status, 200, "generation manifest PUT")?;
+        assert_response(&stored, 200, "generation manifest PUT")?;
         let mut declaration = PublicationDeclaration {
             entries: (0..entry_count)
                 .map(|index| {
@@ -607,7 +625,7 @@ impl V2Account {
             )
             .unwrap(),
         )?;
-        assert_status(begun.status, 200, "generation begin")?;
+        assert_response(&begun, 200, "generation begin")?;
         let mut cursor = 0u64;
         while cursor < declaration.len() as u64 {
             let records = declaration.page(cursor).map_err(str::to_owned)?;
@@ -617,7 +635,7 @@ impl V2Account {
                 cursor,
                 records,
             })?;
-            assert_status(paged.status, 200, "generation declaration page")?;
+            assert_response(&paged, 200, "generation declaration page")?;
             cursor = cursor.saturating_add(page_len);
         }
         let committed = self.publish(&PublishRequest::HeadCasCommit {
@@ -627,7 +645,7 @@ impl V2Account {
             manifest_id,
             head_hash,
         })?;
-        assert_status(committed.status, 200, "generation commit")?;
+        assert_response(&committed, 200, "generation commit")?;
         Ok(manifest_id)
     }
 
@@ -663,7 +681,7 @@ impl V2Account {
             let stored =
                 self.client
                     .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
-            assert_status(stored.status, 200, "captured generation object PUT")?;
+            assert_response(&stored, 200, "captured generation object PUT")?;
         }
         let mut declaration = PublicationDeclaration {
             entries: vec![PublicationEntry {
@@ -680,8 +698,8 @@ impl V2Account {
         // Pages must carry records in canonical order, as the module sends them.
         declaration.normalize();
         let head_hash = [marker.wrapping_add(6); 32];
-        assert_status(
-            self.publish(
+        assert_response(
+            &self.publish(
                 &PublishRequest::head_cas_begin(
                     &declaration,
                     pub_id,
@@ -692,30 +710,27 @@ impl V2Account {
                     head_hash,
                 )
                 .unwrap(),
-            )?
-            .status,
+            )?,
             200,
             "captured generation begin",
         )?;
-        assert_status(
-            self.publish(&PublishRequest::HeadCasPage {
+        assert_response(
+            &self.publish(&PublishRequest::HeadCasPage {
                 pub_id,
                 cursor: 0,
                 records: declaration.page(0).map_err(str::to_owned)?,
-            })?
-            .status,
+            })?,
             200,
             "captured generation page",
         )?;
-        assert_status(
-            self.publish(&PublishRequest::HeadCasCommit {
+        assert_response(
+            &self.publish(&PublishRequest::HeadCasCommit {
                 pub_id,
                 device: self.pseudonym,
                 rank,
                 manifest_id,
                 head_hash,
-            })?
-            .status,
+            })?,
             200,
             "captured generation commit",
         )?;
@@ -743,7 +758,7 @@ impl V2Account {
             &manifest,
             Some((&receipt, &claims)),
         )?;
-        assert_status(stored.status, 200, "abandoned publication manifest PUT")?;
+        assert_response(&stored, 200, "abandoned publication manifest PUT")?;
         let begun = self.publish(
             &PublishRequest::head_cas_begin(
                 &PublicationDeclaration {
@@ -760,7 +775,7 @@ impl V2Account {
             )
             .unwrap(),
         )?;
-        assert_status(begun.status, 200, "abandoned publication head CAS begin")?;
+        assert_response(&begun, 200, "abandoned publication head CAS begin")?;
         Ok(manifest.len())
     }
 
@@ -776,13 +791,13 @@ impl V2Account {
             bytes,
             expires_at,
         })?;
-        assert_status(reserve.status, 200, "v2 reserve")?;
+        assert_response(&reserve, 200, "v2 reserve")?;
         let claim = self.publish(&PublishRequest::ClaimBatch {
             batch_seq: 0,
             pub_id,
             claims,
         })?;
-        assert_status(claim.status, 200, "v2 claim batch")?;
+        assert_response(&claim, 200, "v2 claim batch")?;
         match serde_json::from_slice::<PublishRouteReply>(&claim.body)
             .map_err(|error| format!("decode v2 claim reply: {error}"))?
         {
@@ -885,11 +900,11 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
         "device": device_pseudonym,
     });
     let created = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
-    assert_status(created.status, 200, "lifecycle genesis")?;
+    assert_response(&created, 200, "lifecycle genesis")?;
     assert_bounded(created.row_counters(), 32, 128, "lifecycle genesis")?;
 
     let state = client.state(account)?;
-    assert_status(state.status, 200, "state after genesis")?;
+    assert_response(&state, 200, "state after genesis")?;
     let state_json = state.json()?;
     assert_equal(
         state_json["quota_bytes"].as_u64(),
@@ -949,10 +964,8 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
         "control_record": genesis_record,
         "device": pseudonym,
     });
-    assert_status(
-        client
-            .post_v2(account, "lifecycle", &genesis, V2Credential::AccountJwt)?
-            .status,
+    assert_response(
+        &client.post_v2(account, "lifecycle", &genesis, V2Credential::AccountJwt)?,
         200,
         "roster account genesis",
     )?;
@@ -986,18 +999,18 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
         "devices": [pseudonym, second_device],
     });
     let account_denied = client.post_v2(account, "roster", &request, V2Credential::AccountJwt)?;
-    assert_status(account_denied.status, 403, "account JWT roster denial")?;
+    assert_response(&account_denied, 403, "account JWT roster denial")?;
     let updated = client.post_v2(account, "roster", &request, V2Credential::WorkerToken)?;
-    assert_status(updated.status, 200, "worker roster update")?;
+    assert_response(&updated, 200, "worker roster update")?;
     assert_bounded(updated.row_counters(), 32, 128, "roster update")?;
 
     // The account JWT reads the chain too: total-loss recovery has no device
     // to mint a worker token with, and must read the chain to build its reset.
     // Both credentials must see the same records.
     let account_chain = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
-    assert_status(account_chain.status, 200, "account JWT chain read")?;
+    assert_response(&account_chain, 200, "account JWT chain read")?;
     let chain = client.get_v2(account, "chain?from=0", V2Credential::WorkerToken)?;
-    assert_status(chain.status, 200, "worker chain read")?;
+    assert_response(&chain, 200, "worker chain read")?;
     assert_equal(
         account_chain.body.clone(),
         chain.body.clone(),
@@ -1238,7 +1251,7 @@ fn negative_trial_retaining_row_fails_residual_assertion(
         &serde_json::json!({}),
         V2Credential::AccountJwt,
     )?;
-    assert_status(retained.status, 200, "retain-row negative control")?;
+    assert_response(&retained, 200, "retain-row negative control")?;
     let sampler = account.client.state(account.id)?;
     let counters = sampler
         .row_counters()
@@ -1291,8 +1304,8 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
         &original,
         Some((&receipt, &claims)),
     )?;
-    assert_status(
-        first.status,
+    assert_response(
+        &first,
         200,
         &format!("initial object PUT: {}", first.text()),
     )?;
@@ -1301,15 +1314,15 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
         &changed,
         Some((&receipt, &claims)),
     )?;
-    assert_status(conflict.status, 409, "changed-byte retry")?;
+    assert_response(&conflict, 409, "changed-byte retry")?;
     let identical = account.client.put_object(
         &real_worker::hex(&object_id),
         &original,
         Some((&receipt, &claims)),
     )?;
-    assert_status(identical.status, 200, "identical-byte retry")?;
+    assert_response(&identical, 200, "identical-byte retry")?;
     let after = account.client.get_object(&real_worker::hex(&object_id))?;
-    assert_status(after.status, 200, "object GET after retries")?;
+    assert_response(&after, 200, "object GET after retries")?;
     assert_equal(after.body, original, "write-once bytes remain unchanged")
 }
 
@@ -1326,29 +1339,28 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
         account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let lowercase = real_worker::hex(&object_id);
     let uppercase = lowercase.to_ascii_uppercase();
-    assert_status(
-        account
+    assert_response(
+        &account
             .client
-            .put_object(&uppercase, &wire, Some((&receipt, &claims)))?
-            .status,
+            .put_object(&uppercase, &wire, Some((&receipt, &claims)))?,
         400,
         "uppercase object PUT",
     )?;
-    assert_status(
-        account.client.get_object(&uppercase)?.status,
+    assert_response(
+        &account.client.get_object(&uppercase)?,
         400,
         "uppercase object GET",
     )?;
     let stored = account
         .client
         .put_object(&lowercase, &wire, Some((&receipt, &claims)))?;
-    assert_status(
-        stored.status,
+    assert_response(
+        &stored,
         200,
         &format!("lowercase object PUT: {}", stored.text()),
     )?;
     let read = account.client.get_object(&lowercase)?;
-    assert_status(read.status, 200, "lowercase object GET")?;
+    assert_response(&read, 200, "lowercase object GET")?;
     assert_equal(read.body, wire, "lowercase exact-byte round trip")
 }
 
@@ -1373,7 +1385,7 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
             account
                 .client
                 .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
-        assert_status(stored.status, 200, "expiry fixture PUT")?;
+        assert_response(&stored, 200, "expiry fixture PUT")?;
     }
     let mut declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {
@@ -1401,7 +1413,7 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
         )
         .unwrap(),
     )?;
-    assert_status(begun.status, 200, "staged publication before expiry")?;
+    assert_response(&begun, 200, "staged publication before expiry")?;
 
     let key = format!(
         "{}/{}",
@@ -1534,9 +1546,9 @@ fn edge_forwards_the_enable_attestation_header_to_the_account_do(
         "x-engram-enable-attestation",
         "not.a.valid.attestation",
     )?;
-    assert_status(refused.status, 401, "forwarded malformed attestation")?;
+    assert_response(&refused, 401, "forwarded malformed attestation")?;
     let control = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
-    assert_status(control.status, 200, "same genesis without attestation")
+    assert_response(&control, 200, "same genesis without attestation")
 }
 
 fn device_auth_request(
@@ -1575,17 +1587,13 @@ fn auth_nonce_write_is_observed_by_replay_and_bearers_are_refused(
         request.clone(),
         V2Credential::AccountJwt,
     )?;
-    assert_status(
-        bearer_refused.status,
-        403,
-        "account JWT on bearer-less auth",
-    )?;
+    assert_response(&bearer_refused, 403, "account JWT on bearer-less auth")?;
     let minted = account
         .client
         .post_device_auth(account.id, request.clone())?;
-    assert_status(minted.status, 200, "bearer-less DeviceAuth")?;
+    assert_response(&minted, 200, "bearer-less DeviceAuth")?;
     let replay = account.client.post_device_auth(account.id, request)?;
-    assert_status(replay.status, 409, "DeviceAuth nonce replay observes write")
+    assert_response(&replay, 409, "DeviceAuth nonce replay observes write")
 }
 
 fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
@@ -1620,7 +1628,7 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(added_response.status, 200, "v2 roster add before rekey")?;
+    assert_response(&added_response, 200, "v2 roster add before rekey")?;
     account
         .client
         .mint_worker_token(account.id, &account.device, added_head, 1)?;
@@ -1658,16 +1666,16 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
     let retired = account
         .client
         .post_device_auth(account.id, retired_request)?;
-    assert_status(retired.status, 403, "retired device auth")?;
+    assert_response(&retired, 403, "retired device auth")?;
     let rotated_request = device_auth_request(&mut account, &rotated, new_head, 0x5c);
     let accepted = account
         .client
         .post_device_auth(account.id, rotated_request.clone())?;
-    assert_status(accepted.status, 200, "rekeyed device auth")?;
+    assert_response(&accepted, 200, "rekeyed device auth")?;
     let replay = account
         .client
         .post_device_auth(account.id, rotated_request)?;
-    assert_status(replay.status, 409, "rekeyed auth durable nonce")
+    assert_response(&replay, 409, "rekeyed auth durable nonce")
 }
 
 fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
@@ -1686,7 +1694,7 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
         &wire,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "populated object before auth restart")?;
+    assert_response(&stored, 200, "populated object before auth restart")?;
     harness.restart()?;
 
     let device = account.device.clone();
@@ -1695,9 +1703,9 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     let minted = account
         .client
         .post_device_auth(account.id, request.clone())?;
-    assert_status(minted.status, 200, "cold row-backed DeviceAuth")?;
+    assert_response(&minted, 200, "cold row-backed DeviceAuth")?;
     let replay = account.client.post_device_auth(account.id, request)?;
-    assert_status(replay.status, 409, "cold DeviceAuth nonce replay")
+    assert_response(&replay, 409, "cold DeviceAuth nonce replay")
 }
 
 /// A typed refusal: the HTTP status and the `code` the Worker names.
@@ -1757,7 +1765,7 @@ fn sync_status(
         "x-engram-device-key",
         &real_worker::hex(&key.verifying_key().to_bytes()),
     )?;
-    assert_status(challenge.status, 200, "sync challenge")?;
+    assert_response(&challenge, 200, "sync challenge")?;
     let challenge: engram_core::cloud::sync::SyncChallenge =
         serde_json::from_slice(&challenge.body).map_err(|error| error.to_string())?;
     let secret = x25519_dalek::StaticSecret::from([0xA6; 32]);
@@ -1804,7 +1812,7 @@ fn read_chain(
     account: [u8; 16],
 ) -> Result<Vec<engram_core::control::ControlRecord>, String> {
     let chain = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
-    assert_status(chain.status, 200, "chain read")?;
+    assert_response(&chain, 200, "chain read")?;
     let records = decode_chain(&chain.body)?
         .iter()
         .map(|wire| engram_core::control::record_from_bytes(wire).ok_or("malformed chain record"))
@@ -1992,8 +2000,8 @@ fn destructive_lifecycle_acts_need_a_device_signature(
 
         let wire = signed_lifecycle(&account.client, account.id, &account.device, act.clone())?;
         let accepted = send_signed_act(&account.client, account.id, &wire, None)?;
-        assert_status(
-            accepted.status,
+        assert_response(
+            &accepted,
             200,
             &format!("{label} with JWT and device record"),
         )?;
@@ -2095,7 +2103,7 @@ fn signed_retention_applies_the_record_not_the_request(
         &wire,
         Some(serde_json::json!({"keep_generations": 9, "keep_days": 1, "quota_bytes": 5})),
     )?;
-    assert_status(accepted.status, 200, "signed retention with distractors")?;
+    assert_response(&accepted, 200, "signed retention with distractors")?;
     let state = account.client.state(account.id)?.json()?;
     assert_equal(
         state["retention_keep_generations"].as_u64(),
@@ -2137,7 +2145,7 @@ fn signed_retention_applies_the_record_not_the_request(
         &serde_json::json!({"operation": "quota_set", "quota_bytes": 2_000_000}),
         V2Credential::AccountJwt,
     )?;
-    assert_status(raised.status, 200, "quota raise on the JWT alone")
+    assert_response(&raised, 200, "quota raise on the JWT alone")
 }
 
 /// Per-device reseed confirmation on the real Worker. Three roster devices:
@@ -2174,8 +2182,8 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
             },
         );
         roster.push(device);
-        assert_status(
-            roster_append(&account, &record, &roster)?.status,
+        assert_response(
+            &roster_append(&account, &record, &roster)?,
             200,
             "roster add",
         )?;
@@ -2215,14 +2223,13 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
         "lifecycle_record_required",
         "confirm on the JWT alone",
     )?;
-    assert_status(
-        act(
+    assert_response(
+        &act(
             &account.device,
             LifecycleAct::Reseed {
                 account_generation: 2,
             },
-        )?
-        .status,
+        )?,
         200,
         "reseed signed by A",
     )?;
@@ -2301,14 +2308,13 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
         "control_head_mismatch",
         "override on a stale parent",
     )?;
-    assert_status(
-        act(
+    assert_response(
+        &act(
             &b,
             LifecycleAct::ReseedConfirm {
                 account_generation: 2,
             },
-        )?
-        .status,
+        )?,
         200,
         "B confirms",
     )?;
@@ -2320,14 +2326,13 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
     if mint(&b, 2).is_ok() {
         return Err("B minted before C confirmed".into());
     }
-    assert_status(
-        act(
+    assert_response(
+        &act(
             &c,
             LifecycleAct::ReseedConfirm {
                 account_generation: 2,
             },
-        )?
-        .status,
+        )?,
         200,
         "C confirms",
     )?;
@@ -2338,25 +2343,23 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
     )?;
     mint(&b, 2)?;
 
-    assert_status(
-        act(
+    assert_response(
+        &act(
             &account.device,
             LifecycleAct::Reseed {
                 account_generation: 3,
             },
-        )?
-        .status,
+        )?,
         200,
         "second reseed",
     )?;
-    assert_status(
-        act(
+    assert_response(
+        &act(
             &b,
             LifecycleAct::ReseedConfirm {
                 account_generation: 3,
             },
-        )?
-        .status,
+        )?,
         200,
         "B confirms the second reseed",
     )?;
@@ -2376,8 +2379,8 @@ fn reseed_needs_every_other_device_or_the_recovery_authority(
         "refused override keeps writes frozen",
     )?;
     let wire = signed_lifecycle(&account.client, account.id, &recovery, override_act.clone())?;
-    assert_status(
-        send_signed_act(&account.client, account.id, &wire, None)?.status,
+    assert_response(
+        &send_signed_act(&account.client, account.id, &wire, None)?,
         200,
         "override signed by the recovery authority",
     )?;
@@ -2451,7 +2454,7 @@ fn publish_commit_rechecks_the_control_head_inside_its_transaction(
         &manifest,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "manifest PUT")?;
+    assert_response(&stored, 200, "manifest PUT")?;
     let moved_head = [0xED; 32];
     let wire = serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
         control_head: account.control_head,
@@ -2536,7 +2539,7 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
         }),
         V2Credential::AccountJwt,
     )?;
-    assert_status(created.status, 200, "recovery account genesis")?;
+    assert_response(&created, 200, "recovery account genesis")?;
 
     // The recovered identity, as the recovery derivation produces it: a
     // pseudonym that is not the key's derived pseudonym.
@@ -2565,10 +2568,10 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
     let body = |wire: &[u8]| serde_json::json!({ "record": wire });
 
     let before = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
-    assert_status(before.status, 200, "account JWT chain read before recovery")?;
+    assert_response(&before, 200, "account JWT chain read before recovery")?;
 
     let unauthenticated = client.post_v2(account, "recovery", &body(&reset), V2Credential::None)?;
-    assert_status(unauthenticated.status, 401, "recovery with no credential")?;
+    assert_response(&unauthenticated, 401, "recovery with no credential")?;
     client.mint_worker_token(account, &device, head, 1)?;
     let by_token = client.post_v2(
         account,
@@ -2623,9 +2626,9 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
     )?;
 
     let landed = client.post_v2(account, "recovery", &body(&reset), V2Credential::AccountJwt)?;
-    assert_status(landed.status, 200, "genuine RECOVERY_RESET")?;
+    assert_response(&landed, 200, "genuine RECOVERY_RESET")?;
     let chain = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
-    assert_status(chain.status, 200, "account JWT chain read after recovery")?;
+    assert_response(&chain, 200, "account JWT chain read after recovery")?;
     let chain = decode_chain(&chain.body)?;
     assert_equal(chain.len(), 2, "genesis and the reset")?;
     assert_equal(
@@ -2680,7 +2683,7 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
             nonce,
         ),
     )?;
-    assert_status(minted.status, 200, "recovered key mints a worker token")?;
+    assert_response(&minted, 200, "recovered key mints a worker token")?;
     assert_status(
         sync_status(&client, account, &recovered)?,
         200,
@@ -2715,11 +2718,7 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
         },
     );
     let added = roster_append(&account, &add, &[account.pseudonym, squatted])?;
-    assert_status(
-        added.status,
-        200,
-        "ROSTER_ADD under another key's pseudonym",
-    )?;
+    assert_response(&added, 200, "ROSTER_ADD under another key's pseudonym")?;
     let added_head = record_hash(&add);
 
     let request = device_auth_request(&mut account, &squatter, added_head, 0x70);
@@ -2737,7 +2736,7 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
     )?;
     let request = device_auth_request(&mut account, &bound, added_head, 0x71);
     let minted = account.client.post_device_auth(account.id, request)?;
-    assert_status(minted.status, 200, "the bound key mints")?;
+    assert_response(&minted, 200, "the bound key mints")?;
     assert_status(
         sync_status(&account.client, account.id, &bound)?,
         200,
@@ -2760,7 +2759,7 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
         .client
         .mint_worker_token(account.id, &account.device, added_head, 1)?;
     let rekeyed = roster_append(&account, &rekey, &[account.pseudonym, squatted])?;
-    assert_status(rekeyed.status, 200, "ROSTER_REKEY")?;
+    assert_response(&rekeyed, 200, "ROSTER_REKEY")?;
     let rekey_head = record_hash(&rekey);
     let request = device_auth_request(&mut account, &bound, rekey_head, 0x72);
     let retired = account.client.post_device_auth(account.id, request)?;
@@ -2777,7 +2776,7 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
     )?;
     let request = device_auth_request(&mut account, &fresh, rekey_head, 0x73);
     let minted = account.client.post_device_auth(account.id, request)?;
-    assert_status(minted.status, 200, "the rekeyed key mints")?;
+    assert_response(&minted, 200, "the rekeyed key mints")?;
     assert_status(
         sync_status(&account.client, account.id, &fresh)?,
         200,
@@ -2807,7 +2806,7 @@ fn roster_key_bindings_backfill_from_the_stored_chain(
         },
     );
     let appended = roster_append(&account, &add, &[account.pseudonym, added_pseudonym])?;
-    assert_status(appended.status, 200, "ROSTER_ADD before the backfill")?;
+    assert_response(&appended, 200, "ROSTER_ADD before the backfill")?;
     let head = record_hash(&add);
     let mut expected = vec![
         (account.device.verifying_key().to_bytes(), account.pseudonym),
@@ -2847,8 +2846,8 @@ fn roster_key_bindings_backfill_from_the_stored_chain(
     )?;
     let request = device_auth_request(&mut account, &added, head, 0x79);
     let minted = account.client.post_device_auth(account.id, request)?;
-    assert_status(
-        minted.status,
+    assert_response(
+        &minted,
         200,
         "an enrolled key mints on a pre-binding account",
     )
@@ -2871,11 +2870,11 @@ fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
     let denied = account
         .client
         .post_v2(account.id, "restore", &set, V2Credential::AccountJwt)?;
-    assert_status(denied.status, 403, "account JWT restore denial")?;
+    assert_response(&denied, 403, "account JWT restore denial")?;
     let pinned = account
         .client
         .post_v2(account.id, "restore", &set, V2Credential::WorkerToken)?;
-    assert_status(pinned.status, 200, "restore pin set")?;
+    assert_response(&pinned, 200, "restore pin set")?;
     let renewed = account.client.post_v2(
         account.id,
         "restore",
@@ -2886,14 +2885,14 @@ fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(renewed.status, 200, "pin renew observes existing pin")?;
+    assert_response(&renewed, 200, "pin renew observes existing pin")?;
     let released = account.client.post_v2(
         account.id,
         "restore",
         &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
         V2Credential::WorkerToken,
     )?;
-    assert_status(released.status, 200, "pin release")
+    assert_response(&released, 200, "pin release")
 }
 
 fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whole(
@@ -2928,9 +2927,9 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
             &wire,
             Some((&receipt, &claims)),
         )?;
-        assert_status(stored.status, 200, "ordinary object at safe class")?;
+        assert_response(&stored, 200, "ordinary object at safe class")?;
         let fetched = account.client.get_object(&real_worker::hex(&object_id))?;
-        assert_status(fetched.status, 200, "ordinary object GET")?;
+        assert_response(&fetched, 200, "ordinary object GET")?;
         assert_equal(fetched.body, wire, "ordinary object exact bytes")?;
     }
 
@@ -2959,9 +2958,9 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
         &wire,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "maximum legal chunk edge admission")?;
+    assert_response(&stored, 200, "maximum legal chunk edge admission")?;
     let fetched = account.client.get_object(&real_worker::hex(&object_id))?;
-    assert_status(fetched.status, 200, "maximum legal chunk GET")?;
+    assert_response(&fetched, 200, "maximum legal chunk GET")?;
     assert_equal(fetched.body, wire, "maximum legal chunk exact bytes")?;
 
     let object_id = [0x74; 16];
@@ -2971,7 +2970,7 @@ fn oversize_object_gets_typed_edge_buffer_refusal_and_ordinary_objects_stay_whol
     let refused = account
         .client
         .put_object(&real_worker::hex(&object_id), &body, None)?;
-    assert_status(refused.status, 413, "edge buffer limit")?;
+    assert_response(&refused, 413, "edge buffer limit")?;
     assert_equal(
         refused.json()?["code"].as_str(),
         Some("object_exceeds_edge_buffer_limit"),
@@ -3012,7 +3011,7 @@ fn resent_stored_object_is_answered_without_writing_r2_again(
             &wire,
             Some((&receipt, &claims)),
         )?;
-        assert_status(response.status, 200, label)?;
+        assert_response(&response, 200, label)?;
         Ok(response.header("x-engram-test-r2-put").map(str::to_string))
     };
 
@@ -3031,7 +3030,7 @@ fn resent_stored_object_is_answered_without_writing_r2_again(
         )?;
     }
     let fetched = account.client.get_object(&real_worker::hex(&object_id))?;
-    assert_status(fetched.status, 200, "stored object GET")?;
+    assert_response(&fetched, 200, "stored object GET")?;
     assert_equal(fetched.body, wire, "stored object exact bytes")
 }
 
@@ -3052,7 +3051,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         &wire,
         Some((&receipt, &claims)),
     )?;
-    assert_status(denied.status, 403, "account JWT object PUT denial")?;
+    assert_response(&denied, 403, "account JWT object PUT denial")?;
 
     let mut forged = receipt.clone();
     forged.mac[0] ^= 1;
@@ -3061,7 +3060,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         &wire,
         Some((&forged, &claims)),
     )?;
-    assert_status(refused.status, 403, "forged claim receipt")?;
+    assert_response(&refused, 403, "forged claim receipt")?;
     assert_equal(
         refused.json()?["code"].as_str(),
         Some("claim_receipt_invalid"),
@@ -3073,7 +3072,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         Some((&receipt, &claims)),
         Some("session"),
     )?;
-    assert_status(cross_domain.status, 403, "cross-domain receipt forgery")?;
+    assert_response(&cross_domain, 403, "cross-domain receipt forgery")?;
     assert_equal(
         cross_domain.json()?["code"].as_str(),
         Some("claim_receipt_domain_mismatch"),
@@ -3096,7 +3095,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         &expiring_wire,
         Some((&expiring_receipt, &expiring_claims)),
     )?;
-    assert_status(expired.status, 409, "expired claim receipt")?;
+    assert_response(&expired, 409, "expired claim receipt")?;
     assert_equal(
         expired.json()?["code"].as_str(),
         Some("claim_receipt_expired"),
@@ -3108,7 +3107,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         &wire,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "worker object PUT")?;
+    assert_response(&stored, 200, "worker object PUT")?;
     let counters = stored
         .row_counters()
         .ok_or_else(|| "edge-only PUT omitted row counters".to_string())?;
@@ -3119,7 +3118,7 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         "edge-only PUT account rows written",
     )?;
     let observed = account.client.get_object(&real_worker::hex(&object_id))?;
-    assert_status(observed.status, 200, "object GET observes PUT")?;
+    assert_response(&observed, 200, "object GET observes PUT")?;
     assert_equal(observed.body, wire, "object GET exact bytes")
 }
 
@@ -3134,30 +3133,27 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
     let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
     let receipt =
         account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    assert_status(
-        account
-            .client
-            .put_object(
-                &real_worker::hex(&object_id),
-                &wire,
-                Some((&receipt, &claims)),
-            )?
-            .status,
+    assert_response(
+        &account.client.put_object(
+            &real_worker::hex(&object_id),
+            &wire,
+            Some((&receipt, &claims)),
+        )?,
         200,
         "purge fixture PUT",
     )?;
     let requested = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
-    assert_status(requested.status, 200, "account purge request")?;
+    assert_response(&requested, 200, "account purge request")?;
     let denied = account
         .client
         .delete_v2(account.id, "purge", V2Credential::AccountJwt)?;
-    assert_status(denied.status, 403, "account JWT purge execution denial")?;
+    assert_response(&denied, 403, "account JWT purge execution denial")?;
     let executed = account
         .client
         .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-    assert_status(executed.status, 200, "worker purge execution")?;
+    assert_response(&executed, 200, "worker purge execution")?;
     let observed = account.client.get_object(&real_worker::hex(&object_id))?;
-    assert_status(observed.status, 404, "purge removes object bytes")
+    assert_response(&observed, 404, "purge removes object bytes")
 }
 
 /// The purge trial above observes R2 object absence, which is what a client
@@ -3182,15 +3178,12 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
     let receipt =
         account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
-    assert_status(
-        account
-            .client
-            .put_object(
-                &real_worker::hex(&object_id),
-                &wire,
-                Some((&receipt, &claims)),
-            )?
-            .status,
+    assert_response(
+        &account.client.put_object(
+            &real_worker::hex(&object_id),
+            &wire,
+            Some((&receipt, &claims)),
+        )?,
         200,
         "purge residue fixture PUT",
     )?;
@@ -3204,13 +3197,13 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
         ));
     }
     let requested = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
-    assert_status(requested.status, 200, "purge request")?;
+    assert_response(&requested, 200, "purge request")?;
     let mut completed = false;
     for _ in 0..32 {
         let executed = account
             .client
             .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-        assert_status(executed.status, 200, "purge execution slice")?;
+        assert_response(&executed, 200, "purge execution slice")?;
         let body = executed.json()?;
         if body["complete"].as_bool() == Some(true) {
             completed = true;
@@ -3220,11 +3213,8 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     if !completed {
         return Err("purge did not converge".into());
     }
-    assert_status(
-        account
-            .client
-            .get_object(&real_worker::hex(&object_id))?
-            .status,
+    assert_response(
+        &account.client.get_object(&real_worker::hex(&object_id))?,
         404,
         "receipted object absent after purge",
     )?;
@@ -3239,7 +3229,7 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
     }
     let reenrolled = V2Account::create(&harness, 0x6e, 4_000_000)?;
     let state = reenrolled.client.state(reenrolled.id)?;
-    assert_status(state.status, 200, "state read after re-enrolment")?;
+    assert_response(&state, 200, "state read after re-enrolment")?;
     Ok(())
 }
 
@@ -3254,15 +3244,15 @@ fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
     let denied = account
         .client
         .put_wrapper(&locator, &wire, V2Credential::WorkerToken)?;
-    assert_status(denied.status, 403, "worker token wrapper denial")?;
+    assert_response(&denied, 403, "worker token wrapper denial")?;
     let stored = account
         .client
         .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?;
-    assert_status(stored.status, 200, "account wrapper PUT")?;
+    assert_response(&stored, 200, "account wrapper PUT")?;
     let observed = account
         .client
         .get_wrapper(&locator, V2Credential::AccountJwt)?;
-    assert_status(observed.status, 200, "wrapper GET observes PUT")?;
+    assert_response(&observed, 200, "wrapper GET observes PUT")?;
     assert_equal(observed.body, wire, "wrapper GET exact bytes")
 }
 
@@ -3275,7 +3265,7 @@ fn perform_sync(account: &mut V2Account) -> Result<real_worker::HttpResponse, St
         "x-engram-device-key",
         &real_worker::hex(&device_public),
     )?;
-    assert_status(challenge_response.status, 200, "sync challenge")?;
+    assert_response(&challenge_response, 200, "sync challenge")?;
     let challenge: engram_core::cloud::sync::SyncChallenge =
         serde_json::from_slice(&challenge_response.body).map_err(|error| error.to_string())?;
     let request =
@@ -3294,9 +3284,9 @@ fn sync_write_is_observed_by_challenge_replay(
     let harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x63, 1_000_000)?;
     let first = perform_sync(&mut account)?;
-    assert_status(first.status, 200, "signed sync")?;
+    assert_response(&first, 200, "signed sync")?;
     let replay = perform_sync(&mut account)?;
-    assert_status(replay.status, 200, "fresh sync after nonce write")
+    assert_response(&replay, 200, "fresh sync after nonce write")
 }
 
 fn reclamation_write_is_observed_by_delete_claim(
@@ -3317,7 +3307,7 @@ fn reclamation_write_is_observed_by_delete_claim(
         account
             .client
             .post_v2(account.id, "reclamation", &demote, V2Credential::AccountJwt)?;
-    assert_status(denied.status, 403, "account JWT reclamation denial")?;
+    assert_response(&denied, 403, "account JWT reclamation denial")?;
     let claim = serde_json::json!({
         "operation": "delete_claim",
         "object_id": object_id,
@@ -3333,7 +3323,7 @@ fn reclamation_write_is_observed_by_delete_claim(
         account
             .client
             .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
-    assert_status(before.status, 409, "delete claim before demotion")?;
+    assert_response(&before, 409, "delete claim before demotion")?;
     assert_equal(
         claim_code(&before),
         Some("object_not_delete_candidate".to_owned()),
@@ -3345,7 +3335,7 @@ fn reclamation_write_is_observed_by_delete_claim(
         &demote,
         V2Credential::WorkerToken,
     )?;
-    assert_status(demoted.status, 200, "entry demotion")?;
+    assert_response(&demoted, 200, "entry demotion")?;
     // The claim observes the demotion: refcount is now zero, so the refusal
     // moves on to the next rule. The entry is Quarantined, which is still in
     // the protective set (CLOUD_PLANE_V2_RECLAMATION.md §7.3), so the claim is
@@ -3354,7 +3344,7 @@ fn reclamation_write_is_observed_by_delete_claim(
         account
             .client
             .post_v2(account.id, "reclamation", &claim, V2Credential::WorkerToken)?;
-    assert_status(after.status, 409, "delete claim after demotion")?;
+    assert_response(&after, 409, "delete claim after demotion")?;
     assert_equal(
         claim_code(&after),
         Some("object_protectively_referenced".to_owned()),
@@ -3400,7 +3390,7 @@ fn grade_row_families(
         &serde_json::json!({"operation": "quota_set", "quota_bytes": 2_000_000}),
         V2Credential::AccountJwt,
     )?;
-    assert_status(lifecycle.status, 200, "graded lifecycle")?;
+    assert_response(&lifecycle, 200, "graded lifecycle")?;
     graded.insert("lifecycle", require_counters(&lifecycle, "lifecycle")?);
 
     let pin_id = [0xeeu8; 16];
@@ -3416,7 +3406,7 @@ fn grade_row_families(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(pin.status, 200, "graded restore")?;
+    assert_response(&pin, 200, "graded restore")?;
     graded.insert("restore", require_counters(&pin, "restore")?);
 
     let second = SigningKey::from_bytes(&[account.id[0].wrapping_add(3); 32]);
@@ -3447,20 +3437,20 @@ fn grade_row_families(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(roster.status, 200, "graded roster")?;
+    assert_response(&roster, 200, "graded roster")?;
     graded.insert("roster", require_counters(&roster, "roster")?);
     account.control_head = new_head;
 
     let chain = account
         .client
         .get_v2(account.id, "chain?from=0", V2Credential::WorkerToken)?;
-    assert_status(chain.status, 200, "graded chain")?;
+    assert_response(&chain, 200, "graded chain")?;
     graded.insert("chain", require_counters(&chain, "chain")?);
     let generations =
         account
             .client
             .get_v2(account.id, "generations", V2Credential::WorkerToken)?;
-    assert_status(generations.status, 200, "graded generations")?;
+    assert_response(&generations, 200, "graded generations")?;
     graded.insert(
         "generations",
         require_counters(&generations, "generations")?,
@@ -3469,7 +3459,7 @@ fn grade_row_families(
     let device = account.device.clone();
     let request = device_auth_request(account, &device, new_head, 0xe1);
     let auth = account.client.post_device_auth(account.id, request)?;
-    assert_status(auth.status, 200, "graded auth")?;
+    assert_response(&auth, 200, "graded auth")?;
     graded.insert("auth", require_counters(&auth, "auth")?);
 
     let object_id = [account.id[0].wrapping_add(1); 16];
@@ -3502,11 +3492,11 @@ fn grade_row_families(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(session.status, 200, "graded session")?;
+    assert_response(&session, 200, "graded session")?;
     graded.insert("session", require_counters(&session, "session")?);
 
     let sync = perform_sync(account)?;
-    assert_status(sync.status, 200, "graded sync")?;
+    assert_response(&sync, 200, "graded sync")?;
     graded.insert("sync", require_counters(&sync, "sync")?);
 
     let reclamation = account.client.post_v2(
@@ -3515,8 +3505,8 @@ fn grade_row_families(
         &serde_json::json!({"operation": "reconstruction_unfreeze"}),
         V2Credential::WorkerToken,
     )?;
-    assert_status(
-        reclamation.status,
+    assert_response(
+        &reclamation,
         200,
         &format!("graded reclamation: {}", reclamation.text()),
     )?;
@@ -3530,7 +3520,7 @@ fn grade_row_families(
         bytes: 0,
         expires_at: now_ms().saturating_add(600_000),
     })?;
-    assert_status(publish.status, 200, "graded publish")?;
+    assert_response(&publish, 200, "graded publish")?;
     graded.insert("publish", require_counters(&publish, "publish")?);
 
     let object_id = [0xf1; 16];
@@ -3544,7 +3534,7 @@ fn grade_row_families(
         &object,
         Some((&receipt, &claims)),
     )?;
-    assert_status(put.status, 200, "graded object PUT")?;
+    assert_response(&put, 200, "graded object PUT")?;
     graded.insert("object", require_counters(&put, "object")?);
 
     let locator = [0xf4; 32];
@@ -3553,15 +3543,15 @@ fn grade_row_families(
     let wrapper_put = account
         .client
         .put_wrapper(&locator, &wrapper, V2Credential::AccountJwt)?;
-    assert_status(wrapper_put.status, 200, "graded wrapper")?;
+    assert_response(&wrapper_put, 200, "graded wrapper")?;
     graded.insert("wrapper", require_counters(&wrapper_put, "wrapper")?);
 
     let purge_request = account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?;
-    assert_status(purge_request.status, 200, "graded purge request")?;
+    assert_response(&purge_request, 200, "graded purge request")?;
     let purge = account
         .client
         .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-    assert_status(purge.status, 200, "graded purge execution")?;
+    assert_response(&purge, 200, "graded purge execution")?;
     // Grade one bounded slice, not the sum of all slices needed to erase an
     // account. Larger accounts need more slices, not more work in each slice.
     assert_bounded(purge.row_counters(), 2048, 512, "graded purge slice")?;
@@ -3611,7 +3601,7 @@ fn a2a_local_row_proxy_gate_at_scale(harness: &ScenarioMutex<WorkerHarness>) -> 
     let mut account = V2Account::create(&harness, 0x62, 2_000_000)?;
     populate_v2_entries(&mut account, 50_000)?;
     let response = account.client.state(account.id)?;
-    assert_status(response.status, 200, "A2a 50k state")?;
+    assert_response(&response, 200, "A2a 50k state")?;
     let counters = require_counters(&response, "A2a 50k state")?;
     if counters.rows_read == 0 || counters.rows_read > 256 {
         return Err(format!(
@@ -3730,7 +3720,7 @@ fn production_sized_declaration_pages_and_an_abort_persists_and_rolls_back(
         &manifest,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "production-sized manifest PUT")?;
+    assert_response(&stored, 200, "production-sized manifest PUT")?;
     let charged = account.client.state(account.id)?.json()?["used_bytes"].as_u64();
     if charged.unwrap_or(0) == 0 {
         return Err(format!(
@@ -3908,7 +3898,7 @@ fn reserve_abandon_alarm_refunds_without_head_cas(
             bytes: 1234,
             expires_at: now_ms() + if backfill { 600_000 } else { 3000 },
         })?;
-        assert_status(response.status, 200, "reserve without HeadCas")?;
+        assert_response(&response, 200, "reserve without HeadCas")?;
         assert_equal(
             account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
             Some(1234),
@@ -4015,13 +4005,13 @@ impl V2Account {
             bytes: claims.iter().map(|claim| claim.wire_len).sum(),
             expires_at: now_ms().saturating_add(600_000),
         })?;
-        assert_status(reserve.status, 200, "roster generation reserve")?;
+        assert_response(&reserve, 200, "roster generation reserve")?;
         let claimed = self.publish(&PublishRequest::ClaimBatch {
             batch_seq: 0,
             pub_id,
             claims: claims.clone(),
         })?;
-        assert_status(claimed.status, 200, "roster generation claim")?;
+        assert_response(&claimed, 200, "roster generation claim")?;
         let (classifications, receipt) =
             match serde_json::from_slice::<PublishRouteReply>(&claimed.body)
                 .map_err(|error| format!("decode roster claim reply: {error}"))?
@@ -4046,7 +4036,7 @@ impl V2Account {
             let stored =
                 self.client
                     .put_object(&real_worker::hex(*id), wire, Some((&receipt, &claims)))?;
-            assert_status(stored.status, 200, "roster generation PUT")?;
+            assert_response(&stored, 200, "roster generation PUT")?;
         }
         let mut declaration = PublicationDeclaration {
             entries: entries
@@ -4086,7 +4076,7 @@ impl V2Account {
             )
             .unwrap(),
         )?;
-        assert_status(begun.status, 200, "roster generation begin")?;
+        assert_response(&begun, 200, "roster generation begin")?;
         let mut cursor = 0u64;
         while cursor < declaration.len() as u64 {
             let records = declaration.page(cursor).map_err(str::to_owned)?;
@@ -4096,7 +4086,7 @@ impl V2Account {
                 cursor,
                 records,
             })?;
-            assert_status(paged.status, 200, "roster generation page")?;
+            assert_response(&paged, 200, "roster generation page")?;
             cursor = cursor.saturating_add(page_len);
         }
         let committed = self.publish(&PublishRequest::HeadCasCommit {
@@ -4106,7 +4096,7 @@ impl V2Account {
             manifest_id,
             head_hash,
         })?;
-        assert_status(committed.status, 200, "roster generation commit")?;
+        assert_response(&committed, 200, "roster generation commit")?;
         Ok(manifest)
     }
 
@@ -4115,8 +4105,8 @@ impl V2Account {
             keep_generations,
             keep_days: None,
         })?;
-        assert_status(
-            set.status,
+        assert_response(
+            &set,
             200,
             "device-signed retention policy set under the account JWT",
         )
@@ -4327,7 +4317,7 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
         &upload.wire,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "abandoned upload PUT")?;
+    assert_response(&stored, 200, "abandoned upload PUT")?;
     assert_equal(
         account.used_bytes()?,
         upload.wire.len() as u64,
@@ -4356,7 +4346,7 @@ fn abandoned_publication_uploads_are_deleted_and_not_charged(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(early.status, 409, "delete claim inside grace")?;
+    assert_response(&early, 409, "delete claim inside grace")?;
     assert_equal(
         early.json()?["code"].as_str().map(str::to_owned),
         Some("delete_grace_not_elapsed".to_owned()),
@@ -4438,7 +4428,7 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(pinned.status, 200, "restore pin on generation 2")?;
+    assert_response(&pinned, 200, "restore pin on generation 2")?;
 
     account.set_retention(1)?;
     wait_for(&account, "the demotion walk", demotion_walk_finished)?;
@@ -4481,7 +4471,7 @@ fn pinned_generation_and_last_entry_copy_survive_retention(
         &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
         V2Credential::WorkerToken,
     )?;
-    assert_status(released.status, 200, "restore pin release")?;
+    assert_response(&released, 200, "restore pin release")?;
     let entry_states = harness.read_then_age_account_clock(
         account.id,
         "SELECT rank, lower(hex(entry_pseudonym)), entry_state FROM v2_generation_entries ORDER BY rank, entry_pseudonym",
@@ -4586,13 +4576,13 @@ fn lapsed_restore_pin_is_swept_by_the_alarm_and_frees_its_object(
                 "expires_at": expires_at,
             }),
         )?;
-        assert_status(set.status, 200, "restore pin set")?;
+        assert_response(&set, 200, "restore pin set")?;
     }
     let renew = restore(
         &account,
         serde_json::json!({"operation": "pin_renew", "pin_id": renewed, "expires_at": renewed_expiry}),
     )?;
-    assert_status(renew.status, 200, "renewing a live pin")?;
+    assert_response(&renew, 200, "renewing a live pin")?;
     let state = account.client.state(account.id)?.json()?;
     let sweep = &state["reclamation_tasks"]["PinSweep"];
     assert_equal(
@@ -4705,7 +4695,7 @@ fn publish_twenty_uploads(
             account
                 .client
                 .put_object(&real_worker::hex(id), wire, Some((&receipt, &claims)))?;
-        assert_status(stored.status, 200, "concurrent page PUT")?;
+        assert_response(&stored, 200, "concurrent page PUT")?;
     }
     let mut declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {
@@ -4736,7 +4726,7 @@ fn publish_twenty_uploads(
         )
         .unwrap(),
     )?;
-    assert_status(begin.status, 200, "concurrent page begin")?;
+    assert_response(&begin, 200, "concurrent page begin")?;
     assert_equal(
         begin.json()?["timing"]["r2_calls"].as_u64(),
         Some(1),
@@ -4748,7 +4738,7 @@ fn publish_twenty_uploads(
         records: declaration.page(0).map_err(str::to_owned)?,
     })?;
     if missing_upload {
-        assert_status(page.status, 409, "missing page upload")?;
+        assert_response(&page, 409, "missing page upload")?;
         assert_equal(
             page.text(),
             "upload_unverified".to_owned(),
@@ -4761,7 +4751,7 @@ fn publish_twenty_uploads(
             "refused page does not publish",
         )?;
     } else {
-        assert_status(page.status, 200, "concurrent page")?;
+        assert_response(&page, 200, "concurrent page")?;
         let body = page.json()?;
         assert_equal(
             body["timing"]["r2_calls"].as_u64(),
@@ -4785,7 +4775,7 @@ fn publish_twenty_uploads(
             manifest_id,
             head_hash,
         })?;
-        assert_status(committed.status, 200, "concurrent page commit")?;
+        assert_response(&committed, 200, "concurrent page commit")?;
     }
     drain_usage(&account, hour_of(now_ms()) + 2 * HOUR_MS + 60_000)?;
     // Claim admission meters one existence HEAD per upload, and publication
@@ -4809,8 +4799,8 @@ fn test_usage(account: &V2Account, body: serde_json::Value) -> Result<serde_json
         account
             .client
             .post_v2(account.id, "test-usage", &body, V2Credential::AccountJwt)?;
-    assert_status(
-        response.status,
+    assert_response(
+        &response,
         200,
         &format!("test-usage {body}: {}", response.text()),
     )?;
@@ -5158,7 +5148,7 @@ fn quiet_drain(account: &V2Account, now: u64) -> Result<serde_json::Value, Strin
         &serde_json::json!({"op": "drain", "now": now}),
         V2Credential::AccountJwt,
     )?;
-    assert_status(response.status, 200, "quiet usage drain")?;
+    assert_response(&response, 200, "quiet usage drain")?;
     Ok(response.json()?["report"].clone())
 }
 
@@ -5486,7 +5476,7 @@ fn state_capture_for_the_module_gc_status_matches_its_fixture(
         keep_generations: 1,
         keep_days: Some(30),
     })?;
-    assert_status(policy.status, 200, "retention policy with keep_days")?;
+    assert_response(&policy, 200, "retention policy with keep_days")?;
 
     // An upload whose reservation lapsed: refunded, awaiting deletion.
     let upload = gen_object(account.id, 0x8c, 5);
@@ -5498,7 +5488,7 @@ fn state_capture_for_the_module_gc_status_matches_its_fixture(
         &upload.wire,
         Some((&receipt, &claims)),
     )?;
-    assert_status(stored.status, 200, "abandoned upload PUT")?;
+    assert_response(&stored, 200, "abandoned upload PUT")?;
     harness.age_account_clock(account.id, 700_000)?;
     wait_for(&account, "the reservation refund", |account| {
         let state = account.client.state(account.id)?.json()?;
@@ -5519,7 +5509,7 @@ fn state_capture_for_the_module_gc_status_matches_its_fixture(
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(pinned.status, 200, "restore pin on generation 3")?;
+    assert_response(&pinned, 200, "restore pin on generation 3")?;
 
     let populated = account.client.state(account.id)?.json()?;
     stub(&account, "reset", serde_json::json!({}))?;
@@ -5643,7 +5633,7 @@ fn object_get_is_served_when_the_meter_post_fails(
         &account,
         serde_json::json!({"op": "refuse_meter", "on": false}),
     )?;
-    assert_status(refused.status, 200, "GET while the meter post is refused")?;
+    assert_response(&refused, 200, "GET while the meter post is refused")?;
     assert_equal(refused.body, expected.clone(), "GET bytes while refused")?;
 
     // The refusal was real: of the two GETs, only the unrefused one counts.
@@ -5676,8 +5666,8 @@ fn two_device_account(
             ts: 2,
         },
     );
-    assert_status(
-        roster_append(&account, &add, &[account.pseudonym, other_id])?.status,
+    assert_response(
+        &roster_append(&account, &add, &[account.pseudonym, other_id])?,
         200,
         "enroll second device",
     )?;
@@ -5756,11 +5746,10 @@ fn device_tokens_cannot_mutate_sessions_as_another_device(
         )?;
     }
     let own = serde_json::json!({"operation":"lease_acquire", "session_ref":([7;16]), "acquire_id":([8;16]), "holder":account.pseudonym, "expires_at":now_ms()+60_000, "force":false});
-    assert_status(
-        account
+    assert_response(
+        &account
             .client
-            .post_v2(account.id, "session", &own, V2Credential::WorkerToken)?
-            .status,
+            .post_v2(account.id, "session", &own, V2Credential::WorkerToken)?,
         200,
         "own lease remains available",
     )
@@ -5785,22 +5774,17 @@ fn noncanonical_accounts_are_refused_before_sync_or_auth(
             (reqwest::Method::POST, "sync"),
             (reqwest::Method::POST, "auth"),
         ] {
-            let response = client
-                .request(
-                    method,
-                    format!("{}/a/{account}/{route}", harness.base_url()),
-                )
-                .body("{}")
-                .send()
-                .map_err(|error| error.to_string())?;
-            assert_status(
-                response.status().as_u16(),
-                400,
-                "noncanonical account before DO admission",
+            let response = send_http(
+                client
+                    .request(
+                        method,
+                        format!("{}/a/{account}/{route}", harness.base_url()),
+                    )
+                    .body("{}"),
             )?;
+            assert_response(&response, 400, "noncanonical account before DO admission")?;
             let body: serde_json::Value =
-                serde_json::from_str(&response.text().map_err(|error| error.to_string())?)
-                    .map_err(|error| error.to_string())?;
+                serde_json::from_str(&response.text()).map_err(|error| error.to_string())?;
             if body["code"] != "bad_account_id" {
                 return Err(format!("wrong admission refusal: {body}"));
             }
@@ -5818,8 +5802,8 @@ fn chunked_session_requests_are_bounded_at_the_edge(
         .no_proxy()
         .build()
         .map_err(|error| error.to_string())?;
-    let response = http
-        .post(format!(
+    let response = send_http(
+        http.post(format!(
             "{}/a/{}/session",
             harness.base_url(),
             account
@@ -5831,14 +5815,9 @@ fn chunked_session_requests_are_bounded_at_the_edge(
         .bearer_auth(account.client.worker_token().ok_or("missing token")?)
         .body(reqwest::blocking::Body::new(std::io::Cursor::new(
             vec![b' '; 16 * 1024 * 1024 + 65],
-        )))
-        .send()
-        .map_err(|error| error.to_string())?;
-    assert_status(
-        response.status().as_u16(),
-        413,
-        "chunked request exceeds edge ceiling",
-    )
+        ))),
+    )?;
+    assert_response(&response, 413, "chunked request exceeds edge ceiling")
 }
 
 fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
@@ -5865,7 +5844,7 @@ fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
                 "session_provenance":{"session_ref":([0xB6;16]), "claim_seq":seq, "first_seq":seq, "last_seq":seq, "account_generation":1, "key_epoch":0}
             }
         }), V2Credential::WorkerToken)?;
-        assert_status(response.status, 200, "session claim")?;
+        assert_response(&response, 200, "session claim")?;
         let receipt: ClaimReceipt =
             serde_json::from_value(response.json()?["claim_receipt"].clone())
                 .map_err(|error| error.to_string())?;
@@ -5876,19 +5855,16 @@ fn session_receipts_are_server_bounded_and_expired_puts_are_refused(
                     receipt.expires_at
                 ));
             }
-            assert_status(
-                account
-                    .client
-                    .put_object_with_domain(
-                        &object_id
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>(),
-                        &wire,
-                        Some((&receipt, &[claim])),
-                        Some("session"),
-                    )?
-                    .status,
+            assert_response(
+                &account.client.put_object_with_domain(
+                    &object_id
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                    &wire,
+                    Some((&receipt, &[claim])),
+                    Some("session"),
+                )?,
                 200,
                 "bounded receipt permits immediate PUT",
             )?;
@@ -5928,7 +5904,7 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
             "session_provenance":{"session_ref":([3;16]), "claim_seq":1, "first_seq":1, "last_seq":1, "account_generation":1, "key_epoch":0}
         }
     }), V2Credential::WorkerToken, "x-engram-test-now-ms", &clock.to_string())?;
-    assert_status(response.status, 200, "claim at test clock")?;
+    assert_response(&response, 200, "claim at test clock")?;
     let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
         .map_err(|error| error.to_string())?;
     if receipt.expires_at != clock + 180_000 {
@@ -5942,19 +5918,17 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
         .no_proxy()
         .build()
         .map_err(|error| error.to_string())?;
-    let response = http
-        .get(format!("{}/health", production.base_url()))
-        .header("x-engram-test-now-ms", clock.to_string())
-        .send()
-        .map_err(|error| error.to_string())?;
-    assert_status(
-        response.status().as_u16(),
+    let response = send_http(
+        http.get(format!("{}/health", production.base_url()))
+            .header("x-engram-test-now-ms", clock.to_string()),
+    )?;
+    assert_response(
+        &response,
         403,
         "production configuration refuses a clock override",
     )?;
     let body: serde_json::Value =
-        serde_json::from_slice(&response.bytes().map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
+        serde_json::from_slice(&response.body).map_err(|error| error.to_string())?;
     if body["code"] != "test_clock_not_enabled" {
         return Err(format!("wrong clock refusal: {body}"));
     }
@@ -5972,7 +5946,7 @@ fn alarm_retries_an_early_failure(harness: &ScenarioMutex<WorkerHarness>) -> Res
         &serde_json::json!({"op":"alarm_attempts"}),
         V2Credential::AccountJwt,
     )?;
-    assert_status(response.status, 200, "alarm probe")?;
+    assert_response(&response, 200, "alarm probe")?;
     assert_equal(
         response.json()?["attempts"].as_u64(),
         Some(2),
@@ -5990,7 +5964,7 @@ fn publication_page_rolls_back_mid_page_failure(
         bytes: 1234,
         expires_at: now_ms() + 1500,
     })?;
-    assert_status(response.status, 200, "reserve atomicity fixture")?;
+    assert_response(&response, 200, "reserve atomicity fixture")?;
     test_usage(
         &account,
         serde_json::json!({"op":"publication_failure","on":true}),
@@ -6032,22 +6006,20 @@ fn purge_drains_partial_hour_and_keeps_refused_facts(
             )?;
         }
         let current_hour = hour_of(now_ms());
-        assert_status(
-            account.client.state(account.id)?.status,
+        assert_response(
+            &account.client.state(account.id)?,
             200,
             "request just before purge",
         )?;
-        assert_status(
-            account
-                .lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?
-                .status,
+        assert_response(
+            &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
             200,
             "purge request",
         )?;
         let response = account
             .client
             .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-        assert_status(response.status, 200, "purge final slice")?;
+        assert_response(&response, 200, "purge final slice")?;
         assert_equal(
             response.json()?["complete"].as_bool(),
             Some(!refused),
@@ -6073,7 +6045,7 @@ fn purge_drains_partial_hour_and_keeps_refused_facts(
             let retry = account
                 .client
                 .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-            assert_status(retry.status, 200, "refused purge retry")?;
+            assert_response(&retry, 200, "refused purge retry")?;
             assert_equal(
                 retry.json()?["complete"].as_bool(),
                 Some(false),
@@ -6099,7 +6071,7 @@ fn late_upload_sweep_preserves_new_account_objects(
         let _receipt = old.reserve_and_claim([marker.wrapping_add(1); 16], expiry, claims)?;
         let session = [marker; 16];
         let lease = old.client.post_v2(old.id, "session", &serde_json::json!({"operation":"lease_acquire", "session_ref":session, "acquire_id":([marker;16]), "holder":old.pseudonym, "expires_at":now_ms()+60_000, "force":false}), V2Credential::WorkerToken)?;
-        assert_status(lease.status, 200, "session residue fixture")?;
+        assert_response(&lease, 200, "session residue fixture")?;
         let alarm = test_usage(
             &old,
             serde_json::json!({"op":"session_alarm", "session":real_worker::hex(&session), "arm":true}),
@@ -6113,17 +6085,16 @@ fn late_upload_sweep_preserves_new_account_objects(
         if !before.iter().any(|(_, count)| *count > 0) {
             return Err("session residue fixture was empty".into());
         }
-        assert_status(
-            old.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?
-                .status,
+        assert_response(
+            &old.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
             200,
             "late-upload purge request",
         )?;
         let purged = old
             .client
             .delete_v2(old.id, "purge", V2Credential::WorkerToken)?;
-        assert_status(
-            purged.status,
+        assert_response(
+            &purged,
             200,
             &format!(
                 "purge does not wait for outstanding receipt expiry: {}",
@@ -6145,7 +6116,7 @@ fn late_upload_sweep_preserves_new_account_objects(
             &serde_json::json!({"op":"session_alarm", "session":real_worker::hex(&session)}),
             V2Credential::AccountJwt,
         )?;
-        assert_status(alarm.status, 200, "session alarm after purge")?;
+        assert_response(&alarm, 200, "session alarm after purge")?;
         assert_equal(
             alarm.json()?["alarm"].is_null(),
             true,
@@ -6161,14 +6132,12 @@ fn late_upload_sweep_preserves_new_account_objects(
                 expiry + 600_000,
                 new_claims.clone(),
             )?;
-            assert_status(
-                new.client
-                    .put_object(
-                        &real_worker::hex(&new_id),
-                        &new_wire,
-                        Some((&receipt, &new_claims)),
-                    )?
-                    .status,
+            assert_response(
+                &new.client.put_object(
+                    &real_worker::hex(&new_id),
+                    &new_wire,
+                    Some((&receipt, &new_claims)),
+                )?,
                 200,
                 "new account's claimed upload",
             )?;
@@ -6189,7 +6158,7 @@ fn late_upload_sweep_preserves_new_account_objects(
             "x-engram-test-now-ms",
             &(expiry + 179_999).to_string(),
         )?;
-        assert_status(before.status, 200, "follow-up before final deadline")?;
+        assert_response(&before, 200, "follow-up before final deadline")?;
         assert_equal(
             before.json()?["ran"].as_bool(),
             Some(false),
@@ -6203,7 +6172,7 @@ fn late_upload_sweep_preserves_new_account_objects(
             "x-engram-test-now-ms",
             &(expiry + 180_001).to_string(),
         )?;
-        assert_status(after.status, 200, "follow-up after final deadline")?;
+        assert_response(&after, 200, "follow-up after final deadline")?;
         assert_equal(
             after.json()?["ran"].as_bool(),
             Some(true),
@@ -6255,7 +6224,7 @@ fn get_does_not_wait_for_a_failing_meter(
         } else {
             account.client.get_object(&real_worker::hex(&id))?
         };
-        assert_status(response.status, 200, "GET with delayed failing meter")?;
+        assert_response(&response, 200, "GET with delayed failing meter")?;
         assert_equal(response.body, bytes.clone(), "streamed body is unchanged")?;
         if started.elapsed() >= std::time::Duration::from_millis(3000) {
             delays.push(format!("GET waited for its meter (wrapper={wrapper})"));
@@ -6283,29 +6252,22 @@ fn session_and_reconstruction_usage_is_billed(
             "claim_expiry":now_ms()+600_000, "session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
         }
     }), V2Credential::WorkerToken)?;
-    assert_status(response.status, 200, "billing session claim")?;
+    assert_response(&response, 200, "billing session claim")?;
     let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
         .map_err(|e| e.to_string())?;
-    assert_status(
-        account
-            .client
-            .put_object_with_domain(
-                &real_worker::hex(&object_id),
-                &wire,
-                Some((&receipt, &[claim])),
-                Some("session"),
-            )?
-            .status,
+    assert_response(
+        &account.client.put_object_with_domain(
+            &real_worker::hex(&object_id),
+            &wire,
+            Some((&receipt, &[claim])),
+            Some("session"),
+        )?,
         200,
         "billing session PUT",
     )?;
     let before = integrity_usage_totals(&mut harness, account.id)?;
     let response = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_roots_attest", "session_ref":session, "device":account.pseudonym, "roots":[object_id]}), V2Credential::WorkerToken)?;
-    assert_status(
-        response.status,
-        200,
-        "billing roots HEAD and session-object work",
-    )?;
+    assert_response(&response, 200, "billing roots HEAD and session-object work")?;
     let after = integrity_usage_totals(&mut harness, account.id)?;
     assert_equal(
         after[0] - before[0],
@@ -6374,17 +6336,15 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
         now_ms() + 600_000,
         vec![claim_for(object, ObjectType::Chunk, &wire)],
     )?;
-    assert_status(
-        account
-            .lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?
-            .status,
+    assert_response(
+        &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
         200,
         "bounded wipe purge request",
     )?;
     let first = account
         .client
         .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-    assert_status(first.status, 200, "first bounded wipe slice")?;
+    assert_response(&first, 200, "first bounded wipe slice")?;
     assert_bounded(first.row_counters(), 2048, 512, "first bounded wipe slice")?;
     assert_equal(
         first.json()?["complete"].as_bool(),
@@ -6408,7 +6368,7 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
         let response = account
             .client
             .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
-        assert_status(response.status, 200, "resumed bounded wipe slice")?;
+        assert_response(&response, 200, "resumed bounded wipe slice")?;
         assert_bounded(
             response.row_counters(),
             2048,
@@ -6419,8 +6379,8 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
             complete = true;
             break;
         }
-        assert_status(
-            account.client.state(account.id)?.status,
+        assert_response(
+            &account.client.state(account.id)?,
             409,
             "account remains fenced between SQL and KV wipe pages",
         )?;
@@ -6442,7 +6402,7 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
         "x-engram-test-now-ms",
         &(now_ms() + 900_000).to_string(),
     )?;
-    assert_status(response.status, 200, "follow-up after resumed wipe")?;
+    assert_response(&response, 200, "follow-up after resumed wipe")?;
     assert_equal(
         response.json()?["ran"].as_bool(),
         Some(true),
@@ -6567,29 +6527,26 @@ impl AgentClient {
         format!("{}/a/{}/{}", self.base, hex(&self.account.id), path)
     }
     fn send(&self, path: &str, wire: Vec<u8>) -> Result<(u16, serde_json::Value), String> {
-        let reply = self
-            .http
-            .post(self.url(path))
-            .bearer_auth(self.account.client.worker_token().unwrap())
-            .body(wire)
-            .send()
-            .map_err(|e| e.to_string())?;
-        let status = reply.status().as_u16();
+        let reply = send_http(
+            self.http
+                .post(self.url(path))
+                .bearer_auth(self.account.client.worker_token().unwrap())
+                .body(wire),
+        )?;
+        let status = reply.status;
         Ok((
             status,
-            serde_json::from_str(&reply.text().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?,
+            serde_json::from_str(&reply.text()).map_err(|e| e.to_string())?,
         ))
     }
     fn get(&self, path: &str) -> Result<serde_json::Value, String> {
-        let reply = self
-            .http
-            .get(self.url(path))
-            .bearer_auth(self.account.client.worker_token().unwrap())
-            .send()
-            .map_err(|e| e.to_string())?;
-        assert_status(reply.status().as_u16(), 200, path)?;
-        serde_json::from_str(&reply.text().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        let reply = send_http(
+            self.http
+                .get(self.url(path))
+                .bearer_auth(self.account.client.worker_token().unwrap()),
+        )?;
+        assert_response(&reply, 200, path)?;
+        serde_json::from_str(&reply.text()).map_err(|e| e.to_string())
     }
     fn row_path(&self) -> String {
         use engram_core::agent_sync::*;
@@ -6618,7 +6575,7 @@ impl AgentClient {
         let reply = self.account.client.post_v2(self.account.id, "roster", &serde_json::json!({"operation":"control_head_cas",
             "expected_head":self.account.control_head,"new_head":head,"seq":self.seq+1,
             "record":engram_core::control::record_to_bytes(&record),"devices":[self.account.pseudonym,pseudonym]}), V2Credential::WorkerToken)?;
-        assert_status(reply.status, 200, "add second device")?;
+        assert_response(&reply, 200, "add second device")?;
         self.seq += 1;
         self.account.control_head = head;
         let mut client = harness.client_for_account(self.account.id)?;
@@ -6866,7 +6823,7 @@ fn agent_sync_lifecycle_and_retries(harness: &ScenarioMutex<WorkerHarness>) -> R
     let head = engram_core::control::record_hash(&record);
     let reply = b.account.client.post_v2(b.account.id, "roster", &serde_json::json!({"operation":"control_head_cas","expected_head":a.account.control_head,
         "new_head":head,"seq":2,"record":engram_core::control::record_to_bytes(&record),"devices":[b.account.pseudonym]}), V2Credential::WorkerToken)?;
-    assert_status(reply.status, 200, "revoke first device")?;
+    assert_response(&reply, 200, "revoke first device")?;
     for (path, req) in [
         ("claim/change", force),
         (
@@ -7022,22 +6979,20 @@ fn agent_sync_caps_and_pages(harness: &ScenarioMutex<WorkerHarness>) -> Result<(
         "error",
         serde_json::json!("too_large"),
     )?;
-    let streamed = a
-        .http
-        .post(a.url("identity-log/append"))
-        .bearer_auth(a.account.client.worker_token().unwrap())
-        .body(reqwest::blocking::Body::new(std::io::Cursor::new(padded)))
-        .send()
-        .map_err(|e| e.to_string())?;
-    assert_status(streamed.status().as_u16(), 413, "chunked body cap")?;
-    for limit in [0, 129] {
-        let reply = a
-            .http
-            .get(a.url(&format!("identity-log?after=0&limit={limit}")))
+    let streamed = send_http(
+        a.http
+            .post(a.url("identity-log/append"))
             .bearer_auth(a.account.client.worker_token().unwrap())
-            .send()
-            .map_err(|e| e.to_string())?;
-        assert_status(reply.status().as_u16(), 422, "invalid page limit")?;
+            .body(reqwest::blocking::Body::new(std::io::Cursor::new(padded))),
+    )?;
+    assert_response(&streamed, 413, "chunked body cap")?;
+    for limit in [0, 129] {
+        let reply = send_http(
+            a.http
+                .get(a.url(&format!("identity-log?after=0&limit={limit}")))
+                .bearer_auth(a.account.client.worker_token().unwrap()),
+        )?;
+        assert_response(&reply, 422, "invalid page limit")?;
     }
     for pos in 2..=9 {
         agent_reply(
@@ -7167,4 +7122,123 @@ fn agent_sync_tampered_mutations_commit_nothing(
         serde_json::json!(1),
         "tampering creates no claim epoch",
     )
+}
+
+fn deliberate_scenario_error(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let client = harness.client_for_account([0xfd; 16])?;
+    let response = client.state([0xfd; 16])?;
+    Err(format!(
+        "deliberate scenario error after HTTP {}",
+        response.status
+    ))
+}
+
+fn scenario_error_keeps_logs_and_reasons(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let previous = harness.lock()?.kept_failure_dir();
+    let error = run_scenario(harness, deliberate_scenario_error).expect_err("deliberate error");
+    let kept = harness
+        .lock()?
+        .kept_failure_dir()
+        .ok_or("ordinary error discarded its evidence")?;
+    assert_equal(
+        previous == Some(kept.clone()),
+        false,
+        "fresh scenario bundle",
+    )?;
+    let reasons = std::fs::read_to_string(kept.join("REASONS.txt")).map_err(|e| e.to_string())?;
+    if !reasons.contains("deliberate scenario error after HTTP")
+        || !error.contains(&kept.display().to_string())
+    {
+        return Err(format!(
+            "missing scenario reason or bundle path: {reasons}; {error}"
+        ));
+    }
+    for file in [
+        "wrangler.log",
+        "owner.json",
+        "TIMELINE.txt",
+        "WRANGLER_VERSION.txt",
+        "RUNTIME.json",
+    ] {
+        if !kept.join(file).is_file() {
+            return Err(format!("missing bundle file {file}"));
+        }
+    }
+    if !std::fs::read_dir(&kept)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().contains("workerd"))
+    {
+        return Err("missing workerd evidence".into());
+    }
+    Ok(())
+}
+
+fn worker_500_response_keeps_route_and_body(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xfe, 100_000)?;
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        db.execute(
+            "ALTER TABLE v2_registers RENAME COLUMN used_bytes TO deliberately_missing_used_bytes",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    let response = account.client.state(account.id);
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        db.execute(
+            "ALTER TABLE v2_registers RENAME COLUMN deliberately_missing_used_bytes TO used_bytes",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    let response = response?;
+    assert_response(
+        &response,
+        500,
+        "corrupt register deliberately fails hydration",
+    )?;
+    let error =
+        assert_response(&response, 200, "deliberate Worker failure").expect_err("500 mismatch");
+    let body = response.json()?;
+    if body["code"] != "internal_error"
+        || body["route"]
+            .as_str()
+            .is_none_or(|route| !error.contains(route))
+        || !error.contains("correlationId")
+    {
+        return Err(format!("Worker error JSON absent from diagnostic: {error}"));
+    }
+    Ok(())
+}
+
+fn send_http(
+    request: reqwest::blocking::RequestBuilder,
+) -> Result<real_worker::HttpResponse, String> {
+    let (http, request) = request.build_split();
+    let request = request.map_err(|e| e.to_string())?;
+    let method = request.method().to_string();
+    let path = request.url().path().to_string();
+    let started = std::time::Instant::now();
+    let response = http.execute(request).map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.bytes().map_err(|e| e.to_string())?.to_vec();
+    Ok(real_worker::HttpResponse {
+        status,
+        headers,
+        body,
+        method,
+        path,
+        elapsed: started.elapsed(),
+    })
 }

@@ -5163,3 +5163,50 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         });
     });
 }
+
+#[test]
+fn deliberate_module_assertion_keeps_panic_and_rpc_reply() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let mut worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    worker.failure_report("prepare deliberate panic evidence");
+    let kept = worker.kept_failure_dir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut reply = Value::Null;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _worker = worker;
+        runtime.block_on(async {
+            let (_daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+            reply = rpc_error(&mut consumer, route, 1, "deliberately.unknown", json!({})).await;
+            assert_eq!(reply, Value::Null, "deliberate module assertion evidence");
+        });
+    }));
+    assert!(panic.is_err());
+    let reasons = std::fs::read_to_string(kept.join("REASONS.txt")).unwrap();
+    assert!(
+        reasons.contains("deliberate module assertion evidence"),
+        "{reasons}"
+    );
+    assert!(reasons.contains("deliberately.unknown"), "{reasons}");
+    let recorded = reasons
+        .split("last RPC reply: deliberately.unknown: ")
+        .nth(1)
+        .expect("complete RPC reply")
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(recorded).unwrap(), reply);
+    let failed = reasons
+        .split("last failing RPC reply: deliberately.unknown: ")
+        .nth(1)
+        .expect("complete failing RPC reply")
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(failed).unwrap(), reply);
+}

@@ -349,6 +349,113 @@ pub struct HttpResponse {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    pub method: String,
+    pub path: String,
+    pub elapsed: Duration,
+}
+
+#[derive(Default)]
+struct FailureContext {
+    panic: Option<String>,
+    rpc: Option<String>,
+    failing_rpc: Option<String>,
+}
+
+thread_local! {
+    static FAILURE_CONTEXT: std::cell::RefCell<FailureContext> = std::cell::RefCell::default();
+}
+
+fn install_failure_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            FAILURE_CONTEXT.with(|context| context.borrow_mut().panic = Some(info.to_string()));
+            previous(info);
+        }));
+    });
+}
+
+/// Record complete RPC replies before asserting on their frame or JSON.
+/// `failed` identifies an Error frame; later successes do not erase that reply.
+/// Replies and panic messages are associated with the calling test thread.
+/// The integration tests drive RPCs in their root future, not spawned tasks.
+pub fn record_rpc_reply(method: &str, reply: &[u8], failed: bool) {
+    FAILURE_CONTEXT.with(|context| {
+        let mut context = context.borrow_mut();
+        let reply = format!("{method}: {}", String::from_utf8_lossy(reply));
+        if failed {
+            context.failing_rpc = Some(reply.clone());
+        }
+        context.rpc = Some(reply);
+    });
+}
+
+fn failure_reason() -> String {
+    FAILURE_CONTEXT.with(|context| {
+        let context = context.borrow();
+        format!(
+            "{}\nlast RPC reply: {}\nlast failing RPC reply: {}",
+            context.panic.as_deref().unwrap_or("test failure"),
+            context.rpc.as_deref().unwrap_or("<none>"),
+            context.failing_rpc.as_deref().unwrap_or("<none>")
+        )
+    })
+}
+
+/// Redact credentials before bounding diagnostic output, so truncation cannot
+/// leave the prefix of a secret visible.
+fn diagnostic_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let mut output = String::new();
+    let mut bearer = false;
+    for part in
+        text.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || "-_.~+/=".contains(c)))
+    {
+        let token =
+            part.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || "-_.~+/=".contains(c)));
+        let suffix = &part[token.len()..];
+        let jwt = token.split('.').count() == 3
+            && token.split('.').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            });
+        if (bearer && !token.is_empty()) || jwt {
+            output.push_str("[REDACTED]");
+            bearer = false;
+        } else {
+            output.push_str(token);
+            if token.eq_ignore_ascii_case("bearer") {
+                bearer = true;
+            }
+        }
+        output.push_str(suffix);
+    }
+    if output.len() > 4096 {
+        let mut end = 4096;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+        output.push_str("… [truncated]");
+    }
+    output
+}
+
+pub fn assert_response(response: &HttpResponse, expected: u16, label: &str) -> Result<(), String> {
+    if response.status == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "{label}: {} {}: expected HTTP {expected}, got {} after {:?}; body: {}",
+        response.method,
+        response.path,
+        response.status,
+        response.elapsed,
+        diagnostic_body(&response.body)
+    ))
 }
 
 impl HttpResponse {
@@ -937,12 +1044,28 @@ impl WorkerHarness {
     ) -> Result<Self, String> {
         // Build before creating any state, so a build failure fails the test
         // with the build output rather than as a Wrangler startup error.
+        install_failure_hook();
+        FAILURE_CONTEXT.with(|context| *context.borrow_mut() = FailureContext::default());
         worker_build()?;
         let manifest_dir = worker_manifest_dir();
         let root = unique_temp_dir()?;
         let persist_dir = root.join("state");
         fs::create_dir_all(&persist_dir)
             .map_err(|error| format!("create persistence directory: {error}"))?;
+        let version = Command::new(&wrangler)
+            .arg("--version")
+            .output()
+            .map(|output| {
+                format!(
+                    "status: {}\n{}{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+            .unwrap_or_else(|error| format!("Wrangler version unavailable: {error}"));
+        fs::write(root.join("WRANGLER_VERSION.txt"), version)
+            .map_err(|error| format!("record Wrangler version: {error}"))?;
         let log_path = root.join(evidence::WRANGLER_LOG);
         let workerd_wrapper = match evidence::write_workerd_wrapper(&root, &wrangler) {
             Ok(path) => Some(path),
@@ -1898,6 +2021,14 @@ impl WorkerHarness {
         }
     }
 
+    /// Preserve a fresh bundle for a scenario returning an ordinary error.
+    /// Keep the runtime gate locked until the copy finishes, so another scenario
+    /// cannot restart Wrangler while its processes and logs are being captured.
+    pub fn preserve_scenario_failure(&mut self, reason: &str) -> String {
+        evidence::forget_kept_dir(&self.root);
+        self.failure_report(reason)
+    }
+
     /// Where this harness kept its failure evidence, if it has kept any.
     pub fn kept_failure_dir(&self) -> Option<PathBuf> {
         evidence::kept_dir(&self.root)
@@ -1906,7 +2037,7 @@ impl WorkerHarness {
     /// Keep every log of this harness under the target directory and return
     /// the failure report: the Wrangler process state, the restart timeline,
     /// the tails of Wrangler's and workerd's own output, and the kept path.
-    fn failure_report(&mut self, reason: &str) -> String {
+    pub fn failure_report(&mut self, reason: &str) -> String {
         let exited = self.worker.as_mut().map(|worker| {
             worker
                 .child
@@ -1918,7 +2049,19 @@ impl WorkerHarness {
             Some(pid) => format!("workerd pid {pid} has exited"),
             None => format!("workerds {:?}", evidence::workerds(&self.root, self.port)),
         };
-        let kept = evidence::keep_line(&self.root, reason);
+        let runtime = serde_json::json!({
+            "owner_pid": std::process::id(),
+            "wrangler_pid": self.worker.as_ref().map(|worker| worker.child.lock().unwrap_or_else(|p| p.into_inner()).id()),
+            "worker_port": self.port,
+            "inspector_port": self.inspector_port,
+            "wrangler_starts": self.wrangler_starts,
+            "workerds": format!("{:?}", evidence::workerds(&self.root, self.port)),
+        });
+        let metadata = fs::write(self.root.join("RUNTIME.json"), runtime.to_string())
+            .err()
+            .map(|error| format!("runtime metadata NOT written: {error}"))
+            .unwrap_or_default();
+        let kept = format!("{}\n{metadata}", evidence::keep_line(&self.root, reason));
         let (count, wrangler_tail) = evidence::tail(&self.log_path, 60);
         format!(
             "real Worker on port {} at {reason}: process {exited:?}, {workerd}\n{}\n--- last {count} lines of the Wrangler log ---\n{wrangler_tail}\n{}\n{kept}",
@@ -2005,11 +2148,11 @@ impl Drop for WorkerHarness {
         });
         if std::thread::panicking() || exited_unexpectedly {
             let reason = if std::thread::panicking() {
-                "test failure"
+                failure_reason()
             } else {
-                "unexpected Wrangler exit"
+                "unexpected Wrangler exit".to_string()
             };
-            eprintln!("{}", self.failure_report(reason));
+            eprintln!("{}", self.failure_report(&reason));
         }
         self.stop_worker();
         drop(self.jwks.take());
@@ -2738,8 +2881,13 @@ impl WorkerClient {
     }
 
     fn send(&self, request: RequestBuilder) -> Result<HttpResponse, String> {
-        let response = request
-            .send()
+        let request = request.build().map_err(|error| error.to_string())?;
+        let method = request.method().to_string();
+        let path = request.url().path().to_string();
+        let started = Instant::now();
+        let response = self
+            .http
+            .execute(request)
             .map_err(|error| self.request_failure(format!("Worker request failed: {error}")))?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
@@ -2752,6 +2900,9 @@ impl WorkerClient {
             status,
             headers,
             body,
+            method,
+            path,
+            elapsed: started.elapsed(),
         })
     }
 }
@@ -4351,5 +4502,63 @@ mod runtime_gate_tests {
             holding.join().unwrap();
             waiting.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod response_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_response_includes_body_and_redacts_credentials() {
+        let response = HttpResponse {
+            status: 500,
+            headers: HeaderMap::new(),
+            body: br#"{"code":"internal_error","route":"HeadCasBegin","authorization":"Bearer secret-value+/=","jwt":"eyJhbGci.eyJzdWI.signature"}"#.to_vec(),
+            method: "POST".into(),
+            path: "/head/begin".into(),
+            elapsed: Duration::from_millis(42),
+        };
+        let error = assert_response(&response, 200, "generation begin").unwrap_err();
+        for expected in [
+            "POST /head/begin",
+            "500",
+            "42ms",
+            "internal_error",
+            "HeadCasBegin",
+            "[REDACTED]",
+        ] {
+            assert!(error.contains(expected), "missing {expected}: {error}");
+        }
+        assert!(!error.contains("secret-value"), "{error}");
+        assert!(!error.contains("+/="), "{error}");
+        assert!(!error.contains("eyJhbGci"), "{error}");
+        assert!(assert_response(&response, 500, "expected failure").is_ok());
+    }
+
+    #[test]
+    fn successful_rpc_does_not_erase_last_failing_reply() {
+        FAILURE_CONTEXT.with(|context| *context.borrow_mut() = FailureContext::default());
+        record_rpc_reply("backup.run", br#"{"error":"Worker returned 500"}"#, true);
+        record_rpc_reply("status", br#"{"ok":true}"#, false);
+        let reason = failure_reason();
+        assert!(
+            reason.contains("last RPC reply: status: {\"ok\":true}"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(
+                "last failing RPC reply: backup.run: {\"error\":\"Worker returned 500\"}"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn response_body_is_bounded_on_utf8_boundaries() {
+        let body = "é".repeat(3000);
+        let diagnostic = diagnostic_body(body.as_bytes());
+        assert!(diagnostic.len() < 4200);
+        assert!(diagnostic.ends_with("[truncated]"));
     }
 }
