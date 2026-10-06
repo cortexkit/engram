@@ -2067,6 +2067,7 @@ struct V2IndexRegistrationSqlRow {
 }
 #[derive(Debug, Clone, Deserialize)]
 struct V2IndexChildSqlRow {
+    #[serde(with = "serde_bytes")]
     child_id: Vec<u8>,
     kind: String,
 }

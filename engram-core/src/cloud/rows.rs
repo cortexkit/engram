@@ -770,6 +770,108 @@ pub struct IndexChild {
 }
 pub const INDEX_ROWS_PER_CHUNK: usize = 30;
 
+/// Compact device-signed declaration shared by account routes and clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedIndexDeclaration {
+    pub registration: IndexRegistration,
+    pub signer_pubkey: [u8; 32],
+    pub signature: [u8; 64],
+}
+impl SignedIndexDeclaration {
+    pub fn signing_bytes(&self, account: &[u8; 16], session: &[u8; 16]) -> Vec<u8> {
+        let mut bytes = b"engram/v2/index-membership".to_vec();
+        bytes.extend_from_slice(account);
+        bytes.extend_from_slice(session);
+        bytes.extend_from_slice(&self.registration.index_id);
+        bytes.extend_from_slice(&self.encode()[..41]);
+        bytes
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = vec![match self.registration.level {
+            IndexLevel::Leaf => 0,
+            IndexLevel::Super => 1,
+        }];
+        bytes.extend_from_slice(&self.registration.child_count.to_le_bytes());
+        bytes.extend_from_slice(&self.registration.set_digest);
+        bytes.extend_from_slice(&self.signer_pubkey);
+        bytes.extend_from_slice(&self.signature);
+        bytes
+    }
+    pub fn decode(index_id: ObjectId, bytes: &[u8]) -> R<Self> {
+        if bytes.len() != 137 {
+            return Err(RowsError::InvalidInput(
+                "index_declaration_malformed".into(),
+            ));
+        }
+        let level = match bytes[0] {
+            0 => IndexLevel::Leaf,
+            1 => IndexLevel::Super,
+            _ => return Err(RowsError::InvalidInput("index_level_invalid".into())),
+        };
+        Ok(Self {
+            registration: IndexRegistration {
+                index_id,
+                level,
+                child_count: u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
+                set_digest: bytes[9..41].try_into().unwrap(),
+                finalized: false,
+            },
+            signer_pubkey: bytes[41..73].try_into().unwrap(),
+            signature: bytes[73..137].try_into().unwrap(),
+        })
+    }
+}
+
+pub fn encode_index_chunk(children: &[IndexChild]) -> R<Vec<u8>> {
+    if children.len() > INDEX_ROWS_PER_CHUNK {
+        return Err(RowsError::InvalidInput("index_chunk_too_large".into()));
+    }
+    let mut bytes = Vec::with_capacity(children.len() * 17);
+    for child in children {
+        bytes.extend_from_slice(&child.child_id);
+        bytes.push(match child.kind {
+            IndexChildKind::Slab => 0,
+            IndexChildKind::HeaderArchive => 1,
+            IndexChildKind::LeafIndex => 2,
+        });
+    }
+    Ok(bytes)
+}
+pub fn decode_index_chunk(bytes: &[u8]) -> R<Vec<IndexChild>> {
+    if bytes.len() > INDEX_ROWS_PER_CHUNK * 17 {
+        return Err(RowsError::InvalidInput("index_chunk_too_large".into()));
+    }
+    if !bytes.len().is_multiple_of(17) {
+        return Err(RowsError::InvalidInput("index_chunk_malformed".into()));
+    }
+    bytes
+        .as_chunks::<17>()
+        .0
+        .iter()
+        .map(|row| {
+            Ok(IndexChild {
+                child_id: row[..16].try_into().unwrap(),
+                kind: match row[16] {
+                    0 => IndexChildKind::Slab,
+                    1 => IndexChildKind::HeaderArchive,
+                    2 => IndexChildKind::LeafIndex,
+                    _ => return Err(RowsError::InvalidInput("index_child_kind_invalid".into())),
+                },
+            })
+        })
+        .collect()
+}
+pub fn encode_index_finalize() -> Vec<u8> {
+    Vec::new()
+}
+pub fn decode_index_finalize(bytes: &[u8]) -> R<()> {
+    if bytes.is_empty() {
+        Ok(())
+    } else {
+        Err(RowsError::InvalidInput("index_finalize_malformed".into()))
+    }
+}
+
 /// Declare an immutable index child set. Registration decisions (declaration,
 /// chunk insertion and finalization) and their returned effects must share one
 /// account transaction, so concurrent requests cannot change the rows between
@@ -3293,5 +3395,52 @@ mod paged_read_tests {
         assert!(end.rows.is_empty());
         assert!(end.next.is_none());
         assert!(rows.generations_page(Some("bad".into())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod index_codec_tests {
+    use super::*;
+    #[test]
+    fn binary_index_codec_round_trip_and_caps() {
+        let declaration = SignedIndexDeclaration {
+            registration: IndexRegistration {
+                index_id: [9; 16],
+                level: IndexLevel::Super,
+                child_count: 448,
+                set_digest: [3; 32],
+                finalized: false,
+            },
+            signer_pubkey: [7; 32],
+            signature: [8; 64],
+        };
+        let wire = declaration.encode();
+        assert_eq!(wire.len(), 137);
+        assert_eq!(&wire[1..9], &448u64.to_le_bytes());
+        assert_eq!(
+            SignedIndexDeclaration::decode([9; 16], &wire).unwrap(),
+            declaration
+        );
+        assert!(SignedIndexDeclaration::decode([9; 16], &[0; 257]).is_err());
+        let children: Vec<_> = (0..30)
+            .map(|n| IndexChild {
+                child_id: [n; 16],
+                kind: match n % 3 {
+                    0 => IndexChildKind::Slab,
+                    1 => IndexChildKind::HeaderArchive,
+                    _ => IndexChildKind::LeafIndex,
+                },
+            })
+            .collect();
+        let wire = encode_index_chunk(&children).unwrap();
+        assert_eq!(wire.len(), 510);
+        assert_eq!(decode_index_chunk(&wire).unwrap(), children);
+        assert!(decode_index_chunk(&[0; 511]).is_err());
+        assert!(decode_index_chunk(&[0; 16]).is_err());
+        let mut invalid = vec![0; 17];
+        invalid[16] = 3;
+        assert!(decode_index_chunk(&invalid).is_err());
+        decode_index_finalize(&encode_index_finalize()).unwrap();
+        assert!(decode_index_finalize(&[0]).is_err());
     }
 }

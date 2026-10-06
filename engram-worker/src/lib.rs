@@ -215,6 +215,9 @@ pub(crate) fn agent_sync_unavailable() -> Result<Response> {
 }
 
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
+    if route == "session-index" {
+        return Some(510);
+    }
     if matches!(route, "identity-log" | "claim") {
         return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64);
     }
@@ -300,6 +303,63 @@ mod guard_tests {
             r,
             Err(engram_core::agent_sync::Error::TooLarge { field: "body", .. })
         ));
+    }
+
+    #[test]
+    fn index_registration_route_is_device_only_and_bounded() {
+        use crate::auth::CredentialProfile;
+        let account = "11".repeat(16);
+        let session = "22".repeat(16);
+        let index = "33".repeat(16);
+        for operation in ["declare", "chunk", "finalize"] {
+            assert_eq!(
+                classify_edge_route(
+                    &Method::Post,
+                    &["a", &account, "session-index", &session, &index, operation]
+                ),
+                EdgeRoute::IndexRegistration {
+                    account_id: &account,
+                    session: &session,
+                    index: &index,
+                    operation
+                }
+            );
+            assert_eq!(
+                classify_edge_route(
+                    &Method::Get,
+                    &["a", &account, "session-index", &session, &index, operation]
+                ),
+                EdgeRoute::NotFound
+            );
+            assert_eq!(
+                account_do_url(
+                    &account,
+                    "session-index",
+                    Some(&format!("{session}/{index}/{operation}")),
+                    ""
+                ),
+                format!("https://do/a/{account}/session-index/{session}/{index}/{operation}")
+            );
+        }
+        assert_eq!(
+            classify_edge_route(
+                &Method::Post,
+                &["a", &account, "session-index", &session, &index, "unknown"]
+            ),
+            EdgeRoute::NotFound
+        );
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::AccountJwt, "session-index"),
+            Some("device_token_required")
+        );
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::WorkerToken, "session-index"),
+            None
+        );
+        assert_eq!(
+            account_route_content_length_limit("session-index"),
+            Some(510)
+        );
     }
 
     #[test]
@@ -681,6 +741,12 @@ enum EdgeRoute<'a> {
         route: &'a str,
         trailing_segment: Option<&'a str>,
     },
+    IndexRegistration {
+        account_id: &'a str,
+        session: &'a str,
+        index: &'a str,
+        operation: &'a str,
+    },
     DeviceAuth {
         account_id: &'a str,
     },
@@ -689,6 +755,17 @@ enum EdgeRoute<'a> {
 
 fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
     match (method, segments) {
+        (
+            Method::Post,
+            ["a", account_id, "session-index", session, index, operation @ ("declare" | "chunk" | "finalize")],
+        ) if canonical_account_id(session) && canonical_account_id(index) => {
+            EdgeRoute::IndexRegistration {
+                account_id,
+                session,
+                index,
+                operation,
+            }
+        }
         (Method::Get, ["a", account_id, "identity-log"]) => EdgeRoute::AccountDo {
             account_id,
             route: "identity-log",
@@ -825,6 +902,15 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> Result<Response> {
             route,
             trailing_segment,
         } => forward_to_account_do(req, &env, account_id, route, trailing_segment).await,
+        EdgeRoute::IndexRegistration {
+            account_id,
+            session,
+            index,
+            operation,
+        } => {
+            let suffix = format!("{session}/{index}/{operation}");
+            forward_to_account_do(req, &env, account_id, "session-index", Some(&suffix)).await
+        }
         EdgeRoute::DeviceAuth { account_id } => forward_device_auth(req, &env, account_id).await,
         EdgeRoute::NotFound => Response::error("not found", 404),
     }
@@ -856,7 +942,7 @@ pub(crate) fn account_route_credential_denial(
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "generations"
-            | "purge" | "identity-log" | "claim",
+            | "purge" | "identity-log" | "claim" | "session-index",
         ) => Some("device_token_required"),
         _ => None,
     }
@@ -1045,6 +1131,18 @@ async fn forward_to_account_do(
             "code": code
         }))?
         .with_status(403));
+    }
+    if route == "session-index"
+        && req
+            .headers()
+            .get("content-length")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_none()
+    {
+        return Ok(
+            Response::from_json(&serde_json::json!({"code":"content_length_required"}))?
+                .with_status(411),
+        );
     }
     if let Some(limit) = account_route_content_length_limit(route) {
         if let Some(response) = precheck_content_length(&req, limit) {

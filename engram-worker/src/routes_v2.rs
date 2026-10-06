@@ -78,23 +78,6 @@ async fn apply_effects_and_bindings<B: rows_sql::SqlBackend + 'static>(
         .await
 }
 
-async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
-    rows: &rows_sql::SqlRows<B>,
-    account_do: &EngramAccountDo,
-    claim: rows_sql::ObjectRow,
-    now: u64,
-) -> std::result::Result<(), rows_sql::RowsError> {
-    account_do
-        .in_row_transaction(rows, move |write_rows| {
-            if write_rows.registers()?.purging {
-                return Err(rows_sql::RowsError::Conflict("purge_in_progress".into()));
-            }
-            let effects = rows_sql::session_claim(&*write_rows, claim, now)?;
-            write_rows.apply(&effects)
-        })
-        .await
-}
-
 /// The wire reply for a HeadCas step, or `None` for any other publish reply.
 fn head_cas_route_reply(
     reply: &rows_sql::PublishReply,
