@@ -552,6 +552,11 @@ pub struct DeleteRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    UpsertIndexRegistration(IndexRegistration),
+    InsertIndexChild {
+        index_id: ObjectId,
+        child: IndexChild,
+    },
     InsertIdentityEntry(IdentityEntryRow),
     SetIdentityHead(u64),
     UpsertAgentClaim(AgentClaimRow),
@@ -728,8 +733,143 @@ pub struct AgentReceiptRow {
     pub outcome: u64,
 }
 
+/// Cloud-visible index structure contains ids and kinds, never object contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IndexLevel {
+    Leaf,
+    Super,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IndexChildKind {
+    Slab,
+    HeaderArchive,
+    LeafIndex,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexRegistration {
+    pub index_id: ObjectId,
+    pub level: IndexLevel,
+    pub child_count: u64,
+    pub set_digest: [u8; 32],
+    pub finalized: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexChild {
+    pub child_id: ObjectId,
+    pub kind: IndexChildKind,
+}
+pub const INDEX_ROWS_PER_CHUNK: usize = 30;
+
+/// Declare an immutable index child set. Registration decisions (declaration,
+/// chunk insertion and finalization) and their returned effects must share one
+/// account transaction, so concurrent requests cannot change the rows between
+/// validation and application.
+pub fn declare_index<S: AccountRows>(
+    rows: &S,
+    mut declaration: IndexRegistration,
+) -> R<Vec<Effect>> {
+    declaration.finalized = false;
+    if let Some(mut existing) = rows.index_registration(&declaration.index_id)? {
+        existing.finalized = false;
+        if existing != declaration {
+            return Err(RowsError::Conflict("index_membership_conflict".into()));
+        }
+        return Ok(vec![]);
+    }
+    Ok(vec![Effect::UpsertIndexRegistration(declaration)])
+}
+pub fn register_index_chunk<S: AccountRows>(
+    rows: &S,
+    index_id: ObjectId,
+    children: &[IndexChild],
+) -> R<Vec<Effect>> {
+    if children.len() > INDEX_ROWS_PER_CHUNK {
+        return Err(RowsError::InvalidInput("index_chunk_too_large".into()));
+    }
+    let registration = rows
+        .index_registration(&index_id)?
+        .ok_or_else(|| RowsError::Conflict("index_membership_unrecorded".into()))?;
+    let mut effects = Vec::new();
+    let mut seen = BTreeMap::new();
+    for child in children {
+        if !matches!(
+            (registration.level, child.kind),
+            (
+                IndexLevel::Leaf,
+                IndexChildKind::Slab | IndexChildKind::HeaderArchive
+            ) | (IndexLevel::Super, IndexChildKind::LeafIndex)
+        ) {
+            return Err(RowsError::InvalidInput("index_child_kind".into()));
+        }
+        if seen
+            .insert(child.child_id, child.kind)
+            .is_some_and(|kind| kind != child.kind)
+        {
+            return Err(RowsError::Conflict("index_membership_conflict".into()));
+        }
+        match rows.index_child(&index_id, &child.child_id)? {
+            Some(existing) if existing != *child => {
+                return Err(RowsError::Conflict("index_membership_conflict".into()))
+            }
+            Some(_) => {}
+            None if registration.finalized => {
+                return Err(RowsError::Conflict("index_membership_conflict".into()))
+            }
+            None => effects.push(Effect::InsertIndexChild {
+                index_id,
+                child: child.clone(),
+            }),
+        }
+    }
+    Ok(effects)
+}
+pub fn finalize_index<S: AccountRows>(rows: &S, index_id: ObjectId) -> R<Vec<Effect>> {
+    let mut registration = rows
+        .index_registration(&index_id)?
+        .ok_or_else(|| RowsError::Conflict("index_membership_unrecorded".into()))?;
+    if registration.finalized {
+        return Ok(vec![]);
+    }
+    let mut count = 0u64;
+    let mut hash = blake3::Hasher::new();
+    let mut after = None;
+    loop {
+        let page = rows.index_children(&index_id, after)?;
+        for child in &page {
+            count += 1;
+            hash.update(&child.child_id);
+            if registration.level == IndexLevel::Super
+                && rows
+                    .index_registration(&child.child_id)?
+                    .is_none_or(|leaf| !leaf.finalized || leaf.level != IndexLevel::Leaf)
+            {
+                return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+            }
+        }
+        if page.len() < INDEX_ROWS_PER_CHUNK {
+            break;
+        }
+        after = page.last().map(|child| child.child_id);
+    }
+    if count != registration.child_count || hash.finalize().as_bytes() != &registration.set_digest {
+        return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+    }
+    registration.finalized = true;
+    Ok(vec![Effect::UpsertIndexRegistration(registration)])
+}
+
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn index_registration(&self, _id: &ObjectId) -> R<Option<IndexRegistration>> {
+        Err(RowsError::Unimplemented("index_registration"))
+    }
+    fn index_child(&self, _id: &ObjectId, _child: &ObjectId) -> R<Option<IndexChild>> {
+        Err(RowsError::Unimplemented("index_child"))
+    }
+    fn index_children(&self, _id: &ObjectId, _after: Option<ObjectId>) -> R<Vec<IndexChild>> {
+        Err(RowsError::Unimplemented("index_children"))
+    }
+
     fn identity_head(&self) -> R<u64> {
         Err(RowsError::Unimplemented("identity_head"))
     }
@@ -948,6 +1088,9 @@ pub struct MemRows {
     pub reseed_pending: Vec<Pseudonym>,
     pub wrappers: BTreeMap<[u8; 32], WrapperRow>,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
+    pub index_registrations: BTreeMap<ObjectId, IndexRegistration>,
+    pub index_members: BTreeMap<(ObjectId, ObjectId), IndexChild>,
+    pub index_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
     pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
@@ -971,6 +1114,22 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn index_registration(&self, id: &ObjectId) -> R<Option<IndexRegistration>> {
+        Ok(self.index_registrations.get(id).cloned())
+    }
+    fn index_child(&self, id: &ObjectId, child: &ObjectId) -> R<Option<IndexChild>> {
+        Ok(self.index_members.get(&(*id, *child)).cloned())
+    }
+    fn index_children(&self, id: &ObjectId, after: Option<ObjectId>) -> R<Vec<IndexChild>> {
+        Ok(self
+            .index_members
+            .range((*id, after.unwrap_or([0; 16]))..=(*id, [255; 16]))
+            .filter(|((_, child), _)| after.is_none_or(|a| *child > a))
+            .take(INDEX_ROWS_PER_CHUNK)
+            .map(|(_, child)| child.clone())
+            .collect())
+    }
+
     fn identity_head(&self) -> R<u64> {
         Ok(self.identity_head)
     }
@@ -1286,10 +1445,35 @@ impl AccountRows for MemRows {
     }
 
     fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
-        Ok(self
-            .session_roots_rows
-            .values()
-            .any(|row| row.roots.contains(object_id)))
+        let rooted = |id: &ObjectId| {
+            self.session_roots_rows
+                .values()
+                .any(|row| row.roots.contains(id))
+        };
+        if rooted(object_id) {
+            return Ok(true);
+        }
+        for parent in self.index_parents.get(object_id).into_iter().flatten() {
+            let Some(reg) = self.index_registrations.get(parent).filter(|r| r.finalized) else {
+                continue;
+            };
+            if rooted(parent) {
+                return Ok(true);
+            }
+            if reg.level == IndexLevel::Leaf {
+                for super_id in self.index_parents.get(parent).into_iter().flatten() {
+                    if self
+                        .index_registrations
+                        .get(super_id)
+                        .is_some_and(|r| r.finalized && r.level == IndexLevel::Super)
+                        && rooted(super_id)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
@@ -1573,6 +1757,18 @@ impl AccountRows for MemRows {
         }
         for effect in effects {
             match effect {
+                Effect::UpsertIndexRegistration(row) => {
+                    self.index_registrations.insert(row.index_id, row.clone());
+                }
+                Effect::InsertIndexChild { index_id, child } => {
+                    self.index_members
+                        .insert((*index_id, child.child_id), child.clone());
+                    self.index_parents
+                        .entry(child.child_id)
+                        .or_default()
+                        .insert(*index_id);
+                }
+
                 Effect::InsertIdentityEntry(row) => {
                     self.identity_entries.insert(row.position, row.clone());
                 }
@@ -2189,11 +2385,54 @@ fn settle_decision<S: AccountRows>(
     })
 }
 
-/// The claims whose bytes a settlement delivery must confirm with an R2 HEAD
-/// request before it can decide:
-/// this session's `Claimed`, unexpired, current-generation rows among `ids`.
-/// Read outside the write transaction; [`session_settle`] re-reads every
-/// row inside it, because the heads are awaited in between.
+// Visit the token's protected ids, then leaf children or super-index leaves
+// and their children. Read 30 rows at a time without materializing an index.
+fn visit_settlement_ids<S: AccountRows>(
+    rows: &S,
+    ids: &[ObjectId],
+    mut visit: impl FnMut(&ObjectId) -> R<()>,
+) -> R<()> {
+    for id in ids.iter().collect::<BTreeSet<_>>() {
+        visit(id)?;
+        let Some(index) = rows.index_registration(id)? else {
+            continue;
+        };
+        if !index.finalized {
+            return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+        }
+        visit_index_children(rows, id, &mut |child| {
+            visit(&child.child_id)?;
+            if index.level == IndexLevel::Super {
+                visit_index_children(rows, &child.child_id, &mut |grandchild| {
+                    visit(&grandchild.child_id)
+                })?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+fn visit_index_children<S: AccountRows>(
+    rows: &S,
+    id: &ObjectId,
+    visit: &mut impl FnMut(&IndexChild) -> R<()>,
+) -> R<()> {
+    let mut after = None;
+    loop {
+        let page = rows.index_children(id, after)?;
+        for child in &page {
+            visit(child)?;
+        }
+        if page.len() < INDEX_ROWS_PER_CHUNK {
+            return Ok(());
+        }
+        after = page.last().map(|child| child.child_id);
+    }
+}
+
+/// R2 HEAD bindings for this session's unexpired, current-generation claims
+/// in the union and its finalized index children. Settlement rechecks each
+/// binding in the write transaction after these heads have been awaited.
 pub fn session_settle_heads_needed<S: AccountRows>(
     rows: &S,
     session_ref: &SessionRef,
@@ -2202,13 +2441,16 @@ pub fn session_settle_heads_needed<S: AccountRows>(
 ) -> R<Vec<SessionSettleBinding>> {
     let generation = rows.registers()?.account_generation;
     let mut needed = Vec::new();
-    for object_id in ids.iter().collect::<BTreeSet<_>>() {
+    visit_settlement_ids(rows, ids, |object_id| {
         if let SettleDecision::NeedsHead(binding) =
             settle_decision(rows, session_ref, object_id, generation, now_ms)?
         {
-            needed.push(binding);
+            if !needed.contains(&binding) {
+                needed.push(binding);
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(needed)
 }
 
@@ -2216,14 +2458,16 @@ pub fn session_settle_heads_needed<S: AccountRows>(
 /// one newly settled token union. The next device attestation replaces the set.
 pub const MAX_SETTLEMENT_ROOTS: usize = 2 * crate::cloud::token::MAX_PROTECTED_UNION;
 
-/// Settle a session's tail claims, delivered by its session object from the
+/// Settle a session's object claims, delivered by its session object from the
 /// outbox row its token CAS wrote (`CLOUD_PLANE_V2.md` §5, step 7).
 ///
 /// `ids` is the token's protected union. Each id is decided on its own
 /// account row, keyed by the row's `(session_ref, claim_seq)` and exact
 /// binding `(object_type, wire_len, wire_b3)`: only a row of THIS session is
-/// settled, and only when R2's head for that exact binding matched. The
-/// result is idempotent: a replay finds the rows `Live` and reports them as
+/// settled, and only when R2's head for that exact binding matched.
+/// Finalized indexes also settle this session's claimed children at both levels,
+/// with the same HEAD checks, but only union ids are inserted as roots. The
+/// result is idempotent: a replay finds the union rows `Live` and reports them as
 /// already settled, with no effects.
 ///
 /// Quota (§5.8): settlement never changes `used_bytes`. The bytes were
@@ -2247,7 +2491,20 @@ pub fn session_settle<S: AccountRows>(
     let generation = rows.registers()?.account_generation;
     let mut effects = Vec::new();
     let mut report = SessionSettleReport::default();
-    for object_id in ids.iter().collect::<BTreeSet<_>>() {
+    let mut seen = BTreeSet::new();
+    visit_settlement_ids(rows, ids, |object_id| {
+        if !ids.contains(object_id)
+            && rows.object(object_id)?.is_none_or(|o| {
+                o.state != ObjectState::Claimed
+                    || o.session_provenance
+                        .is_none_or(|p| p.session_ref != *session_ref)
+            })
+        {
+            return Ok(());
+        }
+        if !seen.insert(*object_id) {
+            return Ok(());
+        }
         match settle_decision(rows, session_ref, object_id, generation, now_ms)? {
             SettleDecision::AlreadySettled => report.already_settled.push(*object_id),
             SettleDecision::NotSessionClaim => report.not_session_claims.push(*object_id),
@@ -2278,11 +2535,12 @@ pub fn session_settle<S: AccountRows>(
                 }
             }
         }
-    }
+        Ok(())
+    })?;
     if report.settled.is_empty() {
         return Ok((effects, report));
     }
-    // Settled objects become roots of the token holder's set in the same
+    // Settled union objects become roots of the token holder's set in the same
     // transaction, so protection is continuous from the moment they are
     // `Live`. Settlement only inserts: the device's next SessionRootsAttest
     // replaces the whole set and stays authoritative. The cost is that a
@@ -2295,7 +2553,7 @@ pub fn session_settle<S: AccountRows>(
     let added = report
         .settled
         .iter()
-        .filter(|id| !existing.contains(id))
+        .filter(|id| ids.contains(id) && !existing.contains(id))
         .count();
     if existing.len().saturating_add(added) > MAX_SETTLEMENT_ROOTS {
         // Transient, not terminal: the device's next attestation shrinks the
@@ -2313,7 +2571,7 @@ pub fn session_settle<S: AccountRows>(
             id: *object_id,
             at: Some(now_ms),
         });
-        if !existing.contains(object_id) {
+        if ids.contains(object_id) && !existing.contains(object_id) {
             effects.push(Effect::InsertSessionRoot {
                 session_ref: *session_ref,
                 device: *holder,
@@ -2411,6 +2669,261 @@ mod session_settle_tests {
         let token = rows.delete_claim(&TAIL).unwrap().unwrap().token;
         rows.apply(&confirm_delete(rows, &token, now).unwrap())
             .unwrap();
+    }
+
+    fn register(rows: &mut MemRows, id: ObjectId, level: IndexLevel, children: Vec<IndexChild>) {
+        let mut sorted = children.clone();
+        sorted.sort_by_key(|c| c.child_id);
+        let mut hash = blake3::Hasher::new();
+        for c in &sorted {
+            hash.update(&c.child_id);
+        }
+        let declaration = IndexRegistration {
+            index_id: id,
+            level,
+            child_count: children.len() as u64,
+            set_digest: *hash.finalize().as_bytes(),
+            finalized: false,
+        };
+        rows.apply(&declare_index(rows, declaration).unwrap())
+            .unwrap();
+        for chunk in children.chunks(INDEX_ROWS_PER_CHUNK) {
+            rows.apply(&register_index_chunk(rows, id, chunk).unwrap())
+                .unwrap();
+        }
+        rows.apply(&finalize_index(rows, id).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_registration_is_not_membership_and_retry_is_identical() {
+        let mut rows = account();
+        let index = [90; 16];
+        let children: Vec<_> = (1..=61)
+            .map(|n| IndexChild {
+                child_id: [n; 16],
+                kind: IndexChildKind::Slab,
+            })
+            .collect();
+        let mut hash = blake3::Hasher::new();
+        for c in &children {
+            hash.update(&c.child_id);
+        }
+        let declaration = IndexRegistration {
+            index_id: index,
+            level: IndexLevel::Leaf,
+            child_count: 61,
+            set_digest: *hash.finalize().as_bytes(),
+            finalized: false,
+        };
+        rows.apply(&declare_index(&rows, declaration.clone()).unwrap())
+            .unwrap();
+        rows.apply(&register_index_chunk(&rows, index, &children[..30]).unwrap())
+            .unwrap();
+        rows.apply(&[Effect::InsertSessionRoot {
+            session_ref: SESSION,
+            device: HOLDER,
+            object_id: index,
+        }])
+        .unwrap();
+        assert!(!rows.session_root_protected(&children[0].child_id).unwrap());
+        assert!(finalize_index(&rows, index).is_err());
+        assert!(session_settle_heads_needed(&rows, &SESSION, &[index], 2).is_err());
+        let mut conflicting = declaration.clone();
+        conflicting.child_count -= 1;
+        assert!(declare_index(&rows, conflicting).is_err());
+        assert!(declare_index(&rows, declaration.clone())
+            .unwrap()
+            .is_empty());
+        for chunk in children.chunks(30) {
+            rows.apply(&register_index_chunk(&rows, index, chunk).unwrap())
+                .unwrap();
+        }
+        rows.apply(&finalize_index(&rows, index).unwrap()).unwrap();
+        assert!(rows.session_root_protected(&children[60].child_id).unwrap());
+        assert!(declare_index(&rows, declaration).unwrap().is_empty());
+        assert!(finalize_index(&rows, index).unwrap().is_empty());
+        assert!(register_index_chunk(
+            &rows,
+            index,
+            &[IndexChild {
+                child_id: [99; 16],
+                kind: IndexChildKind::Slab
+            }]
+        )
+        .is_err());
+        let super_id = [91; 16];
+        let leaf = [92; 16];
+        let declaration = IndexRegistration {
+            index_id: super_id,
+            level: IndexLevel::Super,
+            child_count: 1,
+            set_digest: *blake3::hash(&leaf).as_bytes(),
+            finalized: false,
+        };
+        rows.apply(&declare_index(&rows, declaration).unwrap())
+            .unwrap();
+        rows.apply(
+            &register_index_chunk(
+                &rows,
+                super_id,
+                &[IndexChild {
+                    child_id: leaf,
+                    kind: IndexChildKind::LeafIndex,
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(finalize_index(&rows, super_id).is_err());
+        register(&mut rows, leaf, IndexLevel::Leaf, vec![]);
+        rows.apply(&finalize_index(&rows, super_id).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn finalized_index_children_settle_without_roots_and_survive_claim_sweep() {
+        for nested in [false, true] {
+            let mut rows = account();
+            let leaf = [70; 16];
+            let super_id = [71; 16];
+            let archive = [72; 16];
+            claim(&mut rows, TAIL, 1);
+            claim(&mut rows, archive, 2);
+            claim(&mut rows, leaf, 3);
+            register(
+                &mut rows,
+                leaf,
+                IndexLevel::Leaf,
+                vec![
+                    IndexChild {
+                        child_id: TAIL,
+                        kind: IndexChildKind::Slab,
+                    },
+                    IndexChild {
+                        child_id: archive,
+                        kind: IndexChildKind::HeaderArchive,
+                    },
+                ],
+            );
+            let root = if nested {
+                claim(&mut rows, super_id, 4);
+                register(
+                    &mut rows,
+                    super_id,
+                    IndexLevel::Super,
+                    vec![IndexChild {
+                        child_id: leaf,
+                        kind: IndexChildKind::LeafIndex,
+                    }],
+                );
+                super_id
+            } else {
+                leaf
+            };
+            let unverified = settle(&mut rows, &[root], 2, false);
+            assert!(unverified
+                .refused
+                .iter()
+                .any(|r| r.object_id == TAIL && r.code == "upload_unverified"));
+            assert_eq!(
+                rows.object(&TAIL).unwrap().unwrap().state,
+                ObjectState::Claimed
+            );
+            let report = settle(&mut rows, &[root], 2, true);
+            assert!(report.settled.contains(&TAIL));
+            assert!(report.settled.contains(&archive));
+            assert_eq!(
+                rows.session_roots(&SESSION, &HOLDER)
+                    .unwrap()
+                    .unwrap()
+                    .roots,
+                vec![root]
+            );
+            for child in [TAIL, archive, leaf] {
+                let object = rows.object(&child).unwrap().unwrap();
+                assert_eq!(object.state, ObjectState::Live);
+                assert_eq!(object.unreferenced_since, Some(2));
+                assert!(rows.session_root_protected(&child).unwrap());
+            }
+            assert!(rows
+                .expired_session_claims(EXPIRY + 1)
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn reclamation_checks_leaf_and_super_membership_at_claim_and_confirmation() {
+        for nested in [false, true] {
+            let mut rows = account();
+            let leaf = [80; 16];
+            let super_id = [81; 16];
+            claim(&mut rows, TAIL, 1);
+            settle(&mut rows, &[TAIL], 2, true);
+            rows.apply(&[Effect::RemoveSessionRoot {
+                session_ref: SESSION,
+                device: HOLDER,
+                object_id: TAIL,
+            }])
+            .unwrap();
+            register(
+                &mut rows,
+                leaf,
+                IndexLevel::Leaf,
+                vec![IndexChild {
+                    child_id: TAIL,
+                    kind: IndexChildKind::Slab,
+                }],
+            );
+            let root = if nested {
+                register(
+                    &mut rows,
+                    super_id,
+                    IndexLevel::Super,
+                    vec![IndexChild {
+                        child_id: leaf,
+                        kind: IndexChildKind::LeafIndex,
+                    }],
+                );
+                super_id
+            } else {
+                leaf
+            };
+            let now = crate::cloud::reclamation::RECLAMATION_GRACE_MS + EXPIRY + 200_000;
+            rows.apply(&claim_delete(&rows, TAIL, now).unwrap())
+                .unwrap();
+            let token = rows.delete_claim(&TAIL).unwrap().unwrap().token;
+            rows.apply(&[Effect::InsertSessionRoot {
+                session_ref: SESSION,
+                device: HOLDER,
+                object_id: root,
+            }])
+            .unwrap();
+            assert!(confirm_delete(&rows, &token, now).is_err());
+            rows.apply(&[
+                Effect::RemoveDelete(TAIL),
+                Effect::UpdateObjectState {
+                    id: TAIL,
+                    state: ObjectState::Live,
+                },
+            ])
+            .unwrap();
+            assert!(claim_delete(&rows, TAIL, now).is_err());
+            if nested {
+                assert!(rows.session_root_protected(&leaf).unwrap());
+            }
+            rows.apply(&[Effect::RemoveSessionRoot {
+                session_ref: SESSION,
+                device: HOLDER,
+                object_id: root,
+            }])
+            .unwrap();
+            rows.apply(&claim_delete(&rows, TAIL, now).unwrap())
+                .unwrap();
+            let token = rows.delete_claim(&TAIL).unwrap().unwrap().token;
+            assert!(confirm_delete(&rows, &token, now).is_ok());
+        }
     }
 
     #[test]

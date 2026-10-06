@@ -312,8 +312,9 @@ pub fn confirm_delete<S: AccountRows>(
     if object.refcount != 0 || !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_regained_protection".into()));
     }
-    // The same predicate as the claim (§7.3), session roots included: a
-    // session attesting the object as a root after the claim protects it.
+    // Recheck protection after the claim: session roots naming a finalized
+    // leaf index protect its children; roots naming a finalized super index
+    // protect its leaves and their children.
     if rows.session_root_protected(&object_id)? {
         return Err(RowsError::Conflict("session_root_protected".into()));
     }
