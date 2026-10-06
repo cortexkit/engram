@@ -11,7 +11,7 @@ use std::{
 use ed25519_dalek::SigningKey;
 use engram_worker_harness::{
     hex,
-    proxy::{ProxiedRequest, RecordingProxy},
+    proxy::{ProxiedRequest, ProxyFault, RecordingProxy},
     runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness,
 };
 use serde_json::{json, Value};
@@ -5050,7 +5050,9 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
     let account = [0xD7; 16];
     let mut client = worker.client_for_account(account).unwrap();
     let jwt = client.account_jwt().to_owned();
-    let url = worker.base_url();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    let stalled_renew = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -5070,6 +5072,20 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let mut take = params.clone(); take["confirm"] = true.into();
         let taken = rpc(&mut a_stream, a_route, 41, "session.force_take", take.clone()).await;
         assert_eq!(taken["result"]["leaseState"], "active", "{taken}");
+        let stalled = stalled_renew.clone();
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request.json_body.as_ref().is_some_and(|body| body["operation"] == "lease_renew")
+                && !stalled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Some(ProxyFault::DelayResponse(std::time::Duration::from_secs(6)))
+            } else { None }
+        })));
+        // Wait for the independent half-TTL scheduler to start a renewal, then
+        // admit WAL while its response is stalled beyond the old five-second bound.
+        let renew_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+        while !stalled_renew.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < renew_deadline, "scheduler never sent a renewal");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let mut offsets = std::collections::BTreeMap::from([("host", 0u64), ("mc", 0u64)]);
         let mut expected = Vec::new();
         for turn in 0..270u64 {

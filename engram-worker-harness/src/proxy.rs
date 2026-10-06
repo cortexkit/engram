@@ -38,7 +38,19 @@ pub struct ProxiedRequest {
     pub json_body: Option<Value>,
     /// True when the refusal rule answered this request instead of the Worker.
     pub refused: bool,
+    /// Transport fault selected for this request, if any.
+    pub fault: Option<ProxyFault>,
 }
+
+/// Drop before forwarding, lose a completed response, or stall its delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyFault {
+    DropRequest,
+    DropResponse,
+    DelayResponse(Duration),
+}
+
+pub type FaultRule = Box<dyn FnMut(&ProxiedRequest) -> Option<ProxyFault> + Send>;
 
 /// Decides, per request, whether the proxy refuses it. The rule sees requests
 /// in arrival order and may keep its own state (e.g. "refuse the third PUT
@@ -51,6 +63,7 @@ pub struct RecordingProxy {
     thread: Option<JoinHandle<()>>,
     log: Arc<Mutex<Vec<ProxiedRequest>>>,
     rule: Arc<Mutex<Option<RefusalRule>>>,
+    fault_rule: Arc<Mutex<Option<FaultRule>>>,
 }
 
 impl RecordingProxy {
@@ -73,10 +86,12 @@ impl RecordingProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
         let rule: Arc<Mutex<Option<RefusalRule>>> = Arc::new(Mutex::new(None));
+        let fault_rule: Arc<Mutex<Option<FaultRule>>> = Arc::new(Mutex::new(None));
         let thread = {
             let stop = Arc::clone(&stop);
             let log = Arc::clone(&log);
             let rule = Arc::clone(&rule);
+            let fault_rule = Arc::clone(&fault_rule);
             thread::Builder::new()
                 .name("engram-e2e-proxy".into())
                 .spawn(move || {
@@ -87,8 +102,16 @@ impl RecordingProxy {
                                 let upstream = upstream.clone();
                                 let log = Arc::clone(&log);
                                 let rule = Arc::clone(&rule);
+                                let fault_rule = Arc::clone(&fault_rule);
                                 thread::spawn(move || {
-                                    let _ = serve_one(stream, &client, &upstream, &log, &rule);
+                                    let _ = serve_one(
+                                        stream,
+                                        &client,
+                                        &upstream,
+                                        &log,
+                                        &rule,
+                                        &fault_rule,
+                                    );
                                 });
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -106,6 +129,7 @@ impl RecordingProxy {
             thread: Some(thread),
             log,
             rule,
+            fault_rule,
         })
     }
 
@@ -117,6 +141,11 @@ impl RecordingProxy {
     /// Install (or with `None`, remove) the refusal rule for later requests.
     pub fn set_refusal(&self, rule: Option<RefusalRule>) {
         *self.rule.lock().expect("proxy rule lock") = rule;
+    }
+
+    /// Install a transport fault rule independently of answered refusals.
+    pub fn set_fault(&self, rule: Option<FaultRule>) {
+        *self.fault_rule.lock().expect("proxy fault lock") = rule;
     }
 
     /// Remove and return every request logged so far.
@@ -152,6 +181,7 @@ fn serve_one(
     upstream: &str,
     log: &Mutex<Vec<ProxiedRequest>>,
     rule: &Mutex<Option<RefusalRule>>,
+    fault_rule: &Mutex<Option<FaultRule>>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -223,12 +253,18 @@ fn serve_one(
         method,
         path,
         refused: false,
+        fault: None,
     };
     // Decide and log under the rule lock, so the log order is the order the
     // rule saw requests in.
     {
         let mut rule = rule.lock().expect("proxy rule lock");
         record.refused = rule.as_mut().is_some_and(|rule| rule(&record));
+        record.fault = fault_rule
+            .lock()
+            .expect("proxy fault lock")
+            .as_mut()
+            .and_then(|rule| rule(&record));
         log.lock().expect("proxy log lock").push(record.clone());
     }
     if record.refused {
@@ -236,6 +272,9 @@ fn serve_one(
         return Ok(());
     }
 
+    if record.fault == Some(ProxyFault::DropRequest) {
+        return Ok(());
+    }
     let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {
         Ok(method) => method,
         Err(_) => {
@@ -284,6 +323,11 @@ fn serve_one(
             return Ok(());
         }
     };
+    match record.fault {
+        Some(ProxyFault::DropResponse) => return Ok(()),
+        Some(ProxyFault::DelayResponse(delay)) => thread::sleep(delay),
+        _ => {}
+    }
     out.push_str(&format!(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
