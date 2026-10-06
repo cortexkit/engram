@@ -15,6 +15,20 @@ use crate::session_sql_state::{
 use std::sync::Arc;
 use worker::*;
 
+fn session_alarm_test_hook(path: &str, test_binding: bool) -> bool {
+    test_binding && (path.ends_with("/test-alarm") || path.ends_with("/test-alarm-release"))
+}
+
+#[cfg(test)]
+#[test]
+fn session_alarm_hold_and_release_are_refused_without_test_binding() {
+    for path in ["/test-alarm", "/test-alarm-release"] {
+        assert!(!session_alarm_test_hook(path, false));
+        assert!(session_alarm_test_hook(path, true));
+    }
+    assert!(!session_alarm_test_hook("/lease", true));
+}
+
 #[durable_object]
 pub struct EngramSessionDo {
     state: State,
@@ -27,14 +41,22 @@ impl DurableObject for EngramSessionDo {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        if req.path().ends_with("/test-alarm")
-            && self
-                .env
+        if session_alarm_test_hook(
+            &req.path(),
+            self.env
                 .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok()
-        {
+                .is_ok(),
+        ) {
             if req.method() == Method::Post {
-                self.state.storage().set_alarm(600_000i64).await?;
+                if req.path().ends_with("/test-alarm-release") {
+                    // Release an existing alarm without running its handler
+                    // inline, preserving the runtime's real delivery path.
+                    if self.state.storage().get_alarm().await?.is_some() {
+                        self.state.storage().set_alarm(1i64).await?;
+                    }
+                } else {
+                    self.state.storage().set_alarm(600_000i64).await?;
+                }
             }
             return Response::from_json(
                 &serde_json::json!({"alarm":self.state.storage().get_alarm().await?}),

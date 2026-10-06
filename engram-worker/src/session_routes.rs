@@ -6,6 +6,10 @@ use worker::{Method, Request, RequestInit, Response, Result};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum SessionRouteRequest {
+    SessionClaimWatermark {
+        session_ref: [u8; 16],
+        account_generation: u64,
+    },
     SessionClaimBatch {
         // Remove `claim` when session writers switch to sending batches through `claims`.
         #[serde(default)]
@@ -63,7 +67,7 @@ impl SessionRouteRequest {
     fn session_request(self) -> Option<([u8; 16], crate::session_sql_state::SessionRequest)> {
         use crate::session_sql_state::SessionRequest;
         match self {
-            Self::SessionClaimBatch { .. } => None,
+            Self::SessionClaimBatch { .. } | Self::SessionClaimWatermark { .. } => None,
             Self::LeaseAcquire {
                 session_ref,
                 acquire_id,
@@ -187,6 +191,26 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
     }
     let request = match request {
+        SessionRouteRequest::SessionClaimWatermark {
+            session_ref,
+            account_generation,
+        } => {
+            // The account row is authoritative even if a holder dies before
+            // notifying the session object about its last accepted claim.
+            let generation = match rows.registers() {
+                Ok(registers) => registers.account_generation,
+                Err(error) => return Some(crate::internal_error("session", &error)),
+            };
+            if generation != account_generation {
+                return Some(typed_error(409, "account_generation_mismatch"));
+            }
+            return Some(match rows.session_watermark(&session_ref) {
+                Ok(row) => Response::from_json(
+                    &serde_json::json!({"claim_seq": row.map_or(0, |row| row.watermark)}),
+                ),
+                Err(error) => crate::internal_error("session", &error),
+            });
+        }
         SessionRouteRequest::SessionClaimBatch { claim, mut claims } => {
             if let Some(claim) = claim {
                 if !claims.is_empty() {
@@ -194,7 +218,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 }
                 claims.push(claim);
             }
-            if claims.is_empty() || claims.len() > 512 {
+            // At the entry encoding bound this is 520 * 512 + 64 =
+            // 266,304 bytes including the JSON envelope. It fits the edge's
+            // existing 16 MiB + 64 session-route declared-length limit.
+            if claims.is_empty()
+                || claims.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
+            {
                 return Some(typed_error(400, "session_claim_batch_size_invalid"));
             }
             let claims: Vec<ObjectRow> = claims.into_iter().map(ObjectRow::from).collect();

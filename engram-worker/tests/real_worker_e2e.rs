@@ -24,6 +24,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "session_claim_refresh_batch_cap_is_bounded",
+        session_claim_refresh_batch_cap_is_bounded,
+        &["session"],
+    ),
+    (
         "nonexistent_accounts_leave_no_rows_or_alarm",
         nonexistent_accounts_leave_no_rows_or_alarm,
         &[],
@@ -5953,6 +5958,81 @@ fn chunked_session_requests_are_bounded_at_the_edge(
         ))),
     )?;
     assert_response(&response, 413, "chunked request exceeds edge ceiling")
+}
+
+fn session_claim_refresh_batch_cap_is_bounded(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::cloud::{
+        rows::{SessionClaimProvenanceWire, SessionClaimWire},
+        token::MAX_SESSION_CLAIM_BATCH,
+    };
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xA7, 1_000_000)?;
+    let expiry = now_ms() + 600_000;
+    let claims: Vec<_> = (0..=MAX_SESSION_CLAIM_BATCH)
+        .map(|i| SessionClaimWire {
+            object_id: (i as u128 + 1).to_le_bytes(),
+            object_type: ObjectType::Slab as u8,
+            wire_len: 100,
+            wire_b3: [7; 32],
+            claim_expiry: expiry,
+            session_provenance: SessionClaimProvenanceWire {
+                session_ref: [0xA7; 16],
+                claim_seq: i as u64 + 1,
+                first_seq: i as u64 + 1,
+                last_seq: i as u64 + 1,
+                account_generation: 1,
+                key_epoch: 0,
+            },
+        })
+        .collect();
+    let body = serde_json::json!({"operation":"session_claim_batch", "claims": &claims[..MAX_SESSION_CLAIM_BATCH]});
+    if serde_json::to_vec(&body).map_err(|e| e.to_string())?.len()
+        > MAX_SESSION_CLAIM_BATCH * 512 + 64
+    {
+        return Err("claim body exceeds entry bound".into());
+    }
+    let accepted =
+        account
+            .client
+            .post_v2(account.id, "session", &body, V2Credential::WorkerToken)?;
+    assert_response(&accepted, 200, "exact refresh batch cap")?;
+    let counters = require_counters(&accepted, "maximum refresh claims")?;
+    eprintln!(
+        "maximum refresh claims: {} entries, rows_read={}, rows_written={}",
+        MAX_SESSION_CLAIM_BATCH, counters.rows_read, counters.rows_written
+    );
+    assert_bounded(
+        Some(counters),
+        MAX_SESSION_CLAIM_BATCH as u64 * 12 + 128,
+        MAX_SESSION_CLAIM_BATCH as u64 * 4 + 128,
+        "maximum refresh claims",
+    )?;
+    let refused = account.client.post_v2(
+        account.id,
+        "session",
+        &serde_json::json!({"operation":"session_claim_batch", "claims": claims}),
+        V2Credential::WorkerToken,
+    )?;
+    assert_reply(
+        &refused,
+        400,
+        "session_claim_batch_size_invalid",
+        "cap plus one",
+    )?;
+    let read = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_claim_watermark", "session_ref":([0xA7;16]), "account_generation":1}), V2Credential::WorkerToken)?;
+    assert_response(&read, 200, "authoritative account claim watermark")?;
+    if read.json()?["claim_seq"] != MAX_SESSION_CLAIM_BATCH as u64 {
+        return Err(format!("wrong claim watermark: {}", read.text()));
+    }
+    assert_bounded(
+        Some(require_counters(&read, "keyed watermark read")?),
+        32,
+        8,
+        "keyed watermark read",
+    )?;
+    Ok(())
 }
 
 fn session_receipts_are_server_bounded_and_expired_puts_are_refused(

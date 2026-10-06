@@ -3011,7 +3011,8 @@ impl CloudTarget {
         account_generation: u32,
         uploads: &[crate::session::writer::TailUpload],
     ) -> Result<(String, String), CloudError> {
-        if uploads.is_empty() || uploads.len() > 512 {
+        if uploads.is_empty() || uploads.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
+        {
             return Err(CloudError::Http("session_claim_batch_size_invalid".into()));
         }
         let expires_at = now_ms().saturating_add(10 * 60 * 1000);

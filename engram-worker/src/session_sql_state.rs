@@ -147,6 +147,7 @@ pub trait SessionRows {
     ) -> std::result::Result<Vec<SessionOutboxRefusalRow>, SessionRowsError>;
     fn identity(&self) -> std::result::Result<Option<SessionIdentity>, SessionRowsError>;
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError>;
+    fn last_settled_token_seq(&self) -> std::result::Result<Option<u64>, SessionRowsError>;
     /// Number of devices that have a stored root set. Bounded by
     /// `SESSION_ATTEST_DEVICE_CAP`, which `SessionRootsAttest` enforces.
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError>;
@@ -168,6 +169,7 @@ pub struct MemSessionRows {
     pub outbox_refusals: std::collections::BTreeMap<u64, SessionOutboxRefusalRow>,
     pub identity: Option<SessionIdentity>,
     pub delivery_failures: u32,
+    pub last_settled_token_seq: Option<u64>,
 }
 
 impl SessionRows for MemSessionRows {
@@ -229,6 +231,9 @@ impl SessionRows for MemSessionRows {
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
         Ok(self.delivery_failures)
     }
+    fn last_settled_token_seq(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
+        Ok(self.last_settled_token_seq)
+    }
 
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError> {
         Ok(self.roots.len())
@@ -275,6 +280,10 @@ impl SessionRows for MemSessionRows {
                 SessionEffect::RemoveOutbox(seq) => {
                     self.outbox.remove(seq);
                     self.outbox_refusals.remove(seq);
+                    self.last_settled_token_seq = Some(
+                        self.last_settled_token_seq
+                            .map_or(*seq, |current| current.max(*seq)),
+                    );
                 }
                 SessionEffect::SetIdentity(identity) => self.identity = Some(identity.clone()),
                 SessionEffect::SetOutboxRefusal(row) => {
@@ -800,6 +809,9 @@ pub fn lease_status(
         "attestedRoots": attested_roots,
         "outboxRefused": refused,
     });
+    if let Some(seq) = rows.last_settled_token_seq()? {
+        status["lastSettledTokenSeq"] = seq.into();
+    }
     if include_pending_outbox {
         status["outboxPending"] = rows
             .pending_outbox(OUTBOX_STATUS_ROWS)?
@@ -849,6 +861,7 @@ const KIND_OUTBOX: &str = "outbox";
 const KIND_OUTBOX_REFUSED: &str = "outbox_refused";
 const KIND_IDENTITY: &str = "identity";
 const KIND_DELIVERY: &str = "delivery";
+const KIND_SETTLED: &str = "last_settled_token_seq";
 const SINGLETON_KEY: [u8; 1] = [0];
 
 #[derive(Debug, Deserialize)]
@@ -1070,6 +1083,9 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
         Ok(self.read_json(KIND_DELIVERY)?.unwrap_or(0))
     }
+    fn last_settled_token_seq(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
+        self.read_json(KIND_SETTLED)
+    }
 
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError> {
         let (rows, _) = self
@@ -1136,7 +1152,13 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
-                    self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?
+                    self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                    // The alarm applies this effect in its outbox transaction.
+                    // A refusal keeps the entry and never reaches this branch.
+                    let settled = self
+                        .last_settled_token_seq()?
+                        .map_or(*seq, |current| current.max(*seq));
+                    self.write_json(KIND_SETTLED, &settled)?;
                 }
                 SessionEffect::SetIdentity(identity) => self.write_json(KIND_IDENTITY, identity)?,
                 SessionEffect::SetOutboxRefusal(row) => self.write_value(
@@ -2309,6 +2331,56 @@ mod sql_fact_row_tests {
     fn a_transient_delivery_failure_keeps_the_outbox_entry_and_backs_off() {
         a_transient_failure_keeps_the_entry_and_backs_off(MemSessionRows::default());
         a_transient_failure_keeps_the_entry_and_backs_off(sql_rows().1);
+    }
+
+    #[test]
+    fn settlement_register_advances_only_with_successful_outbox_delete() {
+        fn check(rows: impl SessionRows) {
+            let rows = std::cell::RefCell::new(with_outbox(rows, &[1]));
+            assert_eq!(rows.borrow().last_settled_token_seq().unwrap(), None);
+            assert!(lease_status(&*rows.borrow(), 0, None, false)
+                .unwrap()
+                .get("lastSettledTokenSeq")
+                .is_none());
+            run_page(&rows, |_| {
+                DeliveryOutcome::Transient("held delivery".into())
+            });
+            assert_eq!(rows.borrow().last_settled_token_seq().unwrap(), None);
+            run_page(&rows, |_| settled());
+            assert_eq!(rows.borrow().last_settled_token_seq().unwrap(), Some(1));
+            assert!(rows.borrow().outbox(1).unwrap().is_none());
+            rows.borrow_mut()
+                .apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                    seq: 2,
+                    payload: token_payload(SESSION, HOLDER, vec![TAIL]),
+                })])
+                .unwrap();
+            run_page(&rows, |_| {
+                DeliveryOutcome::Settled(engram_core::cloud::rows::SessionSettleReport {
+                    refused: vec![engram_core::cloud::rows::SessionSettleRefusal {
+                        object_id: TAIL,
+                        code: "claim_expired".into(),
+                    }],
+                    ..Default::default()
+                })
+            });
+            assert_eq!(
+                rows.borrow().last_settled_token_seq().unwrap(),
+                Some(1),
+                "a terminal refusal never confirms settlement"
+            );
+            assert!(rows.borrow().outbox(2).unwrap().is_some());
+            rows.borrow_mut()
+                .apply(&[SessionEffect::RemoveOutbox(0)])
+                .unwrap();
+            assert_eq!(
+                rows.borrow().last_settled_token_seq().unwrap(),
+                Some(1),
+                "late delivery cannot regress the register"
+            );
+        }
+        check(MemSessionRows::default());
+        check(sql_rows().1);
     }
 
     fn a_refusal_is_recorded_and_not_delivered_again(rows: impl SessionRows) {

@@ -611,8 +611,17 @@ impl EngramAccountDo {
                     .get_stub()?;
                 let mut response = stub
                     .fetch_with_request(Request::new(
-                        &format!("https://do/session/{account}/{session}/test-alarm"),
-                        if body["arm"].as_bool() == Some(true) {
+                        &format!(
+                            "https://do/session/{account}/{session}/{}",
+                            if body["run"].as_bool() == Some(true) {
+                                "test-alarm-release"
+                            } else {
+                                "test-alarm"
+                            }
+                        ),
+                        if body["arm"].as_bool() == Some(true)
+                            || body["run"].as_bool() == Some(true)
+                        {
                             Method::Post
                         } else {
                             Method::Get
