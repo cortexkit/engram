@@ -3402,6 +3402,7 @@ mod sweep_tests {
         let mut targets = std::collections::BTreeMap::new();
         targets.insert("m/file".to_owned(), target.clone());
         let run = crate::restore::RestoreRun {
+            scratch_dirs: Default::default(),
             targets,
             work_dir: tempdir("single-file-work"),
             source: &source,

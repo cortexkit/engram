@@ -178,6 +178,7 @@ fn backup_then_restore_round_trips_byte_identical() {
     };
     let live_root = tempdir("live").join("configs-tree");
     let run = RestoreRun {
+        scratch_dirs: Default::default(),
         targets: BTreeMap::from([("configs/tree".to_string(), live_root.clone())]),
         work_dir: tempdir("work"),
         source: &source,
