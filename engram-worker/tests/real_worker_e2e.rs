@@ -13,7 +13,7 @@ use engram_core::client_ops::{
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
 use real_worker::{
-    in_scenario, runtime_availability, RuntimeAvailability, ScenarioMutex, V2Credential,
+    hex, in_scenario, runtime_availability, RuntimeAvailability, ScenarioMutex, V2Credential,
     WorkerHarness,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,26 @@ use std::sync::Arc;
 type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
+    (
+        "agent_sync_tampered_mutations_commit_nothing",
+        agent_sync_tampered_mutations_commit_nothing,
+        &["identity-log", "claim"],
+    ),
+    (
+        "agent_sync_lifecycle_and_retries",
+        agent_sync_lifecycle_and_retries,
+        &["identity-log", "claim"],
+    ),
+    (
+        "agent_sync_concurrent_cas_and_duplicates",
+        agent_sync_concurrent_cas_and_duplicates,
+        &["identity-log", "claim"],
+    ),
+    (
+        "agent_sync_caps_and_pages",
+        agent_sync_caps_and_pages,
+        &["identity-log", "claim"],
+    ),
     (
         "purge_wipe_resumes_after_restart_with_bounded_slices",
         purge_wipe_resumes_after_restart_with_bounded_slices,
@@ -3588,6 +3608,8 @@ fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "sync",
         "reclamation",
         "recovery",
+        "identity-log",
+        "claim",
     ]);
     let covered = ROUTE_TRIALS
         .iter()
@@ -6387,5 +6409,724 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
         response.json()?["ran"].as_bool(),
         Some(true),
         "the follow-up obligation survived every wipe checkpoint",
+    )
+}
+
+// These clients seal real plaintext; the Worker receives only the signed binary envelope.
+struct AgentClient {
+    account: V2Account,
+    seq: u64,
+    http: reqwest::blocking::Client,
+    base: String,
+}
+impl AgentClient {
+    fn new(harness: &WorkerHarness, marker: u8) -> Result<Self, String> {
+        Ok(Self {
+            account: V2Account::create(harness, marker, 1_000_000)?,
+            seq: 0,
+            http: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|e| e.to_string())?,
+            base: harness.base_url().to_string(),
+        })
+    }
+    fn common(&self) -> engram_core::agent_sync::CommonHeader {
+        use engram_core::agent_sync::*;
+        CommonHeader {
+            envelope_version: ENVELOPE_VERSION,
+            account_id: self.account.id,
+            signer: self.account.device.verifying_key().to_bytes(),
+            control_head: self.account.control_head,
+            control_seq: self.seq,
+            key_id: KeyId { epoch: 0 },
+            nonce: fresh_nonce().unwrap(),
+        }
+    }
+    fn log(&self, id: u8, head: u64, data: Vec<u8>) -> engram_core::agent_sync::MutationRequest {
+        use engram_core::agent_sync::*;
+        let id = [id; 16];
+        let entry = Entry {
+            kind: if head.is_multiple_of(2) {
+                EntryKind::Change
+            } else {
+                EntryKind::Snapshot
+            },
+            data,
+        };
+        let digest = StableKeys::from_epoch_zero(Some(&[0x42; 32]))
+            .unwrap()
+            .request_digest(&DigestRequest::Append {
+                id: &id,
+                signer: &self.account.pseudonym,
+                expected_head: head,
+                entry: &entry,
+            })
+            .unwrap();
+        MutationRequest {
+            request_id: id,
+            digest,
+            envelope: seal_log(
+                Header::Log {
+                    common: self.common(),
+                    entry_id: id,
+                    position: head + 1,
+                },
+                &entry,
+                &[0x42; 32],
+                &self.account.device,
+            )
+            .unwrap(),
+        }
+    }
+    fn claim(
+        &self,
+        id: u8,
+        epoch: u64,
+        kind: engram_core::agent_sync::ClaimKind,
+        holder: [u8; 16],
+    ) -> engram_core::agent_sync::MutationRequest {
+        use engram_core::agent_sync::*;
+        let id = [id; 16];
+        let stable = StableKeys::from_epoch_zero(Some(&[0x42; 32])).unwrap();
+        let row_key =
+            stable.row_key(&Subject::parse("agent:distinctive-private-agent-7819").unwrap());
+        let payload = ClaimPayload {
+            cut: b"distinctive-private-agent-7819".to_vec(),
+            reason: (kind == ClaimKind::Force)
+                .then(|| "take distinctive-private-agent-7819".to_string()),
+        };
+        let digest = stable
+            .request_digest(&DigestRequest::Claim {
+                id: &id,
+                signer: &self.account.pseudonym,
+                expected_epoch: epoch,
+                row_key: &row_key,
+                holder: &holder,
+                kind,
+                payload: &payload,
+            })
+            .unwrap();
+        MutationRequest {
+            request_id: id,
+            digest,
+            envelope: seal_claim(
+                Header::Claim {
+                    common: self.common(),
+                    row_key,
+                    kind,
+                    epoch: epoch + 1,
+                    holder,
+                },
+                &payload,
+                &[0x42; 32],
+                &self.account.device,
+            )
+            .unwrap(),
+        }
+    }
+    fn url(&self, path: &str) -> String {
+        format!("{}/a/{}/{}", self.base, hex(&self.account.id), path)
+    }
+    fn send(&self, path: &str, wire: Vec<u8>) -> Result<(u16, serde_json::Value), String> {
+        let reply = self
+            .http
+            .post(self.url(path))
+            .bearer_auth(self.account.client.worker_token().unwrap())
+            .body(wire)
+            .send()
+            .map_err(|e| e.to_string())?;
+        let status = reply.status().as_u16();
+        Ok((
+            status,
+            serde_json::from_str(&reply.text().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+    fn get(&self, path: &str) -> Result<serde_json::Value, String> {
+        let reply = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(self.account.client.worker_token().unwrap())
+            .send()
+            .map_err(|e| e.to_string())?;
+        assert_status(reply.status().as_u16(), 200, path)?;
+        serde_json::from_str(&reply.text().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+    fn row_path(&self) -> String {
+        use engram_core::agent_sync::*;
+        format!(
+            "claim/{}",
+            hex(&StableKeys::from_epoch_zero(Some(&[0x42; 32]))
+                .unwrap()
+                .row_key(&Subject::parse("agent:distinctive-private-agent-7819").unwrap()))
+        )
+    }
+    fn add_device(&mut self, harness: &WorkerHarness) -> Result<Self, String> {
+        let device = SigningKey::from_bytes(&[0xef; 32]);
+        let pseudonym =
+            engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+        let record = engram_core::control::sign_record(
+            self.account.control_head,
+            self.seq + 1,
+            &self.account.device,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: device.verifying_key().to_bytes(),
+                device_pseudonym: pseudonym,
+                ts: 2,
+            },
+        );
+        let head = engram_core::control::record_hash(&record);
+        let reply = self.account.client.post_v2(self.account.id, "roster", &serde_json::json!({"operation":"control_head_cas",
+            "expected_head":self.account.control_head,"new_head":head,"seq":self.seq+1,
+            "record":engram_core::control::record_to_bytes(&record),"devices":[self.account.pseudonym,pseudonym]}), V2Credential::WorkerToken)?;
+        assert_status(reply.status, 200, "add second device")?;
+        self.seq += 1;
+        self.account.control_head = head;
+        let mut client = harness.client_for_account(self.account.id)?;
+        client.mint_worker_token(self.account.id, &device, head, 1)?;
+        Ok(Self {
+            account: V2Account {
+                id: self.account.id,
+                device,
+                pseudonym,
+                control_head: head,
+                client,
+            },
+            seq: self.seq,
+            http: self.http.clone(),
+            base: self.base.clone(),
+        })
+    }
+}
+fn agent_reply(
+    reply: (u16, serde_json::Value),
+    status: u16,
+    field: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    assert_status(reply.0, status, &format!("agent sync: {}", reply.1))?;
+    assert_equal(reply.1[field].clone(), value, field)
+}
+fn agent_sync_lifecycle_and_retries(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    use engram_core::agent_sync::*;
+    let mut harness = harness.lock()?;
+    let mut a = AgentClient::new(&harness, 0xd1)?;
+    let b = a.add_device(&harness)?;
+    assert_equal(
+        a.get("identity-log?after=0&limit=128")?["head"].clone(),
+        serde_json::json!(0),
+        "fresh log",
+    )?;
+    assert_equal(
+        a.get(&a.row_path())?["epoch"].clone(),
+        serde_json::json!(0),
+        "absent claim",
+    )?;
+    let first = a.log(1, 0, b"first plaintext".to_vec());
+    agent_reply(
+        a.send("identity-log/append", first.encode())?,
+        200,
+        "position",
+        serde_json::json!(1),
+    )?;
+    agent_reply(
+        b.send(
+            "identity-log/append",
+            b.log(2, 1, b"second plaintext".to_vec()).encode(),
+        )?,
+        200,
+        "position",
+        serde_json::json!(2),
+    )?;
+    let page = b.get("identity-log?after=0&limit=128")?;
+    assert_equal(
+        page["entries"].as_array().unwrap().len(),
+        2,
+        "both entries present",
+    )?;
+    for (i, row) in page["entries"].as_array().unwrap().iter().enumerate() {
+        let env = Envelope::decode_log(&decode_hex(row["envelope"].as_str().unwrap())?).unwrap();
+        assert_equal(
+            row["position"].as_u64().unwrap(),
+            i as u64 + 1,
+            "dense positions",
+        )?;
+        let opened = open_log(&env, |_| Some([0x42; 32])).unwrap();
+        assert_equal(
+            opened.kind,
+            if i == 0 {
+                EntryKind::Change
+            } else {
+                EntryKind::Snapshot
+            },
+            "both entry kinds",
+        )?;
+        assert_equal(
+            opened.data,
+            [b"first plaintext".to_vec(), b"second plaintext".to_vec()][i].clone(),
+            "cross-device plaintext",
+        )?;
+    }
+    let refused = a.log(3, 0, vec![3]);
+    agent_reply(
+        a.send("identity-log/append", refused.encode())?,
+        409,
+        "head",
+        serde_json::json!(2),
+    )?;
+    agent_reply(
+        a.send("identity-log/append", a.log(3, 2, vec![3]).encode())?,
+        200,
+        "position",
+        serde_json::json!(3),
+    )?;
+    let force = a.claim(4, 0, ClaimKind::Force, a.account.pseudonym);
+    agent_reply(
+        a.send("claim/change", force.encode())?,
+        200,
+        "epoch",
+        serde_json::json!(1),
+    )?;
+    let row = a.get(&a.row_path())?;
+    let env = Envelope::decode_claim(&decode_hex(row["envelope"].as_str().unwrap())?).unwrap();
+    let Header::Claim { holder, common, .. } = &env.header else {
+        return Err("expected claim header".into());
+    };
+    assert_equal(*holder, a.account.pseudonym, "bootstrap holder")?;
+    assert_equal(
+        common.signer,
+        a.account.device.verifying_key().to_bytes(),
+        "bootstrap signer",
+    )?;
+    assert_equal(
+        open_claim(&env, |_| Some([0x42; 32])).unwrap().cut,
+        b"distinctive-private-agent-7819".to_vec(),
+        "bootstrap cut",
+    )?;
+    assert_equal(
+        open_claim(&env, |_| Some([0x42; 32])).unwrap().reason,
+        Some("take distinctive-private-agent-7819".into()),
+        "force reason",
+    )?;
+    agent_reply(
+        b.send(
+            "claim/change",
+            b.claim(5, 1, ClaimKind::Move, b.account.pseudonym).encode(),
+        )?,
+        409,
+        "error",
+        serde_json::json!("not_holder"),
+    )?;
+    agent_reply(
+        a.send(
+            "claim/change",
+            a.claim(5, 1, ClaimKind::Move, [0; 16]).encode(),
+        )?,
+        422,
+        "error",
+        serde_json::json!("invalid_target"),
+    )?;
+    let moved = a.claim(5, 1, ClaimKind::Move, b.account.pseudonym);
+    agent_reply(
+        a.send("claim/change", moved.encode())?,
+        200,
+        "epoch",
+        serde_json::json!(2),
+    )?;
+    let row = b.get(&b.row_path())?;
+    let env = Envelope::decode_claim(&decode_hex(row["envelope"].as_str().unwrap())?).unwrap();
+    assert_equal(
+        open_claim(&env, |_| Some([0x42; 32])).unwrap().reason,
+        None,
+        "move clears reason",
+    )?;
+    agent_reply(
+        a.send(
+            "claim/change",
+            a.claim(6, 1, ClaimKind::Move, a.account.pseudonym).encode(),
+        )?,
+        409,
+        "epoch",
+        serde_json::json!(2),
+    )?;
+    agent_reply(
+        b.send(
+            "claim/change",
+            b.claim(7, 2, ClaimKind::Force, b.account.pseudonym)
+                .encode(),
+        )?,
+        200,
+        "epoch",
+        serde_json::json!(3),
+    )?;
+    // Discarded replies remain receipts across a runtime restart and later mutations.
+    harness.restart()?;
+    for (path, request, field, outcome) in [
+        ("identity-log/append", first, "position", 1),
+        ("claim/change", force.clone(), "epoch", 1),
+        ("claim/change", moved, "epoch", 2),
+    ] {
+        agent_reply(
+            a.send(path, request.encode())?,
+            200,
+            field,
+            serde_json::json!(outcome),
+        )?;
+    }
+    agent_reply(
+        a.send(
+            "claim/change",
+            a.claim(4, 0, ClaimKind::Force, b.account.pseudonym)
+                .encode(),
+        )?,
+        409,
+        "error",
+        serde_json::json!("id_reused"),
+    )?;
+    agent_reply(
+        a.send("identity-log/append", a.log(1, 0, vec![99]).encode())?,
+        409,
+        "error",
+        serde_json::json!("id_reused"),
+    )?;
+    assert_equal(
+        a.get("identity-log?after=0&limit=128")?["head"].clone(),
+        serde_json::json!(3),
+        "retry leaves head",
+    )?;
+    assert_equal(
+        a.get(&a.row_path())?["epoch"].clone(),
+        serde_json::json!(3),
+        "retry leaves epoch",
+    )?;
+    let wire = force.encode();
+    if wire
+        .windows(b"distinctive-private-agent-7819".len())
+        .any(|w| w == b"distinctive-private-agent-7819")
+    {
+        return Err("subject leaked in request".into());
+    }
+    let row = a.get(&a.row_path())?;
+    if decode_hex(row["envelope"].as_str().unwrap())?
+        .windows(b"distinctive-private-agent-7819".len())
+        .any(|w| w == b"distinctive-private-agent-7819")
+    {
+        return Err("subject leaked in stored row".into());
+    }
+    // Authentication must precede receipt lookup, including receipts from before removal.
+    let record = engram_core::control::sign_record(
+        a.account.control_head,
+        2,
+        &b.account.device,
+        engram_core::control::RecordBody::RosterRevoke {
+            revoked_pubkey: a.account.device.verifying_key().to_bytes(),
+            reason_class: 1,
+            ts: 3,
+        },
+    );
+    let head = engram_core::control::record_hash(&record);
+    let reply = b.account.client.post_v2(b.account.id, "roster", &serde_json::json!({"operation":"control_head_cas","expected_head":a.account.control_head,
+        "new_head":head,"seq":2,"record":engram_core::control::record_to_bytes(&record),"devices":[b.account.pseudonym]}), V2Credential::WorkerToken)?;
+    assert_status(reply.status, 200, "revoke first device")?;
+    for (path, req) in [
+        ("claim/change", force),
+        (
+            "identity-log/append",
+            a.log(1, 0, b"first plaintext".to_vec()),
+        ),
+        ("identity-log/append", a.log(8, 3, vec![8])),
+        (
+            "claim/change",
+            a.claim(8, 3, ClaimKind::Force, b.account.pseudonym),
+        ),
+    ] {
+        agent_reply(
+            a.send(path, req.encode())?,
+            403,
+            "error",
+            serde_json::json!("not_member"),
+        )?;
+    }
+    Ok(())
+}
+fn agent_sync_concurrent_cas_and_duplicates(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::agent_sync::*;
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0xd2)?;
+    for (path, requests, field) in [
+        (
+            "identity-log/append",
+            (10..18)
+                .map(|id| a.log(id, 0, vec![id]).encode())
+                .collect::<Vec<_>>(),
+            "position",
+        ),
+        (
+            "claim/change",
+            (20..28)
+                .map(|id| {
+                    a.claim(id, 0, ClaimKind::Force, a.account.pseudonym)
+                        .encode()
+                })
+                .collect(),
+            "epoch",
+        ),
+    ] {
+        let barrier = std::sync::Barrier::new(requests.len());
+        let replies = std::thread::scope(|scope| {
+            let handles = requests
+                .into_iter()
+                .map(|wire| {
+                    let barrier = &barrier;
+                    let a = &a;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        a.send(path, wire)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        assert_equal(
+            replies.iter().filter(|r| r.0 == 200).count(),
+            1,
+            "one CAS winner",
+        )?;
+        for reply in replies {
+            if reply.0 == 200 {
+                agent_reply(reply, 200, field, serde_json::json!(1))?;
+            } else {
+                agent_reply(
+                    reply,
+                    409,
+                    if field == "epoch" { "epoch" } else { "head" },
+                    serde_json::json!(1),
+                )?;
+            }
+        }
+    }
+    for (path, wire, field) in [
+        (
+            "identity-log/append",
+            a.log(30, 1, vec![30]).encode(),
+            "position",
+        ),
+        (
+            "claim/change",
+            a.claim(31, 1, ClaimKind::Move, a.account.pseudonym)
+                .encode(),
+            "epoch",
+        ),
+    ] {
+        let barrier = std::sync::Barrier::new(8);
+        let replies = std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|_| {
+                    let wire = wire.clone();
+                    let barrier = &barrier;
+                    let a = &a;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        a.send(path, wire)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        assert_equal(
+            replies.iter().filter(|r| r.1["replayed"] == false).count(),
+            1,
+            "one duplicate effect",
+        )?;
+        for reply in replies {
+            agent_reply(reply, 200, field, serde_json::json!(2))?;
+        }
+    }
+    Ok(())
+}
+fn agent_sync_caps_and_pages(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    use ed25519_dalek::Signer;
+    use engram_core::agent_sync::*;
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0xd3)?;
+    let mut request = a.log(1, 0, vec![0; limits::ENTRY_DATA_CAP]);
+    request
+        .envelope
+        .ciphertext
+        .resize(limits::LOG_CIPHERTEXT_CAP, 0);
+    request.envelope.signature = a
+        .account
+        .device
+        .sign(&request.envelope.signing_bytes())
+        .to_bytes();
+    let wire = request.encode();
+    assert_equal(wire.len(), limits::WORKER_BODY_CAP, "exact binary body cap")?;
+    agent_reply(
+        a.send("identity-log/append", wire.clone())?,
+        200,
+        "position",
+        serde_json::json!(1),
+    )?;
+    let mut padded = wire;
+    padded.push(0);
+    agent_reply(
+        a.send("identity-log/append", padded.clone())?,
+        413,
+        "error",
+        serde_json::json!("too_large"),
+    )?;
+    let streamed = a
+        .http
+        .post(a.url("identity-log/append"))
+        .bearer_auth(a.account.client.worker_token().unwrap())
+        .body(reqwest::blocking::Body::new(std::io::Cursor::new(padded)))
+        .send()
+        .map_err(|e| e.to_string())?;
+    assert_status(streamed.status().as_u16(), 413, "chunked body cap")?;
+    for limit in [0, 129] {
+        let reply = a
+            .http
+            .get(a.url(&format!("identity-log?after=0&limit={limit}")))
+            .bearer_auth(a.account.client.worker_token().unwrap())
+            .send()
+            .map_err(|e| e.to_string())?;
+        assert_status(reply.status().as_u16(), 422, "invalid page limit")?;
+    }
+    for pos in 2..=9 {
+        agent_reply(
+            a.send(
+                "identity-log/append",
+                a.log(pos as u8, pos - 1, vec![pos as u8; limits::ENTRY_DATA_CAP])
+                    .encode(),
+            )?,
+            200,
+            "position",
+            serde_json::json!(pos),
+        )?;
+    }
+    let mut after = 0;
+    let mut pages = 0;
+    while after < 9 {
+        let page = a.get(&format!("identity-log?after={after}&limit=128"))?;
+        let rows = page["entries"].as_array().unwrap();
+        if rows.is_empty() {
+            return Err("maximum-size page made no progress".into());
+        }
+        for row in rows {
+            assert_equal(
+                row["position"].as_u64().unwrap(),
+                after + 1,
+                "page skips no position",
+            )?;
+            after += 1;
+        }
+        pages += 1;
+    }
+    if pages < 2 {
+        return Err("page budget was not exercised".into());
+    }
+    let mut forged = a.log(20, 9, vec![1]);
+    forged.envelope.signature[0] ^= 1;
+    agent_reply(
+        a.send("identity-log/append", forged.encode())?,
+        422,
+        "error",
+        serde_json::json!("verify_failed"),
+    )?;
+    Ok(())
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
+        .collect()
+}
+
+fn agent_sync_tampered_mutations_commit_nothing(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::agent_sync::*;
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0xd6)?;
+    for (path, original) in [
+        ("identity-log/append", a.log(1, 0, vec![1])),
+        (
+            "claim/change",
+            a.claim(2, 0, ClaimKind::Force, a.account.pseudonym),
+        ),
+    ] {
+        for change in 0..4 {
+            let mut request = original.clone();
+            match change {
+                0 => request.envelope.ciphertext[0] ^= 1,
+                1 => request.envelope.signature[0] ^= 1,
+                2 => match &mut request.envelope.header {
+                    Header::Log { position, .. } => *position += 1,
+                    Header::Claim { row_key, .. } => row_key[0] ^= 1,
+                },
+                _ => match &mut request.envelope.header {
+                    Header::Log { common, .. } | Header::Claim { common, .. } => {
+                        common.control_head[0] ^= 1
+                    }
+                },
+            }
+            if change == 3 {
+                use ed25519_dalek::Signer;
+                request.envelope.signature = a
+                    .account
+                    .device
+                    .sign(&request.envelope.signing_bytes())
+                    .to_bytes();
+            }
+            let reply = a.send(path, request.encode())?;
+            assert_status(
+                reply.0,
+                if change == 3 { 409 } else { 422 },
+                "tampered mutation",
+            )?;
+            assert_equal(
+                reply.1["error"].clone(),
+                serde_json::json!(if change == 3 {
+                    "control_head_stale"
+                } else {
+                    "verify_failed"
+                }),
+                "tampered mutation code",
+            )?;
+        }
+        // A rejected forged request must not consume the id of the valid original.
+        agent_reply(
+            a.send(path, original.encode())?,
+            200,
+            if path.starts_with("claim") {
+                "epoch"
+            } else {
+                "position"
+            },
+            serde_json::json!(1),
+        )?;
+    }
+    assert_equal(
+        a.get("identity-log?after=0&limit=128")?["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "tampering creates no log rows",
+    )?;
+    assert_equal(
+        a.get(&a.row_path())?["epoch"].clone(),
+        serde_json::json!(1),
+        "tampering creates no claim epoch",
     )
 }
