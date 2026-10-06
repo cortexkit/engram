@@ -20,6 +20,33 @@ pub mod reclamation_tasks;
 #[path = "usage_rows.rs"]
 pub mod usage_rows;
 
+#[derive(Deserialize)]
+struct AgentWireSql {
+    position: i64,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct AgentClaimSql {
+    #[serde(with = "serde_bytes")]
+    row_key: Vec<u8>,
+    epoch: i64,
+    #[serde(with = "serde_bytes")]
+    holder: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct AgentReceiptSql {
+    #[serde(with = "serde_bytes")]
+    digest: Vec<u8>,
+    outcome: i64,
+}
+#[derive(Deserialize)]
+struct IdentityHeadSql {
+    head: i64,
+}
+
 pub const SQL_BIND_PARAM_CAP: usize = 90;
 pub const HARD_PARAMETER_CAP: usize = 100;
 
@@ -2310,6 +2337,7 @@ pub struct SqlRows<B: SqlBackend> {
     request_now: u64,
     counting: CountingSql<B>,
     schema_ready: Arc<std::sync::atomic::AtomicBool>,
+    agent_sync_schema_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<B: SqlBackend> SqlRows<B> {
@@ -2318,7 +2346,24 @@ impl<B: SqlBackend> SqlRows<B> {
             counting,
             request_now: 0,
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            agent_sync_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Create this family's tables only when it is used, so unrelated account
+    /// routes do not pay its schema-write cost.
+    pub fn prepare_agent_sync_schema(&self) -> R<()> {
+        if self.agent_sync_schema_ready.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS v2_identity_entries (position INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_identity_head (id INTEGER PRIMARY KEY, head INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_agent_claims (row_key BLOB PRIMARY KEY, epoch INTEGER NOT NULL, holder BLOB NOT NULL, wire BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_agent_receipts (claim INTEGER NOT NULL, id BLOB NOT NULL, digest BLOB NOT NULL, outcome INTEGER NOT NULL, PRIMARY KEY(claim,id))",
+        ] { self.counting.exec_direct(sql,&[]).map_err(RowsError::Storage)?; }
+        self.agent_sync_schema_ready.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn with_schema_state(mut self, ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -2339,6 +2384,7 @@ impl<B: SqlBackend> SqlRows<B> {
         Self {
             request_now: self.request_now,
             schema_ready: Arc::clone(&self.schema_ready),
+            agent_sync_schema_ready: Arc::clone(&self.agent_sync_schema_ready),
             counting: CountingSql::new(
                 Arc::clone(&self.counting.backend),
                 self.counting.counters.clone(),
@@ -2919,6 +2965,10 @@ impl<B: SqlBackend> SqlRows<B> {
             return Ok(());
         }
         let (sql, params) = match effect {
+            Effect::InsertIdentityEntry(r) => ("INSERT INTO v2_identity_entries (position,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(r.position)?),SqlParam::Blob(r.wire.clone())]),
+            Effect::SetIdentityHead(h) => ("INSERT OR REPLACE INTO v2_identity_head (id,head) VALUES (1,?)",vec![SqlParam::Integer(sql_i64(*h)?)]),
+            Effect::UpsertAgentClaim(r) => ("INSERT OR REPLACE INTO v2_agent_claims (row_key,epoch,holder,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.row_key.to_vec()),SqlParam::Integer(sql_i64(r.epoch)?),SqlParam::Blob(r.holder.to_vec()),SqlParam::Blob(r.wire.clone())]),
+            Effect::InsertAgentReceipt(r) => ("INSERT INTO v2_agent_receipts (claim,id,digest,outcome) VALUES (?,?,?,?)",vec![SqlParam::Integer(i64::from(r.claim)),SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.digest.to_vec()),SqlParam::Integer(sql_i64(r.outcome)?)]),
             Effect::InsertPending(row) => (
                 "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
                 vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.object_type)?), SqlParam::Integer(sql_i64(row.wire_len)?), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(i64::from(row.in_closure))],
@@ -3058,6 +3108,68 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn identity_head(&self) -> R<u64> {
+        self.prepare_agent_sync_schema()?;
+        let rows = self
+            .counting
+            .query_typed::<IdentityHeadSql>("SELECT head FROM v2_identity_head WHERE id=1", &[])
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().map_or(0, |r| r.head as u64))
+    }
+    fn identity_entries(&self, after: u64, limit: usize) -> R<Vec<IdentityEntryRow>> {
+        self.prepare_agent_sync_schema()?;
+        let rows = self.counting.query_typed::<AgentWireSql>("SELECT position,wire FROM v2_identity_entries WHERE position>? ORDER BY position LIMIT ?", &[SqlParam::Integer(sql_i64(after)?),SqlParam::Integer(limit.min(128) as i64)]).map_err(RowsError::Storage)?;
+        Ok(rows
+            .iter()
+            .map(|r| IdentityEntryRow {
+                position: r.position as u64,
+                wire: r.wire.clone(),
+            })
+            .collect())
+    }
+    fn agent_claim(&self, key: &[u8; 32]) -> R<Option<AgentClaimRow>> {
+        self.prepare_agent_sync_schema()?;
+        let rows = self
+            .counting
+            .query_typed::<AgentClaimSql>(
+                "SELECT row_key,epoch,holder,wire FROM v2_agent_claims WHERE row_key=?",
+                &[SqlParam::Blob(key.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| {
+                Ok(AgentClaimRow {
+                    row_key: fixed(r.row_key.clone(), "row_key")?,
+                    epoch: r.epoch as u64,
+                    holder: fixed(r.holder.clone(), "holder")?,
+                    wire: r.wire.clone(),
+                })
+            })
+            .transpose()
+    }
+    fn agent_receipt(&self, claim: bool, id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
+        self.prepare_agent_sync_schema()?;
+        let rows = self
+            .counting
+            .query_typed::<AgentReceiptSql>(
+                "SELECT digest,outcome FROM v2_agent_receipts WHERE claim=? AND id=?",
+                &[
+                    SqlParam::Integer(i64::from(claim)),
+                    SqlParam::Blob(id.to_vec()),
+                ],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| {
+                Ok(AgentReceiptRow {
+                    claim,
+                    id: *id,
+                    digest: fixed(r.digest.clone(), "digest")?,
+                    outcome: r.outcome as u64,
+                })
+            })
+            .transpose()
+    }
     fn set_request_time(&mut self, now: u64) {
         self.request_now = now;
     }
@@ -4286,6 +4398,17 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        if effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::InsertIdentityEntry(_)
+                    | Effect::SetIdentityHead(_)
+                    | Effect::UpsertAgentClaim(_)
+                    | Effect::InsertAgentReceipt(_)
+            )
+        }) {
+            self.prepare_agent_sync_schema()?;
+        }
         let started = wall_clock_ms();
         self.prepare_publish_schema()?;
         let result = match self.apply_effects_atomically(effects) {

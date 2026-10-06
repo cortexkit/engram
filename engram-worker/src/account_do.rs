@@ -298,6 +298,10 @@ impl DurableObject for EngramAccountDo {
         let route = req.path();
         match self.fetch_inner(req).await {
             Ok(response) => Ok(response),
+            Err(error) if crate::is_agent_sync_path(&route) => {
+                console_error!("agent sync account request unavailable: {error}");
+                crate::agent_sync_unavailable()
+            }
             Err(error) => crate::internal_error(&format!("account {route}"), &error),
         }
     }
@@ -324,6 +328,9 @@ impl EngramAccountDo {
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = crate::request_now(&req, &self.env)?;
         if self.followup_sweeping.get() {
+            if crate::is_agent_sync_path(&req.path()) {
+                return crate::agent_sync_unavailable();
+            }
             return Response::error("purge follow-up in progress", 503);
         }
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
@@ -345,6 +352,9 @@ impl EngramAccountDo {
             == Some(true)
             || wiping;
         if frozen && !purge_request && !req.path().ends_with("/test-usage") {
+            if crate::is_agent_sync_path(&req.path()) {
+                return crate::agent_sync_unavailable();
+            }
             return if req.path().ends_with("/meter") || req.path().ends_with("/session-meter") {
                 Response::ok("purging")
             } else {

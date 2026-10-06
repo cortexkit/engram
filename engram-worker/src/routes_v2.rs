@@ -10,6 +10,11 @@ use super::*;
 use rows_sql::AccountRows;
 use worker::{Method, Request, Response, Result};
 
+#[path = "agent_sync_routes.rs"]
+mod agent_sync_routes;
+#[cfg(test)]
+#[path = "agent_sync_tests.rs"]
+mod agent_sync_tests;
 #[path = "auth_routes.rs"]
 mod auth_routes;
 #[path = "lifecycle_routes.rs"]
@@ -265,6 +270,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     let path = req.path();
     if let Err(error) = rows.prepare_publish_schema() {
+        if matches!(
+            path.trim_matches('/').split('/').nth(2),
+            Some("identity-log" | "claim")
+        ) {
+            return Some(
+                Response::from_json(&serde_json::json!({"error":"unavailable"}))
+                    .map(|r| r.with_status(503)),
+            );
+        }
         return Some(crate::internal_error(&path, &error));
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
@@ -299,6 +313,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             "session-settle",
             session_routes::settle(req, rows, account_do).await,
         ));
+    }
+    if let Some(response) = agent_sync_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
     }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
         return Some(named("auth", response));
