@@ -49,6 +49,246 @@ pub struct ObjRef {
     pub wire_b3: [u8; 32],
 }
 
+/// Maximum children in either a leaf or super session index.
+pub const SESSION_INDEX_FANOUT: usize = 448;
+pub const SESSION_SUPER_SLOTS: usize = 128;
+pub const OBJ_REF_ENCODED_LEN: usize = 101;
+pub const TAGGED_OBJ_REF_ENCODED_LEN: usize = 102;
+const SESSION_INDEX_MAGIC: [u8; 4] = *b"ESI1";
+const SESSION_COMMIT_MAGIC: [u8; 4] = *b"ESC1";
+const CTX_SESSION_COMMIT: &str = "engram/v1/session-commit";
+
+/// Depth is explicit: super indexes cannot contain other super indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SessionIndexLevel {
+    Leaf = 0,
+    Super = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SessionIndexChildKind {
+    Slab = 0,
+    HeaderArchive = 1,
+    LeafIndex = 2,
+}
+
+impl SessionIndexLevel {
+    fn allows(self, kind: SessionIndexChildKind) -> bool {
+        matches!(
+            (self, kind),
+            (
+                Self::Leaf,
+                SessionIndexChildKind::Slab | SessionIndexChildKind::HeaderArchive
+            ) | (Self::Super, SessionIndexChildKind::LeafIndex)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIndexEntry {
+    pub kind: SessionIndexChildKind,
+    pub obj: ObjRef,
+}
+
+/// Entries retain record order; slabs and archives share the leaf fan-out cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIndex {
+    pub level: SessionIndexLevel,
+    pub entries: Vec<SessionIndexEntry>,
+}
+
+impl SessionIndex {
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.entries.len() > SESSION_INDEX_FANOUT {
+            return Err("session_index_fanout_exceeded");
+        }
+        let mut e = Enc::default();
+        e.bytes_fixed(&SESSION_INDEX_MAGIC);
+        e.u8(self.level as u8);
+        e.u32(self.entries.len() as u32);
+        for entry in &self.entries {
+            if !self.level.allows(entry.kind) {
+                return Err("session_index_child_kind_invalid");
+            }
+            e.u8(entry.kind as u8);
+            enc_objref(&mut e, &entry.obj);
+        }
+        Ok(e.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        let malformed = "session_index_malformed";
+        let mut c = decode::Cursor::new(bytes);
+        if c.fixed::<4>() != Some(SESSION_INDEX_MAGIC) {
+            return Err(malformed);
+        }
+        let level = match c.u8() {
+            Some(0) => SessionIndexLevel::Leaf,
+            Some(1) => SessionIndexLevel::Super,
+            _ => return Err("session_index_level_unknown"),
+        };
+        let count = c.u32().ok_or(malformed)? as usize;
+        if count > SESSION_INDEX_FANOUT {
+            return Err("session_index_fanout_exceeded");
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = match c.u8() {
+                Some(0) => SessionIndexChildKind::Slab,
+                Some(1) => SessionIndexChildKind::HeaderArchive,
+                Some(2) => SessionIndexChildKind::LeafIndex,
+                _ => return Err("session_index_child_kind_unknown"),
+            };
+            if !level.allows(kind) {
+                return Err("session_index_child_kind_invalid");
+            }
+            entries.push(SessionIndexEntry {
+                kind,
+                obj: decode::objref(&mut c).ok_or(malformed)?,
+            });
+        }
+        if !c.done() {
+            return Err(malformed);
+        }
+        Ok(Self { level, entries })
+    }
+}
+
+/// Flat session state, independent of the snapshot manifest format. Closed
+/// super indexes are carried in record order, never through a parent chain.
+/// Stream ends are reconstructed from records, not stored in this bounded body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommit {
+    pub closed_super_indexes: Vec<ObjRef>,
+    pub open_super_index: Option<ObjRef>,
+    pub open_leaf: Option<ObjRef>,
+    pub open_slab: Option<ObjRef>,
+    /// Last WAL sequence incorporated into the indexed record history (F).
+    pub folded_seq: u64,
+    /// First WAL sequence of the open slab; local pruning must keep records
+    /// from this sequence onward so that the slab can be rewritten.
+    pub retention_floor: u64,
+}
+
+fn enc_optional_objref(e: &mut Enc, obj: &Option<ObjRef>) {
+    e.u8(u8::from(obj.is_some()));
+    if let Some(obj) = obj {
+        enc_objref(e, obj);
+    }
+}
+
+fn dec_optional_objref(c: &mut decode::Cursor<'_>) -> Option<Option<ObjRef>> {
+    match c.u8()? {
+        0 => Some(None),
+        1 => Some(Some(decode::objref(c)?)),
+        _ => None,
+    }
+}
+
+impl SessionCommit {
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.closed_super_indexes.len() > SESSION_SUPER_SLOTS {
+            return Err("session_index_slots_exhausted");
+        }
+        let mut e = Enc::default();
+        e.bytes_fixed(&SESSION_COMMIT_MAGIC);
+        e.u64(self.folded_seq);
+        e.u64(self.retention_floor);
+        e.u32(self.closed_super_indexes.len() as u32);
+        for obj in &self.closed_super_indexes {
+            enc_objref(&mut e, obj);
+        }
+        enc_optional_objref(&mut e, &self.open_super_index);
+        enc_optional_objref(&mut e, &self.open_leaf);
+        enc_optional_objref(&mut e, &self.open_slab);
+        Ok(e.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        let malformed = "session_commit_malformed";
+        let mut c = decode::Cursor::new(bytes);
+        if c.fixed::<4>() != Some(SESSION_COMMIT_MAGIC) {
+            return Err(malformed);
+        }
+        let folded_seq = c.u64().ok_or(malformed)?;
+        let retention_floor = c.u64().ok_or(malformed)?;
+        let count = c.u32().ok_or(malformed)? as usize;
+        if count > SESSION_SUPER_SLOTS {
+            return Err("session_index_slots_exhausted");
+        }
+        let mut closed_super_indexes = Vec::with_capacity(count);
+        for _ in 0..count {
+            closed_super_indexes.push(decode::objref(&mut c).ok_or(malformed)?);
+        }
+        let open_super_index = dec_optional_objref(&mut c).ok_or(malformed)?;
+        let open_leaf = dec_optional_objref(&mut c).ok_or(malformed)?;
+        let open_slab = dec_optional_objref(&mut c).ok_or(malformed)?;
+        if !c.done() {
+            return Err(malformed);
+        }
+        Ok(Self {
+            closed_super_indexes,
+            open_super_index,
+            open_leaf,
+            open_slab,
+            folded_seq,
+            retention_floor,
+        })
+    }
+}
+
+/// The signature authenticates the entire flat session body. The caller must
+/// obtain the verifying key from the authorized device roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedSessionCommit {
+    pub body: SessionCommit,
+    pub sig: [u8; 64],
+}
+
+impl SignedSessionCommit {
+    pub fn build(body: SessionCommit, key: &SigningKey) -> Result<Self, &'static str> {
+        let digest = ctx_hash(CTX_SESSION_COMMIT, &body.encode()?);
+        Ok(Self {
+            body,
+            sig: key.sign(&digest).to_bytes(),
+        })
+    }
+
+    pub fn commit_hash(&self) -> Result<[u8; 32], &'static str> {
+        Ok(ctx_hash(CTX_SESSION_COMMIT, &self.body.encode()?))
+    }
+
+    pub fn verify(&self, key: &VerifyingKey) -> bool {
+        let Ok(digest) = self.commit_hash() else {
+            return false;
+        };
+        key.verify(&digest, &Signature::from_bytes(&self.sig))
+            .is_ok()
+    }
+
+    pub fn to_plaintext(&self) -> Result<Vec<u8>, &'static str> {
+        let mut bytes = self.body.encode()?;
+        bytes.extend_from_slice(&self.sig);
+        Ok(bytes)
+    }
+
+    /// Parse the body and signature without authenticating them. Call `verify`
+    /// with the authorized writer's key before trusting the decoded body.
+    pub fn decode_plaintext(bytes: &[u8]) -> Result<Self, &'static str> {
+        let split = bytes
+            .len()
+            .checked_sub(64)
+            .ok_or("session_commit_malformed")?;
+        let body = SessionCommit::decode(&bytes[..split])?;
+        let sig = bytes[split..]
+            .try_into()
+            .map_err(|_| "session_commit_malformed")?;
+        Ok(Self { body, sig })
+    }
+}
+
 /// §6.1a DataRef: whole object or slab slice (gate-3 finding 9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataRef {
@@ -988,6 +1228,206 @@ pub fn verify_manifest_plaintext(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_obj(n: usize) -> ObjRef {
+        let mut object_id = [0; 16];
+        object_id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        ObjRef {
+            object_id,
+            digest: [0x31; 32],
+            encoding_id: 0,
+            key_epoch: u32::MAX,
+            raw_len: u64::MAX,
+            wire_len: u64::MAX,
+            wire_b3: [0x92; 32],
+        }
+    }
+
+    fn session_index(level: SessionIndexLevel, count: usize) -> SessionIndex {
+        SessionIndex {
+            level,
+            entries: (0..count)
+                .map(|n| SessionIndexEntry {
+                    kind: match level {
+                        SessionIndexLevel::Super => SessionIndexChildKind::LeafIndex,
+                        SessionIndexLevel::Leaf if n % 2 == 0 => SessionIndexChildKind::Slab,
+                        SessionIndexLevel::Leaf => SessionIndexChildKind::HeaderArchive,
+                    },
+                    obj: session_obj(n),
+                })
+                .collect(),
+        }
+    }
+
+    fn session_body(count: usize) -> SessionCommit {
+        SessionCommit {
+            closed_super_indexes: (0..count).map(session_obj).collect(),
+            open_super_index: Some(session_obj(count)),
+            open_leaf: Some(session_obj(count + 1)),
+            open_slab: Some(session_obj(count + 2)),
+            folded_seq: u64::MAX,
+            retention_floor: u64::MAX - 1,
+        }
+    }
+
+    #[test]
+    fn session_index_full_fanout_has_fixed_size_and_roundtrips() {
+        for level in [SessionIndexLevel::Leaf, SessionIndexLevel::Super] {
+            let index = session_index(level, 448);
+            let bytes = index.encode().unwrap();
+            let header_len = bytes.len() - 448 * TAGGED_OBJ_REF_ENCODED_LEN;
+            assert_eq!(header_len, 9);
+            assert!(header_len <= 1024);
+            let mut obj_bytes = Enc::default();
+            enc_objref(&mut obj_bytes, &session_obj(0));
+            assert_eq!(obj_bytes.0.len(), OBJ_REF_ENCODED_LEN);
+            assert_eq!(TAGGED_OBJ_REF_ENCODED_LEN, OBJ_REF_ENCODED_LEN + 1);
+            assert_eq!(SessionIndex::decode(&bytes), Ok(index));
+            assert!(session_index(level, 449).encode().is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "client")]
+    fn session_index_full_fanout_seals_within_49195_bytes() {
+        use crate::envelope::{self, Encoding, ObjectContext, ObjectType};
+        for level in [SessionIndexLevel::Leaf, SessionIndexLevel::Super] {
+            let bytes = session_index(level, 448).encode().unwrap();
+            let ctx = ObjectContext {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: 3,
+                object_type: ObjectType::Slab,
+                object_id: [4; 16],
+                encoding: Encoding::Raw,
+            };
+            let wire = envelope::seal(&[5; 32], &ctx, &[6; 24], &bytes).unwrap();
+            assert!(wire.len() <= 49_195, "sealed size: {}", wire.len());
+            assert_eq!(envelope::open(&[5; 32], &ctx, &wire).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn session_index_reader_refuses_unknown_child_tag() {
+        let mut bytes = session_index(SessionIndexLevel::Leaf, 1).encode().unwrap();
+        bytes[9] = 255;
+        assert_eq!(
+            SessionIndex::decode(&bytes),
+            Err("session_index_child_kind_unknown")
+        );
+    }
+
+    #[test]
+    fn session_index_reader_enforces_both_levels() {
+        for (level, forbidden) in [
+            (SessionIndexLevel::Leaf, SessionIndexChildKind::LeafIndex),
+            (SessionIndexLevel::Super, SessionIndexChildKind::Slab),
+            (
+                SessionIndexLevel::Super,
+                SessionIndexChildKind::HeaderArchive,
+            ),
+        ] {
+            let mut index = session_index(level, 1);
+            let mut bytes = index.encode().unwrap();
+            bytes[9] = forbidden as u8;
+            assert_eq!(
+                SessionIndex::decode(&bytes),
+                Err("session_index_child_kind_invalid")
+            );
+            index.entries[0].kind = forbidden;
+            assert_eq!(index.encode(), Err("session_index_child_kind_invalid"));
+        }
+    }
+
+    #[test]
+    fn session_index_reader_rejects_malformed_and_overfull() {
+        let bytes = session_index(SessionIndexLevel::Leaf, 2).encode().unwrap();
+        for len in 0..bytes.len() {
+            assert!(SessionIndex::decode(&bytes[..len]).is_err());
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(SessionIndex::decode(&bad).is_err());
+        let mut bad = bytes.clone();
+        bad[4] = 2;
+        assert_eq!(
+            SessionIndex::decode(&bad),
+            Err("session_index_level_unknown")
+        );
+        let mut bad = bytes;
+        bad[5..9].copy_from_slice(&449u32.to_le_bytes());
+        assert_eq!(
+            SessionIndex::decode(&bad),
+            Err("session_index_fanout_exceeded")
+        );
+    }
+
+    #[test]
+    fn session_commit_131_refs_stays_under_16352_plaintext_bytes() {
+        let signed = SignedSessionCommit::build(session_body(128), &key()).unwrap();
+        let bytes = signed.to_plaintext().unwrap();
+        assert_eq!(bytes.len(), 131 * 101 + 27 + 64);
+        assert!(bytes.len() < 16_352);
+        let decoded = SignedSessionCommit::decode_plaintext(&bytes).unwrap();
+        assert_eq!(decoded, signed);
+        assert!(decoded.verify(&key().verifying_key()));
+        assert_eq!(decoded.to_plaintext().unwrap(), bytes);
+        assert_eq!(
+            session_body(129).encode(),
+            Err("session_index_slots_exhausted")
+        );
+    }
+
+    #[test]
+    fn session_commit_signature_covers_refs_and_watermarks() {
+        let signed = SignedSessionCommit::build(session_body(1), &key()).unwrap();
+        for field in 0..6 {
+            let mut bad = signed.clone();
+            match field {
+                0 => bad.body.closed_super_indexes[0].digest[0] ^= 1,
+                1 => bad.body.open_super_index.as_mut().unwrap().wire_b3[0] ^= 1,
+                2 => bad.body.open_leaf.as_mut().unwrap().key_epoch ^= 1,
+                3 => bad.body.open_slab.as_mut().unwrap().raw_len ^= 1,
+                4 => bad.body.folded_seq ^= 1,
+                _ => bad.body.retention_floor ^= 1,
+            }
+            assert!(!bad.verify(&key().verifying_key()));
+        }
+        let mut bad = signed.clone();
+        bad.sig[0] ^= 1;
+        assert!(!bad.verify(&key().verifying_key()));
+        assert!(!signed.verify(&SigningKey::from_bytes(&[9; 32]).verifying_key()));
+    }
+
+    #[test]
+    fn session_commit_reader_is_strict_and_allows_absent_open_refs() {
+        let body = SessionCommit {
+            closed_super_indexes: vec![],
+            open_super_index: None,
+            open_leaf: None,
+            open_slab: None,
+            folded_seq: 0,
+            retention_floor: 1,
+        };
+        let bytes = body.encode().unwrap();
+        assert_eq!(SessionCommit::decode(&bytes), Ok(body));
+        for len in 0..bytes.len() {
+            assert!(SessionCommit::decode(&bytes[..len]).is_err());
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(SessionCommit::decode(&bad).is_err());
+        let mut bad = bytes.clone();
+        bad[24] = 2;
+        assert!(SessionCommit::decode(&bad).is_err());
+        let mut bad = bytes;
+        bad[20..24].copy_from_slice(&129u32.to_le_bytes());
+        assert_eq!(
+            SessionCommit::decode(&bad),
+            Err("session_index_slots_exhausted")
+        );
+        assert!(SignedSessionCommit::decode_plaintext(&[0; 63]).is_err());
+    }
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[0x42; 32])
