@@ -117,7 +117,15 @@ async fn run(connection_path: &Path, method: &str, params: Value) -> OpResult<Va
         1,
         json!({
             "op": "route.open",
-            "target": RouteTarget::ManagementSurface { module_id: "engram".into() },
+            // FLEET_OP_SERVICE=<service_id> opens one of engram's internal
+            // services (for example agent-sync) instead of the management surface.
+            "target": match std::env::var("FLEET_OP_SERVICE") {
+                Ok(service_id) => RouteTarget::InternalService {
+                    module_id: "engram".into(),
+                    service_id,
+                },
+                Err(_) => RouteTarget::ManagementSurface { module_id: "engram".into() },
+            },
             "identity": BindIdentity::new(
                 std::env::temp_dir().join("engram-fleet-op"),
                 "engram-fleet-op",
