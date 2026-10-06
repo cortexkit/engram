@@ -5838,6 +5838,47 @@ fn nonexistent_accounts_leave_no_rows_or_alarm(
             return Err(format!("nonexistent alarm armed: {alarm_body}"));
         }
     }
+    // An authenticated enrollment may upload its wrapper before genesis,
+    // without creating usage state or scheduling background work.
+    let mut account = [0u8; 16];
+    getrandom::getrandom(&mut account).map_err(|e| e.to_string())?;
+    let client = harness.client_for_account(account)?;
+    let locator = [0xad; 32];
+    let mut wrapper = vec![0xae; 78];
+    wrapper[..4].copy_from_slice(b"ENGW");
+    let response = client.put_wrapper(&locator, &wrapper, V2Credential::AccountJwt)?;
+    assert_response(&response, 200, "pre-genesis authenticated wrapper PUT")?;
+    let response = client.state(account)?;
+    assert_response(&response, 404, "wrapper upload does not enroll account")?;
+    if response.header("x-engram-test-alarm") != Some("none") {
+        return Err("pre-genesis wrapper upload armed an alarm".into());
+    }
+    let alarm = client.post_v2(
+        account,
+        "test-usage",
+        &serde_json::json!({"op":"account_alarm"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_response(&alarm, 200, "pre-genesis wrapper alarm invocation")?;
+    let alarm_body: serde_json::Value =
+        serde_json::from_str(&alarm.text()).map_err(|e| e.to_string())?;
+    if alarm_body["armed"] != false {
+        return Err(format!("pre-genesis wrapper alarm armed: {alarm_body}"));
+    }
+    let rows = harness
+        .v2_row_residue(account)?
+        .ok_or("pre-genesis wrapper ownership database missing")?;
+    if !rows
+        .iter()
+        .any(|(table, count)| table == "v2_wrappers" && *count == 1)
+        || rows
+            .iter()
+            .any(|(table, count)| table != "v2_wrappers" && *count != 0)
+    {
+        return Err(format!(
+            "pre-genesis wrapper left unexpected rows: {rows:?}"
+        ));
+    }
     for account in accounts {
         if let Some(rows) = harness.v2_row_residue(account)? {
             if rows.iter().any(|(_, count)| *count != 0) {

@@ -443,7 +443,13 @@ impl EngramAccountDo {
                 let response = self.test_usage_route(&mut req, &rows).await?;
                 return self.attach_test_counters(response, &counters);
             }
-            if req.method() != Method::Post || !req.path().ends_with("/lifecycle") {
+            // Enrollment uploads the wrapper before genesis. Only the edge's
+            // verified account-JWT handler can call the internal wrapper bind;
+            // it may persist ownership metadata, but must not meter or arm an
+            // alarm until genesis establishes the account below.
+            let bootstrap_request = req.method() == Method::Post
+                && (req.path().ends_with("/lifecycle") || req.path().ends_with("/wrapper-bind"));
+            if !bootstrap_request {
                 let mut response = Response::error("account not found", 404)?;
                 if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
                     response.headers_mut().set(
