@@ -68,6 +68,10 @@ pub struct SessionOutboxRefusalRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
+    SetIndexMembership {
+        index_id: [u8; 16],
+        finalized: bool,
+    },
     SetLease(Option<SessionLeaseRow>),
     SetTokenHead(SessionTokenHeadRow),
     AppendHeader {
@@ -117,6 +121,10 @@ impl std::error::Error for SessionRowsError {}
 
 #[allow(dead_code)]
 pub trait SessionRows {
+    fn index_membership(
+        &self,
+        index_id: &[u8; 16],
+    ) -> std::result::Result<Option<bool>, SessionRowsError>;
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError>;
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError>;
     fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError>;
@@ -148,6 +156,7 @@ pub trait SessionRows {
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct MemSessionRows {
+    pub index_membership: std::collections::BTreeMap<[u8; 16], bool>,
     pub lease: Option<SessionLeaseRow>,
     pub token_head: Option<SessionTokenHeadRow>,
     pub headers: std::collections::BTreeMap<u64, Vec<u8>>,
@@ -162,6 +171,12 @@ pub struct MemSessionRows {
 }
 
 impl SessionRows for MemSessionRows {
+    fn index_membership(
+        &self,
+        index_id: &[u8; 16],
+    ) -> std::result::Result<Option<bool>, SessionRowsError> {
+        Ok(self.index_membership.get(index_id).copied())
+    }
     fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError> {
         Ok(self.headers.values().cloned().collect())
     }
@@ -222,6 +237,12 @@ impl SessionRows for MemSessionRows {
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
         for effect in effects {
             match effect {
+                SessionEffect::SetIndexMembership {
+                    index_id,
+                    finalized,
+                } => {
+                    self.index_membership.insert(*index_id, *finalized);
+                }
                 SessionEffect::SetLease(lease) => self.lease = lease.clone(),
                 SessionEffect::SetTokenHead(head) => self.token_head = Some(head.clone()),
                 SessionEffect::AppendHeader { seq, bytes } => {
@@ -269,6 +290,10 @@ impl SessionRows for MemSessionRows {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SessionRequest {
+    IndexMembership {
+        index_id: [u8; 16],
+        finalized: bool,
+    },
     LeaseAcquire {
         acquire_id: [u8; 16],
         holder: [u8; 16],
@@ -319,6 +344,18 @@ fn token_header_effects(
     use engram_core::cloud::session_gateway::TokenCasRequest;
     let request = TokenCasRequest::decode_with_optional_ack(payload)
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
+    let index_ids = TokenCasRequest::index_ids_with_optional_ack(payload)
+        .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
+    for id in &request.protected_union {
+        if rows.index_membership(id)? == Some(false) {
+            return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+        }
+    }
+    for id in index_ids {
+        if rows.index_membership(&id)? != Some(true) {
+            return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+        }
+    }
     let header = &request.ancestry_header;
     if header.body.token_seq != seq
         || header.body.term != term
@@ -381,6 +418,19 @@ pub fn process_session_request(
     now: u64,
 ) -> std::result::Result<Vec<SessionEffect>, SessionRowsError> {
     match request {
+        SessionRequest::IndexMembership {
+            index_id,
+            finalized,
+        } => {
+            // Ignore later membership updates once finalized so a delayed `finalized: false` push cannot revoke completion.
+            if rows.index_membership(&index_id)? == Some(true) {
+                return Ok(vec![]);
+            }
+            Ok(vec![SessionEffect::SetIndexMembership {
+                index_id,
+                finalized,
+            }])
+        }
         SessionRequest::LeaseAcquire {
             acquire_id,
             holder,
@@ -494,6 +544,11 @@ pub fn process_session_request(
         SessionRequest::SessionRootsAttest { device, mut roots } => {
             roots.sort_unstable();
             roots.dedup();
+            for id in &roots {
+                if rows.index_membership(id)? == Some(false) {
+                    return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+                }
+            }
             // A device attests its token's protected union, which the session
             // writer already caps at MAX_PROTECTED_UNION ids. Anything larger
             // is not a valid attestation, and refusing it bounds the size of
@@ -534,6 +589,8 @@ pub struct SettleDelivery {
     pub seq: u64,
     pub holder: [u8; 16],
     pub object_ids: Vec<[u8; 16]>,
+    #[serde(default)]
+    pub index_ids: Vec<[u8; 16]>,
 }
 
 /// What one delivery attempt came back with.
@@ -604,11 +661,15 @@ pub fn outbox_plan(
             if header.session_ref != identity.session_ref {
                 return refuse("outbox_session_mismatch");
             }
+            let Ok(index_ids) = TokenCasRequest::index_ids_with_optional_ack(&row.payload) else {
+                return refuse("outbox_payload_malformed");
+            };
             PreparedEntry::Deliver(SettleDelivery {
                 session_ref: identity.session_ref,
                 seq: row.seq,
                 holder: header.holder,
                 object_ids: request.protected_union,
+                index_ids,
             })
         })
         .collect();
@@ -895,6 +956,14 @@ impl<B: SqlBackend> SqlSessionRows<B> {
 }
 
 impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
+    fn index_membership(
+        &self,
+        index_id: &[u8; 16],
+    ) -> std::result::Result<Option<bool>, SessionRowsError> {
+        self.read_value("index_membership", index_id)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(storage_error))
+            .transpose()
+    }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError> {
         self.read_json(KIND_LEASE)
     }
@@ -1017,6 +1086,14 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
         for effect in effects {
             match effect {
+                SessionEffect::SetIndexMembership {
+                    index_id,
+                    finalized,
+                } => self.write_value(
+                    "index_membership",
+                    index_id,
+                    serde_json::to_vec(finalized).map_err(storage_error)?,
+                )?,
                 SessionEffect::SetLease(Some(row)) => self.write_json(KIND_LEASE, row)?,
                 SessionEffect::SetLease(None) => self.delete_value(KIND_LEASE, &SINGLETON_KEY)?,
                 SessionEffect::SetTokenHead(row) => self.write_json(KIND_TOKEN_HEAD, row)?,
@@ -1543,6 +1620,149 @@ mod sql_fact_row_tests {
             },
             _ => SessionRequest::OutboxRead,
         }
+    }
+
+    #[test]
+    fn membership_facts_persist_and_delayed_declaration_cannot_unfinalize() {
+        let (_, mut rows) = sql_rows();
+        let index_id = [93; 16];
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id,
+                finalized: false,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(rows.index_membership(&index_id).unwrap(), Some(false));
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id,
+                finalized: true,
+            },
+            2,
+        )
+        .unwrap();
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id,
+                finalized: false,
+            },
+            3,
+        )
+        .unwrap();
+        assert_eq!(rows.index_membership(&index_id).unwrap(), Some(true));
+        assert_eq!(rows.index_membership(&[94; 16]).unwrap(), None);
+    }
+
+    #[test]
+    fn interrupted_membership_refuses_omitted_index_cas_then_retry_finalizes() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
+        let (_, mut rows) = sql_rows();
+        let holder = [5; 16];
+        let index_id = [93; 16];
+        step(
+            &mut rows,
+            SessionRequest::LeaseAcquire {
+                acquire_id: [1; 16],
+                holder,
+                expires_at: 100,
+                force: false,
+            },
+            1,
+        )
+        .unwrap();
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id,
+                finalized: false,
+            },
+            1,
+        )
+        .unwrap();
+        let mut cas = super::test_cas_request(holder, 1, 1, None);
+        if let SessionRequest::TokenHeadCas { outbox_payload, .. } = &mut cas {
+            let mut payload = TokenCasRequest::decode_with_optional_ack(outbox_payload).unwrap();
+            payload.protected_union.push(index_id);
+            *outbox_payload = payload.encode().unwrap();
+        }
+        assert_eq!(
+            step(&mut rows, cas.clone(), 2),
+            Err(SessionRowsError::Conflict("index_membership_unrecorded"))
+        );
+        assert!(rows.token_head().unwrap().is_none());
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id,
+                finalized: false,
+            },
+            2,
+        )
+        .unwrap();
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id,
+                finalized: true,
+            },
+            2,
+        )
+        .unwrap();
+        step(&mut rows, cas, 3).unwrap();
+        assert_eq!(rows.token_head().unwrap().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn cas_explicit_index_list_requires_finalization_even_outside_union() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
+        let (_, mut rows) = sql_rows();
+        let holder = [5; 16];
+        step(
+            &mut rows,
+            SessionRequest::LeaseAcquire {
+                acquire_id: [1; 16],
+                holder,
+                expires_at: 100,
+                force: false,
+            },
+            1,
+        )
+        .unwrap();
+        let mut cas = super::test_cas_request(holder, 1, 1, None);
+        if let SessionRequest::TokenHeadCas { outbox_payload, .. } = &mut cas {
+            let payload = TokenCasRequest::decode_with_optional_ack(outbox_payload).unwrap();
+            *outbox_payload = payload.encode_with_index_ids(&[[93; 16]]).unwrap();
+        }
+        assert_eq!(
+            step(&mut rows, cas.clone(), 2),
+            Err(SessionRowsError::Conflict("index_membership_unrecorded"))
+        );
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id: [93; 16],
+                finalized: true,
+            },
+            2,
+        )
+        .unwrap();
+        step(&mut rows, cas, 3).unwrap();
+        let plan = super::outbox_plan(
+            &rows,
+            &super::SessionIdentity {
+                account: "11".repeat(16),
+                session_ref: [2; 16],
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(&plan.entries[0], super::PreparedEntry::Deliver(delivery) if delivery.index_ids == vec![[93; 16]])
+        );
     }
 
     #[test]

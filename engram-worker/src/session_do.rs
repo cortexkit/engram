@@ -104,6 +104,7 @@ impl EngramSessionDo {
             Ok(request) => request,
             Err(_) => return Response::error("malformed_session_request", 400),
         };
+        let membership_update = matches!(&request, SessionRequest::IndexMembership { .. });
         let (roots_device, include_pending_outbox) = match &request {
             SessionRequest::LeaseRead { device } => (*device, false),
             SessionRequest::OutboxRead => (None, true),
@@ -116,6 +117,9 @@ impl EngramSessionDo {
             .await;
         let result = match result {
             Ok(outbox_written) => {
+                if membership_update {
+                    return Response::from_json(&serde_json::json!({"applied": true}));
+                }
                 if outbox_written {
                     self.arm_delivery().await?;
                 }
@@ -126,6 +130,9 @@ impl EngramSessionDo {
         };
         match result {
             Ok(status) => Response::from_json(&status),
+            Err(SessionRowsError::Conflict(code)) => {
+                Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(409))
+            }
             Err(error) => Response::error(error.to_string(), 409),
         }
     }
