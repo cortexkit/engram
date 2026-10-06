@@ -1325,24 +1325,69 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
     }))
 }
 
-fn sync_rename_parents(from: &Path, to: &Path) -> std::io::Result<()> {
-    for parent in [from.parent(), to.parent()].into_iter().flatten() {
-        // A destination parent may itself have just been created. Persist its
-        // ancestors too, or the parked tree can disappear with that new parent.
-        for directory in parent.ancestors() {
-            let directory = if directory.as_os_str().is_empty() {
-                Path::new(".")
+#[derive(Default)]
+struct ChangedDirectories(BTreeSet<PathBuf>);
+
+impl ChangedDirectories {
+    fn parent(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            self.0.insert(if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
             } else {
-                directory
-            };
-            fs::File::open(directory)?.sync_all()?;
+                parent.to_path_buf()
+            });
         }
     }
-    Ok(())
+
+    fn renamed(&mut self, from: &Path, to: &Path) {
+        self.parent(from);
+        self.parent(to);
+    }
+
+    fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
+        // Capture newly created entries before mkdir makes them indistinguishable
+        // from existing ancestors, whose entries do not need a flush.
+        for directory in path.ancestors() {
+            if directory.exists() || directory.as_os_str().is_empty() {
+                break;
+            }
+            self.parent(directory);
+        }
+        crate::private_fs::create_dir_all(path)
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        let mut directories: Vec<_> = self.0.iter().collect();
+        directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for directory in directories {
+            sync_directory(directory)?;
+        }
+        Ok(())
+    }
 }
 
-fn sync_prepared_directories(root: &Path) -> std::io::Result<()> {
-    let mut directories = Vec::new();
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    DIRECTORY_SYNCS.with(|calls| {
+        if let Some(calls) = calls.borrow_mut().as_mut() {
+            calls.push(directory.to_path_buf());
+        }
+    });
+    fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SYNCS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn sync_rename_parents(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut changed = ChangedDirectories::default();
+    changed.renamed(from, to);
+    changed.flush()
+}
+
+fn sync_prepared_directories(root: &Path, changed: &mut ChangedDirectories) -> std::io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         for entry in fs::read_dir(&directory)? {
@@ -1351,14 +1396,11 @@ fn sync_prepared_directories(root: &Path) -> std::io::Result<()> {
                 stack.push(path);
             }
         }
-        directories.push(directory);
+        changed.0.insert(directory);
     }
-    // File contents are already synced. Persist their directory entries from
-    // children to parents before Prepared can certify the complete temp tree.
-    for directory in directories.into_iter().rev() {
-        fs::File::open(directory)?.sync_all()?;
-    }
-    sync_rename_parents(root, root)
+    // File contents are already synced. Persist changed entries child-first
+    // before Prepared certifies the complete temp tree.
+    changed.flush()
 }
 
 fn ensure_same_filesystem(prepared: &Path, live: &Path) -> Result<(), RestoreError> {
@@ -1560,7 +1602,8 @@ impl RestoreRun<'_> {
         for entry in entries {
             let tmp = self.temp_root(&entry.entry_id)?;
             refuse_symlinks_beneath(self.scratch_dir(&entry.entry_id), &tmp)?;
-            crate::private_fs::create_dir_all(&tmp)?;
+            let mut changed = ChangedDirectories::default();
+            changed.create_dir_all(&tmp)?;
             if self.scratch_dirs.contains_key(&entry.entry_id) {
                 set_private_dir(self.scratch_dir(&entry.entry_id))?;
             }
@@ -1664,7 +1707,7 @@ impl RestoreRun<'_> {
                     verify_page_db(&dest)?;
                 }
             }
-            sync_prepared_directories(&tmp)?;
+            sync_prepared_directories(&tmp, &mut changed)?;
             journal.record(&entry.entry_id, RestoreState::Prepared);
         }
         Ok(report)
@@ -1740,21 +1783,28 @@ impl RestoreRun<'_> {
         // If a swap fails, reconcile now while the owner is still stopped;
         // boot recovery is only the fallback for a process crash.
         let mut installed = false;
+        let mut changed = ChangedDirectories::default();
         let swap = (|| -> Result<bool, RestoreError> {
             // INSTALL: park the prior state, swap the temp tree in.
             if let Some(parent) = undo.parent() {
-                crate::private_fs::create_dir_all(parent)?;
+                changed.create_dir_all(parent)?;
             }
             let original_was_absent = match fs::metadata(&live) {
                 Ok(metadata) if metadata.is_dir() => {
                     fs::rename(&live, &undo)?;
-                    sync_rename_parents(&live, &undo)?;
+                    changed.renamed(&live, &undo);
+                    // Persist the parked original before replacing live: a power
+                    // loss must not leave a durable new live tree without undo.
+                    // Each batch flushes changed parents, never unchanged ancestors.
+                    changed.flush()?;
+                    changed.0.clear();
                     let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
                     if !consequences.is_empty() {
                         match fs::metadata(&live) {
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 fs::rename(&undo, &live)?;
-                                sync_rename_parents(&undo, &live)?;
+                                changed.renamed(&undo, &live);
+                                changed.flush()?;
                                 journal.record(entry_id, RestoreState::RolledBack);
                                 return Err(RestoreError::PlanChanged {
                                     entry_id: entry_id.to_string(),
@@ -1817,11 +1867,13 @@ impl RestoreRun<'_> {
                 }
             };
             if let Some(parent) = live.parent() {
-                crate::private_fs::create_dir_all(parent)?;
+                changed.create_dir_all(parent)?;
             }
             fs::rename(&tmp, &live)?;
             installed = true;
-            sync_rename_parents(&tmp, &live)?;
+            changed.renamed(&tmp, &live);
+            // Installed certifies both the parked original and installed tree.
+            changed.flush()?;
             journal.record(entry_id, RestoreState::Installed);
             Ok(original_was_absent)
         })();
@@ -1883,17 +1935,20 @@ impl RestoreRun<'_> {
         let marker = self.absence_marker(entry_id)?;
         let marker_root = marker.parent().expect("absence marker has a parent");
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
-        crate::private_fs::create_dir_all(marker_root)?;
+        let mut marker_directories = ChangedDirectories::default();
+        marker_directories.create_dir_all(marker_root)?;
         crate::private_fs::write(&marker, b"1")?;
         fs::File::open(&marker)?.sync_all()?;
-        fs::File::open(marker_root)?.sync_all()?;
-        fs::File::open(self.scratch_dir(entry_id))?.sync_all()?;
+        marker_directories.0.insert(marker_root.to_path_buf());
+        // Recovery treats visible undo as proof that the separate marker exists.
+        // Persist marker creation before publishing undo, not merely at Installed.
+        marker_directories.flush()?;
         // The marker records that the original live path did not exist. It is
         // outside the parked user tree so no user filename can authorize deleting
         // that tree. In this case undo is an empty directory, not a prior tree.
         // Its staging directory is a sibling of undo on the same filesystem;
         // publish undo only after the separate absence marker is durable.
-        fs::File::open(&incomplete)?.sync_all()?;
+        sync_directory(&incomplete)?;
         fs::rename(&incomplete, &undo)?;
         sync_rename_parents(&incomplete, &undo)?;
         Ok(())
@@ -1914,6 +1969,7 @@ impl RestoreRun<'_> {
         original_was_absent: Option<bool>,
     ) -> Result<Option<RetainedUnconsentedData>, RestoreError> {
         let undo = self.undo_root(entry_id)?;
+        let mut changed = ChangedDirectories::default();
         if !undo.exists() {
             return Ok(None);
         }
@@ -1922,7 +1978,7 @@ impl RestoreRun<'_> {
                 return Err(RestoreError::ValidationFailed("absence metadata contradicts a nonempty parked tree; preserved for operator inspection".into()));
             }
             fs::remove_dir_all(&undo)?;
-            fs::File::open(undo.parent().expect("undo has a parent"))?.sync_all()?;
+            sync_directory(undo.parent().expect("undo has a parent"))?;
             self.clear_absence_marker(entry_id)?;
             return Ok(None);
         }
@@ -1933,13 +1989,14 @@ impl RestoreRun<'_> {
             // parked in the work directory, where it is never deleted.
             refuse_symlinks_beneath(dir, &kept)?;
             if let Some(parent) = kept.parent() {
-                crate::private_fs::create_dir_all(parent)?;
+                changed.create_dir_all(parent)?;
             }
             if kept.exists() {
                 fs::remove_dir_all(&kept)?;
             }
             fs::rename(&undo, &kept)?;
-            sync_rename_parents(&undo, &kept)?;
+            changed.renamed(&undo, &kept);
+            changed.flush()?;
             return Ok(None);
         }
 
@@ -1947,6 +2004,8 @@ impl RestoreRun<'_> {
             self.unconsented_undo_paths(entry_id, consented_plan, original_was_absent)?;
         if unconsented_paths.is_empty() {
             fs::remove_dir_all(&undo)?;
+            changed.parent(&undo);
+            changed.flush()?;
             return Ok(None);
         }
 
@@ -1959,10 +2018,11 @@ impl RestoreRun<'_> {
                 undo.clone()
             } else {
                 if let Some(parent) = kept.parent() {
-                    crate::private_fs::create_dir_all(parent)?;
+                    changed.create_dir_all(parent)?;
                 }
                 fs::rename(&undo, &kept)?;
-                sync_rename_parents(&undo, &kept)?;
+                changed.renamed(&undo, &kept);
+                changed.flush()?;
                 kept
             }
         } else {
@@ -2125,6 +2185,7 @@ impl RestoreRun<'_> {
         }
         if original_was_recorded_absent {
             fs::remove_dir_all(&undo)?;
+            sync_rename_parents(&undo, live)?;
             self.clear_absence_marker(entry_id)?;
         } else {
             fs::rename(&undo, live)?;
@@ -2224,10 +2285,11 @@ impl RestoreRun<'_> {
         if self.original_was_absent(entry_id)? {
             fs::remove_file(&marker)?;
             let root = marker.parent().expect("absence marker has a parent");
-            fs::File::open(root)?.sync_all()?;
             if fs::read_dir(root)?.next().is_none() {
                 fs::remove_dir(root)?;
-                fs::File::open(self.scratch_dir(entry_id))?.sync_all()?;
+                sync_directory(root.parent().expect("marker directory has a parent"))?;
+            } else {
+                sync_directory(root)?;
             }
         }
         Ok(())
@@ -2676,6 +2738,154 @@ mod tests {
         ));
         assert!(!work.join("tmp").exists());
         assert!(journal.0.is_empty());
+    }
+
+    #[test]
+    fn restore_flushes_changed_directories_once_before_installed() {
+        let work = tempdir("sync-count-work");
+        let live_parent = tempdir("sync-count-live");
+        let live = live_parent.join("tree");
+        fs::create_dir(&live).unwrap();
+        let mut items = Vec::new();
+        let mut chunks = HashMap::new();
+        for i in 0..700 {
+            let (item, (id, bytes)) = item_for(&format!("d{}/f{i}", i % 10), b"new", [26; 16]);
+            items.push(item);
+            chunks.insert(id, bytes);
+        }
+        let source = MemSource(chunks);
+        let run = RestoreRun {
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([("control".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        struct SyncJournal {
+            installed_parent: PathBuf,
+            undo_parent: PathBuf,
+            tmp_parent: PathBuf,
+        }
+        impl RestoreJournal for SyncJournal {
+            fn states(&self) -> BTreeMap<String, RestoreState> {
+                BTreeMap::new()
+            }
+
+            fn record(&mut self, _: &str, state: RestoreState) {
+                if state == RestoreState::Installing {
+                    DIRECTORY_SYNCS.with(|calls| calls.borrow_mut().as_mut().unwrap().clear());
+                }
+                if state == RestoreState::Installed {
+                    DIRECTORY_SYNCS.with(|calls| {
+                        let calls = calls.borrow();
+                        let calls = calls.as_ref().unwrap();
+                        for parent in [&self.installed_parent, &self.undo_parent, &self.tmp_parent]
+                        {
+                            assert_eq!(
+                                calls.iter().filter(|path| *path == parent).count(),
+                                if parent == &self.installed_parent { 2 } else { 1 },
+                                "Installed requires both durability batches for {parent:?}: {calls:?}"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        DIRECTORY_SYNCS.with(|calls| *calls.borrow_mut() = Some(Vec::new()));
+        let mut journal = SyncJournal {
+            installed_parent: live_parent.clone(),
+            undo_parent: run
+                .undo_root("control")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+            tmp_parent: run
+                .temp_root("control")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+        };
+        run.prepare(&[entry("control", items)], &mut journal)
+            .unwrap();
+        DIRECTORY_SYNCS.with(|calls| {
+            let calls = calls.borrow();
+            let calls = calls.as_ref().unwrap();
+            assert!(calls.len() <= 14, "700 files in 10 directories: {calls:?}");
+            assert_eq!(calls.iter().collect::<BTreeSet<_>>().len(), calls.len());
+            assert!(calls.iter().all(|path| path.starts_with(&work)));
+        });
+        run.install_entry(
+            "control",
+            &run.plan_entry("control").unwrap(),
+            &mut journal,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        DIRECTORY_SYNCS.with(|calls| {
+            let calls = calls.borrow_mut().take().unwrap();
+            assert!(calls.len() <= 6, "install/cleanup: {calls:?}");
+            assert!(calls
+                .iter()
+                .all(|path| path.starts_with(&work) || path == &live_parent));
+        });
+        assert_eq!(fs::read(live.join("d9/f699")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn many_entry_restore_never_flushes_unchanged_ancestors() {
+        let work = tempdir("many-entry-sync-work");
+        let live_parent = tempdir("many-entry-sync-live");
+        let (item, (id, bytes)) = item_for("file", b"new", [26; 16]);
+        let source = MemSource(HashMap::from([(id, bytes)]));
+        let entries: Vec<_> = (0..700)
+            .map(|i| entry(&format!("e{i}"), vec![item.clone()]))
+            .collect();
+        let targets = entries
+            .iter()
+            .map(|entry| {
+                let live = live_parent.join(&entry.entry_id);
+                fs::create_dir(&live).unwrap();
+                (entry.entry_id.clone(), live)
+            })
+            .collect();
+        let run = RestoreRun {
+            scratch_dirs: Default::default(),
+            targets,
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        DIRECTORY_SYNCS.with(|calls| *calls.borrow_mut() = Some(Vec::new()));
+        run.prepare(&entries, &mut journal).unwrap();
+        for entry in &entries {
+            run.install_entry(
+                &entry.entry_id,
+                &run.plan_entry(&entry.entry_id).unwrap(),
+                &mut journal,
+                &|_| Ok(()),
+            )
+            .unwrap();
+        }
+        DIRECTORY_SYNCS.with(|calls| {
+            let calls = calls.borrow_mut().take().unwrap();
+            assert!(
+                calls.len() <= 7 * entries.len() + 2,
+                "{} directory flushes",
+                calls.len()
+            );
+            assert!(calls
+                .iter()
+                .all(|path| path.starts_with(&work) || path == &live_parent));
+        });
+        assert!(journal
+            .0
+            .values()
+            .all(|state| *state == RestoreState::Committed));
     }
 
     #[test]
