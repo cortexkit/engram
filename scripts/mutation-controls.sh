@@ -137,7 +137,8 @@ ARMS = [
         package="engram-worker",
         target=("--test", "real_worker_e2e"),
         tests=("publish_page_missing_upload_is_refused_and_all_heads_counted",),
-        expect="missing page upload: expected HTTP 409, got 200",
+        # The assertion now names the request route between label and status.
+        expect="/publish: expected HTTP 409, got 200",
         worker=True,
     ),
     Arm(
