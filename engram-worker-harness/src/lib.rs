@@ -4374,10 +4374,9 @@ mod cascade_tests {
         let workerd = started
             .runtime()
             .expect("wrapper recorded the Worker runtime");
-        assert!(
-            started.proxy().is_some_and(|proxy| proxy != workerd),
-            "{started:?}"
-        );
+        // The default runtime is one direct Miniflare process: there is no
+        // Wrangler dev proxy in front of the Worker runtime.
+        assert!(started.proxy().is_none(), "{started:?}");
         assert_ne!(
             workerd, wrangler_pid,
             "the pid must be workerd's, not Wrangler's"
@@ -4431,7 +4430,7 @@ mod cascade_tests {
         assert!(kept.join(evidence::WORKERD_LOG).is_file());
         let wrangler_log = fs::read_to_string(kept.join(evidence::WRANGLER_LOG)).unwrap();
         assert!(
-            wrangler_log.contains("harness start: starting wrangler"),
+            wrangler_log.contains("harness start: starting direct Miniflare"),
             "{wrangler_log}"
         );
         assert!(
