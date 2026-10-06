@@ -125,6 +125,44 @@ pub(super) fn mutate(
     ))
 }
 
+// Only current members may learn that their signed control head is stale.
+// Reject unauthorized signers before verification or receipt replay.
+pub(super) fn verified_mutate(
+    rows: &mut impl AccountRows,
+    request: &MutationRequest,
+    signer: Option<[u8; 16]>,
+    account: Option<[u8; 16]>,
+) -> R<(u16, Value)> {
+    if signer.is_none() {
+        return mutate(rows, request, None);
+    }
+    let common = request.envelope.header.common();
+    if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
+    let chain = stored_control_chain(rows)?;
+    if common.control_head != rows.control_head()?
+        || common.control_seq.checked_add(1) != Some(chain.len() as u64)
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));
+    }
+    mutate(rows, request, signer)
+}
+
+pub(super) fn log_page(rows: &impl AccountRows, after: u64, limit: usize) -> R<Vec<Value>> {
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    // Fetch once; the byte budget is applied in memory, always admitting the first entry.
+    for r in rows.identity_entries(after, limit)? {
+        if !entries.is_empty() && bytes + r.wire.len() > 1024 * 1024 {
+            break;
+        }
+        bytes += r.wire.len();
+        entries.push(json!({"position":r.position,"envelope":hex(&r.wire)}));
+    }
+    Ok(entries)
+}
+
 pub(super) fn transaction_reply(result: R<(u16, Value)>) -> (u16, Value) {
     result.unwrap_or_else(|_| (503, json!({"error":"unavailable"})))
 }
@@ -182,21 +220,7 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                     .in_row_transaction(rows, move |rows| {
                         let common = request.envelope.header.common();
                         let signer = authorized_signer(rows, &common.signer, token_device)?;
-                        // A revoked signer is rejected even when its old receipt exists.
-                        if signer.is_none() {
-                            return mutate(rows, &request, None);
-                        }
-                        if Some(common.account_id) != account
-                            || common.control_head != rows.control_head()?
-                            || request.envelope.verify_signature().is_err()
-                        {
-                            return Ok((422, json!({"error":"verify_failed"})));
-                        }
-                        let chain = stored_control_chain(rows)?;
-                        if common.control_seq.checked_add(1) != Some(chain.len() as u64) {
-                            return Ok((422, json!({"error":"verify_failed"})));
-                        }
-                        mutate(rows, &request, signer)
+                        verified_mutate(rows, &request, signer, account)
                     })
                     .await;
                 let (status, value) = transaction_reply(result);
@@ -231,20 +255,7 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                 if !(1..=128).contains(&limit) || after == u64::MAX {
                     return Ok((422, json!({"error":"invalid_request"})));
                 }
-                let mut entries = Vec::new();
-                let mut bytes = 0;
-                let mut cursor = after;
-                while entries.len() < limit {
-                    let Some(r) = rows.identity_entries(cursor, 1)?.into_iter().next() else {
-                        break;
-                    };
-                    if !entries.is_empty() && bytes + r.wire.len() > 1024 * 1024 {
-                        break;
-                    }
-                    cursor = r.position;
-                    bytes += r.wire.len();
-                    entries.push(json!({"position":r.position,"envelope":hex(&r.wire)}));
-                }
+                let entries = log_page(rows, after, limit)?;
                 Ok((200, json!({"head":rows.identity_head()?,"entries":entries})))
             })();
             match read {

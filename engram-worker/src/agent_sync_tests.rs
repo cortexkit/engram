@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 struct Sqlite {
     db: Mutex<rusqlite::Connection>,
     fail: Mutex<bool>,
+    identity_reads: Mutex<usize>,
 }
 impl Sqlite {
     fn new() -> Self {
         Self {
             db: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
             fail: Mutex::new(false),
+            identity_reads: Mutex::new(0),
         }
     }
 }
@@ -59,6 +61,9 @@ impl SqlBackend for Sqlite {
             .map_err(|e| e.to_string())
     }
     fn query_rows(&self, sql: &str, ps: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        if sql.contains("FROM v2_identity_entries") {
+            *self.identity_reads.lock().unwrap() += 1;
+        }
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(sql).map_err(|e| e.to_string())?;
         let names = stmt
@@ -448,5 +453,191 @@ fn real_worker_agent_sync_routes_and_caps() {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
+    );
+}
+
+fn verified_oracle(rows: &mut impl AccountRows) {
+    use ed25519_dalek::{Signer, SigningKey};
+    use engram_core::agent_sync::{DigestRequest, Entry, EntryKind, StableKeys};
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+    seed(rows);
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        &key,
+        RecordBody::Genesis {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            device_pseudonym: [1; 16],
+            recovery_authority_pubkey: [9; 32],
+            bmk_commitment: [5; 32],
+            wrapper_locator: [6; 32],
+            ts: 1,
+        },
+    );
+    let head = record_hash(&genesis);
+    rows.apply(&[
+        Effect::InsertChain(ChainRow {
+            seq: 0,
+            wire: record_to_bytes(&genesis),
+        }),
+        Effect::SetControlHead(head),
+    ])
+    .unwrap();
+    let mut r = request(9, 1, false, ClaimKind::Force, 1);
+    let Header::Log { common, .. } = &mut r.envelope.header else {
+        unreachable!()
+    };
+    common.signer = key.verifying_key().to_bytes();
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    use super::agent_sync_routes::verified_mutate;
+    assert_eq!(
+        verified_mutate(rows, &r, Some([1; 16]), Some([1; 16])).unwrap(),
+        (409, serde_json::json!({"error":"control_head_stale"}))
+    );
+    assert_eq!(
+        verified_mutate(rows, &r, None, Some([1; 16])).unwrap().1["error"],
+        "not_member"
+    );
+    let Header::Log { common, .. } = &mut r.envelope.header else {
+        unreachable!()
+    };
+    common.control_head = head;
+    assert_eq!(
+        verified_mutate(rows, &r, Some([1; 16]), Some([1; 16]))
+            .unwrap()
+            .1["error"],
+        "verify_failed"
+    );
+    let Header::Log { common, .. } = &mut r.envelope.header else {
+        unreachable!()
+    };
+    common.control_seq = 1;
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    assert_eq!(
+        verified_mutate(rows, &r, Some([1; 16]), Some([1; 16]))
+            .unwrap()
+            .1["error"],
+        "control_head_stale"
+    );
+    let Header::Log { common, .. } = &mut r.envelope.header else {
+        unreachable!()
+    };
+    common.control_seq = 0;
+    let stable = StableKeys::from_epoch_zero(Some(&[5; 32])).unwrap();
+    let entry = Entry {
+        kind: EntryKind::Change,
+        data: vec![7],
+    };
+    let digest_request = DigestRequest::Append {
+        id: &r.request_id,
+        signer: &[1; 16],
+        expected_head: 0,
+        entry: &entry,
+    };
+    r.digest = stable.request_digest(&digest_request).unwrap();
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    // The first append landed, but its reply was lost. Preserve the request ID and
+    // digest across control-head changes so the receipt returns the recorded position.
+    assert_eq!(
+        verified_mutate(rows, &r, Some([1; 16]), Some([1; 16]))
+            .unwrap()
+            .1["position"],
+        1
+    );
+    let new_head = [8; 32];
+    rows.apply(&[Effect::SetControlHead(new_head)]).unwrap();
+    let Header::Log { common, .. } = &mut r.envelope.header else {
+        unreachable!()
+    };
+    common.control_head = new_head;
+    common.nonce = [7; 24];
+    r.digest = stable.request_digest(&digest_request).unwrap();
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    let replay = verified_mutate(rows, &r, Some([1; 16]), Some([1; 16])).unwrap();
+    assert_eq!(
+        replay,
+        (200, serde_json::json!({"position":1,"replayed":true}))
+    );
+    let mut claim = request(10, 1, true, ClaimKind::Force, 1);
+    let Header::Claim { common, .. } = &mut claim.envelope.header else {
+        unreachable!()
+    };
+    common.signer = key.verifying_key().to_bytes();
+    common.control_head = new_head;
+    let payload = engram_core::agent_sync::ClaimPayload {
+        cut: vec![7],
+        reason: Some("take".into()),
+    };
+    let claim_digest = engram_core::agent_sync::DigestRequest::Claim {
+        id: &claim.request_id,
+        signer: &[1; 16],
+        expected_epoch: 0,
+        row_key: &[8; 32],
+        holder: &[1; 16],
+        kind: ClaimKind::Force,
+        payload: &payload,
+    };
+    claim.digest = stable.request_digest(&claim_digest).unwrap();
+    claim.envelope.signature = key.sign(&claim.envelope.signing_bytes()).to_bytes();
+    assert_eq!(
+        verified_mutate(rows, &claim, Some([1; 16]), Some([1; 16]))
+            .unwrap()
+            .1["epoch"],
+        1
+    );
+    rows.apply(&[Effect::SetControlHead([6; 32])]).unwrap();
+    let Header::Claim { common, .. } = &mut claim.envelope.header else {
+        unreachable!()
+    };
+    common.control_head = [6; 32];
+    common.nonce = [7; 24];
+    claim.digest = stable.request_digest(&claim_digest).unwrap();
+    claim.envelope.signature = key.sign(&claim.envelope.signing_bytes()).to_bytes();
+    assert_eq!(
+        verified_mutate(rows, &claim, Some([1; 16]), Some([1; 16])).unwrap(),
+        (200, serde_json::json!({"epoch":1,"replayed":true}))
+    );
+}
+
+#[test]
+fn mem_sql_stale_control_head_and_lost_reply_replay() {
+    verified_oracle(&mut MemRows::new());
+    let (_, mut rows) = sql();
+    verified_oracle(&mut rows);
+}
+
+#[test]
+fn log_read_uses_one_page_query_and_byte_budget() {
+    let (backend, mut rows) = sql();
+    rows.apply(
+        &(1..=4)
+            .map(|position| {
+                Effect::InsertIdentityEntry(IdentityEntryRow {
+                    position,
+                    wire: vec![0; 400_000],
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let page = super::agent_sync_routes::log_page(&rows, 0, 128).unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(*backend.identity_reads.lock().unwrap(), 1);
+    assert_eq!(
+        super::agent_sync_routes::log_page(&rows, 2, 1).unwrap()[0]["position"],
+        3
+    );
+    rows.apply(&[Effect::InsertIdentityEntry(IdentityEntryRow {
+        position: 5,
+        wire: vec![0; 1024 * 1024 + 1],
+    })])
+    .unwrap();
+    assert_eq!(
+        super::agent_sync_routes::log_page(&rows, 4, 128)
+            .unwrap()
+            .len(),
+        1
     );
 }

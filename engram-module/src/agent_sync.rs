@@ -13,6 +13,22 @@ pub const METHODS: &[&str] = &[
     "claim.move",
     "claim.force",
 ];
+pub const REFUSALS: &[&str] = &[
+    "invalid_request",
+    "caller_forbidden",
+    "too_large",
+    "key_unavailable",
+    "decrypt_failed",
+    "verify_failed",
+    "not_member",
+    "unavailable",
+    "head_moved",
+    "epoch_moved",
+    "not_holder",
+    "invalid_target",
+    "id_reused",
+    "control_head_stale",
+];
 pub type Result<T> = std::result::Result<T, Value>;
 fn refusal(code: &str) -> Value {
     json!({"error":code})
@@ -234,6 +250,12 @@ impl LocalClaims {
 pub trait Transport {
     fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value>;
     fn chain(&self) -> Result<Vec<engram_core::control::ControlRecord>>;
+    fn prepare(&self) -> Result<Option<crate::keystore::Keystore>> {
+        Ok(None)
+    }
+    fn resync(&self) -> Result<crate::keystore::Keystore> {
+        Err(refusal("unavailable"))
+    }
 }
 pub struct Context<'a> {
     pub ks: &'a crate::keystore::Keystore,
@@ -288,6 +310,34 @@ impl Context<'_> {
         method: &str,
         params: &Value,
     ) -> Result<Value> {
+        match self.execute_once(transport, method, params) {
+            Err(error) if error["error"] == "control_head_stale" => {
+                let ks = transport.resync()?;
+                Context {
+                    ks: &ks,
+                    root: self.root,
+                    local: self.local,
+                }
+                .execute_once(transport, method, params)
+            }
+            result => result,
+        }
+    }
+    fn execute_once(
+        &self,
+        transport: &dyn Transport,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value> {
+        self.execute_prepared(transport, method, params, false)
+    }
+    fn execute_prepared(
+        &self,
+        transport: &dyn Transport,
+        method: &str,
+        params: &Value,
+        prepared: bool,
+    ) -> Result<Value> {
         match method {
             "identity_log.append" => {
                 let expected_head = number(params, "expected_head")?;
@@ -316,6 +366,16 @@ impl Context<'_> {
                         entry: &entry,
                     })
                     .map_err(crypto)?;
+                if !prepared {
+                    if let Some(ks) = transport.prepare()? {
+                        return Context {
+                            ks: &ks,
+                            root: self.root,
+                            local: self.local,
+                        }
+                        .execute_prepared(transport, method, params, true);
+                    }
+                }
                 let envelope = seal_log(
                     Header::Log {
                         common: self.common()?,
@@ -400,7 +460,7 @@ impl Context<'_> {
             "claim.read" | "claim.move" | "claim.force" => {
                 let subject = Subject::parse(text(params, "subject")?).map_err(|_| invalid())?;
                 let row_key = self.stable()?.row_key(&subject);
-                let result = self.claim(transport, method, params, &row_key);
+                let result = self.claim(transport, method, params, &row_key, prepared);
                 result.map_err(|mut e| {
                     e["subject"] = json!(subject.as_str());
                     e
@@ -415,6 +475,7 @@ impl Context<'_> {
         method: &str,
         params: &Value,
         row_key: &[u8; 32],
+        prepared: bool,
     ) -> Result<Value> {
         if method == "claim.read" {
             let reply = match transport.request(&format!("claim/{}", hex(row_key)), None) {
@@ -494,6 +555,16 @@ impl Context<'_> {
                 payload: &payload,
             })
             .map_err(crypto)?;
+        if !prepared {
+            if let Some(ks) = transport.prepare()? {
+                return Context {
+                    ks: &ks,
+                    root: self.root,
+                    local: self.local,
+                }
+                .execute_prepared(transport, method, params, true);
+            }
+        }
         let envelope = seal_claim(
             Header::Claim {
                 common: self.common()?,
@@ -553,7 +624,10 @@ impl CloudTransport<'_> {
 fn cloud_error(error: crate::cloud::CloudError) -> Value {
     if let crate::cloud::CloudError::Rejected(_, body) = error {
         if let Ok(value) = serde_json::from_str::<Value>(&body) {
-            if value["error"].is_string() {
+            if value["error"]
+                .as_str()
+                .is_some_and(|code| REFUSALS.contains(&code))
+            {
                 return value;
             }
         }
@@ -561,6 +635,30 @@ fn cloud_error(error: crate::cloud::CloudError) -> Value {
     refusal("unavailable")
 }
 impl Transport for CloudTransport<'_> {
+    fn prepare(&self) -> Result<Option<crate::keystore::Keystore>> {
+        // Mutation fields are validated before reaching this hook, so invalid input
+        // needs no network access. Token minting may sync and persist a newer control
+        // head; reload it before signing the mutation's envelope.
+        self.target()?;
+        self.kf
+            .load()
+            .map_err(|_| refusal("unavailable"))?
+            .map(Some)
+            .ok_or_else(|| refusal("unavailable"))
+    }
+    fn resync(&self) -> Result<crate::keystore::Keystore> {
+        let current = self
+            .kf
+            .load()
+            .map_err(|_| refusal("unavailable"))?
+            .ok_or_else(|| refusal("unavailable"))?;
+        crate::sync_chain_settling(self.target()?, &current, self.kf, None)
+            .map_err(|_| refusal("unavailable"))?;
+        self.kf
+            .load()
+            .map_err(|_| refusal("unavailable"))?
+            .ok_or_else(|| refusal("unavailable"))
+    }
     fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value> {
         self.target()?
             .agent_sync_request(self.ks.account_id, path, body)
@@ -796,6 +894,132 @@ mod tests {
         fn chain(&self) -> Result<Vec<ControlRecord>> {
             Ok(self.chain.to_vec())
         }
+    }
+    struct ResyncStub<'a> {
+        inner: Stub<'a>,
+        kf: crate::keystore::KeystoreFile,
+        resyncs: std::cell::Cell<usize>,
+    }
+    impl Transport for ResyncStub<'_> {
+        fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value> {
+            self.inner.request(path, body)
+        }
+        fn chain(&self) -> Result<Vec<ControlRecord>> {
+            self.inner.chain()
+        }
+        fn resync(&self) -> Result<crate::keystore::Keystore> {
+            self.resyncs.set(self.resyncs.get() + 1);
+            self.kf.advance_control_root([8; 32], 1).unwrap();
+            Ok(self.kf.load().unwrap().unwrap())
+        }
+    }
+    #[test]
+    fn stale_control_head_resyncs_and_rebuilds_once() {
+        for method in ["identity_log.append", "claim.force", "claim.move"] {
+            let f = Fixture::new();
+            let kf = crate::keystore::KeystoreFile::new(f.dir.path());
+            kf.store_recovered(&f.ks).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let first_digest = std::cell::Cell::new([0; 32]);
+            let transport = ResyncStub {
+                kf,
+                resyncs: std::cell::Cell::new(0),
+                inner: Stub {
+                    chain: &f.chain,
+                    request: Box::new(|_, body| {
+                        let request = MutationRequest::decode(
+                            &body.unwrap(),
+                            method != "identity_log.append",
+                        )
+                        .unwrap();
+                        request.envelope.verify_signature().unwrap();
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 1 {
+                            assert_eq!(
+                                request.envelope.header.common().control_head,
+                                f.ks.control_head
+                            );
+                            first_digest.set(request.digest);
+                            Err(refusal("control_head_stale"))
+                        } else {
+                            assert_eq!(request.envelope.header.common().control_head, [8; 32]);
+                            assert_eq!(request.envelope.header.common().control_seq, 1);
+                            assert_eq!(request.digest, first_digest.get());
+                            Ok(json!({"position":1,"epoch":1}))
+                        }
+                    }),
+                },
+            };
+            let params = if method == "identity_log.append" {
+                json!({"expected_head":0,"entry_id":hex(&[9;16]),"entry":{"kind":"change","data":"07"}})
+            } else {
+                change(method, 0, 9, [2; 16])
+            };
+            assert!(f.context().execute(&transport, method, &params).is_ok());
+            assert_eq!(calls.get(), 2);
+            assert_eq!(transport.resyncs.get(), 1);
+        }
+    }
+    #[test]
+    fn token_mint_resync_is_used_before_sealing() {
+        let f = Fixture::new();
+        struct MintStub<'a>(&'a Fixture);
+        impl Transport for MintStub<'_> {
+            fn prepare(&self) -> Result<Option<crate::keystore::Keystore>> {
+                let kf = crate::keystore::KeystoreFile::new(self.0.dir.path());
+                kf.advance_control_root([8; 32], 1).unwrap();
+                Ok(kf.load().unwrap())
+            }
+            fn request(&self, _: &str, body: Option<Vec<u8>>) -> Result<Value> {
+                let request = MutationRequest::decode(&body.unwrap(), false).unwrap();
+                assert_eq!(request.envelope.header.common().control_head, [8; 32]);
+                assert_eq!(request.envelope.header.common().control_seq, 1);
+                Ok(json!({"position":1}))
+            }
+            fn chain(&self) -> Result<Vec<ControlRecord>> {
+                unreachable!()
+            }
+        }
+        crate::keystore::KeystoreFile::new(f.dir.path())
+            .store_recovered(&f.ks)
+            .unwrap();
+        let params = json!({"expected_head":0,"entry_id":hex(&[9;16]),"entry":{"kind":"change","data":"07"}});
+        assert_eq!(
+            f.context()
+                .execute(&MintStub(&f), "identity_log.append", &params)
+                .unwrap()["position"],
+            1
+        );
+    }
+    #[test]
+    fn second_stale_control_head_is_surfaced() {
+        let f = Fixture::new();
+        let kf = crate::keystore::KeystoreFile::new(f.dir.path());
+        kf.store_recovered(&f.ks).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let transport = ResyncStub {
+            kf,
+            resyncs: std::cell::Cell::new(0),
+            inner: Stub {
+                chain: &f.chain,
+                request: Box::new(|_, _| {
+                    calls.set(calls.get() + 1);
+                    Err(refusal("control_head_stale"))
+                }),
+            },
+        };
+        assert_eq!(
+            f.context()
+                .execute(
+                    &transport,
+                    "claim.force",
+                    &change("claim.force", 0, 9, [2; 16])
+                )
+                .unwrap_err()["error"],
+            "control_head_stale"
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(transport.resyncs.get(), 1);
     }
     fn read() -> Value {
         json!({"subject":"agent:test"})
