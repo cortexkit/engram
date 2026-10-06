@@ -1900,6 +1900,8 @@ fn assert_chain_tail(
 /// the JWT plus a record the roster device signed. After acceptance the chain
 /// read back from the Worker ends with that exact record, and the registers
 /// equal the record's arguments.
+// The harness's delete_v2 sends purge without a body or Content-Length header.
+// This catches the edge opening an absent body stream before forwarding to the DO.
 fn destructive_lifecycle_acts_need_a_device_signature(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -5764,7 +5766,7 @@ fn nonexistent_accounts_leave_no_rows_or_alarm(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let http = reqwest::blocking::Client::builder()
+    let http = engram_worker_harness::local_http_client()
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
@@ -5895,7 +5897,7 @@ fn noncanonical_accounts_are_refused_before_sync_or_auth(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let client = reqwest::blocking::Client::builder()
+    let client = engram_worker_harness::local_http_client()
         .no_proxy()
         .build()
         .map_err(|error| error.to_string())?;
@@ -5934,7 +5936,7 @@ fn chunked_session_requests_are_bounded_at_the_edge(
 ) -> Result<(), String> {
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xB8, 1_000_000)?;
-    let http = reqwest::blocking::Client::builder()
+    let http = engram_worker_harness::local_http_client()
         .no_proxy()
         .build()
         .map_err(|error| error.to_string())?;
@@ -6050,7 +6052,7 @@ fn test_clock_reaches_the_do_and_is_refused_without_its_binding(
         return Err("required runtime unavailable".into());
     };
     let production = WorkerHarness::start_without_test_clock(wrangler, &[])?;
-    let http = reqwest::blocking::Client::builder()
+    let http = engram_worker_harness::local_http_client()
         .no_proxy()
         .build()
         .map_err(|error| error.to_string())?;
@@ -6558,7 +6560,7 @@ impl AgentClient {
         Ok(Self {
             account: V2Account::create(harness, marker, 1_000_000)?,
             seq: 0,
-            http: reqwest::blocking::Client::builder()
+            http: engram_worker_harness::local_http_client()
                 .no_proxy()
                 .build()
                 .map_err(|e| e.to_string())?,

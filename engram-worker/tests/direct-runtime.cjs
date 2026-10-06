@@ -1,0 +1,55 @@
+// Load the worker-build snapshot named by the first config argument into one
+// Miniflare runtime. Unlike `wrangler dev`,
+// this has no HTTP forwarding proxy and therefore no proxy-to-worker socket pool.
+const { unstable_getMiniflareWorkerOptions } = require("wrangler");
+const { Miniflare, convertV4MiniflareOptions, Log, LogLevel } = require("miniflare");
+const path = require("node:path");
+const fs = require("node:fs");
+
+async function main() {
+  const [config, stubConfig, persistence, port, inspectorPort, bindings] = process.argv.slice(2);
+  const resolveWorker = (file) => {
+    const { workerOptions, main, externalWorkers } = unstable_getMiniflareWorkerOptions(file);
+    if (externalWorkers.length !== 0) throw new Error("Unexpected external workers in local runtime");
+    // Miniflare 5 requires an explicit module manifest, not V4 discovery rules.
+    // worker-build emits a shim importing index.js and its adjacent Wasm binary.
+    const root = file === config ? path.dirname(file) : path.dirname(main);
+    const modules = [{ type: "ESModule", path: main }];
+    const collect = (directory) => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const filename = path.join(directory, entry.name);
+        if (entry.isDirectory()) collect(filename);
+        else if (filename !== main) {
+          const type = /\.(mjs|js)$/.test(filename) ? "ESModule"
+            : filename.endsWith(".wasm") ? "CompiledWasm" : undefined;
+          if (type) modules.push({ type, path: filename });
+        }
+      }
+    };
+    collect(file === config ? path.join(root, "build") : root);
+    delete workerOptions.modulesRules;
+    return { ...workerOptions, modulesRoot: root, modules };
+  };
+  const worker = resolveWorker(config);
+  worker.name = "engram-worker";
+  worker.bindings = { ...worker.bindings, ...JSON.parse(bindings) };
+  const stub = resolveWorker(stubConfig);
+  stub.name = "cortexkit-account";
+  const runtime = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1",
+    port: Number(port),
+    inspectorPort: Number(inspectorPort),
+    resourcePersistencePath: path.join(persistence, "v3"),
+    log: new Log(LogLevel.DEBUG),
+    verbose: true,
+    // SQLite fixtures locate Durable Objects by account name using the
+    // __miniflare_do_name table; enable its creation as Wrangler dev does.
+    unsafeInspectDurableObjects: true,
+    workers: [worker, stub],
+  }));
+  const stop = async () => { await runtime.dispose(); process.exit(0); };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  console.log(`Direct Miniflare runtime ready: ${await runtime.ready}`);
+}
+main().catch((error) => { console.error(error); process.exit(1); });

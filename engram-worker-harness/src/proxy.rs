@@ -84,7 +84,7 @@ impl RecordingProxy {
         let address = listener
             .local_addr()
             .map_err(|error| format!("read recording proxy address: {error}"))?;
-        let client = Client::builder()
+        let client = crate::local_http_client()
             .no_proxy()
             .timeout(Duration::from_secs(300))
             .build()
@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn client() -> Client {
-        Client::builder()
+        crate::local_http_client()
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()

@@ -208,11 +208,11 @@ pub(crate) fn write_workerd_wrapper(_wrangler: &Path) -> Result<PathBuf, String>
     Err("workerd output capture needs a Unix shell".into())
 }
 
-/// The `workerd` processes started under the harness's current Wrangler, in
-/// start order, read from the wrapper's start markers; every harness marker
-/// (a Wrangler start or stop) begins a new list. The proxy is the one whose
-/// entry socket is the harness's own `port`; the Worker runtime listens on a
-/// port of its own choosing.
+/// Processes recorded by the workerd wrapper's timestamped startup log lines.
+/// A harness start or stop line resets the list to the current runtime session.
+/// With Wrangler's proxy enabled, the proxy listens on the requested harness
+/// port and the user runtime chooses another port. With direct Miniflare, the
+/// sole process is the user runtime and listens on the harness port.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Workerds {
     pub runtimes: Vec<u32>,
@@ -234,10 +234,12 @@ pub(crate) fn workerds(root: &Path, port: u16) -> Workerds {
     let text = fs::read_to_string(root.join(WORKERD_LOG)).unwrap_or_default();
     let proxy_socket = format!("--socket-addr=entry=127.0.0.1:{port} ");
     let mut found = Workerds::default();
+    let mut direct = false;
     for line in text.lines().filter(|line| line.starts_with("=== ")) {
         let Some((_, rest)) = line.split_once(" workerd pid ") else {
             // A harness marker: Wrangler was (re)started or stopped.
             found = Workerds::default();
+            direct = line.contains("starting direct Miniflare");
             continue;
         };
         let Some((pid, args)) = rest.split_once(" starting: ") else {
@@ -246,7 +248,7 @@ pub(crate) fn workerds(root: &Path, port: u16) -> Workerds {
         let Ok(pid) = pid.parse() else {
             continue;
         };
-        if args.contains(&proxy_socket) {
+        if !direct && args.contains(&proxy_socket) {
             found.proxies.push(pid);
         } else {
             found.runtimes.push(pid);
@@ -534,6 +536,41 @@ mod tests {
             .unwrap()
             .contains("starting"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn process_roles_follow_the_runtime_topology_after_restart() {
+        let root = std::env::temp_dir().join(format!(
+            "engram-process-roles-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let direct = "=== now harness start: starting direct Miniflare on port 1234 ===\n\
+            === now workerd pid 42 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n";
+        fs::write(root.join(WORKERD_LOG), direct).unwrap();
+        assert_eq!(
+            workerds(&root, 1234),
+            Workerds {
+                runtimes: vec![42],
+                proxies: vec![]
+            }
+        );
+        let proxy = format!("{direct}=== now harness RESTART: starting wrangler on port 1234 ===\n\
+            === now workerd pid 43 starting: serve --socket-addr=entry=127.0.0.1:1234 --verbose ===\n\
+            === now workerd pid 44 starting: serve --socket-addr=entry=127.0.0.1:0 --verbose ===\n");
+        fs::write(root.join(WORKERD_LOG), proxy).unwrap();
+        assert_eq!(
+            workerds(&root, 1234),
+            Workerds {
+                runtimes: vec![44],
+                proxies: vec![43]
+            }
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
