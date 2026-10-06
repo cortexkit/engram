@@ -6828,6 +6828,36 @@ impl EngramState {
                 "ackThroughSeq": row.ack_through_seq,
                 "acquireId": row.acquire_id.map(|value| hex16(&value)),
             }));
+            // Cloud archive inspection is opt-in: normal local status reads
+            // must not walk a long session's index metadata or need a network.
+            if params["includeCloudArchives"].as_bool() == Some(true) {
+                let ks = self.enrollment().ok_or((
+                    "not_enrolled".into(),
+                    "cloud archive inspection requires enrollment".into(),
+                ))?;
+                let target = cloud_target(params).ok_or((
+                    "cloud_target_required".into(),
+                    "cloud archive inspection requires a Worker target".into(),
+                ))?;
+                target.ensure_worker_token(&ks).map_err(cloud_route_error)?;
+                let status = target
+                    .session_status(ks.account_id, row.session_ref)
+                    .map_err(cloud_route_error)?;
+                let direct = session_archive_ids(&status)
+                    .map_err(|e| ("session_archive_failed".into(), e))?;
+                let current = read_current_session_token(&target, &ks, row.session_ref)
+                    .map_err(|e| ("session_archive_failed".into(), e))?;
+                let indexed = current
+                    .and_then(|(_, token)| token.body.folded_commit)
+                    .map(|reference| session::state::archive_refs(&target, &ks, &reference))
+                    .transpose()
+                    .map_err(|e| ("session_archive_failed".into(), e))?
+                    .unwrap_or_default();
+                sessions.last_mut().unwrap()["cloudArchives"] = json!({
+                    "direct": direct.iter().map(hex16).collect::<Vec<_>>(),
+                    "indexed": indexed.iter().map(|reference| hex16(&reference.object_id)).collect::<Vec<_>>(),
+                });
+            }
         }
         Ok(json!({ "sessions": sessions }))
     }
