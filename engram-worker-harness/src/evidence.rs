@@ -141,10 +141,14 @@ fn shell_quote(path: &Path) -> String {
 /// restarted inside one `wrangler dev` shows up in the timeline even though
 /// the harness never restarted anything.
 #[cfg(unix)]
-pub(crate) fn write_workerd_wrapper(_root: &Path, wrangler: &Path) -> Result<PathBuf, String> {
+pub(crate) fn write_workerd_wrapper(wrangler: &Path) -> Result<PathBuf, String> {
+    cached_workerd_wrapper(&real_workerd(wrangler)?)
+}
+
+#[cfg(unix)]
+fn cached_workerd_wrapper(real: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
-    let real = real_workerd(wrangler)?;
-    let real = shell_quote(&real);
+    let real = shell_quote(real);
     let script = format!(
         r#"#!/bin/bash
 workerd_log="$ENGRAM_WORKERD_LOG"
@@ -152,15 +156,13 @@ own_log="${{ENGRAM_WORKERD_LOG_DIR}}/workerd-$$.log"
 harness_log="$ENGRAM_WRANGLER_LOG"
 stamp() {{ date -u +%Y-%m-%dT%H:%M:%SZ; }}
 echo "=== $(stamp) workerd pid $$ starting: $* ===" | tee -a "$workerd_log" "$own_log" >> "$harness_log"
-exec {real} "$@" \\
-  > >(tee -a "$workerd_log" "$own_log") \\
+exec {real} "$@" \
+  > >(tee -a "$workerd_log" "$own_log") \
   2> >(tee -a "$workerd_log" "$own_log" >&2; echo "=== $(stamp) workerd pid $$ closed its output (exited) ===" | tee -a "$workerd_log" "$own_log" >> "$harness_log")
 "#
     );
     let hash = blake3::hash(script.as_bytes()).to_hex().to_string();
-    let cache = std::env::temp_dir().join(format!("engram-workerd-wrapper-{}", unsafe {
-        libc::geteuid()
-    }));
+    let cache = target_dir().join("engram-workerd-wrapper");
     fs::create_dir_all(&cache).map_err(|error| format!("create wrapper cache: {error}"))?;
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("secure wrapper cache: {error}"))?;
@@ -175,7 +177,6 @@ exec {real} "$@" \\
                 .as_nanos()
         ));
         let result = (|| {
-            use std::io::Write;
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -203,7 +204,7 @@ exec {real} "$@" \\
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_workerd_wrapper(_root: &Path, _wrangler: &Path) -> Result<PathBuf, String> {
+pub(crate) fn write_workerd_wrapper(_wrangler: &Path) -> Result<PathBuf, String> {
     Err("workerd output capture needs a Unix shell".into())
 }
 
@@ -499,24 +500,39 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wrapper_cache_reuses_path_and_inode() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = std::env::temp_dir().join(format!("engram-wrapper-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let binary = dir.join("fake-workerd");
-        fs::write(&binary, "#!/bin/sh\\necho output\\n").unwrap();
-        let previous = std::env::var_os("MINIFLARE_WORKERD_PATH");
-        std::env::set_var("MINIFLARE_WORKERD_PATH", &binary);
-        let first = write_workerd_wrapper(&dir.join("run-one"), Path::new("wrangler")).unwrap();
-        let second = write_workerd_wrapper(&dir.join("run-two"), Path::new("wrangler")).unwrap();
+        fs::write(&binary, "#!/bin/sh\necho fake-workerd-output\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let first = cached_workerd_wrapper(&binary).unwrap();
+        let second = cached_workerd_wrapper(&binary).unwrap();
         assert_eq!(first, second);
         assert_eq!(
             fs::metadata(&first).unwrap().ino(),
             fs::metadata(&second).unwrap().ino()
         );
-        match previous {
-            Some(value) => std::env::set_var("MINIFLARE_WORKERD_PATH", value),
-            None => std::env::remove_var("MINIFLARE_WORKERD_PATH"),
-        }
+        let syntax = Command::new("bash").arg("-n").arg(&first).status().unwrap();
+        assert!(syntax.success(), "generated wrapper must pass bash -n");
+        let run = dir.join("run-one");
+        fs::create_dir_all(&run).unwrap();
+        let output = Command::new(&first)
+            .env("ENGRAM_WORKERD_LOG", run.join(WORKERD_LOG))
+            .env("ENGRAM_WORKERD_LOG_DIR", &run)
+            .env("ENGRAM_WRANGLER_LOG", run.join(WRANGLER_LOG))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let logs = fs::read_to_string(run.join(WORKERD_LOG)).unwrap();
+        assert!(
+            logs.contains("workerd pid") && logs.contains("fake-workerd-output"),
+            "{logs}"
+        );
+        assert!(fs::read_to_string(run.join(WRANGLER_LOG))
+            .unwrap()
+            .contains("starting"));
         let _ = fs::remove_dir_all(dir);
     }
 
