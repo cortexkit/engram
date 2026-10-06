@@ -788,21 +788,23 @@ impl AccountClaims {
 
     fn claim(&self, account_id: [u8; 16]) {
         let current = thread::current();
-        let Some(name) = current.name() else {
+        // The scenario runner uses main or unnamed threads, so its explicit
+        // context takes precedence over the ordinary libtest thread name.
+        let name = SCENARIO.get().or_else(|| {
+            let name = current.name()?;
+            // Libtest paths are Rust identifiers separated by `::`. Ignore
+            // main and runtime workers such as `tokio-runtime-worker`.
+            (name != "main"
+                && name.split("::").all(|part| {
+                    let mut chars = part.chars();
+                    chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                        && chars.all(|c| c == '_' || c.is_alphanumeric())
+                }))
+            .then_some(name)
+        });
+        let Some(name) = name else {
             return;
         };
-        // Libtest paths are Rust identifiers separated by `::`, including
-        // single identifiers for top-level tests. Unnamed threads and runtime
-        // workers such as `tokio-runtime-worker` are not recorded or checked.
-        if name == "main"
-            || !name.split("::").all(|part| {
-                let mut chars = part.chars();
-                chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
-                    && chars.all(|c| c == '_' || c.is_alphanumeric())
-            })
-        {
-            return;
-        }
         let previous = {
             let mut claims = ACCOUNT_CLAIMS
                 .get_or_init(|| Mutex::new(AccountClaimMap::new()))
@@ -3881,6 +3883,34 @@ mod cascade_tests {
         let message = panic.downcast_ref::<String>().unwrap();
         assert!(message.contains("suite::first_test"), "{message}");
         assert!(message.contains("suite::second_test"), "{message}");
+        assert!(
+            message.contains("babababababababababababababababa"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn main_thread_scenarios_cannot_claim_the_same_account() {
+        // Ordinary libtest tests have named threads; reproduce the serial
+        // scenario runner's main-thread identity explicitly.
+        let panic = thread::Builder::new()
+            .name("main".to_owned())
+            .spawn(|| {
+                let claims = AccountClaims::new();
+                in_scenario("first_scenario", || {
+                    claims.claim([0xBA; 16]);
+                    claims.claim([0xBA; 16]);
+                });
+                let independent = AccountClaims::new();
+                in_scenario("second_scenario", || independent.claim([0xBA; 16]));
+                in_scenario("second_scenario", || claims.claim([0xBA; 16]));
+            })
+            .unwrap()
+            .join()
+            .unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("first_scenario"), "{message}");
+        assert!(message.contains("second_scenario"), "{message}");
         assert!(
             message.contains("babababababababababababababababa"),
             "{message}"

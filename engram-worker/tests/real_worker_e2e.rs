@@ -447,7 +447,15 @@ impl V2Account {
             }),
             V2Credential::AccountJwt,
         )?;
-        assert_status(created.status, 200, "v2 account genesis")?;
+        assert_status(
+            created.status,
+            200,
+            &format!(
+                "v2 account genesis marker {marker:#04x} (account {}), response body: {}",
+                real_worker::hex(&id),
+                String::from_utf8_lossy(&created.body),
+            ),
+        )?;
         client.mint_worker_token(id, &device, control_head, 1)?;
         Ok(Self {
             id,
@@ -2642,7 +2650,7 @@ fn chain_bound_identity_governs_mint_and_sync_across_add_and_rekey(
     let harness = harness.lock()?;
     // V2Account::create uses the marker for the account and marker+1..=5 for
     // its own fixtures, so these keys start past that range.
-    let mut account = V2Account::create(&harness, 0xC5, 1_000_000)?;
+    let mut account = V2Account::create(&harness, 0xC0, 1_000_000)?;
     let bound = SigningKey::from_bytes(&[0xD1; 32]);
     let squatter = SigningKey::from_bytes(&[0xD2; 32]);
     let squatted = engram_core::cloud::sync::device_pseudonym(&squatter.verifying_key().to_bytes());
