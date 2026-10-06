@@ -2620,6 +2620,30 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
+    /// Membership tables are created on the first registration write, not at genesis.
+    /// Reads before any registration treat the missing schema as an empty membership set.
+    fn index_membership_schema_exists(&self) -> R<bool> {
+        match self.counting.query_typed::<serde_json::Value>(
+            "SELECT index_id FROM v2_index_registrations LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => Ok(true),
+            Err(error) if error.contains("no such table: v2_index_registrations") => Ok(false),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+
+    fn ensure_index_membership_schema(&self) -> R<()> {
+        for statement in [
+            "CREATE TABLE IF NOT EXISTS v2_index_registrations (index_id BLOB PRIMARY KEY, wire TEXT NOT NULL, finalized INTEGER NOT NULL, level INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_index_members (index_id BLOB NOT NULL, child_id BLOB NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(index_id,child_id))",
+            "CREATE INDEX IF NOT EXISTS v2_index_members_child ON v2_index_members(child_id,index_id)",
+        ] {
+            self.counting.exec_direct(statement, &[]).map_err(RowsError::Storage)?;
+        }
+        Ok(())
+    }
+
     fn ensure_publish_schema(&self) -> R<()> {
         const SCHEMA: &[&str] = &[
             "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER, session_provenance TEXT, claim_expiry INTEGER)",
@@ -2670,9 +2694,6 @@ impl<B: SqlBackend> SqlRows<B> {
             // non-empty" by the one effect that writes either.
             "CREATE TABLE IF NOT EXISTS v2_reseed_pending (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_index_registrations (index_id BLOB PRIMARY KEY, wire TEXT NOT NULL, finalized INTEGER NOT NULL, level INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_index_members (index_id BLOB NOT NULL, child_id BLOB NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(index_id,child_id))",
-            "CREATE INDEX IF NOT EXISTS v2_index_members_child ON v2_index_members(child_id,index_id)",
             "CREATE TABLE IF NOT EXISTS v2_session_roots (session_ref BLOB NOT NULL, device BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,device,object_id))",
             "CREATE INDEX IF NOT EXISTS v2_session_roots_object ON v2_session_roots(object_id)",
             "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
@@ -2914,6 +2935,12 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
+        if matches!(
+            effect,
+            Effect::UpsertIndexRegistration(_) | Effect::InsertIndexChild { .. }
+        ) {
+            self.ensure_index_membership_schema()?;
+        }
         // Keep `v2_object_totals` exact: take the row out of its old state's
         // total before the write and add it to its new state's total after.
         let totals_object = match effect {
@@ -4027,6 +4054,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn index_registration(&self, id: &ObjectId) -> R<Option<IndexRegistration>> {
+        if !self.index_membership_schema_exists()? {
+            return Ok(None);
+        }
         let rows = self
             .counting
             .query_typed::<V2IndexRegistrationSqlRow>(
@@ -4039,6 +4069,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .transpose()
     }
     fn index_child(&self, id: &ObjectId, child: &ObjectId) -> R<Option<IndexChild>> {
+        if !self.index_membership_schema_exists()? {
+            return Ok(None);
+        }
         let rows = self
             .counting
             .query_typed::<V2IndexChildSqlRow>(
@@ -4057,6 +4090,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .transpose()
     }
     fn index_children(&self, id: &ObjectId, after: Option<ObjectId>) -> R<Vec<IndexChild>> {
+        if !self.index_membership_schema_exists()? {
+            return Ok(Vec::new());
+        }
         let (sql, params) = match after {
             Some(after) => ("SELECT child_id,kind FROM v2_index_members WHERE index_id=? AND child_id>? ORDER BY child_id LIMIT 30", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(after.to_vec())]),
             None => ("SELECT child_id,kind FROM v2_index_members WHERE index_id=? ORDER BY child_id LIMIT 30", vec![SqlParam::Blob(id.to_vec())]),
@@ -4076,6 +4112,16 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
+        if !self.index_membership_schema_exists()? {
+            let roots = self
+                .counting
+                .query_typed::<V2SessionRootSqlRow>(
+                    "SELECT object_id FROM v2_session_roots WHERE object_id=? LIMIT 1",
+                    &[SqlParam::Blob(object_id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+            return Ok(!roots.is_empty());
+        }
         let rows = self
             .counting
             .query_typed::<V2SessionRootSqlRow>(
@@ -4951,6 +4997,60 @@ mod index_membership_tests {
                 .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((decoded, count))
+        }
+    }
+
+    #[test]
+    fn index_membership_schema_is_lazy_for_genesis_and_each_entry_path() {
+        for entry in 0..5 {
+            let backend = Arc::new(IndexSqlEnvironment::new());
+            let mut rows = SqlRows::new(CountingSql::new(
+                Arc::clone(&backend),
+                RequestCounters::new(Arc::new(InstanceGauge::new("lazy-index-membership".into()))),
+            ));
+            rows.prepare_unenrolled_schema().unwrap();
+            rows.finish_genesis_schema().unwrap();
+            rows.prepare_publish_schema().unwrap();
+            let schema_count = || -> i64 {
+                backend.connection.lock().unwrap().query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN ('v2_index_registrations','v2_index_members','v2_index_members_child')",
+                    [], |row| row.get(0),
+                ).unwrap()
+            };
+            assert_eq!(
+                schema_count(),
+                0,
+                "genesis must not initialize membership storage"
+            );
+            match entry {
+                0 => assert!(rows.index_registration(&[1; 16]).unwrap().is_none()),
+                1 => assert!(rows.index_child(&[1; 16], &[2; 16]).unwrap().is_none()),
+                2 => assert!(rows.index_children(&[1; 16], None).unwrap().is_empty()),
+                3 => {
+                    rows.apply(&[Effect::InsertSessionRoot {
+                        session_ref: [3; 16],
+                        device: [4; 16],
+                        object_id: [1; 16],
+                    }])
+                    .unwrap();
+                    assert!(rows.session_root_protected(&[1; 16]).unwrap());
+                    assert!(!rows.session_root_protected(&[2; 16]).unwrap());
+                }
+                _ => rows
+                    .apply(&[Effect::UpsertIndexRegistration(IndexRegistration {
+                        index_id: [1; 16],
+                        level: IndexLevel::Leaf,
+                        child_count: 0,
+                        set_digest: *blake3::hash(&[]).as_bytes(),
+                        finalized: false,
+                    })])
+                    .unwrap(),
+            }
+            assert_eq!(
+                schema_count(),
+                if entry == 4 { 3 } else { 0 },
+                "only registration writes create membership schema"
+            );
         }
     }
 
