@@ -51,6 +51,8 @@ pub struct TailUpload {
 /// needed once its digest and length have been recorded for the token CAS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedTail {
+    pub account_generation: u64,
+    pub key_epoch: u32,
     pub object_id: [u8; 16],
     pub session_ref: [u8; 16],
     pub claim_seq: u64,
@@ -251,6 +253,8 @@ pub struct WriterLoop<W, U> {
     debounce: Duration,
     retry_after: Option<Instant>,
     pending_tail: Option<PendingTailClaim>,
+    term_initialized: bool,
+    tail_count: usize,
 }
 
 impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
@@ -323,7 +327,72 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             debounce: Duration::from_millis(250),
             retry_after: None,
             pending_tail: None,
+            term_initialized: false,
+            tail_count: 0,
         }
+    }
+
+    /// Rebuild the upload position once per lease from the published token.
+    /// Retained WAL records may already be committed and must not be uploaded
+    /// again. Reuse only gap-free completed tails from the same account
+    /// generation; their recorded encryption epoch survives key rotation.
+    pub fn begin_lease_term(
+        &mut self,
+        store: &engram_store::EngramStore,
+        head_last_seq: u64,
+        base_tail_count: usize,
+    ) -> Result<(), WriterError> {
+        let generation = self.uploader.claim_context().0;
+        let mut next = head_last_seq.saturating_add(1);
+        let mut completed = Vec::new();
+        let mut gap = false;
+        for row in store
+            .completed_tail_uploads(self.session_ref)
+            .map_err(|e| WriterError::Wal(e.to_string()))?
+        {
+            let claim = &row.claim;
+            if !gap
+                && claim.first_seq == next
+                && claim.last_seq >= next
+                && claim.account_generation == generation
+                && base_tail_count + completed.len() < engram_core::cloud::token::MAX_TOKEN_TAILS
+            {
+                completed.push(CompletedTail {
+                    account_generation: claim.account_generation,
+                    key_epoch: u32::try_from(claim.key_epoch)
+                        .map_err(|_| WriterError::Wal("tail epoch exceeds u32".into()))?,
+                    object_id: claim.object_id,
+                    session_ref: claim.session_ref,
+                    claim_seq: claim.claim_seq,
+                    first_seq: claim.first_seq,
+                    last_seq: claim.last_seq,
+                    len: row.raw_len,
+                    digest: row.raw_b3,
+                    wire_len: row.wire_len,
+                    wire_b3: row.wire_b3,
+                });
+                next = claim.last_seq.saturating_add(1);
+                self.next_claim_seq = self.next_claim_seq.max(claim.claim_seq.saturating_add(1));
+            } else {
+                if claim.last_seq > head_last_seq {
+                    gap = true;
+                }
+                store
+                    .clear_completed_tail_upload(self.session_ref, claim.object_id)
+                    .map_err(|e| WriterError::Wal(e.to_string()))?;
+            }
+        }
+        self.next_upload_seq = next;
+        self.tail_count = base_tail_count + completed.len();
+        self.completed_uploads = completed;
+        self.term_initialized = true;
+        Ok(())
+    }
+
+    /// Return the last uploaded sequence to include in a fold. Durable WAL
+    /// records beyond this position wait for the next bounded upload pass.
+    pub fn fold_last_seq(&self) -> u64 {
+        self.uploaded_through()
     }
 
     pub fn load_pending_tail_claim(
@@ -456,7 +525,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         &self,
         body: &mut TokenBody,
         completed: &[CompletedTail],
-        key_epoch: u32,
+        _key_epoch: u32,
     ) {
         body.last_seq = self.uploaded_through();
         body.tails.extend(
@@ -466,7 +535,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     object_id: upload.object_id,
                     digest: upload.digest,
                     encoding_id: Encoding::Raw as u8,
-                    key_epoch,
+                    key_epoch: upload.key_epoch,
                     raw_len: upload.len,
                     wire_len: upload.wire_len,
                     wire_b3: upload.wire_b3,
@@ -519,6 +588,9 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         store: &engram_store::EngramStore,
         now: Instant,
     ) -> Result<usize, WriterError> {
+        if !self.term_initialized {
+            self.begin_lease_term(store, self.uploaded_through(), 0)?;
+        }
         if self.retry_after.is_some_and(|until| now < until) {
             return Ok(0);
         }
@@ -541,7 +613,9 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             self.pending_tail = None;
         }
         let mut uploaded = 0;
-        while self.next_upload_seq <= self.durable_watermark {
+        while self.next_upload_seq <= self.durable_watermark
+            && self.tail_count < engram_core::cloud::token::MAX_TOKEN_TAILS
+        {
             let (account_generation, key_epoch) = self.uploader.claim_context();
             let claim = if let Some(claim) = self.pending_tail.clone() {
                 if claim.account_generation != account_generation || claim.key_epoch != key_epoch {
@@ -624,6 +698,9 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                 .wire_metadata(&upload)
                 .map_err(WriterError::Upload)?;
             let completed = CompletedTail {
+                account_generation: claim.account_generation,
+                key_epoch: u32::try_from(claim.key_epoch)
+                    .map_err(|_| WriterError::Wal("tail epoch exceeds u32".into()))?,
                 object_id: claim.object_id,
                 session_ref: claim.session_ref,
                 claim_seq: claim.claim_seq,
@@ -640,10 +717,18 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             });
             match result {
                 Ok(()) => {
-                    // Upload consumes the claim sequence even if the token's
-                    // compare-and-swap has not succeeded. Do not advance the
-                    // stored uploaded-through position yet: after a restart,
-                    // replay these WAL bytes using a new claim sequence.
+                    // Save plaintext and sealed-wire bindings before clearing
+                    // the pending claim. Recovery can then reference the same
+                    // uploaded object without resealing under a rotated key.
+                    store
+                        .complete_tail_upload(&engram_store::CompletedTailUploadRow {
+                            claim: (&claim).into(),
+                            raw_len: completed.len,
+                            raw_b3: completed.digest,
+                            wire_len: completed.wire_len,
+                            wire_b3: completed.wire_b3,
+                        })
+                        .map_err(|error| WriterError::Wal(error.to_string()))?;
                     self.next_claim_seq =
                         self.next_claim_seq.max(claim.claim_seq.saturating_add(1));
                     self.persist_claim_seq(store)
@@ -656,6 +741,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     self.tail_bytes_since_fold =
                         self.tail_bytes_since_fold.saturating_add(completed.len);
                     self.completed_uploads.push(completed);
+                    self.tail_count += 1;
                     self.retry_after = None;
                     uploaded += 1;
                 }
@@ -710,7 +796,8 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     }
 
     pub fn fold_due(&self, now: Instant) -> bool {
-        self.barrier_count_since_fold >= FOLD_BARRIERS
+        self.tail_count >= engram_core::cloud::token::MAX_TOKEN_TAILS
+            || self.barrier_count_since_fold >= FOLD_BARRIERS
             || self
                 .idle_elapsed
                 .saturating_add(now.saturating_duration_since(self.last_fold))
@@ -719,6 +806,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     }
 
     pub fn mark_fold_published(&mut self, now: Instant) {
+        self.tail_count = 0;
         self.barrier_count_since_fold = 0;
         self.tail_bytes_since_fold = 0;
         self.last_fold = now;
@@ -1144,6 +1232,158 @@ mod tests {
         );
     }
 
+    struct EpochUpload(u64, u64);
+    impl TailUploader for EpochUpload {
+        fn put_tail(&mut self, _: TailUpload) -> Result<(), UploadError> {
+            Ok(())
+        }
+        fn claim_context(&self) -> (u64, u64) {
+            (self.0, self.1)
+        }
+        fn wire_metadata(&self, upload: &TailUpload) -> Result<(u64, [u8; 32]), UploadError> {
+            Ok((upload.bytes.len() as u64 + 43, [self.1 as u8; 32]))
+        }
+    }
+
+    #[test]
+    fn crash_after_tail_upload_records_binding_and_cursor() {
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([3; 16], Wal { watermark: 1 }, EpochUpload(1, 7), now);
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, now).unwrap();
+        assert!(store.pending_tail_claim([3; 16]).unwrap().is_none());
+        let tails = store.completed_tail_uploads([3; 16]).unwrap();
+        assert_eq!(tails.len(), 1);
+        assert_eq!(tails[0].wire_b3, [7; 32]);
+        let mut restarted = WriterLoop::new([3; 16], Wal { watermark: 2 }, EpochUpload(1, 8), now);
+        restarted.barrier().unwrap();
+        assert_eq!(restarted.upload_after_barrier(&store, now).unwrap(), 1);
+        let completed = restarted.take_completed_uploads();
+        assert_eq!(completed.len(), 2);
+        assert_eq!((completed[0].first_seq, completed[1].first_seq), (1, 2));
+        assert_eq!(completed[0].object_id, tails[0].claim.object_id);
+        assert_eq!(completed[0].wire_b3, [7; 32]);
+    }
+
+    #[test]
+    fn completed_tail_epoch_survives_rotation() {
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([3; 16], Wal { watermark: 1 }, EpochUpload(1, 7), now);
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, now).unwrap();
+        let mut restarted = WriterLoop::new([3; 16], Wal { watermark: 1 }, EpochUpload(1, 8), now);
+        restarted.begin_lease_term(&store, 0, 0).unwrap();
+        let completed = restarted.take_completed_uploads();
+        let request = test_token_request(1, &completed[0]);
+        let mut body = request
+            .new_blob
+            .open(
+                &[6; 32],
+                &ObjectContext {
+                    account_id: [1; 16],
+                    keyset_id: [5; 16],
+                    object_id: request.new_blob.object_id,
+                    object_type: ObjectType::Token,
+                    key_epoch: 1,
+                    encoding: Encoding::Zstd,
+                },
+            )
+            .unwrap()
+            .body;
+        body.tails.clear();
+        restarted.extend_checkpoint(&mut body, &completed, 8);
+        assert_eq!(body.tails[0].key_epoch, 7);
+        assert_eq!(body.tails[0].wire_b3, [7; 32]);
+    }
+
+    #[test]
+    fn upload_cursor_never_rewinds_with_retained_wal() {
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([3; 16], Wal { watermark: 1 }, EpochUpload(1, 1), now);
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, now).unwrap();
+        writer.take_completed_uploads();
+        writer.wal.watermark = 2;
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, now).unwrap();
+        let suffix = writer.take_completed_uploads();
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].first_seq, 2);
+        writer.mark_fold_published(now);
+        writer.wal.watermark = 3;
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, now).unwrap();
+        assert_eq!(writer.take_completed_uploads()[0].first_seq, 3);
+    }
+
+    #[test]
+    fn abandoned_plan_keeps_completed_tails() {
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([3; 16], Wal { watermark: 1 }, EpochUpload(1, 1), now);
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, now).unwrap();
+        // Taking the inputs for a plan is not evidence that it was published.
+        writer.take_completed_uploads();
+        assert_eq!(store.completed_tail_uploads([3; 16]).unwrap().len(), 1);
+        writer.begin_lease_term(&store, 0, 0).unwrap();
+        assert_eq!(writer.uploaded_through(), 1);
+        assert_eq!(writer.take_completed_uploads().len(), 1);
+        writer.uploader.0 = 2;
+        writer.begin_lease_term(&store, 0, 0).unwrap();
+        assert_eq!(writer.uploaded_through(), 0);
+        assert!(store.completed_tail_uploads([3; 16]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lease_term_keeps_only_contiguous_uncovered_rows() {
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([3; 16], Wal { watermark: 1 }, EpochUpload(1, 1), now);
+        for seq in 1..=4 {
+            writer.wal.watermark = seq;
+            writer.barrier().unwrap();
+            writer.upload_after_barrier(&store, now).unwrap();
+        }
+        let rows = store.completed_tail_uploads([3; 16]).unwrap();
+        store
+            .clear_completed_tail_upload([3; 16], rows[2].claim.object_id)
+            .unwrap();
+        writer.begin_lease_term(&store, 1, 1).unwrap();
+        assert_eq!(writer.uploaded_through(), 2);
+        assert_eq!(store.completed_tail_uploads([3; 16]).unwrap().len(), 1);
+        assert_eq!(writer.take_completed_uploads()[0].first_seq, 2);
+    }
+
+    #[test]
+    fn fold_input_bound_stops_at_256_and_drains_successive_rounds() {
+        let (_dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [3; 16],
+            SizedWal {
+                watermark: 450,
+                record_bytes: TAIL_BYTE_BUDGET,
+            },
+            EpochUpload(1, 1),
+            now,
+        );
+        // Seed 255 published tails; the remaining slot limits the fold's
+        // last included sequence to 256 despite the larger durable backlog.
+        writer.begin_lease_term(&store, 255, 255).unwrap();
+        writer.barrier().unwrap();
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
+        assert_eq!(writer.fold_last_seq(), 256);
+        assert!(writer.fold_due(now));
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 0);
+        writer.mark_fold_published(now);
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 194);
+        assert_eq!(writer.fold_last_seq(), 450);
+    }
+
     #[test]
     fn session_upload_refusals_keep_the_closed_typed_contract() {
         for (status, body, expected) in [
@@ -1385,6 +1625,8 @@ mod tests {
         };
         let wire = uploader.seal_tail(&upload).unwrap();
         let completed = CompletedTail {
+            account_generation: 1,
+            key_epoch: 1,
             object_id: upload.object_id,
             session_ref: upload.session_ref,
             claim_seq: 1,

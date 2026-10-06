@@ -13,7 +13,9 @@ pub const CTX_TOKEN: &[u8] = b"engram/v1/token";
 pub const CTX_TOKEN_HEADER: &[u8] = b"engram/v1/token-header";
 pub const MAX_TOKEN_BLOB_BYTES: usize = 64 * 1024;
 pub const MAX_TOKEN_TAILS: usize = 256;
-pub const MAX_CUMULATIVE_ARCHIVES: usize = 512;
+/// Archives named directly by the fold marker, excluding archives protected
+/// through leaf-index membership.
+pub const MAX_CUMULATIVE_ARCHIVES: usize = 62;
 pub const MAX_PROTECTED_UNION: usize = 512;
 pub const MAX_HEADER_BYTES: usize = 4 * 1024;
 pub const HEADER_INTERVAL_LIMIT: usize = 64;
@@ -811,6 +813,43 @@ mod tests {
         assert_eq!(body.canonical_bytes(), Err(TokenError::OverCap));
         body.tails.truncate(MAX_TOKEN_TAILS);
         assert!(body.canonical_bytes().is_ok());
+    }
+
+    #[test]
+    fn fold_marker_caps_direct_archives_at_62() {
+        let refs: Vec<_> = (0u128..63)
+            .map(|i| ObjRef {
+                object_id: i.to_be_bytes(),
+                digest: [0; 32],
+                encoding_id: 0,
+                key_epoch: 0,
+                raw_len: 0,
+                wire_len: 0,
+                wire_b3: [0; 32],
+            })
+            .collect();
+        let marker = FoldMarker::new(refs[0].clone(), refs[..62].to_vec()).unwrap();
+        assert_eq!(
+            FoldMarker::decode(&marker.canonical_bytes().unwrap()),
+            Ok(marker)
+        );
+        assert_eq!(
+            FoldMarker::new(refs[0].clone(), refs.clone()),
+            Err(TokenError::OverCap)
+        );
+        let over = FoldMarker {
+            archive: refs[0].clone(),
+            cumulative_index_len: 63,
+            cumulative_index: refs,
+        };
+        assert_eq!(over.canonical_bytes(), Err(TokenError::InvalidFold));
+        let mut wire = Vec::new();
+        put_objref(&mut wire, &over.archive);
+        put_u32(&mut wire, 63);
+        for reference in &over.cumulative_index {
+            put_objref(&mut wire, reference);
+        }
+        assert_eq!(FoldMarker::decode(&wire), Err(TokenError::OverCap));
     }
 
     #[test]
