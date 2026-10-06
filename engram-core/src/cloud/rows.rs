@@ -552,6 +552,10 @@ pub struct DeleteRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    InsertIdentityEntry(IdentityEntryRow),
+    SetIdentityHead(u64),
+    UpsertAgentClaim(AgentClaimRow),
+    InsertAgentReceipt(AgentReceiptRow),
     InsertObject(ObjectRow),
     InsertPending(PendingRow),
     RemovePending(ObjectId),
@@ -704,8 +708,40 @@ pub fn entry_state_is_protective(state: &EntryState) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityEntryRow {
+    pub position: u64,
+    pub wire: Vec<u8>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentClaimRow {
+    pub row_key: [u8; 32],
+    pub epoch: u64,
+    pub holder: [u8; 16],
+    pub wire: Vec<u8>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentReceiptRow {
+    pub claim: bool,
+    pub id: [u8; 16],
+    pub digest: [u8; 32],
+    pub outcome: u64,
+}
+
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn identity_head(&self) -> R<u64> {
+        Err(RowsError::Unimplemented("identity_head"))
+    }
+    fn identity_entries(&self, _after: u64, _limit: usize) -> R<Vec<IdentityEntryRow>> {
+        Err(RowsError::Unimplemented("identity_entries"))
+    }
+    fn agent_claim(&self, _key: &[u8; 32]) -> R<Option<AgentClaimRow>> {
+        Err(RowsError::Unimplemented("agent_claim"))
+    }
+    fn agent_receipt(&self, _claim: bool, _id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
+        Err(RowsError::Unimplemented("agent_receipt"))
+    }
     fn set_request_time(&mut self, now: u64);
     fn request_time(&self) -> u64;
     fn chain_page(&self, _from: u64, _after: Option<Cursor>) -> R<Page<ChainRow>> {
@@ -879,6 +915,12 @@ pub trait AccountRows {
 /// In-memory implementation of AccountRows using BTreeMaps.
 #[derive(Debug, Clone, Default)]
 pub struct MemRows {
+    /// Test/storage-adapter fault hook: reject the next batch before any effects.
+    pub fail_next_batch: bool,
+    pub identity_head: u64,
+    pub identity_entries: BTreeMap<u64, IdentityEntryRow>,
+    pub agent_claims: BTreeMap<[u8; 32], AgentClaimRow>,
+    pub agent_receipts: BTreeMap<(bool, [u8; 16]), AgentReceiptRow>,
     pub request_now: u64,
     pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub objects: BTreeMap<ObjectId, ObjectRow>,
@@ -929,6 +971,23 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn identity_head(&self) -> R<u64> {
+        Ok(self.identity_head)
+    }
+    fn identity_entries(&self, after: u64, limit: usize) -> R<Vec<IdentityEntryRow>> {
+        Ok(self
+            .identity_entries
+            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .take(limit.min(128))
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+    fn agent_claim(&self, key: &[u8; 32]) -> R<Option<AgentClaimRow>> {
+        Ok(self.agent_claims.get(key).cloned())
+    }
+    fn agent_receipt(&self, claim: bool, id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
+        Ok(self.agent_receipts.get(&(claim, *id)).cloned())
+    }
     fn set_request_time(&mut self, now: u64) {
         self.request_now = now;
     }
@@ -1509,8 +1568,25 @@ impl AccountRows for MemRows {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        if std::mem::take(&mut self.fail_next_batch) {
+            return Err(RowsError::Storage("injected effect-batch fault".into()));
+        }
         for effect in effects {
             match effect {
+                Effect::InsertIdentityEntry(row) => {
+                    self.identity_entries.insert(row.position, row.clone());
+                }
+                Effect::SetIdentityHead(head) => {
+                    self.identity_head = *head;
+                }
+                Effect::UpsertAgentClaim(row) => {
+                    self.agent_claims.insert(row.row_key, row.clone());
+                }
+                Effect::InsertAgentReceipt(row) => {
+                    self.agent_receipts
+                        .entry((row.claim, row.id))
+                        .or_insert_with(|| row.clone());
+                }
                 Effect::InsertObject(obj) => {
                     self.objects.insert(obj.object_id, obj.clone());
                 }

@@ -1,0 +1,261 @@
+//! Encrypted identity log and checkout claims. Receipts are checked before
+//! compare-and-swap so retries report the recorded outcome, not current ownership.
+use super::*;
+use engram_core::agent_sync::{self, ClaimKind, Header, MutationRequest};
+use rows_sql::*;
+use serde_json::{json, Value};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+fn response(status: u16, body: Value) -> Result<Response> {
+    Ok(Response::from_json(&body)?.with_status(status))
+}
+fn error(status: u16, code: &str) -> Result<Response> {
+    response(status, json!({"error":code}))
+}
+
+// The transaction looks up the signer's key in the account's current device roster.
+pub(super) fn mutate(
+    rows: &mut impl AccountRows,
+    request: &MutationRequest,
+    signer: Option<[u8; 16]>,
+) -> R<(u16, Value)> {
+    let Some(signer) = signer else {
+        return Ok((403, json!({"error":"not_member"})));
+    };
+    let claim = matches!(request.envelope.header, Header::Claim { .. });
+    if let Some(receipt) = rows.agent_receipt(claim, &request.request_id)? {
+        return Ok(if receipt.digest == request.digest {
+            (
+                200,
+                if claim {
+                    json!({"epoch":receipt.outcome,"replayed":true})
+                } else {
+                    json!({"position":receipt.outcome,"replayed":true})
+                },
+            )
+        } else {
+            (409, json!({"error":"id_reused"}))
+        });
+    }
+    let wire = request.envelope.encode();
+    let (outcome, mut effects) = match &request.envelope.header {
+        Header::Log {
+            position, entry_id, ..
+        } => {
+            if *entry_id != request.request_id || *position == 0 {
+                return Ok((422, json!({"error":"verify_failed"})));
+            }
+            let head = rows.identity_head()?;
+            if head.checked_add(1) != Some(*position) {
+                return Ok((409, json!({"error":"head_moved","head":head})));
+            }
+            (
+                *position,
+                vec![
+                    Effect::InsertIdentityEntry(IdentityEntryRow {
+                        position: *position,
+                        wire,
+                    }),
+                    Effect::SetIdentityHead(*position),
+                ],
+            )
+        }
+        Header::Claim {
+            row_key,
+            epoch,
+            holder,
+            kind,
+            ..
+        } => {
+            let current = rows.agent_claim(row_key)?;
+            let old_epoch = current.as_ref().map_or(0, |r| r.epoch);
+            let old_holder = current.as_ref().map_or([0; 16], |r| r.holder);
+            if old_epoch.checked_add(1) != Some(*epoch) {
+                return Ok((
+                    409,
+                    json!({"error":"epoch_moved","epoch":old_epoch,"holder":hex(&old_holder)}),
+                ));
+            }
+            if *kind == ClaimKind::Move && (current.is_none() || old_holder != signer) {
+                return Ok((
+                    409,
+                    json!({"error":"not_holder","epoch":old_epoch,"holder":hex(&old_holder)}),
+                ));
+            }
+            if !rows.roster()?.devices.contains(holder) {
+                return Ok((422, json!({"error":"invalid_target"})));
+            }
+            (
+                *epoch,
+                vec![Effect::UpsertAgentClaim(AgentClaimRow {
+                    row_key: *row_key,
+                    epoch: *epoch,
+                    holder: *holder,
+                    wire,
+                })],
+            )
+        }
+    };
+    effects.push(Effect::InsertAgentReceipt(AgentReceiptRow {
+        claim,
+        id: request.request_id,
+        digest: request.digest,
+        outcome,
+    }));
+    rows.apply(&effects)?;
+    Ok((
+        200,
+        if claim {
+            json!({"epoch":outcome,"replayed":false})
+        } else {
+            json!({"position":outcome,"replayed":false})
+        },
+    ))
+}
+
+pub(super) fn transaction_reply(result: R<(u16, Value)>) -> (u16, Value) {
+    result.unwrap_or_else(|_| (503, json!({"error":"unavailable"})))
+}
+
+pub(super) fn authorized_signer<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    key: &[u8; 32],
+    token_device: Option<[u8; 16]>,
+) -> R<Option<[u8; 16]>> {
+    Ok(rows
+        .resolve_bound_device(key)?
+        .filter(|d| Some(*d) == token_device))
+}
+
+pub async fn dispatch<B: SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Option<Result<Response>> {
+    let path = req.path();
+    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+    let family = *parts.get(2)?;
+    if !matches!(family, "identity-log" | "claim") {
+        return None;
+    }
+    Some(
+        async {
+            if rows.prepare_agent_sync_schema().is_err() {
+                return error(503, "unavailable");
+            }
+            let token_device = req
+                .headers()
+                .get(crate::DEVICE_PSEUDONYM_HEADER)?
+                .and_then(|s| unhex::<16>(&s));
+            if token_device.is_none() {
+                return error(403, "not_member");
+            }
+            if req.method() == Method::Post
+                && ((family == "identity-log" && parts.get(3) == Some(&"append"))
+                    || (family == "claim" && parts.get(3) == Some(&"change")))
+            {
+                let cap = agent_sync::limits::WORKER_BODY_CAP;
+                let Some(body) = crate::read_limited_body(req, cap as u64).await? else {
+                    return response(413, json!({"error":"too_large","field":"body"}));
+                };
+                let request = match MutationRequest::decode(&body, family == "claim") {
+                    Ok(r) => r,
+                    Err(agent_sync::Error::TooLarge { field, .. }) => {
+                        return response(413, json!({"error":"too_large","field":field}))
+                    }
+                    Err(_) => return error(422, "verify_failed"),
+                };
+                let account = parts.get(1).and_then(|s| unhex::<16>(s));
+                let result = account_do
+                    .in_row_transaction(rows, move |rows| {
+                        let common = request.envelope.header.common();
+                        let signer = authorized_signer(rows, &common.signer, token_device)?;
+                        // A revoked signer is rejected even when its old receipt exists.
+                        if signer.is_none() {
+                            return mutate(rows, &request, None);
+                        }
+                        if Some(common.account_id) != account
+                            || common.control_head != rows.control_head()?
+                            || request.envelope.verify_signature().is_err()
+                        {
+                            return Ok((422, json!({"error":"verify_failed"})));
+                        }
+                        let chain = stored_control_chain(rows)?;
+                        if common.control_seq.checked_add(1) != Some(chain.len() as u64) {
+                            return Ok((422, json!({"error":"verify_failed"})));
+                        }
+                        mutate(rows, &request, signer)
+                    })
+                    .await;
+                let (status, value) = transaction_reply(result);
+                return response(status, value);
+            }
+            let read = (|| -> R<(u16, Value)> {
+                if req.method() != Method::Get {
+                    return Ok((404, json!({"error":"not_found"})));
+                }
+                if family == "claim" {
+                    let Some(key) = parts.get(3).and_then(|s| unhex::<32>(s)) else {
+                        return Ok((422, json!({"error":"invalid_request"})));
+                    };
+                    return Ok((
+                        200,
+                        match rows.agent_claim(&key)? {
+                            None => json!({"epoch":0}),
+                            Some(r) => json!({"epoch":r.epoch,"envelope":hex(&r.wire)}),
+                        },
+                    ));
+                }
+                let url = req.url().map_err(|e| RowsError::Storage(e.to_string()))?;
+                let mut after = 0;
+                let mut limit = 128;
+                for (k, v) in url.query_pairs() {
+                    match k.as_ref() {
+                        "after" => after = v.parse().unwrap_or(u64::MAX),
+                        "limit" => limit = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                if !(1..=128).contains(&limit) || after == u64::MAX {
+                    return Ok((422, json!({"error":"invalid_request"})));
+                }
+                let mut entries = Vec::new();
+                let mut bytes = 0;
+                let mut cursor = after;
+                while entries.len() < limit {
+                    let Some(r) = rows.identity_entries(cursor, 1)?.into_iter().next() else {
+                        break;
+                    };
+                    if !entries.is_empty() && bytes + r.wire.len() > 1024 * 1024 {
+                        break;
+                    }
+                    cursor = r.position;
+                    bytes += r.wire.len();
+                    entries.push(json!({"position":r.position,"envelope":hex(&r.wire)}));
+                }
+                Ok((200, json!({"head":rows.identity_head()?,"entries":entries})))
+            })();
+            match read {
+                Ok((status, value)) => response(status, value),
+                Err(e) => {
+                    worker::console_error!("agent sync read unavailable: {}", e);
+                    error(503, "unavailable")
+                }
+            }
+        }
+        .await
+        .or_else(|_| error(503, "unavailable")),
+    )
+}

@@ -204,7 +204,20 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
     matches!(declared, Some(n) if n > limit)
 }
 
+pub(crate) fn is_agent_sync_path(path: &str) -> bool {
+    matches!(
+        path.trim_matches('/').split('/').nth(2),
+        Some("identity-log" | "claim")
+    )
+}
+pub(crate) fn agent_sync_unavailable() -> Result<Response> {
+    Ok(Response::from_json(&serde_json::json!({"error":"unavailable"}))?.with_status(503))
+}
+
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
+    if matches!(route, "identity-log" | "claim") {
+        return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64);
+    }
     matches!(
         route,
         "publish"
@@ -229,6 +242,65 @@ mod guard_tests {
     };
     use crate::auth::CredentialProfile;
     use worker::Method;
+
+    #[test]
+    fn streamed_agent_sync_body_stops_at_cap_plus_one() {
+        use futures_util::{stream, StreamExt};
+        let cap = engram_core::agent_sync::limits::WORKER_BODY_CAP;
+        let consumed = std::cell::Cell::new(0);
+        let stream = stream::iter(vec![Ok(vec![0; cap]), Ok(vec![0; 1]), Ok(vec![0; cap * 2])])
+            .inspect(|_| consumed.set(consumed.get() + 1));
+        assert!(
+            futures_executor::block_on(super::collect_limited_body(stream, cap as u64))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(consumed.get(), 2);
+        let stream = stream::iter(vec![Ok(vec![0; cap])]);
+        assert_eq!(
+            futures_executor::block_on(super::collect_limited_body(stream, cap as u64))
+                .unwrap()
+                .unwrap()
+                .len(),
+            cap
+        );
+    }
+
+    #[test]
+    fn agent_sync_route_policy_and_body_caps() {
+        use crate::auth::CredentialProfile;
+        let cap = engram_core::agent_sync::limits::WORKER_BODY_CAP as u64;
+        for route in ["identity-log", "claim"] {
+            assert_eq!(account_route_content_length_limit(route), Some(cap));
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::AccountJwt, route),
+                Some("device_token_required")
+            );
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::WorkerToken, route),
+                None
+            );
+        }
+        assert!(!content_length_exceeds(Some(cap), cap));
+        assert!(content_length_exceeds(Some(cap + 1), cap));
+        assert!(!content_length_exceeds(None, cap));
+        for (method, path) in [
+            (Method::Post, vec!["a", "id", "identity-log", "append"]),
+            (Method::Post, vec!["a", "id", "claim", "change"]),
+            (Method::Get, vec!["a", "id", "identity-log"]),
+            (Method::Get, vec!["a", "id", "claim", "abcd"]),
+        ] {
+            assert!(matches!(
+                classify_edge_route(&method, &path),
+                EdgeRoute::AccountDo { .. }
+            ));
+        }
+        let r = engram_core::agent_sync::MutationRequest::decode(&vec![0; cap as usize + 1], false);
+        assert!(matches!(
+            r,
+            Err(engram_core::agent_sync::Error::TooLarge { field: "body", .. })
+        ));
+    }
 
     #[test]
     fn receipt_key_requires_hex_encoding_of_at_least_32_bytes() {
@@ -617,6 +689,26 @@ enum EdgeRoute<'a> {
 
 fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
     match (method, segments) {
+        (Method::Get, ["a", account_id, "identity-log"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "identity-log",
+            trailing_segment: None,
+        },
+        (Method::Get, ["a", account_id, "claim", key]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "claim",
+            trailing_segment: Some(key),
+        },
+        (Method::Post, ["a", account_id, "identity-log", "append"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "identity-log",
+            trailing_segment: Some("append"),
+        },
+        (Method::Post, ["a", account_id, "claim", "change"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "claim",
+            trailing_segment: Some("change"),
+        },
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (
@@ -671,6 +763,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let path = req.path();
     match fetch_inner(req, env, ctx).await {
         Ok(response) => Ok(response),
+        Err(error) if is_agent_sync_path(&path) => {
+            console_error!("agent sync edge request unavailable: {error}");
+            agent_sync_unavailable()
+        }
         Err(error) => internal_error(&format!("edge {method} {path}"), &error),
     }
 }
@@ -760,7 +856,7 @@ pub(crate) fn account_route_credential_denial(
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "generations"
-            | "purge",
+            | "purge" | "identity-log" | "claim",
         ) => Some("device_token_required"),
         _ => None,
     }
@@ -952,6 +1048,12 @@ async fn forward_to_account_do(
     }
     if let Some(limit) = account_route_content_length_limit(route) {
         if let Some(response) = precheck_content_length(&req, limit) {
+            if matches!(route, "identity-log" | "claim") {
+                return Ok(Response::from_json(
+                    &serde_json::json!({"error":"too_large","field":"body"}),
+                )?
+                .with_status(413));
+            }
             return response;
         }
     }
@@ -969,6 +1071,12 @@ async fn forward_to_account_do(
     if !matches!(req.method(), Method::Get | Method::Head) {
         let limit = account_route_content_length_limit(route).unwrap_or(MAX_SIGNED_OP_BYTES);
         let Some(body) = read_limited_body(&mut req, limit).await? else {
+            if matches!(route, "identity-log" | "claim") {
+                return Ok(Response::from_json(
+                    &serde_json::json!({"error":"too_large","field":"body"}),
+                )?
+                .with_status(413));
+            }
             return Response::error("body exceeds maximum request size", 413);
         };
         init.with_body(Some(body.into()));
@@ -1089,15 +1197,22 @@ fn canonical_account_id(account: &str) -> bool {
 
 /// Bound accumulation even when a chunked request has no declared length.
 async fn read_limited_body(req: &mut Request, limit: u64) -> Result<Option<Vec<u8>>> {
+    collect_limited_body(req.stream()?, limit).await
+}
+
+async fn collect_limited_body<S>(mut stream: S, limit: u64) -> Result<Option<Vec<u8>>>
+where
+    S: futures_util::Stream<Item = Result<Vec<u8>>> + Unpin,
+{
     use futures_util::StreamExt;
-    let mut stream = req.stream()?;
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if body.len().saturating_add(chunk.len()) as u64 > limit {
+        let remaining = limit.saturating_add(1).saturating_sub(body.len() as u64);
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining as usize)]);
+        if body.len() as u64 > limit {
             return Ok(None);
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(Some(body))
 }
