@@ -1642,6 +1642,7 @@ impl CloudTarget {
             remaining
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
+        eprintln!("session lease mutation operation={operation} session={} at={} server_now={} expiry={} remaining_ms={} budget_ms={} deadline={}", body["session_ref"], now_ms(), before["nowDoMs"], before["expiryDoMs"], expiry.unwrap_or(0).saturating_sub(before["nowDoMs"].as_u64().unwrap_or(0)), budget, now_ms().saturating_add(budget));
         let timeout = || {
             deadline
                 .checked_duration_since(std::time::Instant::now())
@@ -1655,7 +1656,12 @@ impl CloudTarget {
         let result = fenced_write_bounded(
             &format!("session {operation}"),
             2,
-            || self.session_once_with_timeout(account_id, body, timeout()?),
+            || {
+                let send_at = now_ms();
+                let reply = self.session_once_with_timeout(account_id, body, timeout()?);
+                eprintln!("session lease mutation operation={operation} session={} send_at={send_at} reply_at={} result={:?}", body["session_ref"], now_ms(), reply.as_ref().map(session_lease_diagnostic));
+                reply
+            },
             || {
                 let status = retry_on_transport(
                     "lease mutation readback",
@@ -2305,6 +2311,19 @@ fn publish_request_name(request: &client_ops::PublishRequest) -> &'static str {
         PublishRequest::HeadCasCommit { .. } => "head commit",
         PublishRequest::JournalAppend { .. } => "journal append",
     }
+}
+
+/// Keep renewal timelines small: token headers and protected roots can grow,
+/// but only these fields explain lease ownership and its remaining lifetime.
+fn session_lease_diagnostic(status: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "nowDoMs": status["nowDoMs"],
+        "expiryDoMs": status["expiryDoMs"],
+        "term": status["term"],
+        "holder": status["holder"],
+        "currentAcquireId": status["currentAcquireId"],
+        "unexpired": status["unexpired"],
+    })
 }
 
 /// Whether a `/session` operation may be resent unchanged after a lost reply.

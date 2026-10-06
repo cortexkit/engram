@@ -1154,6 +1154,18 @@ impl WorkerHarness {
         &self.persist_dir
     }
 
+    /// Open a child-process diagnostic log that will be copied into failure bundles.
+    pub fn diagnostic_log(&self, name: &str) -> std::io::Result<fs::File> {
+        assert!(
+            !name.is_empty() && !name.contains(['/', '\\']),
+            "diagnostic log needs a file name"
+        );
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join(name))
+    }
+
     /// Restarting the local runtime is the only supported way to force a cold
     /// Durable Object while preserving its SQLite storage. The first account
     /// mutation after this method returns therefore enters through the real
