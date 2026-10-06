@@ -1089,100 +1089,6 @@ impl CloudTailUploader {
     }
 }
 
-const UNRESOLVED_TOKEN_CAS_AUTHORIZATION_FIELD: &str = "unresolvedTokenCasAuthorizationSeq";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnresolvedAuthorizationField {
-    Absent,
-    Present(Option<u64>),
-    Malformed,
-}
-
-fn unresolved_authorization_field(state: &serde_json::Value) -> UnresolvedAuthorizationField {
-    match state.get(UNRESOLVED_TOKEN_CAS_AUTHORIZATION_FIELD) {
-        None => UnresolvedAuthorizationField::Absent,
-        Some(serde_json::Value::Null) => UnresolvedAuthorizationField::Present(None),
-        Some(value) => value
-            .as_u64()
-            .map(|sequence| UnresolvedAuthorizationField::Present(Some(sequence)))
-            .unwrap_or(UnresolvedAuthorizationField::Malformed),
-    }
-}
-
-fn reconcile_authorize_failure<F>(
-    store: &EngramStore,
-    session_ref: [u8; 16],
-    error: crate::cloud::CloudError,
-    read_state: F,
-) -> UploadError
-where
-    F: FnOnce() -> Result<serde_json::Value, crate::cloud::CloudError>,
-{
-    let ambiguous = matches!(&error, crate::cloud::CloudError::Http(_));
-    let original = upload_cloud_error(error);
-    if !ambiguous {
-        return original;
-    }
-    let Ok(state) = read_state() else {
-        return original;
-    };
-    let sequence = match unresolved_authorization_field(&state) {
-        UnresolvedAuthorizationField::Present(Some(sequence)) => sequence,
-        UnresolvedAuthorizationField::Absent => {
-            // Worker deployment is independent from the module. An older live
-            // Worker omits this field, so absence means UNKNOWN, never "no
-            // unresolved authorization". Preserve the original transport
-            // error and the durable acknowledgement until the read contract is
-            // actually available server-side.
-            return original;
-        }
-        UnresolvedAuthorizationField::Present(None) | UnresolvedAuthorizationField::Malformed => {
-            return original;
-        }
-    };
-    let current = match store.get_lease_state(session_ref) {
-        Ok(Some(row)) => row.ack_through_seq,
-        Ok(None) => {
-            return UploadError::Rejected("authorization readback has no local lease state".into());
-        }
-        Err(error) => {
-            return UploadError::Rejected(format!(
-                "authorization readback could not read local acknowledgement: {error:?}"
-            ));
-        }
-    };
-    if sequence > current {
-        if let Err(error) = store.ack_through_seq(session_ref, sequence) {
-            return UploadError::Rejected(format!(
-                "authorization readback could not persist acknowledgement: {error:?}"
-            ));
-        }
-    }
-    original
-}
-
-fn authorize_and_dispatch_token_cas<A, P, S>(
-    authorize: A,
-    persist_ack: P,
-    send: S,
-) -> Result<u64, UploadError>
-where
-    A: FnOnce() -> Result<engram_core::cloud::session_gateway::SessionHandle, UploadError>,
-    P: FnOnce(u64) -> Result<(), UploadError>,
-    S: FnOnce(engram_core::cloud::session_gateway::SessionHandle) -> Result<(), UploadError>,
-{
-    let handle = authorize()?;
-    let authorization_seq = handle.authorization_seq;
-    // An acknowledgement says that this client observed the account DO's
-    // authorization, not that the session operation landed. Holding the signed
-    // handle proves observation, so persist its sequence before contacting the
-    // session DO. A downstream refusal must not erase a durable fact from the
-    // first server and leave the next authorization permanently gated.
-    persist_ack(authorization_seq)?;
-    send(handle)?;
-    Ok(authorization_seq)
-}
-
 impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     fn cas(
         &mut self,
@@ -1220,6 +1126,10 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                     "protected-union intent persistence failed: {error:?}"
                 ))
             })?;
+        // The Worker checks the lease term while replacing the token head; this
+        // route does not issue a separate authorization sequence to acknowledge.
+        // Confirm the exact head, attest its protected objects and persist the
+        // existing acknowledgement before returning, so no extra loop is needed.
         let mutation = self.target.session_request(
             self.account_id,
             &serde_json::json!({

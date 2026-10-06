@@ -5088,6 +5088,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         }
         let mut offsets = std::collections::BTreeMap::from([("host", 0u64), ("mc", 0u64)]);
         let mut expected = Vec::new();
+        let mut confirmed_token_seq = 0;
         for turn in 0..270u64 {
             let label = if turn % 3 == 0 { "mc" } else { "host" };
             let raw = [turn.to_le_bytes().to_vec(), vec![0, 255, 0]].concat();
@@ -5115,6 +5116,21 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
             offsets.insert(label, offset + raw.len() as u64);
             assert_eq!(reply["result"]["durableOffset"], offsets[label]);
             expected.push(json!({"stream": label, "offset": offset, "walBytes": encoded}));
+            if turn == 128 || turn == 269 {
+                // Two successive checkpoints exercise the production publisher,
+                // including readback and attestation, rather than a helper mock.
+                tokio::task::block_in_place(|| {
+                    client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&a_keys, "device_seed")), bytes::<32>(&a_keys, "control_head"), a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+                    let response = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&a_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap();
+                    assert_eq!(response.status, 200, "{}", response.text());
+                    let status = response.json().unwrap();
+                    let seq = status["tokenSeq"].as_u64().expect("published token sequence");
+                    assert!(seq > confirmed_token_seq, "the next production CAS must not remain unresolved: {status}");
+                    assert_eq!(status["outboxRefused"], json!([]), "{status}");
+                    assert!(!status["attestedRoots"].as_array().unwrap().is_empty(), "{status}");
+                    confirmed_token_seq = seq;
+                });
+            }
         }
         let covered = rpc(&mut a_stream, a_route, 400, "session.admit", params.clone()).await;
         assert_eq!(covered["result"]["classification"]["cloudDurable"], true, "{covered}");
