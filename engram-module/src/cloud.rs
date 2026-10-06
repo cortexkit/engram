@@ -1582,8 +1582,8 @@ impl CloudTarget {
     }
 
     /// Send one `/session` operation. Operations whose exact replay the Worker
-    /// answers as success are retried after a transport loss; the rest are sent
-    /// once (see `session_operation_replays`).
+    /// answers as success are retried after a transport loss. Lease mutations
+    /// reconcile before one resend; other non-replayable operations send once.
     pub fn session_request(
         &self,
         account_id: [u8; 16],
@@ -1593,13 +1593,8 @@ impl CloudTarget {
             .get("operation")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        // The lease adapter reads holder, term, and expiry after each send
-        // to decide whether renewal landed. A single short attempt leaves
-        // enough of the 60-second lifetime for that authoritative read.
-        if operation.starts_with("lease_") {
-            return self
-                .session_once(account_id, body)
-                .map_err(AttemptError::into_cloud_error);
+        if matches!(operation, "lease_acquire" | "lease_renew" | "lease_release") {
+            return self.session_lease_mutation(account_id, body);
         }
         if session_operation_replays(operation) {
             retrying(&format!("session {operation}"), || {
@@ -1611,10 +1606,104 @@ impl CloudTarget {
         }
     }
 
+    fn session_lease_mutation(
+        &self,
+        account_id: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CloudError> {
+        let read_body = serde_json::json!({
+            "operation": "lease_read", "session_ref": body["session_ref"],
+        });
+        let read_started = std::time::Instant::now();
+        let before = self.session_request(account_id, &read_body)?;
+        let operation = body["operation"].as_str().unwrap_or_default();
+        // The original five-second attempt left room for readback within the
+        // 60-second lease lifetime. Use the server's remaining lifetime instead:
+        // a stalled renew must not consume the expiry margin or resend after it.
+        let expiry = if operation == "lease_acquire" {
+            body["expires_at"].as_u64()
+        } else {
+            before["expiryDoMs"].as_u64()
+        };
+        let remaining = expiry
+            .zip(before["nowDoMs"].as_u64())
+            .map(|(expiry, now)| {
+                expiry
+                    .saturating_sub(now)
+                    .saturating_sub(if operation == "lease_renew" { 2_000 } else { 0 })
+                    .saturating_sub(read_started.elapsed().as_millis() as u64)
+            })
+            .unwrap_or(0);
+        // Release is fenced by term, not expiry; an already expired lease can
+        // still be released without authorizing any subsequent publication.
+        let budget = if operation == "lease_release" {
+            30_000
+        } else {
+            remaining
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
+        let timeout = || {
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .map(|remaining| remaining.min(std::time::Duration::from_secs(15)))
+                .ok_or_else(|| {
+                    CloudError::Http("lease reconciliation expiry margin exhausted".into())
+                })
+        };
+        let mut landed_status = None;
+        let result = fenced_write_bounded(
+            &format!("session {operation}"),
+            2,
+            || self.session_once_with_timeout(account_id, body, timeout()?),
+            || {
+                let status = retry_on_transport(
+                    "lease mutation readback",
+                    |retry_at| {
+                        let wait =
+                            std::time::Duration::from_millis(retry_at.saturating_sub(now_ms()));
+                        if timeout()? <= wait {
+                            return Err(CloudError::Http(
+                                "lease readback retry would exhaust expiry margin".into(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                    || self.session_once_with_timeout(account_id, &read_body, timeout()?),
+                )
+                .map(|(status, _)| status)
+                .map_err(|error| error.into_cloud_error("lease mutation readback"))?;
+                let landing = lease_mutation_landing(body, &before, &status)?;
+                if landing == Landing::Landed {
+                    landed_status = Some(status);
+                }
+                Ok(landing)
+            },
+        )?;
+        match result {
+            Fenced::Answered(status) => Ok(status),
+            Fenced::LandedUnanswered => landed_status
+                .ok_or_else(|| CloudError::Http("lease readback omitted landed status".into())),
+        }
+    }
+
     fn session_once(
         &self,
         account_id: [u8; 16],
         body: &serde_json::Value,
+    ) -> Result<serde_json::Value, AttemptError> {
+        self.session_once_with_timeout(
+            account_id,
+            body,
+            std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS),
+        )
+    }
+
+    fn session_once_with_timeout(
+        &self,
+        account_id: [u8; 16],
+        body: &serde_json::Value,
+        timeout: std::time::Duration,
     ) -> Result<serde_json::Value, AttemptError> {
         let pseudonym = self
             .mint_creds
@@ -1629,16 +1718,7 @@ impl CloudTarget {
         let reply = exchange(
             self.client()
                 .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
-                .timeout(
-                    if body["operation"]
-                        .as_str()
-                        .is_some_and(|operation| operation.starts_with("lease_"))
-                    {
-                        std::time::Duration::from_secs(5)
-                    } else {
-                        std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS)
-                    },
-                )
+                .timeout(timeout)
                 .bearer_auth(self.bearer())
                 .header("content-type", "application/json")
                 .header("x-engram-device-pseudonym", hex(&pseudonym))
@@ -2115,6 +2195,15 @@ enum Fenced<T> {
 /// with a blind resend.
 fn fenced_write<T>(
     what: &str,
+    mutate: impl FnMut() -> Result<T, AttemptError>,
+    readback: impl FnMut() -> Result<Landing, CloudError>,
+) -> Result<Fenced<T>, CloudError> {
+    fenced_write_bounded(what, TRANSPORT_ATTEMPTS, mutate, readback)
+}
+
+fn fenced_write_bounded<T>(
+    what: &str,
+    attempts: u32,
     mut mutate: impl FnMut() -> Result<T, AttemptError>,
     mut readback: impl FnMut() -> Result<Landing, CloudError>,
 ) -> Result<Fenced<T>, CloudError> {
@@ -2132,10 +2221,10 @@ fn fenced_write<T>(
                 );
                 return Ok(Fenced::LandedUnanswered);
             }
-            Ok(Landing::NotLanded) if attempt_number < TRANSPORT_ATTEMPTS => {
+            Ok(Landing::NotLanded) if attempt_number < attempts => {
                 let backoff = transport_backoff(attempt_number);
                 eprintln!(
-                    "engram: {what} lost transport on attempt {attempt_number}/{TRANSPORT_ATTEMPTS} and readback shows it did not land; retry in {}ms: {detail}",
+                    "engram: {what} lost transport on attempt {attempt_number}/{attempts} and readback shows it did not land; retry in {}ms: {detail}",
                     backoff.as_millis()
                 );
                 std::thread::sleep(backoff);
@@ -2230,9 +2319,9 @@ fn publish_request_name(request: &client_ops::PublishRequest) -> &'static str {
 /// (engram-core cloud/rows.rs:session_claim).
 ///
 /// No for `lease_renew` (a resend is refused `lease_expiry_not_advanced`) and
-/// `lease_release` (a resend finds no lease): both are fenced, and their
-/// callers in session/lease_driver.rs already read the lease back after a
-/// failure. Any operation not named here is sent once.
+/// `lease_release` (a resend finds a cleared holder): both are fenced. Lease
+/// mutations use readback-before-resend even for acquire, so a forced acquire
+/// cannot supersede a successor after a lost response. Unknown operations send once.
 fn session_operation_replays(operation: &str) -> bool {
     matches!(
         operation,
@@ -2242,6 +2331,82 @@ fn session_operation_replays(operation: &str) -> bool {
             | "session_roots_attest"
             | "session_claim_batch"
     )
+}
+
+/// Reconcile only the lease identity and expiry, not changing token/outbox data.
+/// Acquire replays are no-ops only for the same ID, holder *and* expiry;
+/// renew and release replays are refused once applied by the Worker.
+fn lease_mutation_landing(
+    body: &serde_json::Value,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Result<Landing, CloudError> {
+    let holder = serde_json::from_value::<[u8; 16]>(body["holder"].clone())
+        .map(|holder| hex(&holder))
+        .map_err(|_| CloudError::Http("invalid lease holder".into()))?;
+    let same_identity = after["holder"] == holder && after["term"] == body["term"];
+    let landed = match body["operation"].as_str() {
+        Some("lease_acquire") => {
+            let id = serde_json::from_value::<[u8; 16]>(body["acquire_id"].clone())
+                .map(|id| hex(&id))
+                .map_err(|_| CloudError::Http("invalid lease acquire ID".into()))?;
+            after["currentAcquireId"] == id
+                && after["holder"] == holder
+                && after["expiryDoMs"] == body["expires_at"]
+                && after["unexpired"] == true
+        }
+        Some("lease_renew") => {
+            same_identity
+                && after["unexpired"] == true
+                && after["currentAcquireId"] == before["currentAcquireId"]
+                && after["expiryDoMs"]
+                    .as_u64()
+                    .zip(body["expires_at"].as_u64())
+                    .is_some_and(|(observed, requested)| observed >= requested)
+        }
+        Some("lease_release") => {
+            after["term"] == body["term"]
+                && after["currentAcquireId"] == before["currentAcquireId"]
+                && after["holder"].is_null()
+                && after["expiryDoMs"] == 0
+        }
+        _ => false,
+    };
+    if landed {
+        return Ok(Landing::Landed);
+    }
+    let unchanged = ["holder", "term", "currentAcquireId", "expiryDoMs"]
+        .iter()
+        .all(|field| before.get(field).is_some() && before[field] == after[field]);
+    let eligible = match body["operation"].as_str() {
+        // The Worker remembers acquire_id only in the current lease row. A
+        // forced replay could evict a successor that arrives after this read;
+        // reconcile a landed force, but never resend an unconfirmed one.
+        Some("lease_acquire") => {
+            body["force"] == false
+                && body["expires_at"]
+                    .as_u64()
+                    .zip(after["nowDoMs"].as_u64())
+                    .is_some_and(|(expiry, now)| expiry > now)
+        }
+        Some("lease_renew") => {
+            same_identity
+                && after["unexpired"] == true
+                && after["expiryDoMs"]
+                    .as_u64()
+                    .zip(body["expires_at"].as_u64())
+                    .is_some_and(|(observed, requested)| observed < requested)
+        }
+        Some("lease_release") => same_identity,
+        _ => false,
+    };
+    if unchanged && eligible {
+        Ok(Landing::NotLanded)
+    } else {
+        Err(CloudError::Http(
+            "lease identity or expiry changed; refusing ambiguous resend".into(),
+        ))
+    }
 }
 
 /// The `code` of a typed Worker refusal (`{"code": ...}`), if the body is one.
@@ -6200,3 +6365,7 @@ mod paging_and_pin_tests {
         assert_eq!(server.join().unwrap(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "cloud_lease_tests.rs"]
+mod lease_tests;

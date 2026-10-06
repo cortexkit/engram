@@ -815,6 +815,9 @@ impl LeaseTransport for CloudLeaseTransport {
                 "force": force,
             }),
         );
+        if let Err(crate::cloud::CloudError::Rejected(_, _)) = &mutation {
+            return Err(cloud_transport_error(mutation.unwrap_err()));
+        }
         let readback = self.signed_read(self.session_ref);
         match readback {
             Ok(read)
@@ -858,6 +861,9 @@ impl LeaseTransport for CloudLeaseTransport {
                 "expires_at": expires_at,
             }),
         );
+        if let Err(crate::cloud::CloudError::Rejected(_, _)) = &mutation {
+            return Err(cloud_transport_error(mutation.unwrap_err()));
+        }
         let readback = self.signed_read(self.session_ref);
         match readback {
             Ok(read)
@@ -899,6 +905,9 @@ impl LeaseTransport for CloudLeaseTransport {
                 "term": term,
             }),
         );
+        if let Err(crate::cloud::CloudError::Rejected(_, _)) = &mutation {
+            return Err(cloud_transport_error(mutation.unwrap_err()));
+        }
         let readback = self.target.session_request(
             self.account_id,
             &serde_json::json!({
