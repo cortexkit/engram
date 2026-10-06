@@ -2056,6 +2056,16 @@ struct V2SessionWatermarkSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2IndexRegistrationSqlRow {
+    wire: String,
+}
+#[derive(Debug, Clone, Deserialize)]
+struct V2IndexChildSqlRow {
+    child_id: Vec<u8>,
+    kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2SessionRootSqlRow {
     #[serde(with = "serde_bytes")]
     object_id: Vec<u8>,
@@ -2620,6 +2630,9 @@ impl<B: SqlBackend> SqlRows<B> {
             // non-empty" by the one effect that writes either.
             "CREATE TABLE IF NOT EXISTS v2_reseed_pending (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_index_registrations (index_id BLOB PRIMARY KEY, wire TEXT NOT NULL, finalized INTEGER NOT NULL, level INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_index_members (index_id BLOB NOT NULL, child_id BLOB NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(index_id,child_id))",
+            "CREATE INDEX IF NOT EXISTS v2_index_members_child ON v2_index_members(child_id,index_id)",
             "CREATE TABLE IF NOT EXISTS v2_session_roots (session_ref BLOB NOT NULL, device BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,device,object_id))",
             "CREATE INDEX IF NOT EXISTS v2_session_roots_object ON v2_session_roots(object_id)",
             "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
@@ -3033,6 +3046,8 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::InsertChain(row) => ("INSERT OR REPLACE INTO v2_control_chain (seq,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(row.seq)?), SqlParam::Blob(row.wire.clone())]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetReseedPending(_) => unreachable!("handled above"),
+            Effect::UpsertIndexRegistration(row) => ("INSERT OR REPLACE INTO v2_index_registrations(index_id,wire,finalized,level) VALUES(?,?,?,?)", vec![SqlParam::Blob(row.index_id.to_vec()), SqlParam::Text(serde_json::to_string(row).map_err(|e| RowsError::Storage(e.to_string()))?), SqlParam::Integer(i64::from(row.finalized)), SqlParam::Integer(if row.level == IndexLevel::Leaf {0} else {1})]),
+            Effect::InsertIndexChild { index_id, child } => ("INSERT OR IGNORE INTO v2_index_members(index_id,child_id,kind) VALUES(?,?,?)", vec![SqlParam::Blob(index_id.to_vec()), SqlParam::Blob(child.child_id.to_vec()), SqlParam::Text(serde_json::to_string(&child.kind).map_err(|e| RowsError::Storage(e.to_string()))?)]),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(sql_i64(row.watermark)?)]),
             Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
@@ -3971,12 +3986,61 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         }))
     }
 
+    fn index_registration(&self, id: &ObjectId) -> R<Option<IndexRegistration>> {
+        let rows = self
+            .counting
+            .query_typed::<V2IndexRegistrationSqlRow>(
+                "SELECT wire FROM v2_index_registrations WHERE index_id=?",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| serde_json::from_str(&r.wire).map_err(|e| RowsError::Storage(e.to_string())))
+            .transpose()
+    }
+    fn index_child(&self, id: &ObjectId, child: &ObjectId) -> R<Option<IndexChild>> {
+        let rows = self
+            .counting
+            .query_typed::<V2IndexChildSqlRow>(
+                "SELECT child_id,kind FROM v2_index_members WHERE index_id=? AND child_id=?",
+                &[SqlParam::Blob(id.to_vec()), SqlParam::Blob(child.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| {
+                Ok(IndexChild {
+                    child_id: fixed(r.child_id.clone(), "child_id")?,
+                    kind: serde_json::from_str(&r.kind)
+                        .map_err(|e| RowsError::Storage(e.to_string()))?,
+                })
+            })
+            .transpose()
+    }
+    fn index_children(&self, id: &ObjectId, after: Option<ObjectId>) -> R<Vec<IndexChild>> {
+        let (sql, params) = match after {
+            Some(after) => ("SELECT child_id,kind FROM v2_index_members WHERE index_id=? AND child_id>? ORDER BY child_id LIMIT 30", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(after.to_vec())]),
+            None => ("SELECT child_id,kind FROM v2_index_members WHERE index_id=? ORDER BY child_id LIMIT 30", vec![SqlParam::Blob(id.to_vec())]),
+        };
+        self.counting
+            .query_typed::<V2IndexChildSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?
+            .iter()
+            .map(|r| {
+                Ok(IndexChild {
+                    child_id: fixed(r.child_id.clone(), "child_id")?,
+                    kind: serde_json::from_str(&r.kind)
+                        .map_err(|e| RowsError::Storage(e.to_string()))?,
+                })
+            })
+            .collect()
+    }
+
     fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
         let rows = self
             .counting
             .query_typed::<V2SessionRootSqlRow>(
-                "SELECT object_id FROM v2_session_roots WHERE object_id=? LIMIT 1",
-                &[SqlParam::Blob(object_id.to_vec())],
+                "SELECT object_id FROM v2_session_roots WHERE object_id=? OR object_id IN (SELECT m.index_id FROM v2_index_members m JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 WHERE m.child_id=?) OR object_id IN (SELECT s.index_id FROM v2_index_members c JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0 JOIN v2_index_members s ON s.child_id=c.index_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 WHERE c.child_id=?) LIMIT 1",
+                &[SqlParam::Blob(object_id.to_vec()), SqlParam::Blob(object_id.to_vec()), SqlParam::Blob(object_id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
         Ok(!rows.is_empty())
@@ -4732,5 +4796,213 @@ impl<B: SqlBackend> SqlRows<B> {
             return Err(RowsError::Conflict("purge_in_progress".into()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_membership_tests {
+    use super::*;
+    use engram_core::cloud::rows::{
+        declare_index, finalize_index, register_index_chunk, IndexChildKind,
+    };
+    use std::sync::{Arc, Mutex};
+    struct IndexSqlEnvironment {
+        connection: Mutex<rusqlite::Connection>,
+    }
+
+    impl IndexSqlEnvironment {
+        fn new() -> Self {
+            Self {
+                connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+            }
+        }
+    }
+
+    fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
+        match value {
+            SqlParam::Integer(value) => (*value).into(),
+            SqlParam::Float(value) => (*value).into(),
+            SqlParam::Text(value) => value.clone().into(),
+            SqlParam::Blob(value) => value.clone().into(),
+            SqlParam::Boolean(value) => i64::from(*value).into(),
+            SqlParam::Null => rusqlite::types::Value::Null,
+        }
+    }
+
+    impl SqlBackend for IndexSqlEnvironment {
+        fn begin_atomic(&self) -> Result<(), String> {
+            self.connection
+                .lock()
+                .unwrap()
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|error| error.to_string())
+        }
+
+        fn commit_atomic(&self) -> Result<(), String> {
+            self.connection
+                .lock()
+                .unwrap()
+                .execute_batch("COMMIT")
+                .map_err(|error| error.to_string())
+        }
+
+        fn rollback_atomic(&self) -> Result<(), String> {
+            self.connection
+                .lock()
+                .unwrap()
+                .execute_batch("ROLLBACK")
+                .map_err(|error| error.to_string())
+        }
+
+        fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+            self.connection
+                .lock()
+                .unwrap()
+                .execute(
+                    sql,
+                    rusqlite::params_from_iter(params.iter().map(sql_value)),
+                )
+                .map(|count| count as u64)
+                .map_err(|error| error.to_string())
+        }
+
+        fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+            let connection = self.connection.lock().unwrap();
+            let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
+            let names = statement
+                .column_names()
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(params.iter().map(sql_value)),
+                    |row| {
+                        let mut object = serde_json::Map::new();
+                        for (index, name) in names.iter().enumerate() {
+                            let value = match row.get_ref(index)? {
+                                rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                                rusqlite::types::ValueRef::Integer(value) => value.into(),
+                                rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
+                                rusqlite::types::ValueRef::Text(value) => {
+                                    String::from_utf8_lossy(value).into_owned().into()
+                                }
+                                rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
+                            };
+                            object.insert(name.clone(), value);
+                        }
+                        Ok(serde_json::to_vec(&object).unwrap())
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())
+        }
+
+        fn query_typed<T: for<'de> serde::Deserialize<'de>>(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> Result<(Vec<T>, usize), String> {
+            let raw = self.query_rows(sql, params)?;
+            let count = raw.len();
+            let decoded = raw
+                .iter()
+                .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((decoded, count))
+        }
+    }
+
+    #[test]
+    fn sql_membership_is_paged_finalized_and_two_levels_only() {
+        let backend = Arc::new(IndexSqlEnvironment::new());
+        let mut rows = SqlRows::new(CountingSql::new(
+            backend,
+            RequestCounters::new(Arc::new(InstanceGauge::new("index-membership".into()))),
+        ));
+        rows.prepare_publish_schema().unwrap();
+        let leaf = [60; 16];
+        let super_id = [61; 16];
+        let children: Vec<_> = (0..31)
+            .map(|n| IndexChild {
+                child_id: [n; 16],
+                kind: IndexChildKind::Slab,
+            })
+            .collect();
+        let mut hash = blake3::Hasher::new();
+        for c in &children {
+            hash.update(&c.child_id);
+        }
+        let declaration = IndexRegistration {
+            index_id: leaf,
+            level: IndexLevel::Leaf,
+            child_count: 31,
+            set_digest: *hash.finalize().as_bytes(),
+            finalized: false,
+        };
+        rows.apply(&declare_index(&rows, declaration.clone()).unwrap())
+            .unwrap();
+        rows.apply(&register_index_chunk(&rows, leaf, &children[..30]).unwrap())
+            .unwrap();
+        rows.apply(&[Effect::InsertSessionRoot {
+            session_ref: [1; 16],
+            device: [2; 16],
+            object_id: leaf,
+        }])
+        .unwrap();
+        assert!(!rows.session_root_protected(&[0; 16]).unwrap());
+        assert!(finalize_index(&rows, leaf).is_err());
+        rows.apply(&register_index_chunk(&rows, leaf, &children[30..]).unwrap())
+            .unwrap();
+        assert_eq!(rows.index_children(&leaf, None).unwrap().len(), 30);
+        assert_eq!(rows.index_children(&leaf, Some([29; 16])).unwrap().len(), 1);
+        rows.apply(&finalize_index(&rows, leaf).unwrap()).unwrap();
+        assert!(declare_index(&rows, declaration).unwrap().is_empty());
+        assert!(rows.session_root_protected(&[0; 16]).unwrap());
+        rows.apply(&[Effect::RemoveSessionRoot {
+            session_ref: [1; 16],
+            device: [2; 16],
+            object_id: leaf,
+        }])
+        .unwrap();
+        let declaration = IndexRegistration {
+            index_id: super_id,
+            level: IndexLevel::Super,
+            child_count: 1,
+            set_digest: *blake3::hash(&leaf).as_bytes(),
+            finalized: false,
+        };
+        rows.apply(&declare_index(&rows, declaration).unwrap())
+            .unwrap();
+        rows.apply(
+            &register_index_chunk(
+                &rows,
+                super_id,
+                &[IndexChild {
+                    child_id: leaf,
+                    kind: IndexChildKind::LeafIndex,
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        rows.apply(&finalize_index(&rows, super_id).unwrap())
+            .unwrap();
+        rows.apply(&[Effect::InsertSessionRoot {
+            session_ref: [1; 16],
+            device: [2; 16],
+            object_id: super_id,
+        }])
+        .unwrap();
+        assert!(rows.session_root_protected(&leaf).unwrap());
+        assert!(rows.session_root_protected(&[0; 16]).unwrap());
+        rows.apply(&[Effect::RemoveSessionRoot {
+            session_ref: [1; 16],
+            device: [2; 16],
+            object_id: super_id,
+        }])
+        .unwrap();
+        assert!(!rows.session_root_protected(&[0; 16]).unwrap());
     }
 }
