@@ -105,6 +105,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
     };
+    match rows.account_exists() {
+        Ok(false) if !matches!(&request, LifecycleRequest::GenesisCreate { .. }) => {
+            return Some(typed_error(404, "account_not_found"));
+        }
+        Err(error) => return Some(crate::internal_error("lifecycle existence", &error)),
+        _ => {}
+    }
     let account_id = req.path().split('/').nth(2).and_then(hex_to_array::<16>);
     let Some(account_id) = account_id else {
         return Some(typed_error(400, "bad_account_id"));

@@ -185,6 +185,30 @@ impl EngramAccountDo {
                 .await?;
             return Ok(());
         }
+        if !rows
+            .account_exists()
+            .map_err(|e| Error::RustError(e.to_string()))?
+        {
+            if let Some(followup) = self
+                .state
+                .storage()
+                .get::<purge_lifecycle::Followup>("purge_followup")
+                .await?
+            {
+                self.state
+                    .storage()
+                    .set_alarm(
+                        followup
+                            .deadline
+                            .saturating_sub(Date::now().as_millis())
+                            .max(1) as i64,
+                    )
+                    .await?;
+            } else {
+                self.state.storage().delete_alarm().await?;
+            }
+            return Ok(());
+        }
         let expiry = match rows.task(rows_sql::TaskKind::ExpirySweep) {
             Ok(task) => task,
             Err(_) => {
@@ -311,10 +335,33 @@ impl DurableObject for EngramAccountDo {
             Ok(response) => Ok(response),
             Err(error) => {
                 console_error!("account /alarm failed: {error}");
-                // When a schema read fails, the next task's deadline may be
-                // unavailable. Arm a fallback wake before returning the error.
-                if let Err(rearm_error) = self.state.storage().set_alarm(1000i64).await {
-                    console_error!("account /alarm retry could not be armed: {rearm_error}");
+                // Only enrolled accounts or unfinished purges own recurring work.
+                // Unknown objects rely on the runtime's exception retry, not a new alarm.
+                #[cfg(target_arch = "wasm32")]
+                let backend = Arc::new(self.state.storage().sql());
+                #[cfg(not(target_arch = "wasm32"))]
+                let backend = Arc::new(rows_sql::MockSqlBackend::new());
+                let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(
+                    backend,
+                    rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
+                ));
+                let owns_work = rows.account_exists().unwrap_or(false)
+                    || self
+                        .state
+                        .storage()
+                        .get::<purge_lifecycle::Followup>("purge_followup")
+                        .await?
+                        .is_some()
+                    || self
+                        .state
+                        .storage()
+                        .get::<u64>("purge_usage_frozen_at")
+                        .await?
+                        .is_some();
+                if owns_work {
+                    if let Err(rearm_error) = self.state.storage().set_alarm(1000i64).await {
+                        console_error!("account /alarm retry could not be armed: {rearm_error}");
+                    }
                 }
                 // Cloudflare retries uncaught alarm exceptions with backoff
                 // (starting at two seconds, up to six retries).
@@ -386,6 +433,34 @@ impl EngramAccountDo {
             return Response::ok("purged");
         }
 
+        let enrolled = rows
+            .account_exists()
+            .map_err(|e| Error::RustError(e.to_string()))?;
+        if !enrolled {
+            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
+                && req.path().ends_with("/test-usage")
+            {
+                let response = self.test_usage_route(&mut req, &rows).await?;
+                return self.attach_test_counters(response, &counters);
+            }
+            if req.method() != Method::Post || !req.path().ends_with("/lifecycle") {
+                let mut response = Response::error("account not found", 404)?;
+                if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                    response.headers_mut().set(
+                        "x-engram-test-alarm",
+                        if self.state.storage().get_alarm().await?.is_some() {
+                            "armed"
+                        } else {
+                            "none"
+                        },
+                    )?;
+                }
+                return self.attach_test_counters(response, &counters);
+            }
+            rows.prepare_unenrolled_schema()
+                .map_err(|e| Error::RustError(e.to_string()))?;
+        }
+
         // A client request the edge forwarded (it marks them), or the first of
         // the two hops an unauthenticated sync request makes. Internal hops
         // (the edge's meter post, wrapper-bind) carry their own accounting.
@@ -436,6 +511,17 @@ impl EngramAccountDo {
                 None => Response::error("not found", 404),
             },
         };
+        if !enrolled {
+            if !rows
+                .account_exists()
+                .map_err(|e| Error::RustError(e.to_string()))?
+            {
+                rows.invalidate_schema_state();
+                return self.attach_test_counters(response?, &counters);
+            }
+            rows.finish_genesis_schema()
+                .map_err(|e| Error::RustError(e.to_string()))?;
+        }
         // The alarm has no request path, yet the delete executor needs the
         // account's R2 prefix; keep the id the first request names.
         if !purge_request {
@@ -485,10 +571,21 @@ impl EngramAccountDo {
         req: &mut Request,
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<Response> {
-        rows.prepare_publish_schema()
-            .map_err(|error| Error::RustError(error.to_string()))?;
+        if rows
+            .account_exists()
+            .map_err(|e| Error::RustError(e.to_string()))?
+        {
+            rows.prepare_publish_schema()
+                .map_err(|error| Error::RustError(error.to_string()))?;
+        }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("account_alarm") => {
+                self.alarm().await?;
+                Response::from_json(
+                    &serde_json::json!({"armed": self.state.storage().get_alarm().await?.is_some()}),
+                )
+            }
             Some("seed_purge_kv") => {
                 for index in 0..150 {
                     self.state
@@ -641,6 +738,19 @@ impl EngramAccountDo {
         let mut rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
             .with_request_time(now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
+        if !rows
+            .account_exists()
+            .map_err(|e| Error::RustError(e.to_string()))?
+            && self
+                .state
+                .storage()
+                .get::<u64>("purge_usage_frozen_at")
+                .await?
+                .is_none()
+        {
+            self.state.storage().delete_alarm().await?;
+            return Response::ok("account not found");
+        }
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);

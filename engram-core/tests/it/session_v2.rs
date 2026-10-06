@@ -341,3 +341,49 @@ fn concurrent_session_claims_share_one_account_quota_transaction() {
     assert!(rows.object(&[11; 16]).unwrap().is_some());
     assert!(rows.object(&[12; 16]).unwrap().is_none());
 }
+
+#[test]
+fn zero_quota_session_claim_uses_publish_default() {
+    use engram_core::cloud::rows::{
+        session_claim, AccountRows, Effect, MemRows, ObjectRow, ObjectState, Registers, RowsError,
+        SessionProvenance,
+    };
+    let mut rows = MemRows::new();
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        account_generation: 1,
+        ..Registers::default()
+    })])
+    .unwrap();
+    let claim = ObjectRow {
+        object_id: [11; 16],
+        object_type: engram_core::envelope::ObjectType::Token as u8,
+        state: ObjectState::Claimed,
+        wire_len: 10 << 30,
+        wire_b3: [11; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: None,
+        session_provenance: Some(SessionProvenance {
+            session_ref: [1; 16],
+            claim_seq: 1,
+            first_seq: 0,
+            last_seq: 0,
+            account_generation: 1,
+            key_epoch: 0,
+        }),
+        claim_expiry: Some(100),
+    };
+    rows.apply(&session_claim(&rows, claim.clone(), 1).unwrap())
+        .unwrap();
+    assert_eq!(rows.registers().unwrap().quota_bytes, 10 << 30);
+    assert_eq!(rows.registers().unwrap().used_bytes, 10 << 30);
+    let mut over = claim;
+    over.object_id = [12; 16];
+    over.wire_len = 1;
+    over.session_provenance.as_mut().unwrap().claim_seq = 2;
+    assert_eq!(
+        session_claim(&rows, over, 1),
+        Err(RowsError::Conflict("quota_exceeded".into()))
+    );
+    assert!(rows.object(&[12; 16]).unwrap().is_none());
+}

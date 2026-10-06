@@ -396,6 +396,16 @@ pub struct RateKey {
     pub key: String,
 }
 
+/// A stored zero quota uses the publish path's established 10 GiB fallback.
+/// This does not replace the explicit quota provisioned by client enrollment.
+pub fn effective_quota(quota_bytes: u64) -> u64 {
+    if quota_bytes == 0 {
+        10 << 30
+    } else {
+        quota_bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registers {
     pub account_generation: u64,
@@ -2202,6 +2212,7 @@ pub fn session_claim<S: AccountRows>(
             });
         }
     }
+    registers.quota_bytes = effective_quota(registers.quota_bytes);
     registers.used_bytes = registers
         .used_bytes
         .checked_add(claim.wire_len)
