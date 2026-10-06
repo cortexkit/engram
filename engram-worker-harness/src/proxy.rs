@@ -36,6 +36,12 @@ pub struct ProxiedRequest {
     /// The request body parsed as JSON, when it is JSON. Object PUT bodies are
     /// ciphertext and are not kept.
     pub json_body: Option<Value>,
+    /// Request body bytes, including ciphertext PUTs, excluding HTTP headers.
+    pub request_body_bytes: u64,
+    /// Buffered response body bytes, excluding HTTP headers. Includes local
+    /// errors and upstream responses even when delivery is dropped or delayed.
+    /// None means no response body has been obtained (or the request was dropped).
+    pub response_body_bytes: Option<u64>,
     /// True when the refusal rule answered this request instead of the Worker.
     pub refused: bool,
     /// Transport fault selected for this request, if any.
@@ -61,7 +67,7 @@ pub struct RecordingProxy {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    log: Arc<Mutex<Vec<ProxiedRequest>>>,
+    log: Arc<Mutex<Vec<Arc<Mutex<ProxiedRequest>>>>>,
     rule: Arc<Mutex<Option<RefusalRule>>>,
     fault_rule: Arc<Mutex<Option<FaultRule>>>,
 }
@@ -148,9 +154,13 @@ impl RecordingProxy {
         *self.fault_rule.lock().expect("proxy fault lock") = rule;
     }
 
-    /// Remove and return every request logged so far.
+    /// Remove and return a snapshot of every request logged so far. Requests
+    /// still waiting for a response body have `response_body_bytes: None`.
     pub fn take_requests(&self) -> Vec<ProxiedRequest> {
         std::mem::take(&mut *self.log.lock().expect("proxy log lock"))
+            .into_iter()
+            .map(|record| record.lock().expect("proxy record lock").clone())
+            .collect()
     }
 }
 
@@ -179,7 +189,7 @@ fn serve_one(
     mut stream: TcpStream,
     client: &Client,
     upstream: &str,
-    log: &Mutex<Vec<ProxiedRequest>>,
+    log: &Mutex<Vec<Arc<Mutex<ProxiedRequest>>>>,
     rule: &Mutex<Option<RefusalRule>>,
     fault_rule: &Mutex<Option<FaultRule>>,
 ) -> std::io::Result<()> {
@@ -252,11 +262,14 @@ fn serve_one(
         },
         method,
         path,
+        request_body_bytes: body.len() as u64,
+        response_body_bytes: None,
         refused: false,
         fault: None,
     };
     // Decide and log under the rule lock, so the log order is the order the
     // rule saw requests in.
+    let logged_record;
     {
         let mut rule = rule.lock().expect("proxy rule lock");
         record.refused = rule.as_mut().is_some_and(|rule| rule(&record));
@@ -265,9 +278,21 @@ fn serve_one(
             .expect("proxy fault lock")
             .as_mut()
             .and_then(|rule| rule(&record));
-        log.lock().expect("proxy log lock").push(record.clone());
+        logged_record = Arc::new(Mutex::new(record.clone()));
+        log.lock()
+            .expect("proxy log lock")
+            .push(Arc::clone(&logged_record));
     }
+    // Update the same entry rather than appending on completion: concurrent
+    // responses may finish in a different order than the rules saw requests.
+    let record_response = |bytes: usize| {
+        logged_record
+            .lock()
+            .expect("proxy record lock")
+            .response_body_bytes = Some(bytes as u64);
+    };
     if record.refused {
+        record_response(PROXY_REFUSAL_BODY.len());
         write_simple(&mut stream, 503, "Service Unavailable", PROXY_REFUSAL_BODY);
         return Ok(());
     }
@@ -278,6 +303,7 @@ fn serve_one(
     let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {
         Ok(method) => method,
         Err(_) => {
+            record_response("invalid method".len());
             write_simple(&mut stream, 400, "Bad Request", "invalid method");
             return Ok(());
         }
@@ -295,7 +321,9 @@ fn serve_one(
     let response = match forwarded.body(body).send() {
         Ok(response) => response,
         Err(error) => {
-            write_simple(&mut stream, 502, "Bad Gateway", &error.to_string());
+            let body = error.to_string();
+            record_response(body.len());
+            write_simple(&mut stream, 502, "Bad Gateway", &body);
             return Ok(());
         }
     };
@@ -319,10 +347,13 @@ fn serve_one(
     let body = match response.bytes() {
         Ok(body) => body,
         Err(error) => {
-            write_simple(&mut stream, 502, "Bad Gateway", &error.to_string());
+            let body = error.to_string();
+            record_response(body.len());
+            write_simple(&mut stream, 502, "Bad Gateway", &body);
             return Ok(());
         }
     };
+    record_response(body.len());
     match record.fault {
         Some(ProxyFault::DropResponse) => return Ok(()),
         Some(ProxyFault::DelayResponse(delay)) => thread::sleep(delay),
@@ -335,4 +366,150 @@ fn serve_one(
     stream.write_all(out.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upstream(expected_body: Vec<u8>, response_body: Vec<u8>) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = find_head_end(&request) {
+                    if request.len() >= end + 4 + expected_body.len() {
+                        assert_eq!(&request[end + 4..], expected_body.as_slice());
+                        break;
+                    }
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            )
+            .unwrap();
+            stream.write_all(&response_body).unwrap();
+        });
+        (url, thread)
+    }
+
+    fn client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn counts_binary_put_and_response_bodies() {
+        let request = vec![0, 255, 128, 42, 0];
+        let response = vec![255, 0, 128];
+        let (url, worker) = upstream(request.clone(), response.clone());
+        let proxy = RecordingProxy::start(url).unwrap();
+        let received = client()
+            .put(format!("{}/objects/id", proxy.url()))
+            .body(request)
+            .send()
+            .unwrap()
+            .bytes()
+            .unwrap();
+        assert_eq!(received.as_ref(), response.as_slice());
+        worker.join().unwrap();
+        let records = proxy.take_requests();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].request_body_bytes, 5);
+        assert_eq!(records[0].response_body_bytes, Some(3));
+        assert!(records[0].json_body.is_none());
+        assert!(!records[0].refused);
+        assert_eq!(records[0].fault, None);
+    }
+
+    #[test]
+    fn counts_empty_get_and_empty_response() {
+        let (url, worker) = upstream(Vec::new(), Vec::new());
+        let proxy = RecordingProxy::start(url).unwrap();
+        assert!(client()
+            .get(proxy.url())
+            .send()
+            .unwrap()
+            .bytes()
+            .unwrap()
+            .is_empty());
+        worker.join().unwrap();
+        let records = proxy.take_requests();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].request_body_bytes, 0);
+        assert_eq!(records[0].response_body_bytes, Some(0));
+    }
+
+    #[test]
+    fn counts_refusal_body_without_forwarding() {
+        let proxy = RecordingProxy::start("http://127.0.0.1:1".into()).unwrap();
+        proxy.set_refusal(Some(Box::new(|request| {
+            assert_eq!(request.request_body_bytes, 7);
+            assert_eq!(request.response_body_bytes, None);
+            true
+        })));
+        let response = client().post(proxy.url()).body("{\"a\":1}").send().unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.text().unwrap(), PROXY_REFUSAL_BODY);
+        let records = proxy.take_requests();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].refused);
+        assert_eq!(records[0].json_body, Some(serde_json::json!({"a": 1})));
+        assert_eq!(
+            records[0].response_body_bytes,
+            Some(PROXY_REFUSAL_BODY.len() as u64)
+        );
+    }
+
+    #[test]
+    fn dropped_request_has_no_response_body() {
+        let proxy = RecordingProxy::start("http://127.0.0.1:1".into()).unwrap();
+        proxy.set_fault(Some(Box::new(|_| Some(ProxyFault::DropRequest))));
+        assert!(client().put(proxy.url()).body("abc").send().is_err());
+        let records = proxy.take_requests();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].request_body_bytes, 3);
+        assert_eq!(records[0].response_body_bytes, None);
+        assert_eq!(records[0].fault, Some(ProxyFault::DropRequest));
+    }
+
+    #[test]
+    fn counts_response_body_before_transport_fault() {
+        for fault in [
+            ProxyFault::DropResponse,
+            ProxyFault::DelayResponse(Duration::from_millis(20)),
+        ] {
+            let (url, worker) = upstream(b"abc".to_vec(), b"response".to_vec());
+            let proxy = RecordingProxy::start(url).unwrap();
+            proxy.set_fault(Some(Box::new(move |_| Some(fault))));
+            let response = client().put(proxy.url()).body("abc").send();
+            match fault {
+                ProxyFault::DropResponse => assert!(response.is_err()),
+                ProxyFault::DelayResponse(_) => {
+                    assert_eq!(response.unwrap().text().unwrap(), "response")
+                }
+                _ => unreachable!(),
+            }
+            worker.join().unwrap();
+            let records = proxy.take_requests();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].request_body_bytes, 3);
+            assert_eq!(records[0].response_body_bytes, Some(8));
+            assert_eq!(records[0].fault, Some(fault));
+        }
+    }
 }
