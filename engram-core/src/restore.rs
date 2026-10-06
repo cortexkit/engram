@@ -1948,7 +1948,8 @@ impl RestoreRun<'_> {
         // that tree. In this case undo is an empty directory, not a prior tree.
         // Its staging directory is a sibling of undo on the same filesystem;
         // publish undo only after the separate absence marker is durable.
-        sync_directory(&incomplete)?;
+        // The staging directory is empty. Its creation is persisted by the
+        // rename-parent flush below; it has no child entries to flush itself.
         fs::rename(&incomplete, &undo)?;
         sync_rename_parents(&incomplete, &undo)?;
         Ok(())
@@ -2832,6 +2833,51 @@ mod tests {
                 .all(|path| path.starts_with(&work) || path == &live_parent));
         });
         assert_eq!(fs::read(live.join("d9/f699")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn absent_install_flushes_only_changed_directories() {
+        let work = tempdir("absent-sync-work");
+        let live_parent = tempdir("absent-sync-live");
+        let live = live_parent.join("tree");
+        let (item, (id, bytes)) = item_for("file", b"new", [26; 16]);
+        let source = MemSource(HashMap::from([(id, bytes)]));
+        let run = RestoreRun {
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([("control".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&[entry("control", vec![item])], &mut journal)
+            .unwrap();
+        DIRECTORY_SYNCS.with(|calls| *calls.borrow_mut() = Some(Vec::new()));
+        run.install_entry(
+            "control",
+            &run.plan_entry("control").unwrap(),
+            &mut journal,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        DIRECTORY_SYNCS.with(|calls| {
+            let calls = calls.borrow_mut().take().unwrap();
+            assert_eq!(
+                calls.len(),
+                8,
+                "absence publication, swap and cleanup: {calls:?}"
+            );
+            assert!(
+                !calls.contains(&run.incomplete_absent_undo_root("control").unwrap()),
+                "empty staging directories have no entries to flush"
+            );
+            assert!(calls
+                .iter()
+                .all(|path| path.starts_with(&work) || path == &live_parent));
+        });
+        assert_eq!(journal.0["control"], RestoreState::Committed);
+        assert_eq!(fs::read(live.join("file")).unwrap(), b"new");
     }
 
     #[test]
