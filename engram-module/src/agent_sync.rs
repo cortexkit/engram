@@ -460,10 +460,11 @@ impl Context<'_> {
                         let entry =
                             open_log(&envelope, |e| self.ks.bmk_for_epoch(e)).map_err(crypto)?;
                         // `signed_by_self` lets a caller recognise its own
-                        // entries without learning or comparing device ids;
-                        // it follows the pseudonym, so it survives rekeys.
+                        // entries without comparing device ids; `author` is
+                        // the same rotation-stable pseudonym, for comparing
+                        // two entries' authors for equality.
                         Ok(
-                            json!({"position":position,"entry_id":hex(entry_id),"signer":hex(&common.signer),"signed_by_self":signer_pseudonym == self.ks.device_pseudonym,"key_id":{"family":"bmk","epoch":common.key_id.epoch},"envelope_version":common.envelope_version,
+                            json!({"position":position,"entry_id":hex(entry_id),"signer":hex(&common.signer),"author":hex(&signer_pseudonym),"signed_by_self":signer_pseudonym == self.ks.device_pseudonym,"key_id":{"family":"bmk","epoch":common.key_id.epoch},"envelope_version":common.envelope_version,
                             "kind":match entry.kind { EntryKind::Change => "change", EntryKind::Snapshot => "snapshot" },"entry":hex(&entry.data)}),
                         )
                     };
@@ -1204,12 +1205,15 @@ mod tests {
             .execute(&stub, "identity_log.read", &read)
             .unwrap();
         assert_eq!(own["entries"][0]["signed_by_self"], true);
+        assert_eq!(own["entries"][0]["author"], hex(&[3; 16]));
         f.ks.device_pseudonym = [8; 16];
         let other = f
             .context()
             .execute(&stub, "identity_log.read", &read)
             .unwrap();
         assert_eq!(other["entries"][0]["signed_by_self"], false);
+        // The author is the entry's, not the reader's.
+        assert_eq!(other["entries"][0]["author"], hex(&[3; 16]));
     }
     #[test]
     fn self_target_resolves_to_this_device_inside_engram() {
