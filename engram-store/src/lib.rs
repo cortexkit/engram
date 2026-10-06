@@ -53,6 +53,27 @@ fn fixed_bytes<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], r
     })
 }
 
+fn invalid_fold_data(message: &str) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(message)))
+}
+
+fn put_fold_bytes(
+    conn: &rusqlite::Connection,
+    session_ref: [u8; 16],
+    bytes: &[u8],
+) -> Result<(), rusqlite::Error> {
+    let changed = conn.execute(
+        "INSERT INTO writer_fold_state(session_ref,pending_fold) VALUES(?1,?2)
+         ON CONFLICT(session_ref) DO UPDATE SET pending_fold=excluded.pending_fold
+         WHERE pending_fold IS NULL OR pending_fold=excluded.pending_fold",
+        params![session_ref, bytes],
+    )?;
+    if changed != 1 {
+        return Err(invalid_fold_data("pending fold cannot be replaced"));
+    }
+    Ok(())
+}
+
 fn decode_capture_skips(bytes: Vec<u8>) -> Result<Vec<GenerationCaptureSkip>, rusqlite::Error> {
     serde_json::from_slice(&bytes)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(10, Type::Blob, Box::new(error)))
@@ -973,6 +994,40 @@ const MIGRATIONS: &[Migration] = &[
             CHECK(loss_cause IS NULL OR loss_cause IN ('expired', 'foreign_holder'));
         "#,
     },
+    Migration {
+        version: 46,
+        statements: r#"
+        -- Session data has not shipped; legacy pending archive intents cannot
+        -- reproduce a fold and are deliberately not promoted into plans.
+        CREATE TABLE writer_fold_state_v46 (
+            session_ref BLOB PRIMARY KEY,
+            barrier_count INTEGER NOT NULL DEFAULT 0,
+            tail_bytes INTEGER NOT NULL DEFAULT 0,
+            last_fold_unix_ms INTEGER NOT NULL DEFAULT 0,
+            cumulative_archive_index BLOB NOT NULL DEFAULT X'',
+            pending_fold BLOB
+        ) STRICT;
+        INSERT INTO writer_fold_state_v46
+            (session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index)
+            SELECT session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index
+            FROM writer_fold_state;
+        DROP TABLE writer_fold_state;
+        ALTER TABLE writer_fold_state_v46 RENAME TO writer_fold_state;
+        CREATE TABLE writer_fold_watermarks (
+            session_ref BLOB PRIMARY KEY,
+            covered_through INTEGER NOT NULL CHECK(covered_through >= 0),
+            retention_floor INTEGER NOT NULL CHECK(retention_floor > 0),
+            completed_token_seq INTEGER NOT NULL CHECK(completed_token_seq >= 0),
+            completed_header_hash BLOB NOT NULL CHECK(length(completed_header_hash) = 32)
+        ) STRICT;
+        CREATE TABLE completed_tail_uploads (
+            session_ref BLOB NOT NULL,
+            object_id BLOB NOT NULL,
+            binding BLOB NOT NULL,
+            PRIMARY KEY(session_ref,object_id)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1737,7 +1792,7 @@ pub struct SessionProtectedUnionRow {
     pub roots: Vec<[u8; 16]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingTailClaimRow {
     pub session_ref: [u8; 16],
     pub claim_seq: u64,
@@ -1750,10 +1805,80 @@ pub struct PendingTailClaimRow {
     pub key_epoch: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingWriterFold {
     pub claim_seq: u64,
     pub archive_index: Vec<u8>,
+}
+
+/// Immutable wire and plaintext identity of a completed tail. The recorded
+/// epoch is used on re-adoption, even if the current write epoch has changed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompletedTailUploadRow {
+    pub claim: PendingTailClaimRow,
+    pub raw_len: u64,
+    pub raw_b3: [u8; 32],
+}
+
+/// Every field sent when re-claiming an object, plus its local sealing keyset.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WriterFoldObject {
+    pub object_id: [u8; 16],
+    pub keyset_id: [u8; 16],
+    pub object_type: u8,
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+    pub raw_len: u64,
+    pub raw_b3: [u8; 32],
+    pub key_epoch: u64,
+    pub account_generation: u64,
+    /// Metadata is replayed verbatim; record objects are rebuilt from the WAL.
+    pub sealed_metadata: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WriterFoldMembership {
+    pub index_id: [u8; 16],
+    pub level: u8,
+    pub child_count: u64,
+    pub set_digest: [u8; 32],
+    /// Exact binary registration rows, including each child's kind.
+    pub rows: Vec<u8>,
+}
+
+/// A reproducible fold over (covered_through, last_seq]. Session provenance is
+/// supplied by the session key under which this plan is stored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WriterFoldPlan {
+    pub covered_through: u64,
+    pub last_seq: u64,
+    pub retention_floor: u64,
+    pub lease_term: u64,
+    pub account_generation: u64,
+    pub token_seq: u64,
+    pub token_header_hash: [u8; 32],
+    pub signed_token_header: Vec<u8>,
+    pub objects: Vec<WriterFoldObject>,
+    pub memberships: Vec<WriterFoldMembership>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterFoldWatermarks {
+    pub covered_through: u64,
+    pub retention_floor: u64,
+    pub completed_token_seq: u64,
+    pub completed_header_hash: [u8; 32],
+}
+
+// The archive-only adapter keeps existing callers buildable until the writer
+// adopts reproducible plans. It cannot be mistaken for a reproducible plan.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum StoredWriterFold {
+    ArchiveOnly(PendingWriterFold),
+    Plan(WriterFoldPlan),
 }
 
 pub struct PublishedHistory {
@@ -4384,17 +4509,8 @@ impl EngramStore {
                  ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
                 params![session_ref, uploaded_through as i64],
             )?;
-            // Keep the row at the uploaded watermark as a cheap MAX(seq) fast
-            // path. The retained row is NOT what makes sequence allocation safe:
-            // append_session_wal floors allocation on writer_upload_watermarks,
-            // so even an empty WAL table cannot rewind the sequence.
-            conn.execute(
-                "DELETE FROM session_wal_records
-                 WHERE session_ref=?1
-                   AND seq < (SELECT uploaded_through FROM writer_upload_watermarks
-                              WHERE session_ref=?1)",
-                params![session_ref],
-            )?;
+            // Upload completion is not publication evidence. Only confirmed
+            // fold completion may prune records below the retention boundary.
             Ok(())
         })?;
         Ok(())
@@ -4952,69 +5068,50 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Remember the candidate marker before its immutable archive PUT. If a
-    /// process dies after the CAS, the next admission can compare this exact
-    /// candidate with the session read-back and finish persistence safely.
+    /// Compatibility adapter for archive-only writers. Reproducible folds use
+    /// put_writer_fold_plan, which also imports fallback records atomically.
     pub fn put_pending_writer_fold(
         &self,
         session_ref: [u8; 16],
         claim_seq: u64,
         archive_index: &[u8],
     ) -> Result<(), EngramStoreError> {
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT INTO writer_fold_state(session_ref,pending_claim_seq,pending_archive_index)
-                 VALUES(?1,?2,?3)
-                 ON CONFLICT(session_ref) DO UPDATE SET
-                   pending_claim_seq=excluded.pending_claim_seq,
-                   pending_archive_index=excluded.pending_archive_index",
-                params![session_ref, claim_seq as i64, archive_index],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
+        self.store_pending_fold(
+            session_ref,
+            &StoredWriterFold::ArchiveOnly(PendingWriterFold {
+                claim_seq,
+                archive_index: archive_index.to_vec(),
+            }),
+        )
     }
 
     pub fn pending_writer_fold(
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<PendingWriterFold>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT pending_claim_seq,pending_archive_index
-                     FROM writer_fold_state WHERE session_ref=?1 AND pending_claim_seq IS NOT NULL",
-                    params![session_ref],
-                    |row| {
-                        Ok(PendingWriterFold {
-                            claim_seq: row.get::<_, i64>(0)? as u64,
-                            archive_index: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()
-            })
-            .map_err(Into::into)
+        match self.load_pending_fold(session_ref)? {
+            Some(StoredWriterFold::ArchiveOnly(fold)) => Ok(Some(fold)),
+            None => Ok(None),
+            Some(StoredWriterFold::Plan(_)) => Err(EngramStoreError::InvalidData(
+                "reproducible fold requires plan recovery".into(),
+            )),
+        }
     }
 
-    /// Atomically promote a staged fold candidate only after its token CAS is
-    /// known to have landed.
+    /// Compatibility completion for archive-only writers; it cannot complete
+    /// a reproducible plan without updating the coverage and retention state.
     pub fn commit_pending_writer_fold(
         &self,
         session_ref: [u8; 16],
     ) -> Result<(), EngramStoreError> {
+        let fold = self
+            .pending_writer_fold(session_ref)?
+            .ok_or_else(|| EngramStoreError::InvalidData("no pending archive fold".into()))?;
         self.inner.with_conn_fenced(|conn| {
-            let changed = conn.execute(
-                "UPDATE writer_fold_state SET
-                   cumulative_archive_index=pending_archive_index,
-                   pending_claim_seq=NULL,
-                   pending_archive_index=NULL
-                 WHERE session_ref=?1 AND pending_claim_seq IS NOT NULL",
-                params![session_ref],
+            conn.execute(
+                "UPDATE writer_fold_state SET cumulative_archive_index=?2,pending_fold=NULL WHERE session_ref=?1",
+                params![session_ref, fold.archive_index],
             )?;
-            if changed != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
             Ok(())
         })?;
         Ok(())
@@ -5023,9 +5120,205 @@ impl EngramStore {
     pub fn clear_pending_writer_fold(&self, session_ref: [u8; 16]) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
-                "UPDATE writer_fold_state SET pending_claim_seq=NULL,pending_archive_index=NULL
-                 WHERE session_ref=?1",
+                "UPDATE writer_fold_state SET pending_fold=NULL WHERE session_ref=?1",
                 params![session_ref],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn load_pending_fold(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<StoredWriterFold>, EngramStoreError> {
+        let bytes: Option<Vec<u8>> = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1",
+                params![session_ref],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.flatten())
+        })?;
+        bytes
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| EngramStoreError::InvalidData(e.to_string()))
+            })
+            .transpose()
+    }
+
+    fn store_pending_fold(
+        &self,
+        session_ref: [u8; 16],
+        fold: &StoredWriterFold,
+    ) -> Result<(), EngramStoreError> {
+        let bytes =
+            serde_json::to_vec(fold).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.inner
+            .with_conn_fenced(|conn| put_fold_bytes(conn, session_ref, &bytes))?;
+        Ok(())
+    }
+
+    /// Persist the complete plan before network I/O. Downloaded records keep
+    /// their remote sequences; conflicting local bytes abort the entire write.
+    /// An identical retry is allowed, but replacing a pending plan is not.
+    pub fn put_writer_fold_plan(
+        &self,
+        session_ref: [u8; 16],
+        plan: &WriterFoldPlan,
+        fallback_records: &[(u64, Vec<u8>)],
+    ) -> Result<(), EngramStoreError> {
+        if plan.covered_through > plan.last_seq
+            || plan.last_seq >= i64::MAX as u64
+            || plan.retention_floor == 0
+            || plan.retention_floor > plan.last_seq + 1
+            || plan.token_seq > i64::MAX as u64
+        {
+            return Err(EngramStoreError::InvalidData(
+                "invalid fold range or retention boundary".into(),
+            ));
+        }
+        let bytes = serde_json::to_vec(&StoredWriterFold::Plan(plan.clone()))
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.inner.with_conn_fenced(|conn| {
+            put_fold_bytes(conn, session_ref, &bytes)?;
+            for (seq, record) in fallback_records {
+                if *seq == 0 || *seq > plan.last_seq {
+                    return Err(invalid_fold_data("fallback sequence outside plan"));
+                }
+                let changed = conn.execute(
+                    "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)
+                     ON CONFLICT(session_ref,seq) DO UPDATE SET bytes=excluded.bytes
+                     WHERE bytes=excluded.bytes",
+                    params![session_ref, *seq as i64, record],
+                )?;
+                if changed != 1 {
+                    return Err(invalid_fold_data("fallback WAL bytes conflict"));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn pending_writer_fold_plan(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<WriterFoldPlan>, EngramStoreError> {
+        match self.load_pending_fold(session_ref)? {
+            Some(StoredWriterFold::Plan(plan)) => Ok(Some(plan)),
+            None => Ok(None),
+            Some(StoredWriterFold::ArchiveOnly(_)) => Err(EngramStoreError::InvalidData(
+                "archive-only fold is not a reproducible plan".into(),
+            )),
+        }
+    }
+
+    /// Called only after the signed header chain proves publication. The hash
+    /// fences stale recovery against a different pending plan. Coverage,
+    /// retention, completion, and pruning share the fenced transaction.
+    pub fn complete_writer_fold_plan(
+        &self,
+        session_ref: [u8; 16],
+        token_header_hash: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let bytes: Option<Vec<u8>> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?.flatten();
+            let Some(bytes) = bytes else {
+                let completed: Option<Vec<u8>> = conn.query_row("SELECT completed_header_hash FROM writer_fold_watermarks WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?;
+                return if completed.as_deref() == Some(token_header_hash.as_slice()) { Ok(()) } else { Err(invalid_fold_data("no matching fold plan")) };
+            };
+            let stored: StoredWriterFold = serde_json::from_slice(&bytes).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
+            let StoredWriterFold::Plan(plan) = stored else { return Err(invalid_fold_data("not a reproducible fold plan")); };
+            if plan.token_header_hash != token_header_hash { return Err(invalid_fold_data("fold header hash mismatch")); }
+            let changed = conn.execute(
+                "INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(session_ref) DO UPDATE SET covered_through=excluded.covered_through,retention_floor=excluded.retention_floor,completed_token_seq=excluded.completed_token_seq,completed_header_hash=excluded.completed_header_hash
+                 WHERE excluded.covered_through >= covered_through AND excluded.retention_floor >= retention_floor AND excluded.completed_token_seq > completed_token_seq",
+                params![session_ref, plan.last_seq as i64, plan.retention_floor as i64, plan.token_seq as i64, token_header_hash],
+            )?;
+            if changed != 1 { return Err(invalid_fold_data("fold watermarks would regress")); }
+            conn.execute("INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)", params![session_ref, plan.last_seq as i64])?;
+            conn.execute("DELETE FROM session_wal_records WHERE session_ref=?1 AND seq < ?2", params![session_ref, plan.retention_floor as i64])?;
+            conn.execute("UPDATE writer_fold_state SET pending_fold=NULL,barrier_count=0,tail_bytes=0 WHERE session_ref=?1", params![session_ref])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn writer_fold_watermarks(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<WriterFoldWatermarks>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            conn.query_row("SELECT covered_through,retention_floor,completed_token_seq,completed_header_hash FROM writer_fold_watermarks WHERE session_ref=?1", params![session_ref], |row| Ok(WriterFoldWatermarks {
+                covered_through: row.get::<_, i64>(0)? as u64,
+                retention_floor: row.get::<_, i64>(1)? as u64,
+                completed_token_seq: row.get::<_, i64>(2)? as u64,
+                completed_header_hash: fixed_bytes(row.get(3)?, "completed header hash")?,
+            })).optional()
+        }).map_err(Into::into)
+    }
+
+    /// Atomically record a successful upload's full binding and clear exactly
+    /// its pending claim. A crash cannot lose the reusable tail identity.
+    pub fn complete_tail_upload(
+        &self,
+        tail: &CompletedTailUploadRow,
+    ) -> Result<(), EngramStoreError> {
+        let bytes =
+            serde_json::to_vec(tail).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.inner.with_conn_fenced(|conn| {
+            let existing: Option<Vec<u8>> = conn.query_row("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2", params![tail.claim.session_ref, tail.claim.object_id], |row| row.get(0)).optional()?;
+            if let Some(existing) = existing {
+                return if existing == bytes { Ok(()) } else { Err(invalid_fold_data("completed tail binding conflict")) };
+            }
+            let claim = &tail.claim;
+            let changed = conn.execute(
+                "DELETE FROM pending_tail_claims WHERE session_ref=?1 AND claim_seq=?2 AND first_seq=?3 AND last_seq=?4 AND object_id=?5 AND wire_len=?6 AND wire_b3=?7 AND account_generation=?8 AND key_epoch=?9",
+                params![claim.session_ref, claim.claim_seq as i64, claim.first_seq as i64, claim.last_seq as i64, claim.object_id, claim.wire_len as i64, claim.wire_b3, claim.account_generation as i64, claim.key_epoch as i64],
+            )?;
+            if changed != 1 { return Err(invalid_fold_data("completed tail has no matching pending claim")); }
+            conn.execute("INSERT INTO completed_tail_uploads(session_ref,object_id,binding) VALUES(?1,?2,?3)", params![claim.session_ref, claim.object_id, bytes])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn completed_tail_uploads(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Vec<CompletedTailUploadRow>, EngramStoreError> {
+        let mut tails = self.inner.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1")?;
+            let rows = stmt
+                .query_map(params![session_ref], |row| {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    serde_json::from_slice::<CompletedTailUploadRow>(&bytes).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e))
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>();
+            rows
+        })?;
+        tails.sort_by_key(|tail| tail.claim.first_seq);
+        Ok(tails)
+    }
+
+    /// Remove a tail only after publication covers it or generation fencing
+    /// makes re-adoption impossible. Discarding a plan does not call this.
+    pub fn clear_completed_tail_upload(
+        &self,
+        session_ref: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2",
+                params![session_ref, object_id],
             )?;
             Ok(())
         })?;
@@ -7330,6 +7623,11 @@ mod tests {
         s.append_session_record(session, "host", Some(3), 3, |_| Ok(b"two".to_vec()))
             .unwrap();
         s.put_writer_uploaded_through(session, 3).unwrap();
+        let mut plan = sample_fold_plan();
+        plan.last_seq = 3;
+        s.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        s.complete_writer_fold_plan(session, plan.token_header_hash)
+            .unwrap();
         let before = session_wal_rows(&s, session);
         assert_eq!(before.len(), 1);
         assert_eq!(
@@ -7371,7 +7669,7 @@ mod tests {
     }
 
     #[test]
-    fn uploaded_session_wal_prunes_old_rows_without_rewinding_sequence() {
+    fn uploaded_session_wal_retains_records_without_rewinding_sequence() {
         let (_dir, s) = store();
         let session_ref = [0x31; 16];
         assert_eq!(s.append_session_wal(session_ref, b"one").unwrap(), 1);
@@ -7382,7 +7680,11 @@ mod tests {
 
         assert_eq!(
             session_wal_rows(&s, session_ref),
-            vec![(3, b"three".to_vec())]
+            vec![
+                (1, b"one".to_vec()),
+                (2, b"two".to_vec()),
+                (3, b"three".to_vec())
+            ]
         );
         assert_eq!(s.append_session_wal(session_ref, b"four").unwrap(), 4);
     }
@@ -7410,7 +7712,7 @@ mod tests {
     }
 
     #[test]
-    fn session_wal_prune_preserves_gap_free_unuploaded_range() {
+    fn session_wal_upload_preserves_gap_free_unuploaded_range() {
         let (_dir, s) = store();
         let session_ref = [0x33; 16];
         for payload in [b"one".as_slice(), b"two", b"three", b"four"] {
@@ -7422,6 +7724,7 @@ mod tests {
         assert_eq!(
             session_wal_rows(&s, session_ref),
             vec![
+                (1, b"one".to_vec()),
                 (2, b"two".to_vec()),
                 (3, b"three".to_vec()),
                 (4, b"four".to_vec()),
@@ -7472,6 +7775,251 @@ mod tests {
             s.writer_cumulative_archive_index(session_ref).unwrap(),
             Some(vec![4, 5, 6])
         );
+    }
+
+    #[test]
+    fn migration_46_replaces_pending_columns_and_preserves_fold_bookkeeping() {
+        let (_dir, s) = store();
+        s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("DROP TABLE writer_fold_state; DROP TABLE writer_fold_watermarks; DROP TABLE completed_tail_uploads;")?;
+            conn.execute_batch(MIGRATIONS.iter().find(|m| m.version == 13).unwrap().statements)?;
+            conn.execute("INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,pending_claim_seq,pending_archive_index) VALUES(?1,64,4096,1234,X'010203',9,X'040506')", params![[5u8; 16]])?;
+            conn.execute_batch(MIGRATIONS.iter().find(|m| m.version == 46).unwrap().statements)?;
+            assert!(conn.prepare("SELECT pending_claim_seq,pending_archive_index FROM writer_fold_state").is_err());
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            s.writer_fold_state([5; 16]).unwrap(),
+            Some(WriterFoldState {
+                session_ref: [5; 16],
+                barrier_count: 64,
+                tail_bytes: 4096,
+                last_fold_unix_ms: 1234,
+            })
+        );
+        assert_eq!(
+            s.writer_cumulative_archive_index([5; 16]).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert!(s.pending_writer_fold_plan([5; 16]).unwrap().is_none());
+    }
+
+    fn sample_fold_plan() -> WriterFoldPlan {
+        WriterFoldPlan {
+            covered_through: 1,
+            last_seq: 4,
+            retention_floor: 3,
+            lease_term: 12,
+            account_generation: 7,
+            token_seq: 19,
+            token_header_hash: [0x60; 32],
+            signed_token_header: vec![1, 7, 8],
+            objects: vec![WriterFoldObject {
+                object_id: [0x61; 16],
+                keyset_id: [0x62; 16],
+                object_type: 3,
+                claim_seq: 20,
+                first_seq: 2,
+                last_seq: 4,
+                wire_len: 4096,
+                wire_b3: [0x63; 32],
+                raw_len: 20,
+                raw_b3: [0x64; 32],
+                key_epoch: 3,
+                account_generation: 7,
+                sealed_metadata: Some(vec![9, 8, 7]),
+            }],
+            memberships: vec![WriterFoldMembership {
+                index_id: [0x65; 16],
+                level: 1,
+                child_count: 1,
+                set_digest: [0x66; 32],
+                rows: vec![0x67; 17],
+            }],
+        }
+    }
+
+    fn sample_completed_tail(session_ref: [u8; 16]) -> CompletedTailUploadRow {
+        CompletedTailUploadRow {
+            claim: PendingTailClaimRow {
+                session_ref,
+                claim_seq: 9,
+                first_seq: 2,
+                last_seq: 4,
+                object_id: [0x70; 16],
+                wire_len: 4096,
+                wire_b3: [0x71; 32],
+                account_generation: 7,
+                key_epoch: 3,
+            },
+            raw_len: 27,
+            raw_b3: [0x72; 32],
+        }
+    }
+
+    #[test]
+    fn fold_plan_and_completed_tail_bindings_survive_reopen() {
+        let (dir, s) = store();
+        let session = [0x68; 16];
+        let plan = sample_fold_plan();
+        let tail = sample_completed_tail(session);
+        s.put_pending_tail_claim(&tail.claim).unwrap();
+        s.complete_tail_upload(&tail).unwrap();
+        assert!(s.pending_tail_claim(session).unwrap().is_none());
+        s.put_writer_fold_plan(
+            session,
+            &plan,
+            &[(3, b"three".to_vec()), (4, b"four".to_vec())],
+        )
+        .unwrap();
+        drop(s);
+        let descriptor = StorageDescriptor {
+            module_id: "engram-test".to_string(),
+            storage_namespace: "engram".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().to_string(),
+            },
+        };
+        let s = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(s.pending_writer_fold_plan(session).unwrap(), Some(plan));
+        assert_eq!(s.completed_tail_uploads(session).unwrap(), vec![tail]);
+        assert_eq!(s.read_session_wal(session, 3, 4).unwrap(), b"threefour");
+        assert_eq!(s.append_session_wal(session, b"five").unwrap(), 5);
+    }
+
+    #[test]
+    fn fold_completion_retains_open_slab_and_advances_watermarks_atomically() {
+        let (_dir, s) = store();
+        let session = [0x69; 16];
+        let plan = sample_fold_plan();
+        for bytes in [b"one".as_slice(), b"two", b"three", b"four", b"five"] {
+            s.append_session_wal(session, bytes).unwrap();
+        }
+        s.put_writer_uploaded_through(session, 5).unwrap();
+        s.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        assert!(s.complete_writer_fold_plan(session, [0; 32]).is_err());
+        assert!(s.writer_fold_watermarks(session).unwrap().is_none());
+        s.complete_writer_fold_plan(session, plan.token_header_hash)
+            .unwrap();
+        assert_eq!(
+            s.writer_fold_watermarks(session).unwrap(),
+            Some(WriterFoldWatermarks {
+                covered_through: 4,
+                retention_floor: 3,
+                completed_token_seq: 19,
+                completed_header_hash: plan.token_header_hash,
+            })
+        );
+        assert!(s.pending_writer_fold_plan(session).unwrap().is_none());
+        assert_eq!(
+            session_wal_rows(&s, session),
+            vec![
+                (3, b"three".to_vec()),
+                (4, b"four".to_vec()),
+                (5, b"five".to_vec())
+            ]
+        );
+        assert_eq!(s.writer_uploaded_through(session).unwrap(), Some(5));
+        s.complete_writer_fold_plan(session, plan.token_header_hash)
+            .unwrap();
+        assert_eq!(s.append_session_wal(session, b"six").unwrap(), 6);
+    }
+
+    #[test]
+    fn fold_completion_failure_rolls_back_watermarks_pruning_and_plan() {
+        let (_dir, s) = store();
+        let session = [0x6A; 16];
+        let plan = sample_fold_plan();
+        s.put_writer_fold_plan(
+            session,
+            &plan,
+            &[(1, b"one".to_vec()), (3, b"three".to_vec())],
+        )
+        .unwrap();
+        s.inner.with_conn_fenced(|conn| conn.execute_batch("CREATE TRIGGER refuse_fold_completion BEFORE UPDATE ON writer_fold_state WHEN NEW.pending_fold IS NULL BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END")).unwrap();
+        assert!(s
+            .complete_writer_fold_plan(session, plan.token_header_hash)
+            .is_err());
+        assert!(s.writer_fold_watermarks(session).unwrap().is_none());
+        assert!(s.writer_uploaded_through(session).unwrap().is_none());
+        assert_eq!(s.pending_writer_fold_plan(session).unwrap(), Some(plan));
+        assert_eq!(
+            session_wal_rows(&s, session),
+            vec![(1, b"one".to_vec()), (3, b"three".to_vec())]
+        );
+    }
+
+    #[test]
+    fn fallback_records_and_plan_rollback_on_conflict() {
+        let (_dir, s) = store();
+        let session = [0x6B; 16];
+        let plan = sample_fold_plan();
+        s.append_session_wal(session, b"one").unwrap();
+        assert!(s
+            .put_writer_fold_plan(
+                session,
+                &plan,
+                &[(3, b"three".to_vec()), (1, b"wrong".to_vec())]
+            )
+            .is_err());
+        assert!(s.pending_writer_fold_plan(session).unwrap().is_none());
+        assert_eq!(session_wal_rows(&s, session), vec![(1, b"one".to_vec())]);
+        s.put_writer_fold_plan(session, &plan, &[(3, b"three".to_vec())])
+            .unwrap();
+        s.put_writer_fold_plan(session, &plan, &[(3, b"three".to_vec())])
+            .unwrap();
+        let mut replacement = plan.clone();
+        replacement.objects[0].key_epoch += 1;
+        assert!(s
+            .put_writer_fold_plan(session, &replacement, &[(4, b"four".to_vec())])
+            .is_err());
+        assert_eq!(s.pending_writer_fold_plan(session).unwrap(), Some(plan));
+        assert_eq!(session_wal_rows(&s, session).len(), 2);
+    }
+
+    #[test]
+    fn completed_tail_survives_plan_discard_with_original_epoch() {
+        let (_dir, s) = store();
+        let session = [0x6C; 16];
+        let tail = sample_completed_tail(session);
+        s.put_pending_tail_claim(&tail.claim).unwrap();
+        s.complete_tail_upload(&tail).unwrap();
+        s.complete_tail_upload(&tail).unwrap();
+        s.put_writer_fold_plan(session, &sample_fold_plan(), &[])
+            .unwrap();
+        s.clear_pending_writer_fold(session).unwrap();
+        assert_eq!(
+            s.completed_tail_uploads(session).unwrap(),
+            vec![tail.clone()]
+        );
+        let mut changed = tail.clone();
+        changed.claim.key_epoch = 4;
+        assert!(s.complete_tail_upload(&changed).is_err());
+        assert_eq!(
+            s.completed_tail_uploads(session).unwrap(),
+            vec![tail.clone()]
+        );
+        s.clear_completed_tail_upload(session, tail.claim.object_id)
+            .unwrap();
+        assert!(s.completed_tail_uploads(session).unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_tail_insert_failure_keeps_pending_claim() {
+        let (_dir, s) = store();
+        let tail = sample_completed_tail([0x6D; 16]);
+        s.put_pending_tail_claim(&tail.claim).unwrap();
+        s.inner.with_conn_fenced(|conn| conn.execute_batch("CREATE TRIGGER refuse_completed_tail BEFORE INSERT ON completed_tail_uploads BEGIN SELECT RAISE(ABORT, 'injected tail failure'); END")).unwrap();
+        assert!(s.complete_tail_upload(&tail).is_err());
+        assert_eq!(
+            s.pending_tail_claim(tail.claim.session_ref).unwrap(),
+            Some(tail.claim.clone())
+        );
+        assert!(s
+            .completed_tail_uploads(tail.claim.session_ref)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
