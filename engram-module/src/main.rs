@@ -7295,8 +7295,29 @@ impl EngramState {
                     let ancestry_status = target
                         .session_status(ks.account_id, session_ref)
                         .map_err(cloud_route_error)?;
-                    verified_session_headers(target, ks, session_ref, &ancestry_status, None)
-                        .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                    let ancestry =
+                        verified_session_headers(target, ks, session_ref, &ancestry_status, None)
+                            .map_err(|error| ("takeover_verification_failed".into(), error))?;
+                    let head = ancestry.first().ok_or((
+                        "takeover_verification_failed".into(),
+                        "signed head header missing".into(),
+                    ))?;
+                    if head.token_blob_b3 != blob.wire_b3()
+                        || head.body
+                            != token
+                                .body
+                                .header_body_with_predecessor_hash(
+                                    head.body.predecessor_header_hash,
+                                )
+                                .map_err(|e| {
+                                    ("takeover_verification_failed".into(), format!("{e:?}"))
+                                })?
+                    {
+                        return Err((
+                            "takeover_verification_failed".into(),
+                            "signed head header disagrees with token body".into(),
+                        ));
+                    }
                     let bytes = session::state::read_bytes(target, ks, &token.body)
                         .map_err(|error| ("takeover_verification_failed".into(), error))?;
                     let records = session::records::decode(&bytes)
@@ -8767,7 +8788,7 @@ fn prepare_header_archive_upload(
         account_id,
         keyset_id,
         object_id,
-        object_type: engram_core::envelope::ObjectType::HeaderArchive,
+        object_type: session::state::SESSION_ARCHIVE_OBJECT_TYPE,
         key_epoch,
         encoding: engram_core::envelope::Encoding::Raw,
     };
@@ -8815,7 +8836,7 @@ fn reconstruct_archive_index(
             .ok_or_else(|| "header archive is absent from object storage".to_string())?;
         let header = engram_core::envelope::parse_header(&wire)
             .map_err(|_| "header archive envelope is malformed".to_string())?;
-        if header.object_type != engram_core::envelope::ObjectType::HeaderArchive
+        if header.object_type != session::state::SESSION_ARCHIVE_OBJECT_TYPE
             || header.encoding != engram_core::envelope::Encoding::Raw
         {
             return Err("header archive has an unexpected envelope context".into());
@@ -9463,7 +9484,7 @@ fn verified_session_headers(
                     target,
                     ks,
                     &reference,
-                    engram_core::envelope::ObjectType::HeaderArchive,
+                    session::state::SESSION_ARCHIVE_OBJECT_TYPE,
                 )?;
                 encoded.extend(
                     decode_header_archive(&raw).map_err(|e| format!("archive headers: {e:?}"))?,
@@ -25166,7 +25187,7 @@ mod tests {
         use engram_core::cloud::token::{
             AncestryHeader, FoldMarker, TokenBody, TokenHints, TOKEN_FMT,
         };
-        use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+        use engram_core::envelope::{Encoding, ObjectContext};
         use session::writer::{TailUpload, TailUploader, UploadError, WalSource};
 
         struct Wal;
@@ -25252,7 +25273,7 @@ mod tests {
                 account_id: [1; 16],
                 keyset_id: [2; 16],
                 object_id: upload.object_id,
-                object_type: ObjectType::HeaderArchive,
+                object_type: session::state::SESSION_ARCHIVE_OBJECT_TYPE,
                 key_epoch: 1,
                 encoding: Encoding::Raw,
             },
@@ -25662,6 +25683,18 @@ mod tests {
                     "no replacement/reupload of completed tail"
                 );
             }
+        }
+
+        #[test]
+        fn fold_recovery_session_archive_writer_and_indexed_reader_share_envelope_type() {
+            let f = Fixture::new();
+            f.append(b"first");
+            for _ in 0..3 {
+                f.drive(true).unwrap();
+            }
+            // The first header's archive is now reachable only through the
+            // commit's leaf, not through the newest direct archive list.
+            assert_eq!(f.replay()[0].bytes, b"first");
         }
 
         #[test]
@@ -26240,6 +26273,98 @@ mod tests {
                 batches[0]["claims"].as_array().unwrap().len(),
                 MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS
             );
+        }
+
+        #[test]
+        fn fold_recovery_backlog_drains_successive_bounded_folds_without_duplicate_records() {
+            let f = Fixture::new();
+            for _ in 0..260 {
+                f.append(b"x");
+            }
+            let uploader = session::lease_driver::CloudTailUploader {
+                target: f.server.target.clone(),
+                account_id: f.ks.account_id,
+                account_generation: 1,
+                keyset_id: f.ks.keyset_id,
+                key_epoch: 0,
+                bmk: f.ks.bmk_for_epoch(0).unwrap(),
+            };
+            // Completed single-record tails hit the real 256-tail stop while
+            // a later durable suffix remains waiting in the WAL.
+            for seq in 1..=MAX_TOKEN_TAILS as u64 {
+                let raw = f.store().read_session_wal(SESSION, seq, seq).unwrap();
+                let upload = session::writer::TailUpload {
+                    object_id: (seq as u128 + 20_000).to_le_bytes(),
+                    session_ref: SESSION,
+                    claim_seq: seq,
+                    first_seq: seq,
+                    last_seq: seq,
+                    bytes: raw.clone(),
+                };
+                let wire = uploader.seal_tail(&upload).unwrap();
+                let claim = engram_store::PendingTailClaimRow {
+                    session_ref: SESSION,
+                    object_id: upload.object_id,
+                    claim_seq: seq,
+                    first_seq: seq,
+                    last_seq: seq,
+                    wire_len: raw.len() as u64,
+                    wire_b3: *blake3::hash(&raw).as_bytes(),
+                    account_generation: 1,
+                    key_epoch: 0,
+                };
+                f.store().put_pending_tail_claim(&claim).unwrap();
+                f.store()
+                    .complete_tail_upload(&engram_store::CompletedTailUploadRow {
+                        claim,
+                        raw_len: raw.len() as u64,
+                        raw_b3: *blake3::hash(&raw).as_bytes(),
+                        wire_len: wire.len() as u64,
+                        wire_b3: *blake3::hash(&wire).as_bytes(),
+                    })
+                    .unwrap();
+                f.server
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .insert(format!("/o/{}", hex16(&upload.object_id)), wire);
+            }
+            f.store()
+                .put_writer_claim_seq(SESSION, MAX_TOKEN_TAILS as u64)
+                .unwrap();
+            f.server.remote.lock().unwrap().claim_seq = MAX_TOKEN_TAILS as u64;
+            f.drive(true).unwrap();
+            assert_eq!(
+                read_session_token_fields(&f.server.target, &f.ks, SESSION)
+                    .unwrap()
+                    .1,
+                MAX_TOKEN_TAILS as u64
+            );
+            assert!(f.store().read_session_wal(SESSION, 257, 260).is_ok());
+            f.drive(true).unwrap();
+            assert!(
+                read_session_token_fields(&f.server.target, &f.ks, SESSION)
+                    .unwrap()
+                    .1
+                    >= f.store().session_wal_watermark(SESSION).unwrap()
+            );
+            assert!(f
+                .server
+                .remote
+                .lock()
+                .unwrap()
+                .current
+                .as_ref()
+                .unwrap()
+                .fold_marker
+                .is_some());
+            let records = f.replay();
+            assert_eq!(records.len(), 260);
+            for (offset, record) in records.iter().enumerate() {
+                assert_eq!(record.offset, offset as u64);
+                assert_eq!(record.bytes, b"x");
+            }
         }
     }
 

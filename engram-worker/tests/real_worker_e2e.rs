@@ -6005,8 +6005,10 @@ fn session_claim_refresh_batch_cap_is_bounded(
     );
     assert_bounded(
         Some(counters),
-        MAX_SESSION_CLAIM_BATCH as u64 * 12 + 128,
+        // Each claim uses keyed lookups and a keyed insert. The row counter
+        // includes the object's secondary-index maintenance (eight writes).
         MAX_SESSION_CLAIM_BATCH as u64 * 4 + 128,
+        MAX_SESSION_CLAIM_BATCH as u64 * 8 + 128,
         "maximum refresh claims",
     )?;
     let refused = account.client.post_v2(

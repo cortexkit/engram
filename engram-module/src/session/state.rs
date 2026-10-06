@@ -13,6 +13,8 @@ use engram_core::commit::{
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 
+pub const SESSION_ARCHIVE_OBJECT_TYPE: ObjectType = ObjectType::TokenHeaderArchive;
+
 fn object_error(code: &str, id: &[u8; 16]) -> String {
     let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{code}: {id}")
@@ -199,7 +201,7 @@ pub fn read_bytes(
         for entry in history_entries(target, ks, &commit)? {
             let kind = match entry.kind {
                 ChildKind::Slab => ObjectType::Slab,
-                ChildKind::HeaderArchive => ObjectType::HeaderArchive,
+                ChildKind::HeaderArchive => SESSION_ARCHIVE_OBJECT_TYPE,
                 ChildKind::LeafIndex => return Err("session_index_child_kind_invalid".into()),
             };
             let raw = read_reference(target, ks, &entry.obj, kind)?;
