@@ -1027,12 +1027,38 @@ pub fn materialize_selected(
     Ok(copied)
 }
 
+/// Derive a private scratch sibling of a target, keeping both swap renames on
+/// the target's filesystem. The run name must be a single ordinary component.
+pub fn target_scratch_dir(target: &Path, run_name: &str) -> Result<PathBuf, RestoreError> {
+    let parent = target.parent().ok_or_else(|| {
+        RestoreError::ValidationFailed("restore target has no parent for sibling scratch".into())
+    })?;
+    let name = target.file_name().ok_or_else(|| {
+        RestoreError::ValidationFailed("restore target has no name for sibling scratch".into())
+    })?;
+    if one_child_beneath(parent, run_name).is_none() {
+        return Err(RestoreError::ValidationFailed(
+            "unsafe scratch run name".into(),
+        ));
+    }
+    let mut sibling = std::ffi::OsString::from(".");
+    sibling.push(name);
+    sibling.push(".engram-restore-");
+    sibling.push(run_name);
+    let scratch = parent.join(sibling);
+    refuse_symlinks_beneath(parent, &scratch)?;
+    Ok(scratch)
+}
+
 /// One restore run over filetree entries.
 pub struct RestoreRun<'a> {
     /// Where entries install (entry_id → live root).
     pub targets: BTreeMap<String, PathBuf>,
-    /// Scratch space: temp tree + undo dirs live here.
+    /// Legacy scratch root, used when an entry has no target-local location.
     pub work_dir: PathBuf,
+    /// Scratch roots recorded in the restore journal for each target. Empty
+    /// when scratch uses the older store-local layout.
+    pub scratch_dirs: BTreeMap<String, PathBuf>,
     pub source: &'a dyn ChunkSource,
     /// COMMITTED keeps the pre-restore state: the undo dir moves to
     /// this directory (named per entry) instead of being deleted — a
@@ -1338,14 +1364,30 @@ fn sync_prepared_directories(root: &Path) -> std::io::Result<()> {
 fn ensure_same_filesystem(prepared: &Path, live: &Path) -> Result<(), RestoreError> {
     #[cfg(unix)]
     {
+        ensure_same_filesystem_using(prepared, live, |source, target| source == target)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (prepared, live);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn ensure_same_filesystem_using(
+    prepared: &Path,
+    live: &Path,
+    same_device: impl Fn(u64, u64) -> bool,
+) -> Result<(), RestoreError> {
+    {
         use std::os::unix::fs::MetadataExt;
         let source_device = fs::metadata(prepared)?.dev();
         let mut ancestor = live;
         loop {
             match fs::symlink_metadata(ancestor) {
                 Ok(metadata) => {
-                    if source_device != metadata.dev() {
-                        return Err(RestoreError::ValidationFailed("restore target and work directory must share a filesystem; no live data was parked".into()));
+                    if !same_device(source_device, metadata.dev()) {
+                        return Err(RestoreError::ValidationFailed("target-local sibling scratch could not be placed on the target filesystem; restore target and work directory must share a filesystem; no live data was parked".into()));
                     }
                     break;
                 }
@@ -1360,8 +1402,6 @@ fn ensure_same_filesystem(prepared: &Path, live: &Path) -> Result<(), RestoreErr
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = (prepared, live);
     Ok(())
 }
 
@@ -1499,8 +1539,8 @@ fn preimage_mismatches(
 
 impl RestoreRun<'_> {
     /// Phase 1 — PREPARE: materialize + verify every entry into the
-    /// temp tree. Nothing outside work_dir is touched. Placeholder
-    /// rule (V25): symlink items with absolute/../out-of-root targets
+    /// temp tree. Only the entry's scratch directory is written. Placeholder
+    /// rule: symlink items with absolute/../out-of-root targets
     /// materialize as placeholder FILES containing the target string;
     /// in-root relative links restore as links.
     pub fn prepare(
@@ -1519,8 +1559,11 @@ impl RestoreRun<'_> {
         let mut report = Vec::new();
         for entry in entries {
             let tmp = self.temp_root(&entry.entry_id)?;
-            refuse_symlinks_beneath(&self.work_dir, &tmp)?;
+            refuse_symlinks_beneath(self.scratch_dir(&entry.entry_id), &tmp)?;
             crate::private_fs::create_dir_all(&tmp)?;
+            if self.scratch_dirs.contains_key(&entry.entry_id) {
+                set_private_dir(self.scratch_dir(&entry.entry_id))?;
+            }
             // This private root prevents access to decrypted content while the
             // files beneath it receive the modes they will have after install.
             set_private_dir(&tmp)?;
@@ -1839,12 +1882,12 @@ impl RestoreRun<'_> {
         after_staging_created(&incomplete)?;
         let marker = self.absence_marker(entry_id)?;
         let marker_root = marker.parent().expect("absence marker has a parent");
-        refuse_symlinks_beneath(&self.work_dir, &marker)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
         crate::private_fs::create_dir_all(marker_root)?;
         crate::private_fs::write(&marker, b"1")?;
         fs::File::open(&marker)?.sync_all()?;
         fs::File::open(marker_root)?.sync_all()?;
-        fs::File::open(&self.work_dir)?.sync_all()?;
+        fs::File::open(self.scratch_dir(entry_id))?.sync_all()?;
         // The marker records that the original live path did not exist. It is
         // outside the parked user tree so no user filename can authorize deleting
         // that tree. In this case undo is an empty directory, not a prior tree.
@@ -1883,7 +1926,7 @@ impl RestoreRun<'_> {
             self.clear_absence_marker(entry_id)?;
             return Ok(None);
         }
-        if let Some(dir) = &self.retain_backup_dir {
+        if let Some(dir) = &self.backup_dir(entry_id, false) {
             let kept = entry_child_root(dir, entry_id)?;
             // Install already checked this before Installing, but recovery
             // reaches here without install. A refusal leaves the undo tree
@@ -1907,7 +1950,7 @@ impl RestoreRun<'_> {
             return Ok(None);
         }
 
-        let retained = if let Some(dir) = &self.unconsented_backup_dir {
+        let retained = if let Some(dir) = &self.backup_dir(entry_id, true) {
             let kept = entry_child_root(dir, entry_id)?;
             refuse_symlinks_beneath(dir, &kept)?;
             if kept.exists() {
@@ -1954,7 +1997,7 @@ impl RestoreRun<'_> {
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
         refuse_symlinks_beneath(live, live)?;
-        refuse_symlinks_beneath(&self.work_dir, &tmp)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
         let target_nodes = fingerprint_tree(live)?;
         let prepared_nodes = fingerprint_tree(&tmp)?;
         let mut plan = Vec::new();
@@ -2149,12 +2192,12 @@ impl RestoreRun<'_> {
     }
 
     fn absence_marker(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
-        entry_child_root(&self.work_dir.join("absence"), entry_id)
+        entry_child_root(&self.scratch_dir(entry_id).join("absence"), entry_id)
     }
 
     fn original_was_absent(&self, entry_id: &str) -> Result<bool, RestoreError> {
         let marker = self.absence_marker(entry_id)?;
-        refuse_symlinks_beneath(&self.work_dir, &marker)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
         match fs::symlink_metadata(&marker) {
             Ok(metadata) if metadata.is_file() => {
                 if fs::read(&marker)? != b"1" {
@@ -2177,21 +2220,57 @@ impl RestoreRun<'_> {
 
     fn clear_absence_marker(&self, entry_id: &str) -> Result<(), RestoreError> {
         let marker = self.absence_marker(entry_id)?;
-        refuse_symlinks_beneath(&self.work_dir, &marker)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
         if self.original_was_absent(entry_id)? {
             fs::remove_file(&marker)?;
             let root = marker.parent().expect("absence marker has a parent");
             fs::File::open(root)?.sync_all()?;
             if fs::read_dir(root)?.next().is_none() {
                 fs::remove_dir(root)?;
-                fs::File::open(&self.work_dir)?.sync_all()?;
+                fs::File::open(self.scratch_dir(entry_id))?.sync_all()?;
             }
         }
         Ok(())
     }
 
+    fn scratch_dir(&self, entry_id: &str) -> &Path {
+        self.scratch_dirs
+            .get(entry_id)
+            .map_or(self.work_dir.as_path(), PathBuf::as_path)
+    }
+
+    /// Retain by rename in the store only when it shares the scratch device.
+    /// Otherwise keep the copy beside the target, reachable through its journal.
+    pub fn backup_dir(&self, entry_id: &str, safety: bool) -> Option<PathBuf> {
+        let configured = if safety {
+            &self.unconsented_backup_dir
+        } else {
+            &self.retain_backup_dir
+        };
+        configured.as_ref().map(|dir| {
+            self.scratch_dirs
+                .get(entry_id)
+                .filter(|scratch| {
+                    matches!(
+                        ensure_same_filesystem(scratch, dir),
+                        Err(RestoreError::ValidationFailed(_))
+                    )
+                })
+                .map_or_else(
+                    || dir.clone(),
+                    |scratch| {
+                        scratch.join(if safety {
+                            "restore-unconsented"
+                        } else {
+                            "restore-backups"
+                        })
+                    },
+                )
+        })
+    }
+
     fn temp_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
-        entry_temp_root(&self.work_dir, entry_id)
+        entry_temp_root(self.scratch_dir(entry_id), entry_id)
     }
 
     /// Refuse links on every path one entry's install can write or rename into:
@@ -2204,20 +2283,26 @@ impl RestoreRun<'_> {
         entry_id: &str,
         live: &Path,
     ) -> Result<(), RestoreError> {
-        refuse_symlinks_beneath(&self.work_dir, &self.temp_root(entry_id)?)?;
-        refuse_symlinks_beneath(&self.work_dir, &self.undo_root(entry_id)?)?;
-        refuse_symlinks_beneath(&self.work_dir, &self.absence_marker(entry_id)?)?;
-        refuse_symlinks_beneath(&self.work_dir, &self.incomplete_absent_undo_root(entry_id)?)?;
-        for dir in [&self.retain_backup_dir, &self.unconsented_backup_dir]
-            .into_iter()
-            .flatten()
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &self.temp_root(entry_id)?)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &self.undo_root(entry_id)?)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &self.absence_marker(entry_id)?)?;
+        refuse_symlinks_beneath(
+            self.scratch_dir(entry_id),
+            &self.incomplete_absent_undo_root(entry_id)?,
+        )?;
+        for dir in [
+            self.backup_dir(entry_id, false),
+            self.backup_dir(entry_id, true),
+        ]
+        .into_iter()
+        .flatten()
         {
-            refuse_symlinks_beneath(dir, &entry_child_root(dir, entry_id)?)?;
+            refuse_symlinks_beneath(&dir, &entry_child_root(&dir, entry_id)?)?;
         }
         refuse_symlinks_beneath(live, live)
     }
     fn undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
-        entry_child_root(&self.work_dir.join("undo"), entry_id)
+        entry_child_root(&self.scratch_dir(entry_id).join("undo"), entry_id)
     }
 
     fn incomplete_absent_undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
@@ -2472,6 +2557,7 @@ mod tests {
         let (first_item, _) = item_for("Case.txt", b"first", [21; 16]);
         let (second_item, _) = item_for("case.txt", b"second", [22; 16]);
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::new(),
             work_dir: work.clone(),
             source: &PanicSource,
@@ -2514,6 +2600,7 @@ mod tests {
         let (first_item, _) = item_for(nfc, b"first", [23; 16]);
         let (second_item, _) = item_for(nfd, b"second", [24; 16]);
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::new(),
             work_dir: work.clone(),
             source: &PanicSource,
@@ -2561,6 +2648,7 @@ mod tests {
         };
         let (live_item, _) = item_for("deleted.txt", b"live", [25; 16]);
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::new(),
             work_dir: work.clone(),
             source: &PanicSource,
@@ -2610,6 +2698,7 @@ mod tests {
         let entries = [entry("prefix/control", items)];
         let source = MemSource(chunks);
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("prefix/control".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -2690,6 +2779,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (base, live, source, _) = run_setup("private-absence");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live)]),
             work_dir: base.join("restore/run"),
             source: &source,
@@ -2775,6 +2865,7 @@ mod tests {
             entries[0].items.push(link);
         }
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -2829,6 +2920,7 @@ mod tests {
         let (work, live, source, mut entries) = run_setup("executable-mode");
         entries[0].items[0].mode = 0o751;
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -2861,6 +2953,7 @@ mod tests {
         let (work, live, source, mut entries) = run_setup("privileged-mode");
         entries[0].items[0].mode = 0o4751;
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -2896,6 +2989,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"original").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -2927,6 +3021,7 @@ mod tests {
         fs::create_dir_all(work.join("undo/configs_tree")).unwrap();
         fs::write(work.join("undo/configs_tree/original"), b"keep undo").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([
                 ("configs/tree".into(), live.clone()),
                 ("other/tree".into(), live.with_extension("other")),
@@ -2951,6 +3046,159 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    struct SecondFilesystem {
+        root: PathBuf,
+        mounted_image: bool,
+    }
+
+    #[cfg(unix)]
+    impl Drop for SecondFilesystem {
+        fn drop(&mut self) {
+            if self.mounted_image {
+                let _ = std::process::Command::new("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(&self.root)
+                    .output();
+            } else {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn second_filesystem(work: &Path) -> Option<SecondFilesystem> {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "macos")]
+        {
+            let image = work.join("second.dmg");
+            let root = work.join("volume");
+            fs::create_dir(&root).unwrap();
+            for args in [
+                vec![
+                    "create",
+                    "-size",
+                    "32m",
+                    "-fs",
+                    "HFS+",
+                    "-volname",
+                    "EngramRestoreTest",
+                    "-ov",
+                ],
+                vec!["attach", "-nobrowse", "-mountpoint"],
+            ] {
+                let mut command = std::process::Command::new("hdiutil");
+                command.args(&args);
+                if args[0] == "attach" {
+                    command.arg(&root);
+                }
+                let output = command.arg(&image).output();
+                match output {
+                    Ok(output) if output.status.success() => {}
+                    other => {
+                        eprintln!("SKIP second-filesystem restore: hdiutil unavailable: {other:?}");
+                        return None;
+                    }
+                }
+            }
+            assert_ne!(
+                fs::metadata(work).unwrap().dev(),
+                fs::metadata(&root).unwrap().dev()
+            );
+            Some(SecondFilesystem {
+                root,
+                mounted_image: true,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let root = Path::new("/dev/shm").join(work.file_name().unwrap());
+            if fs::metadata("/dev/shm")
+                .is_ok_and(|metadata| metadata.dev() != fs::metadata(work).unwrap().dev())
+                && crate::private_fs::create_dir(&root).is_ok()
+            {
+                Some(SecondFilesystem {
+                    root,
+                    mounted_image: false,
+                })
+            } else {
+                eprintln!("SKIP second-filesystem restore: writable tmpfs unavailable");
+                None
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn target_sibling_restore_succeeds_on_second_filesystem() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (work, _, source, entries) = run_setup("second-filesystem");
+        let Some(volume) = second_filesystem(&work) else {
+            return;
+        };
+        let live = volume.root.join("target");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("original"), b"pre-restore data").unwrap();
+        let scratch = target_scratch_dir(&live, "run").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
+            scratch_dirs: BTreeMap::from([("configs/tree".into(), scratch.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: Some(work.join("store-backup")),
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("configs/tree").unwrap();
+        run.install_entry("configs/tree", &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(journal.0["configs/tree"], RestoreState::Committed);
+        assert_eq!(
+            fs::metadata(&scratch).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&scratch).unwrap().dev(),
+            fs::metadata(&live).unwrap().dev()
+        );
+        assert_eq!(
+            fs::read(scratch.join("restore-backups/configs_tree/original")).unwrap(),
+            b"pre-restore data"
+        );
+        assert!(!run.undo_root("configs/tree").unwrap().exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn target_sibling_scratch_refuses_planted_symlink() {
+        let (work, live, _, _) = run_setup("sibling-link");
+        let scratch = target_scratch_dir(&live, "run").unwrap();
+        std::os::unix::fs::symlink(&work, &scratch).unwrap();
+        assert!(matches!(
+            target_scratch_dir(&live, "run"),
+            Err(RestoreError::SymlinkInPath { .. })
+        ));
+        fs::remove_file(scratch).unwrap();
+        let linked_parent = work.join("linked-parent");
+        std::os::unix::fs::symlink(live.parent().unwrap(), &linked_parent).unwrap();
+        assert!(matches!(
+            target_scratch_dir(&linked_parent.join("target"), "run"),
+            Err(RestoreError::SymlinkInPath { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn filesystem_guard_injects_both_device_decisions_without_a_mount() {
+        let (work, live, _, _) = run_setup("device-decisions");
+        ensure_same_filesystem_using(&work, &live, |_, _| true).unwrap();
+        assert!(
+            matches!(ensure_same_filesystem_using(&work, &live, |_, _| false), Err(RestoreError::ValidationFailed(message)) if message.contains("target-local sibling scratch"))
+        );
+        assert!(!live.exists());
+    }
+
     #[test]
     #[cfg(unix)]
     fn cross_filesystem_restore_is_refused_before_installing_or_parking() {
@@ -2961,6 +3209,7 @@ mod tests {
         }
         let live = PathBuf::from("/dev").join(work.file_name().unwrap());
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -2991,6 +3240,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join(ABSENT_MARKER), b"user data").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3016,6 +3266,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"original").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3042,6 +3293,7 @@ mod tests {
     fn committed_absent_recovery_does_not_retain_metadata_as_user_data() {
         let (work, live, source, entries) = run_setup("absent-recovery-metadata");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".into(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3120,6 +3372,7 @@ mod tests {
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3147,6 +3400,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live)]),
             work_dir: work.clone(),
             source: &source,
@@ -3260,6 +3514,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3300,6 +3555,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3345,6 +3601,7 @@ mod tests {
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         fs::write(live.join("obsolete.log"), b"consented delete").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3385,6 +3642,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3418,6 +3676,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3452,6 +3711,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3489,6 +3749,7 @@ mod tests {
         fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
         let safety_backups = tempdir("late-safety-backups").join("restore-unconsented/run");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3545,6 +3806,7 @@ mod tests {
         fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
         let safety_backups = tempdir("unchanged-safety-backups").join("restore-backups");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -3574,6 +3836,7 @@ mod tests {
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3607,6 +3870,7 @@ mod tests {
             fs::create_dir_all(&live).unwrap();
             fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
             let run = RestoreRun {
+                scratch_dirs: Default::default(),
                 targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
                 work_dir: work,
                 source: &source,
@@ -3633,6 +3897,7 @@ mod tests {
             fs::create_dir_all(&live).unwrap();
             fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
             let run = RestoreRun {
+                scratch_dirs: Default::default(),
                 targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
                 work_dir: work,
                 source: &source,
@@ -3666,6 +3931,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3739,6 +4005,7 @@ mod tests {
             ([3; 16], c2.clone()),
         ]));
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &good,
@@ -3767,6 +4034,7 @@ mod tests {
             ([3; 16], c2),
         ]));
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), tempdir("s2-live"))]),
             work_dir: work2.clone(),
             source: &bad,
@@ -3794,6 +4062,7 @@ mod tests {
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3823,6 +4092,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3865,6 +4135,7 @@ mod tests {
         let work = tempdir("hostile-work");
         let source = MemSource(HashMap::new());
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::new(),
             work_dir: work,
             source: &source,
@@ -3904,6 +4175,7 @@ mod tests {
             vec![mk_link("evil", "/etc/passwd"), mk_link("fine", "a.toml")],
         )];
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3931,6 +4203,7 @@ mod tests {
     fn crash_before_absent_marker_publication_leaves_live_path_absent() {
         let (work, live, source, entries) = run_setup("absent-marker-crash");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -3966,6 +4239,7 @@ mod tests {
     fn committed_absent_target_restore_keeps_restored_content_live() {
         let (work, live, source, entries) = run_setup("absent-commit");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4000,6 +4274,7 @@ mod tests {
         let (work, live, source, entries) = run_setup("absent");
         // live does NOT exist.
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4145,6 +4420,7 @@ mod safety_tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("f"), original).unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4190,6 +4466,7 @@ mod safety_tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("f"), original).unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4231,6 +4508,7 @@ mod safety_tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("f"), original).unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4271,6 +4549,7 @@ mod safety_tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("f"), original).unwrap();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4326,6 +4605,7 @@ mod safety_tests {
         let backups = tempdir("private-bak").join("backups");
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -4379,6 +4659,7 @@ mod safety_tests {
         let work = base.join("restore/run");
         let backups = base.join("restore-backups/run");
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".into(), live)]),
             work_dir: work.clone(),
             source: &source,
@@ -4436,6 +4717,7 @@ mod safety_tests {
         let backups = tempdir("retain-bak").join("backups");
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4477,6 +4759,7 @@ mod safety_tests {
         let backups = tempdir("commit-crash-bak").join("backups");
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
@@ -4533,6 +4816,7 @@ mod safety_tests {
         fs::write(&target, original).unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live)]),
             work_dir: work,
             source: &source,
@@ -4575,6 +4859,7 @@ mod safety_tests {
         fs::write(&live_only, b"user-only bytes").unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4613,6 +4898,7 @@ mod safety_tests {
         fs::write(&live, b"not a tree").unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4643,6 +4929,7 @@ mod safety_tests {
         fs::write(live.join("extra"), b"kept").unwrap();
 
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
@@ -4815,6 +5102,7 @@ mod symlink_refusal_tests {
         let link = position(&work);
         let victim = plant(&link, kind);
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([(ENTRY.to_string(), live)]),
             work_dir: work,
             source: &source,
@@ -4872,6 +5160,7 @@ mod symlink_refusal_tests {
         }
         let (source, entries) = fixture();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([(ENTRY.to_string(), paths.live.clone())]),
             work_dir: paths.work.clone(),
             source: &source,
@@ -4911,6 +5200,7 @@ mod symlink_refusal_tests {
         fs::write(&undo_file, b"only pre-restore copy").unwrap();
         let (source, _) = fixture();
         let run = RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::from([(ENTRY.to_string(), live)]),
             work_dir: work,
             source: &source,

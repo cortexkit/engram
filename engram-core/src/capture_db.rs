@@ -3010,6 +3010,7 @@ mod tests {
         crate::restore::materialize_selected(&split.entries, None, &source, &tmp.join("selected"))
             .expect("materialize_selected must restore the PageDb manifest");
         let run = crate::restore::RestoreRun {
+            scratch_dirs: Default::default(),
             targets: BTreeMap::new(),
             work_dir: tmp.join("run"),
             source: &source,
