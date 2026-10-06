@@ -1850,6 +1850,9 @@ pub struct CompletedTailUploadRow {
     pub claim: PendingTailClaimRow,
     pub raw_len: u64,
     pub raw_b3: [u8; 32],
+    /// Sealed object binding, distinct from the pending claim's WAL binding.
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
 }
 
 /// Every field sent when re-claiming an object, plus its local sealing keyset.
@@ -7936,7 +7939,27 @@ mod tests {
             },
             raw_len: 27,
             raw_b3: [0x72; 32],
+            wire_len: 8192,
+            wire_b3: [0x73; 32],
         }
+    }
+
+    #[test]
+    fn completed_tail_binding_is_independent_of_current_write_epoch() {
+        let (_dir, store) = store();
+        let tail = sample_completed_tail([0x42; 16]);
+        store.put_pending_tail_claim(&tail.claim).unwrap();
+        store.complete_tail_upload(&tail).unwrap();
+        let current_write_epoch = tail.claim.key_epoch + 1;
+        let restored = store
+            .completed_tail_uploads(tail.claim.session_ref)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_ne!(restored.claim.key_epoch, current_write_epoch);
+        assert_eq!(restored.wire_len, tail.wire_len);
+        assert_eq!(restored.wire_b3, tail.wire_b3);
+        assert_eq!(restored, tail);
     }
 
     #[test]
