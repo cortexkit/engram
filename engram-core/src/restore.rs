@@ -4568,6 +4568,16 @@ mod safety_tests {
     }
 
     #[cfg(unix)]
+    fn skip_root_permission_test() -> bool {
+        // Root bypasses discretionary permission checks, so chmod cannot provoke denial.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root bypasses filesystem permission denial");
+            return true;
+        }
+        false
+    }
+
+    #[cfg(unix)]
     struct UnreadablePathGuard {
         path: std::path::PathBuf,
         permissions: Option<std::fs::Permissions>,
@@ -4641,6 +4651,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_duplicate_destination_metadata_refuses_materialization() {
+        if skip_root_permission_test() {
+            return;
+        }
         // The destination's presence is made unknowable by an unsearchable
         // parent directory. A symlink cannot be used for this: a link at an
         // item destination is refused as `SymlinkInPath` before any metadata
@@ -4668,6 +4681,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_live_metadata_refuses_install_and_preserves_original_bytes() {
+        if skip_root_permission_test() {
+            return;
+        }
         let original = b"precious original";
         let (source, entries) = fixture(b"replacement");
         let work = tempdir("unreadable-install-work");
@@ -4715,6 +4731,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_undo_metadata_refuses_then_recovery_restores_original_bytes() {
+        if skip_root_permission_test() {
+            return;
+        }
         let original = b"original parked in undo";
         let (source, entries) = fixture(b"installed replacement");
         let work = tempdir("unreadable-undo-work");
@@ -4756,6 +4775,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_rollback_live_metadata_refuses_then_recovery_converges() {
+        if skip_root_permission_test() {
+            return;
+        }
         let original = b"original waiting in undo";
         let (source, entries) = fixture(b"installed replacement");
         let work = tempdir("unreadable-rollback-live-work");
@@ -4798,6 +4820,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_absence_marker_metadata_refuses_then_recovery_converges() {
+        if skip_root_permission_test() {
+            return;
+        }
         let original = b"original behind unreadable undo";
         let (source, entries) = fixture(b"installed replacement");
         let work = tempdir("unreadable-marker-work");
@@ -5063,6 +5088,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_existing_target_refuses_to_plan_as_add() {
+        if skip_root_permission_test() {
+            return;
+        }
         let original = b"precious original";
         let (source, entries) = fixture(b"replacement");
         let work = tempdir("unreadable-plan-work");
@@ -5105,6 +5133,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_live_tree_metadata_refuses_to_skip_delete_planning() {
+        if skip_root_permission_test() {
+            return;
+        }
         let source = MemSource(HashMap::new());
         let entries = vec![entry("e", vec![])];
         let work = tempdir("unreadable-tree-plan-work");

@@ -973,6 +973,12 @@ const MIGRATIONS: &[Migration] = &[
             CHECK(loss_cause IS NULL OR loss_cause IN ('expired', 'foreign_holder'));
         "#,
     },
+    Migration {
+        version: 45,
+        // Backfill the published count and invalid timestamp-interval count once.
+        // Triggers maintain both using indexed neighbors when history changes.
+        statements: include_str!("published_history.sql"),
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -3216,8 +3222,7 @@ impl EngramStore {
         let (seqs, sample_count, intervals_valid) = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT device_seq FROM generations WHERE published = 1 ORDER BY device_seq DESC LIMIT ?1")?;
             let seqs = stmt.query_map(params![limit], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
-            let count = conn.query_row("SELECT COUNT(*) FROM generations WHERE published = 1", [], |r| r.get::<_, i64>(0))?;
-            let invalid = conn.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT created_at, LAG(created_at) OVER (ORDER BY device_seq) AS previous FROM generations WHERE published = 1) WHERE created_at <= previous)", [], |r| r.get::<_, bool>(0))?;
+            let (count, invalid) = conn.query_row("SELECT sample_count, invalid_intervals != 0 FROM published_history_summary WHERE singleton = 1", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))).optional()?.unwrap_or((0, false));
             Ok((seqs, count as usize, !invalid))
         })?;
         let recent = seqs
@@ -8082,6 +8087,174 @@ mod tests {
             })
             .unwrap();
         assert!(!s.published_history(3).unwrap().intervals_valid);
+    }
+
+    #[test]
+    fn published_history_status_sql_work_is_constant() {
+        fn measured_status(s: &EngramStore) -> usize {
+            let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = counter.clone();
+            s.inner
+                .with_conn(|conn| {
+                    conn.progress_handler(
+                        1,
+                        Some(move || {
+                            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            false
+                        }),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            let result = s.published_history(3);
+            s.inner
+                .with_conn(|conn| {
+                    conn.progress_handler(0, None::<fn() -> bool>);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(result.unwrap().recent.len(), 3);
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        let (_dir, s) = store();
+        let seq = seed_generation(&s, 1);
+        s.complete_publication(seq, 1, 1, seq, [1; 16]).unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE generations SET created_at=10 WHERE device_seq=1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Clone a valid payload in SQL so fixture creation does not dominate
+        // the measurement. The progress callback observes the real status path,
+        // including aggregate queries and each recent generation lookup.
+        s.inner.with_conn_fenced(|conn| {
+            for seq in 2..=100 {
+                conn.execute("INSERT INTO generations (device_seq, pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes, published, created_at) SELECT ?1, randomblob(16), commit_hash, manifest_object_id, entry_count, staged_bytes, published, ?1*10 FROM generations WHERE device_seq=1", params![seq])?;
+            }
+            Ok(())
+        }).unwrap();
+        let small = measured_status(&s);
+        s.inner.with_conn_fenced(|conn| {
+            for seq in 101..=10_000 {
+                conn.execute("INSERT INTO generations (device_seq, pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes, published, created_at) SELECT ?1, randomblob(16), commit_hash, manifest_object_id, entry_count, staged_bytes, published, ?1*10 FROM generations WHERE device_seq=1", params![seq])?;
+            }
+            Ok(())
+        }).unwrap();
+        let large = measured_status(&s);
+        eprintln!("status SQLite VM steps: 100 rows={small}, 10000 rows={large}");
+        assert!(
+            large <= small + 100,
+            "status SQL work grew with history: {small} -> {large}"
+        );
+        assert_eq!(s.published_history(3).unwrap().sample_count, 10_000);
+        assert!(s.published_history(3).unwrap().intervals_valid);
+    }
+
+    #[test]
+    fn published_history_backfill_and_transactional_neighbor_repairs() {
+        let (_dir, s) = store();
+        for id in 1..=5 {
+            let seq = seed_generation(&s, id);
+            s.complete_publication(seq, 1, 1, seq, [id; 16]).unwrap();
+        }
+        s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("UPDATE generations SET created_at=device_seq*10; UPDATE generations SET created_at=5 WHERE device_seq=3;
+                DROP TRIGGER published_history_insert; DROP TRIGGER published_history_delete;
+                DROP TRIGGER published_history_update_old; DROP TRIGGER published_history_update_new;
+                DROP TABLE published_history_summary;")?;
+            conn.execute_batch(include_str!("published_history.sql"))?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(s.published_history(3).unwrap().sample_count, 5);
+        assert!(!s.published_history(3).unwrap().intervals_valid);
+        let rolled_back = s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("UPDATE generations SET published=0 WHERE device_seq=3;")?;
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(rolled_back.is_err());
+        assert!(!s.published_history(3).unwrap().intervals_valid);
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch("UPDATE generations SET published=0 WHERE device_seq=3;")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s.published_history(3).unwrap().sample_count, 4);
+        assert!(s.published_history(3).unwrap().intervals_valid);
+        s.inner.with_conn_fenced(|conn| {
+            conn.execute_batch("UPDATE generations SET published=1 WHERE device_seq=3; DELETE FROM generations WHERE device_seq=3;")?;
+            Ok(())
+        }).unwrap();
+        assert!(s.published_history(3).unwrap().intervals_valid);
+        assert_eq!(s.published_history(3).unwrap().sample_count, 4);
+        s.clear_for_unenroll().unwrap();
+        assert_eq!(s.published_history(3).unwrap().sample_count, 0);
+        let seq = seed_generation(&s, 6);
+        s.complete_publication(seq, 1, 1, seq, [6; 16]).unwrap();
+        assert_eq!(s.published_history(3).unwrap().sample_count, 1);
+        assert!(s.published_history(3).unwrap().intervals_valid);
+    }
+
+    #[test]
+    fn published_history_neighbor_updates_match_full_history_oracle() {
+        let (_dir, s) = store();
+        for id in 1..=5 {
+            let seq = seed_generation(&s, id);
+            s.complete_publication(seq, 1, 1, seq, [id; 16]).unwrap();
+        }
+        fn check(s: &EngramStore) {
+            let expected = s.inner.with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*), COALESCE(SUM(created_at <= previous), 0) = 0 FROM (SELECT created_at, LAG(created_at) OVER (ORDER BY device_seq) AS previous FROM generations WHERE published=1)", [], |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, bool>(1)?)))
+            }).unwrap();
+            let actual = s.published_history(3).unwrap();
+            assert_eq!((actual.sample_count, actual.intervals_valid), expected);
+        }
+        for seq in [1, 5, 3, 2, 4] {
+            for timestamp in [60, 0, 20, 10, 40, 30, 50] {
+                s.inner
+                    .with_conn_fenced(|conn| {
+                        conn.execute(
+                            "UPDATE generations SET created_at=?1 WHERE device_seq=?2",
+                            params![timestamp, seq],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                check(&s);
+                for published in [0, 1] {
+                    s.inner
+                        .with_conn_fenced(|conn| {
+                            conn.execute(
+                                "UPDATE generations SET published=?1 WHERE device_seq=?2",
+                                params![published, seq],
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    check(&s);
+                }
+            }
+        }
+        for seq in [3, 1, 5, 2, 4] {
+            s.inner
+                .with_conn_fenced(|conn| {
+                    conn.execute("DELETE FROM generations WHERE device_seq=?1", params![seq])?;
+                    Ok(())
+                })
+                .unwrap();
+            check(&s);
+        }
+        for seq in [3, 1, 5, 2, 4] {
+            s.inner.with_conn_fenced(|conn| {
+                conn.execute("INSERT INTO generations(device_seq,pub_id,commit_hash,manifest_object_id,entry_count,staged_bytes,published,created_at) VALUES(?1,randomblob(16),zeroblob(32),zeroblob(16),0,0,1,?1*10)", params![seq])?;
+                Ok(())
+            }).unwrap();
+            check(&s);
+        }
     }
 
     #[test]
