@@ -4764,16 +4764,15 @@ fn publish_twenty_uploads(
             Some(20),
             "page HEAD count",
         )?;
+        assert_equal(
+            body["timing"]["r2_max_in_flight"].as_u64(),
+            Some(6),
+            "page HEAD peak concurrency (must reach and not exceed six)",
+        )?;
         let elapsed = body["timing"]["r2_ms"]
             .as_u64()
             .ok_or("missing R2 phase timing")?;
-        // Twenty 100 ms delays take at least 2 s sequentially. Six slots
-        // need four waves; allow runtime overhead without accepting serial work.
-        if !(350..1_200).contains(&elapsed) {
-            return Err(format!(
-                "twenty delayed HEADs took {elapsed} ms; expected 350..1200 ms"
-            ));
-        }
+        eprintln!("twenty delayed HEADs reported {elapsed} ms");
         let committed = account.publish(&PublishRequest::HeadCasCommit {
             pub_id,
             device: account.pseudonym,

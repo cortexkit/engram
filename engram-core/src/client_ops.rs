@@ -121,6 +121,8 @@ pub struct PublishTiming {
     /// Total time spent awaiting R2 calls, and how many calls were made.
     pub r2_ms: u64,
     pub r2_calls: u64,
+    /// Peak concurrent delayed HEAD checks in the runtime test binding.
+    pub r2_max_in_flight: u64,
     /// The storage transaction: in-transaction reads (the declaration
     /// overlay and keyed lookups), effect application and the commit.
     pub transaction_ms: u64,

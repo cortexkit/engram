@@ -311,6 +311,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             &object_id,
                             object.wire_len,
                             &object.wire_b3,
+                            crate::objects::TestHeadConcurrency::default(),
                         )
                         .await;
                         (object_id, result)
@@ -514,6 +515,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
                 &binding.object_id,
                 binding.wire_len,
                 &binding.wire_b3,
+                crate::objects::TestHeadConcurrency::default(),
             )
             .await?;
             Ok::<_, worker::Error>(rows_sql::SessionSettleHead { binding, matched })

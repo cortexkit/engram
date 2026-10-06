@@ -4,12 +4,41 @@
 use engram_core::cloud::gateway::retired_object_tombstone_token;
 
 use crate::auth;
+use std::cell::Cell;
+use std::rc::Rc;
 use worker::*;
 
 // Workers allow six simultaneous outbound operations, including R2 binding
 // head() calls, while waiting for response headers. Use the same bound in the
 // account Durable Object: https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections
 pub(crate) const R2_HEAD_CONCURRENCY: usize = 6;
+
+#[derive(Clone, Default)]
+pub(crate) struct TestHeadConcurrency {
+    in_flight: Rc<Cell<usize>>,
+    maximum: Rc<Cell<usize>>,
+}
+
+impl TestHeadConcurrency {
+    pub(crate) fn maximum(&self) -> usize {
+        self.maximum.get()
+    }
+
+    fn start(&self) -> TestHeadInFlight {
+        let current = self.in_flight.get() + 1;
+        self.in_flight.set(current);
+        self.maximum.set(self.maximum.get().max(current));
+        TestHeadInFlight(self.clone())
+    }
+}
+
+struct TestHeadInFlight(TestHeadConcurrency);
+
+impl Drop for TestHeadInFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.set(self.0.in_flight.get() - 1);
+    }
+}
 
 fn bucket(env: &Env) -> Result<Bucket> {
     env.bucket("ENGRAM_OBJECTS")
@@ -99,12 +128,18 @@ pub(crate) async fn r2_object_matches_binding(
     object_id: &[u8; 16],
     bytes: u64,
     wire_b3: &[u8; 32],
+    test_concurrency: TestHeadConcurrency,
 ) -> Result<bool> {
-    // Only the runtime test binding enables this delay; production HEADs do
-    // not sleep. It makes serialized verification observable in page tests.
-    if env.var("TEST_ROW_COUNTERS").is_ok() {
+    // Only TEST_ROW_COUNTERS enables this delay; without it, this code does
+    // not sleep. Keep the counter local to this request so concurrent requests
+    // cannot change the maximum reported for this page.
+    let _test_in_flight = if env.var("TEST_ROW_COUNTERS").is_ok() {
+        let tracker = test_concurrency.start();
         worker::Delay::from(std::time::Duration::from_millis(100)).await;
-    }
+        Some(tracker)
+    } else {
+        None
+    };
     let key = object_key(account, object_id);
     let Some(object) = bucket(env)?.head(key).await? else {
         return Ok(false);
