@@ -147,6 +147,16 @@ impl Record {
     }
 }
 
+/// The one verdict a fence needs, derived here so no caller re-derives it:
+/// an absent claim (epoch 0) has `held_here: false` too, so a caller keying on
+/// `held_here` alone would stop every agent that was never claimed. A move this
+/// machine has dispatched also reads as held elsewhere, which is the safe side.
+fn mark_held_elsewhere(view: &mut Value) {
+    let claimed = view["epoch"].as_u64().unwrap_or(0) >= 1;
+    let here = view["held_here"].as_bool().unwrap_or(false);
+    view["held_elsewhere"] = json!(claimed && !here);
+}
+
 /// A short lock protects local read/modify/durable-write, never a network call.
 #[derive(Default)]
 pub struct LocalClaims {
@@ -204,6 +214,7 @@ impl LocalClaims {
             .clone()
             .unwrap_or(json!({"absent":true,"epoch":0}));
         view["held_here"] = json!(record.held());
+        mark_held_elsewhere(&mut view);
         view["source"] = json!("cached");
         view["confirmed_at"] = json!(record.confirmed_at);
         Ok(view)
@@ -239,6 +250,7 @@ impl LocalClaims {
             if !pending { r.ownership = if here { Ownership::Held { epoch } } else { Ownership::NotHeld }; }
             r.confirmed_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
             view["held_here"] = json!(r.held());
+            mark_held_elsewhere(&mut view);
             view["source"] = json!("cloud");
             view["confirmed_at"] = json!(r.confirmed_at);
             r.view = Some(view.clone());
@@ -1184,6 +1196,49 @@ mod tests {
             "invalid_request"
         );
         assert_eq!(sent.borrow().len(), 1);
+    }
+    #[test]
+    fn held_elsewhere_is_false_for_absent_and_here_true_only_when_another_holds() {
+        let f = Fixture::new();
+        let saved = std::cell::RefCell::new(None::<Envelope>);
+        let stub = Stub {
+            chain: &f.chain,
+            request: Box::new(|path, body| {
+                if path == "claim/change" {
+                    let request = MutationRequest::decode(&body.unwrap(), true).unwrap();
+                    let epoch = match &request.envelope.header {
+                        Header::Claim { epoch, .. } => *epoch,
+                        _ => unreachable!(),
+                    };
+                    *saved.borrow_mut() = Some(request.envelope);
+                    Ok(json!({"epoch":epoch,"replayed":false}))
+                } else {
+                    Ok(match saved.borrow().as_ref() {
+                        None => json!({"epoch":0}),
+                        Some(envelope) => match &envelope.header {
+                            Header::Claim { epoch, .. } => {
+                                json!({"epoch":epoch,"envelope":hex(&envelope.encode())})
+                            }
+                            _ => unreachable!(),
+                        },
+                    })
+                }
+            }),
+        };
+        let read_flags = || {
+            let v = f.context().execute(&stub, "claim.read", &read()).unwrap();
+            (v["held_here"].clone(), v["held_elsewhere"].clone())
+        };
+        // Never claimed: not here, and not elsewhere either, so a fence continues.
+        assert_eq!(read_flags(), (json!(false), json!(false)));
+        f.context()
+            .execute(&stub, "claim.force", &change("claim.force", 0, 1, [9; 16]))
+            .unwrap();
+        assert_eq!(read_flags(), (json!(false), json!(true)));
+        let mut p = change("claim.force", 1, 2, [0; 16]);
+        p["to_device"] = json!("self");
+        f.context().execute(&stub, "claim.force", &p).unwrap();
+        assert_eq!(read_flags(), (json!(true), json!(false)));
     }
     #[test]
     fn claim_caps_round_trip_and_row_binding_is_verified() {
