@@ -609,6 +609,27 @@ pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
     let value = serde_json::to_value(target).unwrap_or(Value::Null);
     value["kind"] == "internal_service" && value["service_id"] == SERVICE_ID
 }
+/// Renders an internal refusal as subc's `ErrorBody`. Fields beyond the code
+/// (`head` on `head_moved`, `field` and `cap` on `too_large`, ...) go under
+/// `detail`: `ErrorBody` has no catch-all, so a client decoding it would
+/// silently drop them at top level.
+fn error_body(error: Value) -> Value {
+    let mut fields = match error {
+        Value::Object(fields) => fields,
+        _ => Default::default(),
+    };
+    let code = match fields.remove("error") {
+        Some(Value::String(code)) => code,
+        _ => "unavailable".to_owned(),
+    };
+    let body = subc_protocol::ErrorBody {
+        message: code.clone(),
+        code,
+        detail: (!fields.is_empty()).then_some(Value::Object(fields)),
+    };
+    serde_json::to_value(body).unwrap_or(Value::Null)
+}
+
 pub async fn serve(
     frame: subc_protocol::Frame,
     writer: &tokio::sync::mpsc::Sender<subc_protocol::Frame>,
@@ -640,12 +661,7 @@ pub async fn serve(
     };
     let (ty, body) = match result {
         Ok(value) => (subc_protocol::FrameType::Response, json!({"result":value})),
-        Err(error) => {
-            let mut value = error;
-            value["code"] = value["error"].clone();
-            value["message"] = value["error"].clone();
-            (subc_protocol::FrameType::Error, value)
-        }
+        Err(error) => (subc_protocol::FrameType::Error, error_body(error)),
     };
     let reply = subc_protocol::Frame::build_with_version(
         frame.header.ver,
@@ -1254,8 +1270,12 @@ mod daemon_tests {
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["result"]["held_here"], false);
         let reply = rpc(&mut stream,channel,epoch,4,json!({"method":"identity_log.append","params":{"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"change","data":hex(&vec![0;limits::ENTRY_DATA_CAP+1])}}})).await;
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(body["code"], "too_large");
+        // Decode as the subc client does, so a field outside `detail` would be lost here too.
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body.code, "too_large");
+        let detail = body.detail.expect("too_large carries its field and cap");
+        assert_eq!(detail["field"], "entry.data");
+        assert_eq!(detail["cap"], limits::ENTRY_DATA_CAP);
         std::fs::write(path.with_extension("reserved-ok"), b"ok").unwrap();
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
