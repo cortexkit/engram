@@ -85,28 +85,27 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
     .unwrap();
     let wire_b3 = *blake3::hash(&wire).as_bytes();
     let session_ref = [0x93u8; 16];
-    let claim = serde_json::json!({
-        "operation": "session_claim_batch",
-        "claim": {
-            "object_id": object_id,
-            "object_type": engram_core::envelope::ObjectType::Token as u8,
-            "state": "Claimed",
-            "wire_len": wire.len(),
-            "wire_b3": wire_b3,
-            "upload_seq": 0,
-            "refcount": 0,
-            "unreferenced_since": 0,
-            "session_provenance": {
-                "session_ref": session_ref,
-                "claim_seq": 1,
-                "first_seq": 0,
-                "last_seq": 0,
-                "account_generation": 1,
-                "key_epoch": 0
-            },
-            "claim_expiry": now_ms() + 60 * 60 * 1000
-        }
-    });
+    let claim = session_claim_request(
+        serde_json::json!({ "operation": "session_claim_batch", "claim": {
+        "object_id": object_id,
+        "object_type": engram_core::envelope::ObjectType::Token as u8,
+        "state": "Claimed",
+        "wire_len": wire.len(),
+        "wire_b3": wire_b3,
+        "upload_seq": 0,
+        "refcount": 0,
+        "unreferenced_since": 0,
+        "session_provenance": {
+            "session_ref": session_ref,
+            "claim_seq": 1,
+            "first_seq": 0,
+            "last_seq": 0,
+            "account_generation": 1,
+            "key_epoch": 0
+        },
+        "claim_expiry": now_ms() + 60 * 60 * 1000
+    } }),
+    );
     let account_client = harness.client_for_account(account).unwrap();
     let denied = account_client
         .post_v2(account, "session", &claim, V2Credential::AccountJwt)
@@ -206,28 +205,27 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
         b"replacement-session-token",
     )
     .unwrap();
-    let replacement_claim = serde_json::json!({
-        "operation": "session_claim_batch",
-        "claim": {
-            "object_id": replacement_id,
-            "object_type": engram_core::envelope::ObjectType::Token as u8,
-            "state": "Claimed",
-            "wire_len": replacement_wire.len(),
-            "wire_b3": *blake3::hash(&replacement_wire).as_bytes(),
-            "upload_seq": 0,
-            "refcount": 0,
-            "unreferenced_since": 0,
-            "session_provenance": {
-                "session_ref": session_ref,
-                "claim_seq": 2,
-                "first_seq": 1,
-                "last_seq": 1,
-                "account_generation": 1,
-                "key_epoch": 0
-            },
-            "claim_expiry": now_ms() + 60 * 60 * 1000
-        }
-    });
+    let replacement_claim = session_claim_request(
+        serde_json::json!({ "operation": "session_claim_batch", "claim": {
+        "object_id": replacement_id,
+        "object_type": engram_core::envelope::ObjectType::Token as u8,
+        "state": "Claimed",
+        "wire_len": replacement_wire.len(),
+        "wire_b3": *blake3::hash(&replacement_wire).as_bytes(),
+        "upload_seq": 0,
+        "refcount": 0,
+        "unreferenced_since": 0,
+        "session_provenance": {
+            "session_ref": session_ref,
+            "claim_seq": 2,
+            "first_seq": 1,
+            "last_seq": 1,
+            "account_generation": 1,
+            "key_epoch": 0
+        },
+        "claim_expiry": now_ms() + 60 * 60 * 1000
+    } }),
+    );
     let replacement = worker
         .post_v2(
             account,
@@ -323,28 +321,27 @@ fn two_session_claims_compete_in_one_account_quota_transaction() {
         let object_id = [object; 16];
         let wire_b3 = [object; 32];
         let session_ref = [session; 16];
-        serde_json::json!({
-            "operation": "session_claim_batch",
-            "claim": {
-                "object_id": object_id,
-                "object_type": engram_core::envelope::ObjectType::Token as u8,
-                "state": "Claimed",
-                "wire_len": 6,
-                "wire_b3": wire_b3,
-                "upload_seq": 0,
-                "refcount": 0,
-                "unreferenced_since": null,
-                "session_provenance": {
-                    "session_ref": session_ref,
-                    "claim_seq": 1,
-                    "first_seq": 0,
-                    "last_seq": 0,
-                    "account_generation": 1,
-                    "key_epoch": 0
-                },
-                "claim_expiry": now_ms() + 60 * 60 * 1000
-            }
-        })
+        session_claim_request(
+            serde_json::json!({ "operation": "session_claim_batch", "claim": {
+            "object_id": object_id,
+            "object_type": engram_core::envelope::ObjectType::Token as u8,
+            "state": "Claimed",
+            "wire_len": 6,
+            "wire_b3": wire_b3,
+            "upload_seq": 0,
+            "refcount": 0,
+            "unreferenced_since": null,
+            "session_provenance": {
+                "session_ref": session_ref,
+                "claim_seq": 1,
+                "first_seq": 0,
+                "last_seq": 0,
+                "account_generation": 1,
+                "key_epoch": 0
+            },
+            "claim_expiry": now_ms() + 60 * 60 * 1000
+        } }),
+        )
     };
     let first = client
         .post_v2(account, "session", &claim(1, 11), V2Credential::WorkerToken)
@@ -557,29 +554,28 @@ fn claim_tail(
         .post_v2(
             account,
             "session",
-            &serde_json::json!({
-                "operation": "session_claim_batch",
-                "claim": {
-                    "object_id": object_id,
-                    "object_type": object_type,
-                    "state": "Claimed",
-                    "wire_len": wire.len(),
-                    "wire_b3": wire_b3,
-                    "upload_seq": claim_seq,
-                    "refcount": 0,
-                    "unreferenced_since": null,
-                    "session_provenance": {
-                        "session_ref": session_ref,
-                        "claim_seq": claim_seq,
-                        "first_seq": claim_seq,
-                        "last_seq": claim_seq,
-                        "account_generation": 1,
-                        "key_epoch": 0
-                    },
-                    // Ten minutes, as the module's writer claims.
-                    "claim_expiry": now_ms() + 10 * 60 * 1000,
-                }
-            }),
+            &session_claim_request(
+                serde_json::json!({ "operation": "session_claim_batch", "claim": {
+                "object_id": object_id,
+                "object_type": object_type,
+                "state": "Claimed",
+                "wire_len": wire.len(),
+                "wire_b3": wire_b3,
+                "upload_seq": claim_seq,
+                "refcount": 0,
+                "unreferenced_since": null,
+                "session_provenance": {
+                    "session_ref": session_ref,
+                    "claim_seq": claim_seq,
+                    "first_seq": claim_seq,
+                    "last_seq": claim_seq,
+                    "account_generation": 1,
+                    "key_epoch": 0
+                },
+                // Ten minutes, as the module's writer claims.
+                "claim_expiry": now_ms() + 10 * 60 * 1000,
+            } }),
+            ),
             V2Credential::WorkerToken,
         )
         .unwrap();
@@ -1076,4 +1072,13 @@ fn a_root_whose_r2_bytes_lack_the_claimed_binding_is_refused_and_stays_claimed()
         .account_rows(account, "SELECT object_id FROM v2_session_roots")
         .unwrap();
     assert_eq!(roots, vec![vec![Some(hex16(verified))]]);
+}
+
+fn session_claim_request(mut request: serde_json::Value) -> serde_json::Value {
+    let row: engram_core::cloud::rows::ObjectRow =
+        serde_json::from_value(request["claim"].take()).unwrap();
+    request["claim"] =
+        serde_json::to_value(engram_core::cloud::rows::SessionClaimWire::try_from(row).unwrap())
+            .unwrap();
+    request
 }

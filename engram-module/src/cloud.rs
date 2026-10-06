@@ -2978,61 +2978,60 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(format!("bad json: {error}")).into())
     }
 
+    /// Ordinary tail uploads fetch the stored object and compare its exact bytes
+    /// with the upload, preserving the tail path's storage verification.
     pub fn put_session_tail(
         &self,
         account_id: [u8; 16],
         account_generation: u32,
         upload: crate::session::writer::TailUpload,
     ) -> Result<(), CloudError> {
-        let crate::session::writer::TailUpload {
-            object_id,
-            session_ref,
-            claim_seq,
-            first_seq,
-            last_seq,
-            bytes,
-        } = upload;
-        let wire_b3 = *blake3::hash(&bytes).as_bytes();
+        self.put_session_fold_batch(
+            account_id,
+            account_generation,
+            std::slice::from_ref(&upload),
+        )?;
+        let observed = self
+            .get_object(&upload.object_id)?
+            .ok_or_else(|| CloudError::Http("session tail PUT readback was absent".into()))?;
+        if observed != upload.bytes {
+            return Err(CloudError::Equivocation(
+                "session tail PUT readback changed the immutable wire binding".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Renew account claims for the saved object ids, sizes and hashes without
+    /// uploading. A fold awaiting publication or settlement must keep its
+    /// claims alive so that reclamation cannot remove its objects.
+    pub fn claim_session_fold_batch(
+        &self,
+        account_id: [u8; 16],
+        account_generation: u32,
+        uploads: &[crate::session::writer::TailUpload],
+    ) -> Result<(String, String), CloudError> {
+        if uploads.is_empty() || uploads.len() > 512 {
+            return Err(CloudError::Http("session_claim_batch_size_invalid".into()));
+        }
         let expires_at = now_ms().saturating_add(10 * 60 * 1000);
-        let claim = engram_core::client_ops::PublishClaim {
-            object_id,
-            object_type: engram_core::envelope::parse_header(&bytes)
-                .map_err(|_| CloudError::Http("session object envelope is malformed".into()))?
-                .object_type as u8,
-            wire_len: bytes.len() as u64,
-            wire_b3,
-        };
+        let claims = uploads
+            .iter()
+            .map(|upload| session_claim_wire(upload, account_generation, expires_at))
+            .collect::<Result<Vec<_>, _>>()?;
+        let publish_claims: Vec<_> = claims
+            .iter()
+            .map(|claim| engram_core::client_ops::PublishClaim {
+                object_id: claim.object_id,
+                object_type: claim.object_type,
+                wire_len: claim.wire_len,
+                wire_b3: claim.wire_b3,
+            })
+            .collect();
         let response = self.session_request(
             account_id,
-            &serde_json::json!({
-                "operation": "session_claim_batch",
-                "claim": {
-                    "object_id": object_id,
-                    "object_type": claim.object_type,
-                    "state": "Claimed",
-                    "wire_len": claim.wire_len,
-                    "wire_b3": claim.wire_b3,
-                    "upload_seq": claim_seq,
-                    "refcount": 0,
-                    "unreferenced_since": null,
-                    "session_provenance": {
-                        "session_ref": session_ref,
-                        "claim_seq": claim_seq,
-                        "first_seq": first_seq,
-                        "last_seq": last_seq,
-                        "account_generation": account_generation,
-                        "key_epoch": engram_core::envelope::parse_header(&bytes)
-                            .map_err(|_| CloudError::Http("session tail envelope is malformed".into()))?
-                            .key_epoch,
-                    },
-                    "claim_expiry": expires_at,
-                },
-            }),
-        );
-        // The account must accept the claim before stored bytes may become
-        // token roots. DeletePending objects still have readable R2 bytes,
-        // so an object GET cannot overturn the account's refusal.
-        let response = response?;
+            &serde_json::json!({"operation": "session_claim_batch", "claims": claims}),
+        )?;
         let receipt: engram_core::client_ops::ClaimReceipt =
             serde_json::from_value(response.get("claim_receipt").cloned().ok_or_else(|| {
                 CloudError::Http("session claim reply omitted claim_receipt".into())
@@ -3043,50 +3042,170 @@ impl CloudTarget {
         if receipt.domain != engram_core::client_ops::ReceiptDomain::Session
             || receipt.account_id != account_id
             || receipt.account_generation != u64::from(account_generation)
-            || receipt.batch_seq != claim_seq
-            || receipt.claims_b3
-                != engram_core::client_ops::publish_claims_digest(std::slice::from_ref(&claim))
+            || receipt.batch_seq != uploads.iter().map(|upload| upload.claim_seq).max().unwrap()
+            || receipt.claims_b3 != engram_core::client_ops::publish_claims_digest(&publish_claims)
         {
             return Err(CloudError::Http(
-                "session claim receipt does not match the requested tail".into(),
+                "session claim receipt does not match the requested fold".into(),
             ));
         }
-        let receipt_header = engram_core::jwt::b64url_encode(
-            &serde_json::to_vec(&receipt).map_err(|error| CloudError::Http(error.to_string()))?,
+        Ok((
+            engram_core::jwt::b64url_encode(
+                &serde_json::to_vec(&receipt).map_err(|e| CloudError::Http(e.to_string()))?,
+            ),
+            engram_core::jwt::b64url_encode(
+                &serde_json::to_vec(&publish_claims)
+                    .map_err(|e| CloudError::Http(e.to_string()))?,
+            ),
+        ))
+    }
+
+    /// Upload a fold's objects without fetching them back. Before making these
+    /// objects live, account settlement checks their stored sizes and hashes
+    /// with R2 HEAD requests, avoiding redundant record-payload downloads.
+    pub fn put_session_fold_batch(
+        &self,
+        account_id: [u8; 16],
+        account_generation: u32,
+        uploads: &[crate::session::writer::TailUpload],
+    ) -> Result<(), CloudError> {
+        let (receipt, batch) =
+            self.claim_session_fold_batch(account_id, account_generation, uploads)?;
+        for upload in uploads {
+            let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+            retrying("session fold PUT", || {
+                let reply = exchange(
+                    self.client()
+                        .put(&url)
+                        .bearer_auth(self.bearer())
+                        .header("x-engram-claim-receipt", &receipt)
+                        .header("x-engram-claim-domain", "session")
+                        .header("x-engram-claim-batch", &batch)
+                        .body(upload.bytes.clone()),
+                )?;
+                if reply.status != 200 {
+                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn declare_session_index(
+        &self,
+        ks: &crate::keystore::Keystore,
+        session_ref: [u8; 16],
+        index_id: [u8; 16],
+        index: &engram_core::commit::SessionIndex,
+    ) -> Result<(), CloudError> {
+        use ed25519_dalek::Signer;
+        use engram_core::cloud::rows::{IndexLevel, IndexRegistration, SignedIndexDeclaration};
+        let mut ids: Vec<_> = index
+            .entries
+            .iter()
+            .map(|entry| entry.obj.object_id)
+            .collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(CloudError::Http("index_child_duplicate".into()));
+        }
+        let mut digest = blake3::Hasher::new();
+        for id in ids {
+            digest.update(&id);
+        }
+        let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut declaration = SignedIndexDeclaration {
+            registration: IndexRegistration {
+                index_id,
+                level: match index.level {
+                    engram_core::commit::SessionIndexLevel::Leaf => IndexLevel::Leaf,
+                    engram_core::commit::SessionIndexLevel::Super => IndexLevel::Super,
+                },
+                child_count: index.entries.len() as u64,
+                set_digest: *digest.finalize().as_bytes(),
+                finalized: false,
+            },
+            signer_pubkey: key.verifying_key().to_bytes(),
+            signature: [0; 64],
+        };
+        declaration.signature = key
+            .sign(&declaration.signing_bytes(&ks.account_id, &session_ref))
+            .to_bytes();
+        self.post_session_index(ks, session_ref, index_id, "declare", declaration.encode())
+    }
+
+    pub fn finalize_session_index(
+        &self,
+        ks: &crate::keystore::Keystore,
+        session_ref: [u8; 16],
+        index_id: [u8; 16],
+        index: &engram_core::commit::SessionIndex,
+    ) -> Result<(), CloudError> {
+        use engram_core::cloud::rows::{IndexChild, IndexChildKind, INDEX_ROWS_PER_CHUNK};
+        let children: Vec<_> = index
+            .entries
+            .iter()
+            .map(|entry| IndexChild {
+                child_id: entry.obj.object_id,
+                kind: match entry.kind {
+                    engram_core::commit::SessionIndexChildKind::Slab => IndexChildKind::Slab,
+                    engram_core::commit::SessionIndexChildKind::HeaderArchive => {
+                        IndexChildKind::HeaderArchive
+                    }
+                    engram_core::commit::SessionIndexChildKind::LeafIndex => {
+                        IndexChildKind::LeafIndex
+                    }
+                },
+            })
+            .collect();
+        for chunk in children.chunks(INDEX_ROWS_PER_CHUNK) {
+            self.post_session_index(
+                ks,
+                session_ref,
+                index_id,
+                "chunk",
+                session_index_chunk(chunk)?,
+            )?;
+        }
+        self.post_session_index(
+            ks,
+            session_ref,
+            index_id,
+            "finalize",
+            engram_core::cloud::rows::encode_index_finalize(),
+        )
+    }
+
+    fn post_session_index(
+        &self,
+        ks: &crate::keystore::Keystore,
+        session: [u8; 16],
+        id: [u8; 16],
+        operation: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), CloudError> {
+        let url = format!(
+            "{}/a/{}/session-index/{}/{}/{operation}",
+            self.base_url,
+            hex(&ks.account_id),
+            hex(&session),
+            hex(&id)
         );
-        let claim_batch = [claim];
-        let batch_header = engram_core::jwt::b64url_encode(
-            &serde_json::to_vec(&claim_batch)
-                .map_err(|error| CloudError::Http(error.to_string()))?,
-        );
-        // Idempotent, like the publish PUT: an object already stored with the
-        // same binding is answered "stored" (objects.rs). A receipt too close
-        // to expiry is refused by the Worker, which ends the retries.
-        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
-        retrying("session tail PUT", || {
+        retrying("session index registration", || {
             let reply = exchange(
                 self.client()
-                    .put(&url)
+                    .post(&url)
                     .bearer_auth(self.bearer())
-                    .header("x-engram-claim-receipt", &receipt_header)
-                    .header("x-engram-claim-domain", "session")
-                    .header("x-engram-claim-batch", &batch_header)
+                    .header("content-type", "application/octet-stream")
+                    .header("x-engram-device-pseudonym", hex(&ks.device_pseudonym))
                     .body(bytes.clone()),
             )?;
             if reply.status != 200 {
                 return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
             }
             Ok(())
-        })?;
-        let observed = self
-            .get_object(&object_id)?
-            .ok_or_else(|| CloudError::Http("session tail PUT readback was absent".into()))?;
-        if observed.len() != bytes.len() || blake3::hash(&observed).as_bytes() != &wire_b3 {
-            return Err(CloudError::Equivocation(
-                "session tail PUT readback changed the immutable wire binding".into(),
-            ));
-        }
-        Ok(())
+        })
     }
 
     /// Read the calling device's published head (manifest id and head hash)
@@ -6369,3 +6488,299 @@ mod paging_and_pin_tests {
 #[cfg(test)]
 #[path = "cloud_lease_tests.rs"]
 mod lease_tests;
+
+fn session_claim_wire(
+    upload: &crate::session::writer::TailUpload,
+    generation: u32,
+    expiry: u64,
+) -> Result<engram_core::cloud::rows::SessionClaimWire, CloudError> {
+    use engram_core::cloud::rows::{SessionClaimProvenanceWire, SessionClaimWire};
+    let header = engram_core::envelope::parse_header(&upload.bytes)
+        .map_err(|_| CloudError::Http("session object envelope is malformed".into()))?;
+    Ok(SessionClaimWire {
+        object_id: upload.object_id,
+        object_type: header.object_type as u8,
+        wire_len: upload.bytes.len() as u64,
+        wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
+        session_provenance: SessionClaimProvenanceWire {
+            session_ref: upload.session_ref,
+            claim_seq: upload.claim_seq,
+            first_seq: upload.first_seq,
+            last_seq: upload.last_seq,
+            account_generation: u64::from(generation),
+            key_epoch: u64::from(header.key_epoch),
+        },
+        claim_expiry: expiry,
+    })
+}
+
+fn session_index_chunk(
+    children: &[engram_core::cloud::rows::IndexChild],
+) -> Result<Vec<u8>, CloudError> {
+    engram_core::cloud::rows::encode_index_chunk(children)
+        .map_err(|error| CloudError::Http(format!("index chunk: {error}")))
+}
+
+#[cfg(test)]
+pub(crate) mod fold_test_server {
+    use super::*;
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        thread::JoinHandle,
+    };
+    pub struct Server {
+        pub target: CloudTarget,
+        pub objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        pub requests: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+        address: std::net::SocketAddr,
+    }
+    impl Server {
+        pub fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let objects = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (stored, seen, stopping) = (objects.clone(), requests.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                for connection in listener.incoming() {
+                    if stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut stream = connection.unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let (method, path, body) = loop {
+                        let mut chunk = [0; 8192];
+                        let count = stream.read(&mut chunk).unwrap();
+                        assert!(count > 0);
+                        request.extend_from_slice(&chunk[..count]);
+                        let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                        else {
+                            continue;
+                        };
+                        let headers = std::str::from_utf8(&request[..end]).unwrap();
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() < end + 4 + len {
+                            continue;
+                        }
+                        let mut line = headers.lines().next().unwrap().split_whitespace();
+                        break (
+                            line.next().unwrap().to_string(),
+                            line.next().unwrap().to_string(),
+                            request[end + 4..end + 4 + len].to_vec(),
+                        );
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), body.clone()));
+                    let (status, reply) = if method == "GET" {
+                        match stored.lock().unwrap().get(&path).cloned() {
+                            Some(bytes) => (200, bytes),
+                            None => (404, Vec::new()),
+                        }
+                    } else if method == "PUT" {
+                        stored.lock().unwrap().insert(path, body);
+                        (200, b"{}".to_vec())
+                    } else if path.ends_with("/session") {
+                        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let claims: Vec<engram_core::cloud::rows::SessionClaimWire> =
+                            serde_json::from_value(request["claims"].clone()).unwrap();
+                        let publish: Vec<_> = claims
+                            .iter()
+                            .map(|claim| client_ops::PublishClaim {
+                                object_id: claim.object_id,
+                                object_type: claim.object_type,
+                                wire_len: claim.wire_len,
+                                wire_b3: claim.wire_b3,
+                            })
+                            .collect();
+                        let receipt = client_ops::ClaimReceipt {
+                            domain: client_ops::ReceiptDomain::Session,
+                            account_id: [1; 16],
+                            account_generation: claims[0].session_provenance.account_generation,
+                            batch_seq: claims
+                                .iter()
+                                .map(|claim| claim.session_provenance.claim_seq)
+                                .max()
+                                .unwrap(),
+                            claims_b3: client_ops::publish_claims_digest(&publish),
+                            reservation_token_digest: [0; 32],
+                            expires_at: claims[0].claim_expiry,
+                            mac: [0; 32],
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(&serde_json::json!({"claim_receipt":receipt}))
+                                .unwrap(),
+                        )
+                    } else {
+                        (200, b"{}".to_vec())
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&reply).unwrap();
+                }
+            });
+            let target = CloudTarget::new(format!("http://{address}"), "test".into(), None);
+            let credentials = MintCreds {
+                device_seed: [4; 32],
+                account_id: [1; 16],
+                control_head: [0; 32],
+                account_generation: 1,
+                device_pseudonym: [3; 16],
+            };
+            *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+            *target.token.lock().unwrap() = Some(TokenState {
+                token: "fixture".into(),
+                exp_unix: u64::MAX,
+                credentials,
+            });
+            Self {
+                target,
+                objects,
+                requests,
+                stop,
+                thread: Some(thread),
+                address,
+            }
+        }
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.address);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn maximum_input_fold_uses_binary_rows_and_one_bounded_claim_batch() {
+        use engram_core::commit::{
+            ObjRef, SessionIndex, SessionIndexChildKind, SessionIndexEntry, SessionIndexLevel,
+        };
+        let server = Server::new();
+        let ks = crate::session::state::tests::keystore();
+        let reference = |i: u64| ObjRef {
+            object_id: blake3::hash(&i.to_le_bytes()).as_bytes()[..16]
+                .try_into()
+                .unwrap(),
+            digest: [0; 32],
+            encoding_id: 0,
+            key_epoch: 0,
+            raw_len: 0,
+            wire_len: 0,
+            wire_b3: [0; 32],
+        };
+        let indexes = [
+            SessionIndex {
+                level: SessionIndexLevel::Leaf,
+                entries: (0..257)
+                    .map(|i| SessionIndexEntry {
+                        kind: SessionIndexChildKind::Slab,
+                        obj: reference(i),
+                    })
+                    .collect(),
+            },
+            SessionIndex {
+                level: SessionIndexLevel::Super,
+                entries: (257..705)
+                    .map(|i| SessionIndexEntry {
+                        kind: SessionIndexChildKind::LeafIndex,
+                        obj: reference(i),
+                    })
+                    .collect(),
+            },
+        ];
+        for (i, index) in indexes.iter().enumerate() {
+            server
+                .target
+                .declare_session_index(&ks, [5; 16], [i as u8; 16], index)
+                .unwrap();
+            server
+                .target
+                .finalize_session_index(&ks, [5; 16], [i as u8; 16], index)
+                .unwrap();
+        }
+        let uploads: Vec<_> = (0u64..262)
+            .map(|i| {
+                let object_id = reference(i).object_id;
+                let context = engram_core::envelope::ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    object_id,
+                    object_type: engram_core::envelope::ObjectType::Slab,
+                    key_epoch: 0,
+                    encoding: engram_core::envelope::Encoding::Raw,
+                };
+                crate::session::writer::TailUpload {
+                    object_id,
+                    session_ref: [5; 16],
+                    claim_seq: i + 1,
+                    first_seq: 0,
+                    last_seq: u64::MAX,
+                    bytes: engram_core::envelope::seal(&[9; 32], &context, &[0; 24], b"fixture")
+                        .unwrap(),
+                }
+            })
+            .collect();
+        server
+            .target
+            .put_session_fold_batch(ks.account_id, 1, &uploads)
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        let chunks: Vec<_> = requests
+            .iter()
+            .filter(|(_, path, _)| path.ends_with("/chunk"))
+            .collect();
+        let row_bytes: usize = chunks.iter().map(|(_, _, body)| body.len()).sum();
+        assert_eq!(
+            row_bytes,
+            705 * 17,
+            "maximum-input registration must send 17-byte rows"
+        );
+        for (_, _, body) in chunks {
+            engram_core::cloud::rows::decode_index_chunk(body).unwrap();
+        }
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, path, _)| path.ends_with("/session"))
+                .count(),
+            1
+        );
+        let claim = requests
+            .iter()
+            .find(|(_, path, _)| path.ends_with("/session"))
+            .unwrap();
+        assert!(claim.2.len() <= 65_536 + 257 * 512);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, _, _)| method == "GET")
+                .count(),
+            0
+        );
+    }
+}

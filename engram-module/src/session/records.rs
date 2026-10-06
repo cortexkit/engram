@@ -98,3 +98,38 @@ mod tests {
         assert!(decode(&wire[..wire.len() - 1]).is_err());
     }
 }
+
+#[cfg(test)]
+mod cardinality_tests {
+    use super::*;
+    #[test]
+    fn replay_preserves_exact_ends_for_512_full_length_labels() {
+        let labels: Vec<_> = (0u64..512)
+            .map(|i| blake3::hash(&i.to_le_bytes()).to_hex().to_string())
+            .collect();
+        let mut records = Vec::new();
+        for label in &labels {
+            records.push(Record {
+                stream: label.clone(),
+                offset: 0,
+                bytes: vec![0; 31],
+            });
+        }
+        for label in labels.iter().rev() {
+            records.push(Record {
+                stream: label.clone(),
+                offset: 31,
+                bytes: vec![1; 73],
+            });
+        }
+        let wire: Vec<_> = records
+            .iter()
+            .flat_map(|record| encode(record).unwrap())
+            .collect();
+        let ends = stream_ends(&decode(&wire).unwrap()).unwrap();
+        assert_eq!(ends.len(), 512);
+        assert!(ends.values().all(|end| *end == 104));
+        records[512].offset = 32;
+        assert!(stream_ends(&records).is_err());
+    }
+}

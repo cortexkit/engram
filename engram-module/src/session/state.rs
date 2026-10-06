@@ -1,15 +1,22 @@
-//! Read and compact opaque session records without interpreting producer data.
+//! Incremental session folds and integrity-checked depth-two replay.
 //!
-//! A fold is a signed WalSegment commit stored in a Slab envelope, rather
-//! than a generation Manifest. Its CommitRef lives in TokenBody::folded_commit
-//! and its data slabs are included in the session's protected object set.
+//! Only the open slab and the new WAL suffix are repacked. Closed indexes and
+//! their record-bearing children are carried by reference, never downloaded by
+//! the planner. Publication and WAL pruning belong to the lease driver.
 
 use super::writer::{TailUpload, TailUploader, WalSource, WriterLoop, TAIL_BYTE_BUDGET};
 use crate::{cloud::CloudTarget, keystore::Keystore};
 use engram_core::commit::{
-    CommitHeader, CommitRef, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit,
+    CommitRef, ObjRef, SessionCommit, SessionIndex, SessionIndexChildKind as ChildKind,
+    SessionIndexEntry, SessionIndexLevel as Level, SignedSessionCommit, SESSION_INDEX_FANOUT,
+    SESSION_SUPER_SLOTS,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+
+fn object_error(code: &str, id: &[u8; 16]) -> String {
+    let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{code}: {id}")
+}
 
 fn open_object(
     target: &CloudTarget,
@@ -21,29 +28,59 @@ fn open_object(
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let wire = target
         .get_object(&id)
-        .map_err(|error| format!("session object fetch: {error:?}"))?
-        .ok_or("session object is missing")?;
+        .map_err(|error| {
+            format!(
+                "{}: {error:?}",
+                object_error("session_object_fetch_failed", &id)
+            )
+        })?
+        .ok_or_else(|| object_error("session_object_missing", &id))?;
     let bmk = ks
         .bmk_for_epoch(epoch)
-        .ok_or("session key epoch is unavailable")?;
+        .ok_or_else(|| object_error("session_key_epoch_unavailable", &id))?;
     let context = ObjectContext {
         account_id: ks.account_id,
         keyset_id: ks.keyset_id,
         object_id: id,
         object_type: kind,
         key_epoch: epoch,
-        encoding: Encoding::from_u8(encoding).ok_or("invalid session encoding")?,
+        encoding: Encoding::from_u8(encoding)
+            .ok_or_else(|| object_error("session_encoding_invalid", &id))?,
     };
     let raw = envelope::open(&bmk, &context, &wire)
-        .map_err(|error| format!("session object authentication: {error:?}"))?;
+        .map_err(|_| object_error("session_object_corrupt", &id))?;
     Ok((raw, wire))
 }
 
-pub fn fold_refs(
+pub fn read_reference(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    kind: ObjectType,
+) -> Result<Vec<u8>, String> {
+    let (raw, wire) = open_object(
+        target,
+        ks,
+        reference.object_id,
+        reference.key_epoch,
+        reference.encoding_id,
+        kind,
+    )?;
+    if raw.len() as u64 != reference.raw_len
+        || *blake3::hash(&raw).as_bytes() != reference.digest
+        || wire.len() as u64 != reference.wire_len
+        || *blake3::hash(&wire).as_bytes() != reference.wire_b3
+    {
+        return Err(object_error("session_object_corrupt", &reference.object_id));
+    }
+    Ok(raw)
+}
+
+pub fn read_commit(
     target: &CloudTarget,
     ks: &Keystore,
     reference: &CommitRef,
-) -> Result<Vec<ObjRef>, String> {
+) -> Result<SessionCommit, String> {
     let (raw, _) = open_object(
         target,
         ks,
@@ -52,31 +89,96 @@ pub fn fold_refs(
         reference.encoding_id,
         ObjectType::Slab,
     )?;
-    let (commit, entries) =
-        engram_core::commit::decode_manifest_plaintext(&raw).ok_or("session fold decode failed")?;
-    if commit.commit_hash() != reference.commit_hash
-        || !commit.body_matches(&entries)
+    let commit = SignedSessionCommit::decode_plaintext(&raw)
+        .map_err(|_| object_error("session_commit_malformed", &reference.object_id))?;
+    if commit.commit_hash().map_err(str::to_owned)? != reference.commit_hash
         || !ks.roster_devices.iter().any(|(key, _)| {
             ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| commit.verify(&key))
         })
     {
-        return Err("session fold signature or body is invalid".into());
+        return Err(object_error(
+            "session_commit_signature_invalid",
+            &reference.object_id,
+        ));
     }
-    let mut refs = Vec::new();
-    for entry in entries {
-        for item in entry.items {
-            if item.kind != ItemKind::WalSegment {
-                return Err("session fold contains a non-WAL item".into());
-            }
-            for data in item.data {
-                match data {
-                    DataRef::Whole { obj } => refs.push(obj),
-                    _ => return Err("session fold contains a partial record slab".into()),
-                }
-            }
+    Ok(commit.body)
+}
+
+pub fn read_index(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    level: Level,
+) -> Result<SessionIndex, String> {
+    let raw = read_reference(target, ks, reference, ObjectType::Slab)?;
+    let index = SessionIndex::decode(&raw)
+        .map_err(|_| object_error("session_index_malformed", &reference.object_id))?;
+    if index.level != level {
+        return Err(object_error(
+            "session_index_level_invalid",
+            &reference.object_id,
+        ));
+    }
+    Ok(index)
+}
+
+/// References for the token's protected union. The account protects slab
+/// children through finalized index membership, so expanding all children here
+/// would waste the union's bounded number of slots.
+pub fn commit_roots(commit: &SessionCommit) -> Vec<ObjRef> {
+    commit
+        .closed_super_indexes
+        .iter()
+        .chain(commit.open_super_index.iter())
+        .chain(commit.open_leaf.iter())
+        .chain(commit.open_slab.iter())
+        .cloned()
+        .collect()
+}
+
+pub fn fold_refs(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+) -> Result<Vec<ObjRef>, String> {
+    Ok(commit_roots(&read_commit(target, ks, reference)?))
+}
+
+fn history_entries(
+    target: &CloudTarget,
+    ks: &Keystore,
+    commit: &SessionCommit,
+) -> Result<Vec<SessionIndexEntry>, String> {
+    let mut entries = Vec::new();
+    for reference in commit
+        .closed_super_indexes
+        .iter()
+        .chain(commit.open_super_index.iter())
+    {
+        for leaf in read_index(target, ks, reference, Level::Super)?.entries {
+            entries.extend(read_index(target, ks, &leaf.obj, Level::Leaf)?.entries);
         }
     }
-    Ok(refs)
+    if let Some(reference) = &commit.open_leaf {
+        entries.extend(read_index(target, ks, reference, Level::Leaf)?.entries);
+    }
+    Ok(entries)
+}
+
+/// Find archived signed token headers for checking publication ancestry.
+/// Walking index metadata suffices; record-bearing slabs are not downloaded.
+pub fn archive_refs(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+) -> Result<Vec<ObjRef>, String> {
+    Ok(
+        history_entries(target, ks, &read_commit(target, ks, reference)?)?
+            .into_iter()
+            .filter(|entry| entry.kind == ChildKind::HeaderArchive)
+            .map(|entry| entry.obj)
+            .collect(),
+    )
 }
 
 pub fn read_bytes(
@@ -84,32 +186,31 @@ pub fn read_bytes(
     ks: &Keystore,
     body: &engram_core::cloud::token::TokenBody,
 ) -> Result<Vec<u8>, String> {
-    let mut refs = body
-        .folded_commit
-        .as_ref()
-        .map(|reference| fold_refs(target, ks, reference))
-        .transpose()?
-        .unwrap_or_default();
-    refs.extend(body.tails.clone());
     let mut bytes = Vec::new();
-    for reference in refs {
-        let (raw, wire) = open_object(
-            target,
-            ks,
-            reference.object_id,
-            reference.key_epoch,
-            reference.encoding_id,
-            ObjectType::Slab,
-        )?;
-        if raw.len() as u64 != reference.raw_len
-            || *blake3::hash(&raw).as_bytes() != reference.digest
-            || wire.len() as u64 != reference.wire_len
-            || *blake3::hash(&wire).as_bytes() != reference.wire_b3
-        {
-            return Err("session tail reference is corrupt".into());
+    if let Some(reference) = &body.folded_commit {
+        let commit = read_commit(target, ks, reference)?;
+        if commit.folded_seq > body.last_seq {
+            return Err("session_fold_sequence_invalid".into());
         }
-        bytes.extend(raw);
+        for entry in history_entries(target, ks, &commit)? {
+            let kind = match entry.kind {
+                ChildKind::Slab => ObjectType::Slab,
+                ChildKind::HeaderArchive => ObjectType::HeaderArchive,
+                ChildKind::LeafIndex => return Err("session_index_child_kind_invalid".into()),
+            };
+            let raw = read_reference(target, ks, &entry.obj, kind)?;
+            if entry.kind == ChildKind::Slab {
+                bytes.extend(raw);
+            }
+        }
+        if let Some(reference) = &commit.open_slab {
+            bytes.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
+        }
     }
+    for reference in &body.tails {
+        bytes.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
+    }
+    super::records::stream_ends(&super::records::decode(&bytes)?)?;
     Ok(bytes)
 }
 
@@ -144,6 +245,337 @@ impl From<super::writer::UploadError> for FoldError {
     }
 }
 
+/// Exact wire objects and memberships, ready for the publication driver to
+/// persist together with the token and header before the first upload.
+#[derive(Debug)]
+pub struct IncrementalFoldPlan {
+    pub previous_folded_seq: u64,
+    pub state: SessionCommit,
+    pub commit_ref: CommitRef,
+    pub uploads: Vec<TailUpload>,
+    pub indexes: Vec<(ObjRef, SessionIndex)>,
+    /// Verified fallback bytes in sequence order, including the retained open
+    /// slab. Saving these in the WAL makes a resumed fallback download-free.
+    pub input_first_seq: u64,
+    pub input_records: Vec<super::records::Record>,
+}
+
+fn repack(
+    records: &[super::records::Record],
+    first_seq: u64,
+    budget: usize,
+) -> Result<Vec<(u64, u64, Vec<u8>)>, String> {
+    let mut slabs: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    for (at, record) in records.iter().enumerate() {
+        let encoded = super::records::encode(record)?;
+        if encoded.len() > budget {
+            return Err("session_record_exceeds_slab_budget".into());
+        }
+        let seq = first_seq
+            .checked_add(at as u64)
+            .ok_or("session_sequence_overflow")?;
+        if slabs
+            .last()
+            .is_none_or(|(_, _, slab)| slab.len() + encoded.len() > budget)
+        {
+            slabs.push((seq, seq, Vec::new()));
+        }
+        let (_, last, slab) = slabs.last_mut().unwrap();
+        *last = seq;
+        slab.extend(encoded);
+    }
+    Ok(slabs)
+}
+
+fn empty_state() -> SessionCommit {
+    SessionCommit {
+        closed_super_indexes: vec![],
+        open_super_index: None,
+        open_leaf: None,
+        open_slab: None,
+        folded_seq: 0,
+        retention_floor: 1,
+    }
+}
+
+/// Close the old leaf as it stands if the new children do not fit. Closing a
+/// full super carries it into a slot; no already-closed index is rewritten.
+fn rollover(
+    state: &mut SessionCommit,
+    leaf: &mut SessionIndex,
+    super_index: &mut SessionIndex,
+    added: usize,
+    fanout: usize,
+    slots: usize,
+) -> Result<bool, FoldError> {
+    if added > fanout {
+        return Err("session_fold_input_exceeded".into());
+    }
+    if leaf.entries.len() + added <= fanout {
+        return Ok(false);
+    }
+    let closed_leaf = state.open_leaf.clone().ok_or("session_open_leaf_missing")?;
+    if super_index.entries.len() == fanout {
+        if state.closed_super_indexes.len() == slots {
+            return Err("session_index_slots_exhausted".into());
+        }
+        state.closed_super_indexes.push(
+            state
+                .open_super_index
+                .clone()
+                .ok_or("session_open_super_missing")?,
+        );
+        super_index.entries.clear();
+    }
+    super_index.entries.push(SessionIndexEntry {
+        kind: ChildKind::LeafIndex,
+        obj: closed_leaf,
+    });
+    leaf.entries.clear();
+    Ok(true)
+}
+
+/// Plan over the local open slab and records after the previous commit's
+/// folded sequence through the input token's last sequence. On an empty or
+/// partial WAL only the open slab and current tails are fetched; immutable
+/// carried slabs are never part of this input.
+pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
+    target: &CloudTarget,
+    ks: &Keystore,
+    body: &engram_core::cloud::token::TokenBody,
+    writer: &mut WriterLoop<W, U>,
+    store: &engram_store::EngramStore,
+    archives: &[ObjRef],
+) -> Result<IncrementalFoldPlan, FoldError> {
+    if body.tails.len() > 256 || archives.len() > 1 {
+        return Err("session_fold_input_exceeded".into());
+    }
+    let mut state = body
+        .folded_commit
+        .as_ref()
+        .map(|reference| read_commit(target, ks, reference))
+        .transpose()?
+        .unwrap_or_else(empty_state);
+    let previous_folded_seq = state.folded_seq;
+    if state.folded_seq > body.last_seq {
+        return Err("session_fold_sequence_invalid".into());
+    }
+    let mut leaf = state
+        .open_leaf
+        .as_ref()
+        .map(|reference| read_index(target, ks, reference, Level::Leaf))
+        .transpose()?
+        .unwrap_or(SessionIndex {
+            level: Level::Leaf,
+            entries: vec![],
+        });
+    let mut super_index = state
+        .open_super_index
+        .as_ref()
+        .map(|reference| read_index(target, ks, reference, Level::Super))
+        .transpose()?
+        .unwrap_or(SessionIndex {
+            level: Level::Super,
+            entries: vec![],
+        });
+    let first_seq = if state.open_slab.is_some() {
+        state.retention_floor
+    } else {
+        state
+            .folded_seq
+            .checked_add(1)
+            .ok_or("session_sequence_overflow")?
+    };
+    let mut input = Vec::new();
+    if let Some(reference) = &state.open_slab {
+        let raw = store
+            .read_session_wal(body.session_ref, first_seq, state.folded_seq)
+            .ok()
+            .filter(|raw| {
+                raw.len() as u64 == reference.raw_len
+                    && *blake3::hash(raw).as_bytes() == reference.digest
+            });
+        input.extend(match raw {
+            Some(raw) => raw,
+            None => read_reference(target, ks, reference, ObjectType::Slab)?,
+        });
+    }
+    if state.folded_seq < body.last_seq {
+        match store.read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq) {
+            Ok(raw) => input.extend(raw),
+            Err(_) => {
+                for reference in &body.tails {
+                    input.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
+                }
+            }
+        }
+    } else if !body.tails.is_empty() {
+        return Err("session_fold_sequence_invalid".into());
+    }
+    let records = super::records::decode(&input)?;
+    let expected_count = body
+        .last_seq
+        .checked_add(1)
+        .and_then(|end| end.checked_sub(first_seq))
+        .ok_or("session_fold_sequence_invalid")?;
+    if records.len() as u64 != expected_count {
+        return Err("session_fold_record_count_invalid".into());
+    }
+    let slabs = repack(&records, first_seq, TAIL_BYTE_BUDGET)?;
+    if slabs.len() > 257 {
+        return Err("session_fold_input_exceeded".into());
+    }
+    let full_count = slabs.len().saturating_sub(1);
+    // Refuse an exhausted super-slot budget before any side effects, leaving
+    // the last published head and all its protection unchanged.
+    let changed_super = rollover(
+        &mut state,
+        &mut leaf,
+        &mut super_index,
+        full_count + archives.len(),
+        SESSION_INDEX_FANOUT,
+        SESSION_SUPER_SLOTS,
+    )?;
+    let (epoch, bmk) = ks.write_key().ok_or("session write key is unavailable")?;
+    let mut uploads = Vec::new();
+    let mut seal = |raw: &[u8],
+                    first: u64,
+                    last: u64,
+                    domain: &[u8],
+                    encoding: Encoding|
+     -> Result<ObjRef, FoldError> {
+        let seq = writer.consume_claim_seq();
+        writer
+            .persist_claim_seq(store)
+            .map_err(|error| error.to_string())?;
+        let mut material = body.session_ref.to_vec();
+        material.extend_from_slice(&seq.to_le_bytes());
+        material.extend_from_slice(domain);
+        let id = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
+        let context = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: id,
+            object_type: ObjectType::Slab,
+            key_epoch: epoch,
+            encoding,
+        };
+        let nonce = super::content_nonce(domain, &material, raw);
+        let wire = envelope::seal(&bmk, &context, &nonce, raw)
+            .map_err(|error| format!("fold seal: {error:?}"))?;
+        let reference = ObjRef {
+            object_id: id,
+            digest: *blake3::hash(raw).as_bytes(),
+            encoding_id: encoding as u8,
+            key_epoch: epoch,
+            raw_len: raw.len() as u64,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        };
+        uploads.push(TailUpload {
+            object_id: id,
+            session_ref: body.session_ref,
+            claim_seq: seq,
+            first_seq: first,
+            last_seq: last,
+            bytes: wire,
+        });
+        Ok(reference)
+    };
+    state.open_slab = None;
+    state.retention_floor = body
+        .last_seq
+        .checked_add(1)
+        .ok_or("session_sequence_overflow")?;
+    let slab_count = slabs.len();
+    for (at, (first, last, raw)) in slabs.into_iter().enumerate() {
+        let reference = seal(&raw, first, last, b"engram/fold-slab", Encoding::Raw)?;
+        if at + 1 == slab_count {
+            state.open_slab = Some(reference);
+            state.retention_floor = first;
+        } else {
+            leaf.entries.push(SessionIndexEntry {
+                kind: ChildKind::Slab,
+                obj: reference,
+            });
+        }
+    }
+    for reference in archives {
+        leaf.entries.push(SessionIndexEntry {
+            kind: ChildKind::HeaderArchive,
+            obj: reference.clone(),
+        });
+    }
+    let mut indexes = Vec::new();
+    let leaf_ref = seal(
+        &leaf.encode()?,
+        0,
+        body.last_seq,
+        b"engram/fold-leaf",
+        Encoding::Raw,
+    )?;
+    state.open_leaf = Some(leaf_ref.clone());
+    indexes.push((leaf_ref, leaf));
+    if changed_super {
+        let super_ref = seal(
+            &super_index.encode()?,
+            0,
+            body.last_seq,
+            b"engram/fold-super",
+            Encoding::Raw,
+        )?;
+        state.open_super_index = Some(super_ref.clone());
+        indexes.push((super_ref, super_index));
+    }
+    state.folded_seq = body.last_seq;
+    let signed = SignedSessionCommit::build(
+        state.clone(),
+        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+    )?;
+    let reference = seal(
+        &signed.to_plaintext()?,
+        0,
+        body.last_seq,
+        b"engram/fold-commit",
+        Encoding::Raw,
+    )?;
+    let commit_ref = CommitRef {
+        object_id: reference.object_id,
+        commit_hash: signed.commit_hash()?,
+        key_epoch: epoch,
+        encoding_id: Encoding::Raw as u8,
+    };
+    Ok(IncrementalFoldPlan {
+        previous_folded_seq,
+        state,
+        commit_ref,
+        uploads,
+        indexes,
+        input_first_seq: first_seq,
+        input_records: records,
+    })
+}
+
+/// Declare the complete child sets before uploading any index, then register
+/// and finalize their membership, leaves before supers. Only after success may
+/// the caller compare-and-swap a token head that protects these indexes.
+pub fn upload_fold_plan(
+    target: &CloudTarget,
+    ks: &Keystore,
+    session_ref: [u8; 16],
+    generation: u32,
+    plan: &IncrementalFoldPlan,
+) -> Result<(), FoldError> {
+    for (reference, index) in &plan.indexes {
+        target.declare_session_index(ks, session_ref, reference.object_id, index)?;
+    }
+    target.put_session_fold_batch(ks.account_id, generation, &plan.uploads)?;
+    for (reference, index) in &plan.indexes {
+        target.finalize_session_index(ks, session_ref, reference.object_id, index)?;
+    }
+    Ok(())
+}
+
 pub fn compact<W: WalSource, U: TailUploader>(
     target: &CloudTarget,
     ks: &Keystore,
@@ -151,140 +583,420 @@ pub fn compact<W: WalSource, U: TailUploader>(
     writer: &mut WriterLoop<W, U>,
     store: &engram_store::EngramStore,
 ) -> Result<Vec<[u8; 16]>, FoldError> {
-    let bytes = read_bytes(target, ks, body)?;
-    let records = super::records::decode(&bytes)?;
-    super::records::stream_ends(&records)?;
-    let (epoch, bmk) = ks.write_key().ok_or("session write key is unavailable")?;
-    let mut slabs: Vec<Vec<u8>> = vec![];
-    for record in records {
-        let encoded = super::records::encode(&record)?;
-        if slabs
-            .last()
-            .is_none_or(|slab| slab.len() + encoded.len() > TAIL_BYTE_BUDGET)
-        {
-            slabs.push(Vec::new());
+    let plan = plan_incremental_fold(target, ks, body, writer, store, &[])?;
+    upload_fold_plan(target, ks, body.session_ref, body.account_generation, &plan)?;
+    let ids = commit_roots(&plan.state)
+        .iter()
+        .map(|reference| reference.object_id)
+        .collect();
+    body.folded_commit = Some(plan.commit_ref);
+    body.tails.clear();
+    Ok(ids)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::writer::{StoreWalSource, UploadError};
+    use super::*;
+    use crate::cloud::fold_test_server::Server;
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+    pub(crate) fn keystore() -> Keystore {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        Keystore {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            device_pseudonym: [3; 16],
+            device_seed: [4; 32],
+            pending_device_seed: None,
+            bmks: vec![(0, [9; 32])],
+            wrapper_locator: [0; 32],
+            control_head: [0; 32],
+            control_seq: 0,
+            account_generation: 1,
+            cloud_quota_bytes: None,
+            genesis_wire: vec![],
+            wrapper_wire: vec![],
+            roster_devices: vec![(key.verifying_key().to_bytes(), [3; 16])],
+            cloud_purged: false,
+            genesis_recovery_confirmed: true,
+            unknown: Default::default(),
         }
-        slabs.last_mut().unwrap().extend(encoded);
     }
-    let generation = body.account_generation;
-    let uploader = super::lease_driver::CloudTailUploader {
-        target: target.clone(),
-        account_id: ks.account_id,
-        account_generation: generation,
-        keyset_id: ks.keyset_id,
-        key_epoch: epoch,
-        bmk,
-    };
-    let mut refs = Vec::new();
-    for raw in slabs {
-        let seq = writer.consume_claim_seq();
-        writer
-            .persist_claim_seq(store)
-            .map_err(|error| error.to_string())?;
-        let mut material = body.session_ref.to_vec();
-        material.extend_from_slice(&seq.to_le_bytes());
-        material.extend_from_slice(b"fold-slab");
-        let id = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
-        let mut upload = TailUpload {
-            object_id: id,
-            session_ref: body.session_ref,
-            claim_seq: seq,
-            first_seq: 0,
-            last_seq: body.last_seq,
-            bytes: raw.clone(),
+    struct NoUpload;
+    impl TailUploader for NoUpload {
+        fn put_tail(&mut self, _: TailUpload) -> Result<(), UploadError> {
+            panic!("folds must use the batched uploader")
+        }
+    }
+    fn store() -> (std::path::PathBuf, engram_store::EngramStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-fold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: dir.to_string_lossy().into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("wal.db").to_string_lossy().into(),
+            },
+        })
+        .unwrap();
+        (dir, store)
+    }
+    fn body() -> engram_core::cloud::token::TokenBody {
+        use engram_core::cloud::token::{TokenBody, TokenHints, TOKEN_FMT};
+        TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: [5; 16],
+            term: 1,
+            account_generation: 1,
+            holder: [3; 16],
+            token_seq: 1,
+            predecessor_token_hash: [0; 32],
+            control_head: [0; 32],
+            lineage_id: [6; 16],
+            last_seq: 0,
+            fence_epoch: 0,
+            folded_commit: None,
+            tails: vec![],
+            hints: TokenHints {
+                segment_id: [0; 16],
+                end_offset: 0,
+                end_hash: [0; 32],
+            },
+        }
+    }
+    fn object_path(id: &[u8; 16]) -> String {
+        format!(
+            "/o/{}",
+            id.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    }
+    fn append(
+        store: &engram_store::EngramStore,
+        body: &mut engram_core::cloud::token::TokenBody,
+        records: &mut Vec<super::super::records::Record>,
+        size: usize,
+    ) {
+        let record = super::super::records::Record {
+            stream: "host".into(),
+            offset: records.iter().map(|record| record.bytes.len() as u64).sum(),
+            bytes: vec![records.len() as u8; size],
         };
-        upload.bytes = uploader
-            .seal_tail(&upload)
-            .map_err(|error| format!("fold slab seal: {error:?}"))?;
-        let reference = ObjRef {
+        body.last_seq = store
+            .append_session_wal(
+                body.session_ref,
+                &super::super::records::encode(&record).unwrap(),
+            )
+            .unwrap();
+        records.push(record);
+    }
+
+    #[test]
+    fn incremental_fold_transfer_uses_wal_and_never_gets_carried_or_written_slabs() {
+        let server = Server::new();
+        let ks = keystore();
+        let (dir, store) = store();
+        let mut body = body();
+        let mut records = Vec::new();
+        let mut writer = WriterLoop::new(
+            body.session_ref,
+            StoreWalSource::new(&store, body.session_ref),
+            NoUpload,
+            std::time::Instant::now(),
+        );
+        for _ in 0..8 {
+            append(&store, &mut body, &mut records, 900_000);
+        }
+        compact(&server.target, &ks, &mut body, &mut writer, &store).unwrap();
+        let old = read_commit(&server.target, &ks, body.folded_commit.as_ref().unwrap()).unwrap();
+        let carried = history_entries(&server.target, &ks, &old).unwrap();
+        assert!(carried.iter().any(|entry| entry.kind == ChildKind::Slab));
+        append(&store, &mut body, &mut records, 200_000);
+        server.requests.lock().unwrap().clear();
+        let plan =
+            plan_incremental_fold(&server.target, &ks, &body, &mut writer, &store, &[]).unwrap();
+        assert_eq!(plan.previous_folded_seq, 8);
+        assert_eq!(plan.input_first_seq, old.retention_floor);
+        assert_eq!(
+            plan.input_records.len() as u64,
+            body.last_seq - old.retention_floor + 1
+        );
+        upload_fold_plan(&server.target, &ks, body.session_ref, 1, &plan).unwrap();
+        {
+            let requests = server.requests.lock().unwrap();
+            let gets: Vec<_> = requests
+                .iter()
+                .filter(|(method, _, _)| method == "GET")
+                .collect();
+            assert_eq!(
+                gets.len(),
+                2,
+                "transfer must fetch only the commit and open leaf"
+            );
+            for entry in &carried {
+                assert!(!gets
+                    .iter()
+                    .any(|(_, path, _)| *path == object_path(&entry.obj.object_id)));
+            }
+            for upload in &plan.uploads {
+                assert!(!gets
+                    .iter()
+                    .any(|(_, path, _)| *path == object_path(&upload.object_id)));
+            }
+            assert!(!gets.iter().any(
+                |(_, path, _)| *path == object_path(&old.open_slab.as_ref().unwrap().object_id)
+            ));
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|(_, path, _)| path.ends_with("/session"))
+                    .count(),
+                1
+            );
+            let first_put = requests
+                .iter()
+                .position(|(method, _, _)| method == "PUT")
+                .unwrap();
+            assert!(requests[..first_put]
+                .iter()
+                .any(|(_, path, _)| path.ends_with("/declare")));
+            assert!(requests
+                .iter()
+                .any(|(_, path, _)| path.ends_with("/finalize")));
+        }
+        body.folded_commit = Some(plan.commit_ref);
+        body.tails.clear();
+        assert_eq!(
+            super::super::records::decode(&read_bytes(&server.target, &ks, &body).unwrap())
+                .unwrap(),
+            records
+        );
+        drop(writer);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fallback_fetches_only_open_slab_and_tails_and_replay_refuses_corruption() {
+        let server = Server::new();
+        let ks = keystore();
+        let (dir, store) = store();
+        let (empty_dir, empty_store) = self::store();
+        let mut body = body();
+        let mut records = Vec::new();
+        let mut writer = WriterLoop::new(
+            body.session_ref,
+            StoreWalSource::new(&store, body.session_ref),
+            NoUpload,
+            std::time::Instant::now(),
+        );
+        for _ in 0..8 {
+            append(&store, &mut body, &mut records, 900_000);
+        }
+        compact(&server.target, &ks, &mut body, &mut writer, &store).unwrap();
+        let old = read_commit(&server.target, &ks, body.folded_commit.as_ref().unwrap()).unwrap();
+        let record = super::super::records::Record {
+            stream: "host".into(),
+            offset: 7_200_000,
+            bytes: vec![42; 100],
+        };
+        let raw = super::super::records::encode(&record).unwrap();
+        let id = [88; 16];
+        let context = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: id,
+            object_type: ObjectType::Slab,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        };
+        let wire = envelope::seal(&[9; 32], &context, &[0; 24], &raw).unwrap();
+        let tail = ObjRef {
             object_id: id,
             digest: *blake3::hash(&raw).as_bytes(),
             encoding_id: Encoding::Raw as u8,
-            key_epoch: epoch,
+            key_epoch: 0,
             raw_len: raw.len() as u64,
-            wire_len: upload.bytes.len() as u64,
-            wire_b3: *blake3::hash(&upload.bytes).as_bytes(),
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
         };
-        target
-            .put_session_tail(ks.account_id, generation, upload)
-            .map_err(FoldError::from)?;
-        refs.push(reference);
+        server
+            .objects
+            .lock()
+            .unwrap()
+            .insert(object_path(&id), wire);
+        body.tails.push(tail);
+        body.last_seq = 9;
+        records.push(record);
+        let mut other = WriterLoop::new_with_claim_seq(
+            body.session_ref,
+            StoreWalSource::new(&empty_store, body.session_ref),
+            NoUpload,
+            std::time::Instant::now(),
+            writer.last_claim_seq(),
+        );
+        server.requests.lock().unwrap().clear();
+        let plan = plan_incremental_fold(&server.target, &ks, &body, &mut other, &empty_store, &[])
+            .unwrap();
+        assert_eq!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _, _)| method == "GET")
+                .count(),
+            4
+        );
+        upload_fold_plan(&server.target, &ks, body.session_ref, 1, &plan).unwrap();
+        body.folded_commit = Some(plan.commit_ref);
+        body.tails.clear();
+        assert_eq!(
+            super::super::records::decode(&read_bytes(&server.target, &ks, &body).unwrap())
+                .unwrap(),
+            records
+        );
+        let slab = history_entries(&server.target, &ks, &old)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.kind == ChildKind::Slab)
+            .unwrap()
+            .obj;
+        let path = object_path(&slab.object_id);
+        let original = server.objects.lock().unwrap().remove(&path).unwrap();
+        assert_eq!(
+            read_bytes(&server.target, &ks, &body).unwrap_err(),
+            object_error("session_object_missing", &slab.object_id)
+        );
+        let mut corrupt = original.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        server.objects.lock().unwrap().insert(path.clone(), corrupt);
+        assert_eq!(
+            read_bytes(&server.target, &ks, &body).unwrap_err(),
+            object_error("session_object_corrupt", &slab.object_id)
+        );
+        server.objects.lock().unwrap().insert(path, original);
+        let mut wrong = slab.clone();
+        wrong.wire_len += 1;
+        assert_eq!(
+            read_reference(&server.target, &ks, &wrong, ObjectType::Slab).unwrap_err(),
+            object_error("session_object_corrupt", &slab.object_id)
+        );
+        drop(writer);
+        drop(other);
+        drop(store);
+        drop(empty_store);
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(empty_dir).unwrap();
     }
-    let ids = refs.iter().map(|reference| reference.object_id).collect();
-    let entries = vec![Entry {
-        entry_id: "session/wal".into(),
-        adapter_version: 1,
-        class: 0,
-        capture_stamp: 0,
-        cursor_authority: 0,
-        items: vec![Item {
-            path: "records".into(),
-            kind: ItemKind::WalSegment,
-            mode: 0,
-            raw_len: bytes.len() as u64,
-            digest: *blake3::hash(&bytes).as_bytes(),
-            data: refs.into_iter().map(|obj| DataRef::Whole { obj }).collect(),
-            symlink_target: String::new(),
-        }],
-    }];
-    let header = CommitHeader {
-        fmt_features: 0,
-        writer_device_id: ks.device_pseudonym,
-        writer_device_seq: body.token_seq,
-        control_head: ks.control_head,
-        parents: vec![],
-        key_epoch: epoch,
-        entries_hash: [0; 32],
-        state_root: [0; 32],
-        checkpoint: true,
-        checkpoint_anchors: vec![],
-        header_archives: vec![],
-    };
-    let commit = SignedCommit::build(
-        header,
-        &entries,
-        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-    );
-    let seq = writer.consume_claim_seq();
-    writer
-        .persist_claim_seq(store)
-        .map_err(|error| error.to_string())?;
-    let mut material = body.session_ref.to_vec();
-    material.extend_from_slice(&seq.to_le_bytes());
-    material.extend_from_slice(b"fold-commit");
-    let id = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
-    let context = ObjectContext {
-        account_id: ks.account_id,
-        keyset_id: ks.keyset_id,
-        object_id: id,
-        object_type: ObjectType::Slab,
-        key_epoch: epoch,
-        encoding: Encoding::Zstd,
-    };
-    let plaintext = commit.to_manifest_plaintext(&entries);
-    let nonce = super::content_nonce(b"engram/fold-commit-nonce", &material, &plaintext);
-    let sealed = envelope::seal(&bmk, &context, &nonce, &plaintext)
-        .map_err(|error| format!("fold commit seal: {error:?}"))?;
-    target
-        .put_session_tail(
-            ks.account_id,
-            generation,
-            TailUpload {
-                object_id: id,
-                session_ref: body.session_ref,
-                claim_seq: seq,
-                first_seq: 0,
-                last_seq: body.last_seq,
-                bytes: sealed,
+
+    fn reference(id: u8) -> ObjRef {
+        ObjRef {
+            object_id: [id; 16],
+            digest: [0; 32],
+            encoding_id: 0,
+            key_epoch: 0,
+            raw_len: 0,
+            wire_len: 0,
+            wire_b3: [0; 32],
+        }
+    }
+    #[test]
+    fn scaled_rollover_closes_leaves_and_supers_and_exhaustion_keeps_last_head() {
+        let mut state = empty_state();
+        state.open_leaf = Some(reference(1));
+        state.open_super_index = Some(reference(2));
+        let mut leaf = SessionIndex {
+            level: Level::Leaf,
+            entries: vec![
+                SessionIndexEntry {
+                    kind: ChildKind::HeaderArchive,
+                    obj: reference(3)
+                };
+                3
+            ],
+        };
+        let mut super_index = SessionIndex {
+            level: Level::Super,
+            entries: vec![
+                SessionIndexEntry {
+                    kind: ChildKind::LeafIndex,
+                    obj: reference(4)
+                };
+                3
+            ],
+        };
+        assert!(rollover(&mut state, &mut leaf, &mut super_index, 1, 3, 1).unwrap());
+        assert_eq!(state.closed_super_indexes, vec![reference(2)]);
+        assert!(leaf.entries.is_empty());
+        assert_eq!(super_index.entries.len(), 1);
+        leaf.entries = vec![
+            SessionIndexEntry {
+                kind: ChildKind::Slab,
+                obj: reference(5)
+            };
+            3
+        ];
+        super_index.entries = vec![
+            SessionIndexEntry {
+                kind: ChildKind::LeafIndex,
+                obj: reference(6)
+            };
+            3
+        ];
+        let before = (state.clone(), leaf.clone(), super_index.clone());
+        assert!(
+            matches!(rollover(&mut state, &mut leaf, &mut super_index, 1, 3, 1), Err(FoldError::Invalid(code)) if code == "session_index_slots_exhausted")
+        );
+        assert_eq!((state, leaf, super_index), before);
+    }
+
+    #[test]
+    fn slab_repacking_respects_near_limit_budget_and_retention_sequence() {
+        use super::super::records::{encode, Record};
+        let overhead = encode(&Record {
+            stream: "s".into(),
+            offset: 0,
+            bytes: vec![],
+        })
+        .unwrap()
+        .len();
+        let records = vec![
+            Record {
+                stream: "s".into(),
+                offset: 0,
+                bytes: vec![0; TAIL_BYTE_BUDGET - overhead],
             },
-        )
-        .map_err(|error| FoldError::from(super::lease_driver::upload_cloud_error(error)))?;
-    body.folded_commit = Some(CommitRef {
-        object_id: id,
-        commit_hash: commit.commit_hash(),
-        key_epoch: epoch,
-        encoding_id: Encoding::Zstd as u8,
-    });
-    body.tails.clear();
-    Ok(ids)
+            Record {
+                stream: "s".into(),
+                offset: (TAIL_BYTE_BUDGET - overhead) as u64,
+                bytes: vec![1],
+            },
+        ];
+        let slabs = repack(&records, 71, TAIL_BYTE_BUDGET).unwrap();
+        assert_eq!(slabs.len(), 2);
+        assert_eq!(slabs[0].2.len(), TAIL_BYTE_BUDGET);
+        assert_eq!((slabs[1].0, slabs[1].1), (72, 72));
+        let context = ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            object_id: [3; 16],
+            object_type: ObjectType::Slab,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        };
+        let sealed = envelope::seal(&[9; 32], &context, &[0; 24], &slabs[0].2).unwrap();
+        assert!(sealed.len() <= 3_407_915);
+    }
 }

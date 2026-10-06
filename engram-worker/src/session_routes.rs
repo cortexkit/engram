@@ -9,9 +9,9 @@ enum SessionRouteRequest {
     SessionClaimBatch {
         // Remove `claim` when session writers switch to sending batches through `claims`.
         #[serde(default)]
-        claim: Option<ObjectRow>,
+        claim: Option<engram_core::cloud::rows::SessionClaimWire>,
         #[serde(default)]
-        claims: Vec<ObjectRow>,
+        claims: Vec<engram_core::cloud::rows::SessionClaimWire>,
     },
     LeaseAcquire {
         session_ref: [u8; 16],
@@ -197,6 +197,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             if claims.is_empty() || claims.len() > 512 {
                 return Some(typed_error(400, "session_claim_batch_size_invalid"));
             }
+            let claims: Vec<ObjectRow> = claims.into_iter().map(ObjectRow::from).collect();
             let claim = &claims[0];
             let account = req
                 .path()
@@ -1021,6 +1022,9 @@ mod tests {
             .unwrap()
             .as_millis() as u64;
         let expiry = now + 600_000;
+        let denied = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claim":claim(39, 1, expiry)}), V2Credential::WorkerToken).unwrap();
+        assert_eq!(denied.status, 400, "{}", denied.text());
+        assert_eq!(denied.json().unwrap()["code"], "malformed_session_request");
         let mut second = claim(41, 2, expiry + 100);
         {
             let p = second.session_provenance.as_mut().unwrap();
@@ -1028,11 +1032,11 @@ mod tests {
             p.last_seq = 4;
             p.key_epoch = 1;
         }
-        let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[claim(40, 1, expiry), second.clone()]}), V2Credential::WorkerToken).unwrap();
+        let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[engram_core::cloud::rows::SessionClaimWire::try_from(claim(40, 1, expiry)).unwrap(), engram_core::cloud::rows::SessionClaimWire::try_from(second.clone()).unwrap()]}), V2Credential::WorkerToken).unwrap();
         assert_eq!(response.status, 200, "{}", response.text());
         let mut too_large = claim(43, 3, expiry);
         too_large.wire_len = 2_000_000;
-        let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[claim(42, 3, expiry), too_large]}), V2Credential::WorkerToken).unwrap();
+        let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[engram_core::cloud::rows::SessionClaimWire::try_from(claim(42, 3, expiry)).unwrap(), engram_core::cloud::rows::SessionClaimWire::try_from(too_large).unwrap()]}), V2Credential::WorkerToken).unwrap();
         assert_eq!(response.status, 409, "{}", response.text());
         assert_eq!(response.json().unwrap()["code"], "quota_exceeded");
         let mut after_rollback = claim(42, 3, expiry);
@@ -1041,13 +1045,13 @@ mod tests {
             .post_v2(
                 account,
                 "session",
-                &serde_json::json!({"operation":"session_claim_batch", "claims":[after_rollback]}),
+                &serde_json::json!({"operation":"session_claim_batch", "claims":[engram_core::cloud::rows::SessionClaimWire::try_from(after_rollback).unwrap()]}),
                 V2Credential::WorkerToken,
             )
             .unwrap();
         assert_eq!(response.status, 200, "{}", response.text());
         second.claim_expiry = Some(expiry + 101);
-        let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[claim(40, 1, expiry + 1), second]}), V2Credential::WorkerToken).unwrap();
+        let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[engram_core::cloud::rows::SessionClaimWire::try_from(claim(40, 1, expiry + 1)).unwrap(), engram_core::cloud::rows::SessionClaimWire::try_from(second).unwrap()]}), V2Credential::WorkerToken).unwrap();
         assert_eq!(response.status, 200, "{}", response.text());
     }
 
