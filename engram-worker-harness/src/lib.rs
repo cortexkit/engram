@@ -4291,7 +4291,9 @@ mod cascade_tests {
             workerd, wrangler_pid,
             "the pid must be workerd's, not Wrangler's"
         );
-        assert_eq!(client.state([0x9A; 16]).unwrap().status, 200);
+        // The account is never enrolled, so the Worker answers 404 "account
+        // not found"; any HTTP answer shows the runtime is serving.
+        assert_eq!(client.state([0x9A; 16]).unwrap().status, 404);
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let requests = thread::spawn({
