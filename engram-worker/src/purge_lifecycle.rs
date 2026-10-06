@@ -308,8 +308,13 @@ impl EngramAccountDo {
             rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
         ))
         .with_request_time(now);
-        rows.prepare_publish_schema()
+        let enrolled = rows
+            .account_exists()
             .map_err(|e| Error::RustError(e.to_string()))?;
+        if enrolled {
+            rows.prepare_publish_schema()
+                .map_err(|e| Error::RustError(e.to_string()))?;
+        }
         let page = self
             .list_purge_page(
                 &format!("{}/", followup.account),
@@ -334,7 +339,7 @@ impl EngramAccountDo {
         let mut owned = BTreeSet::new();
         // Positive, keyed ownership protects a newly enrolled account, even
         // when its upload has been claimed but its PUT is still in flight.
-        for ids in object_ids.chunks(90) {
+        for ids in object_ids.chunks(90).filter(|_| enrolled) {
             let marks = vec!["?"; ids.len()].join(",");
             let params = ids
                 .iter()
@@ -351,7 +356,7 @@ impl EngramAccountDo {
                 owned.insert(format!("{prefix}{}", hex(&row.object_id)));
             }
         }
-        for ids in wrapper_ids.chunks(90) {
+        for ids in wrapper_ids.chunks(90).filter(|_| enrolled) {
             let marks = vec!["?"; ids.len()].join(",");
             let params = ids
                 .iter()

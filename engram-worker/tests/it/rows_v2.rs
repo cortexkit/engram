@@ -276,13 +276,13 @@ fn test_builder_bulk_insert_boundary_vs_over_cap_parity() {
 
     // Boundary: exactly 30 rows (90 binds)
     let boundary_stmts =
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", cols, 30, cap);
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", cols, 30, cap).unwrap();
     assert_eq!(boundary_stmts.len(), 1);
     assert_eq!(boundary_stmts[0].bind_count, 90);
 
     // Over-cap: 35 rows (105 binds) -> splits into 2 statements: 30 rows + 5 rows
     let over_cap_stmts =
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", cols, 35, cap);
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", cols, 35, cap).unwrap();
     assert_eq!(over_cap_stmts.len(), 2);
     assert_eq!(over_cap_stmts[0].bind_count, 90);
     assert_eq!(over_cap_stmts[1].bind_count, 15);
@@ -290,6 +290,40 @@ fn test_builder_bulk_insert_boundary_vs_over_cap_parity() {
         over_cap_stmts[0].bind_count + over_cap_stmts[1].bind_count,
         105
     );
+}
+
+#[test]
+fn test_builder_bulk_insert_empty_and_overwide_inputs() {
+    assert!(
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &["id"], 0, 90)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &[], 0, 90)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &[], 1, 90),
+        Err(StatementBuildError::EmptyColumns)
+    );
+    let columns = vec!["col"; 91];
+    assert_eq!(
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &columns, 1, 1000),
+        Err(StatementBuildError::ColumnsExceedCap {
+            columns: 91,
+            cap: 90
+        })
+    );
+    assert_eq!(
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &["a", "b"], 1, 1),
+        Err(StatementBuildError::ColumnsExceedCap { columns: 2, cap: 1 })
+    );
+    let boundary =
+        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &columns[..90], 1, 90)
+            .unwrap();
+    assert_eq!(boundary[0].bind_count, 90);
 }
 
 #[test]
@@ -303,7 +337,8 @@ fn test_builder_keyed_lookup_boundary_vs_over_cap_parity() {
         &["id", "wire"],
         90,
         cap,
-    );
+    )
+    .unwrap();
     assert_eq!(boundary.len(), 1);
     assert_eq!(boundary[0].bind_count, 90);
 
@@ -314,7 +349,8 @@ fn test_builder_keyed_lookup_boundary_vs_over_cap_parity() {
         &["id", "wire"],
         185,
         cap,
-    );
+    )
+    .unwrap();
     assert_eq!(over_cap.len(), 3);
     assert_eq!(over_cap[0].bind_count, 90);
     assert_eq!(over_cap[1].bind_count, 90);
@@ -324,10 +360,12 @@ fn test_builder_keyed_lookup_boundary_vs_over_cap_parity() {
 #[test]
 fn test_builder_keyed_update_boundary_vs_over_cap_parity() {
     let cap = 90;
-    let boundary = build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 89, cap);
+    let boundary =
+        build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 89, cap).unwrap();
     assert_eq!(boundary.len(), 1);
     assert_eq!(boundary[0].bind_count, 90);
-    let over_cap = build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 90, cap);
+    let over_cap =
+        build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 90, cap).unwrap();
     assert_eq!(over_cap.len(), 2);
     assert_eq!(over_cap[0].bind_count, 90);
     assert_eq!(over_cap[1].bind_count, 2);
@@ -336,7 +374,8 @@ fn test_builder_keyed_update_boundary_vs_over_cap_parity() {
 #[test]
 fn test_builder_keyed_delete_boundary_vs_over_cap_parity() {
     let cap = 90;
-    let over_cap = build_chunked_statements(StatementFamily::KeyedDelete, "objs", &[], 95, cap);
+    let over_cap =
+        build_chunked_statements(StatementFamily::KeyedDelete, "objs", &[], 95, cap).unwrap();
     assert_eq!(over_cap.len(), 2);
     assert_eq!(over_cap[0].bind_count, 90);
     assert_eq!(over_cap[1].bind_count, 5);
@@ -347,7 +386,8 @@ fn test_builder_chunk_failure_rolls_back_entire_operation() {
     // Simulates multi-chunk execution where the 2nd chunk fails:
     let cap = 90;
     let stmts =
-        build_chunked_statements(StatementFamily::BulkInsert, "test_table", &["c1"], 150, cap);
+        build_chunked_statements(StatementFamily::BulkInsert, "test_table", &["c1"], 150, cap)
+            .unwrap();
     assert_eq!(stmts.len(), 2);
 
     let backend = Arc::new(MockSqlBackend::new());

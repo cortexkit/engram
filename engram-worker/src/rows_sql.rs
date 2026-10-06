@@ -459,6 +459,12 @@ pub struct BoundStatement {
     pub bind_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatementBuildError {
+    EmptyColumns,
+    ColumnsExceedCap { columns: usize, cap: usize },
+}
+
 /// Helper total over the closed declared statement families.
 /// Takes full binding set and returns statements each at or below the parameter cap.
 pub fn build_chunked_statements(
@@ -467,14 +473,26 @@ pub fn build_chunked_statements(
     columns: &[&str],
     keys_or_items: usize,
     cap: usize,
-) -> Vec<BoundStatement> {
+) -> Result<Vec<BoundStatement>, StatementBuildError> {
     let effective_cap = cap.min(SQL_BIND_PARAM_CAP);
     assert!(effective_cap > 0, "cap must be positive");
 
-    match family {
+    Ok(match family {
         StatementFamily::BulkInsert => {
-            let cols = columns.len().max(1);
-            let rows_per_chunk = (effective_cap / cols).max(1);
+            if keys_or_items == 0 {
+                return Ok(Vec::new());
+            }
+            let cols = columns.len();
+            if cols == 0 {
+                return Err(StatementBuildError::EmptyColumns);
+            }
+            if cols > effective_cap {
+                return Err(StatementBuildError::ColumnsExceedCap {
+                    columns: cols,
+                    cap: effective_cap,
+                });
+            }
+            let rows_per_chunk = effective_cap / cols;
             let mut remaining = keys_or_items;
             let mut statements = Vec::new();
 
@@ -489,17 +507,6 @@ pub fn build_chunked_statements(
                 statements.push(BoundStatement {
                     sql,
                     bind_count: chunk_rows * cols,
-                });
-            }
-            if statements.is_empty() {
-                let row_placeholder = format!("({})", vec!["?"; cols].join(", "));
-                let sql = format!(
-                    "INSERT INTO {table} ({}) VALUES {row_placeholder}",
-                    columns.join(", ")
-                );
-                statements.push(BoundStatement {
-                    sql,
-                    bind_count: cols,
                 });
             }
             statements
@@ -566,7 +573,7 @@ pub fn build_chunked_statements(
             }
             statements
         }
-    }
+    })
 }
 
 /// Abstract SQL backend executor for host tests and worker DO runtime.
@@ -1073,9 +1080,8 @@ pub fn process_publish_outcome<S: AccountRows>(
                 };
             }
             let mut registers = rows.registers()?;
-            if registers.quota_bytes == 0 {
-                registers.quota_bytes = 10 << 30;
-            }
+            registers.quota_bytes =
+                engram_core::cloud::rows::effective_quota(registers.quota_bytes);
             let projected = registers
                 .used_bytes
                 .checked_add(bytes)
@@ -2544,6 +2550,40 @@ impl<B: SqlBackend> SqlRows<B> {
             )
             .map_err(RowsError::Storage)?;
         Ok(())
+    }
+
+    /// Check for an applied control-chain genesis without creating tables or data rows.
+    pub fn account_exists(&self) -> R<bool> {
+        match self.counting.query_typed::<serde_json::Value>(
+            "SELECT control_head FROM v2_control_meta LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => Ok(self.control_head()? != [0; 32]),
+            Err(error) if error.contains("no such table: v2_control_meta") => Ok(false),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+
+    /// Create tables for account-initialization validation without seeding data rows.
+    /// Migrations and metering wait until a signed genesis record has been applied.
+    pub fn prepare_unenrolled_schema(&self) -> R<()> {
+        self.ensure_publish_schema()?;
+        self.schema_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Initialize migration bookkeeping only after account creation succeeds.
+    pub fn finish_genesis_schema(&self) -> R<()> {
+        self.invalidate_schema_state();
+        self.ensure_publication_task_schema()?;
+        self.ensure_declaration_paging_schema()?;
+        self.backfill_reclamation_counters()?;
+        self.schema_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn invalidate_schema_state(&self) {
+        self.schema_ready.store(false, Ordering::Release);
     }
 
     pub fn prepare_publish_schema(&self) -> R<()> {

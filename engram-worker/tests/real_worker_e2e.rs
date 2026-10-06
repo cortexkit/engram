@@ -24,6 +24,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "nonexistent_accounts_leave_no_rows_or_alarm",
+        nonexistent_accounts_leave_no_rows_or_alarm,
+        &[],
+    ),
+    (
         "scenario_error_keeps_logs_and_reasons",
         scenario_error_keeps_logs_and_reasons,
         &[],
@@ -416,7 +421,8 @@ fn main() -> ExitCode {
 fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
-        "worker_500_response_keeps_route_and_body"
+        "nonexistent_accounts_leave_no_rows_or_alarm"
+        | "worker_500_response_keeps_route_and_body"
         | "scenario_error_keeps_logs_and_reasons"
         | "negative_trial_forced_restart_fails_with_nonce_mismatch"
         | "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put"
@@ -5753,6 +5759,96 @@ fn device_tokens_cannot_mutate_sessions_as_another_device(
         200,
         "own lease remains available",
     )
+}
+
+fn nonexistent_accounts_leave_no_rows_or_alarm(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut accounts = Vec::new();
+    for _ in 0..16 {
+        let mut account = [0u8; 16];
+        getrandom::getrandom(&mut account).map_err(|e| e.to_string())?;
+        accounts.push(account);
+        for (method, route) in [
+            (reqwest::Method::GET, "sync-challenge"),
+            (reqwest::Method::POST, "sync"),
+        ] {
+            let response = send_http(
+                http.request(
+                    method,
+                    format!("{}/a/{}/{route}", harness.base_url(), hex(&account)),
+                )
+                .body("{}"),
+            )?;
+            if response.status < 400 {
+                return Err(format!("nonexistent {route} accepted: {}", response.text()));
+            }
+        }
+        let mut client = harness.client_for_account(account)?;
+        let auth_wire = engram_core::client_ops::device_auth(
+            &SigningKey::from_bytes(&[0xab; 32]),
+            &engram_core::client_ops::OpContext {
+                account_id: account,
+                control_head: [0; 32],
+                account_generation: 1,
+                expiry_do_ms: now_ms().saturating_add(120_000),
+            },
+            "engram-worker",
+            900,
+            [0xac; 16],
+            client.next_nonce(),
+        );
+        let auth = client.post_device_auth(account, auth_wire)?;
+        assert_response(
+            &auth,
+            404,
+            "nonexistent bearer-less auth reaches account DO",
+        )?;
+        for body in [
+            serde_json::json!({"operation":"quota_set","quota_bytes":100}),
+            serde_json::json!({"operation":"genesis_create","account_generation":1,"quota_bytes":100,"control_head":vec![0;32],"control_record":[],"device":vec![0;16]}),
+        ] {
+            let response = client.post_v2(account, "lifecycle", &body, V2Credential::AccountJwt)?;
+            if response.status < 400 {
+                return Err("nonexistent lifecycle refusal accepted".into());
+            }
+        }
+        let response = client.state(account)?;
+        assert_response(&response, 404, "nonexistent state")?;
+        if response.header("x-engram-test-alarm") != Some("none") {
+            return Err(format!(
+                "nonexistent account has an alarm: {:?}",
+                response.header("x-engram-test-alarm")
+            ));
+        }
+        let alarm = client.post_v2(
+            account,
+            "test-usage",
+            &serde_json::json!({"op":"account_alarm"}),
+            V2Credential::AccountJwt,
+        )?;
+        assert_response(&alarm, 200, "nonexistent alarm invocation")?;
+        let alarm_body: serde_json::Value =
+            serde_json::from_str(&alarm.text()).map_err(|e| e.to_string())?;
+        if alarm_body["armed"] != false {
+            return Err(format!("nonexistent alarm armed: {alarm_body}"));
+        }
+    }
+    for account in accounts {
+        if let Some(rows) = harness.v2_row_residue(account)? {
+            if rows.iter().any(|(_, count)| *count != 0) {
+                return Err(format!(
+                    "nonexistent account left persistent rows: {rows:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn noncanonical_accounts_are_refused_before_sync_or_auth(
