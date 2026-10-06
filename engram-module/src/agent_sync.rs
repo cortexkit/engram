@@ -529,7 +529,13 @@ impl Context<'_> {
             );
         }
         let request_id = id(params, "request_id")?;
-        let holder = id(params, "to_device")?;
+        // "self" names this member, so a caller taking a claim for itself never
+        // has to learn, store or copy its own device pseudonym.
+        let holder = if params["to_device"] == "self" {
+            self.ks.device_pseudonym
+        } else {
+            id(params, "to_device")?
+        };
         let expected_epoch = number(params, "expected_epoch")?;
         let kind = if method == "claim.move" {
             ClaimKind::Move
@@ -1144,6 +1150,40 @@ mod tests {
             assert_eq!(result["entries"][0]["kind"], kind);
             assert_eq!(result["entries"][0]["entry"], data);
         }
+    }
+    #[test]
+    fn self_target_resolves_to_this_device_inside_engram() {
+        let f = Fixture::new();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let stub = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, body| {
+                let request = MutationRequest::decode(&body.unwrap(), true).unwrap();
+                sent.borrow_mut().push(request.envelope);
+                Ok(json!({"epoch":1,"replayed":false}))
+            }),
+        };
+        // A bootstrap take carries no state, so its cut is empty.
+        let mut p = change("claim.force", 0, 1, [9; 16]);
+        p["to_device"] = json!("self");
+        p["cut"] = json!("");
+        f.context().execute(&stub, "claim.force", &p).unwrap();
+        let holders: Vec<[u8; 16]> = sent
+            .borrow()
+            .iter()
+            .map(|envelope| match &envelope.header {
+                Header::Claim { holder, .. } => *holder,
+                _ => panic!("claim change must carry a claim envelope"),
+            })
+            .collect();
+        assert_eq!(holders, vec![f.ks.device_pseudonym]);
+        // Only the exact literal is special; anything else must be a pseudonym.
+        p["to_device"] = json!("SELF");
+        assert_eq!(
+            f.context().execute(&stub, "claim.force", &p).unwrap_err()["error"],
+            "invalid_request"
+        );
+        assert_eq!(sent.borrow().len(), 1);
     }
     #[test]
     fn claim_caps_round_trip_and_row_binding_is_verified() {
