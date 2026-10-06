@@ -1067,7 +1067,7 @@ impl WorkerHarness {
         fs::write(root.join("WRANGLER_VERSION.txt"), version)
             .map_err(|error| format!("record Wrangler version: {error}"))?;
         let log_path = root.join(evidence::WRANGLER_LOG);
-        let workerd_wrapper = match evidence::write_workerd_wrapper(&root, &wrangler) {
+        let workerd_wrapper = match evidence::write_workerd_wrapper(&wrangler) {
             Ok(path) => Some(path),
             Err(error) => {
                 evidence::record(
@@ -1909,6 +1909,9 @@ impl WorkerHarness {
             .arg("--show-interactive-dev-session=false")
             .env("CI", "1")
             .env("NO_COLOR", "1")
+            .env("ENGRAM_WORKERD_LOG", self.root.join(evidence::WORKERD_LOG))
+            .env("ENGRAM_WORKERD_LOG_DIR", &self.root)
+            .env("ENGRAM_WRANGLER_LOG", &self.log_path)
             // Wrangler's timestamped debug log file, which otherwise lands
             // in the user's global Wrangler directory, goes into the harness
             // directory so a kept failure includes it. A path ending in
@@ -1977,10 +1980,8 @@ impl WorkerHarness {
                 .map_err(|error| format!("poll Wrangler process: {error}"))?;
             if let Some(status) = exited {
                 self.worker.take();
-                return Err(format!(
-                    "Wrangler exited during startup with {status}\n{}",
-                    self.logs()
-                ));
+                let reason = format!("Wrangler exited during startup with {status}");
+                return Err(self.failure_report(&reason));
             }
             if let Ok(response) = client.get(format!("{}/health", self.base_url())).send() {
                 if response.status().as_u16() == 200 {

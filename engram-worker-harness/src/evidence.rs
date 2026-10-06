@@ -32,7 +32,6 @@ pub(crate) const WORKERD_LOG: &str = "workerd.log";
 /// Wrangler's debug log file (`WRANGLER_LOG_PATH`); every message Wrangler
 /// logs is written here with a timestamp, whatever the console log level.
 pub(crate) const WRANGLER_DEBUG_LOG: &str = "wrangler-debug.log";
-const WORKERD_WRAPPER: &str = "workerd-wrapper.sh";
 /// Holds the path of the directory this harness's evidence was kept in, so
 /// every later report from the same harness refreshes that one directory
 /// instead of making another.
@@ -142,35 +141,70 @@ fn shell_quote(path: &Path) -> String {
 /// restarted inside one `wrangler dev` shows up in the timeline even though
 /// the harness never restarted anything.
 #[cfg(unix)]
-pub(crate) fn write_workerd_wrapper(root: &Path, wrangler: &Path) -> Result<PathBuf, String> {
+pub(crate) fn write_workerd_wrapper(wrangler: &Path) -> Result<PathBuf, String> {
+    cached_workerd_wrapper(&real_workerd(wrangler)?)
+}
+
+#[cfg(unix)]
+fn cached_workerd_wrapper(real: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
-    let real = real_workerd(wrangler)?;
-    let workerd_log = shell_quote(&root.join(WORKERD_LOG));
-    let own_log = format!("{}/workerd-$$.log", shell_quote(root));
-    let harness_log = shell_quote(&root.join(WRANGLER_LOG));
-    let real = shell_quote(&real);
-    // `date` has whole seconds only on macOS; the harness's own markers carry
-    // milliseconds.
+    let real = shell_quote(real);
     let script = format!(
         r#"#!/bin/bash
-# Written by engram-worker-harness. Copies workerd's own output into
-# {workerd_log} and stamps each start and exit; see evidence.rs.
+workerd_log="$ENGRAM_WORKERD_LOG"
+own_log="${{ENGRAM_WORKERD_LOG_DIR}}/workerd-$$.log"
+harness_log="$ENGRAM_WRANGLER_LOG"
 stamp() {{ date -u +%Y-%m-%dT%H:%M:%SZ; }}
-echo "=== $(stamp) workerd pid $$ starting: $* ===" | tee -a {workerd_log} {own_log} >> {harness_log}
+echo "=== $(stamp) workerd pid $$ starting: $* ===" | tee -a "$workerd_log" "$own_log" >> "$harness_log"
 exec {real} "$@" \
-  > >(tee -a {workerd_log} {own_log}) \
-  2> >(tee -a {workerd_log} {own_log} >&2; echo "=== $(stamp) workerd pid $$ closed its output (exited) ===" | tee -a {workerd_log} {own_log} >> {harness_log})
+  > >(tee -a "$workerd_log" "$own_log") \
+  2> >(tee -a "$workerd_log" "$own_log" >&2; echo "=== $(stamp) workerd pid $$ closed its output (exited) ===" | tee -a "$workerd_log" "$own_log" >> "$harness_log")
 "#
     );
-    let path = root.join(WORKERD_WRAPPER);
-    fs::write(&path, script).map_err(|error| format!("write workerd wrapper: {error}"))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-        .map_err(|error| format!("make workerd wrapper executable: {error}"))?;
+    let hash = blake3::hash(script.as_bytes()).to_hex().to_string();
+    let cache = target_dir().join("engram-workerd-wrapper");
+    fs::create_dir_all(&cache).map_err(|error| format!("create wrapper cache: {error}"))?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("secure wrapper cache: {error}"))?;
+    let path = cache.join(format!("engram-workerd-wrapper-{hash}.sh"));
+    if !path.exists() {
+        let temporary = cache.join(format!(
+            ".wrapper-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let result = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(|error| format!("create temporary workerd wrapper: {error}"))?;
+            file.write_all(script.as_bytes())
+                .map_err(|error| format!("write workerd wrapper: {error}"))?;
+            file.set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("secure workerd wrapper: {error}"))?;
+            match fs::rename(&temporary, &path) {
+                Ok(()) => Ok(()),
+                Err(_) if path.exists() => {
+                    let _ = fs::remove_file(&temporary);
+                    Ok(())
+                }
+                Err(error) => Err(format!("publish workerd wrapper: {error}")),
+            }
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result?;
+    }
     Ok(path)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_workerd_wrapper(_root: &Path, _wrangler: &Path) -> Result<PathBuf, String> {
+pub(crate) fn write_workerd_wrapper(_wrangler: &Path) -> Result<PathBuf, String> {
     Err("workerd output capture needs a Unix shell".into())
 }
 
@@ -462,6 +496,45 @@ pub(crate) fn keep_line(root: &Path, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_cache_reuses_path_and_inode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("engram-wrapper-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("fake-workerd");
+        fs::write(&binary, "#!/bin/sh\necho fake-workerd-output\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let first = cached_workerd_wrapper(&binary).unwrap();
+        let second = cached_workerd_wrapper(&binary).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            fs::metadata(&first).unwrap().ino(),
+            fs::metadata(&second).unwrap().ino()
+        );
+        let syntax = Command::new("bash").arg("-n").arg(&first).status().unwrap();
+        assert!(syntax.success(), "generated wrapper must pass bash -n");
+        let run = dir.join("run-one");
+        fs::create_dir_all(&run).unwrap();
+        let output = Command::new(&first)
+            .env("ENGRAM_WORKERD_LOG", run.join(WORKERD_LOG))
+            .env("ENGRAM_WORKERD_LOG_DIR", &run)
+            .env("ENGRAM_WRANGLER_LOG", run.join(WRANGLER_LOG))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let logs = fs::read_to_string(run.join(WORKERD_LOG)).unwrap();
+        assert!(
+            logs.contains("workerd pid") && logs.contains("fake-workerd-output"),
+            "{logs}"
+        );
+        assert!(fs::read_to_string(run.join(WRANGLER_LOG))
+            .unwrap()
+            .contains("starting"));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn timestamps_render_as_utc_calendar_time() {
