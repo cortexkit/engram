@@ -5003,34 +5003,35 @@ impl EngramStore {
         Ok(())
     }
 
-    /// The full archive references are local-only state because the session
-    /// status endpoint intentionally exposes archive ids without digests.
-    pub fn put_writer_cumulative_archive_index(
+    /// The writer's fold-recovery journal: the exact publication bytes and the
+    /// claims awaiting settlement. It outlives the pending plan's WAL pruning,
+    /// and its contents are the module's to encode.
+    pub fn put_writer_fold_recovery_journal(
         &self,
         session_ref: [u8; 16],
-        archive_index: &[u8],
+        journal: &[u8],
     ) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
-                "INSERT INTO writer_fold_state(session_ref,cumulative_archive_index)
+                "INSERT INTO writer_fold_state(session_ref,fold_recovery_journal)
                  VALUES(?1,?2)
                  ON CONFLICT(session_ref) DO UPDATE SET
-                   cumulative_archive_index=excluded.cumulative_archive_index",
-                params![session_ref, archive_index],
+                   fold_recovery_journal=excluded.fold_recovery_journal",
+                params![session_ref, journal],
             )?;
             Ok(())
         })?;
         Ok(())
     }
 
-    pub fn writer_cumulative_archive_index(
+    pub fn writer_fold_recovery_journal(
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<Vec<u8>>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT cumulative_archive_index FROM writer_fold_state WHERE session_ref=?1",
+                    "SELECT fold_recovery_journal FROM writer_fold_state WHERE session_ref=?1",
                     params![session_ref],
                     |row| row.get(0),
                 )
@@ -7664,12 +7665,12 @@ mod tests {
     /// The fleet single-writer guarantee holds for engram's store: a
     /// second open of the same descriptor is refused by the lease.
     #[test]
-    fn writer_fold_state_and_cumulative_index_round_trip() {
+    fn writer_fold_state_and_recovery_journal_round_trip() {
         let (_dir, s) = store();
         let session_ref = [5; 16];
         assert!(s.writer_fold_state(session_ref).unwrap().is_none());
         assert!(s
-            .writer_cumulative_archive_index(session_ref)
+            .writer_fold_recovery_journal(session_ref)
             .unwrap()
             .is_none());
 
@@ -7680,11 +7681,11 @@ mod tests {
             last_fold_unix_ms: 1234,
         };
         s.put_writer_fold_state(&state).unwrap();
-        s.put_writer_cumulative_archive_index(session_ref, &[1, 2, 3])
+        s.put_writer_fold_recovery_journal(session_ref, &[1, 2, 3])
             .unwrap();
         assert_eq!(s.writer_fold_state(session_ref).unwrap(), Some(state));
         assert_eq!(
-            s.writer_cumulative_archive_index(session_ref).unwrap(),
+            s.writer_fold_recovery_journal(session_ref).unwrap(),
             Some(vec![1, 2, 3])
         );
     }
@@ -7724,7 +7725,7 @@ mod tests {
             })
         );
         assert_eq!(
-            s.writer_cumulative_archive_index([5; 16]).unwrap(),
+            s.writer_fold_recovery_journal([5; 16]).unwrap(),
             Some(Vec::new()),
             "the old flat archive cache is not a publication journal"
         );

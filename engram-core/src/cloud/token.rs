@@ -23,9 +23,8 @@ pub const MAX_FOLD_PLAN_OBJECTS: usize = MAX_FOLD_RECORD_OBJECTS
     + MAX_FOLD_ARCHIVE_OBJECTS
     + MAX_FOLD_COMMIT_OBJECTS
     + MAX_FOLD_TOKEN_OBJECTS;
-/// Refresh a maximum fold and all its unpublished input tails in one body:
-/// 257 slabs + 2 indexes + archive + commit + token + 256 tails = 518.
-/// Round upward to ten entries while keeping the derivation tied to the caps.
+/// One claim batch can refresh a maximum fold plan together with every
+/// unpublished input tail; the cap is derived from those protocol limits.
 pub const MAX_SESSION_CLAIM_BATCH: usize =
     (MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS).div_ceil(10) * 10;
 const _: () = assert!(MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS <= MAX_SESSION_CLAIM_BATCH);

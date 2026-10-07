@@ -6521,8 +6521,9 @@ impl EngramState {
         };
         let fold_due = writer.fold_due(now) || force_fold;
         if fold_due {
-            // L is the bounded upload cursor, not the barrier's durable WAL
-            // watermark. A backlog beyond this fold waits for the next round.
+            // `fold_last_seq` bounds this fold to what one fold may carry, not
+            // the barrier's durable WAL watermark; any further backlog folds in
+            // a later round.
             body.last_seq = writer.fold_last_seq();
             let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
@@ -8922,9 +8923,9 @@ impl session::writer::WalSource for ConfirmedSessionWal<'_> {
     }
 }
 
-// The writer owns this store byte slot. Its old cumulative archive list is
-// superseded by indexed archives; it now journals exact CAS bytes and claims
-// awaiting settlement, which must outlive the pending plan's WAL pruning.
+// Persisted in the store's `fold_recovery_journal`. Indexed archives replaced
+// the old flat archive list; this journal keeps the exact CAS bytes and the
+// claims awaiting settlement, which must outlive the pending plan's WAL pruning.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct FoldRecoveryJournal {
     publications: Vec<FoldPublication>,
@@ -8962,7 +8963,7 @@ fn read_fold_journal(
     session_ref: [u8; 16],
 ) -> Result<FoldRecoveryJournal, String> {
     let bytes = store
-        .writer_cumulative_archive_index(session_ref)
+        .writer_fold_recovery_journal(session_ref)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     if bytes.is_empty() {
@@ -8977,7 +8978,7 @@ fn write_fold_journal(
     journal: &FoldRecoveryJournal,
 ) -> Result<(), String> {
     store
-        .put_writer_cumulative_archive_index(
+        .put_writer_fold_recovery_journal(
             session_ref,
             &serde_json::to_vec(journal).map_err(|e| e.to_string())?,
         )
@@ -9160,7 +9161,8 @@ fn reproduce_fold_uploads(
                     .map_err(|e| format!("fold seal: {e:?}"))?
                 }
             };
-            // Verify every saved binding before the caller can PUT even one object.
+            // Refuse a plan whose saved wire bytes no longer match its recorded
+            // bindings before any part of the publication is uploaded.
             if bytes.len() as u64 != object.wire_len
                 || *blake3::hash(&bytes).as_bytes() != object.wire_b3
             {
@@ -9525,7 +9527,6 @@ fn verified_session_headers(
                     decode_header_archive(&raw).map_err(|e| format!("archive headers: {e:?}"))?,
                 );
             }
-            // The closure's mutable borrow ends before walking the map.
             for bytes in encoded {
                 let header = AncestryHeader::decode(&bytes)
                     .map_err(|e| format!("ancestry header: {e:?}"))?;

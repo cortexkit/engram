@@ -212,9 +212,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             });
         }
         SessionRouteRequest::SessionClaimBatch(SessionClaimBatchRequest { claims }) => {
-            // At the entry encoding bound this is 520 * 512 + 64 =
-            // 266,304 bytes including the JSON envelope. It fits the edge's
-            // existing 16 MiB + 64 session-route declared-length limit.
+            // A full batch at the per-entry encoding bound stays far below the
+            // session route's declared-length limit at the edge.
             if claims.is_empty()
                 || claims.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
             {

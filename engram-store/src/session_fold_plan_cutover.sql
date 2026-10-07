@@ -1,12 +1,13 @@
--- Legacy archive-only intents cannot reproduce an incremental publication.
--- Drop those intents and the flat archive cache without touching WAL records.
--- The cache byte slot now holds the writer's publication/settlement journal.
+-- Legacy archive-only fold intents and the flat archive cache cannot
+-- reproduce or recover an incremental publication, so both are dropped.
+-- Session WAL records are untouched and fold again on the next pass.
+-- fold_recovery_journal holds the writer's publication and settlement journal.
 CREATE TABLE writer_fold_state_v46 (
     session_ref BLOB PRIMARY KEY,
     barrier_count INTEGER NOT NULL DEFAULT 0,
     tail_bytes INTEGER NOT NULL DEFAULT 0,
     last_fold_unix_ms INTEGER NOT NULL DEFAULT 0,
-    cumulative_archive_index BLOB NOT NULL DEFAULT X'',
+    fold_recovery_journal BLOB NOT NULL DEFAULT X'',
     pending_fold BLOB
 ) STRICT;
 INSERT INTO writer_fold_state_v46
