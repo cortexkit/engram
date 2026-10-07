@@ -5079,7 +5079,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
                 Some(ProxyFault::DelayResponse(std::time::Duration::from_secs(6)))
             } else { None }
         })));
-        // Wait for the independent half-TTL scheduler to start a renewal, then
+        // Wait for the independent lease timer to start a renewal, then
         // admit WAL while its response is stalled beyond the old five-second bound.
         let renew_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
         while !stalled_renew.load(std::sync::atomic::Ordering::SeqCst) {

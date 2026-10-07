@@ -7368,8 +7368,11 @@ impl EngramState {
         Ok(())
     }
 
-    fn session_scheduler_tick(&self) {
-        self.session_scheduler_tick_with_target(|| {
+    fn session_scheduler_tick(
+        &self,
+        refused_identity: &mut Option<[u8; 32]>,
+    ) -> session::renewal::Outcome {
+        self.session_renewal_tick_with_target(refused_identity, || {
             let path = config::default_path()?;
             let cfg = config::load(&path).ok()??;
             let (Some(worker_url), Some(jwt_path)) = (cfg.worker_url, cfg.jwt_path) else {
@@ -7377,19 +7380,29 @@ impl EngramState {
             };
             let jwt = config::read_jwt(&jwt_path).ok()?;
             Some(cloud::CloudTarget::new(worker_url, jwt, None))
-        });
+        })
     }
 
+    #[cfg(test)]
     fn session_scheduler_tick_with_target(
         &self,
         target: impl FnOnce() -> Option<cloud::CloudTarget>,
     ) {
+        self.session_renewal_tick_with_target(&mut None, target);
+    }
+
+    fn session_renewal_tick_with_target(
+        &self,
+        refused_identity: &mut Option<[u8; 32]>,
+        target: impl FnOnce() -> Option<cloud::CloudTarget>,
+    ) -> session::renewal::Outcome {
+        use session::renewal::Outcome;
         let Some(store) = self.store.as_ref() else {
-            return;
+            return Outcome::Idle;
         };
         let rows = match store.lease_states() {
             Ok(rows) => rows,
-            Err(_) => return,
+            Err(_) => return Outcome::RetrySetup,
         };
         if !rows.iter().any(|row| {
             matches!(
@@ -7397,14 +7410,14 @@ impl EngramState {
                 engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
             )
         }) {
-            return;
+            return Outcome::Idle;
         }
         // Do not acquire RunGuard here: a backup may hold it for minutes,
         // while the cloud lease expires after sixty seconds without renewal.
         let Some(target) = target() else {
-            return;
+            return Outcome::RetrySetup;
         };
-        self.drive_session_scheduler_tick(store, rows, &target);
+        self.drive_session_scheduler_tick(store, rows, &target, refused_identity)
     }
 
     fn drive_session_scheduler_tick(
@@ -7412,18 +7425,39 @@ impl EngramState {
         store: &engram_store::EngramStore,
         rows: Vec<engram_store::LeaseRow>,
         target: &cloud::CloudTarget,
-    ) {
+        refused_identity: &mut Option<[u8; 32]>,
+    ) -> session::renewal::Outcome {
+        use session::renewal::Outcome;
         let Some(ks) = self.enrollment() else {
-            return;
+            return Outcome::RetrySetup;
         };
+        // A definite mint refusal cannot be repaired by sending the same
+        // credentials again. Reconsider only after enrollment or target changes.
+        let mut identity = blake3::Hasher::new();
+        identity.update(target.base_url.as_bytes());
+        identity.update(&ks.account_id);
+        identity.update(&ks.device_pseudonym);
+        identity.update(&ks.control_head);
+        identity.update(&ks.account_generation.to_le_bytes());
+        let identity = *identity.finalize().as_bytes();
+        if *refused_identity == Some(identity) {
+            return Outcome::Refused;
+        }
         // Mint a device token using this machine's enrolled signing key, then
         // extend only its existing leases. Replaying all control records and
         // checking every protected object could exceed the lease's lifetime.
-        let Ok(renewal_target) = target.session_renewal_target(&ks) else {
-            return;
+        let renewal_target = match target.session_renewal_target(&ks) {
+            Ok(target) => target,
+            Err(cloud::CloudError::Rejected(_, _)) => {
+                *refused_identity = Some(identity);
+                return Outcome::Refused;
+            }
+            Err(_) => return Outcome::RetrySetup,
         };
+        *refused_identity = None;
         let target = &renewal_target;
         let account_generation = Some(ks.account_generation);
+        let mut renewal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         for row in rows.into_iter().filter(|row| {
             matches!(
                 row.state,
@@ -7453,11 +7487,36 @@ impl EngramState {
                     engram_store::LeaseState::Uncertain => driver.resume_renewal(now_unix_ms),
                     _ => unreachable!("scheduler filter admits only renewable lease states"),
                 };
-                let _ = renewal;
+                if renewal.is_err() {
+                    return Outcome::RetrySetup;
+                }
+                // The server's absolute clock may differ from this machine's.
+                // Subtract its own reported times, then schedule monotonically.
+                let started = std::time::Instant::now();
+                let status = match target.session_status(ks.account_id, row.session_ref) {
+                    Ok(status) => status,
+                    Err(cloud::CloudError::Rejected(_, _)) => {
+                        *refused_identity = Some(identity);
+                        return Outcome::Refused;
+                    }
+                    Err(_) => return Outcome::RetrySetup,
+                };
+                let (Some(expiry), Some(now)) =
+                    (status["expiryDoMs"].as_u64(), status["nowDoMs"].as_u64())
+                else {
+                    return Outcome::RetrySetup;
+                };
+                renewal_deadline = renewal_deadline.min(
+                    started
+                        + std::time::Duration::from_millis(expiry.saturating_sub(now).min(60_000)),
+                );
                 // Admission and the writer upload encrypted session records
                 // separately. Renewal never waits for those network uploads.
+            } else {
+                return Outcome::RetrySetup;
             }
         }
+        Outcome::Renewed(renewal_deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
     fn session_writer_scheduler_tick(
@@ -13842,6 +13901,16 @@ struct SessionWriterScheduler {
 }
 
 async fn session_scheduler_loop(state: Arc<EngramState>) {
+    let renewal_state = Arc::clone(&state);
+    let mut refused_identity = None;
+    let renewal =
+        session::renewal::run(move || renewal_state.session_scheduler_tick(&mut refused_identity));
+    // Renewal owns its timer and blocking job. The writer cadence is only a
+    // backstop for uploads/recovery and cannot hold the lease timer asleep.
+    tokio::join!(renewal, session_writer_scheduler_loop(state));
+}
+
+async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
     let mut ticks = 0u32;
     let mut writer_job: Option<tokio::task::JoinHandle<()>> = None;
@@ -13849,12 +13918,6 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
     loop {
         ticker.tick().await;
         ticks = ticks.wrapping_add(1);
-        // The tick does store reads and possibly blocking HTTP
-        // (takeover-verify). Never run that on an async worker thread —
-        // a blocked worker is exactly the starvation class that let
-        // health probes miss their 5s deadline under load.
-        let tick_state = Arc::clone(&state);
-        let _ = tokio::task::spawn_blocking(move || tick_state.session_scheduler_tick()).await;
         if writer_job.as_ref().is_none_or(|job| job.is_finished()) {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);
@@ -25962,6 +26025,241 @@ mod tests {
             8,
             "{operations:?}"
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    struct RenewalSetupServer {
+        target: cloud::CloudTarget,
+        auth_requests: Arc<std::sync::atomic::AtomicUsize>,
+        renewals: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        job: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RenewalSetupServer {
+        fn start(state: &EngramState, refuse: bool) -> Self {
+            let ks = state.enrollment().unwrap();
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .put_lease_state(&engram_store::LeaseRow {
+                    session_ref: [0xA2; 16],
+                    state: engram_store::LeaseState::Active,
+                    classification_blob: None,
+                    classification_term: Some(1),
+                    classification_token_hash: None,
+                    classification_cloud_durable: None,
+                    pub_ok: engram_store::LeasePubOk::QuotaBlocked,
+                    last_token_hash: None,
+                    acquire_id: None,
+                    ack_through_seq: 0,
+                    renewal_deadline_unix_ms: Some(session_wall_now_ms() + 60_000),
+                })
+                .unwrap();
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let target = cloud::CloudTarget::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                "test-jwt".into(),
+                None,
+            );
+            listener.set_nonblocking(true).unwrap();
+            let auth_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let renewals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (auth, renewed, stopped) = (auth_requests.clone(), renewals.clone(), stop.clone());
+            let job = std::thread::spawn(move || {
+                use std::sync::atomic::Ordering::SeqCst;
+                let mut expiry = session_wall_now_ms() + 7_200_000 + 60_000;
+                while !stopped.load(SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    };
+                    let (_, route, body) = mock_read_request(&mut stream);
+                    let now = session_wall_now_ms() + 7_200_000;
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let reply = if route.ends_with("/auth") {
+                        let attempt = auth.fetch_add(1, SeqCst);
+                        if refuse {
+                            use std::io::Write;
+                            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+                            continue;
+                        }
+                        if attempt == 0 {
+                            // A lost setup reply is not a server refusal. The
+                            // lease is still live, but no renewal has been sent.
+                            continue;
+                        }
+                        let payload = engram_core::jwt::b64url_encode(
+                            &serde_json::to_vec(&json!({"exp": now / 1000 + 3600})).unwrap(),
+                        );
+                        json!({"token": format!("x.{payload}.x")})
+                    } else {
+                        assert!(
+                            route.ends_with("/session"),
+                            "unexpected setup work: {route}"
+                        );
+                        if value["operation"] == "lease_renew" {
+                            assert!(expiry > now, "setup retries missed the live lease");
+                            expiry = value["expires_at"].as_u64().unwrap();
+                            renewed.fetch_add(1, SeqCst);
+                        }
+                        json!({"term": 1, "holder": hex16(&ks.device_pseudonym), "currentAcquireId": null,
+                            "nowDoMs": now, "expiryDoMs": expiry, "unexpired": expiry > now,
+                            "tokenSeq": 0, "currentBlobB3": null})
+                    };
+                    mock_respond(
+                        &mut stream,
+                        "application/json",
+                        &serde_json::to_vec(&reply).unwrap(),
+                    );
+                }
+            });
+            Self {
+                target,
+                auth_requests,
+                renewals,
+                stop,
+                job: Some(job),
+            }
+        }
+    }
+
+    impl Drop for RenewalSetupServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.job.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_renewal_retries_a_failed_token_mint_within_the_margin() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let server = RenewalSetupServer::start(&state, false);
+        let state = Arc::new(state);
+        let renewal_state = state.clone();
+        let target = server.target.clone();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut refused = None;
+        let job = tokio::spawn(session::renewal::run(move || {
+            let outcome = renewal_state
+                .session_renewal_tick_with_target(&mut refused, || Some(target.clone()));
+            let _ = sent.send(matches!(outcome, session::renewal::Outcome::Renewed(_)));
+            outcome
+        }));
+        assert!(
+            !received.recv().await.unwrap(),
+            "first mint must fail before renewal"
+        );
+        let retried =
+            tokio::time::timeout(std::time::Duration::from_secs(5), received.recv()).await;
+        job.abort();
+        let _ = job.await;
+        assert!(
+            matches!(retried, Ok(Some(true))),
+            "failed mint must retry before the thirty-second tick: {retried:?}"
+        );
+        assert_eq!(
+            server
+                .auth_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(server.renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .get_lease_state([0xA2; 16])
+                .unwrap()
+                .unwrap()
+                .state,
+            engram_store::LeaseState::Active
+        );
+        drop(server);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_renewal_never_retries_a_definite_mint_refusal() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let server = RenewalSetupServer::start(&state, true);
+        let mut refused = None;
+        for _ in 0..3 {
+            assert!(matches!(
+                state
+                    .session_renewal_tick_with_target(&mut refused, || Some(server.target.clone())),
+                session::renewal::Outcome::Refused
+            ));
+        }
+        assert_eq!(
+            server
+                .auth_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(server.renewals.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(server);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_renewal_retries_a_failed_store_read_before_minting() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let server = RenewalSetupServer::start(&state, false);
+        let database = path.join("store.db");
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch("ALTER TABLE lease_state RENAME TO unreadable_lease_state;")
+            .unwrap();
+        let state = Arc::new(state);
+        let renewal_state = state.clone();
+        let target = server.target.clone();
+        let auth = server.auth_requests.clone();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = true;
+        let mut refused = None;
+        let job = tokio::spawn(session::renewal::run(move || {
+            let outcome = renewal_state
+                .session_renewal_tick_with_target(&mut refused, || Some(target.clone()));
+            if std::mem::take(&mut first) {
+                assert!(matches!(outcome, session::renewal::Outcome::RetrySetup));
+                assert_eq!(
+                    auth.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "a failed store read must not mint"
+                );
+                rusqlite::Connection::open(&database)
+                    .unwrap()
+                    .execute_batch("ALTER TABLE unreadable_lease_state RENAME TO lease_state;")
+                    .unwrap();
+            }
+            let _ = sent.send(matches!(outcome, session::renewal::Outcome::Renewed(_)));
+            outcome
+        }));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(!received.recv().await.unwrap());
+            assert!(!received.recv().await.unwrap());
+            received.recv().await.unwrap()
+        })
+        .await;
+        job.abort();
+        let _ = job.await;
+        assert!(
+            matches!(result, Ok(true)),
+            "restored store and mint must retry within the margin: {result:?}"
+        );
+        assert_eq!(server.renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(server);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
