@@ -1,0 +1,56 @@
+name: Mutation catalogue
+
+# Full replay on master is separate from the identical train/master touched
+# gate in ci.yml. The nightly broad pass observes every target in each package.
+on:
+  push:
+    branches: [master]
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: mutations-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
+
+jobs:
+  replay:
+    runs-on: sengi-standard-4-ubuntu-2404
+    defaults:
+      run:
+        working-directory: engram
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+          fetch-depth: 0
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          workspaces: engram
+      - name: Install runtime and pinned mutation runner
+        run: |
+          npm ci --prefix engram-worker --ignore-scripts
+          cargo install --locked --git https://github.com/cortexkit/commons --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
+      - name: Full replay (broad on the nightly audit)
+        run: |
+          case "${{ github.event_name }}" in
+            schedule) ckdev-mutate run --all --broad --report target/mutations/full.json ;;
+            *) ckdev-mutate run --all --report target/mutations/full.json ;;
+          esac
+      - name: Mutation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-mutations
+          path: engram/target/mutations/full.json
