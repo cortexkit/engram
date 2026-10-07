@@ -7560,8 +7560,15 @@ impl EngramState {
         // Mint a device token using this machine's enrolled signing key, then
         // extend only its existing leases. Replaying all control records and
         // checking every protected object could exceed the lease's lifetime.
-        let Ok(renewal_target) = target.session_renewal_target(&ks) else {
-            return;
+        let renewal_target = match target.session_renewal_target(&ks) {
+            Ok(target) => target,
+            Err(error) => {
+                eprintln!(
+                    "session lease renewal target unavailable at {}: {error:?}",
+                    session_wall_now_ms()
+                );
+                return;
+            }
         };
         let target = &renewal_target;
         let account_generation = Some(ks.account_generation);
@@ -7596,12 +7603,20 @@ impl EngramState {
                 session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
             {
                 let now_unix_ms = session_wall_now_ms();
+                eprintln!(
+                    "session lease tick session={} at={} state={:?} term={:?} deadline={:?}",
+                    hex16(&row.session_ref),
+                    now_unix_ms,
+                    row.state,
+                    row.classification_term,
+                    row.renewal_deadline_unix_ms
+                );
                 let renewal = match row.state {
                     engram_store::LeaseState::Active => driver.renew(now_unix_ms),
                     engram_store::LeaseState::Uncertain => driver.resume_renewal(now_unix_ms),
                     _ => unreachable!("scheduler filter admits only renewable lease states"),
                 };
-                let _ = renewal;
+                eprintln!("session lease tick reply session={} at={} result={:?} state={:?} deadline={:?}", hex16(&row.session_ref), session_wall_now_ms(), renewal, driver.state().lease, driver.renewal_deadline_unix_ms());
                 // Admission and the writer upload encrypted session records
                 // separately. Renewal never waits for those network uploads.
             }
@@ -14570,14 +14585,26 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
     let mut writer_job: Option<tokio::task::JoinHandle<()>> = None;
     let scheduler = Arc::new(std::sync::Mutex::new(SessionWriterScheduler::default()));
     loop {
-        ticker.tick().await;
+        let scheduled_tick = ticker.tick().await;
         ticks = ticks.wrapping_add(1);
         // The tick does store reads and possibly blocking HTTP
         // (takeover-verify). Never run that on an async worker thread —
         // a blocked worker is exactly the starvation class that let
         // health probes miss their 5s deadline under load.
         let tick_state = Arc::clone(&state);
-        let _ = tokio::task::spawn_blocking(move || tick_state.session_scheduler_tick()).await;
+        let scheduled_at = session_wall_now_ms();
+        let tick_late_ms = scheduled_tick.elapsed().as_millis();
+        let _ = tokio::task::spawn_blocking(move || {
+            eprintln!(
+                "session lease scheduler tick={} dispatched_at={} tick_late_ms={} started_at={}",
+                ticks,
+                scheduled_at,
+                tick_late_ms,
+                session_wall_now_ms()
+            );
+            tick_state.session_scheduler_tick();
+        })
+        .await;
         if writer_job.as_ref().is_none_or(|job| job.is_finished()) {
             let writer_state = Arc::clone(&state);
             let scheduler = Arc::clone(&scheduler);

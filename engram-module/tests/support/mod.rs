@@ -166,9 +166,15 @@ impl Drop for ModuleProcess {
 #[derive(Clone, Default)]
 pub(crate) struct ModuleLog {
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    lease_timeline: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
 }
 
 impl ModuleLog {
+    /// Persist only lease diagnostics, not enrollment credentials, in the Worker bundle.
+    pub(crate) fn keep_lease_timeline(&self, file: std::fs::File) {
+        *self.lease_timeline.lock().unwrap() = Some(file);
+    }
+
     pub(crate) fn lines(&self) -> Vec<String> {
         self.lines
             .lock()
@@ -180,10 +186,17 @@ impl ModuleLog {
     fn follow(&self, stderr: tokio::process::ChildStderr) {
         use tokio::io::AsyncBufReadExt;
         let lines = std::sync::Arc::clone(&self.lines);
+        let lease_timeline = std::sync::Arc::clone(&self.lease_timeline);
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 eprintln!("{line}");
+                if line.starts_with("session lease ") {
+                    use std::io::Write;
+                    if let Some(file) = lease_timeline.lock().unwrap().as_mut() {
+                        writeln!(file, "{line}").expect("write session lease timeline");
+                    }
+                }
                 lines
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())

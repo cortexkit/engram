@@ -5059,7 +5059,8 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (a, _a_module, mut a_stream, a_route) = open_engram_route_with_storage().await;
+        let (a, _a_module, mut a_stream, a_route, a_log) = open_engram_route_with_storage_logged().await;
+        a_log.keep_lease_timeline(worker.diagnostic_log("module-a-lease.log").unwrap());
         let (code, a_keys) = enroll_and_publish_for_recovery(&mut a_stream, a_route, &a.temp_dir, &url, &jwt).await;
         let config_dir = a.temp_dir.join("config/cortexkit");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -5158,6 +5159,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let handed = rpc(&mut a_stream, a_route, 402, "session.handoff", params.clone()).await;
         assert_eq!(handed["result"]["leaseState"], "inactive", "{handed}");
         let (b, _b_module, mut b_stream, b_route, b_log) = open_engram_route_with_storage_logged().await;
+        b_log.keep_lease_timeline(worker.diagnostic_log("module-b-lease.log").unwrap());
         recover_on_fresh_machine(&mut b_stream, b_route, &url, &jwt, account, &code).await;
         let b_keys: Value = serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
         assert_ne!(bytes::<16>(&a_keys, "device_pseudonym"), bytes::<16>(&b_keys, "device_pseudonym"));

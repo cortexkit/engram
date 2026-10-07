@@ -134,6 +134,21 @@ impl EngramSessionDo {
         };
         let now = Date::now().as_millis();
         let backend = Arc::new(CountingSql::new(self.backend(), counters));
+        let lease_mutation = matches!(
+            &request,
+            SessionRequest::LeaseAcquire { .. }
+                | SessionRequest::LeaseRenew { .. }
+                | SessionRequest::LeaseRelease { .. }
+        );
+        if lease_mutation {
+            console_log!(
+                "session lease request path={} now={} request={:?} row={:?}",
+                req.path(),
+                now,
+                request,
+                SqlSessionRows::new(Arc::clone(&backend)).and_then(|rows| rows.lease())
+            );
+        }
         let result = self
             .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
             .await;
@@ -145,14 +160,27 @@ impl EngramSessionDo {
                 if outbox_written {
                     self.arm_delivery().await?;
                 }
-                SqlSessionRows::new(backend)
+                SqlSessionRows::new(Arc::clone(&backend))
                     .and_then(|rows| lease_status(&rows, now, roots_device, include_pending_outbox))
             }
             Err(error) => Err(error),
         };
         match result {
-            Ok(status) => Response::from_json(&status),
+            Ok(status) => {
+                if lease_mutation {
+                    console_log!("session lease reply path={} now={} reply_at={} term={} acquire_id={} expiry={} unexpired={}", req.path(), now, Date::now().as_millis(), status["term"], status["currentAcquireId"], status["expiryDoMs"], status["unexpired"]);
+                }
+                Response::from_json(&status)
+            }
             Err(SessionRowsError::Conflict(code)) => {
+                console_log!(
+                    "session lease refusal path={} now={} reply_at={} code={} row={:?}",
+                    req.path(),
+                    now,
+                    Date::now().as_millis(),
+                    code,
+                    SqlSessionRows::new(Arc::clone(&backend)).and_then(|rows| rows.lease())
+                );
                 Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(409))
             }
             Err(error) => Response::error(error.to_string(), 409),

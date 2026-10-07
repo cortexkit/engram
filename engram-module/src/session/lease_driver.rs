@@ -426,7 +426,9 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         // Signed readback is the authority: an advanced expiry restores Active,
         // an unchanged expiry permits one retry, and a foreign holder or term
         // proves this writer lost the lease.
-        match self.transport.signed_read(self.session_ref) {
+        let readback = self.transport.signed_read(self.session_ref);
+        eprintln!("session lease renewal readback session={} at={} term={} deadline={} send_error={send_error:?} result={readback:?}", crate::hex16(&self.session_ref), wall_now_ms(), term, deadline);
+        match readback {
             Ok(read) => match classify_renewal_readback(read, holder, term, deadline) {
                 RenewalReadback::Landed => self.complete_renewal(RenewReply {
                     term: read.term,
