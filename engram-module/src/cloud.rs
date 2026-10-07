@@ -3966,7 +3966,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut attempts = 0;
             for reply in replies {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_test_connection(&listener);
                 attempts += 1;
                 read_http_request(&mut stream);
                 match reply {
@@ -4013,7 +4013,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let body = body.as_bytes().to_vec();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_test_connection(&listener);
             // The request is read only to drain it; the double answers the same
             // body whatever was asked. A short read is fine here, an empty one
             // means the client never sent anything and the fixture is broken.
@@ -4036,7 +4036,7 @@ mod tests {
             .get(format!("http://{address}"))
             .send()
             .unwrap();
-        server.join().unwrap();
+        engram_worker_harness::join_test_thread(server).unwrap();
         response
     }
 
@@ -4069,7 +4069,7 @@ mod tests {
                 ),
                 ("GET", "claim/abcd", None, "200 OK", r#"{"epoch":0}"#),
             ] {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_test_connection(&listener);
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -4145,7 +4145,7 @@ mod tests {
                 .unwrap()["epoch"],
             0
         );
-        server.join().unwrap();
+        engram_worker_harness::join_test_thread(server).unwrap();
     }
 
     #[test]
@@ -4158,7 +4158,7 @@ mod tests {
                 r#"{"rows":[],"next":"page cursor/+ ="}"#,
                 r#"{"rows":[],"next":null}"#,
             ] {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_test_connection(&listener);
                 let mut request = [0u8; 8_192];
                 let received = stream.read(&mut request).unwrap();
                 assert!(received > 0, "the fixture client must send a request");
@@ -4200,7 +4200,7 @@ mod tests {
         });
 
         assert!(target.get_generations(&[0xAB; 16]).unwrap().is_empty());
-        let targets = server.join().unwrap();
+        let targets = engram_worker_harness::join_test_thread(server).unwrap();
         assert_eq!(targets[0], format!("/a/{}/generations", hex(&[0xAB; 16])));
         let second = reqwest::Url::parse(&format!("http://localhost{}", targets[1])).unwrap();
         let query: Vec<_> = second.query_pairs().into_owned().collect();
@@ -4255,7 +4255,7 @@ mod tests {
         ]);
 
         assert_eq!(put_test_object(&target).unwrap(), 1);
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 2);
     }
 
     #[test]
@@ -4295,7 +4295,7 @@ mod tests {
         ]);
 
         assert_eq!(put_test_object(&target).unwrap(), 1);
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 2);
     }
 
     #[test]
@@ -4313,7 +4313,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
     }
 
     #[test]
@@ -4337,7 +4337,10 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(server.join().unwrap(), EXPECTED_ATTEMPTS as usize);
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server).unwrap(),
+            EXPECTED_ATTEMPTS as usize
+        );
     }
 
     #[test]
@@ -5749,7 +5752,7 @@ mod tests {
         assert_eq!(target.bearer(), FAR_FUTURE_WORKER_TOKEN);
         assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
-            server.join().unwrap(),
+            engram_worker_harness::join_test_thread(server).unwrap(),
             2,
             "the refused mint, then the synced one"
         );
@@ -5782,7 +5785,7 @@ mod tests {
         );
         assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
-            server.join().unwrap(),
+            engram_worker_harness::join_test_thread(server).unwrap(),
             2,
             "the outer mint and the nested one"
         );
@@ -6037,7 +6040,7 @@ mod tests {
                 matches!(error, CloudError::Rejected(actual, ref body) if actual == status && body.contains(code)),
                 "{error:?}"
             );
-            let seen = server.join().unwrap();
+            let seen = engram_worker_harness::join_test_thread(server).unwrap();
             assert_eq!(
                 seen.len(),
                 1,
@@ -6055,7 +6058,7 @@ mod tests {
         with_cached_worker_token(&target);
 
         assert_eq!(target.current_generation(&[0xAB; 16]).unwrap(), 3);
-        let seen = server.join().unwrap();
+        let seen = engram_worker_harness::join_test_thread(server).unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
         for (method, path, _) in &seen {
             assert_eq!(method, "GET");
@@ -6080,7 +6083,12 @@ mod tests {
             target.get_object(&[0x0B; 16]).unwrap().as_deref(),
             Some(&b"object wire"[..])
         );
-        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -6094,7 +6102,7 @@ mod tests {
         target
             .restore_pin_set([0xAB; 16], [0x01; 16], [0x02; 16], 7, u64::MAX / 2)
             .unwrap();
-        let seen = server.join().unwrap();
+        let seen = engram_worker_harness::join_test_thread(server).unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(seen[0], seen[1], "the resend must be the identical request");
         assert!(seen[0].1.ends_with("/restore"), "{seen:?}");
@@ -6117,7 +6125,12 @@ mod tests {
             matches!(&error, CloudError::Rejected(409, body) if body.contains("pin_bound_differently")),
             "{error:?}"
         );
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -6133,7 +6146,12 @@ mod tests {
         target
             .restore_pin_renew([0xAB; 16], [0x01; 16], u64::MAX / 2)
             .unwrap();
-        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            2
+        );
 
         // The same refusal on a FIRST attempt is a real refusal: nothing was
         // lost, so nothing proves an earlier renewal.
@@ -6146,7 +6164,12 @@ mod tests {
             target.restore_pin_renew([0xAB; 16], [0x01; 16], u64::MAX / 2),
             Err(CloudError::Rejected(409, _))
         ));
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// A signed control record at `seq`, as the chain returns it.
@@ -6182,7 +6205,7 @@ mod tests {
 
         let reply = target.recovery_reset_append(&[0xAB; 16], &record).unwrap();
         assert_eq!(reply, serde_json::json!({ "applied": true }));
-        let seen = server.join().unwrap();
+        let seen = engram_worker_harness::join_test_thread(server).unwrap();
         let requests: Vec<_> = seen
             .iter()
             .map(|(method, path, _)| format!("{method} {path}"))
@@ -6207,7 +6230,7 @@ mod tests {
         ]);
 
         target.recovery_reset_append(&[0xAB; 16], &record).unwrap();
-        let seen = server.join().unwrap();
+        let seen = engram_worker_harness::join_test_thread(server).unwrap();
         let methods: Vec<_> = seen.iter().map(|(method, ..)| method.as_str()).collect();
         assert_eq!(methods, ["POST", "GET", "POST"]);
         assert_eq!(seen[0], seen[2], "the resend must be the identical append");
@@ -6230,7 +6253,12 @@ mod tests {
             .recovery_reset_append(&[0xAB; 16], &record)
             .unwrap_err();
         assert!(matches!(error, CloudError::Http(_)), "{error:?}");
-        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            engram_worker_harness::join_test_thread(server)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     fn request_names(seen: &[(String, Vec<u8>)]) -> Vec<&str> {
@@ -6375,6 +6403,33 @@ mod strict_hex_tests {
 }
 
 #[cfg(test)]
+fn accept_test_connection(listener: &std::net::TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "fixture never received its expected HTTP request"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => panic!("fixture accept: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod paging_and_pin_tests {
     use super::*;
     use std::io::{Read, Write};
@@ -6384,7 +6439,7 @@ mod paging_and_pin_tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             for (index, cursor) in ["A&x=1", "B", "A&x=1"].iter().enumerate() {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_test_connection(&listener);
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -6403,7 +6458,7 @@ mod paging_and_pin_tests {
             matches!(error, CloudError::Http(ref message) if message.contains("cycle")),
             "{error:?}"
         );
-        server.join().unwrap();
+        engram_worker_harness::join_test_thread(server).unwrap();
     }
 
     #[tokio::test]
@@ -6412,6 +6467,7 @@ mod paging_and_pin_tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let (sent, received) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut requests = 0;
@@ -6424,7 +6480,12 @@ mod paging_and_pin_tests {
                         let mut request = [0; 4096];
                         let _ = stream.read(&mut request).unwrap();
                         requests += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        release_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("test must release the response after drop returns");
+                        stream
+                            .set_write_timeout(Some(std::time::Duration::from_secs(3)))
+                            .unwrap();
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                         sent.send(requests).unwrap();
                     }
@@ -6470,9 +6531,19 @@ mod paging_and_pin_tests {
         let clone = pin.clone();
         drop(clone);
         assert!(received.try_recv().is_err());
-        let start = std::time::Instant::now();
-        drop(pin);
-        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(pin);
+            dropped_tx.send(()).unwrap();
+        });
+        let dropped = tokio::task::spawn_blocking(move || {
+            dropped_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        let _ = release_tx.send(());
+        dropped.expect("final pin drop must return before the release HTTP response");
+        engram_worker_harness::join_test_thread(dropper).unwrap();
         let count = tokio::task::spawn_blocking(move || {
             received
                 .recv_timeout(std::time::Duration::from_secs(5))
@@ -6481,7 +6552,7 @@ mod paging_and_pin_tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
     }
 }
 
@@ -6673,7 +6744,7 @@ pub(crate) mod fold_test_server {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect(self.address);
-            self.thread.take().unwrap().join().unwrap();
+            engram_worker_harness::join_test_thread(self.thread.take().unwrap()).unwrap();
         }
     }
 

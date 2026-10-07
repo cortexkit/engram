@@ -168,7 +168,7 @@ impl Drop for RecordingProxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = crate::join_test_thread(thread);
         }
     }
 }
@@ -426,7 +426,7 @@ mod tests {
             .bytes()
             .unwrap();
         assert_eq!(received.as_ref(), response.as_slice());
-        worker.join().unwrap();
+        crate::join_test_thread(worker).unwrap();
         let records = proxy.take_requests();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].request_body_bytes, 5);
@@ -447,7 +447,7 @@ mod tests {
             .bytes()
             .unwrap()
             .is_empty());
-        worker.join().unwrap();
+        crate::join_test_thread(worker).unwrap();
         let records = proxy.take_requests();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].request_body_bytes, 0);
@@ -504,7 +504,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            worker.join().unwrap();
+            crate::join_test_thread(worker).unwrap();
             let records = proxy.take_requests();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].request_body_bytes, 3);

@@ -79,6 +79,17 @@ pub enum RuntimeAccess {
     Exclusive,
 }
 
+/// Join a fixture thread without allowing teardown to hang the entire suite.
+/// The deadline is a hang stop, never an assertion about execution speed.
+pub fn join_test_thread<T>(thread: JoinHandle<T>) -> std::thread::Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !thread.is_finished() {
+        assert!(Instant::now() < deadline, "fixture thread never completed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    thread.join()
+}
+
 /// Keeps a scenario's requests on one live runtime while allowing readers to overlap.
 #[derive(Default)]
 pub struct RuntimeGate {
@@ -2264,6 +2275,8 @@ impl LocalJwks {
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         let mut request = [0u8; 2048];
                         let _ = stream.read(&mut request);
                         let response = format!(
@@ -2296,7 +2309,7 @@ impl Drop for LocalJwks {
     fn drop(&mut self) {
         let _ = self.stop.send(());
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = join_test_thread(thread);
         }
     }
 }
@@ -4414,7 +4427,7 @@ mod cascade_tests {
         assert!(!process_alive(workerd), "workerd survived SIGSEGV");
         thread::sleep(Duration::from_millis(500));
         stop.store(true, Ordering::Relaxed);
-        let in_flight = requests.join().unwrap();
+        let in_flight = join_test_thread(requests).unwrap();
 
         let report = harness.failure_report("deliberate workerd kill");
         let kept = harness.kept_failure_dir().expect("failure evidence kept");
@@ -4566,12 +4579,17 @@ mod runtime_gate_tests {
         ] {
             let (held_tx, held_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let holder_released = Arc::clone(&released);
+            let (done_tx, done_rx) = mpsc::channel();
             let holder_gate = Arc::clone(&gate);
             let holding = thread::spawn(move || {
                 holder_gate.run(holder, || {
                     held_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    holder_released.store(true, std::sync::atomic::Ordering::Release);
                 });
+                done_tx.send(()).unwrap();
             });
             held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             if holder == RuntimeAccess::Shared {
@@ -4582,17 +4600,27 @@ mod runtime_gate_tests {
             let waiter_gate = Arc::clone(&gate);
             let waiting = thread::spawn(move || {
                 attempt_tx.send(()).unwrap();
-                waiter_gate.run(waiter, || entered_tx.send(()).unwrap());
+                waiter_gate.run(waiter, || {
+                    assert!(
+                        released.load(std::sync::atomic::Ordering::Acquire),
+                        "waiter entered before holder released"
+                    );
+                    entered_tx.send(()).unwrap();
+                });
             });
             attempt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(matches!(
-                entered_rx.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
+            // Inspect the held lock, not how long the waiter takes to run.
+            // Then assert the waiter observes the holder's release inside its
+            // critical section; the receive deadlines only prevent hangs.
+            assert!(gate.lock.try_write().is_err());
+            if holder == RuntimeAccess::Exclusive {
+                assert!(gate.lock.try_read().is_err());
+            }
             release_tx.send(()).unwrap();
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            holding.join().unwrap();
-            waiting.join().unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            join_test_thread(holding).unwrap();
+            join_test_thread(waiting).unwrap();
         }
     }
 }

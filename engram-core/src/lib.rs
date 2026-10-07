@@ -56,6 +56,20 @@ pub mod wire_hex;
 pub mod worker_token;
 pub mod wrapper;
 
+/// Test teardown must not turn a capture deadlock into an unbounded suite hang.
+#[cfg(test)]
+pub(crate) fn join_test_thread<T>(thread: std::thread::JoinHandle<T>) -> std::thread::Result<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !thread.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture thread never completed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    thread.join()
+}
+
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.
 ///
 /// A change to any value here is a format break and requires fmt = 2

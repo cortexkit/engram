@@ -237,9 +237,13 @@ pub(crate) async fn wait_for_registration(registry: &Registry, module_id: &str, 
 pub(crate) async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     let conn = connection_file::read(connection_file_path).unwrap();
     let endpoint = conn.endpoints.first().unwrap();
-    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .unwrap();
+    let mut stream = timeout(
+        READ_TIMEOUT,
+        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+    )
+    .await
+    .expect("consumer connection must not hang")
+    .unwrap();
     authenticate_client(&mut stream, &conn, Duration::from_secs(2))
         .await
         .unwrap();
@@ -278,16 +282,20 @@ pub(crate) async fn control_rpc(
         serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
-    write_frame(stream, &frame).await.unwrap();
-    loop {
-        let frame = read_frame_timeout(stream).await;
-        if frame.header.channel == 0
-            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-            && frame.header.corr == corr
-        {
-            return frame;
+    timeout(READ_TIMEOUT, async {
+        write_frame(stream, &frame).await.unwrap();
+        loop {
+            let frame = read_frame_timeout(stream).await;
+            if frame.header.channel == 0
+                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+                && frame.header.corr == corr
+            {
+                return frame;
+            }
         }
-    }
+    })
+    .await
+    .expect("control RPC never received its correlated reply")
 }
 
 async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
@@ -355,20 +363,25 @@ pub(crate) async fn route_request_with(
         serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
-    write_frame(stream, &frame).await.unwrap();
-    loop {
-        let frame = read_frame_timeout_with(stream, wait).await;
-        if frame.header.corr == corr
-            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-        {
-            engram_worker_harness::record_rpc_reply(
-                body["method"].as_str().unwrap_or("<unknown>"),
-                &frame.body,
-                frame.header.ty == FrameType::Error,
-            );
-            return frame;
+    // A stream of unrelated frames must not reset the request's hang deadline.
+    timeout(wait, async {
+        write_frame(stream, &frame).await.unwrap();
+        loop {
+            let frame = read_frame_timeout_with(stream, wait).await;
+            if frame.header.corr == corr
+                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            {
+                engram_worker_harness::record_rpc_reply(
+                    body["method"].as_str().unwrap_or("<unknown>"),
+                    &frame.body,
+                    frame.header.ty == FrameType::Error,
+                );
+                return frame;
+            }
         }
-    }
+    })
+    .await
+    .expect("route RPC never received its correlated reply")
 }
 
 pub(crate) async fn open_engram_route() -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {

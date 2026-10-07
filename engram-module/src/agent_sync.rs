@@ -1118,6 +1118,43 @@ mod tests {
         ));
         assert!(admit(Some(&direct), true, "claim.read", None));
     }
+    #[tokio::test]
+    async fn direct_caller_cannot_append_or_move() {
+        let state = std::sync::Arc::new(crate::EngramState::default());
+        state.agent_routes.lock().unwrap().insert(
+            9,
+            Binding {
+                epoch: 1,
+                principal: Some(serde_json::from_value(json!({"kind":"direct"})).unwrap()),
+                scoped: false,
+            },
+        );
+        for method in ["identity_log.append", "claim.move"] {
+            let frame = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+                9,
+                1,
+                42,
+                serde_json::to_vec(&json!({"method":method,"params":{"subject":"agent:test"}}))
+                    .unwrap(),
+            )
+            .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            serve(frame, &tx, &state).await.unwrap();
+            let reply = rx.try_recv().expect("direct caller receives a refusal");
+            assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+            let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(
+                error.code, "caller_forbidden",
+                "direct {method} must stop at caller authorization"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "refusal cannot also produce a result"
+            );
+        }
+    }
     #[test]
     fn decoded_caps_before_network_io() {
         let f = Fixture::new();
@@ -1524,9 +1561,13 @@ mod daemon_tests {
     async fn connect(path: &Path) -> TcpStream {
         let conn = connection_file::read(path).unwrap();
         let endpoint = &conn.endpoints[0];
-        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-            .await
-            .unwrap();
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(30),
+            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+        )
+        .await
+        .expect("agent client connection must not hang")
+        .unwrap();
         authenticate_client(&mut stream, &conn, Duration::from_secs(5))
             .await
             .unwrap();
@@ -1546,28 +1587,32 @@ mod daemon_tests {
         corr: u64,
         body: Value,
     ) -> Frame {
-        write_frame(
-            stream,
-            &Frame::build(
-                FrameType::Request,
-                Flags::new(false, Priority::Interactive, false),
-                channel,
-                epoch,
-                corr,
-                serde_json::to_vec(&body).unwrap(),
+        tokio::time::timeout(Duration::from_secs(30), async {
+            write_frame(
+                stream,
+                &Frame::build(
+                    FrameType::Request,
+                    Flags::new(false, Priority::Interactive, false),
+                    channel,
+                    epoch,
+                    corr,
+                    serde_json::to_vec(&body).unwrap(),
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        loop {
-            let frame = receive(stream).await;
-            if frame.header.corr == corr
-                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-            {
-                return frame;
+            .await
+            .unwrap();
+            loop {
+                let frame = receive(stream).await;
+                if frame.header.corr == corr
+                    && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+                {
+                    return frame;
+                }
             }
-        }
+        })
+        .await
+        .expect("agent RPC never received its correlated reply")
     }
     async fn open(stream: &mut TcpStream, path: &Path, consumer: Option<Value>) -> (u16, u32) {
         let mut body = json!({"op":"route.open","target":{"kind":"internal_service","module_id":"engram","service_id":SERVICE_ID},"identity":BindIdentity::new(path,"agent-sync-test","direct")});
