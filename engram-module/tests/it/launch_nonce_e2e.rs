@@ -50,13 +50,15 @@ use support::*;
 
 const REGISTRATION_WAIT: Duration = Duration::from_secs(20);
 
-const ENGRAM: &str = env!("CARGO_BIN_EXE_ck-engram");
+fn engram() -> String {
+    ckdev_engram().display().to_string()
+}
 
 /// Run the binary once before anything is timed. On macOS the first run of a
 /// freshly built binary can take seconds, which would otherwise be charged to
 /// the registration deadline (see tests/README.md).
 async fn warm_the_binary() {
-    let status = Command::new(ENGRAM)
+    let status = Command::new(engram())
         .arg("--version")
         .stdout(Stdio::null())
         .status()
@@ -79,7 +81,7 @@ fn spawn_supervised(
         args.push("-u".to_string());
         args.push((*name).to_string());
     }
-    args.push(ENGRAM.to_string());
+    args.push(engram());
     spawn_supervised_program(daemon, handle, "/usr/bin/env", args)
 }
 
@@ -101,7 +103,7 @@ fn spawn_supervised_with_only_the_env_copy(
         daemon,
         handle,
         "/bin/sh",
-        vec!["-c".to_string(), script, ENGRAM.to_string()],
+        vec!["-c".to_string(), script, engram()],
     )
 }
 
@@ -232,7 +234,7 @@ async fn a_descriptor_naming_the_wrong_pipe_is_a_startup_error() {
         .unwrap();
     let wrong = format!("{fd}:{}", inode.wrapping_add(1));
 
-    let mut command = Command::new(ENGRAM);
+    let mut command = Command::new(engram());
     command
         .arg("--subc")
         .arg(&daemon.connection_file_path)
