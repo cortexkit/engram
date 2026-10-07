@@ -4,15 +4,19 @@ use serde::Deserialize;
 use worker::{Method, Request, RequestInit, Response, Result};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionClaimBatchRequest {
+    claims: Vec<engram_core::cloud::rows::SessionClaimWire>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum SessionRouteRequest {
-    SessionClaimBatch {
-        // Remove `claim` when session writers switch to sending batches through `claims`.
-        #[serde(default)]
-        claim: Option<engram_core::cloud::rows::SessionClaimWire>,
-        #[serde(default)]
-        claims: Vec<engram_core::cloud::rows::SessionClaimWire>,
+    SessionClaimWatermark {
+        session_ref: [u8; 16],
+        account_generation: u64,
     },
+    SessionClaimBatch(SessionClaimBatchRequest),
     LeaseAcquire {
         session_ref: [u8; 16],
         acquire_id: [u8; 16],
@@ -63,7 +67,7 @@ impl SessionRouteRequest {
     fn session_request(self) -> Option<([u8; 16], crate::session_sql_state::SessionRequest)> {
         use crate::session_sql_state::SessionRequest;
         match self {
-            Self::SessionClaimBatch { .. } => None,
+            Self::SessionClaimBatch(_) | Self::SessionClaimWatermark { .. } => None,
             Self::LeaseAcquire {
                 session_ref,
                 acquire_id,
@@ -187,14 +191,33 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
     }
     let request = match request {
-        SessionRouteRequest::SessionClaimBatch { claim, mut claims } => {
-            if let Some(claim) = claim {
-                if !claims.is_empty() {
-                    return Some(typed_error(400, "session_claim_binding_invalid"));
-                }
-                claims.push(claim);
+        SessionRouteRequest::SessionClaimWatermark {
+            session_ref,
+            account_generation,
+        } => {
+            // The account row is authoritative even if a holder dies before
+            // notifying the session object about its last accepted claim.
+            let generation = match rows.registers() {
+                Ok(registers) => registers.account_generation,
+                Err(error) => return Some(crate::internal_error("session", &error)),
+            };
+            if generation != account_generation {
+                return Some(typed_error(409, "account_generation_mismatch"));
             }
-            if claims.is_empty() || claims.len() > 512 {
+            return Some(match rows.session_watermark(&session_ref) {
+                Ok(row) => Response::from_json(
+                    &serde_json::json!({"claim_seq": row.map_or(0, |row| row.watermark)}),
+                ),
+                Err(error) => crate::internal_error("session", &error),
+            });
+        }
+        SessionRouteRequest::SessionClaimBatch(SessionClaimBatchRequest { claims }) => {
+            // At the entry encoding bound this is 520 * 512 + 64 =
+            // 266,304 bytes including the JSON envelope. It fits the edge's
+            // existing 16 MiB + 64 session-route declared-length limit.
+            if claims.is_empty()
+                || claims.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
+            {
                 return Some(typed_error(400, "session_claim_batch_size_invalid"));
             }
             let claims: Vec<ObjectRow> = claims.into_iter().map(ObjectRow::from).collect();
@@ -1127,6 +1150,26 @@ mod tests {
             }),
             claim_expiry: Some(expiry),
         }
+    }
+
+    #[test]
+    fn session_claim_batch_requires_an_array_and_refuses_the_singular_field() {
+        let binding =
+            engram_core::cloud::rows::SessionClaimWire::try_from(claim(9, 1, 1000)).unwrap();
+        for body in [
+            serde_json::json!({"operation":"session_claim_batch", "claim": &binding}),
+            serde_json::json!({"operation":"session_claim_batch", "claim": &binding, "claims": [&binding]}),
+        ] {
+            assert!(serde_json::from_value::<SessionRouteRequest>(body).is_err());
+        }
+        let request = serde_json::from_value::<SessionRouteRequest>(
+            serde_json::json!({"operation":"session_claim_batch", "claims": [&binding]}),
+        )
+        .unwrap();
+        let SessionRouteRequest::SessionClaimBatch(batch) = request else {
+            panic!("wrong claim request variant");
+        };
+        assert_eq!(batch.claims, vec![binding]);
     }
 
     #[test]

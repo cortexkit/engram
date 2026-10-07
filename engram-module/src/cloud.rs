@@ -3011,7 +3011,8 @@ impl CloudTarget {
         account_generation: u32,
         uploads: &[crate::session::writer::TailUpload],
     ) -> Result<(String, String), CloudError> {
-        if uploads.is_empty() || uploads.len() > 512 {
+        if uploads.is_empty() || uploads.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
+        {
             return Err(CloudError::Http("session_claim_batch_size_invalid".into()));
         }
         let expires_at = now_ms().saturating_add(10 * 60 * 1000);
@@ -6776,6 +6777,12 @@ pub(crate) mod fold_test_server {
             .iter()
             .find(|(_, path, _)| path.ends_with("/session"))
             .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&claim.2).unwrap();
+        assert!(
+            body.get("claim").is_none(),
+            "all session uploads use the batch wire"
+        );
+        assert_eq!(body["claims"].as_array().unwrap().len(), uploads.len());
         assert!(claim.2.len() <= 65_536 + 257 * 512);
         assert_eq!(
             requests

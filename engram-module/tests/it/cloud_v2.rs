@@ -5138,10 +5138,19 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let error = rpc_error(&mut a_stream, a_route, 401, "session.admit", mismatch).await;
         assert_eq!(error["code"], "offset_mismatch", "{error}");
         assert_eq!(error["expectedOffset"], offsets["mc"], "{error}");
+        let mut archive_params = params.clone(); archive_params["includeCloudArchives"] = true.into();
+        let archive_status = rpc(&mut a_stream, a_route, 600, "session.status", archive_params).await;
+        let archives = &archive_status["result"]["sessions"][0]["cloudArchives"];
+        let direct = archives["direct"].as_array().expect("production archive inspection supplies direct ids");
+        let indexed = archives["indexed"].as_array().expect("production indexed reader supplies archive ids");
+        assert_eq!(direct.len(), 1, "only the newest archive is direct: {archive_status}");
+        let all: BTreeSet<_> = direct.iter().chain(indexed).map(|id| id.as_str().unwrap()).collect();
+        assert!(all.len() >= 4, "folds must land before takeover: {archive_status}");
+        assert!(indexed.iter().any(|id| !direct.contains(id)), "older archives must be leaf children: {archive_status}");
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&a_keys, "device_seed")), bytes::<32>(&a_keys, "control_head"), a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
             let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&a_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap().json().unwrap();
-            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() >= 4, "folds must land before takeover: {status}");
+            assert_eq!(status["cumulativeArchiveIndex"].as_array().unwrap().len(), 1, "only newest archive stays direct: {status}");
             let roots = status["attestedRoots"].as_array().expect("each CAS must attest the current holder's roots");
             assert!(!roots.is_empty() && roots.len() < 64, "obsolete roots must not accumulate during the original writer's life: {status}");
             assert_eq!(status["outboxRefused"], json!([]), "{status}");
@@ -5164,16 +5173,24 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let continued = rpc(&mut b_stream, b_route, 407, "session.admit", next).await;
         assert!(continued["result"]["writerUpload"]["error"].is_null(), "{continued}");
         assert_eq!(continued["result"]["durableOffset"], offsets["mc"] + 3, "takeover must import stream cursors: {continued}");
-        assert_eq!(b_log.lines().iter().filter(|line| line.contains("session claim cursor advanced to")).count(), 1, "the fresh device must learn the account watermark from exactly one refusal");
+        assert_eq!(b_log.lines().iter().filter(|line| line.contains("session claim cursor advanced to")).count(), 0, "the fresh device reads the authoritative account cursor before allocating claims, without a refusal");
         let read = rpc(&mut b_stream, b_route, 408, "session.read", params.clone()).await;
         expected.push(json!({"stream": "mc", "offset": offsets["mc"], "walBytes": "aa00ff"}));
         assert_eq!(read["result"]["records"], json!(expected));
+        let mut archive_params = params.clone(); archive_params["includeCloudArchives"] = true.into();
+        let archive_status = rpc(&mut b_stream, b_route, 601, "session.status", archive_params).await;
+        let archives = &archive_status["result"]["sessions"][0]["cloudArchives"];
+        let direct = archives["direct"].as_array().unwrap();
+        let indexed = archives["indexed"].as_array().unwrap();
+        assert_eq!(direct.len(), 1, "only newest archive stays direct after takeover: {archive_status}");
+        assert!(direct.iter().chain(indexed).map(|id| id.as_str().unwrap()).collect::<BTreeSet<_>>().len() >= 4, "folds must land after takeover: {archive_status}");
+        assert!(indexed.iter().any(|id| !direct.contains(id)), "older archives stay indexed after takeover: {archive_status}");
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&b_keys, "device_seed")), bytes::<32>(&b_keys, "control_head"), b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
             let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&b_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap();
             assert_eq!(status.status, 200, "{}", status.text());
             let status = status.json().unwrap();
-            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() >= 4, "folds must land: {status}");
+            assert_eq!(status["cumulativeArchiveIndex"].as_array().unwrap().len(), 1, "only newest archive stays direct: {status}");
             assert_eq!(status["outboxRefused"], json!([]), "settlement must not hit the root bound: {status}");
             assert!(status["attestedRoots"].as_array().unwrap().len() < 64, "folds must compact the protected closure: {status}");
         });

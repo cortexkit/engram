@@ -13,6 +13,22 @@ pub const CTX_TOKEN: &[u8] = b"engram/v1/token";
 pub const CTX_TOKEN_HEADER: &[u8] = b"engram/v1/token-header";
 pub const MAX_TOKEN_BLOB_BYTES: usize = 64 * 1024;
 pub const MAX_TOKEN_TAILS: usize = 256;
+pub const MAX_FOLD_RECORD_OBJECTS: usize = MAX_TOKEN_TAILS + 1;
+pub const MAX_FOLD_INDEX_OBJECTS: usize = 2;
+pub const MAX_FOLD_ARCHIVE_OBJECTS: usize = 1;
+pub const MAX_FOLD_COMMIT_OBJECTS: usize = 1;
+pub const MAX_FOLD_TOKEN_OBJECTS: usize = 1;
+pub const MAX_FOLD_PLAN_OBJECTS: usize = MAX_FOLD_RECORD_OBJECTS
+    + MAX_FOLD_INDEX_OBJECTS
+    + MAX_FOLD_ARCHIVE_OBJECTS
+    + MAX_FOLD_COMMIT_OBJECTS
+    + MAX_FOLD_TOKEN_OBJECTS;
+/// Refresh a maximum fold and all its unpublished input tails in one body:
+/// 257 slabs + 2 indexes + archive + commit + token + 256 tails = 518.
+/// Round upward to ten entries while keeping the derivation tied to the caps.
+pub const MAX_SESSION_CLAIM_BATCH: usize =
+    (MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS).div_ceil(10) * 10;
+const _: () = assert!(MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS <= MAX_SESSION_CLAIM_BATCH);
 /// Archives named directly by the fold marker, excluding archives protected
 /// through leaf-index membership.
 pub const MAX_CUMULATIVE_ARCHIVES: usize = 62;

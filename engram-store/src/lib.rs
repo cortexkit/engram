@@ -53,26 +53,6 @@ fn fixed_bytes<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], r
     })
 }
 
-mod archive_index_hex {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        let text: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
-        serializer.serialize_str(&text)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        if text.len() % 2 != 0 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(serde::de::Error::custom("invalid archive index hex"));
-        }
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(serde::de::Error::custom))
-            .collect()
-    }
-}
-
 fn invalid_fold_data(message: &str) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(message)))
 }
@@ -1022,42 +1002,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 46,
-        statements: r#"
-        -- Preserve pending archive markers for recovery by their existing
-        -- callers. They are tagged separately from complete retryable plans.
-        CREATE TABLE writer_fold_state_v46 (
-            session_ref BLOB PRIMARY KEY,
-            barrier_count INTEGER NOT NULL DEFAULT 0,
-            tail_bytes INTEGER NOT NULL DEFAULT 0,
-            last_fold_unix_ms INTEGER NOT NULL DEFAULT 0,
-            cumulative_archive_index BLOB NOT NULL DEFAULT X'',
-            pending_fold BLOB
-        ) STRICT;
-        INSERT INTO writer_fold_state_v46
-            (session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,pending_fold)
-            SELECT session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,
-                CASE WHEN pending_claim_seq IS NOT NULL THEN
-                    CAST(json_object('ArchiveOnly', json_object(
-                        'claim_seq', pending_claim_seq,
-                        'archive_index', hex(pending_archive_index))) AS BLOB)
-                END
-            FROM writer_fold_state;
-        DROP TABLE writer_fold_state;
-        ALTER TABLE writer_fold_state_v46 RENAME TO writer_fold_state;
-        CREATE TABLE writer_fold_watermarks (
-            session_ref BLOB PRIMARY KEY,
-            covered_through INTEGER NOT NULL CHECK(covered_through >= 0),
-            retention_floor INTEGER NOT NULL CHECK(retention_floor > 0),
-            completed_token_seq INTEGER NOT NULL CHECK(completed_token_seq >= 0),
-            completed_header_hash BLOB NOT NULL CHECK(length(completed_header_hash) = 32)
-        ) STRICT;
-        CREATE TABLE completed_tail_uploads (
-            session_ref BLOB NOT NULL,
-            object_id BLOB NOT NULL,
-            binding BLOB NOT NULL,
-            PRIMARY KEY(session_ref,object_id)
-        ) STRICT;
-        "#,
+        statements: include_str!("session_fold_plan_cutover.sql"),
     },
 ];
 
@@ -1836,13 +1781,6 @@ pub struct PendingTailClaimRow {
     pub key_epoch: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PendingWriterFold {
-    pub claim_seq: u64,
-    #[serde(with = "archive_index_hex")]
-    pub archive_index: Vec<u8>,
-}
-
 /// Immutable wire and plaintext identity of a completed tail. The recorded
 /// epoch is used on re-adoption, even if the current write epoch has changed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1909,11 +1847,9 @@ pub struct WriterFoldWatermarks {
     pub completed_header_hash: [u8; 32],
 }
 
-// Existing writers save only a claim sequence and archive index. The enum tag
-// distinguishes that limited intent from a full set of retryable object bindings.
+// Keep the persisted full-plan tag stable across process restarts.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum StoredWriterFold {
-    ArchiveOnly(PendingWriterFold),
     Plan(WriterFoldPlan),
 }
 
@@ -5103,66 +5039,6 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    // Kept only until the module's incremental fold engine replaces its callers; deleted with them.
-    pub fn put_pending_writer_fold(
-        &self,
-        session_ref: [u8; 16],
-        claim_seq: u64,
-        archive_index: &[u8],
-    ) -> Result<(), EngramStoreError> {
-        self.store_pending_fold(
-            session_ref,
-            &StoredWriterFold::ArchiveOnly(PendingWriterFold {
-                claim_seq,
-                archive_index: archive_index.to_vec(),
-            }),
-        )
-    }
-
-    // Kept only until the module's incremental fold engine replaces its callers; deleted with them.
-    pub fn pending_writer_fold(
-        &self,
-        session_ref: [u8; 16],
-    ) -> Result<Option<PendingWriterFold>, EngramStoreError> {
-        match self.load_pending_fold(session_ref)? {
-            Some(StoredWriterFold::ArchiveOnly(fold)) => Ok(Some(fold)),
-            None => Ok(None),
-            Some(StoredWriterFold::Plan(_)) => Err(EngramStoreError::InvalidData(
-                "reproducible fold requires plan recovery".into(),
-            )),
-        }
-    }
-
-    // Kept only until the module's incremental fold engine replaces its callers; deleted with them.
-    pub fn commit_pending_writer_fold(
-        &self,
-        session_ref: [u8; 16],
-    ) -> Result<(), EngramStoreError> {
-        let fold = self
-            .pending_writer_fold(session_ref)?
-            .ok_or_else(|| EngramStoreError::InvalidData("no pending archive fold".into()))?;
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "UPDATE writer_fold_state SET cumulative_archive_index=?2,pending_fold=NULL WHERE session_ref=?1",
-                params![session_ref, fold.archive_index],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    // Kept only until the module's incremental fold engine replaces its callers; deleted with them.
-    pub fn clear_pending_writer_fold(&self, session_ref: [u8; 16]) -> Result<(), EngramStoreError> {
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "UPDATE writer_fold_state SET pending_fold=NULL WHERE session_ref=?1",
-                params![session_ref],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     fn load_pending_fold(
         &self,
         session_ref: [u8; 16],
@@ -5182,18 +5058,6 @@ impl EngramStore {
                     .map_err(|e| EngramStoreError::InvalidData(e.to_string()))
             })
             .transpose()
-    }
-
-    fn store_pending_fold(
-        &self,
-        session_ref: [u8; 16],
-        fold: &StoredWriterFold,
-    ) -> Result<(), EngramStoreError> {
-        let bytes =
-            serde_json::to_vec(fold).map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
-        self.inner
-            .with_conn_fenced(|conn| put_fold_bytes(conn, session_ref, &bytes))?;
-        Ok(())
     }
 
     /// Persist the complete plan before network I/O. Downloaded records keep
@@ -5245,9 +5109,6 @@ impl EngramStore {
         match self.load_pending_fold(session_ref)? {
             Some(StoredWriterFold::Plan(plan)) => Ok(Some(plan)),
             None => Ok(None),
-            Some(StoredWriterFold::ArchiveOnly(_)) => Err(EngramStoreError::InvalidData(
-                "archive-only fold is not a reproducible plan".into(),
-            )),
         }
     }
 
@@ -5267,7 +5128,7 @@ impl EngramStore {
                 return if completed.as_deref() == Some(token_header_hash.as_slice()) { Ok(()) } else { Err(invalid_fold_data("no matching fold plan")) };
             };
             let stored: StoredWriterFold = serde_json::from_slice(&bytes).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))?;
-            let StoredWriterFold::Plan(plan) = stored else { return Err(invalid_fold_data("not a reproducible fold plan")); };
+            let StoredWriterFold::Plan(plan) = stored;
             if plan.token_header_hash != token_header_hash { return Err(invalid_fold_data("fold header hash mismatch")); }
             let changed = conn.execute(
                 "INSERT INTO writer_fold_watermarks(session_ref,covered_through,retention_floor,completed_token_seq,completed_header_hash) VALUES(?1,?2,?3,?4,?5)
@@ -5300,9 +5161,7 @@ impl EngramStore {
             let stored: StoredWriterFold = serde_json::from_slice(&bytes).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e))
             })?;
-            let StoredWriterFold::Plan(plan) = stored else {
-                return Err(invalid_fold_data("not a reproducible fold plan"));
-            };
+            let StoredWriterFold::Plan(plan) = stored;
             if plan.token_header_hash != token_header_hash {
                 return Err(invalid_fold_data("fold header hash mismatch"));
             }
@@ -7828,35 +7687,33 @@ mod tests {
             s.writer_cumulative_archive_index(session_ref).unwrap(),
             Some(vec![1, 2, 3])
         );
-
-        s.put_pending_writer_fold(session_ref, 9, &[4, 5, 6])
-            .unwrap();
-        assert_eq!(
-            s.pending_writer_fold(session_ref).unwrap(),
-            Some(PendingWriterFold {
-                claim_seq: 9,
-                archive_index: vec![4, 5, 6],
-            })
-        );
-        s.commit_pending_writer_fold(session_ref).unwrap();
-        assert!(s.pending_writer_fold(session_ref).unwrap().is_none());
-        assert_eq!(
-            s.writer_cumulative_archive_index(session_ref).unwrap(),
-            Some(vec![4, 5, 6])
-        );
     }
 
     #[test]
-    fn migration_46_replaces_pending_columns_and_preserves_fold_bookkeeping() {
-        let (_dir, s) = store();
-        s.inner.with_conn_fenced(|conn| {
-            conn.execute_batch("DROP TABLE writer_fold_state; DROP TABLE writer_fold_watermarks; DROP TABLE completed_tail_uploads;")?;
-            conn.execute_batch(MIGRATIONS.iter().find(|m| m.version == 13).unwrap().statements)?;
-            conn.execute("INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,pending_claim_seq,pending_archive_index) VALUES(?1,64,4096,1234,X'010203',9,X'04FF00800506')", params![[5u8; 16]])?;
-            conn.execute_batch(MIGRATIONS.iter().find(|m| m.version == 46).unwrap().statements)?;
-            assert!(conn.prepare("SELECT pending_claim_seq,pending_archive_index FROM writer_fold_state").is_err());
-            Ok(())
-        }).unwrap();
+    fn migration_46_drops_legacy_intent_and_cache_without_pruning_wal() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        {
+            let older = open_sqlite(&descriptor).unwrap();
+            older.migrate(NS, migrations_before(46)).unwrap();
+            older.with_conn_fenced(|conn| {
+                conn.execute("INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms,cumulative_archive_index,pending_claim_seq,pending_archive_index) VALUES(?1,64,4096,1234,X'010203',9,X'04FF00800506')", params![[5u8; 16]])?;
+                conn.execute("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,1,?2),(?1,2,?3)", params![[5u8; 16], b"one".as_slice(), b"two".as_slice()])?;
+                Ok(())
+            }).unwrap();
+        }
+        let s = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(s.schema_head().unwrap(), 46);
+        s.inner
+            .with_conn(|conn| {
+                assert!(conn
+                    .prepare(
+                        "SELECT pending_claim_seq,pending_archive_index FROM writer_fold_state"
+                    )
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(
             s.writer_fold_state([5; 16]).unwrap(),
             Some(WriterFoldState {
@@ -7868,25 +7725,32 @@ mod tests {
         );
         assert_eq!(
             s.writer_cumulative_archive_index([5; 16]).unwrap(),
-            Some(vec![1, 2, 3])
+            Some(Vec::new()),
+            "the old flat archive cache is not a publication journal"
         );
+        assert!(s.pending_writer_fold_plan([5; 16]).unwrap().is_none());
         assert_eq!(
-            s.pending_writer_fold([5; 16]).unwrap(),
-            Some(PendingWriterFold {
-                claim_seq: 9,
-                archive_index: vec![4, 255, 0, 128, 5, 6]
-            })
+            session_wal_rows(&s, [5; 16]),
+            vec![(1, b"one".to_vec()), (2, b"two".to_vec())]
         );
-        assert!(s.pending_writer_fold_plan([5; 16]).is_err());
-        assert!(s
-            .put_writer_fold_plan([5; 16], &sample_fold_plan(), &[])
-            .is_err());
-        s.commit_pending_writer_fold([5; 16]).unwrap();
+        assert_eq!(s.read_session_wal([5; 16], 1, 2).unwrap(), b"onetwo");
+        let mut next = sample_fold_plan();
+        next.covered_through = 0;
+        next.last_seq = 2;
+        next.retention_floor = 1;
+        s.put_writer_fold_plan([5; 16], &next, &[]).unwrap();
+        s.complete_writer_fold_plan([5; 16], next.token_header_hash)
+            .unwrap();
         assert_eq!(
-            s.writer_cumulative_archive_index([5; 16]).unwrap(),
-            Some(vec![4, 255, 0, 128, 5, 6])
+            s.writer_fold_watermarks([5; 16])
+                .unwrap()
+                .unwrap()
+                .covered_through,
+            2
         );
-        assert!(s.pending_writer_fold([5; 16]).unwrap().is_none());
+        assert_eq!(s.read_session_wal([5; 16], 1, 2).unwrap(), b"onetwo");
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn sample_fold_plan() -> WriterFoldPlan {
