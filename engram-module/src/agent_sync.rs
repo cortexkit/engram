@@ -295,26 +295,33 @@ impl Context<'_> {
             nonce: fresh_nonce().map_err(|_| refusal("unavailable"))?,
         })
     }
+    /// Verify an envelope against the account's control chain and return the
+    /// pseudonym its signing key belonged to at the head it was signed under.
+    /// The pseudonym is stable across device key rotation, unlike the key.
     fn verify(
         &self,
         envelope: &Envelope,
         chain: &[engram_core::control::ControlRecord],
-    ) -> Result<()> {
+    ) -> Result<[u8; 16]> {
         use engram_core::control::{roster_at, verify_chain};
         let common = envelope.header.common();
         let live = verify_chain(chain).map_err(|_| refusal("verify_failed"))?;
         let anchor =
             roster_at(chain, self.ks.control_head).map_err(|_| refusal("verify_failed"))?;
         let signed = roster_at(chain, common.control_head).map_err(|_| refusal("verify_failed"))?;
-        if live.account_id != self.ks.account_id
-            || anchor.head_seq != self.ks.control_seq
-            || common.account_id != self.ks.account_id
-            || signed.head_seq != common.control_seq
-            || !signed.devices.contains_key(&common.signer)
-        {
-            return Err(refusal("verify_failed"));
-        }
-        envelope.verify_signature().map_err(crypto)
+        let signer_pseudonym = match signed.devices.get(&common.signer) {
+            Some(pseudonym)
+                if live.account_id == self.ks.account_id
+                    && anchor.head_seq == self.ks.control_seq
+                    && common.account_id == self.ks.account_id
+                    && signed.head_seq == common.control_seq =>
+            {
+                *pseudonym
+            }
+            _ => return Err(refusal("verify_failed")),
+        };
+        envelope.verify_signature().map_err(crypto)?;
+        Ok(signer_pseudonym)
     }
     pub fn execute(
         &self,
@@ -436,7 +443,7 @@ impl Context<'_> {
                     let decode = || -> Result<Value> {
                         let envelope =
                             Envelope::decode_log(&bytes(row, "envelope")?).map_err(crypto)?;
-                        self.verify(&envelope, &chain)?;
+                        let signer_pseudonym = self.verify(&envelope, &chain)?;
                         let Header::Log {
                             common,
                             entry_id,
@@ -452,8 +459,12 @@ impl Context<'_> {
                         }
                         let entry =
                             open_log(&envelope, |e| self.ks.bmk_for_epoch(e)).map_err(crypto)?;
+                        // `signed_by_self` lets a caller recognise its own
+                        // entries without comparing device ids; `author` is
+                        // the same rotation-stable pseudonym, for comparing
+                        // two entries' authors for equality.
                         Ok(
-                            json!({"position":position,"entry_id":hex(entry_id),"signer":hex(&common.signer),"key_id":{"family":"bmk","epoch":common.key_id.epoch},"envelope_version":common.envelope_version,
+                            json!({"position":position,"entry_id":hex(entry_id),"signer":hex(&common.signer),"author":hex(&signer_pseudonym),"signed_by_self":signer_pseudonym == self.ks.device_pseudonym,"key_id":{"family":"bmk","epoch":common.key_id.epoch},"envelope_version":common.envelope_version,
                             "kind":match entry.kind { EntryKind::Change => "change", EntryKind::Snapshot => "snapshot" },"entry":hex(&entry.data)}),
                         )
                     };
@@ -1161,7 +1172,48 @@ mod tests {
                 .unwrap();
             assert_eq!(result["entries"][0]["kind"], kind);
             assert_eq!(result["entries"][0]["entry"], data);
+            assert_eq!(result["entries"][0]["signed_by_self"], true);
         }
+    }
+    /// `signed_by_self` compares the pseudonym the roster binds to the
+    /// entry's signing key with this device's pseudonym. A reader whose own
+    /// pseudonym differs (another member) must see `false` for the same entry.
+    #[test]
+    fn signed_by_self_follows_the_roster_pseudonym() {
+        let mut f = Fixture::new();
+        let saved = std::cell::RefCell::new(None);
+        let stub = Stub {
+            chain: &f.chain.clone(),
+            request: Box::new(|path, body| {
+                if path == "identity-log/append" {
+                    let request = MutationRequest::decode(&body.unwrap(), false).unwrap();
+                    *saved.borrow_mut() = Some(request.envelope);
+                    Ok(json!({"position":1,"replayed":false}))
+                } else {
+                    Ok(
+                        json!({"head":1,"entries":[{"position":1,"envelope":hex(&saved.borrow().as_ref().unwrap().encode())}]}),
+                    )
+                }
+            }),
+        };
+        let read = json!({"after":0,"limit":128});
+        f.context()
+            .execute(&stub,"identity_log.append",&json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"snapshot","data":"01"}}))
+            .unwrap();
+        let own = f
+            .context()
+            .execute(&stub, "identity_log.read", &read)
+            .unwrap();
+        assert_eq!(own["entries"][0]["signed_by_self"], true);
+        assert_eq!(own["entries"][0]["author"], hex(&[3; 16]));
+        f.ks.device_pseudonym = [8; 16];
+        let other = f
+            .context()
+            .execute(&stub, "identity_log.read", &read)
+            .unwrap();
+        assert_eq!(other["entries"][0]["signed_by_self"], false);
+        // The author is the entry's, not the reader's.
+        assert_eq!(other["entries"][0]["author"], hex(&[3; 16]));
     }
     #[test]
     fn self_target_resolves_to_this_device_inside_engram() {

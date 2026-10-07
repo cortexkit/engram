@@ -1166,7 +1166,13 @@ async fn forward_to_account_do(
         .unwrap_or_default();
     let mut init = RequestInit::new();
     init.with_method(req.method());
-    if !matches!(req.method(), Method::Get | Method::Head) {
+    // Purge execution has no payload: its authority is the device token and
+    // the prior signed lifecycle request, not bytes on the DELETE request.
+    // Do not open an absent HTTP body stream just to forward an empty body;
+    // still bound any payload a caller actually supplies.
+    if !matches!(req.method(), Method::Get | Method::Head)
+        && !(req.method() == Method::Delete && route == "purge" && req.inner().body().is_none())
+    {
         let limit = account_route_content_length_limit(route).unwrap_or(MAX_SIGNED_OP_BYTES);
         let Some(body) = read_limited_body(&mut req, limit).await? else {
             if matches!(route, "identity-log" | "claim") {

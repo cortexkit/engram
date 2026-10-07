@@ -12,9 +12,11 @@
 //! not version 4.145.0, every named test is reported as ignored with a `SKIPPED`
 //! reason that names the missing prerequisite. Once Wrangler is present, a
 //! startup or Worker-build failure is a test failure; there is no simulated
-//! fallback. Wrangler is always invoked with `--local`, all listeners bind to
-//! `127.0.0.1`, and every R2 management command includes `--local`, so this
-//! harness cannot address a deployed Worker or remote bucket.
+//! fallback. The pinned Wrangler resolves configuration and manages local R2;
+//! one direct Miniflare runtime serves requests without Wrangler's HTTP proxy.
+//! Set ENGRAM_RUNTIME_PROXY=1 only for transport comparisons with wrangler dev.
+//! All listeners bind to `127.0.0.1`, and every R2 management command includes
+//! `--local`, so the harness cannot address a deployed Worker or remote bucket.
 //!
 //! When a test fails, or the local runtime dies under it, the harness keeps
 //! Wrangler's and workerd's own logs in
@@ -1853,60 +1855,100 @@ impl WorkerHarness {
         } else {
             format!("RESTART (start #{})", self.wrangler_starts)
         };
+        let proxy_runtime = std::env::var_os("ENGRAM_RUNTIME_PROXY").is_some();
+        let runtime_name = if proxy_runtime {
+            "wrangler"
+        } else {
+            "direct Miniflare"
+        };
         evidence::record(
             &self.root,
             &format!(
-                "harness {kind}: starting wrangler on port {} (Worker builds in this process: {builds})",
+                "harness {kind}: starting {runtime_name} on port {} (Worker builds in this process: {builds})",
                 self.port
             ),
         );
         let stderr = log
             .try_clone()
             .map_err(|error| format!("clone Wrangler log handle: {error}"))?;
-        let mut command = Command::new(&self.wrangler);
+        // ENGRAM_RUNTIME_PROXY retains Wrangler's forwarding proxy for comparing
+        // idle-boundary and unread-body failures against the direct runtime.
+        // Normal tests address Miniflare's user runtime directly, so mutations
+        // cannot fail on a stale pooled socket in an extra forwarding hop.
+        let mut command = if proxy_runtime {
+            Command::new(&self.wrangler)
+        } else {
+            Command::new("node")
+        };
+        if proxy_runtime {
+            command
+                .current_dir(&build.dir)
+                .arg("dev")
+                .arg("--local")
+                .arg("--ip")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(self.port.to_string())
+                .arg("--inspector-port")
+                .arg(self.inspector_port.to_string())
+                .arg("--persist-to")
+                .arg(&self.persist_dir)
+                // The derived config: no `[build]`, so this start compiles nothing.
+                .arg("--config")
+                .arg(&build.config)
+                // A second worker in the same process: the stand-in for the
+                // account service's usage ingest, which the engram Worker's
+                // USAGE_INGEST service binding resolves to by service name.
+                .arg("--config")
+                .arg(
+                    self.manifest_dir
+                        .join("tests/usage-ingest-stub/wrangler.toml"),
+                )
+                .arg("--var")
+                .arg(format!("ACCOUNT_JWKS_URL:{jwks_url}"))
+                .arg("--var")
+                .arg("ENGRAM_ENFORCE_ATTESTATION:0")
+                .arg("--var")
+                .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
+                .arg("--var")
+                .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
+                .arg("--var")
+                .arg("TEST_ROW_COUNTERS:1")
+                // `--log-level debug` captures runtime diagnostics for failure bundles:
+                // Wrangler prints workerd's debug and info lines too, not only its
+                // warnings, and makes miniflare start workerd with `--verbose`.
+                // miniflare still drops some workerd lines (stack dumps, for
+                // one), which is why workerd's raw output is also copied by the
+                // wrapper below. Wrangler's whole stdout and stderr go to
+                // `wrangler.log`.
+                .arg("--log-level")
+                .arg("debug")
+                .arg("--show-interactive-dev-session=false");
+        } else {
+            let mut bindings = serde_json::json!({
+                "ACCOUNT_JWKS_URL": jwks_url,
+                "ENGRAM_ENFORCE_ATTESTATION": "0",
+                "WORKER_TOKEN_SEED": hex(&WORKER_TOKEN_SEED),
+                "RECEIPT_KEY": hex(&RECEIPT_KEY),
+                "TEST_ROW_COUNTERS": "1",
+            });
+            if self.test_clock {
+                bindings["TEST_CLOCK"] = "1".into();
+            }
+            command
+                .current_dir(&build.dir)
+                .arg(self.manifest_dir.join("tests/direct-runtime.cjs"))
+                .arg(&build.config)
+                .arg(
+                    self.manifest_dir
+                        .join("tests/usage-ingest-stub/wrangler.toml"),
+                )
+                .arg(&self.persist_dir)
+                .arg(self.port.to_string())
+                .arg(self.inspector_port.to_string())
+                .arg(bindings.to_string());
+        }
         command
-            .current_dir(&build.dir)
-            .arg("dev")
-            .arg("--local")
-            .arg("--ip")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(self.port.to_string())
-            .arg("--inspector-port")
-            .arg(self.inspector_port.to_string())
-            .arg("--persist-to")
-            .arg(&self.persist_dir)
-            // The derived config: no `[build]`, so this start compiles nothing.
-            .arg("--config")
-            .arg(&build.config)
-            // A second worker in the same process: the stand-in for the
-            // account service's usage ingest, which the engram Worker's
-            // USAGE_INGEST service binding resolves to by service name.
-            .arg("--config")
-            .arg(
-                self.manifest_dir
-                    .join("tests/usage-ingest-stub/wrangler.toml"),
-            )
-            .arg("--var")
-            .arg(format!("ACCOUNT_JWKS_URL:{jwks_url}"))
-            .arg("--var")
-            .arg("ENGRAM_ENFORCE_ATTESTATION:0")
-            .arg("--var")
-            .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
-            .arg("--var")
-            .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
-            .arg("--var")
-            .arg("TEST_ROW_COUNTERS:1")
-            // Evidence flags (wrangler 4.145): `--log-level debug` makes
-            // Wrangler print workerd's debug and info lines too, not only its
-            // warnings, and makes miniflare start workerd with `--verbose`.
-            // miniflare still drops some workerd lines (stack dumps, for
-            // one), which is why workerd's raw output is also copied by the
-            // wrapper below. Wrangler's whole stdout and stderr go to
-            // `wrangler.log`.
-            .arg("--log-level")
-            .arg("debug")
-            .arg("--show-interactive-dev-session=false")
             .env("CI", "1")
             .env("NO_COLOR", "1")
             .env("ENGRAM_WORKERD_LOG", self.root.join(evidence::WORKERD_LOG))
@@ -1922,7 +1964,7 @@ impl WorkerHarness {
             )
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
-        if self.test_clock {
+        if self.test_clock && proxy_runtime {
             command.arg("--var").arg("TEST_CLOCK:1");
         }
         // miniflare runs `MINIFLARE_WORKERD_PATH` in place of its bundled
@@ -1961,8 +2003,7 @@ impl WorkerHarness {
     }
 
     fn wait_until_ready(&mut self) -> Result<(), String> {
-        let client = Client::builder()
-            .no_proxy()
+        let client = local_http_client()
             .timeout(Duration::from_secs(1))
             .build()
             .map_err(|error| format!("build startup HTTP client: {error}"))?;
@@ -2284,8 +2325,7 @@ impl WorkerClient {
         worker: Option<Weak<Mutex<Child>>>,
         log_path: PathBuf,
     ) -> Result<Self, String> {
-        let http = Client::builder()
-            .no_proxy()
+        let http = local_http_client()
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|error| format!("build Worker HTTP client: {error}"))?;
@@ -2886,16 +2926,25 @@ impl WorkerClient {
         let method = request.method().to_string();
         let path = request.url().path().to_string();
         let started = Instant::now();
-        let response = self
-            .http
-            .execute(request)
-            .map_err(|error| self.request_failure(format!("Worker request failed: {error}")))?;
+        let response = self.http.execute(request).map_err(|error| {
+            self.request_failure(transport_failure(
+                "Worker request failed",
+                &error,
+                &self.base_url,
+            ))
+        })?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         // The runtime can die after the headers and before the body.
         let body = response
             .bytes()
-            .map_err(|error| self.request_failure(format!("read Worker response: {error}")))?
+            .map_err(|error| {
+                self.request_failure(transport_failure(
+                    "read Worker response",
+                    &error,
+                    &self.base_url,
+                ))
+            })?
             .to_vec();
         Ok(HttpResponse {
             status,
@@ -2906,6 +2955,47 @@ impl WorkerClient {
             elapsed: started.elapsed(),
         })
     }
+}
+
+/// HTTP transport for local-runtime tests, including raw route probes.
+/// Production clients deliberately do not use this builder.
+pub fn local_http_client() -> reqwest::blocking::ClientBuilder {
+    let mut headers = reqwest::header::HeaderMap::new();
+    // workerd can close a connection after an unread request body is refused.
+    // Immediate reuse then resets the next POST; explicit close prevents reuse
+    // without replaying a mutation whose outcome may be unknown.
+    headers.insert(
+        reqwest::header::CONNECTION,
+        reqwest::header::HeaderValue::from_static("close"),
+    );
+    Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        // Zero idle capacity discards a socket after its response, even when
+        // workerd omits the Connection: close response header.
+        .pool_max_idle_per_host(0)
+        // Keep a 2 s idle limit if an experiment re-enables caching: it retires
+        // sockets before workerd's HTTP server closes them after 5 s idle.
+        .pool_idle_timeout(Duration::from_secs(2))
+}
+
+fn transport_failure(context: &str, error: &reqwest::Error, destination: &str) -> String {
+    use std::error::Error;
+    let mut chain = format!("{error:?}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        chain.push_str(&format!("\ncaused by: {cause}"));
+        source = cause.source();
+    }
+    // Reqwest does not expose a failed connection's local socket. Preserve the
+    // process's live TCP local/remote addresses and ports; a closed socket
+    // will be absent rather than incorrectly attributed to another connection.
+    let sockets = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &std::process::id().to_string(), "-iTCP"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_else(|error| format!("socket snapshot unavailable: {error}"));
+    format!("{context}: {error}; at {}; destination={destination}; pid={}\n{chain}\nTCP socket snapshot (closed sockets may be absent):\n{sockets}", evidence::now_utc(), std::process::id())
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -4284,10 +4374,9 @@ mod cascade_tests {
         let workerd = started
             .runtime()
             .expect("wrapper recorded the Worker runtime");
-        assert!(
-            started.proxy().is_some_and(|proxy| proxy != workerd),
-            "{started:?}"
-        );
+        // The default runtime is one direct Miniflare process: there is no
+        // Wrangler dev proxy in front of the Worker runtime.
+        assert!(started.proxy().is_none(), "{started:?}");
         assert_ne!(
             workerd, wrangler_pid,
             "the pid must be workerd's, not Wrangler's"
@@ -4341,7 +4430,7 @@ mod cascade_tests {
         assert!(kept.join(evidence::WORKERD_LOG).is_file());
         let wrangler_log = fs::read_to_string(kept.join(evidence::WRANGLER_LOG)).unwrap();
         assert!(
-            wrangler_log.contains("harness start: starting wrangler"),
+            wrangler_log.contains("harness start: starting direct Miniflare"),
             "{wrangler_log}"
         );
         assert!(

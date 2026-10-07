@@ -23,7 +23,7 @@ env:
 
 jobs:
   controls:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: sengi-standard-4-ubuntu-2404
     timeout-minutes: 180
     defaults:
       run:
@@ -45,8 +45,9 @@ jobs:
           node-version: 24
 
       # The controls build into target/mutation-controls, which this caches
-      # along with the rest of target/.
-      - uses: useblacksmith/rust-cache@v3
+      # along with the rest of target/. Saves through the standard Actions
+      # cache, which Sengi serves from its own cache.
+      - uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: engram
 

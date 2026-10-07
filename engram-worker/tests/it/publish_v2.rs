@@ -158,7 +158,9 @@ fn post_publish(
     control_head: [u8; 32],
     request: &PublishRequest,
 ) -> (u16, String) {
-    let response = reqwest::blocking::Client::new()
+    let response = engram_worker_harness::local_http_client()
+        .build()
+        .unwrap()
         .post(format!(
             "{base_url}/a/{}/publish",
             real_worker::hex(&account_id)
@@ -957,7 +959,9 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     })
     .unwrap();
     to_number_arrays(&mut legacy_begin);
-    let refused = reqwest::blocking::Client::new()
+    let refused = engram_worker_harness::local_http_client()
+        .build()
+        .unwrap()
         .post(format!("{base_url}/a/{}/publish", hex(&account_id)))
         .bearer_auth(&token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -971,7 +975,9 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         to_number_arrays(&mut value);
         engram_core::jwt::b64url_encode(&serde_json::to_vec(&value).unwrap())
     };
-    let refused = reqwest::blocking::Client::new()
+    let refused = engram_worker_harness::local_http_client()
+        .build()
+        .unwrap()
         .put(format!("{base_url}/o/{}", hex(&page_map_id)))
         .bearer_auth(&token)
         .header("x-engram-claim-domain", "publish")
