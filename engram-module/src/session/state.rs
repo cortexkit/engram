@@ -169,10 +169,6 @@ fn history_entries(
 
 /// Find archived signed token headers for checking publication ancestry.
 /// Walking index metadata suffices; record-bearing slabs are not downloaded.
-#[expect(
-    dead_code,
-    reason = "the fold publication driver in main.rs is the caller, landing in the next slice"
-)]
 pub fn archive_refs(
     target: &CloudTarget,
     ks: &Keystore,
@@ -254,13 +250,6 @@ impl From<super::writer::UploadError> for FoldError {
 /// Exact wire objects and memberships, ready for the publication driver to
 /// persist together with the token and header before the first upload.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the fold publication driver in main.rs persists these fields, landing in the next slice"
-    )
-)]
 pub struct IncrementalFoldPlan {
     pub previous_folded_seq: u64,
     pub state: SessionCommit,
@@ -572,6 +561,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
 /// Declare the complete child sets before uploading any index, then register
 /// and finalize their membership, leaves before supers. Only after success may
 /// the caller compare-and-swap a token head that protects these indexes.
+#[cfg(test)]
 pub fn upload_fold_plan(
     target: &CloudTarget,
     ks: &Keystore,
@@ -589,6 +579,7 @@ pub fn upload_fold_plan(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn compact<W: WalSource, U: TailUploader>(
     target: &CloudTarget,
     ks: &Keystore,

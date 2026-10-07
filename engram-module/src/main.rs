@@ -6521,6 +6521,9 @@ impl EngramState {
         };
         let fold_due = writer.fold_due(now) || force_fold;
         if fold_due {
+            // L is the bounded upload cursor, not the barrier's durable WAL
+            // watermark. A backlog beyond this fold waits for the next round.
+            body.last_seq = writer.fold_last_seq();
             let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             let archive = if header_interval.is_empty() {
@@ -26302,6 +26305,56 @@ mod tests {
             assert_eq!(
                 batches[0]["claims"].as_array().unwrap().len(),
                 MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS
+            );
+        }
+
+        #[test]
+        fn fold_recovery_migration_46_discards_legacy_intent_and_folds_retained_wal() {
+            let mut f = Fixture::new();
+            f.append(b"one");
+            f.append(b"two");
+            let retained = f.store().read_session_wal(SESSION, 1, 2).unwrap();
+            f.state.store.take();
+            {
+                let connection = rusqlite::Connection::open(f.path.join("store.db")).unwrap();
+                // Reconstruct the changed table's pre-cutover shape. The store
+                // crate separately tests opening a complete schema-45 database.
+                connection.execute_batch("DROP TABLE writer_fold_state; DROP TABLE writer_fold_watermarks; DROP TABLE completed_tail_uploads;
+                    CREATE TABLE writer_fold_state (
+                        session_ref BLOB PRIMARY KEY, barrier_count INTEGER NOT NULL DEFAULT 0,
+                        tail_bytes INTEGER NOT NULL DEFAULT 0, last_fold_unix_ms INTEGER NOT NULL DEFAULT 0,
+                        cumulative_archive_index BLOB NOT NULL DEFAULT X'', pending_claim_seq INTEGER,
+                        pending_archive_index BLOB, CHECK ((pending_claim_seq IS NULL) = (pending_archive_index IS NULL))
+                    );").unwrap();
+                connection.execute("INSERT INTO writer_fold_state(session_ref,barrier_count,cumulative_archive_index,pending_claim_seq,pending_archive_index) VALUES(?1,64,X'010203',9,X'04FF00')", rusqlite::params![SESSION]).unwrap();
+                connection
+                    .execute_batch(include_str!(
+                        "../../engram-store/src/session_fold_plan_cutover.sql"
+                    ))
+                    .unwrap();
+            }
+            f.restart();
+            assert!(f
+                .store()
+                .pending_writer_fold_plan(SESSION)
+                .unwrap()
+                .is_none());
+            assert_eq!(f.store().read_session_wal(SESSION, 1, 2).unwrap(), retained);
+            f.drive(true).unwrap();
+            assert_eq!(
+                f.store()
+                    .writer_fold_watermarks(SESSION)
+                    .unwrap()
+                    .unwrap()
+                    .covered_through,
+                2
+            );
+            assert_eq!(
+                f.replay()
+                    .iter()
+                    .map(|record| record.bytes.clone())
+                    .collect::<Vec<_>>(),
+                vec![b"one".to_vec(), b"two".to_vec()]
             );
         }
 

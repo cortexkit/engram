@@ -1076,9 +1076,12 @@ fn a_root_whose_r2_bytes_lack_the_claimed_binding_is_refused_and_stays_claimed()
 
 fn session_claim_request(mut request: serde_json::Value) -> serde_json::Value {
     let row: engram_core::cloud::rows::ObjectRow =
-        serde_json::from_value(request["claim"].take()).unwrap();
-    request["claim"] =
-        serde_json::to_value(engram_core::cloud::rows::SessionClaimWire::try_from(row).unwrap())
-            .unwrap();
+        serde_json::from_value(request.as_object_mut().unwrap().remove("claim").unwrap()).unwrap();
+    request["claims"] =
+        serde_json::to_value(vec![engram_core::cloud::rows::SessionClaimWire::try_from(
+            row,
+        )
+        .unwrap()])
+        .unwrap();
     request
 }

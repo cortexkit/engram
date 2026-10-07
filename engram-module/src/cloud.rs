@@ -6777,6 +6777,12 @@ pub(crate) mod fold_test_server {
             .iter()
             .find(|(_, path, _)| path.ends_with("/session"))
             .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&claim.2).unwrap();
+        assert!(
+            body.get("claim").is_none(),
+            "all session uploads use the batch wire"
+        );
+        assert_eq!(body["claims"].as_array().unwrap().len(), uploads.len());
         assert!(claim.2.len() <= 65_536 + 257 * 512);
         assert_eq!(
             requests
