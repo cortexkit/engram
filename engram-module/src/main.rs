@@ -8984,13 +8984,15 @@ fn write_fold_journal(
         .map_err(|e| e.to_string())
 }
 
+type SequencedWalRecords = Vec<(u64, Vec<u8>)>;
+
 fn persistable_writer_fold(
     ks: &keystore::Keystore,
     incremental: &session::state::IncrementalFoldPlan,
     archive: Option<&session::writer::TailUpload>,
     request: &engram_core::cloud::session_gateway::TokenCasRequest,
     token_claim_seq: u64,
-) -> Result<(engram_store::WriterFoldPlan, Vec<(u64, Vec<u8>)>), String> {
+) -> Result<(engram_store::WriterFoldPlan, SequencedWalRecords), String> {
     let header = &request.ancestry_header;
     let token_upload = session::writer::TailUpload {
         session_ref: header.body.session_ref,
