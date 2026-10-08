@@ -342,6 +342,33 @@ fn find_staged_wire(
     None
 }
 
+/// A generation manifest's sealed bytes: the staged copy, else the cloud's.
+/// Both failures are named, so a cloud that refused or could not be reached
+/// does not read as a manifest that simply does not exist.
+fn read_manifest_wire(
+    staged: &std::path::Path,
+    cloud: Option<&cloud::CloudTarget>,
+    manifest_object_id: &[u8; 16],
+) -> Result<Vec<u8>, (String, String)> {
+    let local_problem = match std::fs::read(staged) {
+        Ok(wire) => return Ok(wire),
+        Err(error) => format!("staged copy {}: {error}", staged.display()),
+    };
+    let cloud_problem = match cloud.map(|cloud| cloud.get_object(manifest_object_id)) {
+        Some(Ok(Some(wire))) => return Ok(wire),
+        Some(Ok(None)) => "the cloud has no such object".to_string(),
+        Some(Err(error)) => format!("cloud read failed: {error:?}"),
+        None => "no cloud target is configured".to_string(),
+    };
+    Err((
+        "objects_unavailable".to_string(),
+        format!(
+            "manifest {} is unavailable ({local_problem}; {cloud_problem})",
+            hex16(manifest_object_id)
+        ),
+    ))
+}
+
 /// Open one sealed object under the context its reference and envelope type
 /// imply. The type is bound into the AEAD, so an object opened under the wrong
 /// type fails here exactly as a corrupted one does.
@@ -370,22 +397,28 @@ fn open_object_wire(
 }
 
 impl StagingSource {
-    fn find(&self, object_id: &[u8; 16], name: &str) -> Option<Vec<u8>> {
+    /// `Ok(None)` when no place holds the object; `Err` when the cloud could
+    /// not be asked, which is a transport failure and not evidence that the
+    /// object is missing or corrupt.
+    fn find(&self, object_id: &[u8; 16], name: &str) -> Result<Option<Vec<u8>>, String> {
         if let Some(wire) = find_staged_wire(&self.staging_dir, &self.staging_root, name) {
-            return Some(wire);
+            return Ok(Some(wire));
         }
+        let Some(cloud) = self.cloud.as_ref() else {
+            return Ok(None);
+        };
         // Cloud fallback — the AEAD open below authenticates; a
         // malicious/corrupt response cannot slip past it (the object
         // key binds account/keyset/object_id/type, design §4.2).
-        match self.cloud.as_ref()?.get_object(object_id) {
-            Ok(Some(wire)) => Some(wire),
+        match cloud.get_object(object_id) {
+            Ok(Some(wire)) => Ok(Some(wire)),
             Ok(None) => {
                 if let Ok(mut missing) = self.missing_cloud_objects.lock() {
                     missing.insert(*object_id);
                 }
-                None
+                Ok(None)
             }
-            Err(_) => None,
+            Err(error) => Err(format!("cloud read failed: {error:?}")),
         }
     }
 }
@@ -510,14 +543,14 @@ impl engram_core::restore::ChunkSource for StagingSource {
                 std::io::Error::other(format!("restore pin renewal failed: {error:?}"))
             })?;
         }
-        let name: String = object
-            .object_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let wire = self.find(&object.object_id, &name).ok_or(
-            engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
-        )?;
+        let wire = self
+            .find(&object.object_id, &hex16(&object.object_id))
+            .map_err(|problem| {
+                std::io::Error::other(format!("object {}: {problem}", hex16(&object.object_id)))
+            })?
+            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(
+                object.object_id,
+            ))?;
         open_object_wire(&self.keystore, object, object_type, &wire)
     }
 }
@@ -8569,6 +8602,30 @@ fn fetch_verified_control_chain(
         .transpose()
 }
 
+/// The verified control chain for a read that local staging can serve by
+/// itself: a local-source verify, or a restore of a generation this device
+/// still has staged. A configured cloud that cannot be reached does not fail
+/// the read; it continues offline against the current roster, where a signer
+/// outside that roster is refused as `authorization_unavailable_offline`
+/// rather than accepted. A chain that was read and does not verify is never
+/// tolerated: that is evidence of tampering, not of an outage.
+fn control_chain_for_local_read(
+    target: Option<&cloud::CloudTarget>,
+    account_id: &[u8; 16],
+    context: &str,
+) -> Result<Option<Vec<engram_core::control::ControlRecord>>, (String, String)> {
+    match fetch_verified_control_chain(target, account_id) {
+        Err((code, detail)) if code == "cloud_unreachable" => {
+            eprintln!(
+                "engram: {context}: the control chain is unreachable ({detail}); verifying \
+                 against the current roster instead"
+            );
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
 /// A verified chain authorizes the signer at the manifest's own control head.
 /// Without that history, a signer missing from today's roster is unknown rather
 /// than corrupt; body and CommitRef failures remain corruption in either mode.
@@ -10631,6 +10688,18 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        // Verification reads staging that a publish's cleanup and the stale-
+        // generation sweep delete, so it holds the run guard like they do: a
+        // directory removed mid-read reports objects as failed that are not.
+        let _guard = RunGuard::acquire(self, RunKind::Verify)?;
+        self.verify_generation(params)
+    }
+
+    /// The body of `backup.verify`; the caller holds the run guard.
+    fn verify_generation(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         let Some(ks) = self.enrollment_checked()? else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
@@ -10658,7 +10727,22 @@ impl EngramState {
             .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
         let staging_root = kf.data_dir().join("staging");
         let (cloud, cloud_reader) = self.verify_cloud(params, &ks, read_source)?;
-        let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
+        // A local-source verify answers whether this machine can restore the
+        // generation, which an unreachable cloud does not change. A cloud-
+        // source verify exists to exercise the cloud, so there it stays fatal.
+        let control_chain = match read_source {
+            VerifyReadSource::Local => {
+                control_chain_for_local_read(cloud.as_ref(), &ks.account_id, VERIFY_OP)?
+            }
+            VerifyReadSource::Cloud => {
+                fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?
+            }
+        };
+        let authorization = match (&cloud, &control_chain) {
+            (_, Some(_)) => "control_chain",
+            (Some(_), None) => "current_roster_cloud_unreachable",
+            (None, None) => "current_roster",
+        };
 
         // Match the generation's recorded epoch to its BMK so verification
         // remains able to open historical generations after key rotation.
@@ -10833,6 +10917,9 @@ impl EngramState {
             // local count means the pass said little about the cloud copy.
             "reads": source.reads_json(),
             "manifestVerified": true,
+            // What authorized the manifest's signer: the verified control
+            // chain, or (without one) the roster this device holds now.
+            "manifestAuthorization": authorization,
             "samplePerEntry": sample_per_entry,
             "sampleMethod": sample_per_entry.map(|_| "evenly spaced across each entry"),
             "objectsReferenced": referenced,
@@ -11001,7 +11088,7 @@ impl EngramState {
         params["generation"] = json!(generation);
         params["sample"] = json!(SCHEDULED_VERIFY_SAMPLE_PER_ENTRY);
         params["source"] = json!(VerifyReadSource::Cloud.as_str());
-        let result = self.backup_verify(&params);
+        let result = self.verify_generation(&params);
         drop(guard);
         match result {
             // No cloud to read from, or it could not be reached: the check
@@ -13973,25 +14060,16 @@ impl EngramState {
             .join("staging")
             .join(hex16(&generation.pub_id));
         let cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
-        let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
+        // The generation is in the local ledger, so its staged objects may
+        // serve the whole unit; an unreachable cloud is not a reason to refuse.
+        let control_chain =
+            control_chain_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_UNIT_OP)?;
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
-        let manifest_wire =
-            match std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))) {
-                Ok(wire) => wire,
-                Err(_) => cloud
-                    .as_ref()
-                    .and_then(|target| {
-                        target
-                            .get_object(&generation.manifest_object_id)
-                            .ok()
-                            .flatten()
-                    })
-                    .ok_or((
-                        "objects_unavailable".into(),
-                        "generation manifest is not staged and cloud retrieval is unavailable"
-                            .into(),
-                    ))?,
-            };
+        let manifest_wire = read_manifest_wire(
+            &staging_dir.join(hex16(&generation.manifest_object_id)),
+            cloud.as_ref(),
+            &generation.manifest_object_id,
+        )?;
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -14124,17 +14202,7 @@ impl EngramState {
         // one surface a user reaches for when something is already wrong.
         // The un-minted target stays as the fallback so a device that cannot
         // mint keeps the behaviour it had.
-        let cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
-        let (control_chain, cloud_state) = if let Some(target) = cloud.as_ref() {
-            let chain = fetch_verified_control_chain(Some(target), &ks.account_id)?
-                .expect("a cloud target always yields a chain result");
-            let state = target
-                .get_state(&ks.account_id)
-                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
-            (Some(chain), Some(state))
-        } else {
-            (None, None)
-        };
+        let mut cloud = cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
 
         // Generation source: the local ledger (this device only), else the
         // cloud — recovered machines have no ledger, which is exactly why
@@ -14147,6 +14215,45 @@ impl EngramState {
         } else {
             None
         };
+        // A generation this device still has staged can be restored without
+        // the cloud. When the cloud is configured but cannot be reached, such a
+        // restore runs offline: the manifest is authorized against the current
+        // roster, nothing is pinned, and an object missing from staging fails
+        // the restore rather than being fetched.
+        let staged_locally = local.as_ref().is_some_and(|generation| {
+            kf.data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id))
+                .is_dir()
+        });
+        let mut offline = false;
+        let (control_chain, cloud_state) = match cloud.as_ref() {
+            None => (None, None),
+            Some(target) => {
+                let reached =
+                    fetch_verified_control_chain(Some(target), &ks.account_id).and_then(|chain| {
+                        let state = target.get_state(&ks.account_id).map_err(|error| {
+                            ("cloud_unreachable".to_string(), format!("{error:?}"))
+                        })?;
+                        Ok((chain, state))
+                    });
+                match reached {
+                    Ok((chain, state)) => (chain, Some(state)),
+                    Err((code, detail)) if code == "cloud_unreachable" && staged_locally => {
+                        eprintln!(
+                            "engram: {RESTORE_RUN_OP}: the cloud is unreachable ({detail}); \
+                             restoring the staged generation offline"
+                        );
+                        offline = true;
+                        (None, None)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        if offline {
+            cloud = None;
+        }
         let (
             manifest_object_id,
             expected_commit_hash,
@@ -14157,10 +14264,7 @@ impl EngramState {
             Some(g) => (
                 g.manifest_object_id,
                 g.commit_hash,
-                g.pub_id
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
+                hex16(&g.pub_id),
                 g.device_seq,
                 ks.device_pseudonym,
             ),
@@ -14296,20 +14400,11 @@ impl EngramState {
         // verification here is the authority: signature against the
         // device key, body against entries_hash). Local staging first,
         // cloud GET fallback — same policy as chunks.
-        let manifest_name: String = manifest_object_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
-            Ok(w) => w,
-            Err(_) => cloud
-                .as_ref()
-                .and_then(|c| c.get_object(&manifest_object_id).ok().flatten())
-                .ok_or((
-                    "objects_unavailable".to_string(),
-                    "manifest neither staged locally nor retrievable from the cloud".to_string(),
-                ))?,
-        };
+        let manifest_wire = read_manifest_wire(
+            &staging_dir.join(hex16(&manifest_object_id)),
+            cloud.as_ref(),
+            &manifest_object_id,
+        )?;
         let manifest_header =
             engram_core::envelope::parse_header(&manifest_wire).map_err(|_| {
                 (
@@ -29563,7 +29658,10 @@ mod tests {
             (old_id, b"reused-old".as_slice()),
             (new_id, b"new-epoch".as_slice()),
         ] {
-            let wire = source.find(&object_id, &hex16(&object_id)).unwrap();
+            let wire = source
+                .find(&object_id, &hex16(&object_id))
+                .unwrap()
+                .unwrap();
             let header = engram_core::envelope::parse_header(&wire).unwrap();
             let context = engram_core::envelope::ObjectContext {
                 account_id: keystore.account_id,
@@ -29918,6 +30016,63 @@ mod tests {
             },
         );
         assert!(degraded_rotation_blocker(&[genesis, revoke, rotate]).is_none());
+    }
+
+    /// A worker URL nothing listens on: the cloud is configured but every
+    /// request to it fails at connect.
+    const UNREACHABLE_WORKER_URL: &str = "http://127.0.0.1:1";
+
+    #[test]
+    fn a_local_verify_of_a_staged_generation_runs_while_the_cloud_is_unreachable() {
+        let (path, state, generation, total_chunks) = backup_verification_fixture();
+        let report = state
+            .backup_verify(&json!({
+                "generation": generation,
+                "workerUrl": UNREACHABLE_WORKER_URL,
+            }))
+            .expect("a fully staged generation verifies without the cloud");
+        assert_eq!(report["ok"], json!(true), "{report}");
+        assert_eq!(report["chunksChecked"], json!(total_chunks), "{report}");
+        assert_eq!(
+            report["manifestAuthorization"],
+            json!("current_roster_cloud_unreachable"),
+            "{report}"
+        );
+        // A cloud-source verify exists to exercise the cloud, so there the
+        // outage is still the answer.
+        let refused = state
+            .backup_verify(&json!({
+                "generation": generation,
+                "source": "cloud",
+                "workerUrl": UNREACHABLE_WORKER_URL,
+            }))
+            .unwrap_err();
+        assert_eq!(refused.0, "cloud_unreachable", "{refused:?}");
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn a_staged_generation_restores_offline_while_the_cloud_is_unreachable() {
+        let (path, state, generation, _) = backup_verification_fixture();
+        let target_root = path.join("offline-restore-target");
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "workerUrl": UNREACHABLE_WORKER_URL,
+            }))
+            .expect("a fully staged generation restores without the cloud");
+        assert_eq!(result["restored"], json!(["configs/tree"]), "{result}");
+        assert_eq!(
+            std::fs::read(
+                target_root
+                    .join(engram_core::restore::restore_entry_key("configs/tree").unwrap())
+                    .join("data.bin")
+            )
+            .unwrap(),
+            vec![0x5a; 96_000]
+        );
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// A cloud reader that panics, standing in for any op that hits a broken
