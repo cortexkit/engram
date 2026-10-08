@@ -6,8 +6,6 @@
 //!
 //! Bounds are enforced in types (`IdSet<CAP>`, `Page<T>`), not arbitrary runtime truncation.
 
-#![allow(dead_code, unused_imports)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type ObjectId = [u8; 16];
@@ -20,6 +18,8 @@ pub type Cursor = String;
 pub type SessionRef = [u8; 16];
 
 pub const PAGE_CAP: usize = 256;
+/// Largest exactly representable integer in the Worker SQL binding API.
+pub const MAX_SQL_INTEGER: u64 = (1u64 << 53) - 1;
 pub const CHAIN_PAGE_RECORDS: usize = 16;
 pub const GENERATIONS_PAGE_ROWS: usize = PAGE_CAP;
 
@@ -125,6 +125,15 @@ pub fn decode_object_cursor(cursor: &str) -> R<ObjectId> {
             .map_err(|_| RowsError::InvalidInput("invalid_object_cursor".into()))?;
     }
     Ok(id)
+}
+
+pub fn require_sql_integer(name: &str, value: u64) -> R<u64> {
+    if value > MAX_SQL_INTEGER {
+        return Err(RowsError::InvalidInput(format!(
+            "{name}_outside_sql_integer_range"
+        )));
+    }
+    Ok(value)
 }
 
 /// Bounded ID set: constructor refuses more than `CAP` IDs.
@@ -504,9 +513,11 @@ pub struct RateKey {
 
 /// A stored zero quota uses the publish path's established 10 GiB fallback.
 /// This does not replace the explicit quota provisioned by client enrollment.
+pub const DEFAULT_QUOTA_BYTES: u64 = 10 << 30;
+
 pub fn effective_quota(quota_bytes: u64) -> u64 {
     if quota_bytes == 0 {
-        10 << 30
+        DEFAULT_QUOTA_BYTES
     } else {
         quota_bytes
     }
@@ -645,12 +656,6 @@ pub struct TaskRow {
     pub deadline: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Retention {
-    pub keep_generations: u64,
-    pub keep_days: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteToken {
     pub object_id: ObjectId,
@@ -669,6 +674,8 @@ pub struct DeleteRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     UpsertIndexRegistration(IndexRegistration),
+    ClearIndexChildren(ObjectId),
+    DeleteUnfinishedIndex(ObjectId),
     InsertIndexChild {
         index_id: ObjectId,
         child: IndexChild,
@@ -705,6 +712,13 @@ pub enum Effect {
         rank: u64,
     },
     InsertGenerationEntry(GenerationEntryRow),
+    /// Change the declared total without replacing its observed-edge counter.
+    SetEntryObjectCount {
+        dev: Pseudonym,
+        rank: u64,
+        entry: EntryPseudonym,
+        count: u64,
+    },
     UpdateEntryState {
         dev: Pseudonym,
         rank: u64,
@@ -863,6 +877,12 @@ pub enum IndexChildKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexRegistration {
+    /// Server clock at the first authenticated declaration, outside the signed wire.
+    #[serde(default)]
+    pub declared_at: u64,
+    /// Verified declaration signer; chunk/finalize authorization uses this owner.
+    #[serde(default)]
+    pub declared_by: Pseudonym,
     pub index_id: ObjectId,
     pub level: IndexLevel,
     pub child_count: u64,
@@ -875,6 +895,55 @@ pub struct IndexChild {
     pub kind: IndexChildKind,
 }
 pub const INDEX_ROWS_PER_CHUNK: usize = 30;
+pub const INDEX_PAGE_ROWS: usize = PAGE_CAP;
+pub const MAX_INDEX_CHILDREN: usize = crate::commit::SESSION_INDEX_FANOUT;
+/// An unfinished upload gets a full day for offline retry before cleanup.
+/// Finalized membership has no expiry because it is protection evidence.
+pub const UNFINISHED_INDEX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexChunkOutcome {
+    Applied(Vec<Effect>),
+    ChildrenMismatch(Vec<Effect>),
+}
+impl IndexChunkOutcome {
+    pub fn effects(&self) -> &[Effect] {
+        match self {
+            Self::Applied(effects) | Self::ChildrenMismatch(effects) => effects,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexFinalizeOutcome {
+    Finalized(Vec<Effect>),
+    ChildrenMismatch(Vec<Effect>),
+}
+impl IndexFinalizeOutcome {
+    pub fn effects(&self) -> &[Effect] {
+        match self {
+            Self::Finalized(effects) | Self::ChildrenMismatch(effects) => effects,
+        }
+    }
+}
+
+pub fn sweep_unfinished_indexes<S: AccountRows>(
+    rows: &S,
+    now_ms: u64,
+    after: Option<Cursor>,
+) -> R<(Vec<Effect>, Option<Cursor>)> {
+    if now_ms < UNFINISHED_INDEX_TTL_MS {
+        return Ok((vec![], None));
+    }
+    let page = rows.unfinished_indexes(now_ms - UNFINISHED_INDEX_TTL_MS, after)?;
+    Ok((
+        page.rows
+            .into_iter()
+            .map(Effect::DeleteUnfinishedIndex)
+            .collect(),
+        page.next,
+    ))
+}
 
 /// Compact device-signed declaration shared by account routes and clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -916,6 +985,8 @@ impl SignedIndexDeclaration {
         };
         Ok(Self {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id,
                 level,
                 child_count: u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
@@ -985,9 +1056,24 @@ pub fn decode_index_finalize(bytes: &[u8]) -> R<()> {
 pub fn declare_index<S: AccountRows>(
     rows: &S,
     mut declaration: IndexRegistration,
+    declared_by: Pseudonym,
 ) -> R<Vec<Effect>> {
+    if declaration.child_count > MAX_INDEX_CHILDREN as u64 {
+        return Err(RowsError::InvalidInput("index_child_count_over_cap".into()));
+    }
+    declaration.declared_at = require_sql_integer("declared_at", rows.request_time())?;
+    declaration.declared_by = declared_by;
     declaration.finalized = false;
     if let Some(mut existing) = rows.index_registration(&declaration.index_id)? {
+        if existing.declared_by == [0; 16] && !existing.finalized {
+            // Old unfinished declarations have no authenticated owner. Their
+            // children are disposable; a fresh signed declaration reclaims them.
+            return Ok(vec![
+                Effect::ClearIndexChildren(declaration.index_id),
+                Effect::UpsertIndexRegistration(declaration),
+            ]);
+        }
+        declaration.declared_at = existing.declared_at;
         existing.finalized = false;
         if existing != declaration {
             return Err(RowsError::Conflict("index_membership_conflict".into()));
@@ -1000,14 +1086,21 @@ pub fn register_index_chunk<S: AccountRows>(
     rows: &S,
     index_id: ObjectId,
     children: &[IndexChild],
-) -> R<Vec<Effect>> {
+) -> R<IndexChunkOutcome> {
     if children.len() > INDEX_ROWS_PER_CHUNK {
         return Err(RowsError::InvalidInput("index_chunk_too_large".into()));
     }
     let registration = rows
         .index_registration(&index_id)?
         .ok_or_else(|| RowsError::Conflict("index_membership_unrecorded".into()))?;
+    if registration.declared_by == [0; 16] {
+        return Err(RowsError::Conflict("index_declarer_unrecorded".into()));
+    }
     let mut effects = Vec::new();
+    let mut members: BTreeMap<_, _> = read_index_children(rows, &registration)?
+        .into_iter()
+        .map(|child| (child.child_id, child))
+        .collect();
     let mut seen = BTreeMap::new();
     for child in children {
         if !matches!(
@@ -1025,59 +1118,134 @@ pub fn register_index_chunk<S: AccountRows>(
         {
             return Err(RowsError::Conflict("index_membership_conflict".into()));
         }
-        match rows.index_child(&index_id, &child.child_id)? {
-            Some(existing) if existing != *child => {
+        match members.get(&child.child_id) {
+            Some(existing) if existing != child => {
                 return Err(RowsError::Conflict("index_membership_conflict".into()))
             }
             Some(_) => {}
             None if registration.finalized => {
                 return Err(RowsError::Conflict("index_membership_conflict".into()))
             }
-            None => effects.push(Effect::InsertIndexChild {
-                index_id,
-                child: child.clone(),
-            }),
+            None => {
+                members.insert(child.child_id, child.clone());
+                effects.push(Effect::InsertIndexChild {
+                    index_id,
+                    child: child.clone(),
+                });
+            }
         }
     }
-    Ok(effects)
+    if members.len() as u64 > registration.child_count {
+        return Err(RowsError::Conflict("index_child_count_exceeded".into()));
+    }
+    if members.len() as u64 == registration.child_count {
+        let mut hash = blake3::Hasher::new();
+        for id in members.keys() {
+            hash.update(id);
+        }
+        if hash.finalize().as_bytes() != &registration.set_digest {
+            // A bad earlier chunk can strand an incomplete stored set. Once
+            // this completing chunk proves the set is wrong, discard its
+            // unfinished children so a full retry under the same declaration
+            // can recover without releasing any finalized protection.
+            return Ok(IndexChunkOutcome::ChildrenMismatch(vec![
+                Effect::ClearIndexChildren(index_id),
+            ]));
+        }
+    }
+    Ok(IndexChunkOutcome::Applied(effects))
 }
-pub fn finalize_index<S: AccountRows>(rows: &S, index_id: ObjectId) -> R<Vec<Effect>> {
+/// Validate a bounded child set. A proven mismatch returns cleanup effects,
+/// not a storage error: the caller commits them before reporting the refusal.
+pub fn finalize_index<S: AccountRows>(rows: &S, index_id: ObjectId) -> R<IndexFinalizeOutcome> {
     let mut registration = rows
         .index_registration(&index_id)?
         .ok_or_else(|| RowsError::Conflict("index_membership_unrecorded".into()))?;
-    if registration.finalized {
-        return Ok(vec![]);
+    if registration.declared_by == [0; 16] {
+        return Err(RowsError::Conflict("index_declarer_unrecorded".into()));
     }
-    let mut count = 0u64;
+    if registration.finalized {
+        return Ok(IndexFinalizeOutcome::Finalized(vec![]));
+    }
+    let children = read_index_children(rows, &registration)?;
+    if children.len() as u64 > registration.child_count {
+        return Ok(IndexFinalizeOutcome::ChildrenMismatch(vec![
+            Effect::ClearIndexChildren(index_id),
+        ]));
+    }
+    if (children.len() as u64) < registration.child_count {
+        return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+    }
     let mut hash = blake3::Hasher::new();
-    let mut after = None;
-    loop {
-        let page = rows.index_children(&index_id, after)?;
-        for child in &page {
-            count += 1;
-            hash.update(&child.child_id);
-            if registration.level == IndexLevel::Super
-                && rows
-                    .index_registration(&child.child_id)?
-                    .is_none_or(|leaf| !leaf.finalized || leaf.level != IndexLevel::Leaf)
+    for child in &children {
+        hash.update(&child.child_id);
+    }
+    if hash.finalize().as_bytes() != &registration.set_digest {
+        return Ok(IndexFinalizeOutcome::ChildrenMismatch(vec![
+            Effect::ClearIndexChildren(index_id),
+        ]));
+    }
+    if registration.level == IndexLevel::Super {
+        for chunk in children.chunks(PAGE_CAP) {
+            let leaves = rows.index_registrations(&IdSet::new(
+                chunk.iter().map(|child| child.child_id).collect(),
+            )?)?;
+            if leaves.len() != chunk.len()
+                || leaves.into_iter().any(|leaf| {
+                    leaf.is_none_or(|leaf| !leaf.finalized || leaf.level != IndexLevel::Leaf)
+                })
             {
                 return Err(RowsError::Conflict("index_membership_unrecorded".into()));
             }
         }
-        if page.len() < INDEX_ROWS_PER_CHUNK {
-            break;
-        }
-        after = page.last().map(|child| child.child_id);
-    }
-    if count != registration.child_count || hash.finalize().as_bytes() != &registration.set_digest {
-        return Err(RowsError::Conflict("index_membership_unrecorded".into()));
     }
     registration.finalized = true;
-    Ok(vec![Effect::UpsertIndexRegistration(registration)])
+    Ok(IndexFinalizeOutcome::Finalized(vec![
+        Effect::UpsertIndexRegistration(registration),
+    ]))
+}
+
+fn read_index_children<S: AccountRows>(
+    rows: &S,
+    registration: &IndexRegistration,
+) -> R<Vec<IndexChild>> {
+    if registration.child_count > MAX_INDEX_CHILDREN as u64 {
+        return Err(RowsError::InvalidInput("index_child_count_over_cap".into()));
+    }
+    let mut children = Vec::new();
+    let mut after = None;
+    loop {
+        let page = rows.index_children(&registration.index_id, after)?;
+        if page.len() > INDEX_PAGE_ROWS
+            || page
+                .first()
+                .is_some_and(|child| after.is_some_and(|after| child.child_id <= after))
+            || page
+                .windows(2)
+                .any(|pair| pair[0].child_id >= pair[1].child_id)
+        {
+            return Err(RowsError::Storage("index_page_not_monotonic".into()));
+        }
+        let full = page.len() == INDEX_PAGE_ROWS;
+        after = page.last().map(|child| child.child_id);
+        children.extend(page);
+        if children.len() > MAX_INDEX_CHILDREN {
+            return Err(RowsError::Conflict("index_child_count_exceeded".into()));
+        }
+        if !full {
+            return Ok(children);
+        }
+    }
 }
 
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn unfinished_indexes(&self, _older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
+        Err(RowsError::Unimplemented("unfinished_indexes"))
+    }
+    fn index_registrations(&self, ids: &IdSet<256>) -> R<Vec<Option<IndexRegistration>>> {
+        ids.iter().map(|id| self.index_registration(id)).collect()
+    }
     fn index_registration(&self, _id: &ObjectId) -> R<Option<IndexRegistration>> {
         Err(RowsError::Unimplemented("index_registration"))
     }
@@ -1118,7 +1286,6 @@ pub trait AccountRows {
         rank: u64,
         after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>>;
-    fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>>;
     fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>>;
     fn generations_by_manifest(
         &self,
@@ -1129,7 +1296,6 @@ pub trait AccountRows {
         -> R<Page<(Pseudonym, u64)>>;
     fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>>;
     fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>>;
-    fn generation_count(&self, dev: &Pseudonym) -> R<u64>;
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
     /// Unspent bytes still charged to stored open reservations, including
@@ -1203,20 +1369,6 @@ pub trait AccountRows {
     /// the sweep needs no cursor.
     fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>>;
     fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
-    fn retirement_candidates(
-        &self,
-        dev: &Pseudonym,
-        policy: &Retention,
-        now: u64,
-        after: Option<Cursor>,
-    ) -> R<Page<GenerationRow>>;
-    fn quarantined_entries(
-        &self,
-        dev: &Pseudonym,
-        rank: u64,
-        after: Option<Cursor>,
-    ) -> R<Page<GenerationEntryRow>>;
-    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
     fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>>;
     /// True when the object's bytes were refunded at publication expiry and so
     /// are no longer counted in `used_bytes` (see [`Effect::SetObjectRefunded`]).
@@ -1232,41 +1384,13 @@ pub trait AccountRows {
         Err(RowsError::Unimplemented("protective_reference"))
     }
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>>;
-    fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>>;
 
     // Atomic effect application
     fn apply(&mut self, effects: &[Effect]) -> R<()>;
 
     // State query methods for /state inspection
-    fn read_state_registers(&self) -> R<Option<serde_json::Value>> {
-        Ok(None)
-    }
-    fn read_state_control_chain(&self) -> R<Vec<serde_json::Value>> {
-        Ok(Vec::new())
-    }
-    fn read_state_heads(&self) -> R<Vec<serde_json::Value>> {
-        Ok(Vec::new())
-    }
-    fn read_state_quarantines(&self) -> R<Vec<serde_json::Value>> {
-        Ok(Vec::new())
-    }
-    fn read_state_pending_delete_token(
-        &self,
-        _object_id: &ObjectId,
-    ) -> R<Option<serde_json::Value>> {
-        Ok(None)
-    }
-    fn read_state_session_index(&self) -> R<Vec<serde_json::Value>> {
-        Ok(Vec::new())
-    }
-    fn read_state_session_reseed(&self) -> R<Vec<serde_json::Value>> {
-        Ok(Vec::new())
-    }
     fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
         Ok(None)
-    }
-    fn read_state_incomplete_devices(&self) -> R<Vec<serde_json::Value>> {
-        Ok(Vec::new())
     }
 }
 
@@ -1317,7 +1441,7 @@ pub struct MemRows {
     /// Support edges counted per staged entry; see [`Effect::UpdateEntryEdgesSeen`].
     pub entry_edges_seen: BTreeMap<(Pseudonym, u64, EntryPseudonym), u64>,
     pub staged_settlements: BTreeMap<PubId, StagedRow>,
-    pub tasks: BTreeMap<TaskKind, TaskRow>,
+    pub tasks: BTreeMap<(TaskKind, String), TaskRow>,
     pub deletes: BTreeMap<ObjectId, DeleteRow>,
     /// Objects whose bytes were refunded when their publication expired; see
     /// [`Effect::SetObjectRefunded`].
@@ -1332,6 +1456,25 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn unfinished_indexes(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let ids: Vec<_> = self
+            .index_registrations
+            .iter()
+            .filter(|(id, registration)| {
+                registration.declared_at <= older_than
+                    && after.is_none_or(|after| **id > after)
+                    && self
+                        .index_registrations
+                        .get(*id)
+                        .is_some_and(|registration| !registration.finalized)
+            })
+            .map(|(id, _)| *id)
+            .take(PAGE_CAP)
+            .collect();
+        let next = (ids.len() == PAGE_CAP).then(|| object_cursor(ids.last().unwrap()));
+        Page::new(ids, next)
+    }
     fn index_registration(&self, id: &ObjectId) -> R<Option<IndexRegistration>> {
         Ok(self.index_registrations.get(id).cloned())
     }
@@ -1343,7 +1486,7 @@ impl AccountRows for MemRows {
             .index_members
             .range((*id, after.unwrap_or([0; 16]))..=(*id, [255; 16]))
             .filter(|((_, child), _)| after.is_none_or(|a| *child > a))
-            .take(INDEX_ROWS_PER_CHUNK)
+            .take(INDEX_PAGE_ROWS)
             .map(|(_, child)| child.clone())
             .collect())
     }
@@ -1468,17 +1611,6 @@ impl AccountRows for MemRows {
         Page::new(rows, next)
     }
 
-    fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>> {
-        let mut latest = None;
-        for ((d, rank, e), row) in &self.generation_entries {
-            if d == dev && e == entry && row.disposition == 0 && row.entry_state != EntryState::Lost
-            {
-                latest = Some(latest.map_or(*rank, |prev: u64| prev.max(*rank)));
-            }
-        }
-        Ok(latest)
-    }
-
     fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
         Ok(self.floor_releases.get(&(*dev, *entry)).cloned())
     }
@@ -1531,22 +1663,25 @@ impl AccountRows for MemRows {
         Page::new(rows, next)
     }
 
-    fn open_holds_on(&self, id: &ObjectId, _after: Option<Cursor>) -> R<Page<PubId>> {
-        let rows = self
+    fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let rows: Vec<_> = self
             .open_holds
             .get(id)
-            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|key| after.is_none_or(|after| *key > after))
+                    .take(PAGE_CAP)
+                    .collect()
+            })
             .unwrap_or_default();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().unwrap()));
+        Page::new(rows, next)
     }
 
     fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>> {
         Ok(self.retired_ids.get(id).cloned())
-    }
-
-    fn generation_count(&self, dev: &Pseudonym) -> R<u64> {
-        let count = self.generations.keys().filter(|(d, _)| d == dev).count() as u64;
-        Ok(count)
     }
 
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>> {
@@ -1753,7 +1888,12 @@ impl AccountRows for MemRows {
     }
 
     fn task(&self, kind: TaskKind) -> R<Option<TaskRow>> {
-        Ok(self.tasks.get(&kind).cloned())
+        Ok(self
+            .tasks
+            .iter()
+            .filter(|((stored_kind, _), _)| *stored_kind == kind)
+            .min_by_key(|((_, key), task)| (task.deadline, key.clone()))
+            .map(|(_, task)| task.clone()))
     }
 
     fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
@@ -1793,7 +1933,7 @@ impl AccountRows for MemRows {
     }
 
     fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
-        let rows: Vec<ObjectId> = self
+        let mut candidates: Vec<_> = self
             .objects
             .values()
             .filter(|object| {
@@ -1801,109 +1941,43 @@ impl AccountRows for MemRows {
                     && object.session_provenance.is_some()
                     && object.claim_expiry.is_some_and(|expiry| expiry <= now)
             })
+            .collect();
+        candidates.sort_by_key(|object| (object.claim_expiry, object.object_id));
+        let rows = candidates
+            .into_iter()
             .take(PAGE_CAP)
             .map(|object| object.object_id)
             .collect();
         Page::new(rows, None)
     }
 
-    fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
-        let rows: Vec<ReservationRow> = self
+    fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let rows: Vec<_> = self
             .reservations
             .values()
-            .filter(|r| r.state == ReservationState::Open && r.expires_at <= now)
-            .take(PAGE_CAP)
-            .cloned()
-            .collect();
-        Page::new(rows, None)
-    }
-
-    fn expired_pins(&self, now: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
-        let rows: Vec<PinRow> = self
-            .pins
-            .values()
-            .filter(|p| p.expires_at <= now)
-            .take(PAGE_CAP)
-            .cloned()
-            .collect();
-        Page::new(rows, None)
-    }
-
-    fn retirement_candidates(
-        &self,
-        dev: &Pseudonym,
-        policy: &Retention,
-        now: u64,
-        after: Option<Cursor>,
-    ) -> R<Page<GenerationRow>> {
-        let after_rank = after
-            .map(|value| {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| RowsError::InvalidInput("rank cursor is not an integer".into()))
-            })
-            .transpose()?
-            .unwrap_or(0);
-        let cutoff = self
-            .head(dev)?
-            .map_or(0, |head| head.rank)
-            .saturating_add(1)
-            .saturating_sub(policy.keep_generations);
-        let rows: Vec<_> = self
-            .generations
-            .values()
-            .filter(|g| {
-                g.device == *dev
-                    && g.state == GenerationState::Retained
-                    && g.rank > after_rank
-                    && g.rank < cutoff
-                    && g.retire_after.is_none_or(|at| at <= now)
+            .filter(|row| {
+                row.state == ReservationState::Open
+                    && row.expires_at <= now
+                    && after.is_none_or(|key| row.pub_id > key)
             })
             .take(PAGE_CAP)
             .cloned()
             .collect();
-        let next =
-            (rows.len() == PAGE_CAP).then(|| rows.last().expect("full page").rank.to_string());
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(&rows.last().unwrap().pub_id));
         Page::new(rows, next)
     }
 
-    fn quarantined_entries(
-        &self,
-        dev: &Pseudonym,
-        rank: u64,
-        _after: Option<Cursor>,
-    ) -> R<Page<GenerationEntryRow>> {
-        let rows: Vec<GenerationEntryRow> = self
-            .generation_entries
+    fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let rows: Vec<_> = self
+            .pins
             .values()
-            .filter(|e| {
-                e.device == *dev
-                    && e.rank == rank
-                    && matches!(e.entry_state, EntryState::Quarantined(_))
-            })
+            .filter(|row| row.expires_at <= now && after.is_none_or(|key| row.pin_id > key))
             .take(PAGE_CAP)
             .cloned()
             .collect();
-        Page::new(rows, None)
-    }
-
-    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
-        let after = after.as_deref().map(decode_object_cursor).transpose()?;
-        let rows: Vec<ObjectId> = self
-            .objects
-            .values()
-            .filter(|o| {
-                matches!(
-                    o.state,
-                    ObjectState::Live | ObjectState::DeletePending | ObjectState::ProtectedUnknown
-                ) && o.refcount == 0
-                    && o.unreferenced_since.is_some_and(|ts| ts <= older_than)
-                    && after.is_none_or(|key| o.object_id > key)
-            })
-            .map(|o| o.object_id)
-            .take(PAGE_CAP)
-            .collect();
-        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().expect("full page")));
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(&rows.last().unwrap().pin_id));
         Page::new(rows, next)
     }
 
@@ -1911,20 +1985,17 @@ impl AccountRows for MemRows {
         Ok(self.deletes.get(id).cloned())
     }
 
-    fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {
-        let rows: Vec<DeleteRow> = self.deletes.values().take(PAGE_CAP).cloned().collect();
-        Page::new(rows, None)
-    }
-
-    fn expired_nonces(&self, now: u64, _after: Option<Cursor>) -> R<Page<Nonce>> {
-        let rows: Vec<Nonce> = self
-            .nonces
-            .iter()
-            .filter(|(_, &seen_at)| seen_at <= now)
-            .map(|(&nonce, _)| nonce)
+    fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let rows: Vec<_> = self
+            .deletes
+            .values()
+            .filter(|row| after.is_none_or(|key| row.object_id > key))
             .take(PAGE_CAP)
+            .cloned()
             .collect();
-        Page::new(rows, None)
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(&rows.last().unwrap().object_id));
+        Page::new(rows, next)
     }
 
     fn object_refunded(&self, id: &ObjectId) -> R<bool> {
@@ -1973,8 +2044,42 @@ impl AccountRows for MemRows {
         if std::mem::take(&mut self.fail_next_batch) {
             return Err(RowsError::Storage("injected effect-batch fault".into()));
         }
+        // Validate on a private transaction so a late refusal rolls back every
+        // preceding effect, just as the SQL adapter's transaction does.
+        let mut transaction = self.clone();
+        transaction.apply_inner(effects)?;
+        *self = transaction;
+        Ok(())
+    }
+}
+
+impl MemRows {
+    fn apply_inner(&mut self, effects: &[Effect]) -> R<()> {
         for effect in effects {
             match effect {
+                Effect::ClearIndexChildren(id) | Effect::DeleteUnfinishedIndex(id) => {
+                    if self
+                        .index_registrations
+                        .get(id)
+                        .is_some_and(|registration| !registration.finalized)
+                    {
+                        let children: Vec<_> = self
+                            .index_members
+                            .keys()
+                            .filter(|(parent, _)| parent == id)
+                            .map(|(_, child)| *child)
+                            .collect();
+                        self.index_members.retain(|(parent, _), _| parent != id);
+                        for child in children {
+                            if let Some(parents) = self.index_parents.get_mut(&child) {
+                                parents.remove(id);
+                            }
+                        }
+                        if matches!(effect, Effect::DeleteUnfinishedIndex(_)) {
+                            self.index_registrations.remove(id);
+                        }
+                    }
+                }
                 Effect::UpsertIndexRegistration(row) => {
                     self.index_registrations.insert(row.index_id, row.clone());
                 }
@@ -2005,6 +2110,9 @@ impl AccountRows for MemRows {
                     self.objects.insert(obj.object_id, obj.clone());
                 }
                 Effect::InsertPending(pending) => {
+                    for rows in self.reservation_claims_map.values_mut() {
+                        rows.retain(|row| row.object_id != pending.object_id);
+                    }
                     self.pending_rows.insert(pending.object_id, pending.clone());
                     self.reservation_claims_map
                         .entry(pending.pub_id)
@@ -2054,11 +2162,13 @@ impl AccountRows for MemRows {
                 }
                 Effect::UpdateObjectRefcount { id, delta } => {
                     if let Some(obj) = self.objects.get_mut(id) {
-                        if *delta < 0 {
-                            obj.refcount = obj.refcount.saturating_sub((-*delta) as u64);
-                        } else {
-                            obj.refcount = obj.refcount.saturating_add(*delta as u64);
-                        }
+                        obj.refcount = obj
+                            .refcount
+                            .checked_add_signed(*delta)
+                            .filter(|count| *count <= MAX_SQL_INTEGER)
+                            .ok_or_else(|| {
+                                RowsError::Conflict("object_refcount_out_of_range".into())
+                            })?;
                     }
                 }
                 Effect::UpdateObjectUnreferencedSince { id, at } => {
@@ -2106,6 +2216,17 @@ impl AccountRows for MemRows {
                     // SqlRows rewrites the whole entry row on insert, which
                     // resets its `edges_seen` column to 0; mirror that.
                     self.entry_edges_seen.insert(key, 0);
+                }
+                Effect::SetEntryObjectCount {
+                    dev,
+                    rank,
+                    entry,
+                    count,
+                } => {
+                    require_sql_integer("object_count", *count)?;
+                    if let Some(row) = self.generation_entries.get_mut(&(*dev, *rank, *entry)) {
+                        row.object_count = *count;
+                    }
                 }
                 Effect::UpdateEntryEdgesSeen {
                     dev,
@@ -2206,10 +2327,16 @@ impl AccountRows for MemRows {
                 }
                 Effect::DeleteSupport { dev, rank, id } => {
                     self.support_rows.remove(&(*dev, *rank, *id));
-                    if let Some(rows) = self.object_gen_index.get_mut(id) {
-                        rows.remove(&(*dev, *rank));
-                        if rows.is_empty() {
-                            self.object_gen_index.remove(id);
+                    if self
+                        .generations
+                        .get(&(*dev, *rank))
+                        .is_none_or(|generation| generation.manifest_id != *id)
+                    {
+                        if let Some(rows) = self.object_gen_index.get_mut(id) {
+                            rows.remove(&(*dev, *rank));
+                            if rows.is_empty() {
+                                self.object_gen_index.remove(id);
+                            }
                         }
                     }
                 }
@@ -2235,17 +2362,50 @@ impl AccountRows for MemRows {
                     delta,
                 } => {
                     if let Some(s) = self.support_rows.get_mut(&(*dev, *rank, *id)) {
-                        if *delta < 0 {
-                            s.active_entries = s.active_entries.saturating_sub((-*delta) as u64);
-                        } else {
-                            s.active_entries = s.active_entries.saturating_add(*delta as u64);
-                        }
+                        s.active_entries = s
+                            .active_entries
+                            .checked_add_signed(*delta)
+                            .filter(|count| *count <= MAX_SQL_INTEGER)
+                            .ok_or_else(|| {
+                                RowsError::Conflict("support_active_entries_out_of_range".into())
+                            })?;
                     }
                 }
                 Effect::RecordNonce { nonce, seen_at } => {
                     self.nonces.insert(*nonce, *seen_at);
                 }
                 Effect::RecordRate { key, timestamp } => {
+                    let cutoff = timestamp.saturating_sub(crate::cloud::sync::SYNC_FRESHNESS_MS);
+                    let mut old: Vec<_> = self
+                        .rate_records
+                        .iter()
+                        .flat_map(|(key, times)| {
+                            times
+                                .iter()
+                                .filter(|time| **time < cutoff)
+                                .map(|time| (*time, key.clone()))
+                        })
+                        .collect();
+                    old.sort_by_key(|(at, _)| *at);
+                    for (at, key) in old.into_iter().take(PAGE_CAP) {
+                        if let Some(times) = self.rate_records.get_mut(&key) {
+                            if let Some(position) = times.iter().position(|time| *time == at) {
+                                times.remove(position);
+                            }
+                        }
+                    }
+                    let nonce_cutoff =
+                        timestamp.saturating_sub(crate::cloud::gateway::MAX_ENVELOPE_WINDOW_MS);
+                    let mut old: Vec<_> = self
+                        .nonces
+                        .iter()
+                        .filter(|(_, at)| **at < nonce_cutoff)
+                        .map(|(nonce, at)| (*at, *nonce))
+                        .collect();
+                    old.sort_unstable();
+                    for (_, nonce) in old.into_iter().take(PAGE_CAP) {
+                        self.nonces.remove(&nonce);
+                    }
                     self.rate_records
                         .entry(key.clone())
                         .or_default()
@@ -2282,6 +2442,38 @@ impl AccountRows for MemRows {
                     device,
                     object_id,
                 } => {
+                    let mut released = BTreeSet::from([*object_id]);
+                    if self
+                        .index_registrations
+                        .get(object_id)
+                        .is_some_and(|r| r.finalized)
+                    {
+                        let children: Vec<_> = self
+                            .index_members
+                            .range((*object_id, [0; 16])..=(*object_id, [255; 16]))
+                            .map(|(_, c)| c.child_id)
+                            .collect();
+                        released.extend(children.iter().copied());
+                        if self
+                            .index_registrations
+                            .get(object_id)
+                            .is_some_and(|r| r.level == IndexLevel::Super)
+                        {
+                            for child in children {
+                                if self
+                                    .index_registrations
+                                    .get(&child)
+                                    .is_some_and(|r| r.finalized && r.level == IndexLevel::Leaf)
+                                {
+                                    released.extend(
+                                        self.index_members
+                                            .range((child, [0; 16])..=(child, [255; 16]))
+                                            .map(|(_, c)| c.child_id),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Some(row) = self.session_roots_rows.get_mut(&(*session_ref, *device)) {
                         row.roots.retain(|root| root != object_id);
                     }
@@ -2291,6 +2483,17 @@ impl AccountRows for MemRows {
                         .is_some_and(|row| row.roots.is_empty())
                     {
                         self.session_roots_rows.remove(&(*session_ref, *device));
+                    }
+                    // A root may protect an entire two-level closure. Grace
+                    // starts when the final root protecting each object leaves.
+                    for id in released {
+                        if !self.session_root_protected(&id)? {
+                            if let Some(object) =
+                                self.objects.get_mut(&id).filter(|o| o.refcount == 0)
+                            {
+                                object.unreferenced_since = Some(self.request_now);
+                            }
+                        }
                     }
                 }
                 Effect::InsertSessionRoot {
@@ -2321,10 +2524,31 @@ impl AccountRows for MemRows {
                     self.retired_ids.insert(ret.object_id, ret.clone());
                 }
                 Effect::SetTask(task) => {
-                    self.tasks.insert(task.kind, task.clone());
+                    let key = publication_task_key(task.kind, task.cursor.as_deref())?;
+                    self.tasks.insert((task.kind, key), task.clone());
                 }
                 Effect::ClearTask(kind) => {
-                    self.tasks.remove(kind);
+                    let key = if is_publication_task(*kind) {
+                        effects
+                            .iter()
+                            .find_map(|effect| match effect {
+                                Effect::RemoveReservationHolds(id)
+                                | Effect::ClearPublicationReplay(id)
+                                | Effect::ClearStagedSettlement(id)
+                                | Effect::UpdateReservation { pub_id: id, .. } => {
+                                    Some(object_cursor(id))
+                                }
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                RowsError::InvalidInput(
+                                    "publication task clear has no publication".into(),
+                                )
+                            })?
+                    } else {
+                        String::new()
+                    };
+                    self.tasks.remove(&(*kind, key));
                 }
                 Effect::SetObjectRefunded { id, refunded } => {
                     if *refunded {
@@ -2361,6 +2585,13 @@ pub fn session_claim<S: AccountRows>(
         .session_provenance
         .as_ref()
         .ok_or_else(|| RowsError::InvalidInput("session_provenance_missing".into()))?;
+    require_sql_integer("now_ms", now_ms)?;
+    require_sql_integer("wire_len", claim.wire_len)?;
+    require_sql_integer("claim_seq", provenance.claim_seq)?;
+    require_sql_integer("first_seq", provenance.first_seq)?;
+    require_sql_integer("last_seq", provenance.last_seq)?;
+    require_sql_integer("account_generation", provenance.account_generation)?;
+    require_sql_integer("key_epoch", provenance.key_epoch)?;
     if claim.claim_expiry.is_none_or(|expiry| expiry <= now_ms) {
         return Err(RowsError::Conflict("claim_expired".into()));
     }
@@ -2368,7 +2599,7 @@ pub fn session_claim<S: AccountRows>(
         expiry
             > now_ms
                 .saturating_add(MAX_SESSION_CLAIM_TTL_MS)
-                .min(i64::MAX as u64)
+                .min(MAX_SQL_INTEGER)
     }) {
         return Err(RowsError::Conflict("claim_expiry_too_far".into()));
     }
@@ -2424,7 +2655,7 @@ pub fn session_claim<S: AccountRows>(
     registers.used_bytes = registers
         .used_bytes
         .checked_add(claim.wire_len)
-        .filter(|used| *used <= registers.quota_bytes)
+        .filter(|used| *used <= registers.quota_bytes && *used <= MAX_SQL_INTEGER)
         .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
     let watermark = SessionWatermark {
         session_ref: provenance.session_ref,
@@ -2503,7 +2734,7 @@ pub fn session_claim_expiry_effects(object_id: ObjectId, now_ms: u64) -> [Effect
 /// One session claim's recorded type, length and digest. The object stored in
 /// R2 (the object store) must match them before settlement may make the claim
 /// `Live`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct SessionSettleBinding {
     pub object_id: ObjectId,
     pub object_type: u8,
@@ -2611,42 +2842,70 @@ fn visit_settlement_ids<S: AccountRows>(
     ids: &[ObjectId],
     mut visit: impl FnMut(&ObjectId) -> R<()>,
 ) -> R<()> {
-    for id in ids.iter().collect::<BTreeSet<_>>() {
-        visit(id)?;
-        let Some(index) = rows.index_registration(id)? else {
-            continue;
-        };
-        if !index.finalized {
-            return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+    if ids.len() > crate::cloud::token::MAX_PROTECTED_UNION {
+        return Err(RowsError::InvalidInput("session_union_over_cap".into()));
+    }
+    let roots: Vec<_> = ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut visited = BTreeSet::new();
+    let mut once = |id: &ObjectId| {
+        if visited.insert(*id) {
+            visit(id)?;
         }
-        visit_index_children(rows, id, &mut |child| {
-            visit(&child.child_id)?;
-            if index.level == IndexLevel::Super {
-                visit_index_children(rows, &child.child_id, &mut |grandchild| {
-                    visit(&grandchild.child_id)
-                })?;
+        Ok(())
+    };
+    for root_chunk in roots.chunks(PAGE_CAP) {
+        let registrations = rows.index_registrations(&IdSet::new(root_chunk.to_vec())?)?;
+        if registrations.len() != root_chunk.len() {
+            return Err(RowsError::Storage(
+                "index_registration_batch_misaligned".into(),
+            ));
+        }
+        for (id, index) in root_chunk.iter().zip(registrations) {
+            once(id)?;
+            let Some(index) = index else {
+                continue;
+            };
+            if !index.finalized {
+                return Err(RowsError::Conflict("index_membership_unrecorded".into()));
             }
-            Ok(())
-        })?;
+            let children = read_index_children(rows, &index)?;
+            let mut leaves = BTreeMap::new();
+            if index.level == IndexLevel::Super {
+                for child_chunk in children.chunks(PAGE_CAP) {
+                    let registrations = rows.index_registrations(&IdSet::new(
+                        child_chunk.iter().map(|child| child.child_id).collect(),
+                    )?)?;
+                    if registrations.len() != child_chunk.len() {
+                        return Err(RowsError::Storage(
+                            "index_registration_batch_misaligned".into(),
+                        ));
+                    }
+                    for (child, registration) in child_chunk.iter().zip(registrations) {
+                        let leaf = registration
+                            .filter(|leaf| leaf.finalized && leaf.level == IndexLevel::Leaf)
+                            .ok_or_else(|| {
+                                RowsError::Conflict("index_membership_unrecorded".into())
+                            })?;
+                        leaves.insert(child.child_id, leaf);
+                    }
+                }
+            }
+            for child in children {
+                once(&child.child_id)?;
+                if let Some(leaf) = leaves.get(&child.child_id) {
+                    for grandchild in read_index_children(rows, leaf)? {
+                        once(&grandchild.child_id)?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
-}
-fn visit_index_children<S: AccountRows>(
-    rows: &S,
-    id: &ObjectId,
-    visit: &mut impl FnMut(&IndexChild) -> R<()>,
-) -> R<()> {
-    let mut after = None;
-    loop {
-        let page = rows.index_children(id, after)?;
-        for child in &page {
-            visit(child)?;
-        }
-        if page.len() < INDEX_ROWS_PER_CHUNK {
-            return Ok(());
-        }
-        after = page.last().map(|child| child.child_id);
-    }
 }
 
 /// R2 HEAD bindings for this session's unexpired, current-generation claims
@@ -2664,9 +2923,7 @@ pub fn session_settle_heads_needed<S: AccountRows>(
         if let SettleDecision::NeedsHead(binding) =
             settle_decision(rows, session_ref, object_id, generation, now_ms)?
         {
-            if !needed.contains(&binding) {
-                needed.push(binding);
-            }
+            needed.push(binding);
         }
         Ok(())
     })?;
@@ -2708,11 +2965,16 @@ pub fn session_settle<S: AccountRows>(
     now_ms: u64,
 ) -> R<(Vec<Effect>, SessionSettleReport)> {
     let generation = rows.registers()?.account_generation;
+    let union_ids: BTreeSet<_> = ids.iter().copied().collect();
     let mut effects = Vec::new();
+    let mut head_by_binding = BTreeMap::new();
+    for head in heads {
+        head_by_binding.entry(head.binding.clone()).or_insert(head);
+    }
     let mut report = SessionSettleReport::default();
     let mut seen = BTreeSet::new();
     visit_settlement_ids(rows, ids, |object_id| {
-        if !ids.contains(object_id)
+        if !union_ids.contains(object_id)
             && rows.object(object_id)?.is_none_or(|o| {
                 o.state != ObjectState::Claimed
                     || o.session_provenance
@@ -2737,9 +2999,8 @@ pub fn session_settle<S: AccountRows>(
                 });
             }
             SettleDecision::NeedsHead(binding) => {
-                let head = heads
-                    .iter()
-                    .find(|head| head.binding == binding)
+                let head = head_by_binding
+                    .get(&binding)
                     .ok_or_else(|| RowsError::Conflict("session_settle_head_stale".into()))?;
                 if head.matched {
                     report.settled.push(*object_id);
@@ -2768,11 +3029,13 @@ pub fn session_settle<S: AccountRows>(
     // keeping data.
     let existing = rows
         .session_roots(session_ref, holder)?
-        .map_or_else(Vec::new, |row| row.roots);
+        .map_or_else(Vec::new, |row| row.roots)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
     let added = report
         .settled
         .iter()
-        .filter(|id| ids.contains(id) && !existing.contains(id))
+        .filter(|id| union_ids.contains(*id) && !existing.contains(*id))
         .count();
     if existing.len().saturating_add(added) > MAX_SETTLEMENT_ROOTS {
         // Transient, not terminal: the device's next attestation shrinks the
@@ -2790,7 +3053,7 @@ pub fn session_settle<S: AccountRows>(
             id: *object_id,
             at: Some(now_ms),
         });
-        if ids.contains(object_id) && !existing.contains(object_id) {
+        if union_ids.contains(object_id) && !existing.contains(object_id) {
             effects.push(Effect::InsertSessionRoot {
                 session_ref: *session_ref,
                 device: *holder,
@@ -2898,19 +3161,22 @@ mod session_settle_tests {
             hash.update(&c.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: id,
             level,
             child_count: children.len() as u64,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(rows, declaration).unwrap())
+        rows.apply(&declare_index(rows, declaration, [1; 16]).unwrap())
             .unwrap();
         for chunk in children.chunks(INDEX_ROWS_PER_CHUNK) {
-            rows.apply(&register_index_chunk(rows, id, chunk).unwrap())
+            rows.apply(register_index_chunk(rows, id, chunk).unwrap().effects())
                 .unwrap();
         }
-        rows.apply(&finalize_index(rows, id).unwrap()).unwrap();
+        rows.apply(finalize_index(rows, id).unwrap().effects())
+            .unwrap();
     }
 
     #[test]
@@ -2928,16 +3194,22 @@ mod session_settle_tests {
             hash.update(&c.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: index,
             level: IndexLevel::Leaf,
             child_count: 61,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(&rows, declaration.clone()).unwrap())
+        rows.apply(&declare_index(&rows, declaration.clone(), [1; 16]).unwrap())
             .unwrap();
-        rows.apply(&register_index_chunk(&rows, index, &children[..30]).unwrap())
-            .unwrap();
+        rows.apply(
+            register_index_chunk(&rows, index, &children[..30])
+                .unwrap()
+                .effects(),
+        )
+        .unwrap();
         rows.apply(&[Effect::InsertSessionRoot {
             session_ref: SESSION,
             device: HOLDER,
@@ -2949,18 +3221,21 @@ mod session_settle_tests {
         assert!(session_settle_heads_needed(&rows, &SESSION, &[index], 2).is_err());
         let mut conflicting = declaration.clone();
         conflicting.child_count -= 1;
-        assert!(declare_index(&rows, conflicting).is_err());
-        assert!(declare_index(&rows, declaration.clone())
+        assert!(declare_index(&rows, conflicting, [1; 16]).is_err());
+        assert!(declare_index(&rows, declaration.clone(), [1; 16])
             .unwrap()
             .is_empty());
         for chunk in children.chunks(30) {
-            rows.apply(&register_index_chunk(&rows, index, chunk).unwrap())
+            rows.apply(register_index_chunk(&rows, index, chunk).unwrap().effects())
                 .unwrap();
         }
-        rows.apply(&finalize_index(&rows, index).unwrap()).unwrap();
+        rows.apply(finalize_index(&rows, index).unwrap().effects())
+            .unwrap();
         assert!(rows.session_root_protected(&children[60].child_id).unwrap());
-        assert!(declare_index(&rows, declaration).unwrap().is_empty());
-        assert!(finalize_index(&rows, index).unwrap().is_empty());
+        assert!(declare_index(&rows, declaration, [1; 16])
+            .unwrap()
+            .is_empty());
+        assert!(finalize_index(&rows, index).unwrap().effects().is_empty());
         assert!(register_index_chunk(
             &rows,
             index,
@@ -2973,16 +3248,18 @@ mod session_settle_tests {
         let super_id = [91; 16];
         let leaf = [92; 16];
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: super_id,
             level: IndexLevel::Super,
             child_count: 1,
             set_digest: *blake3::hash(&leaf).as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(&rows, declaration).unwrap())
+        rows.apply(&declare_index(&rows, declaration, [1; 16]).unwrap())
             .unwrap();
         rows.apply(
-            &register_index_chunk(
+            register_index_chunk(
                 &rows,
                 super_id,
                 &[IndexChild {
@@ -2990,12 +3267,13 @@ mod session_settle_tests {
                     kind: IndexChildKind::LeafIndex,
                 }],
             )
-            .unwrap(),
+            .unwrap()
+            .effects(),
         )
         .unwrap();
         assert!(finalize_index(&rows, super_id).is_err());
         register(&mut rows, leaf, IndexLevel::Leaf, vec![]);
-        rows.apply(&finalize_index(&rows, super_id).unwrap())
+        rows.apply(finalize_index(&rows, super_id).unwrap().effects())
             .unwrap();
     }
 
@@ -3511,6 +3789,8 @@ mod index_codec_tests {
     fn binary_index_codec_round_trip_and_caps() {
         let declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id: [9; 16],
                 level: IndexLevel::Super,
                 child_count: 448,
@@ -3581,4 +3861,28 @@ mod session_claim_wire_tests {
         old["object_id"] = serde_json::json!(([255; 16]));
         assert!(serde_json::from_value::<SessionClaimWire>(old).is_err());
     }
+}
+
+fn is_publication_task(kind: TaskKind) -> bool {
+    matches!(
+        kind,
+        TaskKind::HeadCas | TaskKind::ExpirySweep | TaskKind::PublicationMaterialize
+    )
+}
+fn publication_task_key(kind: TaskKind, cursor: Option<&str>) -> R<String> {
+    if !is_publication_task(kind) {
+        return Ok(String::new());
+    }
+    let cursor = cursor
+        .ok_or_else(|| RowsError::InvalidInput("publication task has no publication".into()))?;
+    let key = match kind {
+        TaskKind::HeadCas | TaskKind::ExpirySweep => cursor.split_once('|').map(|(key, _)| key),
+        TaskKind::PublicationMaterialize => {
+            Some(cursor.split_once(':').map_or(cursor, |(key, _)| key))
+        }
+        _ => unreachable!(),
+    }
+    .ok_or_else(|| RowsError::InvalidInput("publication task cursor is invalid".into()))?;
+    decode_object_cursor(key)?;
+    Ok(key.to_ascii_lowercase())
 }

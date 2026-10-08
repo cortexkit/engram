@@ -42,7 +42,6 @@ pub enum TokenError {
     OverCap,
     InvalidObjectType,
     InvalidSignature,
-    GenerationRegression,
     InvalidFold,
 }
 
@@ -243,14 +242,6 @@ impl TokenBody {
         Ok(token_hash(&self.canonical_bytes()?))
     }
 
-    pub fn hash(&self) -> Result<[u8; 32], TokenError> {
-        self.plaintext_hash()
-    }
-
-    pub fn header_body(&self) -> Result<TokenHeaderBody, TokenError> {
-        self.header_body_with_predecessor_hash([0; 32])
-    }
-
     /// Build the public ancestry header while explicitly naming its previous
     /// header. The token body keeps its separate plaintext predecessor hash;
     /// this additional field is only for the DO-visible header chain.
@@ -283,16 +274,6 @@ impl TokenBody {
             body: self.clone(),
             sig,
         })
-    }
-
-    pub fn reject_generation_regression(previous: &Self, next: &Self) -> Result<(), TokenError> {
-        if previous.account_id != next.account_id
-            || previous.session_ref != next.session_ref
-            || next.account_generation < previous.account_generation
-        {
-            return Err(TokenError::GenerationRegression);
-        }
-        Ok(())
     }
 }
 
@@ -463,10 +444,6 @@ impl TokenHeaderBody {
             }
         }
         Ok(out)
-    }
-
-    pub fn from_body(body: &TokenBody) -> Result<Self, TokenError> {
-        body.header_body()
     }
 }
 
@@ -799,8 +776,16 @@ mod tests {
         let key = SigningKey::from_bytes(&[42; 32]);
         let signed = body().sign(&key).unwrap();
         assert!(signed.verify(&key.verifying_key()));
-        let h =
-            AncestryHeader::sign(signed.body.header_body().unwrap(), [3; 32], None, &key).unwrap();
+        let h = AncestryHeader::sign(
+            signed
+                .body
+                .header_body_with_predecessor_hash([0; 32])
+                .unwrap(),
+            [3; 32],
+            None,
+            &key,
+        )
+        .unwrap();
         assert!(h.verify(&key.verifying_key()));
         assert_eq!(
             AncestryHeader::decode(&h.canonical_bytes().unwrap()).unwrap(),
@@ -870,10 +855,15 @@ mod tests {
     #[test]
     fn header_archive_round_trips_and_rejects_invalid_lengths() {
         let key = SigningKey::from_bytes(&[42; 32]);
-        let header = AncestryHeader::sign(body().header_body().unwrap(), [3; 32], None, &key)
-            .unwrap()
-            .canonical_bytes()
-            .unwrap();
+        let header = AncestryHeader::sign(
+            body().header_body_with_predecessor_hash([0; 32]).unwrap(),
+            [3; 32],
+            None,
+            &key,
+        )
+        .unwrap()
+        .canonical_bytes()
+        .unwrap();
         let archive = encode_header_archive(&[header.clone(), header.clone()]);
         assert_eq!(
             decode_header_archive(&archive).unwrap(),

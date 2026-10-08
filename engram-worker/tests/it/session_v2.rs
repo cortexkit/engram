@@ -655,7 +655,13 @@ fn token_cas_payload(
     };
     let blob = TokenBlob::seal(object_id, &[0x90; 32], &context, &[8; 24], &signed).unwrap();
     let blob_b3 = blob.wire_b3();
-    let header = AncestryHeader::sign(body.header_body().unwrap(), blob_b3, None, &key).unwrap();
+    let header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+        blob_b3,
+        None,
+        &key,
+    )
+    .unwrap();
     let header_hash = header.hash().unwrap();
     let payload = TokenCasRequest {
         expected_term: 1,

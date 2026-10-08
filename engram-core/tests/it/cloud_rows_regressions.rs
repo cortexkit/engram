@@ -223,6 +223,7 @@ fn shared_manifest_is_not_nominated_until_last_generation_deletes() {
         Effect::InsertGeneration(retained),
     ])
     .unwrap();
+    rows.set_request_time(2);
     rows.apply(&delete_generation(&rows, [1; 16], 1).unwrap())
         .unwrap();
     assert_eq!(

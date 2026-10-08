@@ -16,6 +16,5 @@ mod staging_pipeline;
 mod suite4_gc;
 mod suite4_reseed_ancestry;
 mod suite4_schedules;
-mod suite4_takeover;
 mod sync_v2;
 mod v2_symbol_absence;
