@@ -746,7 +746,6 @@ fn to_row(
     LeaseRow {
         session_ref,
         state: to_store_state(state.lease),
-        classification_blob: None,
         classification_term: Some(state.term),
         classification_token_hash: Some(state.base_token_hash),
         classification_cloud_durable: Some(matches!(state.pub_ok, PubOk::Ok)),
@@ -1411,7 +1410,7 @@ mod tests {
                 read_results: VecDeque::new(),
                 acquire_results: vec![Ok(AcquireReply {
                     term: 1,
-                    expiry_do_ms: u64::MAX,
+                    expiry_do_ms: wall_now_ms() + 100 * 365 * 24 * 60 * 60 * 1000,
                 })],
                 renew_results: VecDeque::new(),
                 release_results: VecDeque::new(),
