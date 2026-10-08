@@ -58,9 +58,10 @@ fn main() {
     if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
         return;
     }
-    // A dirty tree runs code HEAD does not describe, so the tree state travels
-    // with the commit and the provenance helper declines to attest it.
-    // Status must not refresh the watched index and trigger another build.
+    // A dirty tree runs code HEAD does not describe, so the build is stamped
+    // dirty and provenance reports no commit for it rather than attributing it
+    // to HEAD. Status runs without optional locks so it does not refresh the
+    // watched index and trigger another build.
     let Some(status) = git(
         &manifest_dir,
         &["--no-optional-locks", "status", "--porcelain"],

@@ -14,8 +14,9 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The metering facts name the build that measured them, so the commit must
-    // be re-read whenever it can change. Cargo caches a build script's output
+    // Usage records report the commit this Worker was built from as their
+    // meter version, so the commit must be re-read whenever it can change.
+    // Cargo caches a build script's output
     // until a watched path changes: watch HEAD (a checkout or detach), the
     // branch ref it points at (a commit or fast-forward), and packed-refs
     // (where git may move that ref). The index is refreshed by a commit even
