@@ -5332,7 +5332,7 @@ impl EngramState {
             "revoked": true,
             "rotation": "landed",
             "keyEpoch": wal.new_epoch,
-            "recoveryCode": material.code,
+            "recoveryCode": material.code.as_str(),
             "complete": false,
             "recoveryConfirmationRequired": true,
             "detail": "type the recovery code again with engram.recovery_confirm before treating rotation as complete",
@@ -7922,7 +7922,7 @@ const ROTATION_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-rotation-resum
 
 struct RotationMaterial {
     bmk: [u8; 32],
-    code: String,
+    code: zeroize::Zeroizing<String>,
     wrapper_locator: [u8; 32],
     wrapper_wire: Vec<u8>,
     control_record: Vec<u8>,
@@ -7964,7 +7964,7 @@ fn derived_genesis_code(
     account_id: &[u8; 16],
     keyset_id: &[u8; 16],
     derivation_seed: &[u8; 32],
-) -> String {
+) -> zeroize::Zeroizing<String> {
     engram_core::wrapper::generate_code(&derive_device_keyed_bytes(
         GENESIS_DERIVATION_CONTEXT,
         device_seed,
@@ -8010,7 +8010,7 @@ fn pending_genesis_response(
             "genesis_hash": engram_core::jwt::b64url_encode(&ks.control_head),
         },
         "devicePseudonym": hex16(&ks.device_pseudonym),
-        "recoveryCode": code,
+        "recoveryCode": code.as_str(),
         "wrapperLocator": hex32(&ks.wrapper_locator),
         "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
         "complete": false,
@@ -8040,7 +8040,7 @@ fn derived_rotation_code(
     ks: &keystore::Keystore,
     derivation_seed: &[u8; 32],
     new_epoch: u32,
-) -> String {
+) -> zeroize::Zeroizing<String> {
     engram_core::wrapper::generate_code(&derive_rotation_bytes(
         ks,
         derivation_seed,
@@ -8077,14 +8077,14 @@ fn pending_rotation_response(
                 "pending recovery code no longer matches its derivation".into(),
             ));
         }
-        response["recoveryCode"] = json!(code);
+        response["recoveryCode"] = json!(code.as_str());
     }
     Ok(response)
 }
 
 struct DerivedRotationPayload {
     bmk: [u8; 32],
-    code: String,
+    code: zeroize::Zeroizing<String>,
     recovery_authority: [u8; 32],
     wrapper_locator: [u8; 32],
     wrapper_wire: Vec<u8>,
@@ -12020,7 +12020,9 @@ impl EngramState {
         // Seal the manifest into staging alongside the chunks — it IS
         // one of the publication's upload objects, and the restore
         // path reads it back from here until cloud GETs exist.
-        let manifest_plaintext = commit.to_manifest_plaintext(&split.entries);
+        let manifest_plaintext = commit
+            .to_manifest_plaintext(&split.entries)
+            .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -20311,10 +20313,11 @@ mod tests {
             },
             &entries,
             &signer,
-        );
+        )
+        .unwrap();
         let pub_id = [0xb1; 16];
         let manifest_object_id = [0xb2; 16];
-        let plaintext = commit.to_manifest_plaintext(&entries);
+        let plaintext = commit.to_manifest_plaintext(&entries).unwrap();
         let manifest_context = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -28998,7 +29001,7 @@ mod tests {
         let wrong = state.recovery_confirm(&json!({ "code": "00000000" }));
         assert_eq!(wrong.unwrap_err().0, "recovery_code_invalid");
         assert!(store.pending_recovery_confirm().unwrap().is_some());
-        let right = state.recovery_confirm(&json!({ "code": code }));
+        let right = state.recovery_confirm(&json!({ "code": code.as_str() }));
         assert_eq!(right.unwrap()["complete"], json!(true));
         assert!(store.pending_recovery_confirm().unwrap().is_none());
         let _ = std::fs::remove_dir_all(path);
@@ -29996,8 +29999,9 @@ mod manifest_closure_limit_tests {
             header,
             &entries,
             &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
-        );
-        let body = commit.to_manifest_plaintext(&entries);
+        )
+        .unwrap();
+        let body = commit.to_manifest_plaintext(&entries).unwrap();
         let ctx = ObjectContext {
             account_id: [1; 16],
             keyset_id: [2; 16],

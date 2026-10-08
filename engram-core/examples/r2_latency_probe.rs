@@ -89,7 +89,8 @@ fn main() {
     let mut nonce = [0u8; 24];
     getrandom::getrandom(&mut idem).unwrap();
     getrandom::getrandom(&mut nonce).unwrap();
-    let body = client_ops::device_auth(&key, &context, "engram-worker", 900, idem, nonce);
+    let body = client_ops::device_auth(&key, &context, "engram-worker", 900, idem, nonce)
+        .expect("fixed ASCII audience");
 
     let body_path = std::env::temp_dir().join("engram-r2-probe-mint.bin");
     std::fs::write(&body_path, &body).expect("stage mint body");

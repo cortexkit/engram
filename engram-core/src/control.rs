@@ -20,7 +20,7 @@
 //! invalid for new signatures from that seq forward. Revocation breaks
 //! the binding; re-enrollment mints a fresh pseudonym.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
 
 pub const CTX_CONTROL: &str = "engram/v1/control";
@@ -289,24 +289,43 @@ impl LifecycleAct {
         (rest.len() == len).then_some(act)
     }
 
-    /// The act's list entries, as raw bytes, when it carries a batch. Used by
-    /// the verifier to refuse empty, oversized and duplicated batches.
-    fn batch_keys(&self) -> Option<Vec<Vec<u8>>> {
-        match self {
-            Self::ReleaseEntryFloors { floors } => Some(
-                floors
-                    .iter()
-                    .map(|floor| [floor.device.as_slice(), floor.entry.as_slice()].concat())
-                    .collect(),
-            ),
+    /// Check bounded lifecycle batches using fixed-width stack keys. This avoids
+    /// allocating a vector and tree node for every entry in a signed batch.
+    fn batch_is_valid(&self) -> Option<bool> {
+        let mut keys = [[0u8; 32]; LIFECYCLE_BATCH_MAX];
+        let count = match self {
+            Self::ReleaseEntryFloors { floors } => {
+                if floors.is_empty() || floors.len() > LIFECYCLE_BATCH_MAX {
+                    return Some(false);
+                }
+                for (key, floor) in keys.iter_mut().zip(floors) {
+                    key[..16].copy_from_slice(&floor.device);
+                    key[16..].copy_from_slice(&floor.entry);
+                }
+                floors.len()
+            }
             Self::ReclaimUnknown { objects } => {
-                Some(objects.iter().map(|object| object.to_vec()).collect())
+                if objects.is_empty() || objects.len() > LIFECYCLE_BATCH_MAX {
+                    return Some(false);
+                }
+                for (key, object) in keys.iter_mut().zip(objects) {
+                    key[..16].copy_from_slice(object);
+                }
+                objects.len()
             }
             Self::ReseedOverride { devices, .. } => {
-                Some(devices.iter().map(|device| device.to_vec()).collect())
+                if devices.is_empty() || devices.len() > LIFECYCLE_BATCH_MAX {
+                    return Some(false);
+                }
+                for (key, device) in keys.iter_mut().zip(devices) {
+                    key[..16].copy_from_slice(device);
+                }
+                devices.len()
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        keys[..count].sort_unstable();
+        Some(keys[..count].windows(2).all(|pair| pair[0] != pair[1]))
     }
 }
 
@@ -637,7 +656,7 @@ pub enum ChainError {
 /// Callers that only need the current roster can feed one record at a time and
 /// retain the current roster and historical pseudonyms instead of materializing
 /// the whole chain; revoked pseudonyms cannot be rebound to new devices.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RosterFold {
     state: RosterState,
     next_seq: u64,
@@ -646,6 +665,41 @@ pub struct RosterFold {
 }
 
 impl RosterFold {
+    /// Admit a newly submitted record. Historical replay deliberately omits
+    /// the key-strength policy so old, accepted additions remain readable.
+    pub fn push_new(&mut self, r: &ControlRecord) -> Result<(), ChainError> {
+        let check = |bytes: &[u8; 32]| {
+            VerifyingKey::from_bytes(bytes)
+                .ok()
+                .filter(|key| !key.is_weak())
+                .ok_or(ChainError::Invalid {
+                    seq: r.seq,
+                    why: "new key must be a non-weak Ed25519 point",
+                })
+                .map(|_| ())
+        };
+        match &r.body {
+            RecordBody::Genesis {
+                recovery_authority_pubkey,
+                ..
+            } => {
+                check(&r.signer_pubkey)?;
+                check(recovery_authority_pubkey)?;
+            }
+            RecordBody::RosterAdd { new_pubkey, .. }
+            | RecordBody::RosterRekey { new_pubkey, .. } => check(new_pubkey)?,
+            RecordBody::RecoveryReset {
+                new_device_pubkey, ..
+            } => check(new_device_pubkey)?,
+            RecordBody::KeyRotate {
+                new_recovery_authority_pubkey,
+                ..
+            } => check(new_recovery_authority_pubkey)?,
+            _ => {}
+        }
+        self.push(r)
+    }
+
     pub fn push(&mut self, r: &ControlRecord) -> Result<(), ChainError> {
         let seq = self.next_seq;
         if r.seq != seq {
@@ -668,7 +722,7 @@ impl RosterFold {
         let vk = VerifyingKey::from_bytes(&r.signer_pubkey)
             .map_err(|_| ChainError::BadSignature { seq })?;
         let sig = Signature::from_slice(&r.sig).map_err(|_| ChainError::BadSignature { seq })?;
-        if vk.verify(&digest, &sig).is_err() {
+        if vk.verify_strict(&digest, &sig).is_err() {
             return Err(ChainError::BadSignature { seq });
         }
 
@@ -742,7 +796,7 @@ impl RosterFold {
                 if !self.state.devices.contains_key(&r.signer_pubkey) {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
-                if *new_key_epoch != self.state.key_epoch + 1 {
+                if self.state.key_epoch.checked_add(1) != Some(*new_key_epoch) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "epoch must advance by one",
@@ -837,20 +891,11 @@ impl RosterFold {
                 if !authorised {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
-                if let Some(keys) = act.batch_keys() {
-                    if keys.is_empty() || keys.len() > LIFECYCLE_BATCH_MAX {
-                        return Err(ChainError::Invalid {
-                            seq,
-                            why: "lifecycle batch must hold 1..=LIFECYCLE_BATCH_MAX entries",
-                        });
-                    }
-                    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
-                    if distinct.len() != keys.len() {
-                        return Err(ChainError::Invalid {
-                            seq,
-                            why: "lifecycle batch repeats an entry",
-                        });
-                    }
+                if act.batch_is_valid() == Some(false) {
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "lifecycle batch must be bounded, nonempty and unique",
+                    });
                 }
             }
         }
@@ -903,6 +948,20 @@ pub fn verify_chain(records: &[ControlRecord]) -> Result<RosterState, ChainError
     replay_chain(records, None).map(|(state, _)| state)
 }
 
+/// Replay accepted history, then apply the stronger new-key admission policy
+/// only to the proposed append.
+pub fn verify_append(
+    records: &[ControlRecord],
+    proposed: &ControlRecord,
+) -> Result<RosterState, ChainError> {
+    let mut fold = RosterFold::default();
+    for record in records {
+        fold.push(record)?;
+    }
+    fold.push_new(proposed)?;
+    fold.finish()
+}
+
 /// Return the roster state at the record identified by `head_hash`.
 /// Historical authorization is fail-closed when the claimed control head is
 /// not part of the verified chain.
@@ -917,6 +976,91 @@ pub fn roster_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_regression_new_keys_reject_without_rewriting_history() {
+        let d = key(1);
+        let rec = key(9);
+        let g = genesis(&d, &rec);
+        let mut weak = [0; 32];
+        weak[0] = 1;
+        for (signer, body) in [
+            (
+                &d,
+                RecordBody::RosterAdd {
+                    new_pubkey: weak,
+                    device_pseudonym: [2; 16],
+                    ts: 1,
+                },
+            ),
+            (
+                &rec,
+                RecordBody::RecoveryReset {
+                    new_device_pubkey: weak,
+                    device_pseudonym: [2; 16],
+                    recovery_authority_pubkey: pk(&rec),
+                    wrapper_epoch: 0,
+                    ts: 1,
+                },
+            ),
+            (
+                &d,
+                RecordBody::RosterRekey {
+                    old_pubkey: pk(&d),
+                    new_pubkey: weak,
+                    device_pseudonym: [1; 16],
+                    ts: 1,
+                },
+            ),
+        ] {
+            let proposed = sign_record(record_hash(&g), 1, signer, body);
+            assert!(
+                verify_chain(&[g.clone(), proposed.clone()]).is_ok(),
+                "accepted additions remain readable"
+            );
+            assert!(
+                verify_append(std::slice::from_ref(&g), &proposed).is_err(),
+                "new weak keys must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn security_regression_weak_control_signature_rejects() {
+        let mut r = genesis(&key(1), &key(9));
+        r.signer_pubkey = [0; 32];
+        r.signer_pubkey[0] = 1;
+        r.sig = [0; 64];
+        r.sig[0] = 1;
+        assert_eq!(verify_chain(&[r]), Err(ChainError::BadSignature { seq: 0 }));
+    }
+
+    #[test]
+    fn security_regression_epoch_exhaustion_is_error() {
+        let d = key(1);
+        let mut fold = RosterFold::default();
+        fold.push(&genesis(&d, &key(9))).unwrap();
+        fold.state.key_epoch = u32::MAX;
+        let r = sign_record(
+            fold.state.head,
+            1,
+            &d,
+            RecordBody::KeyRotate {
+                new_key_epoch: 0,
+                new_wrapper_locator: [0; 32],
+                new_wrapper_ct_hash: [0; 32],
+                new_recovery_authority_pubkey: pk(&key(9)),
+                bmk_commitment: [7; 32],
+                ts: 2,
+            },
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fold.push(&r)));
+        assert!(
+            result.is_ok_and(|r| r.is_err()),
+            "exhausted epochs must return an error, not wrap or panic"
+        );
+        assert_ne!(fold.state.bmk_commitments[&0], [7; 32]);
+    }
 
     #[test]
     fn revoked_pseudonym_cannot_be_reenrolled() {

@@ -2513,7 +2513,7 @@ impl WorkerClient {
             900,
             idempotency,
             nonce,
-        );
+        )?;
         let response = self.post_device_auth(account_id, body)?;
         if response.status != 200 {
             return Err(format!(

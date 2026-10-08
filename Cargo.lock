@@ -534,6 +534,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "thiserror",
  "unicode-normalization",
  "x25519-dalek",

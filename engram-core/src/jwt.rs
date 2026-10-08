@@ -14,7 +14,7 @@
 //! ~hundred lines it saves (and the alg-confusion class disappears by
 //! construction: anything but EdDSA is rejected at parse).
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JwtError {
@@ -138,7 +138,7 @@ pub fn verify_attestation(
     // verify_jwt: it is issuance policy, and policy belongs at the call
     // site where it can be read. Production passes
     // ATTESTATION_MAX_LIFETIME_SECS from exactly one place.
-    let claims = verify_jwt(
+    let (claims, body) = verify_jwt_payload(
         token,
         jwks,
         expected_iss,
@@ -146,12 +146,6 @@ pub fn verify_attestation(
         now_unix,
         max_lifetime_secs,
     )?;
-    // Re-parse the payload for purpose + tuple (verify_jwt already
-    // proved the signature, so re-decoding is safe).
-    let payload = token.split('.').nth(1).ok_or(JwtError::Malformed)?;
-    let body: serde_json::Value =
-        serde_json::from_slice(&b64url_decode(payload).ok_or(JwtError::Malformed)?)
-            .map_err(|_| JwtError::Malformed)?;
     if body["purpose"].as_str() != Some(ENGRAM_ENABLE_PURPOSE) {
         return Err(JwtError::BadBinding);
     }
@@ -207,6 +201,25 @@ pub fn verify_jwt(
     now_unix: u64,
     max_lifetime_secs: u64,
 ) -> Result<Claims, JwtError> {
+    verify_jwt_payload(
+        token,
+        jwks,
+        expected_iss,
+        expected_aud,
+        now_unix,
+        max_lifetime_secs,
+    )
+    .map(|(claims, _)| claims)
+}
+
+fn verify_jwt_payload(
+    token: &str,
+    jwks: &[JwksKey],
+    expected_iss: &str,
+    expected_aud: &str,
+    now_unix: u64,
+    max_lifetime_secs: u64,
+) -> Result<(Claims, serde_json::Value), JwtError> {
     let mut parts = token.split('.');
     let (h, p, s) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(h), Some(p), Some(s), None) => (h, p, s),
@@ -218,6 +231,14 @@ pub fn verify_jwt(
     if header["alg"] != "EdDSA" {
         return Err(JwtError::BadAlg);
     }
+    // No JOSE critical extensions are implemented; treating them as ignorable
+    // would authenticate bytes under semantics the issuer did not specify.
+    if header
+        .get("crit")
+        .is_some_and(|crit| !crit.as_array().is_some_and(|list| list.is_empty()))
+    {
+        return Err(JwtError::Malformed);
+    }
     let kid = header["kid"].as_str().ok_or(JwtError::Malformed)?;
     let key = jwks
         .iter()
@@ -228,7 +249,7 @@ pub fn verify_jwt(
     let sig_bytes = b64url_decode(s).ok_or(JwtError::Malformed)?;
     let sig = Signature::from_slice(&sig_bytes).map_err(|_| JwtError::Malformed)?;
     let signed = format!("{h}.{p}");
-    key.verify(signed.as_bytes(), &sig)
+    key.verify_strict(signed.as_bytes(), &sig)
         .map_err(|_| JwtError::BadSignature)?;
 
     // Claims are read ONLY after the signature verifies.
@@ -245,10 +266,17 @@ pub fn verify_jwt(
     if claims["iss"].as_str() != Some(expected_iss) {
         return Err(JwtError::WrongIssuer);
     }
-    if claims["aud"].as_str() != Some(expected_aud) {
+    if claims["aud"].as_str() != Some(expected_aud)
+        && !claims["aud"].as_array().is_some_and(|audiences| {
+            audiences.iter().all(|aud| aud.is_string())
+                && audiences
+                    .iter()
+                    .any(|aud| aud.as_str() == Some(expected_aud))
+        })
+    {
         return Err(JwtError::WrongAudience);
     }
-    let exp = claims["exp"].as_u64().ok_or(JwtError::Expired)?;
+    let exp = claims["exp"].as_u64().ok_or(JwtError::Malformed)?;
     if now_unix >= exp {
         return Err(JwtError::Expired);
     }
@@ -287,10 +315,13 @@ pub fn verify_jwt(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(Claims {
-        sub: sub.to_string(),
-        ent,
-    })
+    Ok((
+        Claims {
+            sub: sub.to_string(),
+            ent,
+        },
+        claims,
+    ))
 }
 
 /// Base64url (RFC 4648 §5, no padding) decode.
@@ -357,6 +388,61 @@ pub fn b64url_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_regression_jwt_critical_extension_rejects() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let h = b64url_encode(br#"{"alg":"EdDSA","kid":"key","crit":["unknown"],"unknown":true}"#);
+        let p = b64url_encode(br#"{"iss":"issuer","aud":"aud","sub":"account","iat":1,"exp":10}"#);
+        let signed = format!("{h}.{p}");
+        let token = format!(
+            "{signed}.{}",
+            b64url_encode(&key.sign(signed.as_bytes()).to_bytes())
+        );
+        assert_eq!(
+            verify_jwt(
+                &token,
+                &[JwksKey {
+                    kid: "key".into(),
+                    key: key.verifying_key()
+                }],
+                "issuer",
+                "aud",
+                2,
+                900
+            ),
+            Err(JwtError::Malformed)
+        );
+    }
+
+    #[test]
+    fn security_regression_weak_jwt_signature_rejects() {
+        let mut public = [0; 32];
+        public[0] = 1;
+        let mut sig = [0; 64];
+        sig[0] = 1;
+        let token = format!(
+            "{}.{}.{}",
+            b64url_encode(br#"{"alg":"EdDSA","kid":"weak"}"#),
+            b64url_encode(br#"{"iss":"issuer","aud":"aud","sub":"account","iat":1,"exp":10}"#),
+            b64url_encode(&sig)
+        );
+        assert_eq!(
+            verify_jwt(
+                &token,
+                &[JwksKey {
+                    kid: "weak".into(),
+                    key: VerifyingKey::from_bytes(&public).unwrap()
+                }],
+                "issuer",
+                "aud",
+                2,
+                900
+            ),
+            Err(JwtError::BadSignature)
+        );
+    }
     use ed25519_dalek::{Signer, SigningKey};
 
     /// A static signed fixture, the shape CKCRED publishes: one JWKS

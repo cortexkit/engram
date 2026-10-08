@@ -160,7 +160,7 @@ fn check_or_write(name: &str, content: &str) {
 fn vector_entry_pseudonym() {
     let key = engram_core::account::derive_entry_pseudonym_key(&[0x42; 32]);
     let pseudonym = engram_core::account::entry_pseudonym(&key, "configs/tree");
-    let lines = format!("key {}\npseudonym {}\n", hex(&key), hex(&pseudonym));
+    let lines = format!("key {}\npseudonym {}\n", hex(key.as_ref()), hex(&pseudonym));
     check_or_write("entry_pseudonym.txt", &lines);
 }
 
@@ -261,19 +261,22 @@ fn vector_commit_encoding() {
         checkpoint_anchors: vec![],
         header_archives: vec![],
     };
-    let sc = SignedCommit::build(header, &entries, &key);
+    let sc = SignedCommit::build(header, &entries, &key).unwrap();
     assert!(sc.verify(&key.verifying_key()));
 
     let mut text = String::new();
-    text.push_str(&format!("header {}\n", hex(&encode_header(&sc.header))));
-    text.push_str(&format!("body {}\n", hex(&encode_body(&entries))));
+    text.push_str(&format!(
+        "header {}\n",
+        hex(&encode_header(&sc.header).unwrap())
+    ));
+    text.push_str(&format!("body {}\n", hex(&encode_body(&entries).unwrap())));
     text.push_str(&format!("entries_hash {}\n", hex(&sc.header.entries_hash)));
     text.push_str(&format!("state_root {}\n", hex(&sc.header.state_root)));
     text.push_str(&format!("commit_hash {}\n", hex(&sc.commit_hash())));
     text.push_str(&format!("sig {}\n", hex(&sc.sig)));
     text.push_str(&format!(
         "manifest_plaintext {}\n",
-        hex(&sc.to_manifest_plaintext(&entries))
+        hex(&sc.to_manifest_plaintext(&entries).unwrap())
     ));
 
     let path = vec_dir().join("commit.txt");
@@ -285,6 +288,93 @@ fn vector_commit_encoding() {
         pinned, text,
         "§6 commit encoding drifted — this requires fmt=2 + NEW vectors, never an edit"
     );
+}
+
+/// Verify the signatures stored on disk, not newly generated substitutes.
+#[test]
+fn recorded_signatures_accept_strict_verification() {
+    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+    let unhex = |text: &str| -> Vec<u8> {
+        text.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    };
+    let recorded = fs::read_to_string(vec_dir().join("control_chain.txt")).unwrap();
+    let mut count = 0;
+    for line in recorded.lines().filter(|line| line.starts_with("seq=")) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let canonical = unhex(fields[1].strip_prefix("canonical=").unwrap());
+        let signature =
+            Signature::from_slice(&unhex(fields[2].strip_prefix("sig=").unwrap())).unwrap();
+        let key = VerifyingKey::from_bytes(canonical[41..73].try_into().unwrap()).unwrap();
+        let mut hash = blake3::Hasher::new();
+        hash.update(engram_core::control::CTX_CONTROL.as_bytes());
+        hash.update(&canonical);
+        key.verify_strict(hash.finalize().as_bytes(), &signature)
+            .unwrap();
+        count += 1;
+    }
+    assert_eq!(count, 7);
+    let recorded = fs::read_to_string(vec_dir().join("commit.txt")).unwrap();
+    let field = |name: &str| {
+        unhex(
+            recorded
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap(),
+        )
+    };
+    SigningKey::from_bytes(&[0x42; 32])
+        .verifying_key()
+        .verify_strict(
+            &field("commit_hash "),
+            &Signature::from_slice(&field("sig ")).unwrap(),
+        )
+        .unwrap();
+
+    use engram_core::jwt::{b64url_decode, parse_jwks};
+    let mut token_count = 0;
+    for (raw, field, names) in [
+        (
+            include_str!("../fixtures/account-jwt-sample.json"),
+            "account_jwt_samples",
+            vec!["valid", "expired", "wrong_aud"],
+        ),
+        (
+            include_str!("../fixtures/engram-attestation-sample.json"),
+            "attestation_samples",
+            vec!["valid", "expired", "resting_account_jwt"],
+        ),
+        (
+            include_str!("../fixtures/two-key-overlap-samples.json"),
+            "samples",
+            vec!["old_key_valid", "new_key_valid"],
+        ),
+    ] {
+        let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let keys = parse_jwks(&fixture["jwks"].to_string()).unwrap();
+        for name in names {
+            let token = fixture[field][name].as_str().unwrap();
+            let parts: Vec<_> = token.split('.').collect();
+            assert_eq!(parts.len(), 3);
+            let header: serde_json::Value =
+                serde_json::from_slice(&b64url_decode(parts[0]).unwrap()).unwrap();
+            let key = &keys
+                .iter()
+                .find(|key| header["kid"].as_str() == Some(&key.kid))
+                .unwrap()
+                .key;
+            let signature = Signature::from_slice(&b64url_decode(parts[2]).unwrap()).unwrap();
+            key.verify_strict(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+                .unwrap();
+            token_count += 1;
+        }
+    }
+    // Signature compatibility is independent of audience or expiry policy.
+    assert_eq!(token_count, 8);
 }
 
 /// Control-chain golden vector (§6.6): a valid chain exercising all

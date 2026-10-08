@@ -202,11 +202,13 @@ impl Device {
 
 /// Publish a journal as the module does and return the manifest entries.
 fn publish(journal: &Journal, head: &DedupMap) -> Vec<Entry> {
+    // Indirect page-map/slab support uploads too; the length inventory must
+    // describe the full closure, not just the manifest's direct references.
     let wire: Vec<([u8; 16], u64)> = journal
         .entries
         .values()
         .flatten()
-        .flat_map(|item| &item.chunks)
+        .flat_map(|item| item.chunks.iter().chain(&item.closure_only))
         .map(|reference| (reference.object_id, reference.wire_len.unwrap()))
         .collect::<BTreeMap<_, _>>()
         .into_iter()

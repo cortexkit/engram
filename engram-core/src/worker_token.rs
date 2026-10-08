@@ -4,7 +4,7 @@
 //! no clock, storage, or network access: callers provide the signing seed and
 //! current time, while edge code supplies the trusted verification keys.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::jwt::{b64url_decode, b64url_encode, JwksKey};
 
@@ -33,6 +33,8 @@ pub enum WorkerTokenError {
     UnknownKid,
     BadSignature,
     Expired,
+    FutureIssued,
+    NotYetValid,
     TtlTooLong,
     BadClaim,
 }
@@ -41,46 +43,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn hex_decode<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
-        out[index] = ((high << 4) | low) as u8;
-    }
-    Some(out)
-}
-
 fn key_id(key: &VerifyingKey) -> String {
     format!(
         "ewt-{}",
         hex(&blake3::hash(&key.to_bytes()).as_bytes()[..4])
-    )
-}
-
-/// Mint a compact JWS.  JWT NumericDate values are seconds; the public API
-/// accepts milliseconds so callers can use the same clock as the gateway.
-pub fn mint(
-    seed32: [u8; 32],
-    account_id16: [u8; 16],
-    device_pseudonym16: [u8; 16],
-    generation: u32,
-    now_ms: u64,
-    ttl_s: u64,
-    jti16: [u8; 16],
-) -> String {
-    mint_for_audience(
-        seed32,
-        account_id16,
-        device_pseudonym16,
-        generation,
-        now_ms,
-        ttl_s,
-        jti16,
-        WORKER_TOKEN_AUD,
     )
 }
 
@@ -170,6 +136,12 @@ pub fn verify(
     if header["typ"] != WORKER_TOKEN_TYP {
         return Err(WorkerTokenError::BadType);
     }
+    if header
+        .get("crit")
+        .is_some_and(|crit| !crit.as_array().is_some_and(|list| list.is_empty()))
+    {
+        return Err(WorkerTokenError::Malformed);
+    }
     let kid = header["kid"].as_str().ok_or(WorkerTokenError::Malformed)?;
     let key = jwks_keys
         .iter()
@@ -184,7 +156,7 @@ pub fn verify(
     let signature =
         Signature::from_slice(&b64url_decode(signature_wire).ok_or(WorkerTokenError::Malformed)?)
             .map_err(|_| WorkerTokenError::Malformed)?;
-    key.verify(
+    key.verify_strict(
         format!("{header_wire}.{payload_wire}").as_bytes(),
         &signature,
     )
@@ -199,18 +171,30 @@ pub fn verify(
     let iss = payload["iss"].as_str().ok_or(WorkerTokenError::BadClaim)?;
     let aud = payload["aud"].as_str().ok_or(WorkerTokenError::BadClaim)?;
     let sub = payload["sub"].as_str().ok_or(WorkerTokenError::BadClaim)?;
-    let device_pseudonym = hex_decode(payload["dev"].as_str().ok_or(WorkerTokenError::BadClaim)?)
-        .ok_or(WorkerTokenError::BadClaim)?;
+    let device_pseudonym =
+        crate::wire_hex::decode(payload["dev"].as_str().ok_or(WorkerTokenError::BadClaim)?)
+            .ok_or(WorkerTokenError::BadClaim)?;
     let generation = payload["gen"].as_u64().ok_or(WorkerTokenError::BadClaim)?;
     let generation = u32::try_from(generation).map_err(|_| WorkerTokenError::BadClaim)?;
     let iat = payload["iat"].as_u64().ok_or(WorkerTokenError::BadClaim)?;
     let exp = payload["exp"].as_u64().ok_or(WorkerTokenError::BadClaim)?;
-    let jti = hex_decode(payload["jti"].as_str().ok_or(WorkerTokenError::BadClaim)?)
+    let jti = crate::wire_hex::decode(payload["jti"].as_str().ok_or(WorkerTokenError::BadClaim)?)
         .ok_or(WorkerTokenError::BadClaim)?;
     if exp <= now_ms / 1_000 {
         return Err(WorkerTokenError::Expired);
     }
-    if iat > now_ms / 1_000 || exp < iat || exp - iat > MAX_TTL_S {
+    if exp <= iat {
+        return Err(WorkerTokenError::BadClaim);
+    }
+    if iat > now_ms / 1_000 {
+        return Err(WorkerTokenError::FutureIssued);
+    }
+    if let Some(nbf) = payload.get("nbf") {
+        if nbf.as_u64().ok_or(WorkerTokenError::BadClaim)? > now_ms / 1_000 {
+            return Err(WorkerTokenError::NotYetValid);
+        }
+    }
+    if exp - iat > MAX_TTL_S {
         return Err(WorkerTokenError::TtlTooLong);
     }
     Ok(WorkerTokenClaims {
@@ -229,6 +213,56 @@ pub fn verify(
 mod tests {
     use super::*;
 
+    #[test]
+    fn security_regression_worker_not_before_rejects() {
+        let seed = [8; 32];
+        let token = mint_for_audience_suffix(
+            seed,
+            [1; 16],
+            [2; 16],
+            0,
+            1_000_000,
+            60,
+            [3; 16],
+            "engram-worker",
+        );
+        let parts: Vec<_> = token.split('.').collect();
+        let mut p: serde_json::Value =
+            serde_json::from_slice(&b64url_decode(parts[1]).unwrap()).unwrap();
+        p["nbf"] = serde_json::json!(1002);
+        let signed = format!("{}.{}", parts[0], b64url_encode(p.to_string().as_bytes()));
+        let token = format!(
+            "{signed}.{}",
+            b64url_encode(
+                &SigningKey::from_bytes(&seed)
+                    .sign(signed.as_bytes())
+                    .to_bytes()
+            )
+        );
+        assert!(verify(&keys(seed), &token, 1_000_001).is_err());
+    }
+
+    #[test]
+    fn security_regression_weak_worker_signature_rejects() {
+        let mut public = [0; 32];
+        public[0] = 1;
+        let key = VerifyingKey::from_bytes(&public).unwrap();
+        let mut sig = [0; 64];
+        sig[0] = 1;
+        let token = format!("{}.{}.{}", b64url_encode(serde_json::json!({"alg":"EdDSA","typ":WORKER_TOKEN_TYP,"kid":key_id(&key)}).to_string().as_bytes()), b64url_encode(serde_json::json!({"iss":WORKER_TOKEN_ISS,"aud":WORKER_TOKEN_AUD,"sub":"01","dev":hex(&[2;16]),"gen":0,"iat":1,"exp":10,"jti":hex(&[3;16])}).to_string().as_bytes()), b64url_encode(&sig));
+        assert_eq!(
+            verify(
+                &[JwksKey {
+                    kid: key_id(&key),
+                    key
+                }],
+                &token,
+                2000
+            ),
+            Err(WorkerTokenError::BadSignature)
+        );
+    }
+
     fn keys(seed: [u8; 32]) -> Vec<JwksKey> {
         let key = SigningKey::from_bytes(&seed).verifying_key();
         vec![JwksKey {
@@ -240,7 +274,7 @@ mod tests {
     #[test]
     fn deterministic_vector_round_trips() {
         let seed = [7u8; 32];
-        let token = mint(
+        let token = mint_for_audience_suffix(
             seed,
             [1u8; 16],
             [2u8; 16],
@@ -248,6 +282,7 @@ mod tests {
             1_700_000_123_456,
             900,
             [4u8; 16],
+            "engram-worker",
         );
         let claims = verify(&keys(seed), &token, 1_700_000_124_000).unwrap();
         assert_eq!(claims.iss, WORKER_TOKEN_ISS);
@@ -281,12 +316,30 @@ mod tests {
     #[test]
     fn rejects_wrong_type_and_oversized_ttl() {
         let seed = [8u8; 32];
-        let token = mint(seed, [1u8; 16], [2u8; 16], 0, 1_000_000, 1_801, [3u8; 16]);
+        let token = mint_for_audience_suffix(
+            seed,
+            [1u8; 16],
+            [2u8; 16],
+            0,
+            1_000_000,
+            1_801,
+            [3u8; 16],
+            "engram-worker",
+        );
         assert_eq!(
             verify(&keys(seed), &token, 1_000_001),
             Err(WorkerTokenError::TtlTooLong)
         );
-        let token = mint(seed, [1u8; 16], [2u8; 16], 0, 1_000_000, 60, [3u8; 16]);
+        let token = mint_for_audience_suffix(
+            seed,
+            [1u8; 16],
+            [2u8; 16],
+            0,
+            1_000_000,
+            60,
+            [3u8; 16],
+            "engram-worker",
+        );
         let mut parts = token.split('.');
         let header: serde_json::Value =
             serde_json::from_slice(&b64url_decode(parts.next().unwrap()).unwrap()).unwrap();
@@ -318,7 +371,16 @@ mod issuance_tests {
             kid: key_id(&key),
             key,
         }];
-        let token = mint(seed, [1; 16], [2; 16], 0, 2_000_000, 900, [3; 16]);
+        let token = mint_for_audience_suffix(
+            seed,
+            [1; 16],
+            [2; 16],
+            0,
+            2_000_000,
+            900,
+            [3; 16],
+            "engram-worker",
+        );
         assert!(verify(&keys, &token, 1_999_000).is_err());
     }
 }
