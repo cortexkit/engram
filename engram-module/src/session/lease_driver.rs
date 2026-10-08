@@ -746,7 +746,6 @@ fn to_row(
     LeaseRow {
         session_ref,
         state: to_store_state(state.lease),
-        classification_blob: None,
         classification_term: Some(state.term),
         classification_token_hash: Some(state.base_token_hash),
         classification_cloud_durable: Some(matches!(state.pub_ok, PubOk::Ok)),

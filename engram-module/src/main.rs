@@ -6043,7 +6043,6 @@ impl EngramState {
                 let row = engram_store::LeaseRow {
                     session_ref,
                     state: engram_store::LeaseState::Inactive,
-                    classification_blob: None,
                     classification_term: Some(0),
                     classification_token_hash: Some([0; 32]),
                     classification_cloud_durable: Some(false),
@@ -6891,7 +6890,6 @@ impl EngramState {
             .put_lease_state(&engram_store::LeaseRow {
                 session_ref,
                 state: engram_store::LeaseState::Inactive,
-                classification_blob: None,
                 classification_term: Some(0),
                 classification_token_hash: Some([0; 32]),
                 classification_cloud_durable: Some(false),
@@ -7286,7 +7284,6 @@ impl EngramState {
             .put_lease_state(&engram_store::LeaseRow {
                 session_ref: identity,
                 state: engram_store::LeaseState::Inactive,
-                classification_blob: None,
                 classification_term: Some(0),
                 classification_token_hash: Some(base),
                 classification_cloud_durable: Some(false),
@@ -25729,7 +25726,6 @@ mod tests {
                     .put_lease_state(&engram_store::LeaseRow {
                         session_ref: SESSION,
                         state: engram_store::LeaseState::Active,
-                        classification_blob: None,
                         classification_term: Some(1),
                         classification_token_hash: None,
                         classification_cloud_durable: None,
@@ -28034,7 +28030,6 @@ mod tests {
             .put_lease_state(&engram_store::LeaseRow {
                 session_ref,
                 state: engram_store::LeaseState::Active,
-                classification_blob: None,
                 classification_term: Some(1),
                 classification_token_hash: None,
                 classification_cloud_durable: None,
@@ -28158,7 +28153,6 @@ mod tests {
                 .put_lease_state(&engram_store::LeaseRow {
                     session_ref: [0xA2; 16],
                     state: engram_store::LeaseState::Active,
-                    classification_blob: None,
                     classification_term: Some(1),
                     classification_token_hash: None,
                     classification_cloud_durable: None,

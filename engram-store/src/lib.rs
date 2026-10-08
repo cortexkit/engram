@@ -1278,9 +1278,6 @@ impl LeaseLossCause {
 pub struct LeaseRow {
     pub session_ref: [u8; 16],
     pub state: LeaseState,
-    /// Retained for source compatibility only; callers must leave this None
-    /// because explicit classification axes replaced the stored ciphertext.
-    pub classification_blob: Option<Vec<u8>>,
     pub classification_term: Option<u64>,
     pub classification_token_hash: Option<[u8; 32]>,
     pub classification_cloud_durable: Option<bool>,
@@ -1978,34 +1975,31 @@ pub struct EngramStore {
 /// mistakes from each other.
 pub type StoredDedupMap = ([u8; 16], Vec<Vec<u8>>, [u8; 32]);
 
-// Keep the retired blob field as NULL for source compatibility; classification
-// is represented by the independently persisted axes, not a second ciphertext.
-const LEASE_SELECT: &str = "SELECT session_ref, state, NULL, classification_term, classification_token_hash, classification_cloud_durable, last_token_hash, acquire_id, ack_through_seq, pub_ok, renewal_deadline_unix_ms FROM lease_state";
+const LEASE_SELECT: &str = "SELECT session_ref, state, classification_term, classification_token_hash, classification_cloud_durable, last_token_hash, acquire_id, ack_through_seq, pub_ok, renewal_deadline_unix_ms FROM lease_state";
 
 fn decode_lease_row(r: &rusqlite::Row<'_>) -> Result<LeaseRow, rusqlite::Error> {
     Ok(LeaseRow {
         session_ref: fixed_bytes::<16>(r.get(0)?, "lease session reference must be 16 bytes")?,
         state: LeaseState::parse(&r.get::<_, String>(1)?)
             .ok_or(invalid_fold_data("unknown stored lease state"))?,
-        classification_blob: r.get(2)?,
-        classification_term: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+        classification_term: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
         classification_token_hash: r
-            .get::<_, Option<Vec<u8>>>(4)?
+            .get::<_, Option<Vec<u8>>>(3)?
             .map(|v| fixed_bytes::<32>(v, "classification hash must be 32 bytes"))
             .transpose()?,
-        classification_cloud_durable: r.get::<_, Option<i64>>(5)?.map(|v| v != 0),
+        classification_cloud_durable: r.get::<_, Option<i64>>(4)?.map(|v| v != 0),
         last_token_hash: r
-            .get::<_, Option<Vec<u8>>>(6)?
+            .get::<_, Option<Vec<u8>>>(5)?
             .map(|v| fixed_bytes::<32>(v, "token hash must be 32 bytes"))
             .transpose()?,
         acquire_id: r
-            .get::<_, Option<Vec<u8>>>(7)?
+            .get::<_, Option<Vec<u8>>>(6)?
             .map(|v| fixed_bytes::<16>(v, "acquire id must be 16 bytes"))
             .transpose()?,
-        ack_through_seq: r.get::<_, i64>(8)? as u64,
-        pub_ok: LeasePubOk::parse(&r.get::<_, String>(9)?)
+        ack_through_seq: r.get::<_, i64>(7)? as u64,
+        pub_ok: LeasePubOk::parse(&r.get::<_, String>(8)?)
             .ok_or(invalid_fold_data("unknown stored publication status"))?,
-        renewal_deadline_unix_ms: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+        renewal_deadline_unix_ms: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
     })
 }
 
@@ -3451,11 +3445,6 @@ impl EngramStore {
     /// Persist a lease row — called BEFORE the corresponding network
     /// call (the durability contract that makes every state resumable).
     pub fn put_lease_state(&self, row: &LeaseRow) -> Result<(), EngramStoreError> {
-        if row.classification_blob.is_some() {
-            return Err(EngramStoreError::InvalidData(
-                "classification_blob is retired; use classification axes".into(),
-            ));
-        }
         self.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO lease_state
@@ -5491,7 +5480,6 @@ mod tests {
         let row = LeaseRow {
             session_ref: [1; 16],
             state: LeaseState::Inactive,
-            classification_blob: None,
             classification_term: None,
             classification_token_hash: None,
             classification_cloud_durable: None,
@@ -6961,7 +6949,6 @@ mod tests {
             let row = LeaseRow {
                 session_ref: [i as u8; 16],
                 state,
-                classification_blob: None,
                 classification_term: Some(7),
                 classification_token_hash: Some([8; 32]),
                 classification_cloud_durable: Some(true),
