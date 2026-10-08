@@ -118,6 +118,9 @@ async function handle(request) {
   }
   const batch = await request.json();
   state.batches.push(batch);
+  if (Number.isInteger(state.rules.batchStatus) && state.rules.batchStatus !== 200) {
+    return json({ error: "scripted batch refusal", code: state.rules.batchCode }, state.rules.batchStatus);
+  }
   if (batch.schemaVersion !== "cortexkit-cloud-usage-fact/v1") {
     return json({ error: "unknown schemaVersion", code: "bad_request" }, 400);
   }

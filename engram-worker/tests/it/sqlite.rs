@@ -1,0 +1,115 @@
+//! Shared real SQLite adapter for the SQL-layer suites.
+use super::rows_sql::{SqlBackend, SqlParam};
+use std::sync::Mutex;
+
+pub struct Sqlite {
+    pub connection: Mutex<rusqlite::Connection>,
+    pub fail_matching: Mutex<Option<String>>,
+    pub fail_refund_reads: bool,
+}
+impl Default for Sqlite {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Sqlite {
+    pub fn new() -> Self {
+        Self {
+            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+            fail_matching: Mutex::new(None),
+            fail_refund_reads: false,
+        }
+    }
+    pub fn fail_on(&self, needle: &str) {
+        *self.fail_matching.lock().unwrap() = Some(needle.into());
+    }
+}
+fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
+    match value {
+        SqlParam::Integer(v) => (*v).into(),
+        SqlParam::Text(v) => v.clone().into(),
+        SqlParam::Blob(v) => v.clone().into(),
+        SqlParam::Boolean(v) => i64::from(*v).into(),
+        SqlParam::Null => rusqlite::types::Value::Null,
+    }
+}
+impl SqlBackend for Sqlite {
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        if self
+            .fail_matching
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|needle| sql.contains(needle))
+        {
+            return Err(format!("forced failure for `{sql}`"));
+        }
+        self.connection
+            .lock()
+            .unwrap()
+            .execute(
+                sql,
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+            )
+            .map(|n| n as u64)
+            .map_err(|e| e.to_string())
+    }
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        if self.fail_refund_reads
+            && sql.starts_with("SELECT object_id FROM v2_refunded_objects WHERE")
+        {
+            return Err("injected refund read failure".into());
+        }
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
+        let names = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+                |row| {
+                    let mut object = serde_json::Map::new();
+                    for (i, name) in names.iter().enumerate() {
+                        use rusqlite::types::ValueRef::*;
+                        let value = match row.get_ref(i)? {
+                            Null => serde_json::Value::Null,
+                            Integer(v) => v.into(),
+                            Real(v) => serde_json::json!(v),
+                            Text(v) => String::from_utf8_lossy(v).into_owned().into(),
+                            Blob(v) => serde_json::json!(v),
+                        };
+                        object.insert(name.clone(), value);
+                    }
+                    Ok(serde_json::to_vec(&object).unwrap())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<(Vec<T>, usize), String> {
+        let raw = self.query_rows(sql, params)?;
+        let count = raw.len();
+        Ok((
+            raw.iter()
+                .map(|row| serde_json::from_slice(row).map_err(|e| e.to_string()))
+                .collect::<Result<_, _>>()?,
+            count,
+        ))
+    }
+}
+
+pub fn process_publish<S: super::rows_sql::AccountRows>(
+    rows: &mut S,
+    request: engram_core::client_ops::PublishRequest,
+    now: u64,
+) -> super::rows_sql::R<super::rows_sql::PublishReply> {
+    super::rows_sql::process_publish_outcome(rows, request, now)?
+}

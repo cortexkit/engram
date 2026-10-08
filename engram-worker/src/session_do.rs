@@ -31,13 +31,22 @@ fn session_alarm_hold_and_release_are_refused_without_test_binding() {
 
 #[durable_object]
 pub struct EngramSessionDo {
+    #[cfg(target_arch = "wasm32")]
+    worker_sql: crate::account_do::rows_sql::WorkerSqlBackend,
     state: State,
     env: Env,
 }
 
 impl DurableObject for EngramSessionDo {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        #[cfg(target_arch = "wasm32")]
+        let (state, worker_sql) = crate::account_do::rows_sql::WorkerSqlBackend::split_state(state);
+        Self {
+            state,
+            env,
+            #[cfg(target_arch = "wasm32")]
+            worker_sql,
+        }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -268,8 +277,8 @@ fn rows_error(error: SessionRowsError) -> Error {
 
 impl EngramSessionDo {
     #[cfg(target_arch = "wasm32")]
-    fn backend(&self) -> std::sync::Arc<worker::SqlStorage> {
-        std::sync::Arc::new(self.state.storage().sql())
+    fn backend(&self) -> std::sync::Arc<crate::account_do::rows_sql::WorkerSqlBackend> {
+        std::sync::Arc::new(self.worker_sql.clone())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -1,144 +1,20 @@
-mod sql_state {
-    use super::rows_sql::SqlParam;
+use super::rows_sql;
+use super::sqlite::process_publish;
+use super::sqlite::Sqlite as C9SqlEnvironment;
 
-    #[allow(dead_code)]
-    pub trait StateReadSql {
-        fn rows<T: serde::de::DeserializeOwned>(
-            &self,
-            sql: &str,
-            params: &[SqlParam],
-        ) -> worker::Result<Vec<T>>;
-    }
-}
-
-#[path = "../../src/rows_sql.rs"]
-mod rows_sql;
-
+use engram_core::client_ops::{
+    PublicationDeclaration, PublicationEntry, PublicationSupport, PublishClaim,
+};
 use engram_core::cloud::reclamation::{
     assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
     quota_observation, PAGE_MAP_OBJECT_TYPE,
 };
 use engram_core::cloud::reconstruction::{DeleteIntent, ReconstructionState, SurvivingPayload};
 use rows_sql::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Grace window every non-session delete claim must be past.
 const G: u64 = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
-
-struct C9SqlEnvironment {
-    connection: Mutex<rusqlite::Connection>,
-    fail_refund_reads: bool,
-}
-
-impl C9SqlEnvironment {
-    fn new() -> Self {
-        Self {
-            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
-            fail_refund_reads: false,
-        }
-    }
-}
-
-fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
-    match value {
-        SqlParam::Integer(value) => (*value).into(),
-        SqlParam::Float(value) => (*value).into(),
-        SqlParam::Text(value) => value.clone().into(),
-        SqlParam::Blob(value) => value.clone().into(),
-        SqlParam::Boolean(value) => i64::from(*value).into(),
-        SqlParam::Null => rusqlite::types::Value::Null,
-    }
-}
-
-impl SqlBackend for C9SqlEnvironment {
-    fn begin_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| error.to_string())
-    }
-
-    fn commit_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("COMMIT")
-            .map_err(|error| error.to_string())
-    }
-
-    fn rollback_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("ROLLBACK")
-            .map_err(|error| error.to_string())
-    }
-
-    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute(
-                sql,
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-            )
-            .map(|count| count as u64)
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
-        if self.fail_refund_reads
-            && sql.starts_with("SELECT object_id FROM v2_refunded_objects WHERE")
-        {
-            return Err("injected refund read failure".into());
-        }
-        let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-        let names = statement
-            .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>();
-        let rows = statement
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-                |row| {
-                    let mut object = serde_json::Map::new();
-                    for (index, name) in names.iter().enumerate() {
-                        let value = match row.get_ref(index)? {
-                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                            rusqlite::types::ValueRef::Integer(value) => value.into(),
-                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
-                            rusqlite::types::ValueRef::Text(value) => {
-                                String::from_utf8_lossy(value).into_owned().into()
-                            }
-                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
-                        };
-                        object.insert(name.clone(), value);
-                    }
-                    Ok(serde_json::to_vec(&object).unwrap())
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> Result<(Vec<T>, usize), String> {
-        let raw = self.query_rows(sql, params)?;
-        let count = raw.len();
-        let decoded = raw
-            .iter()
-            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((decoded, count))
-    }
-}
 
 fn page_map(id: u8, wire_len: u64) -> ObjectRow {
     ObjectRow {
@@ -482,10 +358,8 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
                 }),
                 Effect::UpdateRegisters(Registers {
                     used_bytes,
-                    // SQLite stores signed integers, so use its maximum quota
-                    // for the shared MemRows/SqlRows property input. It remains
-                    // larger than every byte total generated by this suite.
-                    quota_bytes: i64::MAX as u64,
+                    // The shared fixture stays within the exact integer range of the Worker's JavaScript bindings.
+                    quota_bytes: MAX_SQL_INTEGER as u64,
                     current_rank: 0,
                     ..rows.registers().unwrap()
                 }),
@@ -897,7 +771,13 @@ fn manifest_cursor_keeps_same_device_ranks() {
 #[test]
 fn sql_expiry_signed_boundaries() {
     let (_, mut sql) = paired_stores();
-    for expiry in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+    for expiry in [
+        MAX_SQL_INTEGER as u64,
+        MAX_SQL_INTEGER as u64 + 1,
+        i64::MAX as u64,
+        i64::MAX as u64 + 1,
+        u64::MAX,
+    ] {
         let reservation = Effect::InsertReservation(ReservationRow {
             pub_id: [4; 16],
             state: ReservationState::Open,
@@ -917,11 +797,11 @@ fn sql_expiry_signed_boundaries() {
         object.claim_expiry = Some(expiry);
         for effect in [reservation, pin, Effect::InsertObject(object)] {
             let result = sql.apply(&[effect]);
-            if expiry <= i64::MAX as u64 {
+            if expiry <= MAX_SQL_INTEGER as u64 {
                 result.unwrap();
             } else {
                 assert!(
-                    matches!(result, Err(RowsError::InvalidInput(_))),
+                    matches!(result, Err(RowsError::InvalidInput(ref code)) if code == "sql_integer_precision_overflow"),
                     "{expiry}: {result:?}"
                 );
             }

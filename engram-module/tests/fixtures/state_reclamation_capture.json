@@ -66,6 +66,7 @@
     ],
     "session_reseed_unacked": false,
     "usage": {
+      "ledger_refused": null,
       "drain_deadline": 1790337200000,
       "emitted_watermark": 1790330400000,
       "emitted_watermark_hour": "2026-09-25T10:00:00Z",
@@ -120,6 +121,7 @@
     ],
     "session_reseed_unacked": false,
     "usage": {
+      "ledger_refused": null,
       "drain_deadline": 1790327100000,
       "emitted_watermark": 0,
       "emitted_watermark_hour": null,

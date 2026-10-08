@@ -369,7 +369,7 @@ fn repeat_acquire_is_idempotent_and_lost_response_retry_converges() {
         "session_ref": vec![0xA1u8; 16],
         "acquire_id": vec![0xA2u8; 16],
         "holder": engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes()),
-        "expires_at": 2_000_000_000_000u64,
+        "expires_at": now_ms() + engram_core::cloud::session_gateway::LEASE_TTL_MS,
         "force": false,
     });
 
@@ -430,7 +430,7 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "session_ref": session_ref,
         "acquire_id": vec![0xB2u8; 16],
         "holder": first_holder,
-        "expires_at": 2_000_000_000_000u64,
+        "expires_at": now_ms() + engram_core::cloud::session_gateway::LEASE_TTL_MS,
         "force": false,
     });
     let acquired = client
@@ -449,7 +449,7 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "session_ref": session_ref,
         "acquire_id": vec![0xB4u8; 16],
         "holder": second_holder,
-        "expires_at": 2_000_000_100_000u64,
+        "expires_at": now_ms() + engram_core::cloud::session_gateway::LEASE_TTL_MS,
         "force": true,
     });
     let mut takeover_client = harness.client_for_account(account).unwrap();
@@ -469,7 +469,7 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "session_ref": session_ref,
         "holder": first_holder,
         "term": 1,
-        "expires_at": 2_000_000_200_000u64,
+        "expires_at": now_ms() + engram_core::cloud::session_gateway::LEASE_TTL_MS,
     });
     let refused = client
         .post_v2(account, "session", &old_renew, V2Credential::WorkerToken)
@@ -685,7 +685,7 @@ fn acquire_lease(
                 "session_ref": session_ref,
                 "acquire_id": vec![0xACu8; 16],
                 "holder": holder,
-                "expires_at": now_ms() + 60 * 60 * 1000,
+                "expires_at": now_ms() + engram_core::cloud::session_gateway::LEASE_TTL_MS,
                 "force": false,
             }),
             V2Credential::WorkerToken,
