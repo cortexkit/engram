@@ -31015,7 +31015,7 @@ mod manifest_upload_limit_tests {
             .and_then(|rest| rest.split(' ').next())
             .and_then(|size| size.parse().ok())
             .unwrap_or_else(|| panic!("no sealed size in {message:?}"));
-        assert!(sealed_size > EDGE_OBJECT_WIRE_LIMIT as u64, "{message}");
+        assert!(sealed_size > EDGE_OBJECT_WIRE_LIMIT, "{message}");
         assert!(
             message.ends_with(&format!(" limit={EDGE_OBJECT_WIRE_LIMIT}")),
             "{message}"
@@ -31109,7 +31109,7 @@ mod manifest_closure_limit_tests {
             .and_then(|rest| rest.split(' ').next())
             .and_then(|size| size.parse().ok())
             .unwrap_or_else(|| panic!("no sealed size in {message:?}"));
-        assert!(sealed_size > EDGE_OBJECT_WIRE_LIMIT as u64, "{message}");
+        assert!(sealed_size > EDGE_OBJECT_WIRE_LIMIT, "{message}");
         assert!(
             message.ends_with(&format!(" limit={EDGE_OBJECT_WIRE_LIMIT}")),
             "{message}"
