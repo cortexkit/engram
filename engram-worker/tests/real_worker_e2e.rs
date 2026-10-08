@@ -8114,14 +8114,17 @@ fn edge_test_controls_require_binding(_: &ScenarioMutex<WorkerHarness>) -> Resul
             "test route absent without binding",
         )?;
     }
-    for op in ["counts", "atomicity_probe"] {
+    // Transaction controls must be unreachable along with the read-only usage
+    // probe when the runtime-test binding is absent, including panic mode.
+    for body in [
+        serde_json::json!({"op":"counts"}),
+        serde_json::json!({"op":"atomicity_probe"}),
+        serde_json::json!({"op":"atomicity_probe", "mode":"panic"}),
+    ] {
         assert_response(
-            &account.client.post_v2(
-                account.id,
-                "test-usage",
-                &serde_json::json!({"op":op}),
-                V2Credential::WorkerToken,
-            )?,
+            &account
+                .client
+                .post_v2(account.id, "test-usage", &body, V2Credential::WorkerToken)?,
             404,
             "usage control absent without binding",
         )?;
@@ -9150,7 +9153,7 @@ fn inactive_ledger_holds_facts_rechecks_daily_and_recovers(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
     let harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0xf1, 1_000_000)?;
+    let account = V2Account::create(&harness, 0x25, 1_000_000)?;
     stub(&account, "reset", serde_json::json!({}))?;
     stub(
         &account,
@@ -9256,8 +9259,8 @@ fn other_ledger_refusals_keep_fifteen_minute_retry(
 ) -> Result<(), String> {
     let harness = harness.lock()?;
     for (marker, status, code) in [
-        (0xf2, 409, "ledger_contended"),
-        (0xf3, 503, "account_not_active"),
+        (0x26, 409, "ledger_contended"),
+        (0x27, 503, "account_not_active"),
     ] {
         let account = V2Account::create(&harness, marker, 1_000_000)?;
         stub(&account, "reset", serde_json::json!({}))?;

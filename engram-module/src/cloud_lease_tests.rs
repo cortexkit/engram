@@ -88,6 +88,8 @@ fn fault_once(proxy: &RecordingProxy, operation: &'static str, fault: ProxyFault
 }
 
 fn acquire(target: &CloudTarget, account: [u8; 16], holder: [u8; 16]) -> Value {
+    // Leave TTL headroom for the immediate renewal/force-acquire fixtures;
+    // extending a full-minute lease immediately would exceed the server bound.
     let status = target.session_status(account, [0x93; 16]).unwrap();
     target
         .session_request(
@@ -95,7 +97,7 @@ fn acquire(target: &CloudTarget, account: [u8; 16], holder: [u8; 16]) -> Value {
             &json!({
                 "operation": "lease_acquire", "session_ref": vec![0x93u8; 16],
                 "acquire_id": vec![0x94u8; 16], "holder": holder,
-                "expires_at": status["nowDoMs"].as_u64().unwrap() + 60_000, "force": false,
+                "expires_at": status["nowDoMs"].as_u64().unwrap() + 50_000, "force": false,
             }),
         )
         .unwrap()
