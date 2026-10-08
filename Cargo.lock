@@ -553,7 +553,6 @@ dependencies = [
  "engram-store",
  "engram-worker-harness",
  "getrandom 0.2.17",
- "libtest-mimic",
  "reqwest",
  "rusqlite",
  "rustix",
