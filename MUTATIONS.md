@@ -25,21 +25,29 @@ nonzero Cargo exit. The original seven IDs and their original expected tests and
 messages are retained. `scripts/stage-binary.sh` explicitly replays only those
 seven before building and signing a release, in a separate target directory.
 
-All rows use the pinned 0.9.1 Cargo runner, including its strict named-test and
-executed-count accounting. Core, store and Worker unit targets retain whole-target
-baselines and nightly package breadth observation. A whole-target serial baseline
-of the engram-module bin (--test-threads=1, about 437 tests) exceeded the default
-deadline on this Mac. Its inline guards and the heavy consolidated integration
-targets therefore use `select = "expected"`: only the exact `expect_red` names run
-on both the baseline and the mutant. No test binaries were split, no deadlines
-were increased, and the earlier command bridge is no longer needed.
+The pinned 0.9.1 Cargo runner provides strict named-test and executed-count
+accounting. A whole-target serial baseline of the engram-module bin
+(--test-threads=1, about 437 tests) exceeded the default deadline on this Mac.
+Its inline guards use `select = "expected"`: only the exact `expect_red` names run
+on both the baseline and the mutant. Core restore rows also select exact guards
+rather than repeat unrelated large capture fixtures. Store and Worker unit rows
+retain whole-target baselines and nightly package breadth observation. No test
+binaries were split and no deadlines were increased.
 
-Expected-only rows cannot observe collateral outside their exact test selection,
-even under `--broad`. They are not claimed as HUB or as breadth-audited proofs.
-Whole-target unit rows remain subject to the nightly package audit; any cross-target
-catch must be narrowed or explicitly documented as HUB with its shared property.
-`only = true` means no other tests may fail, not that only expected tests run.
-No row claims equivalence, unreachability or a desktop-only exemption.
+Heavy consolidated integration targets use command rows through
+`scripts/mutation-test.py`. Their libtest-mimic harness prints a name before running
+the test; Cargo's combined stdout/stderr can splice runtime diagnostics into that
+verdict line even with 0.9.1. The bridge captures the streams separately, validates
+the exact stdout verdict against the passed/failed/ignored summary, and reports
+executed tests, not discovered tests. Eight parser regressions and an independent
+mutation defend this fail-closed protocol.
+
+Expected-only and command rows cannot observe collateral outside their exact test
+selection, even under `--broad`. They are not claimed as HUB or as breadth-audited
+proofs. Whole-target unit rows remain subject to the nightly package audit; any
+cross-target catch must be narrowed or explicitly documented as HUB with its shared
+property. `only = true` means no other tests may fail, not that only expected tests
+run. No row claims equivalence, unreachability or a desktop-only exemption.
 
 The prebuild refreshes the module binary that integration tests spawn after every
 break and after restoration. It prints `git diff --stat` so reports retain the
@@ -68,6 +76,8 @@ the train-precondition self-test still checks the identical train/master gates.
 - **Agent-sync dispatch authorization:** a direct caller's append and move are
   exercised through `serve`, not just the `admit` helper, and must return
   `caller_forbidden` before enrollment or network work.
+- **Command execution protocol:** missing, renamed, ignored and crashed tests cannot
+  count as execution of a guard merely because another test printed a summary.
 
 Existing tests guard the remaining rows. Reserved peer principals and scoped
 agent binds use the existing daemon binding representations; no new principal
@@ -96,7 +106,9 @@ type or production authorization policy was invented.
 The wait audit also bounds aggregate correlated RPC loops (unrelated frames
 cannot restart a deadline), consumer connects, HTTP fixture accepts/read/write,
 the JWKS server's I/O, proxy forwarding, unscoped fixture-thread joins, and the
-store's crash-test child. Its stdout is isolated so the nested libtest banner
+the store's crash-test child. Accepted mock sockets explicitly clear inherited
+nonblocking mode on macOS before applying I/O deadlines. The crash child's stdout
+is isolated so the nested libtest banner
 cannot split the parent test's verdict line; stderr is retained for diagnostics.
 Scoped joins cover already bounded operations; finite page walks and polling
 loops retain their existing outcome checks and hang deadlines. Diagnostic timing
