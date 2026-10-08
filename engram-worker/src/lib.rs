@@ -992,11 +992,16 @@ pub(crate) fn account_route_credential_denial(
 }
 
 #[derive(Default)]
-struct PendingReadMeters(std::collections::BTreeMap<String, MeterDelta>);
+struct PendingReadMeters(std::collections::BTreeMap<String, metering::EdgeMeterReport>);
 impl PendingReadMeters {
-    fn enqueue(&mut self, account: &str, meter: MeterDelta) -> bool {
+    fn enqueue(&mut self, account: &str, meter: impl Into<metering::EdgeMeterReport>) -> bool {
+        let meter = meter.into();
         if let Some(pending) = self.0.get_mut(account) {
-            pending.add_assign(meter);
+            pending.costs.add_assign(meter.costs);
+            for (pin, bytes) in meter.restore_reads {
+                let total = pending.restore_reads.entry(pin).or_default();
+                *total = total.saturating_add(bytes);
+            }
             false
         } else {
             self.0.insert(account.to_owned(), meter);
@@ -1012,6 +1017,23 @@ thread_local! {
 /// quantity is summed before removal; no sample or retry can lose or duplicate
 /// egress. The leader's wait_until keeps this best-effort flush alive.
 pub(crate) fn defer_edge_meter(ctx: &Context, env: &Env, account: &str, meter: MeterDelta) {
+    defer_edge_read_meter(
+        ctx,
+        env,
+        account,
+        metering::EdgeMeterReport {
+            costs: meter,
+            ..Default::default()
+        },
+    );
+}
+
+pub(crate) fn defer_edge_read_meter(
+    ctx: &Context,
+    env: &Env,
+    account: &str,
+    meter: metering::EdgeMeterReport,
+) {
     let leader = READ_METERS.with(|pending| pending.borrow_mut().enqueue(account, meter));
     if !leader {
         return;
@@ -1023,7 +1045,7 @@ pub(crate) fn defer_edge_meter(ctx: &Context, env: &Env, account: &str, meter: M
         let meter = READ_METERS
             .with(|pending| pending.borrow_mut().0.remove(&account))
             .unwrap_or_default();
-        if let Err(error) = record_edge_meter(&env, &account, meter).await {
+        if let Err(error) = post_edge_meter(&env, &account, &meter).await {
             console_error!("GET measurement skipped for account {account}: {error}");
         }
     });
@@ -1031,10 +1053,10 @@ pub(crate) fn defer_edge_meter(ctx: &Context, env: &Env, account: &str, meter: M
 
 /// Post edge-only usage to the account buffer. Callers log errors but serve
 /// the user's response regardless: metering must not gate read availability.
-pub(crate) async fn record_edge_meter(
+async fn post_edge_meter(
     env: &Env,
     account_id: &str,
-    meter: MeterDelta,
+    meter: &metering::EdgeMeterReport,
 ) -> Result<()> {
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
@@ -1548,12 +1570,12 @@ mod internal_failure_tests {
                 ..Default::default()
             }
         ));
-        let a = pending.0.remove("a").unwrap();
+        let a = pending.0.remove("a").unwrap().costs;
         assert_eq!(
             (a.egress_bytes, a.worker_requests, a.r2_class_b_ops),
             (1920, 20, 20)
         );
-        assert_eq!(pending.0.remove("b").unwrap().egress_bytes, 7);
+        assert_eq!(pending.0.remove("b").unwrap().costs.egress_bytes, 7);
         assert!(pending.0.is_empty());
         assert!(pending.enqueue(
             "a",
@@ -1562,7 +1584,7 @@ mod internal_failure_tests {
                 ..Default::default()
             }
         ));
-        assert_eq!(pending.0.remove("a").unwrap().egress_bytes, 3);
+        assert_eq!(pending.0.remove("a").unwrap().costs.egress_bytes, 3);
     }
     #[test]
     fn internal_error_body_is_opaque_and_traceable() {

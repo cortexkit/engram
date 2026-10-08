@@ -22,6 +22,10 @@ content-shaped dimension exists.
 
 | Resource | Contract class | Source | Exact? |
 | --- | --- | --- | --- |
+| `stored_live_byte_hours` | product level | Physical Live object bytes only, initialized from the keyed `v2_object_totals(state=1)` row and integrated before every object state/length change in that effect's transaction. Idle sealing integrates the unchanged level too. | Exact byte-ms integral; rendered with the decimal rule below. Unlike the cost fold, no idle hours are discarded. |
+| `uploaded_bytes` | product counted | The physical Claimed → Live transition at publication materialization or session settlement, after size/digest verification. Wire length, once per object key. | Exactly once; Reuse, abandoned/expired/refused claims, rollbacks and retries never count. |
+| `restore_ops` | product counted | Creation of a new cloud restore pin, inside its effect transaction. | Once per new pin; renewals, set replays and releases do not count. A restore that fails immediately after pinning still counts one operation. |
+| `restored_bytes` | product counted, **metered only, not billable** | Successful object GET bodies whose `x-engram-restore-pin` identifies an active pin of the authenticated account, validated by that account's DO on the edge egress report. | Lossy in the user's favour: failed reports are never retried; delayed reports after expiry/release undercount. |
 | `r2_storage_byte_hours` | derived | The transactional `used_bytes` register, folded over completed UTC hours. The fold runs inside the storage transaction of every effect that writes the register, so the gauge is constant between two fold calls. | Exact at the request clock's millisecond resolution (see "Decimal quantities"). |
 | `r2_class_a_ops` | counted | Object PUTs: one per new `Upload` claim a claim batch admits (see below). Wrapper PUTs: the edge's meter post. Delete-intent PUTs by the delete executor and purge LIST calls: counted in the account object. | Known undercount: retried object PUTs are not seen. |
 | `r2_class_b_ops` | counted | Object and wrapper GETs, hits and misses, and the wrapper PUT's existence HEAD: the edge's meter post. The existence HEAD before each object PUT: one per new `Upload` claim. The HEADs the publish route makes to verify uploads and the delete executor's HEADs: counted in the account object. | Undercount of the same retried PUTs (their HEADs), and the second HEAD the edge makes when a conditional PUT loses a race. |
@@ -62,6 +66,64 @@ For work it does without the account object (object and wrapper GETs,
 wrapper PUTs), the edge posts a `MeterDelta` to the account object's `/meter`
 route before answering. The post is fail-open: any failure is logged and the
 user's response is served anyway. A lost post undercounts that one request.
+
+## Product activation and coverage
+
+`ENGRAM_PRODUCT_METERS=1` enables all four product resources together; it is
+read once when the account DO starts and is **off by default**. This is a
+deploy-ordering switch for the ledger's closed registry, not a tuning knob.
+Deploy and verify the ledger registration first, then enable the producer.
+Otherwise its 400 refusal would hold up the account's cost usage as well.
+While off, no product schema/state, counters, fold or coverage map is created
+or emitted. Existing cost measurement is unchanged. A deploy disabling an
+already-active producer retains its buffered product facts but does not send
+them; do not use this switch to pause billing coverage after activation.
+
+At its first counting transaction or sealing alarm after activation, the DO
+sets four immutable starts from its clock, independently of the older service
+`metered_since`. The physical Live total is a keyed maintained row, never a
+whole-account load. Object effects integrate the old level before installing
+the new one. Product counts read the clock within their synchronous counting
+transaction, after network awaits; backwards clocks use the newest open hour.
+
+Product tables are created lazily: `v2_usage_product_origin` (four immutable
+rows with update/delete triggers), `v2_usage_product_ack`, `v2_usage_live` (one
+level/integration cursor/byte-ms row), `v2_usage_product_open` (resource/hour
+counters), and `v2_usage_uploaded` (one dedup key per committed uploaded object).
+Sealing moves product counters and integrated hours into the existing fact
+buffer, so pending or flagged product facts hold the same account watermark.
+Every query is keyed or paged and every statement uses at most 90 binds.
+
+Batches carry `meteredSinceByResource: {resource: instant}` for each start not
+yet acknowledged with matching `recorded` or `unchanged`. Absent, refused or
+mismatching acknowledgements remain visible and are resent. Cost meters still
+use only service-level `meteredSince`. Replies mirror the map with the existing
+`{outcome, stored}` acknowledgement shape. A resource's optional
+`relabeledCompleteHours` count is logged once at info level on acknowledgement,
+naming that resource. Refusal/mismatch is logged as the existing usage incident;
+per-fact accepted/duplicate settlement is independent of coverage acknowledgement.
+The ledger refuses a start earlier than the service start or more than five
+minutes in its future. Starts never overwrite each other.
+
+### Restore read attribution
+
+Only a restore run sends `x-engram-restore-pin` (32 lowercase hex characters)
+on its manifest/chunk object GETs. Plain `get_object` is unchanged, so verify,
+publication readback and session reads carry no pin and never count. The edge
+associates successful body bytes with the pin in its existing, best-effort
+coalesced meter report, separately from cost egress. Its internal `/meter` hop
+checks the pin against the **authenticated account's** rows before attribution;
+an expired, released, malformed or other-account pin cannot count. This report
+is not a client route and is never retried. The pin is a report-body value, not
+an authorization header on a rebuilt client request: it is deliberately **not**
+added to `FORWARDED_AUTHZ_HEADERS`. Object GETs terminate at the edge, and the DO
+rechecks the report's pin instead of trusting a copied header.
+
+`backup.status` exposes `metering.product`, keyed by the four resource names,
+with current-hour quantities (decimal strings), hour and immutable coverage
+start (ms and ISO). Each includes the ledger's last start acknowledgement and
+incident flag. Absent or unknown quantities/starts remain null, never fabricated
+zero. The original cost-status fields retain their shapes.
 
 ## Durable state
 
@@ -282,7 +344,7 @@ Points where the contract, the account service and this worker differ:
 
 ## Testing
 
-`tests/usage_metering.rs` drives the buffer over real SQLite: sealing, the
+`tests/it/usage_metering.rs` drives the buffer over real SQLite: sealing, the
 fold through register effects, the ingest batch shape, outcome handling and
 the watermark, and the class A count from claim batches. The real-Worker
 suite (`tests/real_worker_e2e.rs`) runs a stand-in ingest

@@ -127,6 +127,7 @@ enum UsageBatchReply {
 
 #[durable_object]
 pub struct EngramAccountDo {
+    product_meters: bool,
     #[cfg(target_arch = "wasm32")]
     worker_sql: rows_sql::WorkerSqlBackend,
     pub(super) state: State,
@@ -250,12 +251,18 @@ impl EngramAccountDo {
 
 impl DurableObject for EngramAccountDo {
     fn new(state: State, env: Env) -> Self {
+        // Deploy-ordering switch, not a tuning knob: enabling these resources
+        // before the ledger registers them would refuse every account batch.
+        let product_meters = env
+            .var("ENGRAM_PRODUCT_METERS")
+            .is_ok_and(|value| value.to_string() == "1");
         #[cfg(target_arch = "wasm32")]
         let (state, worker_sql) = rows_sql::WorkerSqlBackend::split_state(state);
         static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = format!("{:016x}{:08x}", Date::now().as_millis(), seq);
         Self {
+            product_meters,
             #[cfg(target_arch = "wasm32")]
             worker_sql,
             state,
@@ -394,6 +401,11 @@ impl EngramAccountDo {
         #[cfg(not(target_arch = "wasm32"))]
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
+            .with_product_meters(
+                self.product_meters,
+                self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
+                    && req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some(),
+            )
             .with_request_time(request_now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
         if purge_request && wiping {
@@ -903,6 +915,7 @@ impl EngramAccountDo {
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
         let mut rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+            .with_product_meters(self.product_meters, false)
             .with_request_time(now)
             .with_schema_state(Arc::clone(&self.publish_schema_ready));
         if !rows
@@ -1040,7 +1053,12 @@ impl EngramAccountDo {
             // Commit the check time before the network await so another drain cannot duplicate it.
             usage::record_held_recheck(rows, now).map_err(failed)?;
         }
-        if facts.is_empty() && !usage::watermark_needs_ack(&meta) && meta.refused.is_none() {
+        let product_starts = usage::product::starts_to_send(rows).map_err(failed)?;
+        if facts.is_empty()
+            && product_starts.is_empty()
+            && !usage::watermark_needs_ack(&meta)
+            && meta.refused.is_none()
+        {
             let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
             usage::set_drain_deadline(rows, deadline).map_err(failed)?;
             return Ok(
@@ -1048,9 +1066,10 @@ impl EngramAccountDo {
             );
         }
         let metered_since = meta.origin.as_ref().map(|origin| origin.metered_since);
-        let (batch, sent) =
+        let (mut batch, sent) =
             usage::build_batch(&account, &facts, meta.watermark, metered_since, now)
                 .map_err(failed)?;
+        batch.metered_since_by_resource = product_starts;
         let fields = usage::BatchFields::of(&batch);
         let result = match self.send_usage_batch(&batch).await {
             Ok(UsageBatchReply::Accepted(response)) => {

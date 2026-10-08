@@ -188,6 +188,7 @@ impl<T: Clone> Clone for Tracked<T> {
 #[derive(Debug, Default)]
 pub struct UsageTally {
     pub counted: Mutex<metering::MeterDelta>,
+    pub restore_reads: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Rows read by write statements (`INSERT ... SELECT`, `UPDATE ...
     /// WHERE`). SQLite bills them; the route counters count only rows
     /// written for such statements, and their budgets are declared that way.
@@ -298,6 +299,18 @@ impl RequestCounters {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .add_assign(delta);
+    }
+
+    pub fn add_restore_reads(&self, reads: std::collections::BTreeMap<String, u64>) {
+        let mut pending = self
+            .usage
+            .restore_reads
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (pin, bytes) in reads {
+            let total = pending.entry(pin).or_default();
+            *total = total.saturating_add(bytes);
+        }
     }
 
     /// Everything this request has used so far: the counted quantities plus
@@ -2278,6 +2291,8 @@ fn entry_state_columns(value: &EntryState) -> R<(i64, SqlParam, SqlParam)> {
 /// SqlRows implementation of AccountRows trait holding CountingSql.
 pub struct SqlRows<B: SqlBackend> {
     request_now: u64,
+    product_meters: bool,
+    product_test_clock: bool,
     counting: CountingSql<B>,
     schema_ready: Arc<std::sync::atomic::AtomicBool>,
     index_schema_ready: Arc<std::sync::atomic::AtomicBool>,
@@ -2293,6 +2308,8 @@ impl<B: SqlBackend> SqlRows<B> {
         Self {
             counting,
             request_now: 0,
+            product_meters: false,
+            product_test_clock: false,
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             agent_sync_schema_ready,
             index_schema_ready,
@@ -2332,6 +2349,22 @@ impl<B: SqlBackend> SqlRows<B> {
     pub fn with_request_time(mut self, now: u64) -> Self {
         self.request_now = now;
         self
+    }
+
+    pub fn with_product_meters(mut self, enabled: bool, test_clock: bool) -> Self {
+        self.product_meters = enabled;
+        self.product_test_clock = test_clock;
+        self
+    }
+
+    /// Read inside the synchronous counting transaction, after any R2 awaits.
+    /// Only the existing gated runtime clock and host row tests use supplied time.
+    pub(crate) fn product_now(&self) -> u64 {
+        if cfg!(not(target_arch = "wasm32")) || self.product_test_clock {
+            self.request_now
+        } else {
+            wall_clock_ms()
+        }
     }
 
     pub(crate) fn logical_changes(&self) -> R<u64> {
@@ -2465,6 +2498,8 @@ impl<B: SqlBackend> SqlRows<B> {
     pub fn fork(&self) -> Self {
         Self {
             request_now: self.request_now,
+            product_meters: self.product_meters,
+            product_test_clock: self.product_test_clock,
             // Forks can be rolled back by an outer storage transaction; do not
             // publish their schema-readiness guesses to the parent instance.
             schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -3062,6 +3097,10 @@ impl<B: SqlBackend> SqlRows<B> {
             _ => None,
         };
         if let Some(id) = totals_object {
+            // Establish the live gauge from the keyed total BEFORE changing it.
+            let product_now = self.product_now();
+            usage_rows::product::activate(self, product_now)?;
+            let old_object = usage_rows::product::raw_object(self, &id)?;
             self.counting
                 .exec_direct(
                     "UPDATE v2_object_totals SET objects=objects-1, bytes=bytes-(SELECT wire_len FROM v2_objects WHERE object_id=?) WHERE state=(SELECT state FROM v2_objects WHERE object_id=?)",
@@ -3075,6 +3114,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     &[SqlParam::Blob(id.to_vec())],
                 )
                 .map_err(RowsError::Storage)?;
+            usage_rows::product::object_changed(self, old_object.as_ref(), &id, product_now)?;
             return Ok(());
         }
         if let Effect::SetObjectRefunded { id, refunded } = effect {
@@ -3230,6 +3270,12 @@ impl<B: SqlBackend> SqlRows<B> {
                     .checked_add(delta)
                     .filter(|value| *value >= 0 && *value <= MAX_SQL_INTEGER)
                     .ok_or_else(|| RowsError::Conflict(code.into()))?;
+            }
+        }
+        if let Effect::InsertPin(pin) = effect {
+            let now = self.product_now();
+            if self.product_meters && self.pin(&pin.pin_id)?.is_none() {
+                usage_rows::product::record(self, metering::UsageResource::RestoreOps, 1, now)?;
             }
         }
         let (sql, params) = match effect {

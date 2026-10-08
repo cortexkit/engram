@@ -1938,9 +1938,24 @@ impl CloudTarget {
     /// GET one object's wire bytes (restore path). 404 → None so the
     /// caller distinguishes absent from transport failure.
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
+        self.get_object_with_restore_pin(object_id, None)
+    }
+
+    /// Only the restore run supplies this pin. Verification, session reads and
+    /// publication readback use get_object and must not acquire restore usage.
+    pub fn get_object_with_restore_pin(
+        &self,
+        object_id: &[u8; 16],
+        pin: Option<&CloudRestorePin>,
+    ) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
         retrying("object read", || {
-            let reply = exchange(self.client().get(&url).bearer_auth(self.bearer()?))?;
+            let mut request = self.client().get(&url).bearer_auth(self.bearer()?);
+            if let Some(pin) = pin {
+                pin.ensure_valid()?;
+                request = request.header("x-engram-restore-pin", hex(&pin.pin_id));
+            }
+            let reply = exchange(request)?;
             match reply.status {
                 200 => Ok(Some(reply.body)),
                 404 => Ok(None),
@@ -7076,6 +7091,59 @@ mod strict_hex_tests {
 #[cfg(test)]
 mod paging_and_pin_tests {
     use super::*;
+    #[test]
+    fn product_restore_get_sends_pin_but_plain_object_reads_do_not() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut headers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                headers.push(String::from_utf8(request).unwrap().to_ascii_lowercase());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                    )
+                    .unwrap();
+            }
+            headers
+        });
+        let target = CloudTarget::new(format!("http://{addr}"), "jwt".into(), None);
+        let pin = CloudRestorePin {
+            account_id: [1; 16],
+            device: [2; 16],
+            rank: 1,
+            pin_id: [3; 16],
+            last_renewed: Arc::new(std::sync::Mutex::new(Some(std::time::Instant::now()))),
+            released: Arc::new(RestorePinRelease {
+                target: None,
+                account_id: [1; 16],
+                pin_id: [3; 16],
+                finished: false.into(),
+            }),
+        };
+        assert_eq!(target.get_object(&[4; 16]).unwrap(), Some(b"x".to_vec()));
+        assert_eq!(
+            target
+                .get_object_with_restore_pin(&[4; 16], Some(&pin))
+                .unwrap(),
+            Some(b"x".to_vec())
+        );
+        let headers = server.join().unwrap();
+        assert!(!headers[0].contains("x-engram-restore-pin"));
+        assert!(headers[1].contains(&format!("x-engram-restore-pin: {}\r\n", hex(&[3; 16]))));
+    }
     use std::io::{Read, Write};
     #[test]
     fn chain_cursor_is_encoded_and_multistep_cycles_are_rejected() {

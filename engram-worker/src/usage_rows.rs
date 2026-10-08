@@ -16,6 +16,9 @@
 use super::metering::{self, MeterDelta, StorageFoldState, UsageResource, HOUR_MS};
 use super::*;
 
+#[path = "product_usage.rs"]
+pub mod product;
+
 /// `v2_tasks.kind` of the usage drain. It is not a `TaskKind`: that enum is
 /// the shared reclamation-and-publish schedule in `engram-core`, and the drain
 /// is a Worker-only concern. The code sits above every `TaskKind` code.
@@ -205,16 +208,18 @@ pub struct OutcomeReport {
 
 /// The batch-level fields one batch carried, for reading their
 /// acknowledgements.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatchFields {
     pub metered_since: bool,
     pub through_hour: Option<i64>,
+    pub resources: std::collections::BTreeMap<String, String>,
 }
 
 impl BatchFields {
     pub fn of(batch: &metering::IngestBatch) -> Self {
         Self {
             metered_since: batch.metered_since.is_some(),
+            resources: batch.metered_since_by_resource.clone(),
             through_hour: batch
                 .watermark_through_hour
                 .as_deref()
@@ -764,6 +769,17 @@ fn upsert_open_hour<B: SqlBackend>(
 /// the same storage transaction as its counts.
 pub fn flush_request<B: SqlBackend>(rows: &SqlRows<B>, extra: MeterDelta, now: u64) -> R<()> {
     rows.atomic(|| {
+        product::activate(rows, rows.product_now())?;
+        product::record_reads(
+            rows,
+            &rows
+                .counting
+                .counters()
+                .usage
+                .restore_reads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )?;
         let meta = rows.usage_meta_at(now)?;
         let hour = metering::hour_start(now as i64).max(meta.open_floor);
         arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
@@ -895,6 +911,7 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
         facts_added: fold_into_buffer(rows, &mut meta, used_bytes, now)?,
         ..SealReport::default()
     };
+    report.facts_added += product::seal(rows, &mut meta, now, terminal)?;
     let current_hour = metering::hour_start(now as i64);
     if terminal && meta.fold.pending_byte_ms > 0 {
         let quantity = metering::quantity_from_byte_ms(meta.fold.pending_byte_ms);
@@ -974,8 +991,8 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
 pub fn pending_batch<B: SqlBackend>(rows: &SqlRows<B>, limit: usize) -> R<Vec<PendingFact>> {
     Ok(rows
         .usage_query::<PendingFact>(
-            "SELECT fact_key,resource,period_start,quantity,kind,supersedes,reason FROM v2_usage_facts WHERE state=? ORDER BY period_start,fact_key LIMIT ?",
-            &[SqlParam::Integer(FACT_PENDING), int(limit as u64)],
+            "SELECT fact_key,resource,period_start,quantity,kind,supersedes,reason FROM v2_usage_facts WHERE state=? AND (?=1 OR resource NOT IN ('stored_live_byte_hours','uploaded_bytes','restore_ops','restored_bytes')) ORDER BY period_start,fact_key LIMIT ?",
+            &[SqlParam::Integer(FACT_PENDING), i64::from(rows.product_meters).into(), int(limit as u64)],
         )?
         .into_iter()
         .map(Tracked::into_inner)
@@ -1037,6 +1054,7 @@ pub fn build_batch(
             watermark_through_hour: metering::watermark_through_hour(watermark, metered_since)
                 .map(metering::iso_hour),
             metered_since: metered_since.map(metering::iso_timestamp),
+            metered_since_by_resource: Default::default(),
         },
         sent,
     ))
@@ -1103,6 +1121,7 @@ fn record_acknowledgements<B: SqlBackend>(
     fields: BatchFields,
     now: u64,
 ) -> R<()> {
+    product::acknowledge(rows, &fields.resources, response, now)?;
     let read = |ack: &Option<metering::BatchAck>| match ack {
         Some(ack) => (ack.outcome.clone(), ack.stored.clone()),
         None => ("absent".to_owned(), None),
@@ -1167,7 +1186,10 @@ fn current_watermark<B: SqlBackend>(rows: &SqlRows<B>, meta: &UsageMeta) -> R<i6
     Ok(metering::emission_watermark(
         meta.watermark,
         meta.open_floor,
-        meta.fold.initialized.then_some(meta.fold.last_fold_hour),
+        product::fold_floor(rows)?
+            .into_iter()
+            .chain(meta.fold.initialized.then_some(meta.fold.last_fold_hour))
+            .min(),
         earliest_unsettled,
     ))
 }
@@ -1232,6 +1254,7 @@ pub fn next_drain_deadline<B: SqlBackend>(
 pub fn usage_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
     let meta = rows.usage_meta()?;
     Ok(serde_json::json!({
+        "product": product::summary(rows)?,
         "ledger_refused": meta.refused,
         "pending_facts": meta.pending_facts,
         "flagged_facts": meta.flagged_facts,

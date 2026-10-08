@@ -23,6 +23,12 @@ pub const METER_VERSION: &str = concat!("engram-worker@", env!("ENGRAM_WORKER_GI
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum UsageResource {
+    StoredLiveByteHours,
+    UploadedBytes,
+    /// A failed restore after pinning still counts an operation; renewals do not.
+    RestoreOps,
+    /// Metered only, never billable: best-effort GET reports undercount, never retry.
+    RestoredBytes,
     R2StorageByteHours,
     R2ClassAOps,
     R2ClassBOps,
@@ -36,6 +42,10 @@ pub enum UsageResource {
 impl UsageResource {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::StoredLiveByteHours => "stored_live_byte_hours",
+            Self::UploadedBytes => "uploaded_bytes",
+            Self::RestoreOps => "restore_ops",
+            Self::RestoredBytes => "restored_bytes",
             Self::R2StorageByteHours => "r2_storage_byte_hours",
             Self::R2ClassAOps => "r2_class_a_ops",
             Self::R2ClassBOps => "r2_class_b_ops",
@@ -51,19 +61,24 @@ impl UsageResource {
     /// mismatch is rejected there as `unit_mismatch`.
     pub const fn unit(self) -> &'static str {
         match self {
-            Self::R2StorageByteHours => "byte_hours",
+            Self::R2StorageByteHours | Self::StoredLiveByteHours => "byte_hours",
             Self::R2ClassAOps
             | Self::R2ClassBOps
             | Self::DoSqlRowsWritten
             | Self::DoSqlRowsRead
             | Self::DoRequests
-            | Self::WorkerRequests => "count",
-            Self::EgressBytes => "bytes",
+            | Self::WorkerRequests
+            | Self::RestoreOps => "count",
+            Self::EgressBytes | Self::UploadedBytes | Self::RestoredBytes => "bytes",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         [
+            Self::StoredLiveByteHours,
+            Self::UploadedBytes,
+            Self::RestoreOps,
+            Self::RestoredBytes,
             Self::R2StorageByteHours,
             Self::R2ClassAOps,
             Self::R2ClassBOps,
@@ -97,6 +112,27 @@ pub struct MeterDelta {
     #[serde(default)]
     pub egress_bytes: u64,
 }
+
+/// Edge GET reports keep pin attribution separate from unpinned cost usage.
+/// The account object validates every pin against its own rows before counting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EdgeMeterReport {
+    #[serde(flatten)]
+    pub costs: MeterDelta,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub restore_reads: std::collections::BTreeMap<String, u64>,
+}
+
+impl From<MeterDelta> for EdgeMeterReport {
+    fn from(costs: MeterDelta) -> Self {
+        Self {
+            costs,
+            ..Default::default()
+        }
+    }
+}
+
+pub const RESTORE_PIN_HEADER: &str = "x-engram-restore-pin";
 
 impl MeterDelta {
     pub fn add_assign(&mut self, other: Self) {
@@ -491,6 +527,12 @@ pub struct IngestBatch {
         default
     )]
     pub metered_since: Option<String>,
+    #[serde(
+        rename = "meteredSinceByResource",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub metered_since_by_resource: std::collections::BTreeMap<String, String>,
 }
 
 /// The ledger's acknowledgement of one batch-level field: `meteredSince`
@@ -501,6 +543,12 @@ pub struct BatchAck {
     pub outcome: String,
     #[serde(default)]
     pub stored: Option<String>,
+    #[serde(
+        rename = "relabeledCompleteHours",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relabeled_complete_hours: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,6 +567,8 @@ pub struct IngestResponse {
     /// Absent when the ledger predates the field (it then ignored it).
     #[serde(rename = "meteredSince", default)]
     pub metered_since: Option<BatchAck>,
+    #[serde(rename = "meteredSinceByResource", default)]
+    pub metered_since_by_resource: std::collections::BTreeMap<String, BatchAck>,
     /// Absent when the batch carried no watermark or the ledger predates
     /// the acknowledgement.
     #[serde(default)]
@@ -832,6 +882,7 @@ mod tests {
             None,
         );
         let value = serde_json::to_value(IngestBatch {
+            metered_since_by_resource: Default::default(),
             schema_version: SCHEMA_VERSION.into(),
             account_id: account.clone(),
             events: vec![event],
