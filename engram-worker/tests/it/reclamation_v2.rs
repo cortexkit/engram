@@ -16,7 +16,7 @@ mod rows_sql;
 
 use engram_core::cloud::reclamation::{
     assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
-    quota_observation, PAGE_MAP_OBJECT_TYPE,
+    quota_observation,
 };
 use engram_core::cloud::reconstruction::{DeleteIntent, ReconstructionState, SurvivingPayload};
 use rows_sql::*;
@@ -27,6 +27,7 @@ const G: u64 = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
 
 struct C9SqlEnvironment {
     connection: Mutex<rusqlite::Connection>,
+    executed: Mutex<Vec<String>>,
     fail_refund_reads: bool,
 }
 
@@ -34,6 +35,7 @@ impl C9SqlEnvironment {
     fn new() -> Self {
         Self {
             connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+            executed: Mutex::new(Vec::new()),
             fail_refund_reads: false,
         }
     }
@@ -76,6 +78,7 @@ impl SqlBackend for C9SqlEnvironment {
     }
 
     fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        self.executed.lock().unwrap().push(sql.to_owned());
         self.connection
             .lock()
             .unwrap()
@@ -143,7 +146,7 @@ impl SqlBackend for C9SqlEnvironment {
 fn page_map(id: u8, wire_len: u64) -> ObjectRow {
     ObjectRow {
         object_id: [id; 16],
-        object_type: PAGE_MAP_OBJECT_TYPE,
+        object_type: engram_core::envelope::ObjectType::PageMap as u8,
         state: ObjectState::Live,
         wire_len,
         wire_b3: [id; 32],
@@ -390,6 +393,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
         },
     ])
     .unwrap();
+    rows.set_request_time(21 * 24 * 60 * 60 * 1000 + 1);
     let effects = delete_generation(rows, device, 1).unwrap();
     rows.apply(&effects).unwrap();
     checkpoints.push(("generation_delete", rows.registers().unwrap().used_bytes));
@@ -460,7 +464,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             let state = reconstruction
                 .admit_payload(SurvivingPayload {
                     object_id,
-                    object_type: PAGE_MAP_OBJECT_TYPE,
+                    object_type: engram_core::envelope::ObjectType::PageMap as u8,
                     wire_len,
                     wire_b3,
                 })
@@ -470,7 +474,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             rows.apply(&[
                 Effect::InsertObject(ObjectRow {
                     object_id,
-                    object_type: PAGE_MAP_OBJECT_TYPE,
+                    object_type: engram_core::envelope::ObjectType::PageMap as u8,
                     state,
                     wire_len,
                     wire_b3,
@@ -656,66 +660,7 @@ fn paired_key(n: u16) -> [u8; 16] {
     key[..2].copy_from_slice(&n.to_be_bytes());
     key
 }
-#[test]
-fn backends_agree_on_latest_captured_rank() {
-    let (mut mem, mut sql) = paired_stores();
-    for rank in 1..=4 {
-        let row = GenerationEntryRow {
-            device: [1; 16],
-            rank,
-            entry_pseudonym: [2; 16],
-            disposition: if rank == 3 { 1 } else { 0 },
-            object_count: 0,
-            entry_state: if rank == 4 {
-                EntryState::Lost
-            } else {
-                EntryState::Retained
-            },
-        };
-        let effects = [Effect::InsertGenerationEntry(row)];
-        mem.apply(&effects).unwrap();
-        sql.apply(&effects).unwrap();
-    }
-    assert_eq!(
-        mem.latest_captured_rank(&[1; 16], &[2; 16]).unwrap(),
-        sql.latest_captured_rank(&[1; 16], &[2; 16]).unwrap()
-    );
-}
 
-#[test]
-fn backends_agree_on_unreferenced_objects_states_and_paging() {
-    let (mut mem, mut sql) = paired_stores();
-    for n in 0..600 {
-        let mut row = page_map(1, 1);
-        row.object_id = paired_key(n);
-        row.refcount = 0;
-        row.unreferenced_since = Some(1);
-        row.state = match n % 5 {
-            0 => ObjectState::Deleted,
-            1 => ObjectState::Claimed,
-            2 => ObjectState::ProtectedUnknown,
-            3 => ObjectState::DeletePending,
-            _ => ObjectState::Live,
-        };
-        let effects = [Effect::InsertObject(row)];
-        mem.apply(&effects).unwrap();
-        sql.apply(&effects).unwrap();
-    }
-    let mut cursor = None;
-    let mut actual = Vec::new();
-    loop {
-        let a = mem.unreferenced_objects(2, cursor.clone()).unwrap();
-        let b = sql.unreferenced_objects(2, cursor).unwrap();
-        assert_eq!(a, b);
-        actual.extend(a.rows);
-        match a.next {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    let expected: Vec<_> = (0..600).filter(|n| n % 5 >= 2).map(paired_key).collect();
-    assert_eq!(actual, expected);
-}
 #[test]
 fn backends_agree_on_entry_support_pages() {
     let (mut mem, mut sql) = paired_stores();
@@ -766,58 +711,6 @@ fn backends_agree_on_pins_on_pages() {
             None => break,
         }
     }
-}
-#[test]
-fn backends_agree_on_retirement_candidates_filter_state_and_deadline() {
-    let (mut mem, mut sql) = paired_stores();
-    for rank in 1..=600 {
-        let effects = [Effect::InsertGeneration(GenerationRow {
-            device: [1; 16],
-            rank,
-            manifest_id: [2; 16],
-            commit_hash: [0; 32],
-            parent_manifest_id: None,
-            published_at: 1,
-            key_epoch: 0,
-            state: if rank == 1 {
-                GenerationState::Staged
-            } else {
-                GenerationState::Retained
-            },
-            retire_after: if rank == 2 { Some(200) } else { None },
-        })];
-        mem.apply(&effects).unwrap();
-        sql.apply(&effects).unwrap();
-    }
-    let effects = [Effect::UpsertHead(HeadRow {
-        device: [1; 16],
-        rank: 600,
-        manifest_id: [2; 16],
-        head_hash: [0; 32],
-    })];
-    mem.apply(&effects).unwrap();
-    sql.apply(&effects).unwrap();
-    let policy = Retention {
-        keep_generations: 1,
-        ..Retention::default()
-    };
-    let mut cursor = None;
-    let mut ranks = Vec::new();
-    loop {
-        let a = mem
-            .retirement_candidates(&[1; 16], &policy, 100, cursor.clone())
-            .unwrap();
-        let b = sql
-            .retirement_candidates(&[1; 16], &policy, 100, cursor)
-            .unwrap();
-        assert_eq!(a, b);
-        ranks.extend(a.rows.iter().map(|row| row.rank));
-        match a.next {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    assert_eq!(ranks, (3..600).collect::<Vec<_>>());
 }
 
 #[test]
@@ -994,6 +887,7 @@ fn schema_prepares_once_and_recreates_after_storage_reset() {
     let mut rows = make_rows();
     rows.prepare_publish_schema().unwrap();
     let before = counters.phases.sql_statements.load(Ordering::SeqCst);
+    backend.executed.lock().unwrap().clear();
     rows.apply(&[Effect::RecordRate {
         key: RateKey { key: "test".into() },
         timestamp: 1,
@@ -1002,8 +896,20 @@ fn schema_prepares_once_and_recreates_after_storage_reset() {
     make_rows().prepare_publish_schema().unwrap();
     assert_eq!(
         counters.phases.sql_statements.load(Ordering::SeqCst) - before,
-        1
+        3
     );
+    // RecordRate includes exactly two bounded pruning DELETEs and its insert;
+    // preparing another adapter must not add schema work or an unbounded scan.
+    let statements = backend.executed.lock().unwrap();
+    let pruning: Vec<_> = statements
+        .iter()
+        .filter(|sql| {
+            sql.starts_with("DELETE FROM v2_rates") || sql.starts_with("DELETE FROM v2_nonces")
+        })
+        .collect();
+    assert_eq!(pruning.len(), 2);
+    assert!(pruning.iter().all(|sql| sql.contains("LIMIT 256")));
+    drop(statements);
     backend.execute("DROP TABLE v2_rates", &[]).unwrap();
     ready.store(false, Ordering::Release);
     let mut reenrolled = make_rows();

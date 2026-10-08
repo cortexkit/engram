@@ -733,7 +733,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     }
                     let effects =
                         rows_sql::declare_index(&*page, declaration.registration, device)?;
-                    page.apply(&effects)
+                    page.apply(&effects).map(|_| false)
                 })
                 .await
         }
@@ -747,8 +747,12 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
-                    let effects = rows_sql::register_index_chunk(&*page, index_id, &children)?;
-                    page.apply(&effects)
+                    let outcome = rows_sql::register_index_chunk(&*page, index_id, &children)?;
+                    page.apply(outcome.effects())?;
+                    Ok(matches!(
+                        outcome,
+                        rows_sql::IndexChunkOutcome::ChildrenMismatch(_)
+                    ))
                 })
                 .await
         }
@@ -761,15 +765,21 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
-                    let effects = rows_sql::finalize_index(&*page, index_id)?;
-                    page.apply(&effects)
+                    let outcome = rows_sql::finalize_index(&*page, index_id)?;
+                    page.apply(outcome.effects())?;
+                    Ok(matches!(
+                        outcome,
+                        rows_sql::IndexFinalizeOutcome::ChildrenMismatch(_)
+                    ))
                 })
                 .await
         }
         _ => return typed_error(400, "index_request_malformed"),
     };
-    if let Err(error) = result {
-        return index_error(error);
+    match result {
+        Err(error) => return index_error(error),
+        Ok(true) => return typed_error(409, "index_children_mismatch"),
+        Ok(false) => {}
     }
     if *operation == "chunk" {
         return Response::from_json(&serde_json::json!({"applied": true}));
@@ -1042,6 +1052,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(response.status, 200, "{}", response.text());
+        // An earlier partial chunk can contain the wrong id. A completing
+        // chunk proves the mismatch and must clear that partial poison before
+        // refusing, so a complete upload retry under the same declaration works.
+        let recovery_index = [44; 16];
+        let correct = [
+            rows_sql::IndexChild {
+                child_id: [45; 16],
+                kind: rows_sql::IndexChildKind::Slab,
+            },
+            rows_sql::IndexChild {
+                child_id: [46; 16],
+                kind: rows_sql::IndexChildKind::Slab,
+            },
+        ];
+        let mut hash = blake3::Hasher::new();
+        for child in &correct {
+            hash.update(&child.child_id);
+        }
+        let mut recovery = declaration.clone();
+        recovery.registration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
+            index_id: recovery_index,
+            level: IndexLevel::Leaf,
+            child_count: 2,
+            set_digest: *hash.finalize().as_bytes(),
+            finalized: false,
+        };
+        recovery.signature = device
+            .sign(&recovery.signing_bytes(&account, &session))
+            .to_bytes();
+        let recovery_route = format!(
+            "session-index/{}/{}/declare",
+            hex(&session),
+            hex(&recovery_index)
+        );
+        let response = client
+            .post_v2_bytes(
+                account,
+                &recovery_route,
+                recovery.encode(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        let chunks = recovery_route.replace("/declare", "/chunk");
+        let finish = recovery_route.replace("/declare", "/finalize");
+        let poison = [rows_sql::IndexChild {
+            child_id: [47; 16],
+            kind: rows_sql::IndexChildKind::Slab,
+        }];
+        let response = client
+            .post_v2_bytes(
+                account,
+                &chunks,
+                rows_sql::encode_index_chunk(&poison).unwrap(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        let response = client
+            .post_v2_bytes(
+                account,
+                &chunks,
+                rows_sql::encode_index_chunk(&correct[..1]).unwrap(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 409, "{}", response.text());
+        assert_eq!(response.json().unwrap()["code"], "index_children_mismatch");
+        let response = client
+            .post_v2_bytes(
+                account,
+                &finish,
+                rows_sql::encode_index_finalize(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 409, "{}", response.text());
+        for child in correct {
+            let response = client
+                .post_v2_bytes(
+                    account,
+                    &chunks,
+                    rows_sql::encode_index_chunk(&[child]).unwrap(),
+                    V2Credential::WorkerToken,
+                )
+                .unwrap();
+            assert_eq!(response.status, 200, "{}", response.text());
+        }
+        let response = client
+            .post_v2_bytes(
+                account,
+                &finish,
+                rows_sql::encode_index_finalize(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1214,8 +1324,12 @@ mod tests {
         };
         rows.apply(&rows_sql::declare_index(&rows, declaration.clone(), [1; 16]).unwrap())
             .unwrap();
-        rows.apply(&rows_sql::register_index_chunk(&rows, [10; 16], &children[..1]).unwrap())
-            .unwrap();
+        rows.apply(
+            rows_sql::register_index_chunk(&rows, [10; 16], &children[..1])
+                .unwrap()
+                .effects(),
+        )
+        .unwrap();
         let roots = [[10; 16]];
         assert!(
             matches!(require_recorded_indexes(&rows, &[[99; 16]]), Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded")
@@ -1242,9 +1356,13 @@ mod tests {
         assert!(rows_sql::finalize_index(&rows, [10; 16]).is_err());
         rows.apply(&rows_sql::declare_index(&rows, declaration, [1; 16]).unwrap())
             .unwrap();
-        rows.apply(&rows_sql::register_index_chunk(&rows, [10; 16], &children).unwrap())
-            .unwrap();
-        rows.apply(&rows_sql::finalize_index(&rows, [10; 16]).unwrap())
+        rows.apply(
+            rows_sql::register_index_chunk(&rows, [10; 16], &children)
+                .unwrap()
+                .effects(),
+        )
+        .unwrap();
+        rows.apply(rows_sql::finalize_index(&rows, [10; 16]).unwrap().effects())
             .unwrap();
         require_recorded_indexes(&rows, &roots).unwrap();
         let mut heads: Vec<_> = rows_sql::session_settle_heads_needed(&rows, &[2; 16], &roots, 1)

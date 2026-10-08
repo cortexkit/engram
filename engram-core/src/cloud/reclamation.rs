@@ -5,20 +5,8 @@
 
 use crate::cloud::rows::{
     AccountRows, Effect, EntryPseudonym, EntryState, GenerationState, IdSet, ObjectId, ObjectState,
-    Pseudonym, RetiredRow, RowsError, TaskKind, TaskRow,
+    Pseudonym, RetiredRow, RowsError, TaskKind,
 };
-
-pub const PAGE_MAP_OBJECT_TYPE: u8 = 9;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchedulerPhase {
-    RetentionDemotion,
-    DeleteClaim,
-    DeleteExecute,
-    DeleteConfirm,
-    IntentRevoke,
-    GenerationDeletion,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuotaObservation {
@@ -76,18 +64,15 @@ pub fn demote_entry<S: AccountRows>(
     entry: EntryPseudonym,
     now_ms: u64,
 ) -> Result<Vec<Effect>, RowsError> {
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
+    crate::cloud::rows::require_sql_integer("rank", rank)?;
     let generation = rows
         .generation(&device, rank)?
         .ok_or_else(|| RowsError::NotFound("generation".into()))?;
     if generation.state != GenerationState::Retained {
         return Err(RowsError::Conflict("generation is not retained".into()));
     }
-    if rows
-        .pins_on(&device, rank, None)?
-        .rows
-        .into_iter()
-        .any(|pin| pin.expires_at > now_ms)
-    {
+    if generation_pinned(rows, &device, rank, now_ms)? {
         return Err(RowsError::Conflict("generation_pinned".into()));
     }
     let entry_row = rows
@@ -103,31 +88,33 @@ pub fn demote_entry<S: AccountRows>(
         entry,
         state: EntryState::Quarantined(now_ms),
     }];
-    // One effect batch covers one page of the entry's support. An entry with
-    // more would be quarantined with only its first page demoted, leaving the
-    // rest of its objects counted as supported forever, so refuse it instead;
-    // the paged demotion path handles such entries.
-    // A store may report a next cursor after a page that is exactly full, so
-    // count what the later pages actually hold before refusing.
+    // A full page may have an empty continuation; one lookahead suffices to
+    // distinguish that boundary from an entry requiring paged demotion.
     let support = rows.entry_support(&device, rank, &entry, None)?;
-    let mut actual = support.rows.len();
-    let mut after = support.next.clone();
-    while let Some(cursor) = after {
-        let page = rows.entry_support(&device, rank, &entry, Some(cursor))?;
-        actual += page.rows.len();
-        after = page.next;
+    if let Some(cursor) = support.next.clone() {
+        let next = rows.entry_support(&device, rank, &entry, Some(cursor))?;
+        if !next.rows.is_empty() {
+            return Err(RowsError::CapacityExceeded {
+                cap: crate::cloud::rows::PAGE_CAP,
+                actual: support.rows.len() + next.rows.len(),
+            });
+        }
     }
-    if actual > support.rows.len() {
-        return Err(RowsError::CapacityExceeded {
-            cap: crate::cloud::rows::PAGE_CAP,
-            actual,
-        });
-    }
-    for object_id in support.rows {
-        let support = rows
-            .support(&device, rank, &IdSet::new(vec![object_id])?)?
-            .into_iter()
-            .next()
+    let ids = IdSet::new(support.rows)?;
+    let supports: std::collections::BTreeMap<_, _> = rows
+        .support(&device, rank, &ids)?
+        .into_iter()
+        .map(|row| (row.object_id, row))
+        .collect();
+    let objects: std::collections::BTreeMap<_, _> = rows
+        .objects(&ids)?
+        .into_iter()
+        .flatten()
+        .map(|row| (row.object_id, row))
+        .collect();
+    for object_id in ids.iter().copied() {
+        let support = supports
+            .get(&object_id)
             .ok_or_else(|| RowsError::Conflict("entry support has no support row".into()))?;
         if support.active_entries == 0 {
             return Err(RowsError::Conflict(
@@ -148,10 +135,13 @@ pub fn demote_entry<S: AccountRows>(
             // §4: only a refcount REACHING zero stamps `unreferenced_since`.
             // An object another generation still supports stays unstamped, so
             // the delete-claim walk never has to revisit it.
-            if rows
-                .object(&object_id)?
-                .is_none_or(|object| object.refcount <= 1)
-            {
+            let object = objects
+                .get(&object_id)
+                .ok_or_else(|| RowsError::NotFound("supported object".into()))?;
+            if object.refcount == 0 {
+                return Err(RowsError::Conflict("object_refcount_underflow".into()));
+            }
+            if object.refcount == 1 {
                 effects.push(Effect::UpdateObjectUnreferencedSince {
                     id: object_id,
                     at: Some(now_ms),
@@ -166,18 +156,39 @@ pub fn demote_entry<S: AccountRows>(
 /// only this long after `unreferenced_since`, on the server clock.
 pub const RECLAMATION_GRACE_MS: u64 = 21 * 24 * 60 * 60 * 1000;
 
+/// Scan every pin page and compare expiry with the decision's server clock.
+pub fn generation_pinned<S: AccountRows>(
+    rows: &S,
+    device: &Pseudonym,
+    rank: u64,
+    now_ms: u64,
+) -> Result<bool, RowsError> {
+    let mut after = None;
+    loop {
+        let page = rows.pins_on(device, rank, after)?;
+        if page.rows.iter().any(|pin| pin.expires_at > now_ms) {
+            return Ok(true);
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(false),
+        }
+    }
+}
+
 /// Whether a restore pin covers any generation referencing the object.
 /// Walks EVERY page of `object_generations` (each at most 256 rows): a pin on
 /// a generation past the first page protects the object just the same.
 pub fn any_referencing_generation_pinned<S: AccountRows>(
     rows: &S,
     object_id: &ObjectId,
+    now_ms: u64,
 ) -> Result<bool, RowsError> {
     let mut after = None;
     loop {
         let page = rows.object_generations(object_id, after)?;
         for (device, rank) in &page.rows {
-            if !rows.pins_on(device, *rank, None)?.rows.is_empty() {
+            if generation_pinned(rows, device, *rank, now_ms)? {
                 return Ok(true);
             }
         }
@@ -193,6 +204,7 @@ pub fn claim_delete<S: AccountRows>(
     object_id: ObjectId,
     now_ms: u64,
 ) -> Result<Vec<Effect>, RowsError> {
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
     let object = rows
         .object(&object_id)?
         .ok_or_else(|| RowsError::NotFound("object".into()))?;
@@ -237,7 +249,7 @@ pub fn claim_delete<S: AccountRows>(
     if !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_has_open_hold".into()));
     }
-    if any_referencing_generation_pinned(rows, &object_id)? {
+    if any_referencing_generation_pinned(rows, &object_id, now_ms)? {
         return Err(RowsError::Conflict("object_generation_pinned".into()));
     }
     // Refcount counts only Retained entries, so a Quarantined (or otherwise
@@ -260,7 +272,7 @@ pub fn claim_delete<S: AccountRows>(
     registers.delete_episode_seq = registers
         .delete_episode_seq
         .checked_add(1)
-        .filter(|seq| *seq <= i64::MAX as u64)
+        .filter(|seq| *seq <= crate::cloud::rows::MAX_SQL_INTEGER)
         .ok_or_else(|| RowsError::Conflict("delete_episode_exhausted".into()))?;
     let token = crate::cloud::rows::DeleteToken {
         object_id,
@@ -282,12 +294,15 @@ pub fn claim_delete<S: AccountRows>(
     ])
 }
 
+pub const EDGE_UPLOAD_WINDOW_MS: u64 = 3 * 60 * 1000;
+
 pub fn confirm_delete<S: AccountRows>(
     rows: &S,
     token: &crate::cloud::rows::DeleteToken,
     now_ms: u64,
 ) -> Result<Vec<Effect>, RowsError> {
     let object_id = token.object_id;
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
     let object = rows
         .object(&object_id)?
         .ok_or_else(|| RowsError::NotFound("object".into()))?;
@@ -305,7 +320,7 @@ pub fn confirm_delete<S: AccountRows>(
     }
     if object
         .claim_expiry
-        .is_some_and(|expiry| now_ms < expiry.saturating_add(180_000))
+        .is_some_and(|expiry| now_ms < expiry.saturating_add(EDGE_UPLOAD_WINDOW_MS))
     {
         return Err(RowsError::Conflict("edge_upload_window_open".into()));
     }
@@ -318,7 +333,7 @@ pub fn confirm_delete<S: AccountRows>(
     if rows.session_root_protected(&object_id)? {
         return Err(RowsError::Conflict("session_root_protected".into()));
     }
-    if any_referencing_generation_pinned(rows, &object_id)? {
+    if any_referencing_generation_pinned(rows, &object_id, now_ms)? {
         return Err(RowsError::Conflict("object_generation_pinned".into()));
     }
     if rows.protective_reference(&object_id)? {
@@ -341,6 +356,7 @@ pub fn confirmed_delete_effects<S: AccountRows>(
     object: &crate::cloud::rows::ObjectRow,
     now_ms: u64,
 ) -> Result<Vec<Effect>, RowsError> {
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
     let object_id = object.object_id;
     let refunded = rows.object_refunded(&object_id)?;
     let mut registers = rows.registers()?;
@@ -376,6 +392,12 @@ pub fn delete_generation<S: AccountRows>(
     device: Pseudonym,
     rank: u64,
 ) -> Result<Vec<Effect>, RowsError> {
+    crate::cloud::rows::require_sql_integer("request_time", rows.request_time())?;
+    // Timestamp zero is the uninitialized adapter clock, not evidence that
+    // grace elapsed. Production sets the server clock before this decision.
+    if rows.request_time() == 0 {
+        return Err(RowsError::Conflict("server_clock_unset".into()));
+    }
     let generation = rows
         .generation(&device, rank)?
         .ok_or_else(|| RowsError::NotFound("generation".into()))?;
@@ -455,31 +477,4 @@ pub fn delete_generation<S: AccountRows>(
     }
     effects.push(Effect::DeleteGeneration { dev: device, rank });
     Ok(effects)
-}
-
-pub fn schedule_phase(phase: SchedulerPhase, now_ms: u64) -> TaskRow {
-    TaskRow {
-        kind: match phase {
-            SchedulerPhase::RetentionDemotion => TaskKind::Demotion,
-            SchedulerPhase::DeleteClaim => TaskKind::DeleteClaim,
-            SchedulerPhase::DeleteExecute | SchedulerPhase::DeleteConfirm => {
-                TaskKind::DeleteExecute
-            }
-            SchedulerPhase::IntentRevoke => TaskKind::IntentRevoke,
-            SchedulerPhase::GenerationDeletion => TaskKind::GenerationGc,
-        },
-        cursor: None,
-        deadline: now_ms,
-    }
-}
-
-pub fn next_phase(phase: SchedulerPhase) -> Option<SchedulerPhase> {
-    match phase {
-        SchedulerPhase::RetentionDemotion => Some(SchedulerPhase::DeleteClaim),
-        SchedulerPhase::DeleteClaim => Some(SchedulerPhase::DeleteExecute),
-        SchedulerPhase::DeleteExecute => Some(SchedulerPhase::DeleteConfirm),
-        SchedulerPhase::DeleteConfirm => Some(SchedulerPhase::IntentRevoke),
-        SchedulerPhase::IntentRevoke => Some(SchedulerPhase::GenerationDeletion),
-        SchedulerPhase::GenerationDeletion => None,
-    }
 }

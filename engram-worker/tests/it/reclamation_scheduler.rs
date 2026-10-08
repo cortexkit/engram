@@ -1458,25 +1458,36 @@ fn quarantined_generation_with_lapsing_pin(pin_expiry: u64) -> (SqlRows<Sqlite>,
 }
 
 #[test]
-fn an_object_held_only_by_a_lapsed_pin_is_claimed_once_the_sweep_removes_it() {
+fn an_expired_pin_does_not_extend_protection_even_before_its_sweep() {
     let (mut rows, victim) = quarantined_generation_with_lapsing_pin(T0 + DAY);
     let now = T0 + PAST_GRACE;
-    // Grace has closed and the pin has lapsed, but its row still stands: the
-    // delete claim refuses while any pin row covers a referencing generation.
+    // Protection expires on the server clock, not on the cleanup schedule.
+    // Keeping the expired evidence row must not extend the object's grace.
     drive(&mut rows, now);
-    assert_eq!(state_of(&rows, &victim), ObjectState::Live);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Deleted);
     assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+    // Generation metadata cleanup still waits for removal of pin evidence;
+    // that bookkeeping does not extend protection of the expired object.
     assert!(rows.generation(&DEVICE, 1).unwrap().is_some());
 
-    // The sweep removes the lapsed pin through the same effects PinRelease
-    // applies, which bring the claim walk forward: the object goes now, not a
-    // scheduler period later.
+    // The later sweep removes only expired evidence; retrying the scheduler
+    // must neither recreate the generation nor shorten another object's grace.
     assert!(tasks::pin_sweep_due(&rows, now).unwrap());
     tasks::pin_sweep_page(&mut rows, now).unwrap();
     assert!(rows.pin(&[0x11; 16]).unwrap().is_none());
     drive(&mut rows, now);
     assert_eq!(state_of(&rows, &victim), ObjectState::Deleted);
     assert!(rows.generation(&DEVICE, 1).unwrap().is_none());
+}
+
+#[test]
+fn a_still_live_pin_at_the_delete_recheck_keeps_the_object() {
+    let now = T0 + PAST_GRACE;
+    let (mut rows, victim) = quarantined_generation_with_lapsing_pin(now + 1);
+    drive(&mut rows, now);
+    assert_eq!(state_of(&rows, &victim), ObjectState::Live);
+    assert!(rows.delete_claim(&victim.object_id).unwrap().is_none());
+    assert!(rows.generation(&DEVICE, 1).unwrap().is_some());
 }
 
 #[test]

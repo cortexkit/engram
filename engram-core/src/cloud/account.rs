@@ -1,6 +1,6 @@
-//! Executable account-DO schedule model. The identifiers are reduced to
-//! integers, but every GC lifecycle field and protection fence mirrors the
-//! production gateway so schedule exploration exercises the same races.
+//! Reduced-width account schedule model for publication and reclamation races.
+//! This model is not a production persistence adapter; row-backed decisions
+//! and Worker route tests define the deployed storage contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,9 +14,7 @@ pub const MODEL_MANIFEST: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservationState {
     Reserved,
-    Uploading,
     Finalized,
-    Aborted,
     Expired,
 }
 
@@ -40,7 +38,6 @@ pub enum OpResult {
     HeadCasOk { new_head: CommitRef },
     HeadCasConflict { current: Option<CommitRef> },
     Reserved { ok: bool },
-    Finalized,
     PutClaimed,
     PutRegistered,
     DeletePending,
@@ -133,7 +130,6 @@ pub struct AccountDo {
     pub quota_bytes: u64,
     pub used_bytes: u64,
     pub exec_ledger: BTreeMap<u64, OpResult>,
-    pub next_authorization_seq: u64,
     pub pin_generation: u64,
     pub gc_protection_generation: u64,
     pub restore_pins: BTreeMap<u64, RestorePin>,
@@ -141,8 +137,6 @@ pub struct AccountDo {
     pub purging: bool,
     pub reseed_unconfirmed: Option<BTreeSet<DeviceId>>,
     pub reseed_inventory_pending: bool,
-    pub sessions: BTreeMap<SessionRef, u64>,
-    pub retired_sessions: BTreeMap<SessionRef, u64>,
     pub clock: u64,
     pub last_do_ms: u64,
 }
@@ -155,7 +149,7 @@ impl AccountDo {
         }
     }
 
-    fn authorize(&mut self, env: &Envelope) -> Result<Authorized, Denied> {
+    fn authorize(&mut self, env: &Envelope) -> Result<(), Denied> {
         match self.roster.get(&env.device) {
             Some(false) => {}
             _ => return Err(Denied::NotRosterMember),
@@ -163,9 +157,7 @@ impl AccountDo {
         if env.account_generation != self.generation {
             return Err(Denied::StaleGeneration);
         }
-        let authorization_seq = self.next_authorization_seq;
-        self.next_authorization_seq += 1;
-        Ok(Authorized { authorization_seq })
+        Ok(())
     }
 
     fn replay(&self, env: &Envelope) -> Option<OpResult> {
@@ -224,10 +216,7 @@ impl AccountDo {
                 && existing.bytes == bytes
                 && existing.pins == *pins
                 && existing.upload_ids == *upload_ids
-                && matches!(
-                    existing.state,
-                    ReservationState::Reserved | ReservationState::Uploading
-                );
+                && matches!(existing.state, ReservationState::Reserved);
             return self.record(env, OpResult::Reserved { ok });
         }
         for id in pins {
@@ -322,10 +311,8 @@ impl AccountDo {
                 .reservations
                 .get(&(pub_id, binding.attempt))
                 .is_some_and(|row| {
-                    matches!(
-                        row.state,
-                        ReservationState::Reserved | ReservationState::Uploading
-                    ) && row.expires_at > self.clock
+                    matches!(row.state, ReservationState::Reserved)
+                        && row.expires_at > self.clock
                         && row.upload_ids.contains(&object_id)
                         && claimed_bytes
                             .checked_add(binding.bytes)
@@ -386,10 +373,8 @@ impl AccountDo {
                     .reservations
                     .get(&(pub_id, binding.attempt))
                     .is_some_and(|reservation| {
-                        matches!(
-                            reservation.state,
-                            ReservationState::Reserved | ReservationState::Uploading
-                        ) && reservation.expires_at > self.clock
+                        matches!(reservation.state, ReservationState::Reserved)
+                            && reservation.expires_at > self.clock
                     });
                 if !admissible {
                     return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
@@ -425,10 +410,8 @@ impl AccountDo {
         let Some(reservation) = self.reservations.get(&(pub_id, env.attempt)) else {
             return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
         };
-        if !matches!(
-            reservation.state,
-            ReservationState::Reserved | ReservationState::Uploading
-        ) || reservation.expires_at <= self.clock
+        if !matches!(reservation.state, ReservationState::Reserved)
+            || reservation.expires_at <= self.clock
             || (!reservation.upload_ids.is_empty()
                 && (!reservation.upload_ids.contains(&new_head.object_id)
                     || reservation.upload_ids.iter().any(|id| {
@@ -466,17 +449,36 @@ impl AccountDo {
         let mut released = Vec::new();
         let mut freed = 0;
         for reservation in self.reservations.values_mut() {
-            if matches!(
-                reservation.state,
-                ReservationState::Reserved | ReservationState::Uploading
-            ) && reservation.expires_at <= self.clock
+            if matches!(reservation.state, ReservationState::Reserved)
+                && reservation.expires_at <= self.clock
             {
                 reservation.state = ReservationState::Expired;
-                freed += reservation.bytes;
+                // Finalized uploads remain charged until deletion. Only the
+                // unspent allotment and uploads that never became Live refund.
+                let live_bytes: u64 = self
+                    .upload_bindings
+                    .iter()
+                    .filter(|(id, binding)| {
+                        binding.pub_id == Some(reservation.pub_id)
+                            && binding.attempt == reservation.attempt
+                            && self
+                                .objects
+                                .get(id)
+                                .is_some_and(|row| row.state != ObjectState::UploadPending)
+                    })
+                    .map(|(_, binding)| binding.bytes)
+                    .sum();
+                freed += reservation
+                    .bytes
+                    .checked_sub(live_bytes)
+                    .expect("reservation overspent");
                 released.extend(reservation.pins.iter().copied());
             }
         }
-        self.used_bytes = self.used_bytes.saturating_sub(freed);
+        self.used_bytes = self
+            .used_bytes
+            .checked_sub(freed)
+            .expect("reservation refund underflow");
         for id in &released {
             if let Some(row) = self.objects.get_mut(id) {
                 row.pin_count = row.pin_count.saturating_sub(1);
@@ -575,10 +577,8 @@ impl AccountDo {
                 .values()
                 .any(|cell| cell.0.is_some_and(|head| head.object_id == object_id))
             || self.reservations.values().any(|reservation| {
-                matches!(
-                    reservation.state,
-                    ReservationState::Reserved | ReservationState::Uploading
-                ) && reservation.upload_ids.contains(&object_id)
+                matches!(reservation.state, ReservationState::Reserved)
+                    && reservation.upload_ids.contains(&object_id)
             })
             || self
                 .restore_pins
@@ -735,11 +735,15 @@ impl AccountDo {
         if !self.validate_delete_token(account_generation, object_id, entry) {
             return OpResult::Denied(Denied::PreconditionFailed as u8);
         }
-        let row = self.objects.remove(&object_id).unwrap();
+        let bytes = self.objects.get(&object_id).unwrap().bytes;
+        let Some(used_bytes) = self.used_bytes.checked_sub(bytes) else {
+            return OpResult::Denied(Denied::PreconditionFailed as u8);
+        };
+        self.objects.remove(&object_id);
         self.pending_r2_delete.remove(&object_id);
         self.upload_bindings.remove(&object_id);
         self.retired_ids.insert(object_id);
-        self.used_bytes = self.used_bytes.saturating_sub(row.bytes);
+        self.used_bytes = used_bytes;
         OpResult::DeleteConfirmed
     }
 

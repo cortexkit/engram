@@ -138,7 +138,7 @@ pub fn verify_request(
     {
         return Err(SyncError::ChallengeInvalid);
     }
-    if now_ms > request.challenge.expires_at_ms {
+    if now_ms >= request.challenge.expires_at_ms {
         return Err(SyncError::ChallengeExpired);
     }
     if request.freshness_ms > now_ms.saturating_add(SYNC_FRESHNESS_MS)
@@ -153,6 +153,8 @@ pub fn verify_request(
     verifying_key
         .verify(&request.signing_bytes(), &signature)
         .map_err(|_| SyncError::SignatureInvalid)?;
+    // Authentication adapters may prefilter enrollment, but this standalone
+    // verifier still needs the roster check for callers without that boundary.
     if !enrolled_devices.contains(&device_pseudonym(&request.device_public)) {
         return Err(SyncError::DeviceNotEnrolled);
     }

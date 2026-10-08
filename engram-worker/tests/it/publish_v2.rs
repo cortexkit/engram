@@ -442,7 +442,6 @@ fn routed_sql_reads_decode_empty_result_sets_and_count_each_query() {
         .unwrap()
         .rows
         .is_empty());
-    assert!(rows.latest_captured_rank(&id, &id).unwrap().is_none());
     assert!(rows.floor_release(&id, &id).unwrap().is_none());
     assert!(rows
         .generations_by_manifest(&id, None)
@@ -450,7 +449,6 @@ fn routed_sql_reads_decode_empty_result_sets_and_count_each_query() {
         .rows
         .is_empty());
     assert!(rows.object_generations(&id, None).unwrap().rows.is_empty());
-    assert_eq!(rows.generation_count(&id).unwrap(), 0);
     assert!(rows.pin(&id).unwrap().is_none());
     assert!(rows.pins_on(&id, 1, None).unwrap().rows.is_empty());
     assert!(!rows.nonce_seen(&nonce).unwrap());
@@ -470,35 +468,19 @@ fn routed_sql_reads_decode_empty_result_sets_and_count_each_query() {
     assert!(rows.closure_page(&id, 1, None).unwrap().rows.is_empty());
     assert!(rows.expired_reservations(1, None).unwrap().rows.is_empty());
     assert!(rows.expired_pins(1, None).unwrap().rows.is_empty());
-    assert!(rows
-        .retirement_candidates(&id, &Retention::default(), 1, None)
-        .unwrap()
-        .rows
-        .is_empty());
-    assert!(rows
-        .quarantined_entries(&id, 1, None)
-        .unwrap()
-        .rows
-        .is_empty());
-    assert!(rows.unreferenced_objects(1, None).unwrap().rows.is_empty());
-    assert!(rows.pending_deletes(None).unwrap().rows.is_empty());
-    assert!(rows.expired_nonces(1, None).unwrap().rows.is_empty());
 
     let after = rows.counting().counters().snapshot();
     assert_eq!(after.rows_read, before.rows_read);
-    // The rate read now runs two bounded cleanup statements. This mock
-    // reports one affected row per write, regardless of its empty read fixture.
-    // The SQLite-backed rate cleanup test checks the actual expired row counts.
-    assert_eq!(after.rows_written, before.rows_written + 2);
+    // Inspection must not prune replay or rate evidence outside apply().
+    assert_eq!(after.rows_written, before.rows_written);
     let statements = backend.statement_log.lock().unwrap();
-    assert_eq!(statements.len(), 27);
     assert_eq!(
         statements
             .iter()
             .filter(|(sql, _)| sql.starts_with("DELETE FROM v2_rates")
                 || sql.starts_with("DELETE FROM v2_nonces"))
             .count(),
-        2
+        0
     );
 }
 

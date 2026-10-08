@@ -156,6 +156,13 @@ pub fn begin_reconstruction<S: AccountRows>(
     rows: &S,
     now_ms: u64,
 ) -> Result<Vec<Effect>, ReconstructionError> {
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
+    // The freeze marks the whole recovery episode, including the interval after
+    // its last device attests and before unfreeze. Payload retries must not
+    // recreate the remaining-device cursor in either interval.
+    if rows.task(TaskKind::Freeze)?.is_some() {
+        return Ok(Vec::new());
+    }
     let required_devices = rows.roster()?.devices;
     let remaining = serde_json::to_string(&required_devices)
         .map_err(|error| RowsError::InvalidInput(error.to_string()))?;
@@ -179,6 +186,8 @@ pub fn admit_reconstructed_payload<S: AccountRows>(
     intent: Option<&DeleteIntent>,
     now_ms: u64,
 ) -> Result<Vec<Effect>, ReconstructionError> {
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
+    crate::cloud::rows::require_sql_integer("wire_len", payload.wire_len)?;
     if let Some(existing) = rows.object(&payload.object_id)? {
         if existing.object_type == payload.object_type
             && existing.wire_len == payload.wire_len
@@ -201,6 +210,7 @@ pub fn admit_reconstructed_payload<S: AccountRows>(
     registers.used_bytes = registers
         .used_bytes
         .checked_add(payload.wire_len)
+        .filter(|value| *value <= crate::cloud::rows::MAX_SQL_INTEGER)
         .ok_or_else(|| RowsError::InvalidInput("reconstruction quota overflow".into()))?;
     Ok(vec![
         Effect::InsertObject(ObjectRow {
@@ -231,14 +241,17 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
     now_ms: u64,
     expires_at: u64,
 ) -> Result<Vec<Effect>, ReconstructionError> {
+    crate::cloud::rows::require_sql_integer("now_ms", now_ms)?;
+    crate::cloud::rows::require_sql_integer("rank", rank)?;
+    crate::cloud::rows::require_sql_integer("expires_at", expires_at)?;
     if authenticated_device != device || !rows.roster()?.devices.contains(&device) {
         return Err(RowsError::Conflict("reattest_device_mismatch".into()).into());
     }
     if expires_at <= now_ms
         || expires_at
             > now_ms
-                .saturating_add(24 * 60 * 60 * 1000)
-                .min(i64::MAX as u64)
+                .saturating_add(crate::cloud::rows::MAX_SESSION_CLAIM_TTL_MS)
+                .min(crate::cloud::rows::MAX_SQL_INTEGER)
     {
         return Err(RowsError::Conflict("restored_pin_expiry_invalid".into()).into());
     }
@@ -311,6 +324,30 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
                 });
             }
         }
+        // Each distinct restored edge grows the declared and observed totals
+        // together; retries of an existing edge grow neither.
+        if let Some(mut row) = entry_row {
+            row.object_count = row
+                .object_count
+                .checked_add(1)
+                .filter(|count| *count <= crate::cloud::rows::MAX_SQL_INTEGER)
+                .ok_or_else(|| RowsError::Conflict("entry_object_count_exhausted".into()))?;
+            // Replacing the row would reset edges_seen, and rebuilding that
+            // counter from the declared count would hide missing old edges.
+            // Preserve observed evidence and add only the newly attested edge.
+            effects.push(Effect::SetEntryObjectCount {
+                dev: device,
+                rank,
+                entry,
+                count: row.object_count,
+            });
+        }
+        effects.push(Effect::UpdateEntryEdgesSeen {
+            dev: device,
+            rank,
+            entry,
+            delta: 1,
+        });
         effects.push(Effect::InsertEntrySupport {
             dev: device,
             rank,
@@ -318,13 +355,14 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
             id: object_id,
         });
     }
-    if rows
-        .pin(&pin_id)?
+    let pin = rows.pin(&pin_id)?;
+    if pin
+        .as_ref()
         .is_some_and(|pin| pin.device != device || pin.rank != rank || pin.expires_at <= now_ms)
     {
         return Err(RowsError::Conflict("restored_pin_binding_mismatch".into()).into());
     }
-    if rows.pin(&pin_id)?.is_none() {
+    if pin.is_none() {
         effects.push(Effect::InsertPin(PinRow {
             pin_id,
             device,
@@ -334,9 +372,11 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
         }));
     }
 
-    let task = rows
-        .task(TaskKind::Reconstruction)?
-        .ok_or(ReconstructionError::ReattestationIncomplete)?;
+    // All required devices have already attested, but the episode remains
+    // frozen until unfreeze. Additional payloads and retries need no new cursor.
+    let Some(task) = rows.task(TaskKind::Reconstruction)? else {
+        return Ok(effects);
+    };
     let mut remaining = task
         .cursor
         .as_deref()
@@ -386,7 +426,7 @@ pub fn reclaim_after_reconstruction<S: AccountRows>(
     loop {
         let page = rows.object_generations(&object_id, after)?;
         for (device, rank) in page.rows {
-            if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
+            if crate::cloud::reclamation::generation_pinned(rows, &device, rank, now_ms)? {
                 return Err(ReconstructionError::RestoredPin);
             }
         }

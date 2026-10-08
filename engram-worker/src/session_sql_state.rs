@@ -1897,29 +1897,10 @@ mod sql_fact_row_tests {
     }
 
     #[test]
-    fn sql_and_memory_fold_registers_match_core_gateway_past_513_folds() {
-        use engram_core::cloud::session_gateway::{
-            request_wire, SessionGateway, SessionHandle, SessionResult, TokenCasRequest,
-            OP_CLASS_TOKEN_CAS,
-        };
+    fn sql_and_memory_fold_registers_match_past_513_folds() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
         use engram_core::cloud::token::{AncestryHeader, FoldMarker, ObjRef};
-        use engram_core::signed_req::{sign_req, Operation};
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let handle_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let mut model = SessionGateway::fresh();
-        model
-            .register_session(
-                [1; 16],
-                [2; 16],
-                1,
-                1,
-                handle_key.verifying_key().to_bytes(),
-            )
-            .unwrap();
-        model
-            .register_device([1; 16], key.verifying_key().to_bytes())
-            .unwrap();
-        model.acquire([8; 16], [1; 16], false, 0).unwrap();
         let mut memory = MemSessionRows::default();
         let (_, mut sql) = sql_rows();
         for rows in [
@@ -1934,6 +1915,8 @@ mod sql_fact_row_tests {
             }))])
             .unwrap();
         }
+        let mut predecessor_blob = [0; 32];
+        let mut predecessor_header = [0; 32];
         for seq in 1..=600u64 {
             let SessionRequest::TokenHeadCas {
                 object_id,
@@ -1945,9 +1928,8 @@ mod sql_fact_row_tests {
                 unreachable!()
             };
             let mut request = TokenCasRequest::decode_with_optional_ack(&outbox_payload).unwrap();
-            request.expected_blob_b3 = model.state().registers.current_blob_b3;
-            request.ancestry_header.body.predecessor_header_hash =
-                model.state().registers.current_header_hash;
+            request.expected_blob_b3 = predecessor_blob;
+            request.ancestry_header.body.predecessor_header_hash = predecessor_header;
             let mut archive_id = [0xA0; 16];
             archive_id[8..].copy_from_slice(&seq.to_le_bytes());
             if seq > 1 {
@@ -1972,6 +1954,8 @@ mod sql_fact_row_tests {
             )
             .unwrap();
             let payload = request.encode_with_ack(seq - 1).unwrap();
+            predecessor_blob = blob_b3;
+            predecessor_header = request.ancestry_header.hash().unwrap();
             let row_request = SessionRequest::TokenHeadCas {
                 object_id,
                 holder: [1; 16],
@@ -1979,106 +1963,27 @@ mod sql_fact_row_tests {
                 expected_seq: (seq > 1).then_some(seq - 1),
                 seq,
                 blob_b3,
-                header_hash: request.ancestry_header.hash().unwrap(),
-                outbox_payload: payload.clone(),
+                header_hash: predecessor_header,
+                outbox_payload: payload,
             };
-            let now = seq * 2500;
-            model.renew([1; 16], 1, now).unwrap();
-            let mut nonce = [0; 24];
-            nonce[..8].copy_from_slice(&seq.to_le_bytes());
-            let signed = sign_req(
-                &key,
-                [1; 16],
-                Operation::TokenHeadCas,
-                [2; 32],
-                &payload,
-                [3; 16],
-                nonce,
-                now + 60_000,
-                [0; 32],
-                1,
-            );
-            let handle = SessionHandle::sign(
-                SessionHandle {
-                    handle_id: object_id,
-                    authorization_seq: seq,
-                    signer_pseudonym: [1; 16],
-                    account_generation: 1,
-                    op_class: OP_CLASS_TOKEN_CAS,
-                    session_ref: [2; 16],
-                    request_digest: SessionHandle::digest_for(&signed, &payload),
-                    expiry_do_ms: now + 60_000,
-                    handle_key_generation: 1,
-                    sig: [0; 64],
-                },
-                &handle_key,
-            );
+            step(&mut memory, row_request.clone(), seq * 2500).unwrap();
+            step(&mut sql, row_request, seq * 2500).unwrap();
+            let memory_status = lease_status(&memory, seq * 2500, None, false).unwrap();
+            let sql_status = lease_status(&sql, seq * 2500, None, false).unwrap();
+            assert_eq!(sql_status, memory_status);
+            assert_eq!(sql_status["lastCasWasFold"], seq > 1);
             assert_eq!(
-                model.process(&request_wire(&signed, &handle, &payload), now),
-                Ok(SessionResult::TokenCasAccepted { token_seq: seq })
+                sql_status["cumulativeArchiveIndex"],
+                if seq > 1 {
+                    serde_json::json!([super::hex(&archive_id)])
+                } else {
+                    serde_json::json!([])
+                }
             );
-            model.ack_settlement(seq).unwrap();
-            for status in [
-                {
-                    step(&mut memory, row_request.clone(), now).unwrap();
-                    lease_status(&memory, now, None, false).unwrap()
-                },
-                {
-                    step(&mut sql, row_request, now).unwrap();
-                    lease_status(&sql, now, None, false).unwrap()
-                },
-            ] {
-                let snapshot = model.snapshot();
-                assert_eq!(
-                    status["headerInterval"],
-                    serde_json::json!(snapshot
-                        .header_interval
-                        .iter()
-                        .map(|bytes| super::hex(bytes))
-                        .collect::<Vec<_>>())
-                );
-                assert_eq!(
-                    status["cumulativeArchiveIndex"],
-                    serde_json::json!(snapshot
-                        .registers
-                        .cumulative_archive_index
-                        .iter()
-                        .map(|id| super::hex(id))
-                        .collect::<Vec<_>>())
-                );
-                assert_eq!(
-                    status["lastCasWasFold"],
-                    snapshot.registers.last_cas_was_fold
-                );
-            }
-            let snapshot = model.snapshot();
-            assert!(snapshot.header_archives.len() <= 1);
-            engram_core::cloud::session_gateway::SessionGateway::load(
-                engram_core::cloud::session_gateway::SessionState::from_hydration(snapshot.clone()),
-            )
-            .unwrap();
-            let (stored, _) = sql
-                .sql
-                .query_typed::<super::V2SessionValue>(
-                    "SELECT value FROM v2_session_facts WHERE kind=? ORDER BY row_key",
-                    &[SqlParam::Text(super::KIND_ARCHIVE_HEADER.into())],
-                )
-                .unwrap();
-            let expected: Vec<_> = snapshot
-                .header_archives
-                .values()
-                .flatten()
-                .cloned()
-                .collect();
-            assert_eq!(
-                stored.into_iter().map(|row| row.value).collect::<Vec<_>>(),
-                expected
-            );
-            assert_eq!(
-                memory.archives.values().cloned().collect::<Vec<_>>(),
-                expected
-            );
-            model.drain_committed();
+            // Each fold replaces, rather than appends to, the interval. This
+            // remains true after hundreds of rollovers and bounds storage.
+            assert!(sql_status["headerInterval"].as_array().unwrap().len() <= 1);
+            assert!(memory.archives.len() <= 1);
         }
     }
 

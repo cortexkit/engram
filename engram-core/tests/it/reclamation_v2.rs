@@ -1,6 +1,5 @@
 use engram_core::cloud::reclamation::{
     assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
-    next_phase, SchedulerPhase, PAGE_MAP_OBJECT_TYPE,
 };
 
 /// Grace window every non-session delete claim must be past (section 7.3 of CLOUD_PLANE_V2_RECLAMATION.md).
@@ -13,7 +12,7 @@ use engram_core::cloud::rows::{
 fn object(id: u8, wire_len: u64) -> ObjectRow {
     ObjectRow {
         object_id: [id; 16],
-        object_type: PAGE_MAP_OBJECT_TYPE,
+        object_type: engram_core::envelope::ObjectType::PageMap as u8,
         state: ObjectState::Live,
         wire_len,
         wire_b3: [id; 32],
@@ -33,7 +32,7 @@ fn retained_entry_rows(pin_expires_at: Option<u64>) -> MemRows {
     let mut effects = vec![
         Effect::InsertObject(ObjectRow {
             object_id,
-            object_type: PAGE_MAP_OBJECT_TYPE,
+            object_type: engram_core::envelope::ObjectType::PageMap as u8,
             state: ObjectState::Live,
             wire_len: 10,
             wire_b3: [34; 32],
@@ -93,7 +92,7 @@ fn delete_candidate(state: ObjectState, refcount: u64, unreferenced_since: Optio
     rows.apply(&[
         Effect::InsertObject(ObjectRow {
             object_id: [41; 16],
-            object_type: PAGE_MAP_OBJECT_TYPE,
+            object_type: engram_core::envelope::ObjectType::PageMap as u8,
             state,
             wire_len: 10,
             wire_b3: [42; 32],
@@ -259,6 +258,7 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         },
     ])
     .unwrap();
+    rows.set_request_time(21 * 24 * 60 * 60 * 1000 + 1);
     rows.apply(&delete_generation(&rows, device, 1).unwrap())
         .unwrap();
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
@@ -284,24 +284,6 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         );
     }
     assert_quota_invariant(&rows, &ids).unwrap();
-
-    let mut phase = Some(SchedulerPhase::RetentionDemotion);
-    let mut ordered = Vec::new();
-    while let Some(current) = phase {
-        ordered.push(current);
-        phase = next_phase(current);
-    }
-    assert_eq!(
-        ordered,
-        vec![
-            SchedulerPhase::RetentionDemotion,
-            SchedulerPhase::DeleteClaim,
-            SchedulerPhase::DeleteExecute,
-            SchedulerPhase::DeleteConfirm,
-            SchedulerPhase::IntentRevoke,
-            SchedulerPhase::GenerationDeletion,
-        ]
-    );
 }
 
 #[test]

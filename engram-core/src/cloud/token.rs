@@ -42,7 +42,6 @@ pub enum TokenError {
     OverCap,
     InvalidObjectType,
     InvalidSignature,
-    GenerationRegression,
     InvalidFold,
 }
 
@@ -243,10 +242,8 @@ impl TokenBody {
         Ok(token_hash(&self.canonical_bytes()?))
     }
 
-    pub fn hash(&self) -> Result<[u8; 32], TokenError> {
-        self.plaintext_hash()
-    }
-
+    /// A genesis header has no predecessor; subsequent headers must use
+    /// `header_body_with_predecessor_hash` with the stored chain tip.
     pub fn header_body(&self) -> Result<TokenHeaderBody, TokenError> {
         self.header_body_with_predecessor_hash([0; 32])
     }
@@ -283,16 +280,6 @@ impl TokenBody {
             body: self.clone(),
             sig,
         })
-    }
-
-    pub fn reject_generation_regression(previous: &Self, next: &Self) -> Result<(), TokenError> {
-        if previous.account_id != next.account_id
-            || previous.session_ref != next.session_ref
-            || next.account_generation < previous.account_generation
-        {
-            return Err(TokenError::GenerationRegression);
-        }
-        Ok(())
     }
 }
 
@@ -463,10 +450,6 @@ impl TokenHeaderBody {
             }
         }
         Ok(out)
-    }
-
-    pub fn from_body(body: &TokenBody) -> Result<Self, TokenError> {
-        body.header_body()
     }
 }
 

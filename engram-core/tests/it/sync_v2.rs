@@ -107,7 +107,7 @@ fn stale_jwt_less_device_learns_current_head_only_from_sealed_sync() {
 }
 
 #[test]
-fn challenge_expiry_and_freshness_boundaries_are_inclusive_only_at_the_limit() {
+fn challenge_expiry_is_exclusive_and_freshness_boundaries_are_inclusive() {
     let account = [9; 16];
     let do_key = [10; 32];
     let device = SigningKey::from_bytes(&[11; 32]);
@@ -128,7 +128,7 @@ fn challenge_expiry_and_freshness_boundaries_are_inclusive_only_at_the_limit() {
     );
     assert_eq!(
         verify_request(&do_key, &enrolled, &request, issued_at + CHALLENGE_TTL_MS),
-        Ok(())
+        Err(SyncError::ChallengeExpired)
     );
     assert_eq!(
         verify_request(
