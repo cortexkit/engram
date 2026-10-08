@@ -1227,8 +1227,13 @@ fn test_cas_request(
         &body.sign(&key).unwrap(),
     )
     .unwrap();
-    let header =
-        AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &key).unwrap();
+    let header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+        blob.wire_b3(),
+        None,
+        &key,
+    )
+    .unwrap();
     let blob_b3 = blob.wire_b3();
     let header_hash = header.hash().unwrap();
     let outbox_payload = TokenCasRequest {
@@ -2130,8 +2135,13 @@ mod sql_fact_row_tests {
             encoding: Encoding::Raw,
         };
         let blob = TokenBlob::seal(object_id, &[0; 32], &context, &[8; 24], &signed).unwrap();
-        let header =
-            AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &key).unwrap();
+        let header = AncestryHeader::sign(
+            body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+            blob.wire_b3(),
+            None,
+            &key,
+        )
+        .unwrap();
         TokenCasRequest {
             expected_term: 1,
             expected_blob_b3: [0; 32],

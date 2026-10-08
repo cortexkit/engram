@@ -25366,7 +25366,7 @@ mod tests {
                         token_seq,
                         ..body.clone()
                     }
-                    .header_body()
+                    .header_body_with_predecessor_hash([0; 32])
                     .unwrap(),
                     [token_seq as u8; 32],
                     None,

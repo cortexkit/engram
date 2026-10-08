@@ -242,12 +242,6 @@ impl TokenBody {
         Ok(token_hash(&self.canonical_bytes()?))
     }
 
-    /// A genesis header has no predecessor; subsequent headers must use
-    /// `header_body_with_predecessor_hash` with the stored chain tip.
-    pub fn header_body(&self) -> Result<TokenHeaderBody, TokenError> {
-        self.header_body_with_predecessor_hash([0; 32])
-    }
-
     /// Build the public ancestry header while explicitly naming its previous
     /// header. The token body keeps its separate plaintext predecessor hash;
     /// this additional field is only for the DO-visible header chain.
@@ -782,8 +776,16 @@ mod tests {
         let key = SigningKey::from_bytes(&[42; 32]);
         let signed = body().sign(&key).unwrap();
         assert!(signed.verify(&key.verifying_key()));
-        let h =
-            AncestryHeader::sign(signed.body.header_body().unwrap(), [3; 32], None, &key).unwrap();
+        let h = AncestryHeader::sign(
+            signed
+                .body
+                .header_body_with_predecessor_hash([0; 32])
+                .unwrap(),
+            [3; 32],
+            None,
+            &key,
+        )
+        .unwrap();
         assert!(h.verify(&key.verifying_key()));
         assert_eq!(
             AncestryHeader::decode(&h.canonical_bytes().unwrap()).unwrap(),
@@ -853,10 +855,15 @@ mod tests {
     #[test]
     fn header_archive_round_trips_and_rejects_invalid_lengths() {
         let key = SigningKey::from_bytes(&[42; 32]);
-        let header = AncestryHeader::sign(body().header_body().unwrap(), [3; 32], None, &key)
-            .unwrap()
-            .canonical_bytes()
-            .unwrap();
+        let header = AncestryHeader::sign(
+            body().header_body_with_predecessor_hash([0; 32]).unwrap(),
+            [3; 32],
+            None,
+            &key,
+        )
+        .unwrap()
+        .canonical_bytes()
+        .unwrap();
         let archive = encode_header_archive(&[header.clone(), header.clone()]);
         assert_eq!(
             decode_header_archive(&archive).unwrap(),
