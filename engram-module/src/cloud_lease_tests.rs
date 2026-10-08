@@ -57,7 +57,7 @@ fn fixture() -> Option<Fixture> {
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let target = CloudTarget::new(proxy.url(), client.account_jwt().to_owned(), None);
     let creds = MintCreds {
-        device_seed: [0x82; 32],
+        device_seed: [0x82; 32].into(),
         account_id: account,
         control_head: head,
         account_generation: 1,

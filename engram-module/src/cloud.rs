@@ -14,6 +14,11 @@
 //! already on the blocking pool.
 
 use engram_core::client_ops::{self, OpContext};
+// Request bodies that may be sent more than once are held as `Bytes`, which
+// reqwest sends without copying, so a retry costs a reference count instead
+// of another copy of the object. tokio-util re-exports the one `bytes` crate
+// reqwest itself uses.
+use tokio_util::bytes::Bytes;
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
 const CLOUD_REQUEST_TIMEOUT_MS: u64 = 120_000;
@@ -49,11 +54,65 @@ pub fn cloud_plane_version_mismatch_code() -> String {
     code
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TokenState {
     token: String,
     exp_unix: u64,
     credentials: MintCreds,
+}
+
+/// The bearer token is a credential, so it is never printed.
+impl std::fmt::Debug for TokenState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenState")
+            .field("token", &"<redacted>")
+            .field("exp_unix", &self.exp_unix)
+            .field("credentials", &self.credentials)
+            .finish()
+    }
+}
+
+/// A cached worker token is reused only while it has at least this long left,
+/// so a request that starts with it cannot have it expire in flight. One
+/// margin for every reader of the cache: the cached token is the same token
+/// whichever path asks for it.
+const TOKEN_REFRESH_MARGIN_SECS: u64 = 90;
+
+/// The device seed the mint credentials carry, held once per capture.
+///
+/// The credentials live for the whole process and are cloned on every
+/// request (`bearer()` reads them under a lock and works on a copy), so a
+/// plain `[u8; 32]` field left a copy of the seed behind for every request,
+/// none of them scrubbed, beside the keystore that zeroizes its own. The seed
+/// is shared instead: a clone is a reference count, and the bytes are
+/// scrubbed when the last holder drops. `Debug` names it without its bytes.
+#[derive(Clone)]
+struct DeviceSeed(std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>);
+
+impl DeviceSeed {
+    fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for DeviceSeed {
+    fn from(seed: [u8; 32]) -> Self {
+        Self(std::sync::Arc::new(zeroize::Zeroizing::new(seed)))
+    }
+}
+
+impl PartialEq for DeviceSeed {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for DeviceSeed {}
+
+impl std::fmt::Debug for DeviceSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// Everything needed to re-mint a worker token without a keystore in
@@ -63,7 +122,7 @@ struct TokenState {
 /// request built from these credentials) can be recreated at will.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MintCreds {
-    device_seed: [u8; 32],
+    device_seed: DeviceSeed,
     account_id: [u8; 16],
     control_head: [u8; 32],
     account_generation: u32,
@@ -148,13 +207,18 @@ impl CloudTarget {
             .expect("stale head resync mutex") = Some(resync);
     }
 
-    /// The bearer for non-bootstrap calls: a live worker token when one
-    /// is cached or mintable, otherwise an empty credential that fails closed.
-    /// SELF-REFRESHING —
-    /// within 90s of expiry it re-mints from the captured creds, so a
-    /// long publish never outlives its token (a 17-minute upload on a
-    /// 15-minute token would otherwise die 401 at the tail).
-    fn bearer(&self) -> String {
+    /// The bearer for non-bootstrap calls: a live worker token, cached or
+    /// freshly minted. SELF-REFRESHING — within `TOKEN_REFRESH_MARGIN_SECS` of
+    /// expiry it re-mints from the captured creds, so a long publish never
+    /// outlives its token (a 17-minute upload on a 15-minute token would
+    /// otherwise die 401 at the tail).
+    ///
+    /// When a mint is needed and fails, the reason is the error: the mint's
+    /// own refusal or its transport loss. An empty credential sent instead
+    /// earned a 401 that named the wrong cause.
+    /// A transport loss stays `AttemptError::Transport`, so the request that
+    /// asked for the bearer retries it inside its own bound.
+    fn bearer(&self) -> Result<String, AttemptError> {
         let now = now_ms() / 1_000;
         let creds = self.mint_creds.lock().expect("mint creds mutex").clone();
         let credentials_match = |state: &TokenState| {
@@ -167,36 +231,50 @@ impl CloudTarget {
             .lock()
             .expect("worker token mutex")
             .as_ref()
-            .filter(|state| state.exp_unix >= now.saturating_add(90))
+            .filter(|state| state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS))
             .filter(|state| credentials_match(state))
             .map(|state| state.token.clone());
         if let Some(token) = cached {
-            return token;
+            return Ok(token);
         }
-        if let Some(creds) = creds.as_ref() {
+        let failure = match creds.as_ref() {
             // One mint attempt only: `bearer()` runs inside each attempt of the
             // request that needs it, and that request's own retry loop already
             // covers a lost connection. Retrying here too would multiply the
             // two bounds against an unreachable host.
-            match self.mint_worker_token_attempts(creds, false) {
-                Ok(token) => return token,
+            Some(creds) => match self.mint_worker_token_once(creds) {
+                Ok(token) => return Ok(token),
                 // The captured head fell behind during the run (another
                 // device appended a record). Re-minting with the same
                 // credentials can never succeed, so sync once and use the
                 // token minted at the synced head.
-                Err(error) if error.is_stale_head_mint_refusal() => {
+                Err(AttemptError::Answered(error)) if error.is_stale_head_mint_refusal() => {
                     if let Some(token) = self.resync_after_stale_head(creds) {
-                        return token;
+                        return Ok(token);
                     }
+                    AttemptError::Answered(error)
                 }
-                Err(_) => {}
+                Err(error) => error,
+            },
+            // A target that never captured credentials (a bootstrap-era
+            // target) has no mint whose failure could be reported. It presents
+            // whatever token it holds, or none, and the Worker's typed 401 is
+            // then the accurate answer.
+            None => {
+                return Ok(self
+                    .token
+                    .lock()
+                    .expect("worker token mutex")
+                    .as_ref()
+                    .filter(|state| state.exp_unix > now)
+                    .map(|state| state.token.clone())
+                    .unwrap_or_default())
             }
-        }
-        // No creds (bootstrap-era target) or mint refused: the JWT is
-        // the only remaining credential; callers get its typed errors.
-        // A cached token is only usable here if it still has life left and
-        // was minted with the same control head and generation. Presenting a
-        // mismatched token would trade a typed JWT error for a guaranteed 401.
+        };
+        // A cached token that is inside the refresh margin but not yet expired
+        // still authenticates, so it beats failing. It is used only if it was
+        // minted with the same control head and generation: a mismatched token
+        // is a guaranteed 401.
         self.token
             .lock()
             .expect("worker token mutex")
@@ -204,7 +282,16 @@ impl CloudTarget {
             .filter(|state| state.exp_unix > now)
             .filter(|state| credentials_match(state))
             .map(|state| state.token.clone())
-            .unwrap_or_default()
+            .ok_or(failure)
+    }
+
+    /// The device bearer when one can be had, otherwise the account JWT. Only
+    /// for routes the edge also admits on the account JWT.
+    fn bearer_or_account_jwt(&self) -> String {
+        match self.bearer() {
+            Ok(token) if !token.is_empty() => token,
+            _ => self.jwt.clone(),
+        }
     }
 
     /// Run the installed `StaleHeadResync` once, after the Worker refused to
@@ -254,7 +341,7 @@ impl CloudTarget {
             .lock()
             .expect("worker token mutex")
             .as_ref()
-            .filter(|state| state.exp_unix >= now.saturating_add(90))
+            .filter(|state| state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS))
             .filter(|state| state.credentials == creds)
             .map(|state| state.token.clone())
     }
@@ -275,7 +362,7 @@ impl CloudTarget {
         synced_generation: u32,
     ) -> Result<String, CloudError> {
         let creds = MintCreds {
-            device_seed: keystore.device_seed,
+            device_seed: keystore.device_seed.into(),
             account_id: keystore.account_id,
             control_head: synced_head,
             account_generation: synced_generation,
@@ -288,14 +375,15 @@ impl CloudTarget {
         Ok(token)
     }
 
-    /// Return a cached worker token while it has at least one minute left;
-    /// otherwise mint one with the enrolled roster device key.
+    /// Return a cached worker token while it has at least
+    /// `TOKEN_REFRESH_MARGIN_SECS` left; otherwise mint one with the enrolled
+    /// roster device key.
     pub fn ensure_worker_token(
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<String, CloudError> {
         let creds = MintCreds {
-            device_seed: keystore.device_seed,
+            device_seed: keystore.device_seed.into(),
             account_id: keystore.account_id,
             control_head: keystore.control_head,
             // The live generation from the keystore: DeviceAuth is a
@@ -312,7 +400,7 @@ impl CloudTarget {
             .lock()
             .expect("worker token mutex")
             .as_ref()
-            .filter(|state| state.exp_unix >= now.saturating_add(60))
+            .filter(|state| state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS))
             .filter(|state| state.credentials == creds)
             .cloned()
         {
@@ -335,13 +423,49 @@ impl CloudTarget {
         creds: &MintCreds,
         retry: bool,
     ) -> Result<String, CloudError> {
-        let key = ed25519_dalek::SigningKey::from_bytes(&creds.device_seed);
+        if retry {
+            self.mint_worker_token_with(creds, |attempt| retrying("worker token mint", attempt))
+        } else {
+            self.mint_worker_token_once(creds)
+                .map_err(AttemptError::into_cloud_error)
+        }
+    }
+
+    /// One mint, keeping a transport loss distinguishable from a refusal so
+    /// the caller decides whether to retry.
+    fn mint_worker_token_once(&self, creds: &MintCreds) -> Result<String, AttemptError> {
+        let mut transport = None;
+        let minted = self.mint_worker_token_with(creds, |attempt| {
+            attempt().map_err(|error| match error {
+                AttemptError::Transport(detail) => {
+                    transport = Some(detail.clone());
+                    CloudError::Http(detail)
+                }
+                AttemptError::Answered(error) => error,
+            })
+        });
+        match (minted, transport) {
+            (Err(_), Some(detail)) => Err(AttemptError::Transport(detail)),
+            (minted, _) => minted.map_err(AttemptError::Answered),
+        }
+    }
+
+    /// Mint a worker token, sending through `send`, which runs the signed
+    /// request once or within a retry bound, and cache the token.
+    fn mint_worker_token_with(
+        &self,
+        creds: &MintCreds,
+        send: impl FnOnce(
+            &mut dyn FnMut() -> Result<HttpReply, AttemptError>,
+        ) -> Result<HttpReply, CloudError>,
+    ) -> Result<String, CloudError> {
+        let key = ed25519_dalek::SigningKey::from_bytes(creds.device_seed.bytes());
         let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
         // Every attempt signs a fresh request. The Worker records each mint's
         // nonce and refuses it again (auth_routes.rs:prepare_auth), so an
         // identical resend could never succeed; minting changes nothing else,
         // so a new request after a lost reply is harmless.
-        let attempt = || -> Result<HttpReply, AttemptError> {
+        let mut attempt = || -> Result<HttpReply, AttemptError> {
             let mut idempotency = [0u8; 16];
             getrandom::getrandom(&mut idempotency)
                 .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -365,13 +489,8 @@ impl CloudTarget {
             }
             Ok(reply)
         };
-        let reply = if retry {
-            retrying("worker token mint", attempt)?
-        } else {
-            attempt().map_err(AttemptError::into_cloud_error)?
-        };
-        let text = reply.text();
-        let value: serde_json::Value = serde_json::from_str(&text)
+        let reply = send(&mut attempt)?;
+        let value: serde_json::Value = serde_json::from_slice(&reply.body)
             .map_err(|error| CloudError::Http(format!("bad auth response: {error}")))?;
         let token = value["token"]
             .as_str()
@@ -512,6 +631,9 @@ impl CloudTarget {
 }
 
 const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
+/// Each attempt of the release a dropped pin sends (see
+/// `restore_pin_release_on_drop`).
+const PIN_RELEASE_ON_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
 fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
@@ -544,7 +666,7 @@ struct RestorePinRelease {
 
 /// An owned WireRef (client_ops::WireRef borrows nothing but keeping
 /// the module's call sites free of lifetime plumbing is worth the
-/// eight-byte copy).
+/// sixteen-byte copy).
 #[derive(Clone)]
 pub struct WireRefOwned {
     pub object_id: [u8; 16],
@@ -777,7 +899,6 @@ impl CloudTarget {
     }
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
         let pseudonym = self
             .mint_creds
             .lock()
@@ -785,24 +906,31 @@ impl CloudTarget {
             .as_ref()
             .map(|creds| creds.device_pseudonym)
             .ok_or_else(|| CloudError::Http("/state requires minted device credentials".into()))?;
-        let reply = retrying("state read", || {
+        self.state_for_device(account_id, &pseudonym, "state read")
+    }
+
+    /// The `/state` read as `pseudonym` sees it: the one implementation behind
+    /// `get_state` and the publish head readback, so both drop a stale cached
+    /// token the same way.
+    fn state_for_device(
+        &self,
+        account_id: &[u8; 16],
+        pseudonym: &[u8; 16],
+        what: &str,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
+        let reply = retrying(what, || {
             // `/state` is one of the reads the edge admits on an ACCOUNT JWT, and
             // it is the only such read: a device that cannot mint (not yet
             // enrolled, or enrolled in a roster the cloud no longer holds) has
-            // nothing else to present. `bearer()` fails closed to an empty
-            // credential on purpose for device-token routes; here the JWT is a
-            // legitimate second arm.
-            let device_bearer = self.bearer();
-            let bearer = if device_bearer.is_empty() {
-                self.jwt.clone()
-            } else {
-                device_bearer
-            };
+            // nothing else to present. `bearer()` fails closed for device-token
+            // routes; here the JWT is a legitimate second arm.
+            let bearer = self.bearer_or_account_jwt();
             let reply = exchange(
                 self.client()
                     .get(&url)
                     .bearer_auth(bearer)
-                    .header("x-engram-device-pseudonym", hex(&pseudonym)),
+                    .header("x-engram-device-pseudonym", hex(pseudonym)),
             )?;
             if reply.status != 200 {
                 let text = reply.error_text();
@@ -835,6 +963,9 @@ impl CloudTarget {
         signer: &ed25519_dalek::SigningKey,
         act: engram_core::control::LifecycleAct,
     ) -> Result<serde_json::Value, CloudError> {
+        // The whole chain on purpose: the tip is trusted only after a
+        // verification from genesis, and the roster fold cannot resume from a
+        // saved state. A lifecycle act is a rare, human-started operation.
         let records = self
             .get_chain_with_account_jwt(account_id, 0)?
             .iter()
@@ -903,10 +1034,13 @@ impl CloudTarget {
                 keep_days,
             },
         );
-        let state = self.get_state(&account_id);
-        match state {
-            Ok(state)
-                if state
+        settle_by_readback(
+            "retention policy",
+            "/state",
+            mutation,
+            self.get_state(&account_id),
+            |state| {
+                state
                     .get("retention_keep_generations")
                     .and_then(serde_json::Value::as_u64)
                     == Some(keep_generations)
@@ -917,21 +1051,9 @@ impl CloudTarget {
                     && (keep_days.is_some()
                         || state
                             .get("retention_keep_days")
-                            .is_none_or(serde_json::Value::is_null)) =>
-            {
-                Ok(serde_json::json!({ "applied": true }))
-            }
-            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
-                "retention policy mutation was not confirmed by /state".into(),
-            )),
-            Ok(_) => Err(mutation.unwrap_err()),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(CloudError::Http(format!(
-                    "retention policy failed ({error:?}) and /state readback failed ({readback:?})"
-                ))),
+                            .is_none_or(serde_json::Value::is_null))
             },
-        }
+        )
     }
 
     /// Read every bounded `/chain` page, following only the opaque cursor the
@@ -955,14 +1077,14 @@ impl CloudTarget {
         account_id: &[u8; 16],
         from_seq: u64,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
-        self.get_chain_as(account_id, from_seq, || self.jwt.clone())
+        self.get_chain_as(account_id, from_seq, || Ok(self.jwt.clone()))
     }
 
     fn get_chain_as(
         &self,
         account_id: &[u8; 16],
         from_seq: u64,
-        bearer: impl Fn() -> String,
+        bearer: impl Fn() -> Result<String, AttemptError>,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
@@ -977,7 +1099,7 @@ impl CloudTarget {
                 url.query_pairs_mut().append_pair("cursor", value);
             }
             let response = retrying("control chain read", || {
-                let reply = exchange(self.client().get(url.clone()).bearer_auth(bearer()))?;
+                let reply = exchange(self.client().get(url.clone()).bearer_auth(bearer()?))?;
                 if reply.status != 200 {
                     return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
                 }
@@ -1039,7 +1161,7 @@ impl CloudTarget {
             let reply = exchange(
                 self.client()
                     .get(&url)
-                    .bearer_auth(self.bearer())
+                    .bearer_auth(self.bearer()?)
                     .header("x-engram-device-pseudonym", hex(&pseudonym)),
             )?;
             if reply.status != 200 {
@@ -1063,6 +1185,10 @@ impl CloudTarget {
             .map(|creds| creds.device_pseudonym)
             .ok_or_else(|| CloudError::Http("/generations requires minted credentials".into()))?;
         let mut cursor: Option<String> = None;
+        // Every cursor this listing has followed. A server that hands back
+        // any earlier cursor, not just the one it was given, would otherwise
+        // loop the listing forever (A, B, A, B, ...).
+        let mut seen_cursors = std::collections::HashSet::new();
         let mut rows = Vec::new();
         loop {
             let url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
@@ -1073,7 +1199,7 @@ impl CloudTarget {
                 }
                 let reply = exchange(
                     request
-                        .bearer_auth(self.bearer())
+                        .bearer_auth(self.bearer()?)
                         .header("x-engram-device-pseudonym", hex(&pseudonym)),
                 )?;
                 if reply.status != 200 {
@@ -1099,9 +1225,9 @@ impl CloudTarget {
             };
             rows.append(&mut page_rows);
             match next {
-                Some(next) if cursor.as_deref() == Some(next.as_str()) => {
+                Some(next) if !seen_cursors.insert(next.clone()) => {
                     return Err(CloudError::Http(
-                        "generations cursor did not advance".into(),
+                        "generations cursor did not advance (cycle)".into(),
                     ));
                 }
                 Some(next) => cursor = Some(next),
@@ -1120,24 +1246,13 @@ impl CloudTarget {
             signer,
             engram_core::control::LifecycleAct::PurgeRequest,
         );
-        let state = self.get_state(&account_id);
-        match state {
-            Ok(state)
-                if state.get("purging").and_then(serde_json::Value::as_bool) == Some(true) =>
-            {
-                Ok(serde_json::json!({ "applied": true }))
-            }
-            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
-                "purge request was not confirmed by /state".into(),
-            )),
-            Ok(_) => Err(mutation.unwrap_err()),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(CloudError::Http(format!(
-                    "purge request failed ({error:?}) and /state readback failed ({readback:?})"
-                ))),
-            },
-        }
+        settle_by_readback(
+            "purge request",
+            "/state",
+            mutation,
+            self.get_state(&account_id),
+            |state| state.get("purging").and_then(serde_json::Value::as_bool) == Some(true),
+        )
     }
 
     pub fn quota_adjust(
@@ -1175,25 +1290,16 @@ impl CloudTarget {
                 self.post_family_with_account_jwt_once(&account_id, "lifecycle", body.clone(), None)
             })
         };
-        let state = self.get_state(&account_id);
-        match state {
-            Ok(state)
-                if state.get("quota_bytes").and_then(serde_json::Value::as_u64)
-                    == Some(new_quota_bytes) =>
-            {
-                Ok(serde_json::json!({ "applied": true }))
-            }
-            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
-                "quota mutation was not confirmed by /state".into(),
-            )),
-            Ok(_) => Err(mutation.unwrap_err()),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(CloudError::Http(format!(
-                    "quota mutation failed ({error:?}) and /state readback failed ({readback:?})"
-                ))),
+        settle_by_readback(
+            "quota mutation",
+            "/state",
+            mutation,
+            self.get_state(&account_id),
+            |state| {
+                state.get("quota_bytes").and_then(serde_json::Value::as_u64)
+                    == Some(new_quota_bytes)
             },
-        }
+        )
     }
 
     /// Start or resume the Worker-side deletion job.  The current Worker
@@ -1211,7 +1317,11 @@ impl CloudTarget {
         // purging and reports progress (purge_routes.rs:dispatch); a resend
         // after a lost reply just continues the drain.
         let reply = retrying("purge slice", || {
-            let reply = exchange(self.client().delete(&url).bearer_auth(self.bearer()))?;
+            let reply = exchange(
+                self.client()
+                    .delete(&url)
+                    .bearer_auth(self.bearer_or_account_jwt()),
+            )?;
             if reply.status != 200 && reply.status != 202 {
                 return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
             }
@@ -1226,7 +1336,11 @@ impl CloudTarget {
     pub fn purge_status(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/purge/status", self.base_url, hex(&account_id));
         let reply = retrying("purge status read", || {
-            let reply = exchange(self.client().get(&url).bearer_auth(self.bearer()))?;
+            let reply = exchange(
+                self.client()
+                    .get(&url)
+                    .bearer_auth(self.bearer_or_account_jwt()),
+            )?;
             if reply.status != 200 {
                 return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
             }
@@ -1286,6 +1400,9 @@ impl CloudTarget {
         })
     }
 
+    /// `_device_key` and `_control_head` are not used: the record arrives
+    /// signed and names its own parent. They remain only because the four
+    /// call sites in main.rs still pass them.
     pub fn control_append(
         &self,
         account_id: [u8; 16],
@@ -1301,6 +1418,9 @@ impl CloudTarget {
         // CAS recomputes exactly this and refuses any other value, and the next
         // record names it as its parent.
         let new_head = engram_core::control::record_hash(&record);
+        // The whole chain on purpose, as in `post_lifecycle_act`: the device
+        // projection below needs the roster folded from genesis, and roster
+        // changes are rare, human-started operations.
         let mut chain = self
             .get_chain(&account_id, 0)?
             .into_iter()
@@ -1341,26 +1461,13 @@ impl CloudTarget {
             || self.post_family_once(&account_id, "roster", body.clone()),
             || control_record_landing(self.get_chain(&account_id, record.seq), &record_bytes),
         );
-        let readback = self.get_chain(&account_id, record.seq);
-        match readback {
-            Ok(wires)
-                if wires.first().is_some_and(|wire| {
-                    wire == &engram_core::control::record_to_bytes(&record)
-                }) =>
-            {
-                Ok(serde_json::json!({ "applied": true }))
-            }
-            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
-                "control append was not confirmed by /chain".into(),
-            )),
-            Ok(_) => Err(mutation.unwrap_err()),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(CloudError::Http(format!(
-                    "control append failed ({error:?}) and /chain readback failed ({readback:?})"
-                ))),
-            },
-        }
+        settle_by_readback(
+            "control append",
+            "/chain",
+            mutation,
+            self.get_chain(&account_id, record.seq),
+            |wires| wires.first() == Some(&record_bytes),
+        )
     }
 
     /// Send one restore pin operation. After a transport loss the identical
@@ -1400,6 +1507,19 @@ impl CloudTarget {
         account_id: [u8; 16],
         request: &serde_json::Value,
     ) -> Result<(), AttemptError> {
+        self.restore_pin_once_with_timeout(
+            account_id,
+            request,
+            std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS),
+        )
+    }
+
+    fn restore_pin_once_with_timeout(
+        &self,
+        account_id: [u8; 16],
+        request: &serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<(), AttemptError> {
         let pseudonym = self
             .mint_creds
             .lock()
@@ -1414,7 +1534,8 @@ impl CloudTarget {
         let reply = exchange(
             self.client()
                 .post(format!("{}/a/{}/restore", self.base_url, hex(&account_id)))
-                .bearer_auth(self.bearer())
+                .timeout(timeout)
+                .bearer_auth(self.bearer()?)
                 .header("content-type", "application/json")
                 .header("x-engram-device-pseudonym", hex(&pseudonym))
                 .body(wire),
@@ -1471,23 +1592,42 @@ impl CloudTarget {
         )
     }
 
-    pub fn restore_pin_release(
+    /// The release a dropped pin sends from its own thread: one resend after a
+    /// lost reply, each attempt bounded by `PIN_RELEASE_ON_DROP_TIMEOUT`.
+    ///
+    /// Sent through `restore_pin_op` it would get the shared bound of eight
+    /// two-minute attempts, keeping a detached thread (and its connection) alive
+    /// for up to sixteen minutes after the restore finished, for a pin that
+    /// expires on its own within `RESTORE_PIN_TTL_MS` anyway.
+    fn restore_pin_release_on_drop(
         &self,
         account_id: [u8; 16],
         pin_id: [u8; 16],
     ) -> Result<(), CloudError> {
-        // A released pin is gone, so the resend of a release that landed is
-        // refused as 404 `pin` (restore_routes.rs:restore_effects, `Release`),
-        // which is the outcome the release asked for.
-        self.restore_pin_op(
-            "restore pin release",
-            account_id,
-            &serde_json::json!({
-                "operation": "pin_release",
-                "pin_id": pin_id,
-            }),
-            Some((404, "pin")),
-        )
+        let request = serde_json::json!({
+            "operation": "pin_release",
+            "pin_id": pin_id,
+        });
+        let mut last = None;
+        for attempt in 0..2 {
+            match self.restore_pin_once_with_timeout(
+                account_id,
+                &request,
+                PIN_RELEASE_ON_DROP_TIMEOUT,
+            ) {
+                Ok(()) => return Ok(()),
+                // The resend of a release that landed finds no pin: 404 `pin`
+                // is the outcome the release asked for.
+                Err(AttemptError::Answered(CloudError::Rejected(404, body)))
+                    if attempt > 0 && typed_refusal_code(&body).as_deref() == Some("pin") =>
+                {
+                    return Ok(())
+                }
+                Err(AttemptError::Transport(detail)) => last = Some(CloudError::Http(detail)),
+                Err(AttemptError::Answered(error)) => return Err(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| CloudError::Http("restore pin release did not run".into())))
     }
 
     pub fn session_roots_attest(
@@ -1515,37 +1655,51 @@ impl CloudTarget {
 
     /// Prepare a renewal-only client: mint once with a five-second deadline,
     /// without control-chain synchronization or transport retry sleeps.
+    ///
+    /// The renewal target owns its credential and token caches. A clone would
+    /// share them with this target, so capturing the renewal's credentials
+    /// replaced this target's (a publish running on it would then mint at the
+    /// renewal's head) and the renewal's mint replaced its cached token. Only a
+    /// token this target already holds for the same credentials is carried
+    /// over, so no mint is spent on it.
     pub fn session_renewal_target(
         &self,
         ks: &crate::keystore::Keystore,
     ) -> Result<Self, CloudError> {
-        let mut target = self.clone();
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|error| CloudError::Http(error.to_string()))?;
-        target.client = std::sync::Arc::new(std::sync::OnceLock::from(client));
         let creds = MintCreds {
-            device_seed: ks.device_seed,
+            device_seed: ks.device_seed.into(),
             account_id: ks.account_id,
             control_head: ks.control_head,
             account_generation: ks.account_generation,
             device_pseudonym: ks.device_pseudonym,
         };
-        *target
-            .mint_creds
-            .lock()
-            .map_err(|_| CloudError::Http("session credential cache poisoned".into()))? =
-            Some(creds.clone());
-        let cached = target
+        let now = now_ms() / 1000;
+        let inherited = self
             .token
             .lock()
             .map_err(|_| CloudError::Http("session token cache poisoned".into()))?
             .as_ref()
-            .is_some_and(|state| {
-                state.exp_unix >= (now_ms() / 1000).saturating_add(60) && state.credentials == creds
-            });
+            .filter(|state| {
+                state.exp_unix >= now.saturating_add(TOKEN_REFRESH_MARGIN_SECS)
+                    && state.credentials == creds
+            })
+            .cloned();
+        let cached = inherited.is_some();
+        let target = Self {
+            base_url: self.base_url.clone(),
+            jwt: self.jwt.clone(),
+            attestation: self.attestation.clone(),
+            client: std::sync::Arc::new(std::sync::OnceLock::from(client)),
+            token: std::sync::Arc::new(std::sync::Mutex::new(inherited)),
+            mint_creds: std::sync::Arc::new(std::sync::Mutex::new(Some(creds.clone()))),
+            stale_head_resync: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            stale_head_resync_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        };
         if !cached {
             target.mint_worker_token_attempts(&creds, false)?;
         }
@@ -1571,7 +1725,7 @@ impl CloudTarget {
         let reply = exchange(
             request
                 .timeout(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
-                .bearer_auth(self.bearer()),
+                .bearer_auth(self.bearer().map_err(AttemptError::into_cloud_error)?),
         )
         .map_err(AttemptError::into_cloud_error)?;
         if reply.status != 200 {
@@ -1658,7 +1812,7 @@ impl CloudTarget {
             2,
             || {
                 let send_at = now_ms();
-                let reply = self.session_once_with_timeout(account_id, body, timeout()?);
+                let reply = self.session_once_with_timeout(account_id, body, &timeout);
                 eprintln!("session lease mutation operation={operation} session={} send_at={send_at} reply_at={} result={:?}", body["session_ref"], now_ms(), reply.as_ref().map(session_lease_diagnostic));
                 reply
             },
@@ -1675,7 +1829,7 @@ impl CloudTarget {
                         }
                         Ok(())
                     },
-                    || self.session_once_with_timeout(account_id, &read_body, timeout()?),
+                    || self.session_once_with_timeout(account_id, &read_body, &timeout),
                 )
                 .map(|(status, _)| status)
                 .map_err(|error| error.into_cloud_error("lease mutation readback"))?;
@@ -1698,18 +1852,20 @@ impl CloudTarget {
         account_id: [u8; 16],
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, AttemptError> {
-        self.session_once_with_timeout(
-            account_id,
-            body,
-            std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS),
-        )
+        self.session_once_with_timeout(account_id, body, &|| {
+            Ok(std::time::Duration::from_millis(CLOUD_REQUEST_TIMEOUT_MS))
+        })
     }
 
+    /// One `/session` request whose timeout is `timeout()`, asked for only
+    /// once the bearer is in hand: `bearer()` may have to mint first, and a
+    /// timeout fixed before that mint would let the request run past the
+    /// deadline it was derived from by as long as the mint took.
     fn session_once_with_timeout(
         &self,
         account_id: [u8; 16],
         body: &serde_json::Value,
-        timeout: std::time::Duration,
+        timeout: &dyn Fn() -> Result<std::time::Duration, CloudError>,
     ) -> Result<serde_json::Value, AttemptError> {
         let pseudonym = self
             .mint_creds
@@ -1721,11 +1877,13 @@ impl CloudTarget {
                 CloudError::Http("/session requires minted device credentials".into())
             })?;
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
+        let bearer = self.bearer()?;
+        let timeout = timeout()?;
         let reply = exchange(
             self.client()
                 .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
                 .timeout(timeout)
-                .bearer_auth(self.bearer())
+                .bearer_auth(bearer)
                 .header("content-type", "application/json")
                 .header("x-engram-device-pseudonym", hex(&pseudonym))
                 .body(wire),
@@ -1781,7 +1939,7 @@ impl CloudTarget {
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
         retrying("object read", || {
-            let reply = exchange(self.client().get(&url).bearer_auth(self.bearer()))?;
+            let reply = exchange(self.client().get(&url).bearer_auth(self.bearer()?))?;
             match reply.status {
                 200 => Ok(Some(reply.body)),
                 404 => Ok(None),
@@ -1886,7 +2044,7 @@ impl Drop for RestorePinRelease {
         if let Err(error) = std::thread::Builder::new()
             .name("engram-pin-release".into())
             .spawn(move || {
-                if let Err(error) = target.restore_pin_release(account_id, pin_id) {
+                if let Err(error) = target.restore_pin_release_on_drop(account_id, pin_id) {
                     eprintln!("engram: restore pin release failed (pin will expire): {error:?}");
                 }
             })
@@ -1952,6 +2110,15 @@ pub struct PublishRefusal {
 }
 
 impl CloudError {
+    /// The HTTP status of a server answer, for the variants that carry one.
+    fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Rejected(status, _) => Some(*status),
+            Self::PublishRefusal(refusal) => Some(refusal.status),
+            _ => None,
+        }
+    }
+
     fn with_publish_candidates(mut self, candidate_object_ids: Vec<[u8; 16]>) -> Self {
         if let Self::PublishRefusal(ref mut refusal) = self {
             if refusal.candidate_object_ids.is_empty() {
@@ -2165,13 +2332,44 @@ fn retry_on_transport<T>(
 
 /// Send a read, or a write whose exact replay the Worker answers as success,
 /// retrying transport losses with the shared bound and backoff.
+///
+/// A 502, 503 or 504 is retried the same way. Those are answers about the path
+/// to the Worker (the edge's gateway errors) or the Worker's own "unavailable"
+/// for a dependency that is down for the moment; none says the request was
+/// refused, and an operation that may be resent loses nothing by asking again.
+/// If every attempt ends that way, the last such answer is returned as is.
 fn retrying<T>(
     what: &str,
-    attempt: impl FnMut() -> Result<T, AttemptError>,
+    mut attempt: impl FnMut() -> Result<T, AttemptError>,
 ) -> Result<T, CloudError> {
-    retry_on_transport(what, |_| Ok(()), attempt)
-        .map(|(value, _)| value)
-        .map_err(|error| error.into_cloud_error(what))
+    let mut last_unavailable = None;
+    retry_on_transport(
+        what,
+        |_| Ok(()),
+        || match attempt() {
+            Err(AttemptError::Answered(error))
+                if error.http_status().is_some_and(gateway_status) =>
+            {
+                let detail = format!("{error:?}");
+                last_unavailable = Some(error);
+                Err(AttemptError::Transport(detail))
+            }
+            outcome => {
+                last_unavailable = None;
+                outcome
+            }
+        },
+    )
+    .map(|(value, _)| value)
+    .map_err(|error| match (error, last_unavailable) {
+        (RetryError::Exhausted { .. }, Some(unavailable)) => unavailable,
+        (error, _) => error.into_cloud_error(what),
+    })
+}
+
+/// The statuses `retrying` treats as "not answered yet" rather than as a verdict.
+fn gateway_status(status: u16) -> bool {
+    matches!(status, 502..=504)
 }
 
 /// What a readback says about a fenced write whose reply was lost.
@@ -2271,9 +2469,7 @@ impl HttpReply {
 
 /// Send one request and read its whole reply, classifying the failure.
 fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, AttemptError> {
-    let response = request
-        .send()
-        .map_err(|error| AttemptError::Transport(error.to_string()))?;
+    let response = request.send().map_err(classify_send_error)?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = match response.bytes() {
@@ -2291,13 +2487,38 @@ fn exchange(request: reqwest::blocking::RequestBuilder) -> Result<HttpReply, Att
         headers,
         body,
     };
-    if edge_reported_transport_failure(status, &reply.text()) {
+    // Only a 500 can carry the edge's connection-lost report, so only a 500's
+    // body is decoded; a successful object read is never copied into text.
+    if status == 500 && edge_reported_transport_failure(status, &reply.text()) {
         return Err(AttemptError::Transport(format!(
             "HTTP {status}: {}",
             reply.error_text()
         )));
     }
     Ok(reply)
+}
+
+/// Classify a request that got no reply. Most of these are connection losses
+/// whose outcome is unknown and worth another attempt. A request that could
+/// not be built (a malformed URL or header) or a server certificate that
+/// failed verification fails the same way on every attempt, so it is
+/// answered at once instead of being sent eight times with backoff.
+fn classify_send_error(error: reqwest::Error) -> AttemptError {
+    let mut chain = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        chain.push_str(": ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    let deterministic = error.is_builder()
+        || chain.contains("invalid peer certificate")
+        || chain.contains("certificate verify failed");
+    if deterministic {
+        AttemptError::Answered(CloudError::Http(chain))
+    } else {
+        AttemptError::Transport(chain)
+    }
 }
 
 /// A publish request's name for retry log lines.
@@ -2330,25 +2551,21 @@ fn session_lease_diagnostic(status: &serde_json::Value) -> serde_json::Value {
 ///
 /// Yes for the read and for writes whose exact replay the Worker answers as
 /// success: `lease_read` changes nothing (session_sql_state.rs:
-/// process_session_request); `lease_acquire` with the same acquire_id, holder
-/// and expiry returns no effects; `token_head_cas` whose exact head is already
+/// process_session_request); `token_head_cas` whose exact head is already
 /// installed returns no effects; `session_roots_attest` sets the whole root set
 /// (reclamation_tasks.rs:session_roots_attest_effects); `session_claim_batch`
 /// for an object already claimed with the same binding re-inserts it
 /// (engram-core cloud/rows.rs:session_claim).
 ///
-/// No for `lease_renew` (a resend is refused `lease_expiry_not_advanced`) and
-/// `lease_release` (a resend finds a cleared holder): both are fenced. Lease
-/// mutations use readback-before-resend even for acquire, so a forced acquire
-/// cannot supersede a successor after a lost response. Unknown operations send once.
+/// Lease mutations (`lease_acquire`, `lease_renew`, `lease_release`) never
+/// reach this question: `session_request` sends them through
+/// `session_lease_mutation`, which reads back before any resend, so a forced
+/// acquire cannot supersede a successor after a lost response. Unknown
+/// operations send once.
 fn session_operation_replays(operation: &str) -> bool {
     matches!(
         operation,
-        "lease_read"
-            | "lease_acquire"
-            | "token_head_cas"
-            | "session_roots_attest"
-            | "session_claim_batch"
+        "lease_read" | "token_head_cas" | "session_roots_attest" | "session_claim_batch"
     )
 }
 
@@ -2455,6 +2672,49 @@ fn control_record_landing(
     }
 }
 
+/// A signed session claim receipt and the claim batch it covers, encoded as
+/// the upload headers, with the receipt's expiry.
+struct SessionFoldReceipt {
+    receipt_header: String,
+    batch_header: String,
+    expires_at: u64,
+}
+
+/// Whether an upload attempt starting at `at_ms` on a session receipt that
+/// expires at `expires_at` is certain to end, by its own request timeout,
+/// before the receipt does.
+fn session_receipt_admits_upload(expires_at: u64, at_ms: u64) -> bool {
+    at_ms
+        .checked_add(CLOUD_REQUEST_TIMEOUT_MS)
+        .is_some_and(|latest_end| latest_end <= expires_at)
+}
+
+/// Settle a cloud mutation by what a readback shows, so the readback, not the
+/// mutation's reply, decides whether it applied. `landed` says whether the
+/// readback shows the mutation's effect: if so it applied, whatever the reply
+/// said (a lost reply is common). If not, the mutation's own error explains
+/// why, or the unconfirmed success is an error of its own. A failed readback
+/// leaves the mutation's error to speak, or names both failures.
+fn settle_by_readback<T, R>(
+    what: &str,
+    source: &str,
+    mutation: Result<T, CloudError>,
+    readback: Result<R, CloudError>,
+    landed: impl FnOnce(&R) -> bool,
+) -> Result<serde_json::Value, CloudError> {
+    match (readback, mutation) {
+        (Ok(observed), _) if landed(&observed) => Ok(serde_json::json!({ "applied": true })),
+        (Ok(_), Ok(_)) => Err(CloudError::Http(format!(
+            "{what} was not confirmed by {source}"
+        ))),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(readback), Ok(_)) => Err(readback),
+        (Err(readback), Err(error)) => Err(CloudError::Http(format!(
+            "{what} failed ({error:?}) and {source} readback failed ({readback:?})"
+        ))),
+    }
+}
+
 fn claim_receipt_allows_upload(expires_at: u64, at_ms: u64) -> bool {
     at_ms
         .checked_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS)
@@ -2468,6 +2728,30 @@ fn expired_upload_receipt(expires_at: u64, at_ms: u64) -> CloudError {
             "claim_receipt_expired: object retry needs {EDGE_UPLOAD_ADMISSION_MARGIN_MS}ms at {at_ms}, receipt expires at {expires_at}"
         ),
     ))
+}
+
+/// Objects of one claim batch that are PUT and read back at once.
+///
+/// Uploads were strictly one at a time, each a PUT plus a full GET readback:
+/// a 21,000-object publication made over 40,000 serial round trips, and
+/// latency rather than bandwidth set its pace. Four lanes overlap that latency.
+/// Each object is its own edge request, so the Worker's per-request limit of
+/// six simultaneous R2 operations is never approached, and four matches the
+/// client's idle connections per host, so the lanes reuse warm connections
+/// rather than opening new ones.
+const PUBLISH_UPLOAD_LANES: usize = 4;
+
+/// What every object upload in one claim batch shares.
+struct ClaimedBatchUpload<'a> {
+    pub_id: [u8; 16],
+    receipt_header: &'a str,
+    batch_header: &'a str,
+    receipt_expires_at: u64,
+    staging_dir: &'a std::path::Path,
+    manifest_id: [u8; 16],
+    manifest_wire: &'a Bytes,
+    /// Test-only crash seam: stop after one object is durably uploaded.
+    stop_after_first: bool,
 }
 
 /// What the upload loop did for one publication, split by who did it.
@@ -2664,9 +2948,7 @@ fn bounded_error_text(text: String) -> String {
     )
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use crate::hex_bytes as hex;
 
 pub(crate) fn hex_decode_public(s: &str) -> Option<Vec<u8>> {
     fn nibble(byte: u8) -> Option<u8> {
@@ -2764,11 +3046,14 @@ pub(crate) fn base64url_decode(value: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
+/// Milliseconds since the epoch. A clock set before 1970 reads as zero rather
+/// than panicking a request thread: every deadline then reads as already
+/// passed, and the request fails closed.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("system time after epoch")
-        .as_millis() as u64
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Claim batches of a `total_batches`-batch publication that still lack an
@@ -2885,7 +3170,7 @@ impl CloudTarget {
         object_id: &[u8; 16],
         receipt_header: &str,
         batch_header: &str,
-        wire: &[u8],
+        wire: Bytes,
         receipt_expires_at: u64,
     ) -> Result<u32, CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
@@ -2912,11 +3197,11 @@ impl CloudTarget {
                 let reply = exchange(
                     self.client()
                         .put(&url)
-                        .bearer_auth(self.bearer())
+                        .bearer_auth(self.bearer()?)
                         .header("x-engram-claim-receipt", receipt_header)
                         .header("x-engram-claim-domain", "publish")
                         .header("x-engram-claim-batch", batch_header)
-                        .body(wire.to_vec()),
+                        .body(wire.clone()),
                 )?;
                 if reply.status == 200 {
                     return Ok(());
@@ -2942,6 +3227,123 @@ impl CloudTarget {
         })
     }
 
+    /// PUT one claim batch's Upload objects, each followed by a full readback,
+    /// `PUBLISH_UPLOAD_LANES` at a time, and return the transport retries they
+    /// took. The first failure stops every lane from starting another object
+    /// and is returned; the caller then writes no upload marker for the batch,
+    /// so a resumed publish redoes the whole batch.
+    ///
+    /// Each object is still read back in full and compared with its claim.
+    /// The edge answers a re-sent object from R2's size and metadata alone,
+    /// without hashing the stored body, so this readback is the only check
+    /// that the stored bytes are the claimed ones. A HEAD would read that same
+    /// metadata and prove nothing more, so the readback stays a GET and the
+    /// cost is hidden by running lanes side by side instead.
+    fn upload_claimed_objects(
+        &self,
+        uploads: &[&client_ops::PublishClaim],
+        batch: &ClaimedBatchUpload<'_>,
+    ) -> Result<u64, CloudError> {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        // The crash seam names exactly one durably uploaded object, which only
+        // a single lane can promise.
+        let lanes = if batch.stop_after_first {
+            1
+        } else {
+            PUBLISH_UPLOAD_LANES
+        };
+        let next = AtomicUsize::new(0);
+        let retries = AtomicU64::new(0);
+        let stopped = AtomicBool::new(false);
+        let failure = std::sync::Mutex::new(None::<CloudError>);
+        let fail = |error: CloudError| {
+            failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert(error);
+            stopped.store(true, Ordering::Release);
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..lanes.min(uploads.len()) {
+                scope.spawn(|| {
+                    while !stopped.load(Ordering::Acquire) {
+                        let Some(claim) = uploads.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            return;
+                        };
+                        match self.upload_claimed_object(claim, batch) {
+                            Ok(object_retries) => {
+                                retries.fetch_add(object_retries, Ordering::Relaxed);
+                                if batch.stop_after_first {
+                                    fail(CloudError::Http(format!(
+                                        "test interruption after first durable object upload pub_id={} object_id={}",
+                                        hex(&batch.pub_id),
+                                        hex(&claim.object_id)
+                                    )));
+                                }
+                            }
+                            Err(error) => fail(error),
+                        }
+                    }
+                });
+            }
+        });
+        match failure
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some(error) => Err(error),
+            None => Ok(retries.into_inner()),
+        }
+    }
+
+    /// Read one staged object, check it against its signed claim, PUT it, and
+    /// read it back. Returns the transport retries the PUT took.
+    fn upload_claimed_object(
+        &self,
+        claim: &client_ops::PublishClaim,
+        batch: &ClaimedBatchUpload<'_>,
+    ) -> Result<u64, CloudError> {
+        let wire = if claim.object_id == batch.manifest_id {
+            batch.manifest_wire.clone()
+        } else {
+            let path = batch.staging_dir.join(hex(&claim.object_id));
+            Bytes::from(std::fs::read(&path).map_err(|error| {
+                CloudError::StagingMissing(format!(
+                    "staged object {} is missing ({error}); re-run backup.run",
+                    hex(&claim.object_id)
+                ))
+            })?)
+        };
+        if wire.len() as u64 != claim.wire_len || *blake3::hash(&wire).as_bytes() != claim.wire_b3 {
+            return Err(CloudError::StagingMissing(format!(
+                "staged object {} no longer matches its signed claim",
+                hex(&claim.object_id)
+            )));
+        }
+        let retries = self.put_publish_object(
+            &claim.object_id,
+            batch.receipt_header,
+            batch.batch_header,
+            wire,
+            batch.receipt_expires_at,
+        )?;
+        let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
+            CloudError::Http(format!(
+                "object PUT readback did not find {}",
+                hex(&claim.object_id)
+            ))
+        })?;
+        if readback.len() as u64 != claim.wire_len
+            || *blake3::hash(&readback).as_bytes() != claim.wire_b3
+        {
+            return Err(CloudError::Equivocation(format!(
+                "object PUT readback disagrees for {}",
+                hex(&claim.object_id)
+            )));
+        }
+        Ok(u64::from(retries))
+    }
+
     /// One send of a device-token POST to an account route family. The caller
     /// decides whether a transport loss may be retried.
     fn post_family_once(
@@ -2961,7 +3363,7 @@ impl CloudTarget {
         let reply = exchange(
             self.client()
                 .post(url)
-                .bearer_auth(self.bearer())
+                .bearer_auth(self.bearer()?)
                 .header("content-type", "application/json")
                 .header("x-engram-device-pseudonym", hex(&pseudonym))
                 .body(body),
@@ -3023,13 +3425,28 @@ impl CloudTarget {
 
     /// Renew account claims for the saved object ids, sizes and hashes without
     /// uploading. A fold awaiting publication or settlement must keep its
-    /// claims alive so that reclamation cannot remove its objects.
+    /// claims alive so that reclamation cannot remove its objects. Production
+    /// renews through `put_session_fold_batch`, which needs the receipt's
+    /// expiry too; this header-only form is what the fold tests inspect.
+    #[cfg(test)]
     pub fn claim_session_fold_batch(
         &self,
         account_id: [u8; 16],
         account_generation: u32,
         uploads: &[crate::session::writer::TailUpload],
     ) -> Result<(String, String), CloudError> {
+        self.claim_session_fold_receipt(account_id, account_generation, uploads)
+            .map(|receipt| (receipt.receipt_header, receipt.batch_header))
+    }
+
+    /// `claim_session_fold_batch`, keeping the receipt's expiry so uploads
+    /// can be admitted against it.
+    fn claim_session_fold_receipt(
+        &self,
+        account_id: [u8; 16],
+        account_generation: u32,
+        uploads: &[crate::session::writer::TailUpload],
+    ) -> Result<SessionFoldReceipt, CloudError> {
         if uploads.is_empty() || uploads.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
         {
             return Err(CloudError::Http("session_claim_batch_size_invalid".into()));
@@ -3069,39 +3486,61 @@ impl CloudTarget {
                 "session claim receipt does not match the requested fold".into(),
             ));
         }
-        Ok((
-            engram_core::jwt::b64url_encode(
+        Ok(SessionFoldReceipt {
+            receipt_header: engram_core::jwt::b64url_encode(
                 &serde_json::to_vec(&receipt).map_err(|e| CloudError::Http(e.to_string()))?,
             ),
-            engram_core::jwt::b64url_encode(
+            batch_header: engram_core::jwt::b64url_encode(
                 &serde_json::to_vec(&publish_claims)
                     .map_err(|e| CloudError::Http(e.to_string()))?,
             ),
-        ))
+            expires_at: receipt.expires_at,
+        })
     }
 
     /// Upload a fold's objects without fetching them back. Before making these
     /// objects live, account settlement checks their stored sizes and hashes
     /// with R2 HEAD requests, avoiding redundant record-payload downloads.
+    ///
+    /// The Worker signs a session receipt for at most three minutes
+    /// (`MAX_EDGE_UPLOAD_MS`), and a fold can PUT hundreds of objects, each
+    /// allowed a two-minute request and eight attempts, so one receipt cannot
+    /// cover them. No attempt starts on a receipt with less than one request's
+    /// timeout left: the batch is claimed again first, which renews the claims
+    /// and returns a fresh receipt for the same objects (an identical claim is
+    /// an idempotent replay). A PUT therefore never dies mid-transfer as
+    /// `claim_receipt_expired`.
     pub fn put_session_fold_batch(
         &self,
         account_id: [u8; 16],
         account_generation: u32,
         uploads: &[crate::session::writer::TailUpload],
     ) -> Result<(), CloudError> {
-        let (receipt, batch) =
-            self.claim_session_fold_batch(account_id, account_generation, uploads)?;
+        let mut receipt =
+            self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
         for upload in uploads {
             let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+            let body = Bytes::copy_from_slice(&upload.bytes);
             retrying("session fold PUT", || {
+                if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
+                    receipt =
+                        self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
+                    if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
+                        return Err(CloudError::Http(format!(
+                            "a fresh session claim receipt expires at {}, too soon for one upload",
+                            receipt.expires_at
+                        ))
+                        .into());
+                    }
+                }
                 let reply = exchange(
                     self.client()
                         .put(&url)
-                        .bearer_auth(self.bearer())
-                        .header("x-engram-claim-receipt", &receipt)
+                        .bearer_auth(self.bearer()?)
+                        .header("x-engram-claim-receipt", &receipt.receipt_header)
                         .header("x-engram-claim-domain", "session")
-                        .header("x-engram-claim-batch", &batch)
-                        .body(upload.bytes.clone()),
+                        .header("x-engram-claim-batch", &receipt.batch_header)
+                        .body(body.clone()),
                 )?;
                 if reply.status != 200 {
                     return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
@@ -3212,11 +3651,12 @@ impl CloudTarget {
             hex(&session),
             hex(&id)
         );
+        let bytes = Bytes::from(bytes);
         retrying("session index registration", || {
             let reply = exchange(
                 self.client()
                     .post(&url)
-                    .bearer_auth(self.bearer())
+                    .bearer_auth(self.bearer()?)
                     .header("content-type", "application/octet-stream")
                     .header("x-engram-device-pseudonym", hex(&ks.device_pseudonym))
                     .body(bytes.clone()),
@@ -3235,21 +3675,7 @@ impl CloudTarget {
         account_id: &[u8; 16],
         device_pseudonym: &[u8; 16],
     ) -> Result<ObservedHead, CloudError> {
-        let state_url = format!("{}/a/{}/state", self.base_url, hex(account_id));
-        let reply = retrying("publish head readback", || {
-            let reply = exchange(
-                self.client()
-                    .get(&state_url)
-                    .bearer_auth(self.bearer())
-                    .header("x-engram-device-pseudonym", hex(device_pseudonym)),
-            )?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-            }
-            Ok(reply)
-        })?;
-        let state: serde_json::Value = serde_json::from_slice(&reply.body)
-            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
+        let state = self.state_for_device(account_id, device_pseudonym, "publish head readback")?;
         let observed = state
             .get("calling_device_head")
             .filter(|value| !value.is_null());
@@ -3268,6 +3694,10 @@ impl CloudTarget {
     /// The encrypted staging journal owns the immutable declaration and SQLite
     /// owns exact claim batches plus receipts, so retries never mint new
     /// identifiers or transfer objects the worker classified as reusable.
+    /// `_device_key` is not used: every publish request is authorized by the
+    /// worker token. It remains, with the seed `publish_blocking` builds it
+    /// from, only because `PublishArgs::device_seed` is still filled in by the
+    /// two call sites in main.rs.
     fn publish(
         &self,
         _device_key: &ed25519_dalek::SigningKey,
@@ -3307,6 +3737,7 @@ impl CloudTarget {
             wire_len: manifest_wire.len() as u64,
             wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
         };
+        let manifest_wire = Bytes::from(manifest_wire);
         let mut claims = p.declaration.closure.clone();
         if claims
             .iter()
@@ -3319,11 +3750,12 @@ impl CloudTarget {
         claims.push(manifest_claim);
 
         let publish_url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
-        let publish_body = |request: PublishRequest| -> Result<Vec<u8>, CloudError> {
+        let publish_body = |request: PublishRequest| -> Result<Bytes, CloudError> {
             serde_json::to_vec(&PublishEnvelope {
                 control_head: p.control_head,
                 request,
             })
+            .map(Bytes::from)
             .map_err(|error| CloudError::Http(error.to_string()))
         };
         let begin_body = publish_body(
@@ -3341,14 +3773,14 @@ impl CloudTarget {
         // The Worker's per-phase timing for every HeadCas reply that carried
         // one, totalled with the client round trips of those same requests.
         let server_timing = std::cell::RefCell::new(ServerCommitTiming::default());
-        let publish_once = |body: &[u8]| -> Result<PublishRouteReply, AttemptError> {
+        let publish_once = |body: &Bytes| -> Result<PublishRouteReply, AttemptError> {
             let sent = std::time::Instant::now();
             let reply = exchange(
                 self.client()
                     .post(&publish_url)
-                    .bearer_auth(self.bearer())
+                    .bearer_auth(self.bearer()?)
                     .header("content-type", "application/json")
-                    .body(body.to_vec()),
+                    .body(body.clone()),
             )?;
             let round_trip = sent.elapsed();
             if reply.status != 200 {
@@ -3618,6 +4050,7 @@ impl CloudTarget {
                     .map_err(|error| CloudError::Http(error.to_string()))?,
             );
             let batch_already_uploaded = uploaded_batches.contains(&batch_seq);
+            let mut uploads = Vec::new();
             for (claim, classification) in batch_claims.iter().zip(classifications) {
                 if classification.object_id != claim.object_id {
                     return Err(CloudError::Http(
@@ -3646,56 +4079,21 @@ impl CloudTarget {
                 }
                 counts.transferred_objects = counts.transferred_objects.saturating_add(1);
                 counts.transferred_bytes = counts.transferred_bytes.saturating_add(claim.wire_len);
-                let wire = if claim.object_id == p.new_head.object_id {
-                    manifest_wire.clone()
-                } else {
-                    let path = p.staging_dir.join(hex(&claim.object_id));
-                    std::fs::read(&path).map_err(|error| {
-                        CloudError::StagingMissing(format!(
-                            "staged object {} is missing ({error}); re-run backup.run",
-                            hex(&claim.object_id)
-                        ))
-                    })?
-                };
-                if wire.len() as u64 != claim.wire_len
-                    || *blake3::hash(&wire).as_bytes() != claim.wire_b3
-                {
-                    return Err(CloudError::StagingMissing(format!(
-                        "staged object {} no longer matches its signed claim",
-                        hex(&claim.object_id)
-                    )));
-                }
-                counts.object_upload_retries = counts.object_upload_retries.saturating_add(
-                    u64::from(self.put_publish_object(
-                        &claim.object_id,
-                        &receipt_header,
-                        &batch_header,
-                        &wire,
-                        claim_receipt.expires_at,
-                    )?),
-                );
-                let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
-                    CloudError::Http(format!(
-                        "object PUT readback did not find {}",
-                        hex(&claim.object_id)
-                    ))
-                })?;
-                if readback.len() as u64 != claim.wire_len
-                    || *blake3::hash(&readback).as_bytes() != claim.wire_b3
-                {
-                    return Err(CloudError::Equivocation(format!(
-                        "object PUT readback disagrees for {}",
-                        hex(&claim.object_id)
-                    )));
-                }
-                if p.test_stop_after_first_upload && counts.transferred_objects == 1 {
-                    return Err(CloudError::Http(format!(
-                        "test interruption after first durable object upload pub_id={} object_id={}",
-                        hex(&p.pub_id),
-                        hex(&claim.object_id)
-                    )));
-                }
+                uploads.push(claim);
             }
+            let batch_upload = ClaimedBatchUpload {
+                pub_id: p.pub_id,
+                receipt_header: &receipt_header,
+                batch_header: &batch_header,
+                receipt_expires_at: claim_receipt.expires_at,
+                staging_dir: &p.staging_dir,
+                manifest_id: p.new_head.object_id,
+                manifest_wire: &manifest_wire,
+                stop_after_first: p.test_stop_after_first_upload,
+            };
+            counts.object_upload_retries = counts
+                .object_upload_retries
+                .saturating_add(self.upload_claimed_objects(&uploads, &batch_upload)?);
             // Only now, with every Upload object in the batch PUT and its
             // readback matching the claim, is the batch recorded as done. A
             // marker written any earlier would survive a crash mid-batch and
@@ -3917,22 +4315,13 @@ impl CloudTarget {
                 Err(error) => Err(error),
             },
         );
-        let readback = self.sync_state_for_device(account_id, device_key.to_bytes());
-        match readback {
-            Ok(state) if state.current_head == control_head => {
-                Ok(serde_json::json!({ "applied": true }))
-            }
-            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
-                "genesis lifecycle mutation was not confirmed by sealed sync".into(),
-            )),
-            Ok(_) => Err(mutation.unwrap_err()),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(CloudError::Http(format!(
-                    "genesis mutation failed ({error:?}) and sealed sync readback failed ({readback:?})"
-                ))),
-            },
-        }
+        settle_by_readback(
+            "genesis lifecycle mutation",
+            "sealed sync",
+            mutation,
+            self.sync_state_for_device(account_id, device_key.to_bytes()),
+            |state| state.current_head == control_head,
+        )
     }
 }
 
@@ -4017,7 +4406,7 @@ mod tests {
             &[0xA1; 16],
             "receipt",
             "batch",
-            b"wire",
+            Bytes::from_static(b"wire"),
             now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS + 60_000),
         )
     }
@@ -4126,7 +4515,7 @@ mod tests {
         });
         let target = CloudTarget::new(format!("http://{address}"), "expired-jwt".into(), None);
         let credentials = MintCreds {
-            device_seed: [1; 32],
+            device_seed: [1; 32].into(),
             account_id: [2; 16],
             control_head: [3; 32],
             account_generation: 0,
@@ -4206,7 +4595,7 @@ mod tests {
 
         let target = CloudTarget::new(format!("http://{address}"), "expired-jwt".into(), None);
         let credentials = MintCreds {
-            device_seed: [1; 32],
+            device_seed: [1; 32].into(),
             account_id: [2; 16],
             control_head: [3; 32],
             account_generation: 4,
@@ -4405,7 +4794,7 @@ mod tests {
                 &[0xA1; 16],
                 "receipt",
                 "batch",
-                b"wire",
+                Bytes::from_static(b"wire"),
                 now_ms().saturating_add(EDGE_UPLOAD_ADMISSION_MARGIN_MS - 1),
             )
             .unwrap_err();
@@ -5709,7 +6098,7 @@ mod tests {
             None,
         );
         let credentials = super::MintCreds {
-            device_seed: [1; 32],
+            device_seed: [1; 32].into(),
             account_id: [2; 16],
             control_head: [3; 32],
             account_generation: 4,
@@ -5721,12 +6110,12 @@ mod tests {
             exp_unix: u64::MAX,
             credentials: credentials.clone(),
         });
-        assert_eq!(target.bearer(), "worker-token");
+        assert_eq!(target.bearer().unwrap(), "worker-token");
 
         let mut changed = credentials;
         changed.account_generation += 1;
         *target.mint_creds.lock().unwrap() = Some(changed);
-        assert_ne!(target.bearer(), "expired-account-jwt");
+        assert_ne!(target.bearer().unwrap_or_default(), "expired-account-jwt");
     }
 
     /// A worker token the client accepts: its claims expire in the year 2100.
@@ -5735,7 +6124,7 @@ mod tests {
 
     fn credentials_at_head(control_head: [u8; 32]) -> super::MintCreds {
         super::MintCreds {
-            device_seed: [1; 32],
+            device_seed: [1; 32].into(),
             account_id: [2; 16],
             control_head,
             account_generation: 4,
@@ -5766,7 +6155,7 @@ mod tests {
             Ok(())
         }));
 
-        assert_eq!(target.bearer(), FAR_FUTURE_WORKER_TOKEN);
+        assert_eq!(target.bearer().unwrap(), FAR_FUTURE_WORKER_TOKEN);
         assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             server.join().unwrap(),
@@ -5774,7 +6163,7 @@ mod tests {
             "the refused mint, then the synced one"
         );
         // Later requests reuse the synced token without minting or syncing.
-        assert_eq!(target.bearer(), FAR_FUTURE_WORKER_TOKEN);
+        assert_eq!(target.bearer().unwrap(), FAR_FUTURE_WORKER_TOKEN);
         assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -5790,14 +6179,16 @@ mod tests {
         target.set_stale_head_resync(std::sync::Arc::new(move |target: &CloudTarget| {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // The module's sync reads the chain through `bearer()`. Its mint is
-            // refused again here, and it must not start a sync of its own.
-            assert_eq!(target.bearer(), "");
+            // refused again here, and it must not start a sync of its own: it
+            // fails with the refusal instead.
+            assert!(target.bearer().is_err());
             Err("the chain read failed".into())
         }));
 
-        assert_eq!(
-            target.bearer(),
-            "",
+        // No token is presented after a failed recovery; the stale-head
+        // refusal that decided it is the error instead.
+        assert!(
+            matches!(target.bearer(), Err(AttemptError::Answered(ref error)) if error.is_stale_head_mint_refusal()),
             "no token is presented after a failed recovery"
         );
         assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -6007,7 +6398,7 @@ mod tests {
     /// instead of trying to mint one from the double.
     fn with_cached_worker_token(target: &CloudTarget) {
         let credentials = MintCreds {
-            device_seed: [1; 32],
+            device_seed: [1; 32].into(),
             account_id: [2; 16],
             control_head: [3; 32],
             account_generation: 4,
@@ -6361,6 +6752,276 @@ mod tests {
             "a refusal is a verdict and is never resent"
         );
     }
+
+    /// A keystore enrolled with the credentials `with_cached_worker_token`
+    /// captures, at `control_head`.
+    fn keystore_at(control_head: [u8; 32]) -> crate::keystore::Keystore {
+        crate::keystore::Keystore {
+            account_id: [2; 16],
+            keyset_id: [6; 16],
+            device_pseudonym: [5; 16],
+            device_seed: [1; 32],
+            pending_device_seed: None,
+            bmks: vec![(0, [7; 32])],
+            wrapper_locator: [8; 32],
+            control_head,
+            control_seq: 1,
+            account_generation: 4,
+            cloud_quota_bytes: None,
+            genesis_wire: Vec::new(),
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+            cloud_purged: false,
+            genesis_recovery_confirmed: true,
+            unknown: Default::default(),
+        }
+    }
+
+    /// The captured credentials and the cached token never print their
+    /// secrets, and a clone of the credentials shares the one seed buffer
+    /// instead of copying it.
+    #[test]
+    fn mint_credentials_never_print_or_copy_the_device_seed() {
+        let creds = MintCreds {
+            device_seed: [0xA7; 32].into(),
+            account_id: [2; 16],
+            control_head: [3; 32],
+            account_generation: 4,
+            device_pseudonym: [5; 16],
+        };
+        let state = TokenState {
+            token: "secret-worker-token".into(),
+            exp_unix: 1,
+            credentials: creds.clone(),
+        };
+        let rendered = format!("{creds:?} {state:?}");
+        assert!(!rendered.contains("167"), "seed bytes printed: {rendered}");
+        assert!(!rendered.contains("secret-worker-token"), "{rendered}");
+        let clone = creds.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &clone.device_seed.0,
+            &creds.device_seed.0
+        ));
+    }
+
+    /// A mint that fails for any reason other than a stale head is the
+    /// request's error. The request is not sent with an empty credential,
+    /// whose 401 would name the wrong cause.
+    #[test]
+    fn a_failed_mint_is_the_request_error_not_an_empty_bearer() {
+        let (target, server) = scripted_server(vec![
+            json_step(403, serde_json::json!({"code": "device_not_enrolled"})),
+            json_step(401, serde_json::json!({"code": "unauthorized"})),
+        ]);
+        *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+        let error = target.get_object(&[0x0B; 16]).unwrap_err();
+        assert!(
+            matches!(error, CloudError::Rejected(403, ref body) if body.contains("device_not_enrolled")),
+            "{error:?}"
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 1, "only the mint was sent: {seen:?}");
+    }
+
+    /// The renewal target owns its credentials and token: preparing it leaves
+    /// the target it came from minting at its own head with its own token.
+    #[test]
+    fn a_renewal_target_never_replaces_its_parents_credentials_or_token() {
+        let (target, server) = scripted_server(vec![json_step(
+            200,
+            serde_json::json!({ "token": FAR_FUTURE_WORKER_TOKEN }),
+        )]);
+        with_cached_worker_token(&target);
+        let renewal = target
+            .session_renewal_target(&keystore_at([9; 32]))
+            .unwrap();
+        assert_eq!(
+            target
+                .mint_creds
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .control_head,
+            [3; 32]
+        );
+        assert_eq!(target.bearer().unwrap(), "worker-token");
+        assert_eq!(
+            renewal
+                .mint_creds
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .control_head,
+            [9; 32]
+        );
+        assert_eq!(renewal.bearer().unwrap(), FAR_FUTURE_WORKER_TOKEN);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    /// A `/session` request's timeout comes from the deadline as it stands
+    /// after the bearer is minted, so a slow mint cannot push the request past
+    /// its deadline.
+    #[test]
+    fn a_session_request_timeout_is_taken_after_the_bearer_mint() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let replies = [
+                format!("{{\"token\":\"{FAR_FUTURE_WORKER_TOKEN}\"}}"),
+                "{}".to_string(),
+            ];
+            for body in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                read_http_request(&mut stream);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let target = CloudTarget::new(format!("http://{address}"), "test-jwt".into(), None);
+        *target.mint_creds.lock().unwrap() = Some(credentials_at_head([3; 32]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
+        let result = target.session_once_with_timeout(
+            [2; 16],
+            &serde_json::json!({"operation": "lease_read"}),
+            &|| {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| CloudError::Http("deadline passed".into()))
+            },
+        );
+        assert!(
+            result.is_err(),
+            "the request outlived its deadline: {result:?}"
+        );
+        server.join().unwrap();
+    }
+
+    /// A fold whose session receipt has too little time left for one upload
+    /// claims the batch again before the PUT, instead of starting a PUT the
+    /// edge would refuse mid-transfer as `claim_receipt_expired`.
+    #[test]
+    fn a_fold_upload_reclaims_before_its_receipt_runs_out() {
+        let context = engram_core::envelope::ObjectContext {
+            account_id: [2; 16],
+            keyset_id: [3; 16],
+            object_id: [4; 16],
+            object_type: engram_core::envelope::ObjectType::Slab,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Raw,
+        };
+        let wire = engram_core::envelope::seal(&[5; 32], &context, &[6; 24], b"record").unwrap();
+        let claims = [client_ops::PublishClaim {
+            object_id: [4; 16],
+            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        }];
+        let receipt = |expires_at: u64| {
+            serde_json::json!({ "claim_receipt": client_ops::ClaimReceipt {
+                domain: client_ops::ReceiptDomain::Session,
+                account_id: [2; 16],
+                account_generation: 4,
+                reservation_token_digest: [0; 32],
+                batch_seq: 1,
+                claims_b3: client_ops::publish_claims_digest(&claims),
+                expires_at,
+                mac: [0; 32],
+            }})
+        };
+        let (target, server) = scripted_server(vec![
+            // Thirty seconds left: less than one request's timeout.
+            json_step(200, receipt(now_ms() + 30_000)),
+            json_step(200, receipt(now_ms() + 180_000)),
+            Step::Reply(200, b"stored".to_vec()),
+        ]);
+        with_cached_worker_token(&target);
+        target
+            .put_session_fold_batch(
+                [2; 16],
+                4,
+                &[crate::session::writer::TailUpload {
+                    object_id: [4; 16],
+                    session_ref: [7; 16],
+                    claim_seq: 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    bytes: wire,
+                }],
+            )
+            .unwrap();
+        let seen = server.join().unwrap();
+        let requests: Vec<_> = seen
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                format!("POST /a/{}/session", hex(&[2; 16])),
+                format!("POST /a/{}/session", hex(&[2; 16])),
+                format!("PUT /o/{}", hex(&[4; 16])),
+            ]
+        );
+    }
+
+    /// The generation listing refuses a cursor it has already followed, not
+    /// only an immediate repeat, so an A, B, A server cannot loop it forever.
+    #[test]
+    fn generations_listing_refuses_a_cursor_cycle() {
+        let page = |next: &str| serde_json::json!({ "rows": [], "next": next });
+        let (target, server) = scripted_server(vec![
+            json_step(200, page("A")),
+            json_step(200, page("B")),
+            json_step(200, page("A")),
+            json_step(200, page("B")),
+        ]);
+        with_cached_worker_token(&target);
+        let error = target.get_generations(&[2; 16]).unwrap_err();
+        assert!(
+            matches!(error, CloudError::Http(ref message) if message.contains("cycle")),
+            "{error:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    /// A request that cannot be built fails the same way every time, so it is
+    /// answered at once rather than sent through every retry.
+    #[test]
+    fn an_unbuildable_request_is_not_retried() {
+        let client = reqwest::blocking::Client::new();
+        let attempts = std::cell::Cell::new(0);
+        let result = retrying("malformed request", || {
+            attempts.set(attempts.get() + 1);
+            exchange(client.get("http://exa mple.invalid:notaport/"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
+    }
+
+    /// A 503 on a read says the Worker could not answer yet, not that the
+    /// read was refused, so the read is asked again.
+    #[test]
+    fn a_read_answered_unavailable_is_asked_again() {
+        let (target, server) = scripted_server(vec![
+            json_step(503, serde_json::json!({"error": "unavailable"})),
+            Step::Reply(200, b"object wire".to_vec()),
+        ]);
+        with_cached_worker_token(&target);
+        assert_eq!(
+            target.get_object(&[0x0B; 16]).unwrap().as_deref(),
+            Some(&b"object wire"[..])
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -6461,7 +7122,7 @@ mod paging_and_pin_tests {
         });
         let target = CloudTarget::new(format!("http://{addr}"), String::new(), None);
         let credentials = MintCreds {
-            device_seed: [4; 32],
+            device_seed: [4; 32].into(),
             account_id: [1; 16],
             control_head: [5; 32],
             account_generation: 0,
@@ -6667,7 +7328,7 @@ pub(crate) mod fold_test_server {
             });
             let target = CloudTarget::new(format!("http://{address}"), "test".into(), None);
             let credentials = MintCreds {
-                device_seed: [4; 32],
+                device_seed: [4; 32].into(),
                 account_id: [1; 16],
                 control_head: [0; 32],
                 account_generation: 1,

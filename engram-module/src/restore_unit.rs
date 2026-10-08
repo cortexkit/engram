@@ -391,27 +391,44 @@ fn parse_magic_context_envelope(value: &Value) -> Result<OwnerReply, String> {
     Ok(OwnerReply::Refused(refusal))
 }
 
-fn parse_owner_response(module: &str, value: &Value) -> Result<OwnerReply, String> {
+/// The owners whose `import_unit` envelope is pinned, recognised by module
+/// name in one place so the envelope parser and the error mapping cannot
+/// disagree about which owner a module is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerFamily {
+    Broca,
+    MagicContext,
+}
+
+fn owner_family(module: &str) -> Option<OwnerFamily> {
     if module == "subconscious-broca" || module.ends_with("-broca") || module == "broca" {
-        parse_broca_envelope(value)
+        Some(OwnerFamily::Broca)
     } else if module == "magic-context" || module.ends_with("-magic-context") {
-        parse_magic_context_envelope(value)
+        Some(OwnerFamily::MagicContext)
     } else {
-        Err(format!(
+        None
+    }
+}
+
+fn parse_owner_response(module: &str, value: &Value) -> Result<OwnerReply, String> {
+    match owner_family(module) {
+        Some(OwnerFamily::Broca) => parse_broca_envelope(value),
+        Some(OwnerFamily::MagicContext) => parse_magic_context_envelope(value),
+        None => Err(format!(
             "no pinned import_unit envelope for owner module '{module}'"
-        ))
+        )),
     }
 }
 
 fn refusal_for_error(module: &str, body: &ErrorBody) -> Option<OwnerReply> {
-    let broca = matches!(
-        body.code.as_str(),
-        "lineage_exists" | "session_live" | "digest_mismatch" | "structurally_invalid"
-    );
-    let magic_context = body.code == "state_conflict" || body.code == "conflict";
-    if (module == "subconscious-broca" || module.ends_with("-broca") || module == "broca") && broca
-        || (module == "magic-context" || module.ends_with("-magic-context")) && magic_context
-    {
+    let typed_refusal = match owner_family(module)? {
+        OwnerFamily::Broca => matches!(
+            body.code.as_str(),
+            "lineage_exists" | "session_live" | "digest_mismatch" | "structurally_invalid"
+        ),
+        OwnerFamily::MagicContext => body.code == "state_conflict" || body.code == "conflict",
+    };
+    if typed_refusal {
         let refusal = serde_json::from_str::<Value>(&body.message)
             .unwrap_or_else(|_| json!({"code": body.code, "message": body.message}));
         Some(OwnerReply::Refused(refusal))
