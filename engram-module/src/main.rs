@@ -1316,8 +1316,11 @@ fn decode_generation_manifest_at(
     };
     let plaintext = engram_core::envelope::open(&bmk, &context, wire)
         .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
+    let verifier = VerifierCell::new();
     verify_ledger_manifest(&plaintext, &generation_commit_ref(row), ks, &|| {
-        fetch_verified_control_chain(target, &ks.account_id)
+        cached_verifier(&verifier, || {
+            fetch_manifest_verifier(target, &ks.account_id)
+        })
     })
     .map(|verified| verified.entries)
     .map_err(|(code, detail)| format!("verifying manifest [{code}]: {detail}"))
@@ -2242,6 +2245,9 @@ struct MapObjectReader<'a> {
     preferred_dir: Option<std::path::PathBuf>,
     cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
     cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
+    /// The account's manifest verifier, fetched only for a head manifest
+    /// signed outside the current roster, and then once.
+    manifest_verifier: VerifierCell,
     used_cloud: std::cell::Cell<bool>,
 }
 
@@ -2354,10 +2360,12 @@ impl MapObjectReader<'_> {
         // The head may have come from the cloud, so it is authenticated, not
         // merely parsed, before its map tips are trusted.
         let entries = verify_ledger_manifest(&plaintext, head, self.keystore, &|| {
-            fetch_verified_control_chain(
-                self.cloud.get_or_init(|| (self.cloud_factory)()).as_ref(),
-                &self.keystore.account_id,
-            )
+            cached_verifier(&self.manifest_verifier, || {
+                fetch_manifest_verifier(
+                    self.cloud.get_or_init(|| (self.cloud_factory)()).as_ref(),
+                    &self.keystore.account_id,
+                )
+            })
         })
         .map_err(|(code, detail)| {
             broken(format!(
@@ -2497,6 +2505,7 @@ fn refresh_page_map_cache_after_landing(
         ),
         cloud_factory: &cloud_factory,
         cloud: std::cell::OnceCell::new(),
+        manifest_verifier: VerifierCell::new(),
         used_cloud: std::cell::Cell::new(false),
     };
     let tips = match reader.manifest_tips(&generation_commit_ref(generation)) {
@@ -4767,6 +4776,12 @@ impl EngramState {
                     ts: now_micros(),
                 },
             );
+            admit_control_record(
+                &chain,
+                &add,
+                "new_key_refused",
+                "the enrolling device's key",
+            )?;
             let now = (now_micros() / 1_000_000) as i64;
             let intent = engram_store::EnrollmentIntentRow {
                 challenge_id,
@@ -4826,6 +4841,14 @@ impl EngramState {
                     "the confirmed enrollment intent no longer names the cloud head".into(),
                 ));
             }
+            // An intent persisted before admission existed is checked again
+            // here, before it is sent, rather than only at the readback.
+            admit_control_record(
+                &chain,
+                &intended,
+                "new_key_refused",
+                "the persisted enrollment's key",
+            )?;
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
             target
                 .control_append(
@@ -5371,6 +5394,12 @@ impl EngramState {
                 ts: now_micros(),
             },
         );
+        admit_control_record(
+            chain,
+            &rotate,
+            "rotation_key_refused",
+            "the KEY_ROTATE recovery authority",
+        )?;
         let wal = engram_store::RotationWalRow {
             derivation_seed,
             new_epoch,
@@ -5431,6 +5460,21 @@ impl EngramState {
                     "the prepared KEY_ROTATE no longer names the cloud head; no rotation landed"
                         .into(),
                 ));
+            }
+            // A WAL written before admission existed may hold a record that
+            // admission now refuses. Retrying it would refuse forever, so the
+            // WAL is cleared and the refusal named; the next revoke prepares a
+            // fresh rotation.
+            if let Err(refusal) = admit_control_record(
+                &chain,
+                &stored,
+                "rotation_key_refused",
+                "the prepared KEY_ROTATE recovery authority",
+            ) {
+                store
+                    .clear_rotation_wal(wal.derivation_seed)
+                    .map_err(store_error)?;
+                return Err(refusal);
             }
             target
                 .put_wrapper(&material.wrapper_locator, &material.wrapper_wire)
@@ -5816,6 +5860,12 @@ impl EngramState {
                     ts: now_micros(),
                 },
             );
+            admit_control_record(
+                &chain,
+                &record,
+                "recovery_rekey_key_refused",
+                "the ROSTER_REKEY operational key",
+            )?;
             let wire = engram_core::control::record_to_bytes(&record);
             // The exact public record is stored in the recovery-specific witness
             // after the fresh private seed is durable and before the server mutation.
@@ -5836,6 +5886,12 @@ impl EngramState {
                         .into(),
                 ));
             }
+            admit_control_record(
+                &chain,
+                &rekey,
+                "recovery_rekey_key_refused",
+                "the witnessed ROSTER_REKEY operational key",
+            )?;
             let append_error = target
                 .control_append(
                     ks.account_id,
@@ -8603,33 +8659,70 @@ fn decode_verified_chain(
     Ok(chain)
 }
 
-fn fetch_verified_control_chain(
+/// New-key admission for a control record this device is about to persist or
+/// send. Replaying accepted history is deliberately lenient about key
+/// strength so old records stay readable; a NEW record must name only
+/// non-weak, valid Ed25519 keys and extend `chain` exactly. Refusing here,
+/// before the record is written to a durable intent or sent, means a weak key
+/// never reaches the cloud chain where history replay would have to accept it.
+fn admit_control_record(
+    chain: &[engram_core::control::ControlRecord],
+    candidate: &engram_core::control::ControlRecord,
+    refused_code: &str,
+    what: &str,
+) -> Result<(), (String, String)> {
+    engram_core::control::verify_append(chain, candidate)
+        .map(|_| ())
+        .map_err(|error| {
+            (
+                refused_code.to_string(),
+                format!("{what} was refused before it was persisted or sent: {error:?}"),
+            )
+        })
+}
+
+/// One verified control chain, folded once into the historical roster at every
+/// control head, so any number of manifests can be authorized against it
+/// without verifying the chain again for each one.
+type ManifestVerifier = engram_core::commit::ManifestVerifier;
+
+/// Build the manifest verifier for a chain that `decode_verified_chain` has
+/// already accepted.
+fn manifest_verifier(
+    chain: &[engram_core::control::ControlRecord],
+) -> Result<ManifestVerifier, (String, String)> {
+    ManifestVerifier::new(chain).map_err(|error| ("chain_invalid".into(), format!("{error:?}")))
+}
+
+/// Fetch, verify and index the account's control chain. `None` without a
+/// cloud target.
+fn fetch_manifest_verifier(
     target: Option<&cloud::CloudTarget>,
     account_id: &[u8; 16],
-) -> Result<Option<Vec<engram_core::control::ControlRecord>>, (String, String)> {
+) -> Result<Option<ManifestVerifier>, (String, String)> {
     target
         .map(|target| {
             let wires = target
                 .get_chain(account_id, 0)
                 .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
-            decode_verified_chain(&wires)
+            manifest_verifier(&decode_verified_chain(&wires)?)
         })
         .transpose()
 }
 
-/// The verified control chain for a read that local staging can serve by
-/// itself: a local-source verify, or a restore of a generation this device
-/// still has staged. A configured cloud that cannot be reached does not fail
-/// the read; it continues offline against the current roster, where a signer
-/// outside that roster is refused as `authorization_unavailable_offline`
-/// rather than accepted. A chain that was read and does not verify is never
-/// tolerated: that is evidence of tampering, not of an outage.
-fn control_chain_for_local_read(
+/// The manifest verifier for a read that local staging can serve by itself:
+/// a local-source verify, or a restore of a generation this device still has
+/// staged. A configured cloud that cannot be reached does not fail the read;
+/// it continues offline against the current roster, where a signer outside
+/// that roster is refused as `authorization_unavailable_offline` rather than
+/// accepted. A chain that was read and does not verify is never tolerated:
+/// that is evidence of tampering, not of an outage.
+fn manifest_verifier_for_local_read(
     target: Option<&cloud::CloudTarget>,
     account_id: &[u8; 16],
     context: &str,
-) -> Result<Option<Vec<engram_core::control::ControlRecord>>, (String, String)> {
-    match fetch_verified_control_chain(target, account_id) {
+) -> Result<Option<ManifestVerifier>, (String, String)> {
+    match fetch_manifest_verifier(target, account_id) {
         Err((code, detail)) if code == "cloud_unreachable" => {
             eprintln!(
                 "engram: {context}: the control chain is unreachable ({detail}); verifying \
@@ -8648,16 +8741,16 @@ fn verify_manifest_with_available_chain(
     object_id: [u8; 16],
     plaintext: &[u8],
     expected: &engram_core::commit::CommitRef,
-    chain: Option<&[engram_core::control::ControlRecord]>,
+    verifier: Option<&ManifestVerifier>,
     keystore: &keystore::Keystore,
 ) -> Result<engram_core::commit::VerifiedManifest, (String, String)> {
-    let verification = match chain {
-        Some(chain) => engram_core::commit::verify_manifest_object_at_chain(
-            object_id, plaintext, expected, None, chain,
-        ),
+    let verification = match verifier {
+        Some(verifier) => verifier.verify_object(object_id, plaintext, expected, None),
         None => {
             let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
             let mut roster_keys = vec![own_key.verifying_key()];
+            // A roster entry that is not a valid point cannot have signed
+            // anything, so it is left out rather than failing every check.
             roster_keys.extend(
                 keystore
                     .roster_devices
@@ -8675,7 +8768,9 @@ fn verify_manifest_with_available_chain(
     };
 
     match verification {
-        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature) if chain.is_none() => {
+        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature)
+            if verifier.is_none() =>
+        {
             Err((
                 "authorization_unavailable_offline".into(),
                 "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
@@ -8689,18 +8784,33 @@ fn verify_manifest_with_available_chain(
     }
 }
 
+/// A manifest verifier fetched at most once, however many manifests a sweep
+/// verifies through it. A failed fetch is remembered too, so a sweep does not
+/// retry an unreachable cloud once per manifest.
+type VerifierCell = std::cell::OnceCell<Result<Option<ManifestVerifier>, (String, String)>>;
+
+fn cached_verifier(
+    cell: &VerifierCell,
+    fetch: impl FnOnce() -> Result<Option<ManifestVerifier>, (String, String)>,
+) -> Result<Option<&ManifestVerifier>, (String, String)> {
+    match cell.get_or_init(fetch) {
+        Ok(verifier) => Ok(verifier.as_ref()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 /// Authenticate a manifest this account published, named by the CommitRef its
 /// ledger row or publication head records. The current roster and this
 /// device's own key are tried first, because that needs no network and covers
 /// every manifest signed since the last device key change. A signer outside
 /// them (a manifest signed before this device's key rotated, or by a device
 /// since revoked) is checked against the verified control chain at the
-/// manifest's own control head, which `chain` fetches only in that case.
-fn verify_ledger_manifest(
+/// manifest's own control head, which `verifier` supplies only in that case.
+fn verify_ledger_manifest<'v>(
     plaintext: &[u8],
     expected: &engram_core::commit::CommitRef,
     keystore: &keystore::Keystore,
-    chain: &dyn Fn() -> Result<Option<Vec<engram_core::control::ControlRecord>>, (String, String)>,
+    verifier: &dyn Fn() -> Result<Option<&'v ManifestVerifier>, (String, String)>,
 ) -> Result<engram_core::commit::VerifiedManifest, (String, String)> {
     match verify_manifest_with_available_chain(
         expected.object_id,
@@ -8710,12 +8820,11 @@ fn verify_ledger_manifest(
         keystore,
     ) {
         Err((code, _)) if code == "authorization_unavailable_offline" => {
-            let chain = chain()?;
             verify_manifest_with_available_chain(
                 expected.object_id,
                 plaintext,
                 expected,
-                chain.as_deref(),
+                verifier()?,
                 keystore,
             )
         }
@@ -10747,11 +10856,9 @@ impl EngramState {
         // source verify exists to exercise the cloud, so there it stays fatal.
         let control_chain = match read_source {
             VerifyReadSource::Local => {
-                control_chain_for_local_read(cloud.as_ref(), &ks.account_id, VERIFY_OP)?
+                manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, VERIFY_OP)?
             }
-            VerifyReadSource::Cloud => {
-                fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?
-            }
+            VerifyReadSource::Cloud => fetch_manifest_verifier(cloud.as_ref(), &ks.account_id)?,
         };
         let authorization = match (&cloud, &control_chain) {
             (_, Some(_)) => "control_chain",
@@ -10814,7 +10921,7 @@ impl EngramState {
             generation.manifest_object_id,
             &manifest_plaintext,
             &expected,
-            control_chain.as_deref(),
+            control_chain.as_ref(),
             &ks,
         )?
         .entries;
@@ -11227,6 +11334,20 @@ impl EngramState {
         )
         .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
         let reset_wire = engram_core::control::record_to_bytes(&recovered.reset_record);
+        // A reset that no longer extends the served head is not this check's
+        // to judge: the append below is refused and reconciled as a conflict.
+        let extends_head = chain.last().is_some_and(|tip| {
+            recovered.reset_record.parent == engram_core::control::record_hash(tip)
+                && recovered.reset_record.seq == tip.seq + 1
+        });
+        if !recovered.reset_already_landed && extends_head {
+            admit_control_record(
+                &chain,
+                &recovered.reset_record,
+                "recovery_key_refused",
+                "the RECOVERY_RESET device key",
+            )?;
+        }
 
         if pending_reset.is_none() {
             let normalized = engram_core::wrapper::normalize_code(code)
@@ -12060,6 +12181,7 @@ impl EngramState {
                         preferred_dir: head_staging_dir,
                         cloud_factory: &head_map_cloud,
                         cloud: std::cell::OnceCell::new(),
+                        manifest_verifier: VerifierCell::new(),
                         used_cloud: std::cell::Cell::new(false),
                     },
                     cache: page_map_cache(kf, &ks, &head_map_bmk),
@@ -13885,12 +14007,16 @@ impl EngramState {
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         // The manifest may come from the cloud, so it is authenticated against
-        // the CommitRef the ledger recorded, not merely parsed.
+        // the CommitRef the ledger recorded, not merely parsed. The staged and
+        // the cloud copy share one verifier, so the chain is fetched once.
+        let verifier = VerifierCell::new();
         let decode = |wire: &[u8]| -> Result<Vec<engram_core::commit::Entry>, String> {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire)
                 .map_err(|error| format!("opening: {error:?}"))?;
             verify_ledger_manifest(&plaintext, &generation_commit_ref(generation), ks, &|| {
-                fetch_verified_control_chain(target, &ks.account_id)
+                cached_verifier(&verifier, || {
+                    fetch_manifest_verifier(target, &ks.account_id)
+                })
             })
             .map(|verified| verified.entries)
             .map_err(|(code, detail)| format!("[{code}] {detail}"))
@@ -14078,7 +14204,7 @@ impl EngramState {
         // The generation is in the local ledger, so its staged objects may
         // serve the whole unit; an unreachable cloud is not a reason to refuse.
         let control_chain =
-            control_chain_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_UNIT_OP)?;
+            manifest_verifier_for_local_read(cloud.as_ref(), &ks.account_id, RESTORE_UNIT_OP)?;
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
         let manifest_wire = read_manifest_wire(
             &staging_dir.join(hex16(&generation.manifest_object_id)),
@@ -14105,7 +14231,7 @@ impl EngramState {
             generation.manifest_object_id,
             &plaintext,
             &expected,
-            control_chain.as_deref(),
+            control_chain.as_ref(),
             &ks,
         )?;
         let source = StagingSource {
@@ -14246,7 +14372,7 @@ impl EngramState {
             None => (None, None),
             Some(target) => {
                 let reached =
-                    fetch_verified_control_chain(Some(target), &ks.account_id).and_then(|chain| {
+                    fetch_manifest_verifier(Some(target), &ks.account_id).and_then(|chain| {
                         let state = target.get_state(&ks.account_id).map_err(|error| {
                             ("cloud_unreachable".to_string(), format!("{error:?}"))
                         })?;
@@ -14477,7 +14603,7 @@ impl EngramState {
             manifest_object_id,
             &manifest_plaintext,
             &expected,
-            control_chain.as_deref(),
+            control_chain.as_ref(),
             &ks,
         )?;
         let verified_entries = verified.entries;
@@ -30215,6 +30341,209 @@ mod tests {
         let verify = state.backup_verify(&json!({})).unwrap_err();
         assert_eq!(verify.0, "busy", "{verify:?}");
         drop(publish);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn one_manifest_verifier_serves_a_whole_sweep() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        for _ in 0..3 {
+            state.backup_run_management(&capture).unwrap();
+        }
+        let ks = state.enrollment().unwrap();
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 3);
+        let chain = vec![engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap()];
+        // A keystore whose own key and roster no longer include the signer,
+        // as after this device's key rotated: every manifest then needs the
+        // historical roster from the chain.
+        let mut rotated = state.enrollment().unwrap();
+        rotated.device_seed = [0x77; 32];
+        rotated.roster_devices.clear();
+        let fetches = std::cell::Cell::new(0u32);
+        let verifier = VerifierCell::new();
+        for generation in &generations {
+            let wire = std::fs::read(
+                path.join("staging")
+                    .join(hex16(&generation.pub_id))
+                    .join(hex16(&generation.manifest_object_id)),
+            )
+            .unwrap();
+            let context = engram_core::envelope::ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                object_id: generation.manifest_object_id,
+                object_type: engram_core::envelope::ObjectType::Manifest,
+                key_epoch: generation.key_epoch,
+                encoding: engram_core::envelope::Encoding::Zstd,
+            };
+            let plaintext = engram_core::envelope::open(
+                &ks.bmk_for_epoch(generation.key_epoch).unwrap(),
+                &context,
+                &wire,
+            )
+            .unwrap();
+            verify_ledger_manifest(
+                &plaintext,
+                &generation_commit_ref(generation),
+                &rotated,
+                &|| {
+                    cached_verifier(&verifier, || {
+                        fetches.set(fetches.get() + 1);
+                        manifest_verifier(&chain).map(Some)
+                    })
+                },
+            )
+            .expect("the historical roster authorizes the pre-rotation signer");
+        }
+        assert_eq!(
+            fetches.get(),
+            1,
+            "the chain is fetched and indexed once per sweep"
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Serves an account's control chain and refuses every other route,
+    /// recording each request line so a test can prove nothing was sent.
+    struct ChainOnlyServer {
+        url: String,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ChainOnlyServer {
+        fn start(chain: Vec<Vec<u8>>) -> Self {
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (seen, stopping) = (Arc::clone(&requests), Arc::clone(&stop));
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let (method, path, _) = mock_read_request(&mut stream);
+                    seen.lock().unwrap().push(format!("{method} {path}"));
+                    if method == "GET" && path.contains("/chain") {
+                        let mut body = Vec::new();
+                        for wire in &chain {
+                            body.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+                            body.extend_from_slice(wire);
+                        }
+                        mock_respond(&mut stream, "application/octet-stream", &body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            });
+            Self {
+                url,
+                requests,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for ChainOnlyServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn a_weak_enrolling_key_is_refused_before_anything_is_persisted_or_sent() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({ "localOnly": true })).unwrap();
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        // The identity point: a valid encoding that is a weak Ed25519 key.
+        let mut weak = [0u8; 32];
+        weak[0] = 1;
+        let mut ephemeral = [0u8; 32];
+        ephemeral[0] = 9;
+        let request_wire =
+            engram_core::enrollment::EnrollmentRequest::new(ks.account_id, weak, ephemeral)
+                .encode();
+        let responder_public = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+            .verifying_key()
+            .to_bytes();
+        let responder_secret = [0x42; 32];
+        let material = engram_core::enrollment::build_challenge(
+            &request_wire,
+            responder_public,
+            responder_secret,
+        )
+        .unwrap();
+        let now = (now_micros() / 1_000_000) as i64;
+        store
+            .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+                challenge_id: material.challenge_digest,
+                account_id: ks.account_id,
+                request_digest: engram_core::enrollment::EnrollmentRequest::digest(&request_wire),
+                request_blob: request_wire.clone(),
+                challenge_blob: material.challenge_wire.clone(),
+                responder_ephemeral_secret: responder_secret,
+                transcript_hash: material.transcript_hash,
+                responder_signing_public: responder_public,
+                created_at: now,
+                expires_at: now + 900,
+            })
+            .unwrap();
+        let server = ChainOnlyServer::start(vec![ks.genesis_wire.clone()]);
+
+        let refused = state
+            .enroll_approve(&json!({
+                "confirm": true,
+                "challengeId": engram_core::jwt::b64url_encode(&material.challenge_digest),
+                "workerUrl": server.url,
+            }))
+            .unwrap_err();
+        assert_eq!(refused.0, "new_key_refused", "{refused:?}");
+        assert!(
+            store
+                .enrollment_intent(material.challenge_digest)
+                .unwrap()
+                .is_none(),
+            "a refused key never becomes a durable intent"
+        );
+        // The refusal is decided against the one chain read; the append
+        // (which re-reads the chain and then posts the record) never starts.
+        let requests = server.requests.lock().unwrap().clone();
+        let chain_reads: Vec<usize> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| request.starts_with("GET ") && request.contains("/chain"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(chain_reads.len(), 1, "{requests:?}");
+        assert_eq!(
+            chain_reads[0],
+            requests.len() - 1,
+            "nothing was sent after the chain read: {requests:?}"
+        );
+        drop(server);
         let _ = std::fs::remove_dir_all(path);
     }
 
