@@ -32923,7 +32923,6 @@ mod tests {
         // cannot see the end of the channel until that task finishes.
         let in_flight = tx.clone();
         drop(tx);
-        let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             finish_egress(writer, std::time::Duration::from_millis(200)),
@@ -32931,7 +32930,10 @@ mod tests {
         .await
         .expect("the egress drain is bounded by its cap, not by in-flight work")
         .unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            !in_flight.is_closed(),
+            "shutdown must stop waiting while the writer still awaits in-flight work"
+        );
         drop(in_flight);
     }
 

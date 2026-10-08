@@ -174,7 +174,7 @@ expect_message = "/planted use|markdown_contains_unexempted_symbol/"
 id = "destructive-act-verifies-device-signature"
 guards = "The production lifecycle path verifies device signatures before applying purge, retention or quota-lower"
 file = "engram-worker/src/lifecycle_routes.rs"
-old = '''    fold.push(&record).map_err(|error| match error {
+old = '''    fold.push_new(&record).map_err(|error| match error {
         ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
             RowsError::Conflict(SIGNER_UNAUTHORIZED.into())
         }
@@ -395,10 +395,10 @@ expect_message = "/different plaintext|assertion `left != right` failed/"
 
 [[control]]
 id = "session-claim-batch-cap"
-guards = "A 513-claim batch is refused before writing or charging any claim; 512 is admitted"
+guards = "A 521-claim batch is refused before writing or charging any claim; the protocol's 520-claim ceiling is admitted"
 file = "engram-worker/src/session_routes.rs"
-old = "if claims.is_empty() || claims.len() > 512 {"
-new = "if claims.is_empty() || claims.len() > 513 { // NON-VACUITY BREAK"
+old = "|| claims.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH"
+new = "|| claims.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH + 1 // NON-VACUITY BREAK"
 test_file = "engram-worker/tests/it/session_v2.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]

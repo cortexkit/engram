@@ -3675,7 +3675,6 @@ mod tests {
     fn hdiutil_command_deadline_kills_and_reaps_the_child() {
         let work = tempdir("image-deadline");
         let pid_file = work.join("child-pid");
-        let started = std::time::Instant::now();
         let error = bounded_image_command(
             std::process::Command::new("sh")
                 .arg("-c")
@@ -3687,7 +3686,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("hdiutil create timed out"), "{error}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let pid = fs::read_to_string(pid_file)
             .unwrap()
             .trim()

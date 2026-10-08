@@ -320,7 +320,10 @@ fn session_claim_batch_cap_refuses_before_writing_any_claim() {
         .mint_worker_token(account, &device, control_head, 1)
         .unwrap();
     let expiry = now_ms() + 60_000;
-    let claims: Vec<_> = (0u32..513)
+    // The protocol ceiling covers a maximum fold plan and its input tails.
+    // Keep the boundary fixture explicit so a wrong production cap cannot
+    // compute its own expected answer.
+    let claims: Vec<_> = (0u32..521)
         .map(|index| {
             let mut object_id = [0xB1; 16];
             object_id[..4].copy_from_slice(&index.to_be_bytes());
@@ -332,7 +335,7 @@ fn session_claim_batch_cap_refuses_before_writing_any_claim() {
                 "claim_expiry": expiry,
                 "session_provenance": {"session_ref": ([0xB3; 16]), "claim_seq": index + 1,
                     "first_seq": index, "last_seq": index, "account_generation": 1, "key_epoch": 0}
-            }}))["claim"]
+            }}))["claims"][0]
                 .clone()
         })
         .collect();
@@ -360,7 +363,7 @@ fn session_claim_batch_cap_refuses_before_writing_any_claim() {
         .post_v2(
             account,
             "session",
-            &serde_json::json!({"operation":"session_claim_batch", "claims":&claims[..512]}),
+            &serde_json::json!({"operation":"session_claim_batch", "claims":&claims[..520]}),
             V2Credential::WorkerToken,
         )
         .unwrap();
@@ -372,7 +375,7 @@ fn session_claim_batch_cap_refuses_before_writing_any_claim() {
     );
     assert_eq!(
         client.state(account).unwrap().json().unwrap()["used_bytes"],
-        512 * 6
+        520 * 6
     );
 }
 

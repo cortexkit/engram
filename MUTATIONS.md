@@ -66,9 +66,11 @@ the train-precondition self-test still checks the identical train/master gates.
 
 ## Test gaps closed
 
-- **Session claim batch ceiling:** a real Worker test refuses 513 otherwise valid,
-  distinct claims before charging quota, then admits 512. Previously there was
-  no guarding test at the batch boundary.
+- **Session claim batch ceiling:** a real Worker test refuses 521 otherwise valid,
+  distinct claims before charging quota, then admits 520. The audit raised the old
+  512 ceiling to 520 to cover a maximum fold plan and its unpublished input tails;
+  the boundary fixture remains explicit rather than deriving its expected answer
+  from the production constant.
 - **Restore park/flush ordering:** a test-only observer reads the actual undo bytes
   at directory fsync and requires both changed parents to have been flushed while
   live is absent, before replacement. The earlier test counted flushes before
