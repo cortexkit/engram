@@ -3540,6 +3540,8 @@ impl EngramState {
                 Some(bmk) => {
                     let staging = engram_core::staging::Staging {
                         bmk: &bmk,
+                        // Only `resume` runs on this staging, which reads the journal and
+                        // never chunks, so the chunker key is not consulted.
                         chunker_bmk_epoch0: &bmk,
                         account_id: ks.account_id,
                         keyset_id: ks.keyset_id,
@@ -4729,6 +4731,13 @@ impl EngramState {
         // intent from roster membership: a crash can leave a roster record
         // committed before the approval blob reaches the new device.
         let existing_intent = store.enrollment_intent(challenge_id).map_err(store_error)?;
+        // A fresh approval reads the target and chain once and hands both to
+        // the submit step below, rather than minting and downloading again.
+        let mut fresh_read: Option<(
+            cloud::CloudTarget,
+            Vec<engram_core::control::ControlRecord>,
+            engram_core::control::RosterState,
+        )> = None;
         let intent = if let Some(intent) = existing_intent {
             if intent.account_id != ks.account_id {
                 return Err((
@@ -4888,29 +4897,36 @@ impl EngramState {
                 expires_at: now + 15 * 60,
             };
             store.put_enrollment_intent(&intent).map_err(store_error)?;
+            fresh_read = Some((target, chain, roster));
             intent
         };
 
-        let Some(target) =
-            cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
-        else {
-            return Err((
-                "cloud_required".into(),
-                "enrollment approval requires the cloud control plane".into(),
-            ));
+        let (target, chain, roster) = match fresh_read {
+            Some(read) => read,
+            None => {
+                let Some(target) =
+                    cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params))
+                else {
+                    return Err((
+                        "cloud_required".into(),
+                        "enrollment approval requires the cloud control plane".into(),
+                    ));
+                };
+                let wires = target
+                    .get_chain(&ks.account_id, 0)
+                    .map_err(cloud_route_error)?;
+                let chain = decode_verified_chain(&wires)?;
+                let roster = engram_core::control::verify_chain(&chain)
+                    .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+                if roster.account_id != ks.account_id {
+                    return Err((
+                        "account_mismatch".into(),
+                        "served control chain names another account".into(),
+                    ));
+                }
+                (target, chain, roster)
+            }
         };
-        let wires = target
-            .get_chain(&ks.account_id, 0)
-            .map_err(cloud_route_error)?;
-        let chain = decode_verified_chain(&wires)?;
-        let roster = engram_core::control::verify_chain(&chain)
-            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        if roster.account_id != ks.account_id {
-            return Err((
-                "account_mismatch".into(),
-                "served control chain names another account".into(),
-            ));
-        }
         let intended = engram_core::control::record_from_bytes(&intent.record_wire).ok_or((
             "intent_invalid".into(),
             "persisted ROSTER_ADD is undecodable".into(),
@@ -5258,7 +5274,7 @@ impl EngramState {
                     }
                 }
             }
-            return self.resume_rotation(&ks, kf, store, &target, wal);
+            return self.resume_rotation(&ks, kf, store, &target, wal, None);
         }
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
             if pending.key_epoch == 0 {
@@ -5478,8 +5494,18 @@ impl EngramState {
         // only a random, non-secret PRF input; reproducing the rotation also
         // requires the device signing seed already held by the keystore.
         store.put_rotation_wal(&wal).map_err(store_error)?;
+        // The material was just derived from this WAL's seed; handing it on
+        // spares the resume a second Argon2id wrapper seal. A resume from a
+        // stored WAL (after a crash) re-derives it instead.
+        let prepared = RotationMaterial {
+            bmk: derived.bmk,
+            code: derived.code.clone(),
+            wrapper_locator: derived.wrapper_locator,
+            wrapper_wire: derived.wrapper_wire.clone(),
+            control_record: wal.control_record.clone(),
+        };
         drop(derived);
-        self.resume_rotation(ks, kf, store, target, wal)
+        self.resume_rotation(ks, kf, store, target, wal, Some(prepared))
     }
 
     fn resume_rotation(
@@ -5489,6 +5515,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
         target: &cloud::CloudTarget,
         mut wal: engram_store::RotationWalRow,
+        prepared: Option<RotationMaterial>,
     ) -> Result<serde_json::Value, (String, String)> {
         let mut chain = decode_verified_chain(
             &target
@@ -5497,7 +5524,10 @@ impl EngramState {
         )?;
         let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
-        let material = rotation_material_from_wal(ks, &chain, &wal)?;
+        let material = match prepared {
+            Some(material) => material,
+            None => rotation_material_from_wal(ks, &chain, &wal)?,
+        };
         let stored = engram_core::control::record_from_bytes(&material.control_record).ok_or((
             "rotation_wal_invalid".into(),
             "stored KEY_ROTATE record is undecodable".into(),
@@ -12073,14 +12103,18 @@ impl EngramState {
             // target keeps a configured-but-unmintable device working exactly
             // as before rather than turning a mint refusal into a capture
             // refusal: the resolver's own arms report what is missing.
-            let rebuild_target = cloud_worker_target(params, &ks, Some(kf))
-                .or_else(|| cloud_target_for_publish(params).ok().flatten());
+            let rebuild_target =
+                cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
+            // Not persisted here: this capture seals its own map when it
+            // finishes, so writing the rebuilt one first would seal and store
+            // a PageDb-scale map twice per capture for nothing.
             match self.rebuild_dedup_map_from_published(
                 store,
                 kf,
                 &ks,
                 newest,
                 rebuild_target.as_ref(),
+                false,
             ) {
                 DedupRebuildOutcome::Resolved(map) => {
                     eprintln!(
@@ -12299,10 +12333,8 @@ impl EngramState {
             "keystore_corrupt".to_string(),
             "epoch-zero BMK required for the page-map cache".to_string(),
         ))?;
-        let head_map_cloud = || {
-            cloud_worker_target(params, &ks, Some(kf))
-                .or_else(|| cloud_target_for_publish(params).ok().flatten())
-        };
+        let head_map_cloud =
+            || cloud_worker_target(params, &ks, Some(kf)).or_else(|| cloud_target(params));
         let mut published_head_maps;
         let mut no_published_head = engram_core::staging::NoPublishedHead;
         let head_maps: &mut dyn engram_core::staging::PageDbHeadMaps = match &publication_head {
@@ -13002,6 +13034,8 @@ impl EngramState {
         }
         let staging = engram_core::staging::Staging {
             bmk: &bmk,
+            // Only `resume` runs on this staging, which reads the journal and
+            // never chunks, so the chunker key is not consulted.
             chunker_bmk_epoch0: &bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -13356,7 +13390,7 @@ impl EngramState {
         // next capture rebuilds from the published head itself. The reason is
         // logged so a rebuild that keeps failing is visible before then.
         if let DedupRebuildOutcome::Unreadable(failure) =
-            self.rebuild_dedup_map_from_published(store, kf, &ks, generation, Some(&target))
+            self.rebuild_dedup_map_from_published(store, kf, &ks, generation, Some(&target), true)
         {
             eprintln!(
                 "engram: dedup map not rebuilt after publishing generation {}: {}",
@@ -14098,6 +14132,8 @@ impl EngramState {
                 Some(bmk) => {
                     let staging = engram_core::staging::Staging {
                         bmk: &bmk,
+                        // Only `resume` runs on this staging, which reads the journal and
+                        // never chunks, so the chunker key is not consulted.
                         chunker_bmk_epoch0: &bmk,
                         account_id: ks.account_id,
                         keyset_id: ks.keyset_id,
@@ -14156,6 +14192,8 @@ impl EngramState {
     /// Rebuild reusable rows from exactly the just-published manifest. PageDb
     /// regions are whole objects, so their `ObjRef` supplies identity, digest,
     /// encoding, epoch, and raw length without fetching payload bytes.
+    /// `persist` stores the rebuilt map; a caller that seals its own map
+    /// afterwards passes false.
     fn rebuild_dedup_map_from_published(
         &self,
         store: &engram_store::EngramStore,
@@ -14163,6 +14201,7 @@ impl EngramState {
         ks: &keystore::Keystore,
         generation: &engram_store::GenerationRow,
         target: Option<&cloud::CloudTarget>,
+        persist: bool,
     ) -> DedupRebuildOutcome {
         let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
             return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::KeyEpochMissing);
@@ -14292,6 +14331,9 @@ impl EngramState {
         }
         dedup.set_wire_lengths(&local_wire_lengths);
 
+        if !persist {
+            return DedupRebuildOutcome::Resolved(dedup);
+        }
         let map_body = serde_json::to_vec(&dedup).ok();
         let mut map_object_id = [0u8; 16];
         let mut map_nonce = [0u8; 24];
