@@ -704,8 +704,9 @@ fn main() -> Result<(), ModuleError> {
     })
 }
 
-/// How long a finished module waits for blocking work still running on the
-/// runtime (a publish or capture started on `spawn_blocking`) before exiting.
+/// How long a finished module waits, in total, for queued replies to flush
+/// and for blocking work still running on the runtime (a publish or capture
+/// started on `spawn_blocking`) before exiting.
 const BLOCKING_WORK_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Run the module to completion, then exit promptly even if blocking work is
@@ -727,7 +728,7 @@ where
         .build()
         .map_err(|e| ModuleError::Message(format!("runtime: {e}")))?;
     let result = runtime.block_on(future);
-    runtime.shutdown_timeout(BLOCKING_WORK_EXIT_GRACE);
+    runtime.shutdown_timeout(shutdown_budget_remaining());
     result
 }
 
@@ -789,25 +790,25 @@ impl ModuleConfig {
 /// requests cannot bind one ceremony's derivation seed to another's keystore.
 static GENESIS_CEREMONY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Module state served over the wire. The store opens from the
-/// HELLO_ACK's resolved descriptor (managed storage, fleet pattern);
-/// absent managed storage the module serves status without
-/// persistence (still honest — store presence is itself reported).
-/// The keystore holds enrollment (device keys, BMKs) in a 0600 file
-/// outside every catalog root.
-/// The recovery variant is reserved for boot-time replay before a normal
-/// request can be admitted.
-#[allow(dead_code)]
+/// Which kind of run holds the run guard. Every flow that reads or rewrites
+/// staging, the restore journal, the keystore's epochs or the cloud account
+/// takes the guard under one of these, and a refused caller is told which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunKind {
     Backup,
     Publish,
     Restore,
     GarbageCollection,
-    Rescue,
-    WalRecovery,
-    /// The scheduler's periodic cloud-source restorability check.
+    /// Boot-time restore-journal recovery and staging sweeps. It holds the
+    /// guard while the frame loop already answers health probes, so any run
+    /// requested meanwhile is refused as busy instead of racing the recovery.
+    BootRecovery,
+    /// A cloud restorability check, scheduled or requested.
     Verify,
+    /// Account lifecycle operations that rotate keys or delete cloud data
+    /// (revoke, purge). A publish or capture running beside them would keep
+    /// sealing under a retiring epoch or uploading into a purge sweep.
+    Lifecycle,
 }
 
 impl RunKind {
@@ -817,9 +818,11 @@ impl RunKind {
             Self::Publish => 2,
             Self::Restore => 3,
             Self::GarbageCollection => 4,
-            Self::Rescue => 5,
-            Self::WalRecovery => 6,
+            // 5 belonged to a rescue run that never shipped; it stays unused
+            // so a code read from an older build is never renamed.
+            Self::BootRecovery => 6,
             Self::Verify => 7,
+            Self::Lifecycle => 8,
         }
     }
 
@@ -834,18 +837,18 @@ impl RunKind {
             2 => "publish",
             3 => "restore",
             4 => "garbage-collection",
-            5 => "rescue",
-            6 => "wal-recovery",
+            6 => "boot-recovery",
             7 => "verify",
+            8 => "lifecycle",
             _ => "unknown",
         }
     }
 }
 
 /// One module-level guard covers every flow that can change the local or
-/// remote restore surface. Holding the mutex for the whole synchronous run
-/// prevents scheduler work from interleaving with a manual restore.
-/// Serializes engram runs by SLOT VALUE, never by a held lock. The mutex is
+/// remote restore surface, so scheduler work never interleaves with a
+/// manual restore. It serializes engram runs by SLOT VALUE, never by a held
+/// lock. The mutex is
 /// locked only for microseconds inside acquire/set_kind/drop — holding the
 /// MutexGuard across a minutes-long run (the original shape) turned every
 /// other `.lock()` caller into a thread parked for the run's duration: the
@@ -1890,6 +1893,12 @@ fn publish_metrics_json(publish: &PublishHealth, now_unix: u64) -> serde_json::V
 /// exists to prevent.
 const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 
+/// Module state served over the wire. The store opens from the
+/// HELLO_ACK's resolved descriptor (managed storage, fleet pattern);
+/// absent managed storage the module serves status without
+/// persistence (still honest — store presence is itself reported).
+/// The keystore holds enrollment (device keys, BMKs) in a 0600 file
+/// outside every catalog root.
 struct EngramState {
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
@@ -5110,6 +5119,9 @@ impl EngramState {
                 "confirm:true is required".into(),
             ));
         }
+        // Revocation rotates the account keyset; a capture or publish running
+        // beside it would keep sealing and uploading under the retiring epoch.
+        let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
         let store = self
             .store
             .as_ref()
@@ -5923,6 +5935,9 @@ impl EngramState {
                 format!("confirmPhrase must exactly equal {REQUIRED:?}"),
             ));
         }
+        // Held for the whole sweep: a publish in flight would keep uploading
+        // objects into the account the sweep is deleting.
+        let _guard = RunGuard::acquire(self, RunKind::Lifecycle)?;
         let store = self
             .store
             .as_ref()
@@ -14772,15 +14787,44 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
 
     let loop_result = module_loop(&mut read_half, tx.clone(), &config).await;
     drop(tx);
-
-    let writer_result = writer
-        .await
-        .map_err(|e| ModuleError::Message(e.to_string()));
+    let writer_result = finish_egress(writer, shutdown_budget_remaining()).await;
     match (loop_result, writer_result) {
         (Err(loop_err), _) => Err(loop_err),
-        (Ok(()), Ok(Ok(()))) => Ok(()),
-        (Ok(()), Ok(Err(writer_err))) => Err(ModuleError::Message(writer_err.to_string())),
-        (Ok(()), Err(join_err)) => Err(join_err),
+        (Ok(()), writer_result) => writer_result,
+    }
+}
+
+/// When the frame loop ended, which starts the shutdown budget that the egress
+/// drain and the runtime's blocking-work grace share.
+static SHUTDOWN_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// What is left of `BLOCKING_WORK_EXIT_GRACE` since the frame loop ended
+/// (the whole grace if it has not ended), so the egress drain and the
+/// blocking-pool shutdown together never wait longer than the one cap.
+fn shutdown_budget_remaining() -> std::time::Duration {
+    let started = SHUTDOWN_STARTED.get_or_init(std::time::Instant::now);
+    BLOCKING_WORK_EXIT_GRACE.saturating_sub(started.elapsed())
+}
+
+/// Let the egress writer flush what the finished loop queued, for at most
+/// `cap`. The writer ends only when every sender is dropped, and each
+/// in-flight management task holds one until its op returns, which for a
+/// publish is hours away; waiting for that kept the process alive past its
+/// EOF until the supervisor killed it. Replies still owed when the cap runs
+/// out have no reader anyway: the connection they would travel on is closed.
+async fn finish_egress(
+    writer: tokio::task::JoinHandle<Result<(), ModuleError>>,
+    cap: std::time::Duration,
+) -> Result<(), ModuleError> {
+    match tokio::time::timeout(cap, writer).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join)) => Err(ModuleError::Message(join.to_string())),
+        Err(_) => {
+            eprintln!(
+                "engram: shutdown stopped waiting after {cap:?} for replies of requests still in flight"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -14799,6 +14843,125 @@ async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, Mo
         .await
         .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
     Ok(stream)
+}
+
+/// Boot recovery: reconcile pending restore journals with the filesystem,
+/// reclaim scratch and unindexed staging, sweep plaintext and stale
+/// generations. It decrypts every staged journal and can roll restores back,
+/// which takes minutes on a large account, so `module_loop` runs it on the
+/// blocking pool under the `BootRecovery` run guard while the frame loop
+/// answers health probes. Any run requested meanwhile is refused as busy, and
+/// the schedulers start only after this returns `Ok`.
+fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
+    // The caller holds the run guard and no scheduler has started, so no
+    // capture, publish or restore can run while pending journal entries are
+    // reconciled with the filesystem.
+    for path in state.reclaim_preinstall_restore_work_dirs() {
+        eprintln!(
+            "engram: boot reclaim removed pre-install restore work {}",
+            path.display()
+        );
+    }
+    // Reclaim on both sides of recovery. The first pass reaches runs recovery
+    // skips, such as Committed plus Prepared with no undo tree. The second pass
+    // re-reads states after rollback transforms Installing into RolledBack and
+    // retries any Prepared temp tree left by a transient filesystem failure.
+    for path in state.reclaim_prepared_restore_entry_temp_dirs() {
+        eprintln!(
+            "engram: boot reclaim removed prepared restore entry temp {}",
+            path.display()
+        );
+    }
+    for recovered in state.recover_pending_restore_runs()? {
+        eprintln!(
+            "engram: recovered restore run {} (rolled back: {})",
+            hex16(&recovered.restore_id),
+            recovered.rolled_back.join(", ")
+        );
+        for retained in recovered.retained_unconsented_data {
+            eprintln!(
+                "engram: retained unconsented restore data for {} at {} (paths: {})",
+                retained.entry_id,
+                retained.path.display(),
+                retained.unconsented_paths.join(", ")
+            );
+        }
+    }
+    for path in state.reclaim_prepared_restore_entry_temp_dirs() {
+        eprintln!(
+            "engram: boot reclaim removed prepared restore entry temp {}",
+            path.display()
+        );
+    }
+    // After the pre-install reclaim above removed their work directories,
+    // Prepared-only runs have nothing on disk and can be resolved; then the
+    // retention pass removes finished work directories, expired pre-restore
+    // copies, and old finished journal runs.
+    for restore_id in state.resolve_abandoned_prepared_restore_runs() {
+        eprintln!(
+            "engram: boot resolved abandoned prepared restore run {} as rolled back",
+            hex16(&restore_id)
+        );
+    }
+    state
+        .sweep_restore_retention(unix_now_secs())
+        .log("boot restore retention");
+
+    // Every capture holds the run guard this recovery holds, so a
+    // generation-shaped directory without a ledger row cannot be an
+    // in-flight capture.
+    for path in state.reclaim_unindexed_staging() {
+        eprintln!(
+            "engram: boot reclaim removed unindexed staging {}",
+            path.display()
+        );
+    }
+
+    // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
+    // snapshots and definite-incomplete staging dirs from a crashed
+    // capture are removed BEFORE any new work — not lazily at the next
+    // capture, which might never run.
+    //
+    // Config-home viability, said once at boot: every cloud read site
+    // treats an unresolvable config home the same as "operator wrote no
+    // config" and runs local-only. Those are different facts. The first
+    // means the supervised environment did not supply HOME (launchd and
+    // systemd user services do; a system service may not), and a daemon
+    // that silently ran local-only for that reason would read as healthy
+    // in every status field while backing up nothing off-machine.
+    if config::default_path().is_none() {
+        eprintln!(
+            "engram: config home unresolvable (no XDG_CONFIG_HOME or HOME in the \
+             supervised environment); cloud config cannot be read, running local-only"
+        );
+    }
+    if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
+        if let Some((key_epoch, bmk0)) = ks.write_key() {
+            let removed = engram_core::staging::Staging::sweep_staging_root(
+                &kf.data_dir().join("staging"),
+                &bmk0,
+                ks.account_id,
+                ks.keyset_id,
+                key_epoch,
+            );
+            for path in &removed {
+                eprintln!("engram: boot sweep removed {}", path.display());
+            }
+        }
+    }
+
+    // Boot-time stale-generation sweep (Bug 1, recovery): a publish that
+    // landed on a binary WITHOUT this fix leaves previously staged
+    // generations stranded — their expected_head no longer matches the new
+    // published head and their pins may reference objects that never reached
+    // the cloud. Boot on the fixed binary reconciles: re-evaluate every
+    // staged-unpublished generation against the current published head and
+    // retire the stale ones (row + dependents + staging dir). On a
+    // never-published account nothing is swept (fail-safe).
+    if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
+        state.sweep_stale_generations(store, kf);
+    }
+    Ok(())
 }
 
 async fn module_loop<R>(
@@ -14877,137 +15040,78 @@ where
     }
     state.refresh_health_cache();
 
-    // Recovery runs before request handling or either scheduler starts, so no
-    // capture or publish can run while pending journal entries are reconciled
-    // with the filesystem.
-    for path in state.reclaim_preinstall_restore_work_dirs() {
-        eprintln!(
-            "engram: boot reclaim removed pre-install restore work {}",
-            path.display()
-        );
-    }
-    // Reclaim on both sides of recovery. The first pass reaches runs recovery
-    // skips, such as Committed plus Prepared with no undo tree. The second pass
-    // re-reads states after rollback transforms Installing into RolledBack and
-    // retries any Prepared temp tree left by a transient filesystem failure.
-    for path in state.reclaim_prepared_restore_entry_temp_dirs() {
-        eprintln!(
-            "engram: boot reclaim removed prepared restore entry temp {}",
-            path.display()
-        );
-    }
-    for recovered in state.recover_pending_restore_runs()? {
-        eprintln!(
-            "engram: recovered restore run {} (rolled back: {})",
-            hex16(&recovered.restore_id),
-            recovered.rolled_back.join(", ")
-        );
-        for retained in recovered.retained_unconsented_data {
-            eprintln!(
-                "engram: retained unconsented restore data for {} at {} (paths: {})",
-                retained.entry_id,
-                retained.path.display(),
-                retained.unconsented_paths.join(", ")
-            );
+    // The guard is claimed before the frame loop reads its first request, so
+    // no run can start ahead of the recovery it would race.
+    let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
+    let recovery_state = Arc::clone(&state);
+    let mut boot_task = tokio::task::spawn_blocking(move || {
+        let guard = RunGuard::acquire(&recovery_state, RunKind::BootRecovery).map_err(
+            |(code, detail)| {
+                ModuleError::Message(format!("boot recovery guard [{code}]: {detail}"))
+            },
+        )?;
+        // The receiver only waits for the claim; if it is gone the loop has
+        // already ended and there is nobody left to tell.
+        let _ = claimed_tx.send(());
+        let result = boot_recovery(&recovery_state);
+        drop(guard);
+        if result.is_ok() {
+            recovery_state.refresh_health_cache();
         }
-    }
-    for path in state.reclaim_prepared_restore_entry_temp_dirs() {
-        eprintln!(
-            "engram: boot reclaim removed prepared restore entry temp {}",
-            path.display()
-        );
-    }
-    // After the pre-install reclaim above removed their work directories,
-    // Prepared-only runs have nothing on disk and can be resolved; then the
-    // retention pass removes finished work directories, expired pre-restore
-    // copies, and old finished journal runs.
-    for restore_id in state.resolve_abandoned_prepared_restore_runs() {
-        eprintln!(
-            "engram: boot resolved abandoned prepared restore run {} as rolled back",
-            hex16(&restore_id)
-        );
-    }
-    state
-        .sweep_restore_retention(unix_now_secs())
-        .log("boot restore retention");
-
-    // No request or scheduler task exists yet, so a generation-shaped
-    // directory without a ledger row cannot be an in-flight capture.
-    for path in state.reclaim_unindexed_staging() {
-        eprintln!(
-            "engram: boot reclaim removed unindexed staging {}",
-            path.display()
-        );
-    }
-
-    // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
-    // snapshots and definite-incomplete staging dirs from a crashed
-    // capture are removed BEFORE any new work — not lazily at the next
-    // capture, which might never run.
-    //
-    // Config-home viability, said once at boot: every cloud read site
-    // treats an unresolvable config home the same as "operator wrote no
-    // config" and runs local-only. Those are different facts. The first
-    // means the supervised environment did not supply HOME (launchd and
-    // systemd user services do; a system service may not), and a daemon
-    // that silently ran local-only for that reason would read as healthy
-    // in every status field while backing up nothing off-machine.
-    if config::default_path().is_none() {
-        eprintln!(
-            "engram: config home unresolvable (no XDG_CONFIG_HOME or HOME in the \
-             supervised environment); cloud config cannot be read, running local-only"
-        );
-    }
-    if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
-        if let Some((key_epoch, bmk0)) = ks.write_key() {
-            let removed = engram_core::staging::Staging::sweep_staging_root(
-                &kf.data_dir().join("staging"),
-                &bmk0,
-                ks.account_id,
-                ks.keyset_id,
-                key_epoch,
-            );
-            for path in &removed {
-                eprintln!("engram: boot sweep removed {}", path.display());
-            }
-        }
-    }
-
-    // Boot-time stale-generation sweep (Bug 1, recovery): a publish that
-    // landed on a binary WITHOUT this fix leaves previously staged
-    // generations stranded — their expected_head no longer matches the new
-    // published head and their pins may reference objects that never reached
-    // the cloud. Boot on the fixed binary reconciles: re-evaluate every
-    // staged-unpublished generation against the current published head and
-    // retire the stale ones (row + dependents + staging dir). On a
-    // never-published account nothing is swept (fail-safe).
-    if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
-        state.sweep_stale_generations(store, kf);
-    }
-
-    // §14 scheduler: a background cadence loop sampling OS signals and
-    // driving fleet captures. It lives exactly as long as the module
-    // loop (its JoinHandle aborts on exit) and shares the state's
-    // capture_busy serialization with manual runs.
-    let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state)));
-    let session_scheduler = tokio::spawn(session_scheduler_loop(Arc::clone(&state)));
+        result
+    });
+    // A closed channel means the task failed before claiming; its error is
+    // returned when the loop below awaits the task.
+    let _ = claimed_rx.await;
+    let mut boot_finished = false;
+    let mut schedulers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
+        joined.map_err(|join| ModuleError::Message(format!("boot recovery panicked: {join}")))?
+    };
 
     let result = async {
         loop {
-            let Some(frame) = read_frame(read_half)
-                .await
-                .map_err(|e| ModuleError::Message(e.to_string()))?
-            else {
-                return Ok(()); // clean EOF: subc closed the connection.
+            // The read is pinned outside the select so a boot completion
+            // mid-read never drops a partly read frame.
+            let read = read_frame(read_half);
+            tokio::pin!(read);
+            let frame = loop {
+                tokio::select! {
+                    biased;
+                    joined = &mut boot_task, if !boot_finished => {
+                        boot_finished = true;
+                        boot_outcome(joined)?;
+                        // §14 scheduler: a background cadence loop sampling OS
+                        // signals and driving fleet captures. It lives exactly
+                        // as long as the module loop (aborted on exit) and
+                        // shares the run guard with manual runs.
+                        schedulers.push(tokio::spawn(scheduler_loop(Arc::clone(&state))));
+                        schedulers.push(tokio::spawn(session_scheduler_loop(Arc::clone(&state))));
+                    }
+                    frame = &mut read => break frame,
+                }
             };
-            if !handle_frame(frame, &writer, &state).await? {
+            let frame = frame.map_err(|e| ModuleError::Message(e.to_string()))?;
+            // Clean EOF (subc closed the connection) or a graceful goodbye.
+            // A recovery still running is finished first: it is rolling back
+            // or reclaiming state, and a failure must still end in an error.
+            let keep_serving = match frame {
+                Some(frame) => handle_frame(frame, &writer, &state).await?,
+                None => false,
+            };
+            if !keep_serving {
+                if !boot_finished {
+                    boot_finished = true;
+                    boot_outcome((&mut boot_task).await)?;
+                }
                 return Ok(());
             }
         }
     }
     .await;
-    scheduler.abort();
-    session_scheduler.abort();
+    for scheduler in schedulers {
+        scheduler.abort();
+    }
     result
 }
 
@@ -17708,8 +17812,9 @@ mod tests {
             RunKind::Publish,
             RunKind::Restore,
             RunKind::GarbageCollection,
-            RunKind::Rescue,
-            RunKind::WalRecovery,
+            RunKind::BootRecovery,
+            RunKind::Verify,
+            RunKind::Lifecycle,
         ] {
             let name = RunKind::name_for_metric_code(kind.metric_code());
             assert_ne!(
@@ -30072,6 +30177,44 @@ mod tests {
             .unwrap(),
             vec![0x5a; 96_000]
         );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_waiting_for_replies_of_requests_still_in_flight() {
+        let (module_side, _subc_side) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
+        let writer = tokio::spawn(drain_writer(module_side, rx));
+        // A management task still running holds its own sender, so the writer
+        // cannot see the end of the channel until that task finishes.
+        let in_flight = tx.clone();
+        drop(tx);
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            finish_egress(writer, std::time::Duration::from_millis(200)),
+        )
+        .await
+        .expect("the egress drain is bounded by its cap, not by in-flight work")
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(in_flight);
+    }
+
+    #[test]
+    fn lifecycle_ops_and_a_manual_verify_refuse_while_another_run_holds_the_guard() {
+        let (path, state, _) = enrolled_local_state();
+        let publish = RunGuard::acquire(&state, RunKind::Publish).unwrap();
+        let purge = state
+            .purge(&json!({ "confirmPhrase": "delete my cloud backups permanently" }))
+            .unwrap_err();
+        assert_eq!(purge.0, "busy", "{purge:?}");
+        assert!(purge.1.contains("publish"), "{purge:?}");
+        let revoke = state.revoke(&json!({ "confirm": true })).unwrap_err();
+        assert_eq!(revoke.0, "busy", "{revoke:?}");
+        let verify = state.backup_verify(&json!({})).unwrap_err();
+        assert_eq!(verify.0, "busy", "{verify:?}");
+        drop(publish);
         let _ = std::fs::remove_dir_all(path);
     }
 
