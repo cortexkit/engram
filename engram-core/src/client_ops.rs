@@ -346,6 +346,10 @@ pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
 pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
 pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
 pub const PUBLICATION_PAGE_CAP: usize = 256;
+/// Longest skip or exclusion reason a declaration entry may carry. A page of
+/// `PUBLICATION_PAGE_CAP` records then stays at a few MiB even when every
+/// record carries a maximal reason, well inside one request body.
+pub const PUBLICATION_REASON_CAP: usize = 32 * 1024;
 
 /// The largest request body the Worker accepts on its signed-operation and
 /// publish routes: 16 MiB plus 64 bytes, the same as the largest object PUT.
@@ -551,7 +555,7 @@ pub fn encode_publication_record(
             };
             out.push(tag);
             if let Some(reason) = reason {
-                if reason.len() > 4096 {
+                if reason.len() > PUBLICATION_REASON_CAP {
                     return Err("publication_reason_too_long");
                 }
                 let len = u32::try_from(reason.len()).map_err(|_| "publication_reason_too_long")?;
@@ -730,7 +734,7 @@ impl PublicationDeclaration {
         self.counts().validate_caps()?;
         let mut entries = BTreeMap::new();
         for entry in &self.entries {
-            if matches!(&entry.disposition, PublicationDisposition::Skipped(reason) | PublicationDisposition::Excluded(reason) if reason.len() > 4096)
+            if matches!(&entry.disposition, PublicationDisposition::Skipped(reason) | PublicationDisposition::Excluded(reason) if reason.len() > PUBLICATION_REASON_CAP)
             {
                 return Err("publication_reason_too_long");
             }
@@ -1040,7 +1044,7 @@ mod tests {
         let record = PublicationRecord::Entry(PublicationEntry {
             entry_pseudonym: [0; 16],
             object_count: 0,
-            disposition: PublicationDisposition::Skipped("x".repeat(4097)),
+            disposition: PublicationDisposition::Skipped("x".repeat(PUBLICATION_REASON_CAP + 1)),
         });
         assert!(encode_publication_record(&record, &mut Vec::new()).is_err());
     }

@@ -13106,12 +13106,13 @@ impl EngramState {
         // Debug builds only: grow the declaration by about this many bytes
         // with skipped entries, so a test can publish a declaration larger
         // than one request body (the Worker's 16 MiB cap) without capturing
-        // ~64k objects. The padding is split into entries of at most 32 KiB,
-        // so any 256 of them still fit one page request. The entries carry no
-        // objects, so claims and uploads are unchanged.
+        // ~64k objects. Each padding entry carries the longest reason a
+        // declaration admits, so the padding fits the entry cap. The entries
+        // carry no objects, so claims and uploads are unchanged.
         let declaration = match params["testInflateDeclarationBytes"].as_u64() {
             Some(padding) if cfg!(debug_assertions) => {
-                const PADDING_ENTRY_BYTES: u64 = 32 * 1024;
+                const PADDING_ENTRY_BYTES: u64 =
+                    engram_core::client_ops::PUBLICATION_REASON_CAP as u64;
                 let mut declaration = declaration;
                 let mut remaining = padding;
                 let mut index = 0u32;

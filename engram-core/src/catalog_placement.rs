@@ -744,7 +744,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn preflight_follows_module_directory_symlinks_and_refuses_dangling_links() {
+    fn preflight_follows_module_directory_symlinks_skips_dangling_and_names_unreadable_links() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempdir();
         let outside = tempdir();
         write_descriptor(&outside, "owner", "owner");
@@ -756,8 +757,30 @@ mod tests {
                 .len(),
             1
         );
+        // A dangling link can hold no module data, so the walk passes over it
+        // exactly as the daemon's fleet discovery does.
         std::os::unix::fs::symlink(outside.join("absent"), root.join("dangling")).unwrap();
-        assert!(preflight(&root, ScanCoverage::WholeFleet).is_err());
+        assert_eq!(
+            preflight(&root, ScanCoverage::WholeFleet)
+                .unwrap()
+                .directories
+                .len(),
+            1
+        );
+        // A target that exists behind an unreadable directory might be a
+        // module, so it is named as its own unreadable finding.
+        let locked = outside.join("locked");
+        std::fs::create_dir_all(locked.join("hidden")).unwrap();
+        std::os::unix::fs::symlink(locked.join("hidden"), root.join("behind_lock")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = preflight(&root, ScanCoverage::WholeFleet);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directories = scan.unwrap().directories;
+        let unreadable = directories
+            .iter()
+            .find(|found| found.directory == "behind_lock")
+            .expect("an uninspectable link target is reported by name");
+        assert!(matches!(unreadable.finding, Finding::Unreadable(_)));
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
     }
