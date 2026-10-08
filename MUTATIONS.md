@@ -131,9 +131,45 @@ additional catalogue proofs. Exact standalone replays of the named equivalence
 test caught each break without any other failure.
 
 The delivery record carries per-test failure identities and restoration evidence.
-`target/mutations/delivery-pinned.json` and `delivery-pinned.log` retain the local
-report and all 37 nonempty planted-source diffs, with empty initial and final
-restored diffs. CI uploads its own reports even on failure. The local full replay
+`target/mutations/merged-delivery.json` and `merged-delivery.log` retain the latest
+merged-tree report and all 37 nonempty planted-source diffs, with empty initial
+and final restored diffs. CI uploads its own reports even on failure. The local full replay
 is not a breadth audit: nightly `--broad` remains a separate check, and selected
 rows explicitly report that breadth was not observed. No budget was inferred from
 the shared Mac.
+
+## Audit integration replay
+
+The catalogue was replayed after merging audit integration
+`cf08c3fafbaa86642f37054324f4b783267c727f`. The merge was automatic; audit
+production logic and the existing outcome/order tests were both retained.
+The restore socket fixture still uses `/private/tmp` on macOS and `/tmp`
+elsewhere.
+
+Two rows needed alignment; no row was dropped:
+
+- `destructive-act-verifies-device-signature`: the verified-fold API now uses
+  `push_new`, so the anchor follows that call. Omitting it still breaks the
+  production signer check and the same real Worker guarding test catches it.
+- `session-claim-batch-cap`: the protocol now derives a 520-claim ceiling from
+  the maximum fold plan and input tails. The row raises that ceiling by one;
+  its fixture explicitly refuses 521 and admits 520, using the audited compact
+  claim wire shape. Keeping the old 513/512 fixture would contradict the audited
+  protocol and would not exercise its boundary.
+
+All **37 rows were CAUGHT** with the worktree-local pinned 0.9.1 runner after
+integration. The new settlement-register test also catches the terminal-refusal
+break in the same unit target; it is shared-property collateral, not a new row
+or a HUB claim. No row survived, and no exemption or deadline increase was used.
+
+The audit added four elapsed-time assertions. Their outcome/order checks remain,
+without duration comparisons: the image-command test requires a typed timeout
+and a reaped child; the hung-probe test requires no answer; the silent-owner test
+requires the typed transport refusal within its existing fixture deadline; and
+egress shutdown must return while the writer still awaits the in-flight sender.
+
+Staging has exactly one mutation mechanism: the catalogue's original seven rows.
+A controlled execution of the actual staging script checked all seven replay
+calls before release compilation, refusal on a failed control, and refusal of an
+unpinned runner. Signing and placement were intentionally not exercised by that
+check; the seven mutation proofs themselves used the real pinned runner.
