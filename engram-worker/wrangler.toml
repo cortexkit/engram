@@ -15,7 +15,7 @@ compatibility_date = "2026-07-01"
 # The real-Worker test harness (engram-worker-harness, `run_worker_build`)
 # runs these same steps once per test process and starts Wrangler from a copy
 # of this file with [build] removed; keep the two in step.
-command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml >/dev/null && cargo install -q worker-build && worker-build --release"
+command = "cargo metadata --locked --format-version 1 --manifest-path ../Cargo.toml && cargo install -q worker-build --version 0.8.7 --locked && worker-build --release"
 
 # Keep Worker and Durable Object logs, exceptions included, for later reading.
 # Without this the only witness to a failed request is a live `wrangler tail`,

@@ -24,6 +24,7 @@
 //! deletes those directories automatically. See `evidence`.
 
 mod evidence;
+mod processes;
 pub mod proxy;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -46,7 +47,7 @@ pub struct ResponseRowCounters {
     pub instance_nonce: String,
 }
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -272,6 +273,7 @@ struct WorkerBuild {
 struct OwnerRecord {
     owner_pid: u32,
     worker_pgid: i32,
+    identity: String,
 }
 
 #[cfg(unix)]
@@ -288,7 +290,13 @@ fn process_alive(pid: u32) -> bool {
 /// name are ever signalled; nothing is matched by name.
 #[cfg(unix)]
 pub fn reap_orphaned_harnesses() -> usize {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+    reap_orphaned_harnesses_in(&std::env::temp_dir())
+}
+
+#[cfg(unix)]
+fn reap_orphaned_harnesses_in(directory: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(directory) else {
         return 0;
     };
     let mut reaped = 0;
@@ -299,6 +307,14 @@ pub fn reap_orphaned_harnesses() -> usize {
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with(HARNESS_DIR_PREFIX));
         if !is_harness_dir {
+            continue;
+        }
+        let private_owned_directory = fs::symlink_metadata(&path).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o700
+        });
+        if !private_owned_directory {
             continue;
         }
         let Ok(bytes) = fs::read(path.join(OWNER_RECORD)) else {
@@ -324,21 +340,27 @@ pub fn reap_orphaned_harnesses() -> usize {
         let record = OwnerRecord {
             owner_pid,
             worker_pgid,
+            identity: value
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
         };
         if process_alive(record.owner_pid) {
             continue;
         }
-        unsafe {
-            libc::kill(-record.worker_pgid, libc::SIGTERM);
+        // Old records and reused PIDs cannot prove that this is our runtime.
+        // Leave them alone rather than signal an unrelated process group.
+        if !processes::owned_group(record.worker_pgid, &record.identity, &path) {
+            continue;
         }
+        processes::signal_group(record.worker_pgid, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && process_alive(record.worker_pgid as u32) {
+        while Instant::now() < deadline && processes::group_alive(record.worker_pgid) {
             thread::sleep(Duration::from_millis(100));
         }
-        if process_alive(record.worker_pgid as u32) {
-            unsafe {
-                libc::kill(-record.worker_pgid, libc::SIGKILL);
-            }
+        if processes::group_alive(record.worker_pgid) {
+            processes::signal_group(record.worker_pgid, libc::SIGKILL);
         }
         eprintln!(
             "real_worker harness: reaped orphaned runtime pgid {} (owner pid {} is dead) at {}",
@@ -684,7 +706,7 @@ fn build_worker_once() -> Result<WorkerBuild, String> {
 }
 
 /// The steps of the `[build]` command in `engram-worker/wrangler.toml`, run
-/// directly. worker-build is installed only when it is not already on PATH.
+/// directly. Refuse a different worker-build version even when it is on PATH.
 fn run_worker_build(manifest_dir: &Path) -> Result<(), String> {
     // Refuse a stale Cargo.lock before building: worker-build's cargo call
     // would otherwise rewrite it silently (see the comment in wrangler.toml).
@@ -702,12 +724,23 @@ fn run_worker_build(manifest_dir: &Path) -> Result<(), String> {
     )?;
     let installed = Command::new("worker-build")
         .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "0.8.7"
+        });
     if !installed {
-        run_build_step(manifest_dir, "cargo", &["install", "-q", "worker-build"])?;
+        run_build_step(
+            manifest_dir,
+            "cargo",
+            &[
+                "install",
+                "-q",
+                "worker-build",
+                "--version",
+                "0.8.7",
+                "--locked",
+            ],
+        )?;
     }
     run_build_step(manifest_dir, "worker-build", &["--release"])
 }
@@ -1030,6 +1063,8 @@ pub struct WorkerHarness {
     /// How many times this harness has started Wrangler; every start after
     /// the first is a restart and is marked as one in the log.
     wrangler_starts: usize,
+    spawn_log_start: u64,
+    spawn_collision: bool,
     test_clock: bool,
     bindings: HarnessBindings,
     session_databases: std::collections::BTreeMap<String, PathBuf>,
@@ -1138,6 +1173,8 @@ impl WorkerHarness {
             jwks: Some(jwks),
             worker: None,
             wrangler_starts: 0,
+            spawn_log_start: 0,
+            spawn_collision: false,
             test_clock,
             bindings,
             session_databases: std::collections::BTreeMap::new(),
@@ -1159,10 +1196,7 @@ impl WorkerHarness {
             }
             match harness.spawn_worker() {
                 Ok(()) => return Ok(harness),
-                Err(error)
-                    if error.contains("Address already in use")
-                        && attempt < PORT_COLLISION_RETRIES =>
-                {
+                Err(_) if harness.spawn_collision && attempt < PORT_COLLISION_RETRIES => {
                     attempt += 1;
                     eprintln!(
                         "real_worker harness: port {} taken between allocation and bind; retry {attempt}/{PORT_COLLISION_RETRIES}",
@@ -1905,6 +1939,8 @@ impl WorkerHarness {
             .append(true)
             .open(&self.log_path)
             .map_err(|error| format!("open Wrangler log: {error}"))?;
+        self.spawn_log_start = log.metadata().map_err(|error| error.to_string())?.len();
+        self.spawn_collision = false;
         self.wrangler_starts += 1;
         // Timestamped, and every start after the first is called a restart,
         // so a failure log shows whether the failure followed one.
@@ -2047,29 +2083,35 @@ impl WorkerHarness {
         let child = command
             .spawn()
             .map_err(|error| format!("start Wrangler: {error}"))?;
+        // Install Drop before recording metadata, so even a filesystem error
+        // after spawn tears down the process group.
+        let pgid = child.id() as i32;
+        self.worker = Some(WorkerProcess {
+            child: Arc::new(Mutex::new(child)),
+        });
         // The record must exist before we wait on readiness: a test process
         // killed during startup is exactly the case the reaper is for.
         let record = OwnerRecord {
             owner_pid: std::process::id(),
-            worker_pgid: child.id() as i32,
+            worker_pgid: pgid,
+            identity: processes::identity(pgid).unwrap_or_default(),
         };
         fs::write(
             self.root.join(OWNER_RECORD),
             serde_json::json!({
                 "owner_pid": record.owner_pid,
                 "worker_pgid": record.worker_pgid,
+                "identity": record.identity,
             })
             .to_string(),
         )
         .map_err(|error| format!("write harness owner record: {error}"))?;
-        self.worker = Some(WorkerProcess {
-            child: Arc::new(Mutex::new(child)),
-        });
         self.wait_until_ready()
     }
 
     fn wait_until_ready(&mut self) -> Result<(), String> {
         let client = local_http_client()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(1))
             .build()
             .map_err(|error| format!("build startup HTTP client: {error}"))?;
@@ -2087,15 +2129,25 @@ impl WorkerHarness {
                 .map_err(|error| format!("poll Wrangler process: {error}"))?;
             if let Some(status) = exited {
                 self.worker.take();
+                self.spawn_collision = spawn_has_collision(&self.log_path, self.spawn_log_start);
                 let reason = format!("Wrangler exited during startup with {status}");
                 return Err(self.failure_report(&reason));
             }
             if let Ok(response) = client.get(format!("{}/health", self.base_url())).send() {
-                if response.status().as_u16() == 200 {
+                let status = response.status().as_u16();
+                let body = response.text().unwrap_or_default();
+                let pgid = self
+                    .worker
+                    .as_ref()
+                    .unwrap()
+                    .child
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .id() as i32;
+                if health_is_ready(status, &body, pgid, self.port) {
                     // The /health body and the time to healthy are printed so a
                     // run shows which Worker build answered and how long each
                     // runtime start took.
-                    let body = response.text().unwrap_or_default();
                     eprintln!(
                         "real_worker harness: worker on port {} healthy after {} ms: {}",
                         self.port,
@@ -2276,8 +2328,8 @@ impl Drop for WorkerProcess {
     fn drop(&mut self) {
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGTERM);
+        {
+            processes::signal_group(child.id() as i32, libc::SIGTERM);
         }
         #[cfg(not(unix))]
         {
@@ -2286,14 +2338,15 @@ impl Drop for WorkerProcess {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             match child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => break,
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
                 Err(_) => break,
             }
         }
         #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        {
+            // A leader's exit says nothing about a descendant that ignored TERM.
+            processes::signal_group(child.id() as i32, libc::SIGKILL);
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -2310,9 +2363,6 @@ impl LocalJwks {
     fn start() -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|error| format!("bind local JWKS server: {error}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("configure local JWKS server: {error}"))?;
         let address = listener
             .local_addr()
             .map_err(|error| format!("read local JWKS address: {error}"))?;
@@ -2324,27 +2374,21 @@ impl LocalJwks {
         let (stop_tx, stop_rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("engram-e2e-jwks".into())
-            .spawn(move || loop {
-                if stop_rx.try_recv().is_ok() {
-                    break;
-                }
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let mut request = [0u8; 2048];
-                        let _ = stream.read(&mut request);
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
+            .spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
                 }
             })
             .map_err(|error| format!("start local JWKS thread: {error}"))?;
@@ -2363,6 +2407,9 @@ impl LocalJwks {
 impl Drop for LocalJwks {
     fn drop(&mut self) {
         let _ = self.stop.send(());
+        // Wake the blocking accept after publishing shutdown. The wakeup is
+        // consumed before request handling, so it creates no synthetic request.
+        let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take() {
             let _ = join_test_thread(thread);
         }
@@ -4133,7 +4180,15 @@ fn unique_temp_dir() -> Result<PathBuf, String> {
             std::process::id()
         ));
         match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                        .map_err(|error| format!("secure harness directory: {error}"))?;
+                }
+                return Ok(path);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(format!(
@@ -4151,6 +4206,25 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn spawn_has_collision(path: &Path, start: u64) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut log) = fs::File::open(path) else {
+        return false;
+    };
+    if log.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut output = String::new();
+    log.read_to_string(&mut output).is_ok() && output.contains("Address already in use")
+}
+
+fn health_is_ready(status: u16, body: &str, pgid: i32, port: u16) -> bool {
+    status == 200
+        && serde_json::from_str::<Value>(body).ok()
+            == Some(serde_json::json!({"status": "ok", "version": 2}))
+        && processes::owns_listener(pgid, port)
 }
 
 #[cfg(test)]
@@ -4571,6 +4645,8 @@ mod runtime_gate_tests {
             jwks: None,
             worker: None,
             wrangler_starts: 0,
+            spawn_log_start: 0,
+            spawn_collision: false,
             test_clock: true,
             bindings: HarnessBindings::default(),
             session_databases: Default::default(),
@@ -4738,3 +4814,6 @@ mod response_diagnostic_tests {
         assert!(diagnostic.ends_with("[truncated]"));
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
