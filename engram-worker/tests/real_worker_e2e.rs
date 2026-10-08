@@ -5008,6 +5008,15 @@ fn stub(
     op: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // The stand-in ledger scopes every rule and record to the account named
+    // here, so a scenario's scripted refusal cannot reach another scenario.
+    let mut body = body;
+    body.as_object_mut()
+        .ok_or("stub control body must be a JSON object")?
+        .insert(
+            "account".into(),
+            engram_core::ulid::encode(account.id).into(),
+        );
     test_usage(
         account,
         serde_json::json!({"op": "stub", "path": format!("/__stub/{op}"), "body": body}),
