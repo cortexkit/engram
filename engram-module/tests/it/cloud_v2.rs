@@ -2909,7 +2909,8 @@ fn assert_refused(response: &engram_worker_harness::HttpResponse, status: u16, c
 }
 
 /// Run the unauthenticated sync challenge and signed sync request for `key`
-/// and return the status of the sync POST.
+/// and return the status of the first refusal, or of the sync POST. A key
+/// the roster no longer binds is refused at the challenge, before any POST.
 fn sync_status(
     client: &engram_worker_harness::WorkerClient,
     account_id: [u8; 16],
@@ -2924,7 +2925,9 @@ fn sync_status(
             &hex(&key.verifying_key().to_bytes()),
         )
         .expect("GET /sync-challenge");
-    assert_eq!(challenge.status, 200, "{}", challenge.text());
+    if challenge.status != 200 {
+        return challenge.status;
+    }
     let challenge: engram_core::cloud::sync::SyncChallenge =
         serde_json::from_slice(&challenge.body).unwrap();
     let secret = x25519_dalek::StaticSecret::from([0xA7; 32]);
