@@ -3486,6 +3486,48 @@ impl EngramStore {
         Ok(())
     }
 
+    /// Replace only the lease snapshot the driver loaded. Renewal does not hold
+    /// the upload lane, so a concurrent release or publication must win over a
+    /// stale network reply. The acknowledgement cursor is owned separately.
+    pub fn compare_lease_state(
+        &self,
+        expected: &LeaseRow,
+        row: &LeaseRow,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE lease_state SET state=?2, classification_term=?3,
+                 classification_token_hash=?4, classification_cloud_durable=?5,
+                 last_token_hash=?6, acquire_id=?7, pub_ok=?8,
+                 renewal_deadline_unix_ms=?9, updated_at=unixepoch()
+                 WHERE session_ref=?1 AND state=?10 AND classification_term IS ?11
+                 AND classification_token_hash IS ?12 AND pub_ok=?13
+                 AND acquire_id IS ?14 AND renewal_deadline_unix_ms IS ?15
+                 AND last_token_hash IS ?16",
+                params![
+                    row.session_ref,
+                    row.state.as_str(),
+                    row.classification_term.map(sql_u64).transpose()?,
+                    row.classification_token_hash,
+                    row.classification_cloud_durable.map(i64::from),
+                    row.last_token_hash,
+                    row.acquire_id,
+                    row.pub_ok.as_str(),
+                    row.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
+                    expected.state.as_str(),
+                    expected.classification_term.map(sql_u64).transpose()?,
+                    expected.classification_token_hash,
+                    expected.pub_ok.as_str(),
+                    expected.acquire_id,
+                    expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,
+                    expected.last_token_hash
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .map_err(Into::into)
+    }
+
     pub fn lease_loss_cause(
         &self,
         session_ref: [u8; 16],

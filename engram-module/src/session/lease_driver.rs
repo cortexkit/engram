@@ -100,6 +100,7 @@ pub struct LeaseDriver<'a, T> {
     state: ClientState,
     acquire_id: Option<[u8; 16]>,
     renewal_deadline_unix_ms: Option<u64>,
+    persisted: LeaseRow,
 }
 
 impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
@@ -109,7 +110,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         transport: T,
     ) -> Result<Self, DriverError> {
         let row = store.get_lease_state(session_ref)?;
-        let (state, acquire_id, renewal_deadline_unix_ms) = match row {
+        let (state, acquire_id, renewal_deadline_unix_ms, persisted) = match row {
             Some(row) => (
                 ClientState {
                     lease: from_store_state(row.state),
@@ -123,12 +124,13 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 },
                 row.acquire_id,
                 row.renewal_deadline_unix_ms,
+                row,
             ),
             None => {
                 let state = ClientState::default();
                 let row = to_row(session_ref, state, None, 0, None);
                 store.put_lease_state(&row)?;
-                (state, None, None)
+                (state, None, None, row)
             }
         };
         Ok(Self {
@@ -138,6 +140,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             state,
             acquire_id,
             renewal_deadline_unix_ms,
+            persisted,
         })
     }
 
@@ -154,17 +157,18 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         self.renewal_deadline_unix_ms
     }
 
-    fn persist(&self) -> Result<(), DriverError> {
-        self.store.put_lease_state(&to_row(
+    fn persist(&mut self) -> Result<(), DriverError> {
+        let row = to_row(
             self.session_ref,
             self.state,
             self.acquire_id,
-            self.store
-                .get_lease_state(self.session_ref)?
-                .map(|row| row.ack_through_seq)
-                .unwrap_or(0),
+            self.persisted.ack_through_seq,
             self.renewal_deadline_unix_ms,
-        ))?;
+        );
+        if !self.store.compare_lease_state(&self.persisted, &row)? {
+            return Err(DriverError::AdmissionRefused);
+        }
+        self.persisted = row;
         Ok(())
     }
 
@@ -584,7 +588,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     }
 
     /// Persist the pre-CAS state before sending an authorized operation.
-    pub fn before_token_cas(&self) -> Result<(), DriverError> {
+    pub fn before_token_cas(&mut self) -> Result<(), DriverError> {
         self.persist()
     }
 
@@ -748,7 +752,9 @@ fn to_row(
         state: to_store_state(state.lease),
         classification_term: Some(state.term),
         classification_token_hash: Some(state.base_token_hash),
-        classification_cloud_durable: Some(matches!(state.pub_ok, PubOk::Ok)),
+        classification_cloud_durable: Some(
+            state.lease == LeaseState::Active && state.pub_ok == PubOk::Ok,
+        ),
         pub_ok: to_store_pub_ok(state.pub_ok),
         last_token_hash: Some(state.base_token_hash),
         acquire_id,
@@ -1457,6 +1463,64 @@ mod tests {
         driver.state.lease = LeaseState::Active;
         driver.state.term = term;
         driver.persist().unwrap();
+    }
+
+    #[test]
+    fn stale_renewal_cannot_resurrect_released_lease_or_rewind_ack() {
+        let (dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut current = LeaseDriver::load(
+            &store,
+            [1; 16],
+            release_transport(calls.clone(), [2; 16], [Ok(read_at(1, [0; 16]))]),
+        )
+        .unwrap();
+        make_active(&mut current, 1);
+        let mut stale =
+            LeaseDriver::load(&store, [1; 16], release_transport(calls, [2; 16], [])).unwrap();
+        current.release().unwrap();
+        store.ack_through_seq([1; 16], 9).unwrap();
+        stale.state.lease = LeaseState::Uncertain;
+        assert!(stale
+            .complete_renewal(RenewReply {
+                term: 1,
+                same_holder: true,
+                unexpired: true,
+                expiry_do_ms: 60_000,
+            })
+            .is_err());
+        let row = store.get_lease_state([1; 16]).unwrap().unwrap();
+        assert_eq!(row.state, engram_store::LeaseState::Inactive);
+        assert_eq!(row.ack_through_seq, 9);
+        drop(stale);
+        drop(current);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persisted_classification_requires_an_active_lease() {
+        for lease in [
+            LeaseState::Inactive,
+            LeaseState::Uncertain,
+            LeaseState::LocalOnly,
+            LeaseState::Handoff,
+            LeaseState::Parked,
+            LeaseState::TakeoverVerify,
+        ] {
+            let row = to_row(
+                [1; 16],
+                ClientState {
+                    lease,
+                    pub_ok: PubOk::Ok,
+                    ..ClientState::default()
+                },
+                None,
+                0,
+                None,
+            );
+            assert_eq!(row.classification_cloud_durable, Some(false), "{lease:?}");
+        }
     }
 
     #[test]
