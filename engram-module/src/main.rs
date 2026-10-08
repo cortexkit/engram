@@ -1360,6 +1360,30 @@ fn decode_generation_manifest_at(
     wire: &[u8],
     target: Option<&cloud::CloudTarget>,
 ) -> Result<Vec<engram_core::commit::Entry>, String> {
+    decode_generation_manifest_with_chain(row, ks, wire, &|| {
+        target
+            .map(|target| {
+                target
+                    .get_chain(&ks.account_id, 0)
+                    .map_err(|error| format!("reading the control chain: {error:?}"))
+            })
+            .transpose()
+    })
+}
+
+/// Open and authenticate a generation's manifest the way restore does: the
+/// current roster (and this device's own key) first, then, only for a signer
+/// outside it, the historical roster at the manifest's control head from the
+/// verified chain `chain_wires` returns. A manifest signed by a device since
+/// revoked or rotated away therefore still opens, while a signer no roster
+/// ever authorized is refused. `chain_wires` is called at most once and
+/// returns `Ok(None)` when no chain is available, which refuses that case.
+fn decode_generation_manifest_with_chain(
+    row: &engram_store::GenerationRow,
+    ks: &keystore::Keystore,
+    wire: &[u8],
+    chain_wires: &dyn Fn() -> Result<Option<Vec<Vec<u8>>>, String>,
+) -> Result<Vec<engram_core::commit::Entry>, String> {
     let bmk = ks
         .bmk_for_epoch(row.key_epoch)
         .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
@@ -1376,7 +1400,10 @@ fn decode_generation_manifest_at(
     let verifier = VerifierCell::new();
     verify_ledger_manifest(&plaintext, &generation_commit_ref(row), ks, &|| {
         cached_verifier(&verifier, || {
-            fetch_manifest_verifier(target, &ks.account_id)
+            chain_wires()
+                .map_err(|detail| ("cloud_unreachable".to_string(), detail))?
+                .map(|wires| manifest_verifier(&decode_verified_chain(&wires)?))
+                .transpose()
         })
     })
     .map(|verified| verified.entries)
@@ -30024,6 +30051,148 @@ mod tests {
         fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
             Ok(self.objects.get(object_id).cloned())
         }
+    }
+
+    /// An export reader that serves no objects (staging holds the closure)
+    /// and the given control chain.
+    struct ChainExportReader {
+        chain: Vec<Vec<u8>>,
+    }
+
+    impl export::CloudObjectReader for ChainExportReader {
+        fn get_object(&self, _object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
+            Ok(None)
+        }
+
+        fn control_chain(
+            &self,
+            _account_id: &[u8; 16],
+        ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
+            Ok(Some(self.chain.clone()))
+        }
+    }
+
+    /// The fixture's chain extended so its original device (which signed the
+    /// staged generation) is revoked by a second device, and the keystore that
+    /// second device would hold: its own key, a roster without the signer.
+    fn chain_with_signer_revoked(state: &EngramState) -> (Vec<Vec<u8>>, keystore::Keystore) {
+        let original = state.enrollment().unwrap();
+        let genesis = engram_core::control::record_from_bytes(&original.genesis_wire).unwrap();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&original.device_seed);
+        let successor = ed25519_dalek::SigningKey::from_bytes(&[0x5c; 32]);
+        let successor_pseudonym = [0x5d; 16];
+        let add = engram_core::control::sign_record(
+            engram_core::control::record_hash(&genesis),
+            genesis.seq + 1,
+            &signer,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: successor.verifying_key().to_bytes(),
+                device_pseudonym: successor_pseudonym,
+                ts: 1,
+            },
+        );
+        let revoke = engram_core::control::sign_record(
+            engram_core::control::record_hash(&add),
+            add.seq + 1,
+            &successor,
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey: signer.verifying_key().to_bytes(),
+                reason_class: 1,
+                ts: 2,
+            },
+        );
+        let chain = vec![genesis, add, revoke];
+        let roster = engram_core::control::verify_chain(&chain).expect("fixture chain verifies");
+        assert!(!roster
+            .devices
+            .contains_key(&signer.verifying_key().to_bytes()));
+        let mut successor_keystore = state.enrollment().unwrap();
+        successor_keystore.device_seed = successor.to_bytes();
+        successor_keystore.device_pseudonym = successor_pseudonym;
+        successor_keystore.roster_devices = roster
+            .devices
+            .iter()
+            .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
+            .collect();
+        (
+            chain
+                .iter()
+                .map(engram_core::control::record_to_bytes)
+                .collect(),
+            successor_keystore,
+        )
+    }
+
+    #[test]
+    fn export_reaches_a_generation_signed_by_a_since_revoked_device() {
+        let (path, state, generation) = staged_local_publication();
+        let (chain, successor_keystore) = chain_with_signer_revoked(&state);
+        let result = export::export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &successor_keystore,
+            &ChainExportReader { chain },
+            generation.device_seq,
+            &path.join("revoked-signer-export"),
+        )
+        .expect("the historical roster authorizes the revoked device's generation");
+        assert!(result.missing.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_refuses_a_manifest_with_a_forged_signer() {
+        let (path, state, generation) = staged_local_publication();
+        let ks = state.enrollment().unwrap();
+        let manifest_path = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let plaintext =
+            engram_core::envelope::open(&bmk, &context, &std::fs::read(&manifest_path).unwrap())
+                .unwrap();
+        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext).unwrap();
+        // Same header, same entries, so the same commit hash the ledger holds;
+        // only the signer is a key no roster ever authorized.
+        let forger = ed25519_dalek::SigningKey::from_bytes(&[0x6f; 32]);
+        let forged =
+            engram_core::commit::SignedCommit::build(commit.header.clone(), &entries, &forger);
+        assert_eq!(forged.commit_hash(), generation.commit_hash);
+        let forged_wire = engram_core::envelope::seal(
+            &bmk,
+            &context,
+            &[0x6e; 24],
+            &forged.to_manifest_plaintext(&entries),
+        )
+        .unwrap();
+        std::fs::write(&manifest_path, forged_wire).unwrap();
+        let (chain, _) = chain_with_signer_revoked(&state);
+
+        let error = export::export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &ChainExportReader { chain },
+            generation.device_seq,
+            &path.join("forged-signer-export"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, export::ExportError::ManifestInvalid { .. }),
+            "{error}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     fn staged_payload_id(
