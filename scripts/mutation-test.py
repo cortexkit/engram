@@ -26,16 +26,20 @@ def executed_count(output, test):
 
 
 def main():
-    package, target, test = sys.argv[1:]
+    package, selector, target, test = sys.argv[1:]
+    if selector not in ("--test", "--bin"):
+        raise ValueError("mutation tests select an explicit Cargo test or bin target")
     env = dict(os.environ, ENGRAM_REQUIRE_WORKER_RUNTIME="1", CARGO_TERM_COLOR="never")
     command = [
-        "cargo", "test", "--locked", "-p", package, "--test", target,
+        "cargo", "test", "--locked", "-p", package, selector, target,
         "--", "--exact", test, "--test-threads=1",
     ]
     print("$ " + " ".join(command), flush=True)
-    run = subprocess.run(command, env=env, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True)
+    # libtest-mimic prints a test name before running it, then its verdict.
+    # Runtime diagnostics on stderr must not split that stdout verdict line.
+    run = subprocess.run(command, env=env, capture_output=True, text=True)
     print(run.stdout, end="", flush=True)
+    print(run.stderr, end="", file=sys.stderr, flush=True)
     executed = executed_count(run.stdout, test)
     print(f"mutation-test: executed {executed} test(s)", flush=True)
     if executed != 1:

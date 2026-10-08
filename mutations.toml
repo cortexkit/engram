@@ -3,6 +3,11 @@
 # Each replacement is an independent NON-VACUITY BREAK, not a production edit.
 # Keep runner defaults: budgets are set only from clean CI runners, never a desk Mac.
 # Real-Worker tests fail closed if their runtime is absent.
+# A whole-target serial baseline of the module bin (--test-threads=1, about 437
+# tests) exceeded the 600 s default on this Mac. Module rows run exact guards
+# without changing budgets or splitting the intentionally consolidated binaries.
+# A clean-runner measurement may let inline guards return to Cargo rows later.
+# Core/store/worker unit Cargo rows retain nightly package breadth observation.
 prebuild = [
   { name = "module-fixture", command = ["bash", "scripts/mutation-fixtures.sh"] },
 ]
@@ -15,9 +20,9 @@ file = "engram-module/src/cloud.rs"
 old = "HeadReadbackClassification::Landed => Ok(Landing::Landed),"
 new = "HeadReadbackClassification::Landed => Ok(Landing::NotLanded), // NON-VACUITY BREAK"
 test_file = "engram-module/src/cloud.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud::tests::publish_commit_lost_after_landing_is_read_back_not_resent"]
 expect_message = "the lost commit is read back, never sent a second time"
 
@@ -31,7 +36,7 @@ new = '''    io.put(&intent_key(account, &token), body).await?;
     if let Some(outcome) = None::<TokenOutcome> { // NON-VACUITY BREAK'''
 test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::a_protection_written_during_the_intent_put_stops_the_delete"]
 expect_message = "the token must be voided before the delete"
@@ -44,7 +49,7 @@ old = "let refusal = if staged.running_hash != staged.commitment {"
 new = "let refusal = if false && staged.running_hash != staged.commitment { // NON-VACUITY BREAK"
 test_file = "engram-worker/tests/it/publish_v2.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["publish_v2::one_altered_record_fails_the_commitment_and_aborts"]
 expect_message = "left: Ok(HeadCasCommitted)"
@@ -59,7 +64,7 @@ new = '''    let Some(object) = bucket(env)?.head(key).await? else {
         return Ok(true); // NON-VACUITY BREAK'''
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "real_worker_e2e", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["publish_page_missing_upload_is_refused_and_all_heads_counted"]
 expect_message = "/publish: expected HTTP 409, got 200"
@@ -88,7 +93,7 @@ old = "AND rank>=? AND rank<? AND published_at<=?"
 new = "AND rank>=? AND rank<=? AND published_at<=?"
 test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::the_newest_generation_is_never_demoted_even_where_no_entry_floor_holds"]
 expect_message = "the newest generation stays whole under keep_generations = 1"
@@ -103,7 +108,7 @@ new = '''                return match Ok::<(), (String, String)>(()) { // NON-VA
                     Ok(_) => Ok(value),'''
 test_file = "engram-module/tests/it/cloud_v2.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-module", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::a_retention_change_leaves_the_device_at_the_workers_new_control_head"]
 expect_message = "a worker token must mint at the head the device persisted"
@@ -116,7 +121,7 @@ old = "if hit && !inside_helper {"
 new = "if false && hit && !inside_helper { // NON-VACUITY BREAK"
 test_file = "engram-module/tests/it/ckdev_names.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-module", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["ckdev_names::the_scan_catches_planted_violations"]
 expect_message = "right: [1]"
@@ -129,7 +134,7 @@ old = "if names_variable || stray_accessor {"
 new = "if false && (names_variable || stray_accessor) { // NON-VACUITY BREAK"
 test_file = "engram-module/tests/it/launch_nonce_source_scan.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-module", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["launch_nonce_source_scan::the_scan_finds_planted_direct_reads"]
 expect_message = "crate/src/nested/planted.rs:1"
@@ -142,7 +147,7 @@ old = 'if !statement.contains(".env_clear()") {'
 new = 'if false && !statement.contains(".env_clear()") { // NON-VACUITY BREAK'
 test_file = "engram-module/tests/it/launch_nonce_source_scan.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-module", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["launch_nonce_source_scan::the_scan_finds_a_planted_child_that_inherits_the_environment"]
 expect_message = "crate/src/children.rs:8"
@@ -155,7 +160,7 @@ old = "starts_at_boundary && ends_at_boundary"
 new = "false && starts_at_boundary && ends_at_boundary // NON-VACUITY BREAK"
 test_file = "engram-core/tests/it/v2_symbol_absence.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-core", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-core", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["v2_symbol_absence::the_matcher_finds_every_planted_deleted_symbol", "v2_symbol_absence::ordinary_heading_does_not_exempt_a_deleted_symbol"]
 expect_message = "/planted use|markdown_contains_unexempted_symbol/"
@@ -175,7 +180,7 @@ old = '''    fold.push(&record).map_err(|error| match error {
 new = '''    let _ = std::mem::size_of::<ChainError>(); // NON-VACUITY BREAK: omit signature fold'''
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "real_worker_e2e", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["destructive_lifecycle_acts_need_a_device_signature"]
 expect_message = "expected HTTP 403, got 200"
@@ -201,7 +206,7 @@ old = '(auth::CredentialProfile::WorkerToken, "lifecycle" | "recovery") => {'
 new = '(auth::CredentialProfile::WorkerToken, "recovery") => { // NON-VACUITY BREAK'
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "real_worker_e2e", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["lifecycle_write_is_observed_by_state_and_has_bidirectional_fences"]
 expect_message = "worker_token_forbidden"
@@ -232,7 +237,7 @@ runner = "cargo"
 package = "engram-worker"
 target = "--lib"
 expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_stale_control_head_and_lost_reply_replay"]
-expect_message = 'right: String("not_member")'
+expect_message = 'right: "not_member"'
 
 [[control]]
 id = "nonexistent-account-no-rows-or-alarm"
@@ -244,7 +249,7 @@ old = '''        let enrolled = rows
 new = '''        let enrolled = true; // NON-VACUITY BREAK'''
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "real_worker_e2e", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["nonexistent_accounts_leave_no_rows_or_alarm"]
 expect_message = "/nonexistent.*(rows|alarm|HTTP)/"
@@ -256,9 +261,9 @@ file = "engram-module/src/main.rs"
 old = "} else if let Some(subc_protocol::Principal::Reserved { module_id }) = principal {"
 new = "} else if let Some(subc_protocol::Principal::Reserved { module_id }) = principal.filter(|_| false) { // NON-VACUITY BREAK"
 test_file = "engram-module/src/main.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["tests::management_reserved_bind_is_refused"]
 expect_message = "Error"
 
@@ -269,9 +274,9 @@ file = "engram-module/src/main.rs"
 old = "let reason = if scope.is_some() {"
 new = "let reason = if false && scope.is_some() { // NON-VACUITY BREAK"
 test_file = "engram-module/src/main.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["tests::management_scoped_bind_is_refused"]
 expect_message = "Error"
 
@@ -292,9 +297,9 @@ new = '''                && (true || admit( // NON-VACUITY BREAK
                     request.params["subject"].as_str(),
                 )) =>'''
 test_file = "engram-module/src/agent_sync.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["agent_sync::tests::direct_caller_cannot_append_or_move"]
 expect_message = "caller_forbidden"
 
@@ -331,9 +336,9 @@ file = "engram-module/src/agent_sync.rs"
 old = 'view["held_elsewhere"] = json!(claimed && !here);'
 new = 'view["held_elsewhere"] = json!(!here); let _ = claimed; // NON-VACUITY BREAK'
 test_file = "engram-module/src/agent_sync.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["agent_sync::tests::held_elsewhere_is_false_for_absent_and_here_true_only_when_another_holds"]
 expect_message = "false"
 
@@ -344,9 +349,9 @@ file = "engram-module/src/agent_sync.rs"
 old = '"signed_by_self":signer_pseudonym == self.ks.device_pseudonym'
 new = '"signed_by_self":common.signer == ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed).verifying_key().to_bytes()'
 test_file = "engram-module/src/agent_sync.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["agent_sync::tests::signed_by_self_follows_the_roster_pseudonym"]
 expect_message = "false"
 
@@ -357,9 +362,9 @@ file = "engram-module/src/agent_sync.rs"
 old = '"author":hex(&signer_pseudonym)'
 new = '"author":hex(&self.ks.device_pseudonym)'
 test_file = "engram-module/src/agent_sync.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["agent_sync::tests::signed_by_self_follows_the_roster_pseudonym"]
 expect_message = "03030303030303030303030303030303"
 
@@ -370,9 +375,9 @@ file = "engram-module/src/session/mod.rs"
 old = "hash.update(blake3::hash(plaintext).as_bytes());"
 new = "let _ = plaintext; // NON-VACUITY BREAK: omit the content hash"
 test_file = "engram-module/src/session/mod.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["session::nonce_tests::session_nonce_binds_exact_sealed_bytes_and_retries", "session::nonce_tests::session_tail_seal_binds_bytes_at_identical_positions"]
 expect_message = "/different plaintext|assertion `left != right` failed/"
 
@@ -384,7 +389,7 @@ old = "if claims.is_empty() || claims.len() > 512 {"
 new = "if claims.is_empty() || claims.len() > 513 { // NON-VACUITY BREAK"
 test_file = "engram-worker/tests/it/session_v2.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-worker", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["session_v2::session_claim_batch_cap_refuses_before_writing_any_claim"]
 expect_message = "over-cap session claims must be refused before any writes"
@@ -396,9 +401,9 @@ file = "engram-module/src/main.rs"
 old = "if reservation_predates_attempt {"
 new = "if false && reservation_predates_attempt { // NON-VACUITY BREAK"
 test_file = "engram-module/src/main.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["tests::a_publication_id_already_announced_to_the_worker_never_rotates"]
 expect_message = "RecaptureGeneration"
 
@@ -409,9 +414,9 @@ file = "engram-module/src/main.rs"
 old = "if !upload_ids.is_empty() {"
 new = "if false && !upload_ids.is_empty() { // NON-VACUITY BREAK"
 test_file = "engram-module/src/main.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["tests::a_publication_with_no_cloud_trace_still_rotates"]
 expect_message = "reservation_expired_after_upload"
 
@@ -423,7 +428,7 @@ old = ".filter(|obj| obj.object_id != map_tip.object_id)"
 new = ".filter(|obj| !map_reused && obj.object_id != map_tip.object_id) // NON-VACUITY BREAK"
 test_file = "engram-module/tests/it/cloud_v2.rs"
 runner = "command"
-command = ["python3", "scripts/mutation-test.py", "engram-module", "it", "{test}"]
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::pagedb_unchanged_second_capture_publishes_reused_map_and_restores_from_cloud"]
 expect_message = "gen 3 declaration must contain gen 2 chain map object"
@@ -495,9 +500,9 @@ new = '''        ks.control_head = head;
         // NON-VACUITY BREAK: leave sequence at the old head
         ks.account_generation = generation;'''
 test_file = "engram-module/src/keystore.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--bin", "ck-engram", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["keystore::tests::a_synced_root_writes_head_sequence_generation_and_roster_together"]
 expect_message = "right: 5"
 

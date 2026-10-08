@@ -44,6 +44,7 @@ jobs:
           cargo install --locked --git https://github.com/cortexkit/commons --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
       - name: Full replay (broad on the nightly audit)
         run: |
+          mkdir -p target/mutations
           case "${{ github.event_name }}" in
             schedule) ckdev-mutate run --all --broad --report target/mutations/full.json ;;
             *) ckdev-mutate run --all --report target/mutations/full.json ;;

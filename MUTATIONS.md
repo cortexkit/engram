@@ -5,6 +5,7 @@ Install the reviewed fleet runner, not a floating branch:
 ```sh
 cargo install --locked --git https://github.com/cortexkit/commons --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
 npm ci --prefix engram-worker --ignore-scripts
+mkdir -p target/mutations
 ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate check
 ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate run --all --report target/mutations/full.json
 ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate run --all --broad --report target/mutations/broad.json
@@ -24,10 +25,13 @@ nonzero Cargo exit. The original seven IDs and their original expected tests and
 messages are retained. `scripts/stage-binary.sh` explicitly replays only those
 seven before building and signing a release, in a separate target directory.
 
-Unit targets use Cargo rows and retain the runner's baseline, name resolution,
-and package-wide nightly breadth observation. The consolidated integration
-targets intentionally stay consolidated to avoid extra test binaries and build
-load. Their command rows run exactly the named guard through
+Core, store and Worker unit targets use Cargo rows and retain the runner's baseline,
+name resolution, and package-wide nightly breadth observation. The consolidated
+module bin's serial whole-target baseline exceeded the 600-second default on this
+Mac; its inline guards therefore use command rows too, rather than inventing a
+budget. A clean-runner measurement may allow returning them to Cargo rows later.
+The consolidated integration targets intentionally stay consolidated to avoid
+extra test binaries and build load. Command rows run exactly the named guard through
 `scripts/mutation-test.py`. The bridge checks the exact test's own libtest
 verdict against the final summary's passed/failed/ignored counts, then prints
 `mutation-test: executed 1 test(s)`. A renamed, ignored, unexecuted, crashed or
@@ -99,7 +103,9 @@ type or production authorization policy was invented.
 
 The wait audit also bounds aggregate correlated RPC loops (unrelated frames
 cannot restart a deadline), consumer connects, HTTP fixture accepts/read/write,
-the JWKS server's I/O, proxy forwarding, and unscoped fixture-thread joins.
+the JWKS server's I/O, proxy forwarding, unscoped fixture-thread joins, and the
+store's crash-test child. Its stdout is isolated so the nested libtest banner
+cannot split the parent test's verdict line; stderr is retained for diagnostics.
 Scoped joins cover already bounded operations; finite page walks and polling
 loops retain their existing outcome checks and hang deadlines. Diagnostic timing
 output and signed/server deadline arithmetic are not elapsed-time assertions.

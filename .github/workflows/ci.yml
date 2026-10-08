@@ -102,7 +102,9 @@ jobs:
       - name: Replay touched mutation controls
         env:
           ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
-        run: ckdev-mutate run --diff origin/master --report target/mutations/touched.json
+        run: |
+          mkdir -p target/mutations
+          ckdev-mutate run --diff origin/master --report target/mutations/touched.json
 
       - name: Mutation evidence
         if: always()

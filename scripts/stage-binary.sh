@@ -35,6 +35,7 @@ if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.8.0" ]; then
   echo "stage-binary: refusing: install the pinned ckdev-mutate from MUTATIONS.md" >&2
   exit 1
 fi
+mkdir -p target/mutations
 for control in publish-readback reclaim-recheck-before-delete declaration-commitment \
   r2-head-before-admit restore-symlink-refusal retention-keeps-newest control-head-sync; do
   if ! ENGRAM_REQUIRE_WORKER_RUNTIME=1 CARGO_TARGET_DIR="$PWD/target/mutations" \

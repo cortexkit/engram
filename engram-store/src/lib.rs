@@ -8646,12 +8646,29 @@ mod tests {
     #[test]
     fn retirement_crash_after_reservation_delete_preserves_retry_identity() {
         let dir = store_dir();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::retirement_crash_child"])
             .env("ENGRAM_RETIREMENT_CRASH_DIR", &dir)
-            .status()
+            // A nested libtest banner must not split the parent's verdict line.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        assert_eq!(status.code(), Some(73));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("retirement crash child never reached its crash hook");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert_eq!(status.code(), Some(73), "crash child: {stderr}");
         let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
         assert!(s.generation(Some(1)).unwrap().is_some());
         assert_eq!(s.publication_attempt(1).unwrap().unwrap().pub_id, [2; 16]);
