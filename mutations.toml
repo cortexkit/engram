@@ -188,7 +188,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["destructive_lifecycle_acts_need_a_device_signature"]
-expect_message = "expected HTTP 403, got 200"
+expect_message = "expected HTTP 403 lifecycle_signer_unauthorized, got 200"
 
 [[control]]
 id = "quota-lower-needs-device-record"

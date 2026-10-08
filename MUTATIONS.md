@@ -76,6 +76,11 @@ the train-precondition self-test still checks the identical train/master gates.
 - **Agent-sync dispatch authorization:** a direct caller's append and move are
   exercised through `serve`, not just the `admit` helper, and must return
   `caller_forbidden` before enrollment or network work.
+- **Unenroll store ledger:** the existing test checked that *some* store-owned
+  table remained populated, so an erased migration ledger could hide behind the
+  surviving fence row. It now compares every store-owned table's row count before
+  and after the real `clear_for_unenroll` transaction. The independent erase-ledger
+  break first survived, then failed on the strengthened assertion.
 - **Command execution protocol:** missing, renamed, ignored and crashed tests cannot
   count as execution of a guard merely because another test printed a summary.
 
@@ -106,7 +111,7 @@ type or production authorization policy was invented.
 The wait audit also bounds aggregate correlated RPC loops (unrelated frames
 cannot restart a deadline), consumer connects, HTTP fixture accepts/read/write,
 the JWKS server's I/O, proxy forwarding, unscoped fixture-thread joins, and the
-the store's crash-test child. Accepted mock sockets explicitly clear inherited
+store's crash-test child. Accepted mock sockets explicitly clear inherited
 nonblocking mode on macOS before applying I/O deadlines. The crash child's stdout
 is isolated so the nested libtest banner
 cannot split the parent test's verdict line; stderr is retained for diagnostics.

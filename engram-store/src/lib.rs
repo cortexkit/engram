@@ -8998,11 +8998,18 @@ mod tests {
             !name.starts_with(STORE_OWNED_TABLE_PREFIX) && name != UNENROLL_FLOORED_TABLE
         };
 
+        let before = counts(&s);
         assert!(
-            counts(&s)
-                .iter()
-                .any(|(name, n)| *n > 0 && account_owned(name)),
+            before.iter().any(|(name, n)| *n > 0 && account_owned(name)),
             "fixture populated no account-owned table, so the check below proves nothing"
+        );
+        let store_owned_before: Vec<_> = before
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(STORE_OWNED_TABLE_PREFIX))
+            .collect();
+        assert!(
+            store_owned_before.iter().any(|(_, n)| *n > 0),
+            "fixture populated no store-owned table"
         );
 
         s.clear_for_unenroll().unwrap();
@@ -9016,10 +9023,15 @@ mod tests {
             survivors.is_empty(),
             "account state survived an unenrolment: {survivors:?}"
         );
-        assert!(
-            after
-                .iter()
-                .any(|(name, n)| name.starts_with(STORE_OWNED_TABLE_PREFIX) && *n > 0),
+        let store_owned_after: Vec<_> = after
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(STORE_OWNED_TABLE_PREFIX))
+            .collect();
+        // Keeping just the lease row can hide an erased migration ledger.
+        // Each store-owned table must retain its own rows, not merely leave
+        // some other store-owned table populated.
+        assert_eq!(
+            store_owned_after, store_owned_before,
             "the store's own ledger must survive, or every migration re-runs"
         );
         // The floored table survives with its VALUE reset, which is a different
