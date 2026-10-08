@@ -121,6 +121,17 @@ output and signed/server deadline arithmetic are not elapsed-time assertions.
 
 ## Replay results
 
-The delivery record carries the replay verdicts, per-test failure identities and
-restoration evidence. `target/mutations/*.json` is the machine-readable local/CI
-evidence, and CI uploads it even on failure.
+The pinned 0.9.1 full replay completed with **37/37 CAUGHT** after the legacy
+seven had independently passed. No HUB, EQUIVALENT, platform skip or unreachable
+claim was needed. Identity-log CAS and ID-reuse rows also reddened the purge
+fixture's shared equivalence assertions in the same unit target; those are not
+additional catalogue proofs. Exact standalone replays of the named equivalence
+test caught each break without any other failure.
+
+The delivery record carries per-test failure identities and restoration evidence.
+`target/mutations/delivery-pinned.json` and `delivery-pinned.log` retain the local
+report and all 37 nonempty planted-source diffs, with empty initial and final
+restored diffs. CI uploads its own reports even on failure. The local full replay
+is not a breadth audit: nightly `--broad` remains a separate check, and selected
+rows explicitly report that breadth was not observed. No budget was inferred from
+the shared Mac.
