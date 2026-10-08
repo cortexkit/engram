@@ -314,32 +314,73 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
 /// which is the entire inventory on a fresh machine.
 struct StagingSource {
     staging_dir: std::path::PathBuf,
-    staging_root: std::path::PathBuf,
+    staging_root: SiblingDirs,
     cloud: Option<cloud::CloudTarget>,
     restore_pin: Option<cloud::CloudRestorePin>,
     keystore: Arc<keystore::Keystore>,
     missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
 }
 
-/// Read one sealed object from local staging: the generation's own staging
-/// directory first, then every sibling staging directory, because dedup lets a
-/// manifest reference an object first staged by an earlier publication.
-fn find_staged_wire(
-    staging_dir: &std::path::Path,
-    staging_root: &std::path::Path,
-    name: &str,
-) -> Option<Vec<u8>> {
-    if let Ok(wire) = std::fs::read(staging_dir.join(name)) {
-        return Some(wire);
-    }
-    if let Ok(siblings) = std::fs::read_dir(staging_root) {
-        for dir in siblings.flatten() {
-            if let Ok(wire) = std::fs::read(dir.path().join(name)) {
-                return Some(wire);
-            }
+/// The staging root and, listed once on first use, the generation
+/// directories under it. Object lookups that miss the preferred directory
+/// walk these; listing the root again for every missing object made a
+/// restore or verify cost a directory read per object.
+struct SiblingDirs {
+    root: std::path::PathBuf,
+    dirs: std::sync::OnceLock<Vec<std::path::PathBuf>>,
+}
+
+impl From<std::path::PathBuf> for SiblingDirs {
+    fn from(root: std::path::PathBuf) -> Self {
+        Self {
+            root,
+            dirs: std::sync::OnceLock::new(),
         }
     }
-    None
+}
+
+impl SiblingDirs {
+    /// The directories under the root. An unlistable root yields none, so a
+    /// lookup falls through to the cloud or reports the object missing; the
+    /// listing error is logged once.
+    fn dirs(&self) -> &[std::path::PathBuf] {
+        self.dirs
+            .get_or_init(|| match std::fs::read_dir(&self.root) {
+                Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "engram: staging root {} unlistable: {error}",
+                            self.root.display()
+                        );
+                    }
+                    Vec::new()
+                }
+            })
+    }
+
+    /// The first `name` found in `preferred`, then in any sibling directory.
+    fn read(&self, preferred: Option<&std::path::Path>, name: &str) -> Option<Vec<u8>> {
+        if let Some(wire) = preferred.and_then(|dir| std::fs::read(dir.join(name)).ok()) {
+            return Some(wire);
+        }
+        self.dirs()
+            .iter()
+            .find_map(|dir| std::fs::read(dir.join(name)).ok())
+    }
+}
+
+/// Read one sealed object from local staging: the generation's own staging
+/// directory first, then every sibling staging directory, because dedup lets a
+/// manifest reference an object first staged by an earlier publication. A
+/// file that is absent or unreadable in one directory is simply not found
+/// there; an object found nowhere is reported missing by the caller.
+fn find_staged_wire(
+    staging_dir: &std::path::Path,
+    siblings: &SiblingDirs,
+    name: &str,
+) -> Option<Vec<u8>> {
+    siblings.read(Some(staging_dir), name)
 }
 
 /// A generation manifest's sealed bytes: the staged copy, else the cloud's.
@@ -613,7 +654,7 @@ impl VerifyReadSource {
 struct VerifySource {
     read_source: VerifyReadSource,
     staging_dir: std::path::PathBuf,
-    staging_root: std::path::PathBuf,
+    staging_root: SiblingDirs,
     cloud: Option<Arc<dyn CloudObjectReader>>,
     keystore: Arc<keystore::Keystore>,
     local_reads: std::sync::atomic::AtomicU64,
@@ -788,6 +829,10 @@ impl ModuleConfig {
 
 /// Serializes the pending-row and keystore commits so concurrent enrollment
 /// requests cannot bind one ceremony's derivation seed to another's keystore.
+/// It is held across the ceremony's cloud calls on purpose: the pending row is
+/// written before the network step and the keystore after it, and releasing
+/// the lock between them would let a second ceremony interleave there. Only
+/// these rare interactive ceremonies wait on it, on blocking-pool threads.
 static GENESIS_CEREMONY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Which kind of run holds the run guard. Every flow that reads or rewrites
@@ -928,6 +973,8 @@ struct RestoreParentCleanup(Option<PathBuf>);
 impl Drop for RestoreParentCleanup {
     fn drop(&mut self) {
         if let Some(path) = &self.0 {
+            // `remove_dir` fails exactly when the parent is not empty or is
+            // already gone, and both mean it must be left as it is.
             let _ = std::fs::remove_dir(path);
         }
     }
@@ -982,7 +1029,17 @@ impl ProvisionalDirectory {
 impl Drop for ProvisionalDirectory {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_dir_all(&self.path);
+            // A drop cannot report. A directory this fails to remove is the
+            // same leftover a process kill leaves, which the startup reclaim
+            // for each use already removes.
+            if let Err(error) = std::fs::remove_dir_all(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "engram: scratch {} not removed ({error}); startup reclaim retries it",
+                        self.path.display()
+                    );
+                }
+            }
         }
     }
 }
@@ -2045,33 +2102,18 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // Configuration, not failure: the module cannot capture until an
         // operator acts, and it will not start on its own.
         "not_enrolled" | "no_storage" => "unconfigured",
-        // Real failures: repeated scheduler attempts are bounded and reported as
-        // halted until a successful capture or recovery witness clears the circuit.
-        "capture_failed"
-        | "dedup_map_unreadable"
-        | "store_unreadable"
-        | "manifest_reference_budget"
-        | "manifest_reference_projection_drift"
-        | "stale_dedup_plan_degraded" => "halted",
+        // Real failures (capture_failed, dedup_map_unreadable,
+        // store_unreadable, keystore_unreadable, stale_dedup_plan_degraded and
+        // any code not named above): repeated scheduler attempts are bounded
+        // and reported as halted until a successful capture or recovery
+        // witness clears the circuit.
         _ => "halted",
     }
 }
 
-/// Persist the dedup map, reporting every way it can fail.
-///
-/// The guards this replaces were nested and silent (`if let Some`, `if let Ok`,
-/// `let _ =`), which turned a hard structural limit into an empty table nobody
-/// could see: at PageDb scale the map is ~424k page rows and serialises to
-/// ~120 MiB against DedupMap's 16 MiB cap, so sealing failed on every capture
-/// since PageDb was enrolled and nothing said so.
-///
-/// Reports rather than refuses. A failed persist costs a rebuild on the next
-/// capture; refusing would cost the capture itself, and the map is an
-/// optimisation whose absence must never stop a backup. But it has to be
-/// VISIBLE, because the rebuild it forces is the expensive path -- and for
-/// PageDb entries that path needs the cloud.
 /// Load the chunked dedup map, or `None` when it is absent, torn, or does not
-/// verify.
+/// verify. Every reason other than absence is logged: a map that silently
+/// reads as absent forces the expensive rebuild with nothing saying why.
 ///
 /// The map is stored in chunks because it is one row BY SCHEMA otherwise, and at
 /// PageDb scale a single sealed body is ~120 MiB against a 16 MiB per-object cap
@@ -2088,7 +2130,26 @@ fn load_dedup_map(
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
 ) -> Option<engram_core::dedup::DedupMap> {
-    let (object_id, chunks, body_digest) = store.get_dedup_map_chunks().ok().flatten()?;
+    match read_dedup_map(store, ks) {
+        Ok(map) => map,
+        Err(reason) => {
+            eprintln!("engram: dedup map treated as absent: {reason}");
+            None
+        }
+    }
+}
+
+/// `load_dedup_map` keeping the reason: `Ok(None)` only when no map is stored.
+fn read_dedup_map(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Result<Option<engram_core::dedup::DedupMap>, String> {
+    let Some((object_id, chunks, body_digest)) = store
+        .get_dedup_map_chunks()
+        .map_err(|error| format!("reading its chunks failed: {error}"))?
+    else {
+        return Ok(None);
+    };
     let ctx = engram_core::envelope::ObjectContext {
         account_id: ks.account_id,
         keyset_id: ks.keyset_id,
@@ -2099,22 +2160,42 @@ fn load_dedup_map(
         key_epoch: 0,
         encoding: engram_core::envelope::Encoding::Zstd,
     };
-    let bmk = ks.bmk_for_epoch(0)?;
+    let bmk = ks
+        .bmk_for_epoch(0)
+        .ok_or_else(|| "the keystore holds no epoch-0 base key".to_string())?;
     let mut body = Vec::new();
-    for chunk in &chunks {
-        body.extend_from_slice(&engram_core::envelope::open(&bmk, &ctx, chunk).ok()?);
+    for (index, chunk) in chunks.iter().enumerate() {
+        body.extend_from_slice(
+            &engram_core::envelope::open(&bmk, &ctx, chunk)
+                .map_err(|error| format!("chunk {index} does not open: {error:?}"))?,
+        );
     }
     if *blake3::hash(&body).as_bytes() != body_digest {
-        eprintln!(
-            "engram: dedup map discarded: the reassembled body does not match the digest \
-             recorded when it was written; treating it as absent rather than trusting a \
-             partial map, which would re-upload everything it wrongly believes is new"
+        return Err(
+            "the reassembled body does not match the digest recorded when it was written; \
+             a partial map is not trusted, since it would re-upload everything it wrongly \
+             believes is new"
+                .to_string(),
         );
-        return None;
     }
-    serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
+    serde_json::from_slice::<engram_core::dedup::DedupMap>(&body)
+        .map(Some)
+        .map_err(|error| format!("the body does not parse: {error}"))
 }
 
+/// Persist the dedup map, reporting every way it can fail.
+///
+/// The guards this replaces were nested and silent (`if let Some`, `if let Ok`,
+/// `let _ =`), which turned a hard structural limit into an empty table nobody
+/// could see: at PageDb scale the map is ~424k page rows and serialises to
+/// ~120 MiB against DedupMap's 16 MiB cap, so sealing failed on every capture
+/// since PageDb was enrolled and nothing said so.
+///
+/// Reports rather than refuses. A failed persist costs a rebuild on the next
+/// capture; refusing would cost the capture itself, and the map is an
+/// optimisation whose absence must never stop a backup. But it has to be
+/// VISIBLE, because the rebuild it forces is the expensive path -- and for
+/// PageDb entries that path needs the cloud.
 fn persist_dedup_map(
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
@@ -2241,7 +2322,7 @@ fn page_map_cache_write_status(kf: &keystore::KeystoreFile, entry_id: &str) -> s
 /// capture that finds everything on disk holds no cloud credential.
 struct MapObjectReader<'a> {
     keystore: &'a keystore::Keystore,
-    staging_root: std::path::PathBuf,
+    staging_root: SiblingDirs,
     preferred_dir: Option<std::path::PathBuf>,
     cloud_factory: &'a dyn Fn() -> Option<cloud::CloudTarget>,
     cloud: std::cell::OnceCell<Option<cloud::CloudTarget>>,
@@ -2254,17 +2335,8 @@ struct MapObjectReader<'a> {
 impl MapObjectReader<'_> {
     fn wire(&self, object_id: &[u8; 16], what: &str) -> Result<Vec<u8>, String> {
         let name = hex16(object_id);
-        if let Some(dir) = &self.preferred_dir {
-            if let Ok(wire) = std::fs::read(dir.join(&name)) {
-                return Ok(wire);
-            }
-        }
-        if let Ok(dirs) = std::fs::read_dir(&self.staging_root) {
-            for dir in dirs.flatten() {
-                if let Ok(wire) = std::fs::read(dir.path().join(&name)) {
-                    return Ok(wire);
-                }
-            }
+        if let Some(wire) = self.staging_root.read(self.preferred_dir.as_deref(), &name) {
+            return Ok(wire);
         }
         let Some(cloud) = self.cloud.get_or_init(|| (self.cloud_factory)()) else {
             return Err(format!(
@@ -2497,7 +2569,7 @@ fn refresh_page_map_cache_after_landing(
     let cloud_factory = || Some(target.clone());
     let reader = MapObjectReader {
         keystore: ks,
-        staging_root: kf.data_dir().join("staging"),
+        staging_root: kf.data_dir().join("staging").into(),
         preferred_dir: Some(
             kf.data_dir()
                 .join("staging")
@@ -2608,8 +2680,9 @@ fn evict_dedup_object_ids(
     ks: &keystore::Keystore,
     object_ids: &[[u8; 16]],
 ) -> Result<usize, String> {
-    let mut map = load_dedup_map(store, ks)
-        .ok_or_else(|| "the durable dedup map is absent or unreadable".to_string())?;
+    let mut map = read_dedup_map(store, ks)
+        .map_err(|reason| format!("the durable dedup map is unreadable: {reason}"))?
+        .ok_or_else(|| "the durable dedup map is absent".to_string())?;
     let candidates = object_ids
         .iter()
         .copied()
@@ -2754,7 +2827,6 @@ fn recover_stale_publish_plan(
     kf: &keystore::KeystoreFile,
     ks: &keystore::Keystore,
     generation: &engram_store::GenerationRow,
-    _attempted_pub_ids: &[[u8; 16]],
     code: &str,
     object_ids: &[[u8; 16]],
 ) -> Result<String, (String, String)> {
@@ -3413,9 +3485,9 @@ impl EngramState {
 
     /// `backup.status` — the design's status contract (§13/§15 of
     /// docs/engram-design-v3.md): every field reported from real
-    /// state, never aspirational. Staleness is LOUD (§14/§15): a
-    /// never-captured or >24h-stale account reads as an error-class
-    /// status, not a quiet field.
+    /// state, never aspirational. Staleness is LOUD (§14/§15): an account
+    /// never captured, or stale past the hard bound the loud label names,
+    /// reads as an error-class status, not a quiet field.
     fn status(&self, params: &serde_json::Value) -> serde_json::Value {
         // Every store or keystore read that fails is named in `readErrors`, and
         // the field it would have filled reads as unknown (null), never as the
@@ -4348,33 +4420,45 @@ impl EngramState {
         let adopted_account = if local_only {
             None
         } else {
-            let jwt = params["accountJwt"]
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| {
-                    let cfg = config::load(&config::default_path()?).ok().flatten()?;
-                    config::read_jwt(&cfg.jwt_path?).ok()
-                })
-                .ok_or((
-                    "account_jwt_required".into(),
-                    "enrollment adopts the CKCRED account identity from the account JWT; \
+            // A config that does not parse, or a jwtPath that exists and
+            // cannot be read, is named as such; only a genuinely absent JWT
+            // falls through to "pass accountJwt".
+            let configured_jwt = match params["accountJwt"].as_str() {
+                Some(jwt) => Some(jwt.to_string()),
+                None => match config::default_path().map(|path| config::load(&path)) {
+                    Some(Err(error)) => {
+                        return Err(("cloud_config_invalid".into(), format!("{error:?}")))
+                    }
+                    Some(Ok(Some(cfg))) => match cfg.jwt_path {
+                        Some(jwt_path) => read_configured_jwt(&jwt_path)?,
+                        None => None,
+                    },
+                    Some(Ok(None)) | None => None,
+                },
+            };
+            let jwt = configured_jwt.ok_or((
+                "account_jwt_required".into(),
+                "enrollment adopts the CKCRED account identity from the account JWT; \
                      pass accountJwt (or configure jwtPath), or set localOnly:true for a \
                      cloud-less enrollment"
-                        .into(),
-                ))?;
+                    .into(),
+            ))?;
             Some(account_id_from_jwt_sub(&jwt)?)
         };
-        let rand = |n: usize| {
+        let rand = |n: usize| -> Result<Vec<u8>, (String, String)> {
             let mut value = vec![0u8; n];
-            getrandom::getrandom(&mut value).expect("OS CSPRNG");
-            value
+            fill_random(&mut value)?;
+            Ok(value)
         };
         let to16 = |value: Vec<u8>| -> [u8; 16] { value.try_into().unwrap() };
         let to32 = |value: Vec<u8>| -> [u8; 32] { value.try_into().unwrap() };
-        let account_id = adopted_account.unwrap_or_else(|| to16(rand(16)));
-        let keyset_id = to16(rand(16));
-        let device_seed = to32(rand(32));
-        let derivation_seed = to32(rand(32));
+        let account_id = match adopted_account {
+            Some(account_id) => account_id,
+            None => to16(rand(16)?),
+        };
+        let keyset_id = to16(rand(16)?);
+        let device_seed = to32(rand(32)?);
+        let derivation_seed = to32(rand(32)?);
         let code = derive_device_keyed_bytes(
             GENESIS_DERIVATION_CONTEXT,
             &device_seed,
@@ -4390,15 +4474,15 @@ impl EngramState {
                 .to_bytes(),
         );
         let entropy = engram_core::account::GenesisEntropy {
-            bmk: to32(rand(32)),
+            bmk: to32(rand(32)?),
             device_seed,
-            recovery_seed: to32(rand(32)),
+            recovery_seed: to32(rand(32)?),
             code,
             device_pseudonym,
             keyset_id,
-            wrapper_salt: to16(rand(16)),
-            wrapper_nonce: rand(24).try_into().unwrap(),
-            locator_salt: to32(rand(32)),
+            wrapper_salt: to16(rand(16)?),
+            wrapper_nonce: rand(24)?.try_into().unwrap(),
+            locator_salt: to32(rand(32)?),
         };
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4889,16 +4973,7 @@ impl EngramState {
                 "the committed ROSTER_ADD has unexpected roster data".into(),
             ));
         }
-        kf.advance_control_root_with_roster(
-            fresh_roster.head,
-            fresh_roster.head_seq,
-            fresh_roster
-                .devices
-                .iter()
-                .map(|(pk, ps)| (*pk, *ps))
-                .collect(),
-        )
-        .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+        persist_verified_roster(kf, &fresh_roster)?;
         let data_root = local_root_set(store)?
             .canonical_bytes()
             .map_err(|e| ("roots_invalid".into(), format!("{e:?}")))?;
@@ -5171,7 +5246,16 @@ impl EngramState {
             if target.ensure_worker_token(&ks).is_err() {
                 if let Some(record) = engram_core::control::record_from_bytes(&wal.control_record) {
                     let projected = engram_core::control::record_hash(&record);
-                    let _ = target.mint_with_synced_head(&ks, projected, ks.account_generation);
+                    // Best effort: the resume reads the chain itself and the
+                    // append is refused if no usable token exists, so the
+                    // mint failure is logged rather than raised here.
+                    if let Err(error) =
+                        target.mint_with_synced_head(&ks, projected, ks.account_generation)
+                    {
+                        eprintln!(
+                            "engram revoke: worker token mint at the rotation's projected head failed: {error:?}"
+                        );
+                    }
                 }
             }
             return self.resume_rotation(&ks, kf, store, &target, wal);
@@ -5293,16 +5377,7 @@ impl EngramState {
                 .any(|record| engram_core::control::record_to_bytes(record) == revoke_wire);
             if !landed {
                 if roster.head_seq > ks.control_seq {
-                    kf.advance_control_root_with_roster(
-                        roster.head,
-                        roster.head_seq,
-                        roster
-                            .devices
-                            .iter()
-                            .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
-                            .collect(),
-                    )
-                    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                    persist_verified_roster(kf, &roster)?;
                 }
                 return Err((
                     "revoke_not_committed".into(),
@@ -5332,16 +5407,7 @@ impl EngramState {
             })
         });
         if params["declineRotation"].as_bool() == Some(true) || rotation_after {
-            kf.advance_control_root_with_roster(
-                roster.head,
-                roster.head_seq,
-                roster
-                    .devices
-                    .iter()
-                    .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
-                    .collect(),
-            )
-            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+            persist_verified_roster(kf, &roster)?;
             if params["declineRotation"].as_bool() == Some(true) {
                 return Ok(json!({
                     "revoked": true,
@@ -5442,16 +5508,7 @@ impl EngramState {
 
         if !landed && wal.state == engram_store::RotationWalState::Prepared {
             if roster.head != stored.parent || roster.head_seq + 1 != stored.seq {
-                kf.advance_control_root_with_roster(
-                    roster.head,
-                    roster.head_seq,
-                    roster
-                        .devices
-                        .iter()
-                        .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
-                        .collect(),
-                )
-                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                persist_verified_roster(kf, &roster)?;
                 store
                     .clear_rotation_wal(wal.derivation_seed)
                     .map_err(store_error)?;
@@ -5510,16 +5567,7 @@ impl EngramState {
                 engram_core::control::record_to_bytes(record) == material.control_record
             });
             if !landed {
-                kf.advance_control_root_with_roster(
-                    roster.head,
-                    roster.head_seq,
-                    roster
-                        .devices
-                        .iter()
-                        .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
-                        .collect(),
-                )
-                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                persist_verified_roster(kf, &roster)?;
                 return Err((
                     "rotation_not_committed".into(),
                     append_error.unwrap_or_else(|| {
@@ -8283,7 +8331,13 @@ fn pending_genesis_response(
         "devicePseudonym": hex16(&ks.device_pseudonym),
         "recoveryCode": code,
         "wrapperLocator": hex32(&ks.wrapper_locator),
-        "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
+        // The wrapper and genesis record land with this device's first
+        // publish (the bootstrap branch of `publish_generation`).
+        "cloud": if ks.cloud_quota_bytes.is_some() {
+            "pending: the wrapper and genesis record upload with the first backup.publish"
+        } else {
+            "local_only"
+        },
         "complete": false,
         "recoveryConfirmationRequired": true,
         "detail": "type the recovery code again with engram.recovery_confirm before treating enrollment as complete",
@@ -8918,6 +8972,8 @@ fn complete_local_purge(
 fn fresh_pseudonym(devices: &std::collections::BTreeMap<[u8; 32], [u8; 16]>) -> [u8; 16] {
     loop {
         let mut candidate = [0u8; 16];
+        // Called mid-ceremony after the ceremony's own draws succeeded; a
+        // failure here is answered as an internal_error by the dispatcher.
         getrandom::getrandom(&mut candidate).expect("OS CSPRNG");
         if !devices.values().any(|value| value == &candidate) {
             return candidate;
@@ -9028,6 +9084,40 @@ fn keystore_unreadable(error: keystore::KeystoreError) -> (String, String) {
              treated as unenrolled"
         ),
     )
+}
+
+/// Record which phase a running capture is in. The phase is a progress
+/// readout for status; a failed write is logged and the capture continues,
+/// because stopping a backup over its own progress gauge would give up data
+/// protection for a display field.
+fn note_capture_phase(store: &engram_store::EngramStore, phase: &str) {
+    if let Err(error) = store.record_capture_phase(phase) {
+        eprintln!("engram: capture phase {phase} not recorded: {error}");
+    }
+}
+
+/// Save a verified roster as the keystore's control root: head, sequence and
+/// devices in one keystore write, so they never disagree on disk.
+fn persist_verified_roster(
+    kf: &keystore::KeystoreFile,
+    roster: &engram_core::control::RosterState,
+) -> Result<(), (String, String)> {
+    kf.advance_control_root_with_roster(
+        roster.head,
+        roster.head_seq,
+        roster
+            .devices
+            .iter()
+            .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
+            .collect(),
+    )
+    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))
+}
+
+/// Fill `bytes` from the OS CSPRNG, or refuse with `entropy_failed`. An op
+/// that cannot get randomness stops with that reason instead of panicking.
+fn fill_random(bytes: &mut [u8]) -> Result<(), (String, String)> {
+    getrandom::getrandom(bytes).map_err(|error| ("entropy_failed".into(), error.to_string()))
 }
 
 /// One `backup.status` read: the value, or `None` with the failure named in
@@ -10222,11 +10312,6 @@ fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
     engram_core::control::record_to_bytes(&out.genesis)
 }
 
-/// Cloud target resolution: explicit params first (tests, targeted
-/// runs), else ~/.config/cortexkit/engram.jsonc {workerUrl, jwtPath}.
-/// Config errors are LOUD (an error here fails the cloud half, never
-/// silently degrades to local-only); a genuinely absent config is
-/// honest local-only mode.
 /// Extract the account identity from an account JWT's `sub` claim —
 /// CKCRED's account ULID (26-char Crockford) or the dev fixture's 32-char
 /// hex. No signature verification here: the module cannot and need not
@@ -10399,6 +10484,26 @@ enum WorkerTargetUnavailable {
     MintFailed(String),
 }
 
+/// Read a configured account JWT file. `Ok(None)` when the file does not
+/// exist (a worker-token deployment need not have one); an existing file that
+/// cannot be read is an error naming the path, not an empty token.
+fn read_configured_jwt(path: &std::path::Path) -> Result<Option<String>, (String, String)> {
+    match config::read_jwt(path) {
+        Ok(jwt) => Ok(Some(jwt)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err((
+            "cloud_config_invalid".into(),
+            format!("jwtPath {} cannot be read: {error}", path.display()),
+        )),
+    }
+}
+
+/// Cloud target resolution: explicit params first (tests, targeted
+/// runs), else ~/.config/cortexkit/engram.jsonc {workerUrl, jwtPath}.
+/// Config errors are LOUD (an error here fails the cloud half, never
+/// silently degrades to local-only); a genuinely absent config is
+/// honest local-only mode.
+///
 /// Construct a cloud target at the point a cloud operation starts. In
 /// particular, this is the only backup-publication path that reads jwtPath;
 /// capture never mints or caches a credential that can expire while staging.
@@ -10424,11 +10529,13 @@ fn cloud_target_for_publish(
             )));
         }
         (Some(base_url), None, Some(jwt_path)) => {
-            // A missing/unreadable JWT file is NOT fatal: the device-auth
-            // mint covers every non-bootstrap op, so the target starts with
-            // an empty bearer and only bootstrap-class calls (which read
-            // the jwt field directly) fail — typed, at their call site.
-            let jwt = config::read_jwt(std::path::Path::new(jwt_path)).unwrap_or_default();
+            // A missing JWT file is NOT fatal: the device-auth mint covers
+            // every non-bootstrap op, so the target starts with an empty
+            // bearer and only bootstrap-class calls (which read the jwt
+            // field directly) fail — typed, at their call site. One that
+            // exists and cannot be read is a misconfiguration and is refused
+            // by name, rather than becoming an empty bearer and an opaque 401.
+            let jwt = read_configured_jwt(std::path::Path::new(jwt_path))?.unwrap_or_default();
             return Ok(Some(cloud::CloudTarget::new(
                 base_url.trim_end_matches('/').to_string(),
                 jwt,
@@ -10466,11 +10573,10 @@ fn cloud_target_for_publish(
     // A configured worker URL is sufficient for standing worker-token auth.
     // If a JWT path is present, use it only for the bootstrap paths that need
     // an account JWT.
-    let jwt = cfg
-        .jwt_path
-        .as_deref()
-        .and_then(|jwt_path| config::read_jwt(jwt_path).ok())
-        .unwrap_or_default();
+    let jwt = match cfg.jwt_path.as_deref() {
+        Some(jwt_path) => read_configured_jwt(jwt_path)?.unwrap_or_default(),
+        None => String::new(),
+    };
     Ok(Some(cloud::CloudTarget::new(
         base_url.trim_end_matches('/').to_string(),
         jwt,
@@ -10503,6 +10609,9 @@ fn ensure_cloud_plane_version(target: &cloud::CloudTarget) -> Result<(), (String
                 return Err((
                     cloud::cloud_plane_version_mismatch_code(),
                     format!(
+                        // The 2 is cloud.rs's private MIN_CLOUD_PLANE_VERSION;
+                        // the gate itself reads that constant, only this text
+                        // repeats it.
                         "worker cloud-plane version {} is below the required version 2",
                         found
                             .map(|version| version.to_string())
@@ -10551,9 +10660,17 @@ fn cloud_configured(params: &serde_json::Value) -> bool {
         return params["workerUrl"].as_str().is_some()
             && !(params["accountJwt"].as_str().is_some() && params["jwtPath"].as_str().is_some());
     }
-    config::default_path()
-        .and_then(|path| config::load(&path).ok().flatten())
-        .is_some_and(|cfg| cfg.worker_url.is_some())
+    // A config file that exists but does not parse counts as configured: the
+    // operator asked for a cloud, and every cloud operation then fails with
+    // the parse error by name instead of the module reading as local-only.
+    match config::default_path().map(|path| config::load(&path)) {
+        Some(Ok(Some(cfg))) => cfg.worker_url.is_some(),
+        Some(Err(error)) => {
+            eprintln!("engram: cloud config unreadable, treated as configured: {error:?}");
+            true
+        }
+        Some(Ok(None)) | None => false,
+    }
 }
 
 fn publish_phase_error(error: (String, String)) -> (String, String) {
@@ -10729,6 +10846,28 @@ fn landed_but_unreconciled(operation: &str, (code, message): (String, String)) -
     )
 }
 
+/// The worker's typed refusal codes for an operation signed at a control head
+/// that is no longer the account's: the only refusals one fresh sync and one
+/// retry can fix.
+const STALE_CONTROL_HEAD_CODES: &[&str] = &["control_head_mismatch", "control_head_stale"];
+
+/// Whether a 409 body carries a stale-control-head code. Bodies are either a
+/// typed JSON refusal (`{"code": ...}` or `{"error": ...}`) or the bare code;
+/// the decision reads the code itself, never a substring of free text, so a
+/// refusal that merely mentions a head is not retried.
+fn is_stale_control_head_refusal(detail: &str) -> bool {
+    let code = serde_json::from_str::<serde_json::Value>(detail)
+        .ok()
+        .and_then(|body| {
+            body.get("code")
+                .or_else(|| body.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| detail.trim().to_owned());
+    STALE_CONTROL_HEAD_CODES.contains(&code.as_str())
+}
+
 /// Build and submit a normal signed operation from a verified current chain
 /// and generation while retaining the concrete cloud refusal for callers that
 /// must distinguish policy failures from state-integrity failures.
@@ -10760,11 +10899,8 @@ where
                     }
                 };
             }
-            Err(cloud::CloudError::Rejected(status, detail))
-                if attempt == 0
-                    && status == 409
-                    && (detail.to_ascii_lowercase().contains("head")
-                        || detail.to_ascii_lowercase().contains("stale")) => {}
+            Err(cloud::CloudError::Rejected(409, detail))
+                if attempt == 0 && is_stale_control_head_refusal(&detail) => {}
             Err(error) => return Err(SignedOperationError::Cloud(error)),
         }
     }
@@ -10876,7 +11012,7 @@ impl EngramState {
         let source = VerifySource {
             read_source,
             staging_dir: staging_root.join(hex16(&generation.pub_id)),
-            staging_root,
+            staging_root: staging_root.into(),
             cloud: cloud_reader,
             keystore: Arc::clone(&ks),
             local_reads: Default::default(),
@@ -11928,7 +12064,7 @@ impl EngramState {
             // all: during one it took a process sample to tell fetching from
             // wedged, because staging, the latch and the map all read exactly as
             // they do when nothing is running.
-            let _ = store.record_capture_phase("rebuilding_dedup_map");
+            note_capture_phase(store, "rebuilding_dedup_map");
             // MINT, do not merely construct. `cloud_target_for_publish` carries
             // only the account JWT, which on a device-auth deployment is
             // normally absent or long expired -- so this read was the one
@@ -12021,7 +12157,7 @@ impl EngramState {
         // of every other entry first. The generation closure bound
         // (`GENERATION_CLOSURE_LIMIT`) is checked over the captured journal
         // before sealing.
-        let _ = store.record_capture_phase("planning_manifest");
+        note_capture_phase(store, "planning_manifest");
         let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -12088,7 +12224,7 @@ impl EngramState {
         // Staging under the keystore's data dir (module-owned space) begins only
         // after the fleet-wide projection has proved this generation feasible.
         let mut pub_id = [0u8; 16];
-        getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
+        fill_random(&mut pub_id)?;
         let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
         engram_core::private_fs::create_dir_all(&staging_dir).map_err(|error| {
             (
@@ -12113,6 +12249,10 @@ impl EngramState {
             key_epoch: write_epoch,
             dir: staging_dir.clone(),
         };
+        // The staging engine's id minter cannot return an error. The run
+        // has already drawn from the same source, so a failure here means
+        // the OS lost its CSPRNG mid-run, and the resulting panic is answered
+        // as an internal_error by the management dispatcher.
         let mut mint = || {
             let mut id = [0u8; 16];
             getrandom::getrandom(&mut id).expect("OS CSPRNG");
@@ -12128,7 +12268,7 @@ impl EngramState {
             ..Default::default()
         };
         // The rebuild preamble is behind us; what follows is the capture walk.
-        let _ = store.record_capture_phase("capturing");
+        note_capture_phase(store, "capturing");
         // Quiesce-required entries are read only under an owner-granted hold,
         // reached over the same per-call management route the restore-unit
         // import uses. The publication id is the hold's correlation: the
@@ -12177,7 +12317,7 @@ impl EngramState {
                 published_head_maps = PublishedHeadMaps {
                     reader: MapObjectReader {
                         keystore: &ks,
-                        staging_root: kf.data_dir().join("staging"),
+                        staging_root: kf.data_dir().join("staging").into(),
                         preferred_dir: head_staging_dir,
                         cloud_factory: &head_map_cloud,
                         cloud: std::cell::OnceCell::new(),
@@ -12331,7 +12471,7 @@ impl EngramState {
                 })
             })
             .collect::<Result<Vec<_>, (String, String)>>()?;
-        let _ = store.record_capture_phase("sealing_manifest");
+        note_capture_phase(store, "sealing_manifest");
         // Generation closure: every object this generation will name. The sum
         // across entries is bounded by what the cloud can accept: the
         // declaration's 65,536-object cap. An over-cap generation is refused
@@ -12386,8 +12526,12 @@ impl EngramState {
         let parent_commit_hash = reservation.parent_commit_hash();
         let parents = parent_commit_hash
             .map(|commit_hash| {
+                // Signed into the manifest header as the format defines it:
+                // the local ledger carries only the parent's hash, and readers
+                // join the object id from the cloud head. Filling the other
+                // fields would change every commit hash from here on.
                 vec![engram_core::commit::CommitRef {
-                    object_id: [0; 16], // local ledger carries hashes; object ids join with cloud sync
+                    object_id: [0; 16],
                     commit_hash,
                     key_epoch: 0,
                     encoding_id: 1,
@@ -12408,17 +12552,31 @@ impl EngramState {
             header_archives: vec![],
         };
         let mut manifest_object_id = [0u8; 16];
-        getrandom::getrandom(&mut manifest_object_id).expect("OS CSPRNG");
+        fill_random(&mut manifest_object_id)?;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
-        let expected_head = parent_commit_hash
-            .map(|commit_hash| engram_core::commit::CommitRef {
-                object_id: [0; 16],
-                commit_hash,
-                key_epoch: 0,
-                encoding_id: 1,
+        let planned_expected_head = store
+            .publication_head_before(device_seq)
+            .map_err(store_error)?
+            .map(|previous| engram_core::staging::StagedCommitRef {
+                object_id: previous.object_id,
+                commit_hash: previous.commit_hash,
+                key_epoch: previous.key_epoch,
+                encoding_id: previous.encoding_id,
+            });
+        // The publication intent `build_publication` returns is not used:
+        // the plan journaled below carries the expected head the publish
+        // fences on. It is still given the real head (or the all-zero "no
+        // head" reference for a first publication), not a placeholder.
+        let expected_head = planned_expected_head
+            .as_ref()
+            .map(|head| engram_core::commit::CommitRef {
+                object_id: head.object_id,
+                commit_hash: head.commit_hash,
+                key_epoch: head.key_epoch,
+                encoding_id: head.encoding_id,
             })
             .unwrap_or(engram_core::commit::CommitRef {
                 object_id: [0; 16],
@@ -12426,7 +12584,7 @@ impl EngramState {
                 key_epoch: 0,
                 encoding_id: 1,
             });
-        let (commit, split, _intent) = engram_core::publish::build_publication(
+        let (commit, split, _) = engram_core::publish::build_publication(
             &journal,
             &dedup,
             &staged_wire,
@@ -12438,15 +12596,6 @@ impl EngramState {
             expected_head,
         )
         .map_err(|error| ("publication_invalid".to_string(), error))?;
-        let planned_expected_head = store
-            .publication_head_before(device_seq)
-            .map_err(store_error)?
-            .map(|previous| engram_core::staging::StagedCommitRef {
-                object_id: previous.object_id,
-                commit_hash: previous.commit_hash,
-                key_epoch: previous.key_epoch,
-                encoding_id: previous.encoding_id,
-            });
         let bmk_epoch0 = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".into(),
             "epoch-zero BMK required for stable entry pseudonyms".into(),
@@ -12526,7 +12675,7 @@ impl EngramState {
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        fill_random(&mut nonce)?;
         // Manifest rides the write epoch (matches manifest_ctx.key_epoch
         // = staging.key_epoch = write_epoch).
         let manifest_wire =
@@ -12607,7 +12756,7 @@ impl EngramState {
         dedup.warm_from_entries(&split.entries);
         let map_body = serde_json::to_vec(&dedup).expect("map serializes");
         let mut map_object_id = [0u8; 16];
-        getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
+        fill_random(&mut map_object_id)?;
         let map_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -12617,7 +12766,7 @@ impl EngramState {
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         let mut map_nonce = [0u8; 24];
-        getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
+        fill_random(&mut map_nonce)?;
         // Every failure arm reports. These guards were nested and silent, and
         // between them they hid a STRUCTURAL impossibility for as long as PageDb
         // has been enrolled: a PageDb map is ~424k page rows, serialising to
@@ -12674,7 +12823,7 @@ impl EngramState {
         // likely to mistake for a stall: the upload sidecar advances but the
         // latch, until this write existed, still reported the PREVIOUS
         // attempt's outcome for its whole duration.
-        let _ = store.record_capture_phase("publishing");
+        note_capture_phase(store, "publishing");
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
             Err((code, message))
@@ -12789,9 +12938,11 @@ impl EngramState {
 
         Ok(json!({
             "generation": seq,
-            "commitHash": commit_hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "commitHash": hex32(&commit_hash),
             "entries": entry_count,
-            "stagedBytes": staged_bytes,
+            // Null when a staged object's length could not be read: the
+            // ledger column stores 0 for that case, which is not a size.
+            "stagedBytes": staged_accounting_complete.then_some(staged_bytes),
             "totalChunks": total_chunks,
             "uploadObjects": upload_objects,
             "pinnedObjects": pinned_objects,
@@ -12980,7 +13131,6 @@ impl EngramState {
                 attempt
             }
         };
-        let mut attempted_pub_ids = vec![attempt.pub_id];
         let mut reservation_refreshes = 0u32;
         // Keep local staged rows until reading the v2 head confirms whether
         // this exact publication succeeded or was superseded. Retire stale
@@ -13062,7 +13212,6 @@ impl EngramState {
                         kf,
                         &ks,
                         generation,
-                        &attempted_pub_ids,
                         code,
                         &condemned_object_ids,
                     )?;
@@ -13075,7 +13224,6 @@ impl EngramState {
                 attempt = store
                     .rotate_publication_attempt(generation.device_seq, attempt.pub_id, next_pub_id)
                     .map_err(store_error)?;
-                attempted_pub_ids.push(attempt.pub_id);
                 reservation_refreshes = reservation_refreshes.saturating_add(1);
                 continue;
             }
@@ -13111,15 +13259,8 @@ impl EngramState {
             }
             Err(error) => match classify_publish_recovery(&error, reservation_refreshes) {
                 PublishRecoveryAction::ReplanObjectIds { code, object_ids } => {
-                    let detail = recover_stale_publish_plan(
-                        store,
-                        kf,
-                        &ks,
-                        generation,
-                        &attempted_pub_ids,
-                        &code,
-                        &object_ids,
-                    )?;
+                    let detail =
+                        recover_stale_publish_plan(store, kf, &ks, generation, &code, &object_ids)?;
                     return Err(("stale_dedup_plan".into(), detail));
                 }
                 PublishRecoveryAction::Terminal { code, detail } => {
@@ -13176,10 +13317,25 @@ impl EngramState {
 
         // A published predecessor no longer needs its local cache. The newest
         // published generation remains warm for restore.
-        if let Ok(old) = store.published_pub_ids_before(generation.device_seq) {
-            for pub_id in old {
-                let _ = std::fs::remove_dir_all(kf.data_dir().join("staging").join(hex16(&pub_id)));
+        // The publish has landed, so a cleanup failure here costs disk, not
+        // correctness: it is logged, and the next publish retries the sweep.
+        match store.published_pub_ids_before(generation.device_seq) {
+            Ok(old) => {
+                for pub_id in old {
+                    let dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+                    if let Err(error) = std::fs::remove_dir_all(&dir) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!(
+                                "engram: published staging {} not removed: {error}",
+                                dir.display()
+                            );
+                        }
+                    }
+                }
             }
+            Err(error) => eprintln!(
+                "engram: published predecessors not listed, their staging is kept: {error}"
+            ),
         }
 
         // Post-publish hygiene (Bug 1): every OTHER unpublished generation is
@@ -13970,11 +14126,24 @@ impl EngramState {
                 continue;
             }
             // Stale: retire the row, its store dependents, and the staging dir.
-            if store
-                .delete_generation(generation.device_seq, "stale_generation_sweep")
-                .is_ok()
+            if let Err(error) =
+                store.delete_generation(generation.device_seq, "stale_generation_sweep")
             {
-                let _ = std::fs::remove_dir_all(&staging_dir);
+                eprintln!(
+                    "engram: stale generation {} not retired, kept for the next sweep: {error}",
+                    generation.device_seq
+                );
+            } else {
+                // With the row gone, a directory left behind here is
+                // unindexed staging, which the boot reclaim removes.
+                if let Err(error) = std::fs::remove_dir_all(&staging_dir) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "engram: stale staging {} not removed: {error}",
+                            staging_dir.display()
+                        );
+                    }
+                }
                 eprintln!(
                     "engram: swept stale staged generation {} (pub_id {})",
                     generation.device_seq,
@@ -14125,7 +14294,15 @@ impl EngramState {
 
         let map_body = serde_json::to_vec(&dedup).ok();
         let mut map_object_id = [0u8; 16];
-        getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
+        let mut map_nonce = [0u8; 24];
+        // Without randomness the rebuilt map cannot be sealed for reuse; it is
+        // still correct for this capture, so only the persist is skipped.
+        if let Err((_, error)) =
+            fill_random(&mut map_object_id).and_then(|()| fill_random(&mut map_nonce))
+        {
+            eprintln!("engram: rebuilt dedup map not persisted: {error}");
+            return DedupRebuildOutcome::Resolved(dedup);
+        }
         let map_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -14134,8 +14311,6 @@ impl EngramState {
             key_epoch: 0,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-        let mut map_nonce = [0u8; 24];
-        getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
         // A failed persist is logged inside and costs only a rebuild at the
         // next capture; the rebuilt map is still correct for this one.
         let _ = persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
@@ -14236,7 +14411,7 @@ impl EngramState {
         )?;
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
-            staging_root: kf.data_dir().join("staging"),
+            staging_root: kf.data_dir().join("staging").into(),
             cloud,
             restore_pin: None,
             keystore: Arc::clone(&ks),
@@ -14621,10 +14796,10 @@ impl EngramState {
         })?;
 
         let mut restore_id = [0u8; 16];
-        getrandom::getrandom(&mut restore_id).expect("OS CSPRNG");
+        fill_random(&mut restore_id)?;
         let source = StagingSource {
             staging_dir,
-            staging_root: kf.data_dir().join("staging"),
+            staging_root: kf.data_dir().join("staging").into(),
             cloud: cloud.clone(),
             restore_pin,
             keystore: Arc::clone(&ks),
@@ -15382,7 +15557,11 @@ async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_jso
                 // diagnostic on the blocking pool too; dropping that client's
                 // private runtime on this async task panics and kills the drain.
                 let quota_state = Arc::clone(&state);
-                let _ = tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await;
+                if let Err(join) =
+                    tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
+                {
+                    eprintln!("engram scheduler: quota diagnostic panicked: {join}");
+                }
                 if code != "stale_dedup_plan" {
                     break;
                 }
@@ -15550,17 +15729,24 @@ fn capture_environment_token(state: &EngramState, params: &serde_json::Value) ->
     *hasher.finalize().as_bytes()
 }
 
-fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> bool {
-    state
-        .store
-        .as_ref()
-        .and_then(|store| store.capture_attempt().ok().flatten())
-        .is_some_and(|attempt| {
+/// Whether the capture failure gate holds under `environment`, or `None`
+/// when the durable attempt row cannot be read. Unknown is not open: a gate
+/// read as open on a store error would release full-cost captures exactly
+/// when nothing can show that the failure streak is over.
+fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> Option<bool> {
+    match state.store.as_ref().map(|store| store.capture_attempt()) {
+        None => Some(false),
+        Some(Ok(attempt)) => Some(attempt.is_some_and(|attempt| {
             failure_streak_can_close_capture_gate(attempt.consecutive_failures)
                 && attempt
                     .attempt_environment
                     .is_some_and(|previous| previous == environment)
-        })
+        })),
+        Some(Err(error)) => {
+            eprintln!("engram scheduler: capture failure gate not evaluated: {error}");
+            None
+        }
+    }
 }
 
 /// The streak half of the capture failure gate: the gate can only hold once
@@ -15575,8 +15761,17 @@ fn evaluate_capture_failure_gate(
     state: &EngramState,
     environment: [u8; 32],
 ) -> CaptureFailureGateEvaluation {
-    let halted = capture_failure_gate_holds(state, environment);
-    state.record_capture_failure_gate_evaluation(halted)
+    match capture_failure_gate_holds(state, environment) {
+        Some(halted) => state.record_capture_failure_gate_evaluation(halted),
+        None => {
+            // Health then reports the gate as not evaluated (degraded)
+            // instead of keeping an older verdict that may say open.
+            if let Ok(mut cached) = state.capture_failure_gate.write() {
+                *cached = CaptureFailureGateEvaluation::NotEvaluated;
+            }
+            CaptureFailureGateEvaluation::NotEvaluated
+        }
+    }
 }
 
 struct PreparedSchedulerCapture {
@@ -15639,6 +15834,13 @@ async fn capture_scheduler_tick_with_evaluation(
                 eprintln!("engram scheduler: due capture had no gate evaluation; deferring safely");
                 return;
             };
+            if gate.halted().is_none() {
+                eprintln!(
+                    "engram scheduler: the capture failure gate could not be evaluated; \
+                     deferring this capture until the store can be read"
+                );
+                return;
+            }
             if gate.halted() == Some(true) {
                 eprintln!(
                     "engram scheduler: capture=HALTED after {} consecutive failures; \
@@ -15647,8 +15849,11 @@ async fn capture_scheduler_tick_with_evaluation(
                     CAPTURE_FAILURE_CEILING
                 );
                 let refresh_state = Arc::clone(&state);
-                let _ =
-                    tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await;
+                if let Err(join) =
+                    tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await
+                {
+                    eprintln!("engram scheduler: health refresh panicked: {join}");
+                }
                 return;
             }
             // The mint builds a blocking reqwest client whose runtime must be
@@ -15663,18 +15868,33 @@ async fn capture_scheduler_tick_with_evaluation(
             let mint_params = params.clone();
             let upload = network_upload
                 && tokio::task::spawn_blocking(move || {
+                    // Any failure here stages the capture without uploading;
+                    // the generation stays publishable and the drain retries.
+                    // The mint error is logged so a stage-only run has a cause.
                     match cloud_target(&mint_params).zip(mint_state.enrollment()) {
-                        Some((target, ks)) => ensure_worker_token_resyncing(
-                            &target,
-                            &ks,
-                            mint_state.keystore.as_ref(),
-                        )
-                        .is_ok(),
+                        Some((target, ks)) => {
+                            match ensure_worker_token_resyncing(
+                                &target,
+                                &ks,
+                                mint_state.keystore.as_ref(),
+                            ) {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    eprintln!(
+                                        "engram scheduler: worker token mint failed, capturing stage-only: {error:?}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
                         None => false,
                     }
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or_else(|join| {
+                    eprintln!("engram scheduler: worker token mint panicked: {join}");
+                    false
+                });
             if !upload {
                 params["stageOnly"] = json!(true);
             }
@@ -15694,17 +15914,19 @@ async fn capture_scheduler_tick_with_evaluation(
                         r["generation"], r["published"]
                     );
                 }
-                Ok(Err((code, msg))) if code == "busy" => {
-                    let _ = msg; // manual run in flight — next tick retries
-                }
+                // A manual run is in flight; the next tick retries.
+                Ok(Err((code, _))) if code == "busy" => {}
                 Ok(Err((code, msg))) => {
                     eprintln!("engram scheduler: capture failed [{code}]: {msg}");
                     // CloudTarget owns a blocking reqwest runtime. Construct and
                     // drop it on the blocking pool; dropping it on this async task
                     // panics and would kill the scheduler after a capture failure.
                     let quota_state = Arc::clone(&state);
-                    let _ =
-                        tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await;
+                    if let Err(join) =
+                        tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await
+                    {
+                        eprintln!("engram scheduler: quota diagnostic panicked: {join}");
+                    }
                 }
                 Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
             }
@@ -15875,7 +16097,7 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
         let verify_params = scheduler_params.clone();
         // Cloud reads use a blocking HTTP client, which must be created and
         // dropped on the blocking pool.
-        let _ = tokio::task::spawn_blocking(move || {
+        let verified = tokio::task::spawn_blocking(move || {
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
@@ -15895,6 +16117,9 @@ async fn scheduler_loop_with_params(state: Arc<EngramState>, scheduler_params: s
             }
         })
         .await;
+        if let Err(join) = verified {
+            eprintln!("engram scheduler: scheduled verify panicked: {join}");
+        }
     }
 }
 
@@ -16024,6 +16249,9 @@ async fn handle_frame(
             // the runs themselves.
             let writer = writer.clone();
             let state = Arc::clone(state);
+            // A poisoned route table is treated as "not an agent route", so
+            // the request is answered by the management handler, which
+            // refuses agent methods; it is never dropped.
             let agent_route = state
                 .agent_routes
                 .lock()
@@ -16850,6 +17078,40 @@ impl fmt::Display for ModuleError {
 }
 
 impl Error for ModuleError {}
+
+/// The typed refusal for a manifest that cannot be sealed: one past the
+/// edge upload limit is named with its size, anything else is a capture failure.
+fn manifest_seal_refusal(error: engram_core::envelope::EnvelopeError) -> (String, String) {
+    match error {
+        engram_core::envelope::EnvelopeError::ManifestExceedsUploadLimit { sealed_size, limit } => {
+            (
+                "manifest_exceeds_upload_limit".into(),
+                format!("sealing manifest: sealed_size={sealed_size} limit={limit}"),
+            )
+        }
+        other => (
+            "capture_failed".into(),
+            format!("sealing manifest: {other:?}"),
+        ),
+    }
+}
+
+/// Install a refreshed health snapshot without losing publish progress
+/// events that arrived while the refresh was reading the store.
+fn install_health_refresh(
+    cache: &std::sync::RwLock<HealthSnapshot>,
+    prior_publish: PublishHealth,
+    mut snapshot: HealthSnapshot,
+) {
+    if let Ok(mut guard) = cache.write() {
+        // Publish events can arrive while SQLite is being read. Keep those newer
+        // events rather than replacing them with the earlier durable observation.
+        if guard.publish != prior_publish {
+            snapshot.publish = guard.publish;
+        }
+        *guard = snapshot;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -19621,7 +19883,7 @@ mod tests {
                 .expect("seed the scheduler streak");
         }
         assert!(
-            capture_failure_gate_holds(state, environment),
+            capture_failure_gate_holds(state, environment) == Some(true),
             "precondition: the ceiling must be armed under this environment"
         );
         environment
@@ -19677,7 +19939,7 @@ mod tests {
              than as the environment that is failing"
         );
         assert!(
-            capture_failure_gate_holds(&state, environment),
+            capture_failure_gate_holds(&state, environment) == Some(true),
             "an operator's diagnostic run must not release full-cost captures back \
              into the environment that is failing them"
         );
@@ -19716,7 +19978,7 @@ mod tests {
             .backup_run_management(&params)
             .expect_err("the fault must fail the hand-driven capture too");
         assert!(
-            capture_failure_gate_holds(&state, environment),
+            capture_failure_gate_holds(&state, environment) == Some(true),
             "precondition: the hand-driven failure leaves the ceiling armed"
         );
 
@@ -19742,7 +20004,7 @@ mod tests {
             "the streak is untouched: only the environment moved"
         );
         assert!(
-            !capture_failure_gate_holds(&state, repaired),
+            capture_failure_gate_holds(&state, repaired) == Some(false),
             "a changed capture contract must admit a probe; a ceiling with no way \
              back blocks every backup on the box"
         );
@@ -25103,7 +25365,7 @@ mod tests {
             let source = VerifySource {
                 read_source: VerifyReadSource::Local,
                 staging_dir: staging_dir_of(&self.state, &self.row),
-                staging_root,
+                staging_root: staging_root.into(),
                 cloud: None,
                 keystore: Arc::clone(&ks),
                 local_reads: Default::default(),
@@ -25586,7 +25848,7 @@ mod tests {
         };
         let source = StagingSource {
             staging_dir: path.clone(),
-            staging_root: path.clone(),
+            staging_root: path.clone().into(),
             cloud: None,
             restore_pin: None,
             keystore: Arc::new(keystore),
@@ -27460,6 +27722,10 @@ mod tests {
             Some(&journal),
             Some(&published_head)
         ));
+        // The staging engine's id minter cannot return an error. The run
+        // has already drawn from the same source, so a failure here means
+        // the OS lost its CSPRNG mid-run, and the resulting panic is answered
+        // as an internal_error by the management dispatcher.
         let mut mint = || {
             let mut id = [0u8; 16];
             getrandom::getrandom(&mut id).expect("OS CSPRNG");
@@ -29167,7 +29433,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(capture_failure_gate_holds(&state, environment));
+        assert!(capture_failure_gate_holds(&state, environment) == Some(true));
 
         let inputs = due_capture_inputs();
         let prepared = prepare_scheduler_capture(&state, &inputs, move |_| params)
@@ -29536,7 +29802,6 @@ mod tests {
             state.keystore.as_ref().unwrap(),
             &keystore,
             &generation,
-            &[generation.pub_id],
             "delete_pending_reuse",
             &[refused],
         )
@@ -29590,7 +29855,6 @@ mod tests {
             state.keystore.as_ref().unwrap(),
             &keystore,
             &generation,
-            &[generation.pub_id],
             "delete_pending_reuse",
             &[refused],
         )
@@ -29646,7 +29910,6 @@ mod tests {
             state.keystore.as_ref().unwrap(),
             &keystore,
             &generation,
-            &[generation.pub_id],
             &code,
             &object_ids,
         )
@@ -29879,7 +30142,7 @@ mod tests {
 
         let source = StagingSource {
             staging_dir: current,
-            staging_root,
+            staging_root: staging_root.into(),
             cloud: None,
             restore_pin: None,
             keystore: Arc::clone(&keystore),
@@ -29993,7 +30256,7 @@ mod tests {
         });
         let environment = capture_environment_token(&state, &params);
         assert!(
-            !capture_failure_gate_holds(&state, environment),
+            capture_failure_gate_holds(&state, environment) == Some(false),
             "a missing historical environment cannot satisfy the real gate"
         );
         let mut inputs = due_capture_inputs();
@@ -30547,6 +30810,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn only_a_typed_stale_head_refusal_is_retried_by_a_signed_op() {
+        assert!(is_stale_control_head_refusal(
+            r#"{"code":"control_head_mismatch"}"#
+        ));
+        assert!(is_stale_control_head_refusal(
+            r#"{"error":"control_head_stale"}"#
+        ));
+        assert!(is_stale_control_head_refusal("control_head_mismatch"));
+        // Free text that mentions a head or staleness is not the typed code.
+        assert!(!is_stale_control_head_refusal(
+            r#"{"code":"quota_below_used","detail":"stale usage head"}"#
+        ));
+        assert!(!is_stale_control_head_refusal("header too large"));
+    }
+
     /// A cloud reader that panics, standing in for any op that hits a broken
     /// invariant mid-run.
     struct PanickingCloud;
@@ -30666,21 +30945,6 @@ mod tests {
     }
 }
 
-fn manifest_seal_refusal(error: engram_core::envelope::EnvelopeError) -> (String, String) {
-    match error {
-        engram_core::envelope::EnvelopeError::ManifestExceedsUploadLimit { sealed_size, limit } => {
-            (
-                "manifest_exceeds_upload_limit".into(),
-                format!("sealing manifest: sealed_size={sealed_size} limit={limit}"),
-            )
-        }
-        other => (
-            "capture_failed".into(),
-            format!("sealing manifest: {other:?}"),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod manifest_upload_limit_tests {
     use super::manifest_seal_refusal;
@@ -30700,12 +30964,19 @@ mod manifest_upload_limit_tests {
         };
         let error = seal(&[4; 32], &ctx, &[5; 24], &vec![0; 5 * 1024 * 1024])
             .expect_err("manifest larger than edge buffer");
-        assert_eq!(
-            manifest_seal_refusal(error),
-            (
-                "manifest_exceeds_upload_limit".into(),
-                format!("sealing manifest: sealed_size=6291499 limit={EDGE_OBJECT_WIRE_LIMIT}"),
-            )
+        // The sealed size depends on the envelope's framing, so the test pins
+        // the shape and the bound rather than one byte count.
+        let (code, message) = manifest_seal_refusal(error);
+        assert_eq!(code, "manifest_exceeds_upload_limit");
+        let sealed_size: u64 = message
+            .strip_prefix("sealing manifest: sealed_size=")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|size| size.parse().ok())
+            .unwrap_or_else(|| panic!("no sealed size in {message:?}"));
+        assert!(sealed_size > EDGE_OBJECT_WIRE_LIMIT as u64, "{message}");
+        assert!(
+            message.ends_with(&format!(" limit={EDGE_OBJECT_WIRE_LIMIT}")),
+            "{message}"
         );
         assert_eq!(
             manifest_seal_refusal(EnvelopeError::OverCap).0,
@@ -30789,28 +31060,18 @@ mod manifest_closure_limit_tests {
         let refusal = seal(&[4; 32], &ctx, &[5; 24], &body)
             .map_err(manifest_seal_refusal)
             .unwrap_err();
-        assert_eq!(
-            refusal,
-            (
-                "manifest_exceeds_upload_limit".into(),
-                format!("sealing manifest: sealed_size=6291499 limit={EDGE_OBJECT_WIRE_LIMIT}"),
-            )
+        let (code, message) = refusal;
+        assert_eq!(code, "manifest_exceeds_upload_limit");
+        let sealed_size: u64 = message
+            .strip_prefix("sealing manifest: sealed_size=")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|size| size.parse().ok())
+            .unwrap_or_else(|| panic!("no sealed size in {message:?}"));
+        assert!(sealed_size > EDGE_OBJECT_WIRE_LIMIT as u64, "{message}");
+        assert!(
+            message.ends_with(&format!(" limit={EDGE_OBJECT_WIRE_LIMIT}")),
+            "{message}"
         );
-    }
-}
-
-fn install_health_refresh(
-    cache: &std::sync::RwLock<HealthSnapshot>,
-    prior_publish: PublishHealth,
-    mut snapshot: HealthSnapshot,
-) {
-    if let Ok(mut guard) = cache.write() {
-        // Publish events can arrive while SQLite is being read. Keep those newer
-        // events rather than replacing them with the earlier durable observation.
-        if guard.publish != prior_publish {
-            snapshot.publish = guard.publish;
-        }
-        *guard = snapshot;
     }
 }
 
