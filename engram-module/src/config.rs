@@ -51,11 +51,20 @@ pub enum ConfigError {
 /// Strip // and /* */ comments (JSONC per fleet convention) outside
 /// strings, then parse strictly — unknown keys fail loud.
 pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
-    if !path.exists() {
-        return Ok(None); // absent config = defaults, honestly reported
-    }
-    let raw = std::fs::read_to_string(path).map_err(ConfigError::Unreadable)?;
-    let json = strip_comments(&raw);
+    // Only a file that is genuinely absent means defaults. `Path::exists`
+    // answers false for ANY stat failure, so a config behind a directory this
+    // process cannot search read as absent and silently became defaults.
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ConfigError::Unreadable(error)),
+    };
+    let json = strip_comments(&raw)?;
+    // serde_json keeps the LAST of two equal keys without a word, so a config
+    // that names a key twice would run on whichever copy happens to be lower in
+    // the file. Refuse it instead, like any other ambiguous config.
+    serde_json::from_str::<DuplicateKeyCheck>(&json)
+        .map_err(|e| ConfigError::Malformed(e.to_string()))?;
     let v: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| ConfigError::Malformed(e.to_string()))?;
     let obj = v
@@ -71,6 +80,14 @@ pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
                     .ok_or_else(|| ConfigError::Malformed("workerUrl must be a string".into()))?;
                 let url = reqwest::Url::parse(s)
                     .map_err(|_| ConfigError::Malformed("workerUrl must be a valid URL".into()))?;
+                // Every route is built by appending a path to this string, so a
+                // query or fragment would end up in the middle of each request
+                // URL (or swallow the path entirely after a `#`).
+                if url.query().is_some() || url.fragment().is_some() {
+                    return Err(ConfigError::Malformed(
+                        "workerUrl must not carry a query or fragment".into(),
+                    ));
+                }
                 let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
                 if url.host_str().is_none()
                     || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
@@ -254,7 +271,62 @@ pub fn read_jwt(path: &Path) -> Result<String, std::io::Error> {
     Ok(std::fs::read_to_string(path)?.trim().to_string())
 }
 
-fn strip_comments(s: &str) -> String {
+/// Walks a JSON document only to refuse an object that names a key twice, at
+/// any depth.
+struct DuplicateKeyCheck;
+
+impl<'de> serde::Deserialize<'de> for DuplicateKeyCheck {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DuplicateKeyCheck;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<DuplicateKeyCheck>()?.is_some() {}
+                Ok(DuplicateKeyCheck)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate key `{key}`")));
+                    }
+                    map.next_value::<DuplicateKeyCheck>()?;
+                }
+                Ok(DuplicateKeyCheck)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn strip_comments(s: &str) -> Result<String, ConfigError> {
     let mut chars = s.chars().peekable();
     let mut out = String::with_capacity(s.len());
     let mut in_string = false;
@@ -281,21 +353,29 @@ fn strip_comments(s: &str) -> String {
             }
         } else if ch == '/' && chars.peek() == Some(&'*') {
             chars.next();
+            let mut closed = false;
             while let Some(next) = chars.next() {
                 if next == '*' && chars.peek() == Some(&'/') {
                     chars.next();
+                    closed = true;
                     break;
                 }
                 if next == '\n' {
                     out.push(next);
                 }
             }
+            // An unclosed comment would swallow the rest of the file, and a
+            // document that is still valid JSON without its tail would load
+            // as a config the user never wrote.
+            if !closed {
+                return Err(ConfigError::Malformed("unterminated /* comment".into()));
+            }
             out.push(' ');
         } else {
             out.push(ch);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -305,7 +385,8 @@ mod tests {
     #[test]
     fn comments_preserve_unicode_and_escapes() {
         let input = "{ /* café */ \"jwtPath\": \"/home/jörg/日本\\\\jwt\" // résumé\n}";
-        let value: serde_json::Value = serde_json::from_str(&strip_comments(input)).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&strip_comments(input).unwrap()).unwrap();
         assert_eq!(value["jwtPath"], "/home/jörg/日本\\jwt");
     }
 
@@ -435,6 +516,72 @@ mod tests {
         assert!(load(Path::new("/nonexistent/engram.jsonc"))
             .unwrap()
             .is_none());
+    }
+
+    /// Only a genuinely absent file means defaults. A config this process
+    /// cannot reach (here, behind a directory it may not search) is an error,
+    /// not an empty config.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_config_is_unreadable_not_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "engram-cfg-locked-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engram.jsonc");
+        std::fs::write(&path, r#"{"meteredUploadOptin": true}"#).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let loaded = load(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(loaded, Err(ConfigError::Unreadable(_))),
+            "{loaded:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_named_twice_is_refused_at_any_depth() {
+        for body in [
+            r#"{"workerUrl": "https://a.example", "workerUrl": "https://b.example"}"#,
+            r#"{"restoreKinds": {"session": [{"module": "a", "module": "b", "paths": ["x"]}]}}"#,
+        ] {
+            let p = tmp("dup.jsonc", body);
+            assert!(
+                matches!(load(&p), Err(ConfigError::Malformed(ref m)) if m.contains("duplicate key")),
+                "{body}"
+            );
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn worker_url_with_query_or_fragment_is_refused() {
+        for url in [
+            "https://worker.example/?token=1",
+            "https://worker.example/#frag",
+        ] {
+            let p = tmp(
+                "query.jsonc",
+                &serde_json::json!({"workerUrl": url}).to_string(),
+            );
+            assert!(matches!(load(&p), Err(ConfigError::Malformed(_))), "{url}");
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unterminated_block_comment_is_malformed() {
+        let p = tmp(
+            "comment.jsonc",
+            "{\"jwtPath\": \"/j\"} /* \"meteredUploadOptin\": true }",
+        );
+        assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]
