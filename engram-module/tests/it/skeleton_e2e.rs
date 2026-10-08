@@ -33,6 +33,7 @@ use support::*;
 /// backup.status answers the honest not-enrolled shape.
 #[tokio::test]
 async fn skeleton_round_trips_backup_status_over_the_wire() {
+    let _kdf_slot = crate::support::kdf();
     let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
 
     let frame = route_request(
@@ -59,6 +60,7 @@ async fn skeleton_round_trips_backup_status_over_the_wire() {
 /// enrollment does not exist; unknown methods are named.
 #[tokio::test]
 async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
+    let _kdf_slot = crate::support::kdf();
     let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
 
     for (corr, method) in [
@@ -112,6 +114,7 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
 /// backup.run (device_seq advances).
 #[tokio::test]
 async fn enroll_and_backup_over_the_wire() {
+    let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route_channel) = open_engram_route_with_storage().await;
 
     // Pre-enroll: status says not enrolled, store ready.
@@ -424,6 +427,7 @@ async fn enroll_and_backup_over_the_wire() {
 /// accidental over-fetch fail, while the selected entry still restores.
 #[tokio::test]
 async fn selective_restore_filters_entries_and_fails_closed() {
+    let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
     let frame = route_request(
@@ -901,6 +905,7 @@ fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {
 /// passed.
 #[tokio::test]
 async fn verify_catches_corruption() {
+    let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
     // Enroll + one generation.
@@ -1016,6 +1021,7 @@ async fn verify_catches_corruption() {
 /// discovered module's tree back byte-identical.
 #[tokio::test]
 async fn fleet_discovery_backup() {
+    let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
     // Enroll.
@@ -1168,6 +1174,7 @@ async fn fleet_discovery_backup() {
 /// not measure a machine's speed.
 #[tokio::test]
 async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
+    let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
 
     // Enroll + stage one local generation so backup.publish has work.
@@ -1409,6 +1416,7 @@ async fn agent_refusal(
 }
 #[tokio::test]
 async fn agent_sync_direct_and_unbound_callers_over_open_engram_route() {
+    let _kdf_slot = crate::support::kdf();
     let (daemon, _module, mut management, route) = open_engram_route_with_storage().await;
     let enrolled = agent_rpc(
         &mut management,
@@ -1495,12 +1503,14 @@ static AGENT_SYNC_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn agent_sync_reserved_callers_caps_tampering_and_retries() {
+    let _kdf_slot = crate::support::kdf();
     let _serial = AGENT_SYNC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     agent_sync_daemon_scenario(false);
 }
 
 #[test]
 fn agent_sync_control_head_resync_without_manual_sync() {
+    let _kdf_slot = crate::support::kdf();
     let _serial = AGENT_SYNC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     agent_sync_daemon_scenario(true);
 }

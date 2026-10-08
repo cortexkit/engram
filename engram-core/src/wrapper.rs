@@ -270,11 +270,16 @@ pub fn open_wrapper(
 }
 
 #[cfg(test)]
+#[path = "test_support.rs"]
+pub(crate) mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn security_regression_recovery_code_is_zeroizing() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[7; 16]);
         assert!(std::any::type_name_of_val(&code).starts_with("zeroize::Zeroizing<"));
         let canonical = normalize_code(&code).unwrap();
@@ -283,6 +288,7 @@ mod tests {
 
     #[test]
     fn wrapper_plaintext_is_zeroizing() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[7; 16]);
         let wire = seal_wrapper(
             &code,
@@ -343,6 +349,7 @@ mod tests {
     /// open_wrapper minus bounds.)
     #[test]
     fn below_floor_claim_is_hostile() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[1; 16]);
         let wire = seal_fast(&code, &[1; 16], &[2; 16], b"x");
         // The frame bound check fires before any KDF work, even with
@@ -384,6 +391,7 @@ mod tests {
 
     #[test]
     fn code_generate_normalize_roundtrip() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[0x42; 16]);
         assert_eq!(code.len(), 26 + 2 + 6, "26+2 symbols in 7 groups of 4");
         let canonical = normalize_code(&code).unwrap();
@@ -396,6 +404,7 @@ mod tests {
 
     #[test]
     fn code_typo_caught_before_kdf() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[0x42; 16]);
         // Flip one payload symbol to a different valid symbol.
         let mut chars: Vec<char> = code.chars().collect();
@@ -409,6 +418,7 @@ mod tests {
 
     #[test]
     fn wrapper_roundtrip_and_wrong_code() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[7; 16]);
         let wire = seal_fast(&code, &[1; 16], &[2; 16], b"bmk-payload");
         assert_eq!(
@@ -427,6 +437,7 @@ mod tests {
     /// account or keyset fails (server cannot splice wrappers).
     #[test]
     fn cross_account_splice_fails() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[7; 16]);
         let wire = seal_fast(&code, &[1; 16], &[2; 16], b"payload");
         assert_eq!(
@@ -443,6 +454,7 @@ mod tests {
     /// any KDF work; write floors are refused at seal.
     #[test]
     fn param_bounds_enforced() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[7; 16]);
         // Hostile claim on open.
         let mut wire = seal_fast(&code, &[1; 16], &[2; 16], b"x");
@@ -460,6 +472,7 @@ mod tests {
 
     #[test]
     fn frame_tamper_fails() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[7; 16]);
         let mut wire = seal_fast(&code, &[1; 16], &[2; 16], b"payload");
         wire[5] ^= 1; // wrapper_epoch bit — part of frame = AAD
@@ -473,6 +486,7 @@ mod tests {
     /// end. ~2s of Argon2id; one test carries that cost deliberately.
     #[test]
     fn floor_params_production_roundtrip() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let code = generate_code(&[3; 16]);
         let wire = seal_wrapper(
             &code,
@@ -496,6 +510,7 @@ mod regression_tests {
     use super::*;
     #[test]
     fn seal_rejects_parameters_above_open_ceiling() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         for params in [
             ArgonParams {
                 m_kib: ARGON_M_CEIL_KIB + 1,
@@ -518,6 +533,7 @@ mod regression_tests {
     }
     #[test]
     fn non_ascii_recovery_symbols_are_rejected() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let payload = "A".repeat(26);
         let digest = blake3::hash(payload.as_bytes());
         let code = format!(

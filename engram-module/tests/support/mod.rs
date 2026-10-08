@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+#[path = "../../../engram-core/src/test_support.rs"]
+mod kdf_support;
+pub(crate) use kdf_support::kdf;
+
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 
 use serde_json::Value;

@@ -244,6 +244,7 @@ mod tests {
 
     #[test]
     fn security_regression_secret_types_zeroize_on_drop() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         use std::marker::PhantomData;
         struct Marker<T>(PhantomData<T>);
         trait Detect {
@@ -296,6 +297,7 @@ mod tests {
     /// chain commitment — recovery and enrollment agree.
     #[test]
     fn genesis_ceremony_end_to_end() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let out = create_account([0xAA; 16], entropy(), ArgonParams::default(), 1).unwrap();
 
         // The chain verifies and carries the epoch-0 commitment.
@@ -326,6 +328,7 @@ mod tests {
     /// Enrollment MITM: a substituted BMK fails the commitment gate.
     #[test]
     fn enrollment_rejects_substituted_bmk() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let out = create_account([0xAA; 16], entropy(), ArgonParams::default(), 1).unwrap();
         let state = verify_chain(std::slice::from_ref(&out.genesis)).unwrap();
 
@@ -341,6 +344,7 @@ mod tests {
 
     #[test]
     fn payload_parser_rejects_malformed() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         assert!(parse_wrapper_payload(b"short").is_none());
         // Oversized count claim.
         let mut p = vec![0u8; 16];
@@ -635,6 +639,7 @@ mod recover_tests {
 
     #[test]
     fn total_loss_round_trip() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let (out, account_id, chain) = fixture();
         let rec = recover_account(
             &chain,
@@ -659,6 +664,7 @@ mod recover_tests {
 
     #[test]
     fn recovery_retry_and_fresh_store_reproduce_exact_bootstrap_identity() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let (out, account_id, chain) = fixture();
         let first = recover_account(
             &chain,
@@ -719,6 +725,7 @@ mod recover_tests {
 
     #[test]
     fn foreign_record_at_witnessed_recovery_sequence_is_refused() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let (out, account_id, chain) = fixture();
         let prepared = recover_account(
             &chain,
@@ -757,6 +764,7 @@ mod recover_tests {
 
     #[test]
     fn stale_recovery_code_after_authority_rotation_is_refused() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let (out, account_id, mut chain) = fixture();
         let new_recovery = SigningKey::from_bytes(&[0xA5; 32]);
         let rotate = sign_record(
@@ -789,6 +797,7 @@ mod recover_tests {
 
     #[test]
     fn rejection_matrix() {
+        let _kdf_slot = crate::wrapper::test_support::kdf();
         let (out, account_id, chain) = fixture();
         // Wrong code.
         assert_eq!(

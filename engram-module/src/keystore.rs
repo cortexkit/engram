@@ -648,6 +648,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn keystore_temp_and_new_data_directory_are_private() {
+        let _kdf_slot = crate::test_support::kdf();
         use std::os::unix::fs::PermissionsExt;
         let root = tempdir();
         let dir = root.join("new/data");
@@ -690,6 +691,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn directory_sync_failure_is_reported_after_create_and_replace() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let file = KeystoreFile::new(&dir);
         let out = genesis();
@@ -712,6 +714,7 @@ mod tests {
 
     #[test]
     fn sequential_creation_and_mutations_preserve_existing_behavior() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
         assert!(kf.load().unwrap().is_none());
@@ -741,6 +744,7 @@ mod tests {
 
     #[test]
     fn a_synced_root_writes_head_sequence_generation_and_roster_together() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
         kf.store_genesis(
@@ -782,6 +786,7 @@ mod tests {
     /// persisted root stays an idempotent success.
     #[test]
     fn a_different_head_at_the_persisted_sequence_is_refused_as_rollback() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
         kf.store_genesis(
@@ -834,6 +839,7 @@ mod tests {
     /// The keystore's Debug form names which secrets exist, never their bytes.
     #[test]
     fn debug_output_never_contains_secret_material() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
         kf.store_genesis(
@@ -861,6 +867,7 @@ mod tests {
 
     #[test]
     fn concurrent_create_has_exactly_one_winner_without_clobber() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let mut out = genesis();
         // A large payload keeps both threads between the initial existence
@@ -905,6 +912,7 @@ mod tests {
 
     #[test]
     fn concurrent_mutations_preserve_control_head_and_account_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let file = KeystoreFile::new(&dir);
         file.store_genesis(
@@ -954,6 +962,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn loosened_mode_refuses_to_load() {
+        let _kdf_slot = crate::test_support::kdf();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
@@ -979,6 +988,7 @@ mod tests {
     /// downgrade, and `pending_device_seed` has no second copy anywhere.
     #[test]
     fn an_unknown_field_written_by_a_newer_build_survives_a_mutation_here() {
+        let _kdf_slot = crate::test_support::kdf();
         let dir = tempdir();
         let file = KeystoreFile::new(&dir);
         file.store_genesis(
