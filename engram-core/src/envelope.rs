@@ -486,13 +486,15 @@ pub fn open(
         return Err(EnvelopeError::ObjectCorrupt);
     }
     let payload = &plaintext[fmt::PLAINTEXT_PREFIX_LEN..payload_end as usize];
-    let unpadded_ct = payload_end
+    payload_end
         .checked_add(fmt::TAG_LEN as u64)
         .ok_or(EnvelopeError::ObjectCorrupt)?;
-    if bucket_ct_len_for(expected.object_type, unpadded_ct) != Some(header.ct_len)
-        || plaintext[payload_end as usize..]
-            .iter()
-            .any(|byte| *byte != 0)
+    // Bucket sizing is a changing write policy, not a read invariant: retained
+    // and reused objects may use an older table. The AEAD authenticates ct_len,
+    // and read-side caps still apply. Padding has always been written as zeros.
+    if plaintext[payload_end as usize..]
+        .iter()
+        .any(|byte| *byte != 0)
     {
         return Err(EnvelopeError::ObjectCorrupt);
     }
@@ -537,11 +539,40 @@ mod tests {
     const NONCE: [u8; 24] = [0x11; 24];
 
     #[test]
+    fn open_accepts_page_map_in_legacy_one_mib_bucket() {
+        const MIB: usize = 1024 * 1024;
+        let c = ctx(ObjectType::PageMap, Encoding::Raw);
+        let content = vec![0xA5; 5 * MIB + 4096];
+        let unpadded_ct = fmt::PLAINTEXT_PREFIX_LEN + content.len() + fmt::TAG_LEN;
+        // Earlier PageMap writers used 1 MiB steps above 5 MiB. Construct
+        // their authenticated frame directly rather than using today's seal.
+        let legacy_ct_len = unpadded_ct.div_ceil(MIB) * MIB;
+        assert_eq!(legacy_ct_len, 6 * MIB);
+        let mut plaintext = Vec::with_capacity(legacy_ct_len - fmt::TAG_LEN);
+        plaintext.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        plaintext.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        plaintext.extend_from_slice(&content);
+        plaintext.resize(legacy_ct_len - fmt::TAG_LEN, 0);
+        let header = encode_header(&c, &NONCE, legacy_ct_len as u64);
+        let key = object_key(&BMK, &c);
+        let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&NONCE),
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .unwrap();
+        let mut wire = header;
+        wire.extend_from_slice(&ciphertext);
+        assert_eq!(open(&BMK, &c, &wire).unwrap(), content);
+    }
+
+    #[test]
     fn security_regression_authenticated_bad_framing_rejects() {
         let c = ctx(ObjectType::Chunk, Encoding::Raw);
-        for (encoded_len, ct_len, nonzero_pad) in
-            [(u64::MAX, 4096, false), (1, 4096, true), (1, 8192, false)]
-        {
+        for (encoded_len, ct_len, nonzero_pad) in [(u64::MAX, 4096, false), (1, 4096, true)] {
             let mut pt = vec![0; ct_len - fmt::TAG_LEN];
             pt[..8].copy_from_slice(&encoded_len.to_le_bytes());
             pt[8..16].copy_from_slice(&1u64.to_le_bytes());
