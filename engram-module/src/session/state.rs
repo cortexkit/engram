@@ -150,21 +150,25 @@ fn history_entries(
     target: &CloudTarget,
     ks: &Keystore,
     commit: &SessionCommit,
-) -> Result<Vec<SessionIndexEntry>, String> {
-    let mut entries = Vec::new();
+    mut visit: impl FnMut(SessionIndexEntry) -> Result<(), String>,
+) -> Result<(), String> {
     for reference in commit
         .closed_super_indexes
         .iter()
         .chain(commit.open_super_index.iter())
     {
         for leaf in read_index(target, ks, reference, Level::Super)?.entries {
-            entries.extend(read_index(target, ks, &leaf.obj, Level::Leaf)?.entries);
+            for entry in read_index(target, ks, &leaf.obj, Level::Leaf)?.entries {
+                visit(entry)?;
+            }
         }
     }
     if let Some(reference) = &commit.open_leaf {
-        entries.extend(read_index(target, ks, reference, Level::Leaf)?.entries);
+        for entry in read_index(target, ks, reference, Level::Leaf)?.entries {
+            visit(entry)?;
+        }
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// Find archived signed token headers for checking publication ancestry.
@@ -174,27 +178,34 @@ pub fn archive_refs(
     ks: &Keystore,
     reference: &CommitRef,
 ) -> Result<Vec<ObjRef>, String> {
-    Ok(
-        history_entries(target, ks, &read_commit(target, ks, reference)?)?
-            .into_iter()
-            .filter(|entry| entry.kind == ChildKind::HeaderArchive)
-            .map(|entry| entry.obj)
-            .collect(),
-    )
+    let mut archives = Vec::new();
+    history_entries(target, ks, &read_commit(target, ks, reference)?, |entry| {
+        if entry.kind == ChildKind::HeaderArchive {
+            archives.push(entry.obj);
+        }
+        Ok(())
+    })?;
+    Ok(archives)
 }
 
-pub fn read_bytes(
+pub fn read_records(
     target: &CloudTarget,
     ks: &Keystore,
     body: &engram_core::cloud::token::TokenBody,
-) -> Result<Vec<u8>, String> {
+) -> Result<
+    (
+        Vec<super::records::Record>,
+        std::collections::BTreeMap<String, u64>,
+    ),
+    String,
+> {
     let mut bytes = Vec::new();
     if let Some(reference) = &body.folded_commit {
         let commit = read_commit(target, ks, reference)?;
         if commit.folded_seq > body.last_seq {
             return Err("session_fold_sequence_invalid".into());
         }
-        for entry in history_entries(target, ks, &commit)? {
+        history_entries(target, ks, &commit, |entry| {
             let kind = match entry.kind {
                 ChildKind::Slab => ObjectType::Slab,
                 ChildKind::HeaderArchive => SESSION_ARCHIVE_OBJECT_TYPE,
@@ -204,7 +215,8 @@ pub fn read_bytes(
             if entry.kind == ChildKind::Slab {
                 bytes.extend(raw);
             }
-        }
+            Ok(())
+        })?;
         if let Some(reference) = &commit.open_slab {
             bytes.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
         }
@@ -212,8 +224,9 @@ pub fn read_bytes(
     for reference in &body.tails {
         bytes.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
     }
-    super::records::stream_ends(&super::records::decode(&bytes)?)?;
-    Ok(bytes)
+    let records = super::records::decode(&bytes)?;
+    let offsets = super::records::stream_ends(&records)?;
+    Ok((records, offsets))
 }
 
 #[derive(Debug)]
@@ -320,6 +333,23 @@ fn empty_state() -> SessionCommit {
     }
 }
 
+fn tails_match(raw: &[u8], tails: &[ObjRef]) -> bool {
+    let mut remaining = raw;
+    for reference in tails {
+        let Ok(len) = usize::try_from(reference.raw_len) else {
+            return false;
+        };
+        let Some(bytes) = remaining.get(..len) else {
+            return false;
+        };
+        if *blake3::hash(bytes).as_bytes() != reference.digest {
+            return false;
+        }
+        remaining = &remaining[len..];
+    }
+    remaining.is_empty()
+}
+
 /// Close the old leaf as it stands if the new children do not fit. Closing a
 /// full super carries it into a slot; no already-closed index is rewritten.
 fn rollover(
@@ -371,7 +401,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     archives: &[ObjRef],
     limits: FoldLimits,
 ) -> Result<IncrementalFoldPlan, FoldError> {
-    if body.tails.len() > 256 || archives.len() > 1 {
+    if body.tails.len() > engram_core::cloud::token::MAX_TOKEN_TAILS || archives.len() > 1 {
         return Err("session_fold_input_exceeded".into());
     }
     let mut state = body
@@ -425,9 +455,13 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         });
     }
     if state.folded_seq < body.last_seq {
-        match store.read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq) {
-            Ok(raw) => input.extend(raw),
-            Err(_) => {
+        let local = store
+            .read_session_wal(body.session_ref, state.folded_seq + 1, body.last_seq)
+            .ok()
+            .filter(|raw| tails_match(raw, &body.tails));
+        match local {
+            Some(raw) => input.extend(raw),
+            None => {
                 for reference in &body.tails {
                     input.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
                 }
@@ -446,7 +480,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         return Err("session_fold_record_count_invalid".into());
     }
     let slabs = repack(&records, first_seq, limits.tail_byte_budget)?;
-    if slabs.len() > 257 {
+    if slabs.len() > engram_core::cloud::token::MAX_TOKEN_TAILS + 1 {
         return Err("session_fold_input_exceeded".into());
     }
     let full_count = slabs.len().saturating_sub(1);
@@ -469,9 +503,6 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
                     encoding: Encoding|
      -> Result<ObjRef, FoldError> {
         let seq = writer.consume_claim_seq();
-        writer
-            .persist_claim_seq(store)
-            .map_err(|error| error.to_string())?;
         let mut material = body.session_ref.to_vec();
         material.extend_from_slice(&seq.to_le_bytes());
         material.extend_from_slice(domain);
@@ -569,6 +600,12 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         key_epoch: epoch,
         encoding_id: Encoding::Raw as u8,
     };
+    // No object leaves this planner until the complete allocation is durable.
+    // A crash during sealing can reuse these unused sequences, but a returned
+    // plan must never reuse an identity that could already have reached cloud.
+    writer
+        .persist_claim_seq(store)
+        .map_err(|error| error.to_string())?;
     Ok(IncrementalFoldPlan {
         previous_folded_seq,
         state,
@@ -663,14 +700,16 @@ pub(crate) mod tests {
             panic!("folds must use the batched uploader")
         }
     }
-    fn store() -> (std::path::PathBuf, engram_store::EngramStore) {
+    fn store() -> (crate::session::TestDirectory, engram_store::EngramStore) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "engram-fold-{}-{}",
+            "engram-fold-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let store = engram_store::EngramStore::open(&StorageDescriptor {
@@ -682,7 +721,7 @@ pub(crate) mod tests {
             },
         })
         .unwrap();
-        (dir, store)
+        (crate::session::TestDirectory(dir), store)
     }
     fn body() -> engram_core::cloud::token::TokenBody {
         use engram_core::cloud::token::{TokenBody, TokenHints, TOKEN_FMT};
@@ -716,6 +755,94 @@ pub(crate) mod tests {
                 .collect::<String>()
         )
     }
+
+    #[test]
+    fn fold_refuses_local_records_that_disagree_with_authenticated_tails() {
+        let server = Server::new();
+        let ks = keystore();
+        let (dir, store) = store();
+        let mut body = body();
+        let raw = super::super::records::encode(&super::super::records::Record {
+            stream: "host".into(),
+            offset: 0,
+            bytes: b"local".to_vec(),
+        })
+        .unwrap();
+        body.last_seq = store.append_session_wal(body.session_ref, &raw).unwrap();
+        body.tails.push(ObjRef {
+            digest: [42; 32],
+            raw_len: raw.len() as u64,
+            ..reference(88)
+        });
+        let mut writer = WriterLoop::new(
+            body.session_ref,
+            StoreWalSource::new(&store, body.session_ref),
+            NoUpload,
+            std::time::Instant::now(),
+        );
+        assert!(plan_incremental_fold(
+            &server.target,
+            &ks,
+            &body,
+            &mut writer,
+            &store,
+            &[],
+            FoldLimits::production()
+        )
+        .is_err());
+        assert_eq!(store.writer_claim_seq(body.session_ref).unwrap(), None);
+        drop(writer);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn returned_fold_plan_has_reserved_every_upload_identity_durably() {
+        let server = Server::new();
+        let ks = keystore();
+        let (dir, store) = store();
+        let mut body = body();
+        let mut records = Vec::new();
+        for _ in 0..4 {
+            append(&store, &mut body, &mut records, 900_000);
+        }
+        let mut writer = WriterLoop::new(
+            body.session_ref,
+            StoreWalSource::new(&store, body.session_ref),
+            NoUpload,
+            std::time::Instant::now(),
+        );
+        let plan = plan_incremental_fold(
+            &server.target,
+            &ks,
+            &body,
+            &mut writer,
+            &store,
+            &[],
+            FoldLimits::production(),
+        )
+        .unwrap();
+        let last = plan
+            .uploads
+            .iter()
+            .map(|upload| upload.claim_seq)
+            .max()
+            .unwrap();
+        assert_eq!(
+            store.writer_claim_seq(body.session_ref).unwrap(),
+            Some(last)
+        );
+        assert_eq!(writer.last_claim_seq(), last);
+        assert!(!server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _, _)| method == "PUT"));
+        drop(writer);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     fn append(
         store: &engram_store::EngramStore,
         body: &mut engram_core::cloud::token::TokenBody,
@@ -727,12 +854,13 @@ pub(crate) mod tests {
             offset: records.iter().map(|record| record.bytes.len() as u64).sum(),
             bytes: vec![records.len() as u8; size],
         };
-        body.last_seq = store
-            .append_session_wal(
-                body.session_ref,
-                &super::super::records::encode(&record).unwrap(),
-            )
-            .unwrap();
+        let raw = super::super::records::encode(&record).unwrap();
+        body.last_seq = store.append_session_wal(body.session_ref, &raw).unwrap();
+        body.tails.push(ObjRef {
+            raw_len: raw.len() as u64,
+            digest: *blake3::hash(&raw).as_bytes(),
+            ..reference(body.last_seq as u8)
+        });
         records.push(record);
     }
 
@@ -754,7 +882,12 @@ pub(crate) mod tests {
         }
         compact(&server.target, &ks, &mut body, &mut writer, &store).unwrap();
         let old = read_commit(&server.target, &ks, body.folded_commit.as_ref().unwrap()).unwrap();
-        let carried = history_entries(&server.target, &ks, &old).unwrap();
+        let mut carried = Vec::new();
+        history_entries(&server.target, &ks, &old, |entry| {
+            carried.push(entry);
+            Ok(())
+        })
+        .unwrap();
         assert!(carried.iter().any(|entry| entry.kind == ChildKind::Slab));
         append(&store, &mut body, &mut records, 200_000);
         server.requests.lock().unwrap().clear();
@@ -819,11 +952,7 @@ pub(crate) mod tests {
         }
         body.folded_commit = Some(plan.commit_ref);
         body.tails.clear();
-        assert_eq!(
-            super::super::records::decode(&read_bytes(&server.target, &ks, &body).unwrap())
-                .unwrap(),
-            records
-        );
+        assert_eq!(read_records(&server.target, &ks, &body).unwrap().0, records);
         drop(writer);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -912,13 +1041,14 @@ pub(crate) mod tests {
         upload_fold_plan(&server.target, &ks, body.session_ref, 1, &plan).unwrap();
         body.folded_commit = Some(plan.commit_ref);
         body.tails.clear();
-        assert_eq!(
-            super::super::records::decode(&read_bytes(&server.target, &ks, &body).unwrap())
-                .unwrap(),
-            records
-        );
-        let slab = history_entries(&server.target, &ks, &old)
-            .unwrap()
+        assert_eq!(read_records(&server.target, &ks, &body).unwrap().0, records);
+        let mut carried = Vec::new();
+        history_entries(&server.target, &ks, &old, |entry| {
+            carried.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        let slab = carried
             .into_iter()
             .find(|entry| entry.kind == ChildKind::Slab)
             .unwrap()
@@ -926,14 +1056,14 @@ pub(crate) mod tests {
         let path = object_path(&slab.object_id);
         let original = server.objects.lock().unwrap().remove(&path).unwrap();
         assert_eq!(
-            read_bytes(&server.target, &ks, &body).unwrap_err(),
+            read_records(&server.target, &ks, &body).unwrap_err(),
             object_error("session_object_missing", &slab.object_id)
         );
         let mut corrupt = original.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         server.objects.lock().unwrap().insert(path.clone(), corrupt);
         assert_eq!(
-            read_bytes(&server.target, &ks, &body).unwrap_err(),
+            read_records(&server.target, &ks, &body).unwrap_err(),
             object_error("session_object_corrupt", &slab.object_id)
         );
         server.objects.lock().unwrap().insert(path, original);

@@ -914,15 +914,28 @@ fn require_recorded_indexes<S: AccountRows>(
     rows: &S,
     ids: &[[u8; 16]],
 ) -> std::result::Result<(), RowsError> {
+    check_recorded_index_batches(ids, |keyed| {
+        rows.index_registrations(keyed).map(|rows| {
+            rows.into_iter()
+                .map(|row| row.is_some_and(|row| row.finalized))
+                .collect()
+        })
+    })
+}
+
+fn check_recorded_index_batches(
+    ids: &[[u8; 16]],
+    mut fetch: impl FnMut(&rows_sql::IdSet<256>) -> std::result::Result<Vec<bool>, RowsError>,
+) -> std::result::Result<(), RowsError> {
     if ids.len() > engram_core::cloud::token::MAX_PROTECTED_UNION {
         return Err(RowsError::InvalidInput("index_ids_cap_exceeded".into()));
     }
-    for id in ids {
-        if rows
-            .index_registration(id)?
-            .is_none_or(|registration| !registration.finalized)
-        {
-            return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+    for chunk in ids.chunks(rows_sql::SQL_BIND_PARAM_CAP) {
+        let keyed = rows_sql::IdSet::<256>::new(chunk.to_vec())?;
+        for finalized in fetch(&keyed)? {
+            if !finalized {
+                return Err(RowsError::Conflict("index_membership_unrecorded".into()));
+            }
         }
     }
     Ok(())
@@ -935,6 +948,24 @@ mod tests {
         Effect, IndexLevel, IndexRegistration, MemRows, ObjectState, SessionProvenance,
         SignedIndexDeclaration,
     };
+
+    #[test]
+    fn recorded_index_checks_use_bounded_keyed_reads() {
+        let ids = (0u64..181)
+            .map(|seq| {
+                let mut id = [0; 16];
+                id[..8].copy_from_slice(&seq.to_le_bytes());
+                id
+            })
+            .collect::<Vec<_>>();
+        let mut calls = Vec::new();
+        check_recorded_index_batches(&ids, |set| {
+            calls.push(set.as_slice().len());
+            Ok(vec![true; set.as_slice().len()])
+        })
+        .unwrap();
+        assert_eq!(calls, vec![90, 90, 1]);
+    }
 
     #[test]
     #[ignore = "starts the real Worker runtime; run explicitly after npm ci"]

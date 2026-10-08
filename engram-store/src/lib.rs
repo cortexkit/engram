@@ -1134,6 +1134,20 @@ const MIGRATIONS: &[Migration] = &[
         END;
         "#,
     },
+    Migration {
+        version: 48,
+        statements: r#"
+        -- Retry pacing survives writer reconstruction and process restart.
+        CREATE TABLE session_writer_schedule (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16),
+            retry_at_unix_ms INTEGER NOT NULL CHECK(retry_at_unix_ms>=0),
+            debounce_ms INTEGER NOT NULL CHECK(debounce_ms>=0)
+        ) STRICT;
+        -- Older binaries stored a server timestamp in a client-clock column.
+        -- Require a new authenticated lifetime observation after upgrading.
+        UPDATE lease_state SET renewal_deadline_unix_ms=NULL;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1285,8 +1299,8 @@ pub struct LeaseRow {
     pub last_token_hash: Option<[u8; 32]>,
     pub acquire_id: Option<[u8; 16]>,
     pub ack_through_seq: u64,
-    /// Last signed server lease expiry while active; after a renewal send
-    /// becomes uncertain, this is the durable deadline for abandoning authority.
+    /// Local-clock deadline derived from the server's remaining lease lifetime;
+    /// after an uncertain renewal, this survives restart to bound authority.
     pub renewal_deadline_unix_ms: Option<u64>,
 }
 
@@ -3486,6 +3500,34 @@ impl EngramStore {
         Ok(())
     }
 
+    /// Register a lineage only once. Retrying registration must not replace a
+    /// lease that has subsequently been acquired or advanced.
+    pub fn initialize_lease_state(&self, row: &LeaseRow) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO lease_state
+                (session_ref,state,classification_term,classification_token_hash,
+                 classification_cloud_durable,last_token_hash,acquire_id,ack_through_seq,
+                 pub_ok,renewal_deadline_unix_ms,updated_at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,unixepoch())
+                ON CONFLICT(session_ref) DO NOTHING",
+                params![
+                    row.session_ref,
+                    row.state.as_str(),
+                    row.classification_term.map(sql_u64).transpose()?,
+                    row.classification_token_hash,
+                    row.classification_cloud_durable.map(i64::from),
+                    row.last_token_hash,
+                    row.acquire_id,
+                    sql_u64(row.ack_through_seq)?,
+                    row.pub_ok.as_str(),
+                    row.renewal_deadline_unix_ms.map(sql_u64).transpose()?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Replace only the lease snapshot the driver loaded. Renewal does not hold
     /// the upload lane, so a concurrent release or publication must win over a
     /// stale network reply. The acknowledgement cursor is owned separately.
@@ -3525,7 +3567,6 @@ impl EngramStore {
             )?;
             Ok(changed == 1)
         })
-        .map_err(Into::into)
     }
 
     pub fn lease_loss_cause(
@@ -3550,6 +3591,29 @@ impl EngramStore {
                 ))),
             })
             .transpose()
+    }
+
+    pub fn writer_schedule(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<(u64, u64)>, EngramStoreError> {
+        self.inner.with_conn(|conn| conn.query_row(
+            "SELECT retry_at_unix_ms,debounce_ms FROM session_writer_schedule WHERE session_ref=?1",
+            params![session_ref], |row| Ok((row.get::<_,i64>(0)? as u64,row.get::<_,i64>(1)? as u64))
+        ).optional()).map_err(Into::into)
+    }
+
+    pub fn put_writer_schedule(
+        &self,
+        session_ref: [u8; 16],
+        retry_at: u64,
+        debounce_ms: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            conn.execute("INSERT INTO session_writer_schedule VALUES(?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET retry_at_unix_ms=excluded.retry_at_unix_ms,debounce_ms=excluded.debounce_ms",
+                params![session_ref,sql_u64(retry_at)?,sql_u64(debounce_ms)?])?;
+            Ok(())
+        })
     }
 
     pub fn put_lease_loss_cause(
@@ -3684,14 +3748,6 @@ impl EngramStore {
         })
     }
 
-    pub fn ack_through_seq(&self, session_ref: [u8; 16], ack: u64) -> Result<(), EngramStoreError> {
-        self.with_conn_fenced(|conn| {
-            conn.execute("UPDATE lease_state SET ack_through_seq = MAX(ack_through_seq, ?2), updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, sql_u64(ack)?])?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     pub fn put_writer_claim_seq(
         &self,
         session_ref: [u8; 16],
@@ -3814,6 +3870,33 @@ impl EngramStore {
                 .map(|value| value as u64)
             })
             .map_err(Into::into)
+    }
+
+    /// Stream one bounded tail from one SQLite cursor, without fetching the
+    /// whole backlog or issuing a query for every producer record.
+    pub fn read_session_wal_packed(
+        &self,
+        session_ref: [u8; 16],
+        from: u64,
+        through: u64,
+        budget: usize,
+    ) -> Result<(u64, Vec<u8>), EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut statement=conn.prepare("SELECT seq,bytes FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq")?;
+            let mut rows=statement.query(params![session_ref,sql_u64(from)?,sql_u64(through)?])?;
+            let mut bytes=Vec::new();
+            let mut next=from;
+            while let Some(row)=rows.next()? {
+                let seq=row.get::<_,i64>(0)? as u64;
+                if seq!=next { return Err(rusqlite::Error::QueryReturnedNoRows); }
+                let record=row.get::<_,Vec<u8>>(1)?;
+                if !bytes.is_empty() && bytes.len().saturating_add(record.len())>budget { break; }
+                bytes.extend(record);
+                next=seq.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+            }
+            if next==from { return Err(rusqlite::Error::QueryReturnedNoRows); }
+            Ok((next-1,bytes))
+        }).map_err(Into::into)
     }
 
     pub fn read_session_wal(
@@ -5559,6 +5642,35 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_resets_server_clock_deadlines_and_preserves_writer_pacing() {
+        let dir = store_dir();
+        let descriptor = descriptor_at(&dir);
+        {
+            let older = open_sqlite(&descriptor).unwrap();
+            older.migrate(NS, migrations_before(48)).unwrap();
+            older.with_conn_fenced(|conn|conn.execute_batch(
+                "INSERT INTO lease_state(session_ref,state,renewal_deadline_unix_ms,updated_at) VALUES(zeroblob(16),'active',123456,0)"
+            )).unwrap();
+        }
+        let store = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            store
+                .get_lease_state([0; 16])
+                .unwrap()
+                .unwrap()
+                .renewal_deadline_unix_ms,
+            None
+        );
+        store.put_writer_schedule([0; 16], 900_000, 500).unwrap();
+        drop(store);
+        let reopened = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            reopened.writer_schedule([0; 16]).unwrap(),
+            Some((900_000, 500))
+        );
+    }
+
+    #[test]
     fn migration_47_removes_dormant_state_and_preserves_live_history() {
         let dir = store_dir();
         let descriptor = descriptor_at(&dir);
@@ -5581,7 +5693,10 @@ mod tests {
             }).unwrap();
         }
         let s = EngramStore::open(&descriptor).unwrap();
-        assert_eq!(s.schema_head().unwrap(), 47);
+        assert_eq!(
+            s.schema_head().unwrap(),
+            u64::from(MIGRATIONS.last().unwrap().version)
+        );
         assert_eq!(
             s.get_lease_state([0; 16])
                 .unwrap()

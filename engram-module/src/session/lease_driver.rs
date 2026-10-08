@@ -1,11 +1,10 @@
-#![allow(dead_code)]
-
 //! Durable driver for the pure session lease machine.
 //!
 //! Every method that can issue a network call first commits the resulting
 //! resumable state to engram-store.  This ordering is the crash boundary for
 //! both ordinary acquisitions and the two ambiguous protocol paths.
 
+use crate::session_wall_now_ms as wall_now_ms;
 use engram_core::cloud::session_lease::{
     self, AcquireDecision, AcquireObservation, CasOutcome, ClientState, LeaseEvent, LeaseState,
     PubOk, TurnAdmission,
@@ -26,6 +25,7 @@ pub enum TransportError {
 pub struct AcquireReply {
     pub term: u64,
     pub expiry_do_ms: u64,
+    pub now_do_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,7 @@ pub struct RenewReply {
     pub same_holder: bool,
     pub unexpired: bool,
     pub expiry_do_ms: u64,
+    pub now_do_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub struct LeaseRead {
     pub holder: [u8; 16],
     pub unexpired: bool,
     pub expiry_do_ms: u64,
+    pub now_do_ms: u64,
     pub token_seq: u64,
     pub token_hash: [u8; 32],
 }
@@ -81,17 +83,10 @@ pub struct AdmissionClassification {
     pub cloud_durable: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CasRead {
-    pub term: u64,
-    pub token_seq: u64,
-    pub token_hash: [u8; 32],
-}
+use engram_core::cloud::session_lease::LEASE_TTL_MS;
 
-const LEASE_TTL_MS: u64 = 60_000;
-
-/// A single-session lease driver. The last signed lease expiry becomes the
-/// durable renewal deadline because a process restart must not erase the only
+/// A single-session lease driver. A server-reported remaining lifetime becomes
+/// a local durable deadline, because a process restart must not erase the only
 /// path from `Uncertain` to `LocalOnly`.
 pub struct LeaseDriver<'a, T> {
     store: &'a EngramStore,
@@ -101,6 +96,7 @@ pub struct LeaseDriver<'a, T> {
     acquire_id: Option<[u8; 16]>,
     renewal_deadline_unix_ms: Option<u64>,
     persisted: LeaseRow,
+    observed_expiry_do_ms: Option<u64>,
 }
 
 impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
@@ -129,8 +125,8 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             None => {
                 let state = ClientState::default();
                 let row = to_row(session_ref, state, None, 0, None);
-                store.put_lease_state(&row)?;
-                (state, None, None, row)
+                store.initialize_lease_state(&row)?;
+                return Self::load(store, session_ref, transport);
             }
         };
         Ok(Self {
@@ -141,17 +137,12 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             acquire_id,
             renewal_deadline_unix_ms,
             persisted,
+            observed_expiry_do_ms: None,
         })
     }
 
     pub fn state(&self) -> ClientState {
         self.state
-    }
-    pub fn transport_mut(&mut self) -> &mut T {
-        &mut self.transport
-    }
-    pub fn into_transport(self) -> T {
-        self.transport
     }
     pub fn renewal_deadline_unix_ms(&self) -> Option<u64> {
         self.renewal_deadline_unix_ms
@@ -190,17 +181,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         self.acquire_id = Some(acquire_id);
         self.persist()?;
         match self.transport.acquire(self.session_ref, acquire_id, force) {
-            Ok(reply) => {
-                self.state = session_lease::transition(
-                    self.state,
-                    LeaseEvent::AcquireSucceeded { term: reply.term },
-                )
-                .state;
-                self.acquire_id = None;
-                self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
-                self.persist()?;
-                Ok(reply)
-            }
+            Ok(reply) => self.complete_acquire(reply),
             Err(error) => {
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
@@ -267,24 +248,26 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         self.acquire_id = Some(acquire_id);
         self.persist()?;
         match self.transport.acquire(self.session_ref, acquire_id, force) {
-            Ok(reply) => {
-                self.state = session_lease::transition(
-                    self.state,
-                    LeaseEvent::AcquireSucceeded { term: reply.term },
-                )
-                .state;
-                self.acquire_id = None;
-                self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
-                self.persist()?;
-                Ok(reply)
-            }
+            Ok(reply) => self.complete_acquire(reply),
             Err(error) => {
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
                 self.persist()?;
-                Err(DriverError::Transport(error))
+                self.reconcile_acquire_inner(acquire_id, error)
             }
         }
+    }
+
+    fn complete_acquire(&mut self, reply: AcquireReply) -> Result<AcquireReply, DriverError> {
+        self.state = session_lease::transition(
+            self.state,
+            LeaseEvent::AcquireSucceeded { term: reply.term },
+        )
+        .state;
+        self.acquire_id = None;
+        self.observe_expiry(reply.expiry_do_ms, reply.now_do_ms, wall_now_ms());
+        self.persist()?;
+        Ok(reply)
     }
 
     fn reconcile_acquire_inner(
@@ -305,25 +288,19 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 let expiry_do_ms = readback
                     .map(|read| read.expiry_do_ms)
                     .ok_or(DriverError::Ambiguous)?;
-                self.renewal_deadline_unix_ms = Some(expiry_do_ms);
+                self.observe_expiry(expiry_do_ms, readback.unwrap().now_do_ms, wall_now_ms());
                 self.persist()?;
-                Ok(AcquireReply { term, expiry_do_ms })
+                Ok(AcquireReply {
+                    term,
+                    expiry_do_ms,
+                    now_do_ms: readback.unwrap().now_do_ms,
+                })
             }
             AcquireDecision::RetrySame => {
                 // The same acquire id is retried, never minted again.
                 self.persist()?;
                 match self.transport.acquire(self.session_ref, acquire_id, false) {
-                    Ok(reply) => {
-                        self.state = session_lease::transition(
-                            self.state,
-                            LeaseEvent::AcquireSucceeded { term: reply.term },
-                        )
-                        .state;
-                        self.acquire_id = None;
-                        self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
-                        self.persist()?;
-                        Ok(reply)
-                    }
+                    Ok(reply) => self.complete_acquire(reply),
                     Err(error) => {
                         self.persist()?;
                         Err(DriverError::Transport(error))
@@ -369,7 +346,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             let term = self.state.term;
             match self.transport.signed_read(self.session_ref) {
                 Ok(read) if read.term == term && read.holder == holder && read.unexpired => {
-                    self.renewal_deadline_unix_ms = Some(read.expiry_do_ms);
+                    self.observe_expiry(read.expiry_do_ms, read.now_do_ms, now_unix_ms);
                 }
                 Ok(read) => {
                     self.store.put_lease_loss_cause(
@@ -407,7 +384,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     ) -> Result<RenewReply, DriverError> {
         let term = self.state.term;
         match self.transport.renew(self.session_ref, term) {
-            Ok(reply) => self.complete_renewal(reply),
+            Ok(reply) => self.complete_renewal(reply, now_unix_ms),
             Err(send_error) => {
                 self.reconcile_renewal_error(send_error, now_unix_ms, retry_if_unchanged)
             }
@@ -433,13 +410,22 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         let readback = self.transport.signed_read(self.session_ref);
         eprintln!("session lease renewal readback session={} at={} term={} deadline={} send_error={send_error:?} result={readback:?}", crate::hex16(&self.session_ref), wall_now_ms(), term, deadline);
         match readback {
-            Ok(read) => match classify_renewal_readback(read, holder, term, deadline) {
-                RenewalReadback::Landed => self.complete_renewal(RenewReply {
-                    term: read.term,
-                    same_holder: true,
-                    unexpired: true,
-                    expiry_do_ms: read.expiry_do_ms,
-                }),
+            Ok(read) => match classify_renewal_readback(
+                read,
+                holder,
+                term,
+                self.observed_expiry_do_ms.unwrap_or(0),
+            ) {
+                RenewalReadback::Landed => self.complete_renewal(
+                    RenewReply {
+                        term: read.term,
+                        same_holder: true,
+                        unexpired: true,
+                        expiry_do_ms: read.expiry_do_ms,
+                        now_do_ms: read.now_do_ms,
+                    },
+                    now_unix_ms,
+                ),
                 RenewalReadback::Retryable if retry_if_unchanged && now_unix_ms < deadline => {
                     self.send_renewal(now_unix_ms, false)
                 }
@@ -447,7 +433,12 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                     Err(DriverError::Transport(send_error))
                 }
                 RenewalReadback::Retryable | RenewalReadback::Lost(_) => {
-                    let cause = match classify_renewal_readback(read, holder, term, deadline) {
+                    let cause = match classify_renewal_readback(
+                        read,
+                        holder,
+                        term,
+                        self.observed_expiry_do_ms.unwrap_or(0),
+                    ) {
                         RenewalReadback::Lost(cause) => cause,
                         _ => engram_store::LeaseLossCause::Expired,
                     };
@@ -468,7 +459,11 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         }
     }
 
-    fn complete_renewal(&mut self, reply: RenewReply) -> Result<RenewReply, DriverError> {
+    fn complete_renewal(
+        &mut self,
+        reply: RenewReply,
+        now_unix_ms: u64,
+    ) -> Result<RenewReply, DriverError> {
         self.state = session_lease::transition(
             self.state,
             LeaseEvent::RenewalAcknowledged {
@@ -479,7 +474,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         )
         .state;
         if self.state.lease == LeaseState::Active {
-            self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
+            self.observe_expiry(reply.expiry_do_ms, reply.now_do_ms, now_unix_ms);
             self.persist()?;
             Ok(reply)
         } else {
@@ -496,6 +491,12 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 "renewal readback no longer names this lease".into(),
             )))
         }
+    }
+
+    fn observe_expiry(&mut self, expiry: u64, server_now: u64, local_now: u64) {
+        self.observed_expiry_do_ms = Some(expiry);
+        self.renewal_deadline_unix_ms =
+            Some(local_now.saturating_add(expiry.saturating_sub(server_now).min(LEASE_TTL_MS)));
     }
 
     pub fn renewal_ttl_elapsed(&mut self) -> Result<(), DriverError> {
@@ -587,51 +588,6 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         Err(DriverError::Ambiguous)
     }
 
-    /// Persist the pre-CAS state before sending an authorized operation.
-    pub fn before_token_cas(&mut self) -> Result<(), DriverError> {
-        self.persist()
-    }
-
-    pub fn token_cas_reconciled(
-        &mut self,
-        expected: CasRead,
-        proposed: CasRead,
-        observed: Option<CasRead>,
-    ) -> Result<CasOutcome, DriverError> {
-        let outcome = match observed {
-            Some(read)
-                if read.token_seq == proposed.token_seq
-                    && read.token_hash == proposed.token_hash =>
-            {
-                CasOutcome::Committed
-            }
-            Some(read)
-                if read.token_seq == expected.token_seq
-                    && read.token_hash == expected.token_hash =>
-            {
-                CasOutcome::NotCommitted
-            }
-            Some(_) => CasOutcome::ForeignHead,
-            None => return Err(DriverError::Ambiguous),
-        };
-        self.state =
-            session_lease::transition(self.state, LeaseEvent::CasReconciled { outcome }).state;
-        if outcome == CasOutcome::Committed {
-            self.state.base_token_hash = proposed.token_hash;
-            self.store.put_session_root(&engram_store::SessionRootRow {
-                session_ref: self.session_ref,
-                last_verified_token_hash: proposed.token_hash,
-                token_seq: proposed.token_seq,
-            })?;
-        }
-        self.persist()?;
-        Ok(outcome)
-    }
-
-    pub fn token_cas_timeout(&mut self) -> Result<(), DriverError> {
-        self.apply(LeaseEvent::TokenCasTimedOut)
-    }
-
     pub fn admission(&mut self) -> Result<AdmissionClassification, DriverError> {
         let TurnAdmission::Admit(classification) = session_lease::classify_turn(self.state) else {
             return Err(DriverError::AdmissionRefused);
@@ -648,19 +604,6 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             base_token_hash: classification.base_token_hash,
             cloud_durable: classification.cloud_durable,
         })
-    }
-
-    pub fn ack_through_seq(&self) -> Result<u64, DriverError> {
-        Ok(self
-            .store
-            .get_lease_state(self.session_ref)?
-            .map(|row| row.ack_through_seq)
-            .unwrap_or(0))
-    }
-
-    pub fn acknowledge(&self, seq: u64) -> Result<(), DriverError> {
-        self.store.ack_through_seq(self.session_ref, seq)?;
-        Ok(())
     }
 
     /// Turn-boundary evaluation is deliberately a durable read/classification
@@ -781,16 +724,14 @@ fn to_store_pub_ok(value: PubOk) -> engram_store::LeasePubOk {
     }
 }
 
-/// HTTP lease adapter for v2 device-token routes. Each mutation is followed
-/// by an authoritative lease read, including after transport failures.
+/// HTTP lease adapter for v2 device-token routes. The bounded CloudTarget
+/// mutation returns its authoritative status or reconciled error readback;
+/// successful replies do not need another HTTP lease read.
 pub struct CloudLeaseTransport {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
     pub session_ref: [u8; 16],
-    pub device_seed: [u8; 32],
     pub holder: [u8; 16],
-    pub control_head: [u8; 32],
-    pub account_generation: u32,
 }
 
 impl LeaseTransport for CloudLeaseTransport {
@@ -804,149 +745,68 @@ impl LeaseTransport for CloudLeaseTransport {
         acquire_id: [u8; 16],
         force: bool,
     ) -> Result<AcquireReply, TransportError> {
-        let expires_at = self
+        let status = self
             .target
-            .session_status(self.account_id, self.session_ref)
-            .map_err(cloud_transport_error)?["nowDoMs"]
-            .as_u64()
-            .ok_or_else(|| TransportError::Rejected("session status omitted server time".into()))?
-            .saturating_add(LEASE_TTL_MS);
-        let mutation = self.target.session_request(
-            self.account_id,
-            &serde_json::json!({
-                "operation": "lease_acquire",
-                "session_ref": self.session_ref,
-                "acquire_id": acquire_id,
-                "holder": self.holder,
-                "expires_at": expires_at,
-                "force": force,
-            }),
-        );
-        if let Err(crate::cloud::CloudError::Rejected(_, _)) = &mutation {
-            return Err(cloud_transport_error(mutation.unwrap_err()));
+            .session_request(
+                self.account_id,
+                &serde_json::json!({
+                    "operation":"lease_acquire", "session_ref":self.session_ref,
+                    "acquire_id":acquire_id,"holder":self.holder,"force":force,
+                }),
+            )
+            .map_err(cloud_transport_error)?;
+        let read = parse_lease_status(&status)?;
+        if read.acquire_id != Some(acquire_id) || read.holder != self.holder || !read.unexpired {
+            return Err(TransportError::Rejected(
+                "lease acquire reply does not name this lease".into(),
+            ));
         }
-        let readback = self.signed_read(self.session_ref);
-        match readback {
-            Ok(read)
-                if read.acquire_id == Some(acquire_id)
-                    && read.holder == self.holder
-                    && read.unexpired =>
-            {
-                Ok(AcquireReply {
-                    term: read.term,
-                    expiry_do_ms: read.expiry_do_ms,
-                })
-            }
-            Ok(_) if mutation.is_ok() => Err(TransportError::Rejected(
-                "lease acquire was not confirmed by readback".into(),
-            )),
-            Ok(_) => Err(cloud_transport_error(mutation.unwrap_err())),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(TransportError::Unavailable(format!(
-                    "lease acquire failed ({error:?}) and readback failed ({readback:?})"
-                ))),
-            },
-        }
+        Ok(AcquireReply {
+            term: read.term,
+            expiry_do_ms: read.expiry_do_ms,
+            now_do_ms: read.now_do_ms,
+        })
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
-        let expires_at = self
+        let status = self
             .target
-            .session_status(self.account_id, self.session_ref)
-            .map_err(cloud_transport_error)?["nowDoMs"]
-            .as_u64()
-            .ok_or_else(|| TransportError::Rejected("session status omitted server time".into()))?
-            .saturating_add(LEASE_TTL_MS);
-        let mutation = self.target.session_request(
-            self.account_id,
-            &serde_json::json!({
-                "operation": "lease_renew",
-                "session_ref": self.session_ref,
-                "holder": self.holder,
-                "term": term,
-                "expires_at": expires_at,
-            }),
-        );
-        if let Err(crate::cloud::CloudError::Rejected(_, _)) = &mutation {
-            return Err(cloud_transport_error(mutation.unwrap_err()));
-        }
-        let readback = self.signed_read(self.session_ref);
-        match readback {
-            Ok(read)
-                if read.term == term
-                    && read.holder == self.holder
-                    && read.unexpired
-                    && read.expiry_do_ms >= expires_at =>
-            {
-                Ok(RenewReply {
-                    term: read.term,
-                    same_holder: true,
-                    unexpired: true,
-                    expiry_do_ms: read.expiry_do_ms,
-                })
-            }
-            Ok(read) if mutation.is_ok() => Ok(RenewReply {
-                term: read.term,
-                same_holder: read.holder == self.holder,
-                unexpired: read.unexpired,
-                expiry_do_ms: read.expiry_do_ms,
-            }),
-            Ok(_) => Err(cloud_transport_error(mutation.unwrap_err())),
-            Err(readback) => match mutation {
-                Ok(_) => Err(readback),
-                Err(error) => Err(TransportError::Unavailable(format!(
-                    "lease renewal failed ({error:?}) and readback failed ({readback:?})"
-                ))),
-            },
-        }
+            .session_request(
+                self.account_id,
+                &serde_json::json!({
+                    "operation":"lease_renew","session_ref":self.session_ref,
+                    "holder":self.holder,"term":term,
+                }),
+            )
+            .map_err(cloud_transport_error)?;
+        let read = parse_lease_status(&status)?;
+        Ok(RenewReply {
+            term: read.term,
+            same_holder: read.holder == self.holder,
+            unexpired: read.unexpired,
+            expiry_do_ms: read.expiry_do_ms,
+            now_do_ms: read.now_do_ms,
+        })
     }
 
     fn release(&mut self, _: [u8; 16], term: u64) -> Result<(), TransportError> {
-        let mutation = self.target.session_request(
-            self.account_id,
-            &serde_json::json!({
-                "operation": "lease_release",
-                "session_ref": self.session_ref,
-                "holder": self.holder,
-                "term": term,
-            }),
-        );
-        if let Err(crate::cloud::CloudError::Rejected(_, _)) = &mutation {
-            return Err(cloud_transport_error(mutation.unwrap_err()));
-        }
-        let readback = self.target.session_request(
-            self.account_id,
-            &serde_json::json!({
-                "operation": "lease_read",
-                "session_ref": self.session_ref,
-            }),
-        );
-        match readback {
-            Ok(status) if status.get("holder").is_some_and(serde_json::Value::is_null) => Ok(()),
-            Ok(status) => {
-                let holder = status
-                    .get("holder")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(crate::cloud::hex_decode_public)
-                    .and_then(|bytes| bytes.try_into().ok());
-                let observed_term = status.get("term").and_then(serde_json::Value::as_u64);
-                if holder != Some(self.holder) || observed_term != Some(term) {
-                    Ok(())
-                } else if mutation.is_ok() {
-                    Err(TransportError::Rejected(
-                        "lease release was not confirmed by readback".into(),
-                    ))
-                } else {
-                    Err(cloud_transport_error(mutation.unwrap_err()))
-                }
-            }
-            Err(readback) => match mutation {
-                Ok(_) => Err(cloud_transport_error(readback)),
-                Err(error) => Err(TransportError::Unavailable(format!(
-                    "lease release failed ({error:?}) and readback failed ({readback:?})"
-                ))),
-            },
+        let status = self
+            .target
+            .session_request(
+                self.account_id,
+                &serde_json::json!({
+                    "operation":"lease_release","session_ref":self.session_ref,
+                    "holder":self.holder,"term":term,
+                }),
+            )
+            .map_err(cloud_transport_error)?;
+        let read = parse_lease_status(&status)?;
+        if release_landed(read, self.holder, term) {
+            Ok(())
+        } else {
+            Err(TransportError::Rejected(
+                "lease release reply does not confirm release".into(),
+            ))
         }
     }
 
@@ -961,70 +821,67 @@ impl LeaseTransport for CloudLeaseTransport {
                 }),
             )
             .map_err(cloud_transport_error)?;
-        let term = status
-            .get("term")
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| {
-                (status["term"].is_null()
-                    && status["holder"].is_null()
-                    && status["unexpired"] == false)
-                    .then_some(0)
-            })
-            .ok_or_else(|| TransportError::Rejected("session status has no term".into()))?;
-        let acquire_id = status
-            .get("currentAcquireId")
-            .and_then(serde_json::Value::as_str)
-            .and_then(crate::cloud::hex_decode_public)
-            .and_then(|bytes| bytes.try_into().ok());
-        let holder = status
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .and_then(crate::cloud::hex_decode_public)
-            .and_then(|bytes| bytes.try_into().ok())
-            .or_else(|| {
-                (status["holder"].is_null() && status["unexpired"] == false).then_some([0; 16])
-            })
-            .ok_or_else(|| TransportError::Rejected("session status has no holder".into()))?;
-        let expiry_do_ms = status
-            .get("expiryDoMs")
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| (term == 0 && status["expiryDoMs"].is_null()).then_some(0))
-            .ok_or_else(|| TransportError::Rejected("session status has no expiry".into()))?;
-        let unexpired = status
-            .get("unexpired")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| {
-                TransportError::Rejected("session status has no expiry verdict".into())
-            })?;
-        let token_seq = status
-            .get("tokenSeq")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                TransportError::Rejected("session status has no token sequence".into())
-            })?;
-        let token_hash = match status.get("currentBlobB3") {
-            Some(serde_json::Value::String(value)) => crate::cloud::hex_decode_public(value)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| {
-                    TransportError::Rejected("session token hash is malformed".into())
-                })?,
-            Some(serde_json::Value::Null) if token_seq == 0 => [0; 32],
-            _ => {
-                return Err(TransportError::Rejected(
-                    "session status omitted the token hash".into(),
-                ))
-            }
-        };
-        Ok(LeaseRead {
-            term,
-            acquire_id,
-            holder,
-            unexpired,
-            expiry_do_ms,
-            token_seq,
-            token_hash,
-        })
+        parse_lease_status(&status)
     }
+}
+
+fn parse_lease_status(status: &serde_json::Value) -> Result<LeaseRead, TransportError> {
+    let term = status
+        .get("term")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            (status["term"].is_null() && status["holder"].is_null() && status["unexpired"] == false)
+                .then_some(0)
+        })
+        .ok_or_else(|| TransportError::Rejected("session status has no term".into()))?;
+    let acquire_id = status
+        .get("currentAcquireId")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::cloud::hex_decode_public)
+        .and_then(|bytes| bytes.try_into().ok());
+    let holder = status
+        .get("holder")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::cloud::hex_decode_public)
+        .and_then(|bytes| bytes.try_into().ok())
+        .or_else(|| (status["holder"].is_null() && status["unexpired"] == false).then_some([0; 16]))
+        .ok_or_else(|| TransportError::Rejected("session status has no holder".into()))?;
+    let expiry_do_ms = status
+        .get("expiryDoMs")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| (term == 0 && status["expiryDoMs"].is_null()).then_some(0))
+        .ok_or_else(|| TransportError::Rejected("session status has no expiry".into()))?;
+    let unexpired = status
+        .get("unexpired")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| TransportError::Rejected("session status has no expiry verdict".into()))?;
+    let token_seq = status
+        .get("tokenSeq")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| TransportError::Rejected("session status has no token sequence".into()))?;
+    let token_hash = match status.get("currentBlobB3") {
+        Some(serde_json::Value::String(value)) => crate::cloud::hex_decode_public(value)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| TransportError::Rejected("session token hash is malformed".into()))?,
+        Some(serde_json::Value::Null) if token_seq == 0 => [0; 32],
+        _ => {
+            return Err(TransportError::Rejected(
+                "session status omitted the token hash".into(),
+            ))
+        }
+    };
+    Ok(LeaseRead {
+        term,
+        acquire_id,
+        holder,
+        unexpired,
+        expiry_do_ms,
+        now_do_ms: status["nowDoMs"]
+            .as_u64()
+            .ok_or_else(|| TransportError::Rejected("session status omitted server time".into()))?,
+        token_seq,
+        token_hash,
+    })
 }
 
 /// Publish token replacements using compare-and-swap. Include the signed
@@ -1036,8 +893,6 @@ pub struct CloudTokenCasPublisher<'a> {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
     pub session_ref: [u8; 16],
-    pub device_seed: [u8; 32],
-    pub control_head: [u8; 32],
     pub account_generation: u32,
 }
 
@@ -1100,8 +955,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     fn cas(
         &mut self,
         request: engram_core::cloud::session_gateway::TokenCasRequest,
-        ack_through_seq: u64,
-    ) -> Result<u64, UploadError> {
+    ) -> Result<(), UploadError> {
         let seq = request.ancestry_header.body.token_seq;
         let object_id = request.new_blob.object_id;
         let blob_b3 = request.new_blob.wire_b3();
@@ -1124,15 +978,8 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
             )
             .map_err(upload_cloud_error)?;
         let outbox_payload = request
-            .encode_with_ack(ack_through_seq)
+            .encode()
             .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
-        self.store
-            .put_session_protected_union(self.session_ref, object_id, seq, &request.protected_union)
-            .map_err(|error| {
-                UploadError::Rejected(format!(
-                    "protected-union intent persistence failed: {error:?}"
-                ))
-            })?;
         // The Worker checks the lease term while replacing the token head; this
         // route does not issue a separate authorization sequence to acknowledge.
         // Confirm the exact head, attest its protected objects and persist the
@@ -1191,6 +1038,16 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 ))),
             };
         }
+        // Only a confirmed head owns this binding. A definite batch-floor
+        // refusal permits a fresh token at the same sequence on retry; saving
+        // its uncommitted object here would fence that legitimate retry out.
+        self.store
+            .put_session_protected_union(self.session_ref, object_id, seq, &request.protected_union)
+            .map_err(|error| {
+                UploadError::Rejected(format!(
+                    "protected-union intent persistence failed: {error:?}"
+                ))
+            })?;
         // The account protects the holder's session objects from reclamation
         // through a stored root set, which grows as uploaded tails are
         // confirmed. After each accepted token CAS, attest (SessionRootsAttest)
@@ -1206,14 +1063,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 }),
             )
             .map_err(upload_cloud_error)?;
-        self.store
-            .ack_through_seq(self.session_ref, ack_through_seq)
-            .map_err(|error| {
-                UploadError::Rejected(format!(
-                    "token acknowledgement persistence failed: {error:?}"
-                ))
-            })?;
-        Ok(ack_through_seq)
+        Ok(())
     }
 }
 
@@ -1235,12 +1085,6 @@ fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {
         other => TransportError::Rejected(format!("{other:?}")),
     }
 }
-fn nonce() -> [u8; 24] {
-    let mut value = [0; 24];
-    getrandom::getrandom(&mut value).expect("OS CSPRNG");
-    value
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenewalReadback {
     Landed,
@@ -1318,13 +1162,6 @@ fn release_still_held(read: LeaseRead, holder: [u8; 16], term: u64) -> bool {
     read.term == term && read.holder == holder
 }
 
-fn wall_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1375,7 +1212,7 @@ mod tests {
                 .unwrap_or(Err(TransportError::Timeout))
         }
     }
-    fn store() -> (std::path::PathBuf, EngramStore) {
+    fn store() -> (crate::session::TestDirectory, EngramStore) {
         // The store lease is keyed on (module, backend, scope) process-wide,
         // so parallel tests need distinct module ids or the second open
         // fails with the lease held.
@@ -1401,7 +1238,7 @@ mod tests {
             },
         })
         .unwrap();
-        (dir, store)
+        (crate::session::TestDirectory(dir), store)
     }
     #[test]
     fn durable_state_is_visible_before_acquire_transport() {
@@ -1417,6 +1254,7 @@ mod tests {
                 acquire_results: vec![Ok(AcquireReply {
                     term: 1,
                     expiry_do_ms: wall_now_ms() + 100 * 365 * 24 * 60 * 60 * 1000,
+                    now_do_ms: wall_now_ms(),
                 })],
                 renew_results: VecDeque::new(),
                 release_results: VecDeque::new(),
@@ -1454,6 +1292,7 @@ mod tests {
             holder,
             unexpired: holder != [0; 16],
             expiry_do_ms: if holder != [0; 16] { u64::MAX } else { 0 },
+            now_do_ms: 0,
             token_seq: 0,
             token_hash: [0; 32],
         }
@@ -1479,15 +1318,21 @@ mod tests {
         let mut stale =
             LeaseDriver::load(&store, [1; 16], release_transport(calls, [2; 16], [])).unwrap();
         current.release().unwrap();
-        store.ack_through_seq([1; 16], 9).unwrap();
+        let mut acknowledged = store.get_lease_state([1; 16]).unwrap().unwrap();
+        acknowledged.ack_through_seq = 9;
+        store.put_lease_state(&acknowledged).unwrap();
         stale.state.lease = LeaseState::Uncertain;
         assert!(stale
-            .complete_renewal(RenewReply {
-                term: 1,
-                same_holder: true,
-                unexpired: true,
-                expiry_do_ms: 60_000,
-            })
+            .complete_renewal(
+                RenewReply {
+                    term: 1,
+                    same_holder: true,
+                    unexpired: true,
+                    expiry_do_ms: 60_000,
+                    now_do_ms: 0,
+                },
+                0
+            )
             .is_err());
         let row = store.get_lease_state([1; 16]).unwrap().unwrap();
         assert_eq!(row.state, engram_store::LeaseState::Inactive);
@@ -1521,6 +1366,33 @@ mod tests {
             );
             assert_eq!(row.classification_cloud_durable, Some(false), "{lease:?}");
         }
+    }
+
+    #[test]
+    fn takeover_acquire_reconciles_a_lost_response_before_retrying() {
+        let (dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut transport = release_transport(calls.clone(), [2; 16], [Ok(read_at(1, [2; 16]))]);
+        transport.acquire_results = vec![
+            Ok(AcquireReply {
+                term: 2,
+                expiry_do_ms: 60_000,
+                now_do_ms: 0,
+            }),
+            Err(TransportError::Timeout),
+        ];
+        let mut driver = LeaseDriver::load(&store, [1; 16], transport).unwrap();
+        driver.state.lease = LeaseState::TakeoverVerify;
+        driver.state.term = 1;
+        driver.persist().unwrap();
+        assert_eq!(driver.acquire_takeover(false).unwrap().term, 2);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["network", "read", "network"]
+        );
+        drop(driver);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1593,6 +1465,7 @@ mod tests {
                 holder: [0; 16],
                 unexpired: true,
                 expiry_do_ms: u64::MAX,
+                now_do_ms: 0,
                 token_seq: 0,
                 token_hash: [0; 32],
             })]),
@@ -1626,6 +1499,7 @@ mod tests {
                     holder,
                     unexpired: true,
                     expiry_do_ms: deadline,
+                    now_do_ms: now_unix_ms,
                     token_seq: 0,
                     token_hash: [0; 32],
                 }),
@@ -1635,6 +1509,7 @@ mod tests {
                     holder,
                     unexpired: true,
                     expiry_do_ms: deadline,
+                    now_do_ms: now_unix_ms,
                     token_seq: 0,
                     token_hash: [0; 32],
                 }),
@@ -1647,6 +1522,7 @@ mod tests {
                     same_holder: true,
                     unexpired: true,
                     expiry_do_ms: deadline + 1,
+                    now_do_ms: now_unix_ms,
                 }),
             ]),
             release_results: VecDeque::new(),
@@ -1706,6 +1582,34 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.state().lease, LeaseState::Uncertain);
         assert_eq!(reloaded.renewal_deadline_unix_ms(), Some(deadline));
+    }
+
+    #[test]
+    fn renewal_readback_uses_server_lifetime_with_a_skewed_client_clock() {
+        let (dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingTransport {
+            store: calls.clone(),
+            holder: [2; 16],
+            read_results: VecDeque::from([
+                Ok(LeaseRead {
+                    expiry_do_ms: 31_000,
+                    ..read_at(1, [2; 16])
+                }),
+                Err(TransportError::Timeout),
+            ]),
+            acquire_results: vec![],
+            renew_results: VecDeque::from([Err(TransportError::Timeout)]),
+            release_results: VecDeque::new(),
+        };
+        let mut driver = LeaseDriver::load(&store, [1; 16], transport).unwrap();
+        make_active(&mut driver, 1);
+        assert!(driver.renew(1_000_000).is_err());
+        assert_eq!(driver.state().lease, LeaseState::Uncertain);
+        assert!(driver.renewal_deadline_unix_ms().unwrap() > 1_000_000);
+        drop(driver);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Both arms receive the same lost release response. The authoritative

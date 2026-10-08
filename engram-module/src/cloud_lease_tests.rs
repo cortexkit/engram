@@ -112,6 +112,33 @@ fn renew_body(status: &Value, holder: [u8; 16]) -> Value {
 }
 
 #[test]
+fn lease_adapter_uses_the_mutation_reply_without_redundant_reads() {
+    use crate::session::lease_driver::{CloudLeaseTransport, LeaseTransport};
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_worker, proxy, target, account, holder)) = fixture() else {
+        return;
+    };
+    let mut transport = CloudLeaseTransport {
+        target,
+        account_id: account,
+        holder,
+        session_ref: [0x93; 16],
+    };
+    proxy.take_requests();
+    let acquired = transport.acquire([0x93; 16], [0x94; 16], false).unwrap();
+    let requests = proxy.take_requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "one lifetime read and one mutation suffice"
+    );
+    transport.renew([0x93; 16], acquired.term).unwrap();
+    assert_eq!(proxy.take_requests().len(), 2);
+}
+
+#[test]
 fn lease_delayed_read_survives_six_seconds_and_dropped_read_retries() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some((_worker, proxy, target, account, _holder)) = fixture() else {

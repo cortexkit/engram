@@ -218,6 +218,10 @@ impl EngramSessionDo {
                 Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(409))
             }
             Err(SessionRowsError::NotFound(code)) => crate::typed_error(404, code),
+            Err(SessionRowsError::BatchFloor { retry_after_do_ms }) => Ok(Response::from_json(
+                &serde_json::json!({"code":"batch_floor", "retryAfterDoMs":retry_after_do_ms}),
+            )?
+            .with_status(429)),
             Err(error) => crate::internal_error("session rows-op", &error),
         }
     }

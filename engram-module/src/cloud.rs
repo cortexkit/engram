@@ -1772,6 +1772,16 @@ impl CloudTarget {
         let read_started = std::time::Instant::now();
         let before = self.session_request(account_id, &read_body)?;
         let operation = body["operation"].as_str().unwrap_or_default();
+        let mut request = body.clone();
+        if matches!(operation, "lease_acquire" | "lease_renew") && request["expires_at"].is_null() {
+            let now = before["nowDoMs"]
+                .as_u64()
+                .ok_or_else(|| CloudError::Http("lease read omitted server time".into()))?;
+            request["expires_at"] = serde_json::json!(
+                now.saturating_add(engram_core::cloud::session_lease::LEASE_TTL_MS)
+            );
+        }
+        let body = &request;
         // The original five-second attempt left room for readback within the
         // 60-second lease lifetime. Use the server's remaining lifetime instead:
         // a stalled renew must not consume the expiry margin or resend after it.
@@ -3053,10 +3063,7 @@ pub(crate) fn base64url_decode(value: &str) -> Option<Vec<u8>> {
 /// than panicking a request thread: every deadline then reads as already
 /// passed, and the request fails closed.
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    crate::session_wall_now_ms()
 }
 
 /// Claim batches of a `total_batches`-batch publication that still lack an
