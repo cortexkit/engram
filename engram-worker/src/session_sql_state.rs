@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 // Short leases bound stale-holder authority; active writers renew once a minute.
-pub const LEASE_TTL_MS: u64 = 60_000;
+pub use engram_core::cloud::session_lease::LEASE_TTL_MS;
 
 // Session-local v2 rows are the source of truth for session routing; account
 // records are updated only by SessionClaimBatch in the account Durable Object.
@@ -71,6 +71,7 @@ pub struct SessionOutboxRefusalRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
+    SetCasTime(u64),
     PruneIndexMembership(Vec<[u8; 16]>),
     SetIndexMembership {
         index_id: [u8; 16],
@@ -106,6 +107,7 @@ pub enum SessionEffect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionRowsError {
+    BatchFloor { retry_after_do_ms: u64 },
     NotFound(&'static str),
     Conflict(&'static str),
     Storage(String),
@@ -114,6 +116,9 @@ pub enum SessionRowsError {
 impl std::fmt::Display for SessionRowsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::BatchFloor { retry_after_do_ms } => {
+                write!(formatter, "batch_floor: retry in {retry_after_do_ms}ms")
+            }
             Self::NotFound(code) => write!(formatter, "not found: {code}"),
             Self::Conflict(code) => write!(formatter, "conflict: {code}"),
             Self::Storage(message) => write!(formatter, "storage error: {message}"),
@@ -125,6 +130,7 @@ impl std::error::Error for SessionRowsError {}
 
 #[allow(dead_code)]
 pub trait SessionRows {
+    fn last_cas_time(&self) -> std::result::Result<Option<u64>, SessionRowsError>;
     fn index_membership(
         &self,
         index_id: &[u8; 16],
@@ -167,6 +173,7 @@ pub trait SessionRows {
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct MemSessionRows {
+    pub last_cas_time: Option<u64>,
     pub index_membership: std::collections::BTreeMap<[u8; 16], bool>,
     pub lease: Option<SessionLeaseRow>,
     pub token_head: Option<SessionTokenHeadRow>,
@@ -183,6 +190,9 @@ pub struct MemSessionRows {
 }
 
 impl SessionRows for MemSessionRows {
+    fn last_cas_time(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
+        Ok(self.last_cas_time)
+    }
     fn index_membership(
         &self,
         index_id: &[u8; 16],
@@ -252,6 +262,7 @@ impl SessionRows for MemSessionRows {
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
         for effect in effects {
             match effect {
+                SessionEffect::SetCasTime(now) => self.last_cas_time = Some(*now),
                 SessionEffect::PruneIndexMembership(keep) => {
                     self.index_membership.retain(|id, _| keep.contains(id))
                 }
@@ -364,9 +375,7 @@ fn token_header_effects(
     blob_b3: [u8; 32],
 ) -> std::result::Result<Vec<SessionEffect>, SessionRowsError> {
     use engram_core::cloud::session_gateway::TokenCasRequest;
-    let request = TokenCasRequest::decode_with_optional_ack(payload)
-        .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
-    let index_ids = TokenCasRequest::index_ids_with_optional_ack(payload)
+    let (request, index_ids) = TokenCasRequest::decode_with_indexes_and_optional_ack(payload)
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
     let mut membership_ids = request.protected_union.clone();
     membership_ids.extend(index_ids.iter());
@@ -569,6 +578,17 @@ pub fn process_session_request(
                 header_hash,
                 blob_b3,
             )?;
+            // Persist pacing in the same transaction as the head and outbox;
+            // reconstruction of a DO must not grant another burst of writes.
+            if let Some(last) = rows.last_cas_time()? {
+                let next = last.saturating_add(250);
+                if now < next {
+                    return Err(SessionRowsError::BatchFloor {
+                        retry_after_do_ms: next - now,
+                    });
+                }
+            }
+            effects.push(SessionEffect::SetCasTime(now));
             effects.extend([
                 SessionEffect::SetTokenHead(SessionTokenHeadRow {
                     object_id,
@@ -1008,6 +1028,9 @@ impl<B: SqlBackend> SqlSessionRows<B> {
 }
 
 impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
+    fn last_cas_time(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
+        self.read_json("last_cas_time")
+    }
     fn index_membership(
         &self,
         index_id: &[u8; 16],
@@ -1186,6 +1209,7 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 SessionEffect::SetLease(Some(row)) => self.write_json(KIND_LEASE, row)?,
                 SessionEffect::SetLease(None) => self.delete_value(KIND_LEASE, &SINGLETON_KEY)?,
                 SessionEffect::SetTokenHead(row) => self.write_json(KIND_TOKEN_HEAD, row)?,
+                SessionEffect::SetCasTime(now) => self.write_json("last_cas_time", now)?,
                 SessionEffect::AppendHeader { seq, bytes } => {
                     self.write_value(KIND_HEADER, &seq.to_be_bytes(), bytes.clone())?
                 }
@@ -1318,7 +1342,7 @@ fn test_cas_request(
         fold_marker: None,
         protected_union: vec![],
     }
-    .encode_with_ack(0)
+    .encode()
     .unwrap();
     SessionRequest::TokenHeadCas {
         object_id,
@@ -1466,6 +1490,39 @@ mod sql_fact_row_tests {
     use engram_core::cloud::token::{MAX_PROTECTED_UNION, MAX_TOKEN_BLOB_BYTES};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn token_update_floor_survives_sql_row_reconstruction() {
+        let (backend, mut rows) = sql_rows();
+        step(
+            &mut rows,
+            SessionRequest::LeaseAcquire {
+                acquire_id: [1; 16],
+                holder: [2; 16],
+                expires_at: 60_000,
+                force: false,
+            },
+            0,
+        )
+        .unwrap();
+        step(
+            &mut rows,
+            super::test_cas_request([2; 16], 1, 1, None),
+            1_000,
+        )
+        .unwrap();
+        let mut restored = SqlSessionRows::new(backend).unwrap();
+        let next = super::test_cas_request([2; 16], 1, 2, Some(1));
+        let result = step(&mut restored, next.clone(), 1_001);
+        assert_eq!(
+            result,
+            Err(SessionRowsError::BatchFloor {
+                retry_after_do_ms: 249
+            })
+        );
+        assert_eq!(restored.token_head().unwrap().unwrap().seq, 1);
+        assert!(step(&mut restored, next, 1_250).is_ok());
+    }
 
     /// SQLite backend that also reports how much work each query did: the
     /// virtual-machine steps SQLite ran and the bytes it returned.
@@ -1890,7 +1947,7 @@ mod sql_fact_row_tests {
             acquire_id: [1; 16],
             holder: [5; 16],
             term: 1,
-            expires_at: 100,
+            expires_at: 1_000,
         }))])
         .unwrap();
         step(
@@ -1923,7 +1980,7 @@ mod sql_fact_row_tests {
             3,
         )
         .unwrap();
-        step(&mut rows, cas, 4).unwrap();
+        step(&mut rows, cas, 252).unwrap();
         assert_eq!(rows.index_membership(&[93; 16]).unwrap(), Some(true));
     }
 
@@ -2093,7 +2150,7 @@ mod sql_fact_row_tests {
                 &key,
             )
             .unwrap();
-            let payload = request.encode_with_ack(seq - 1).unwrap();
+            let payload = request.encode().unwrap();
             predecessor_blob = blob_b3;
             predecessor_header = request.ancestry_header.hash().unwrap();
             let row_request = SessionRequest::TokenHeadCas {
@@ -2173,7 +2230,7 @@ mod sql_fact_row_tests {
             SessionRequest::LeaseAcquire {
                 acquire_id: [1; 16],
                 holder: [2; 16],
-                expires_at: 1_000,
+                expires_at: 60_000,
                 force: false,
             },
             1,
@@ -2183,7 +2240,7 @@ mod sql_fact_row_tests {
             step(
                 &mut rows,
                 super::test_cas_request([2; 16], 1, seq, seq.checked_sub(1)),
-                2,
+                2 + seq * 250,
             )
             .unwrap();
             // Payload size is a storage-layout probe, independent of the
@@ -2312,7 +2369,7 @@ mod sql_fact_row_tests {
             fold_marker: None,
             protected_union: union,
         }
-        .encode_with_ack(3)
+        .encode()
         .unwrap()
     }
 

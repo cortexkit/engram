@@ -1,7 +1,6 @@
-#![allow(dead_code)]
-
 //! Barrier-first writer loop for session tails and checkpoint tokens.
 
+use crate::session_wall_now_ms as unix_now_ms;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
@@ -34,7 +33,6 @@ pub struct SealedIncrement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BarrierResult {
     pub watermark: u64,
-    pub queued_increments: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +69,23 @@ pub trait WalSource {
     fn fsync_watermark(&mut self) -> Result<u64, Self::Error>;
     /// Return records only through the supplied watermark.
     fn read_sealed(&self, from_seq: u64, through_seq: u64) -> Result<SealedIncrement, Self::Error>;
+    fn read_packed(
+        &self,
+        from: u64,
+        through: u64,
+        budget: usize,
+    ) -> Result<SealedIncrement, Self::Error> {
+        let mut increment = self.read_sealed(from, from)?;
+        while increment.last_seq < through {
+            let next = self.read_sealed(increment.last_seq + 1, increment.last_seq + 1)?;
+            if increment.bytes.len().saturating_add(next.bytes.len()) > budget {
+                break;
+            }
+            increment.bytes.extend(next.bytes);
+            increment.last_seq = next.last_seq;
+        }
+        Ok(increment)
+    }
 }
 
 pub struct StoreWalSource<'a> {
@@ -86,6 +101,21 @@ impl<'a> StoreWalSource<'a> {
 
 impl WalSource for StoreWalSource<'_> {
     type Error = engram_store::EngramStoreError;
+    fn read_packed(
+        &self,
+        from: u64,
+        through: u64,
+        budget: usize,
+    ) -> Result<SealedIncrement, Self::Error> {
+        let (last_seq, bytes) =
+            self.store
+                .read_session_wal_packed(self.session_ref, from, through, budget)?;
+        Ok(SealedIncrement {
+            first_seq: from,
+            last_seq,
+            bytes,
+        })
+    }
 
     fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
         self.store.session_wal_watermark(self.session_ref)
@@ -218,11 +248,7 @@ pub trait TailUploader {
 }
 
 pub trait TokenCasPublisher {
-    /// Publish and reconcile a token replacement. The cloud authenticates the
-    /// device from its worker token at the edge, so there is no per-operation
-    /// authorization step whose acknowledgement could advance; the HTTP
-    /// adapter returns `ack_through_seq` unchanged.
-    fn cas(&mut self, request: TokenCasRequest, ack_through_seq: u64) -> Result<u64, UploadError>;
+    fn cas(&mut self, request: TokenCasRequest) -> Result<(), UploadError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -231,8 +257,6 @@ pub enum WriterError {
     Wal(String),
     #[error("upload: {0:?}")]
     Upload(UploadError),
-    #[error("token: {0:?}")]
-    Token(TokenError),
     #[error("token publisher is backpressured until {0}ms")]
     Backpressure(u64),
 }
@@ -256,15 +280,19 @@ pub struct WriterLoop<W, U> {
     term_initialized: bool,
     tail_count: usize,
     tail_byte_budget: usize,
+    clock_start: Instant,
+    clock_unix_ms: u64,
 }
 
 impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
+    #[cfg(test)]
     pub fn new(session_ref: [u8; 16], wal: W, uploader: U, now: Instant) -> Self {
         Self::new_with_claim_seq(session_ref, wal, uploader, now, 0)
     }
 
     /// Construct a writer after loading its last account-issued claim
     /// sequence. Claims are never reused after a process restart.
+    #[cfg(test)]
     pub fn new_with_claim_seq(
         session_ref: [u8; 16],
         wal: W,
@@ -275,6 +303,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         Self::new_with_state(session_ref, wal, uploader, now, last_claim_seq, 0)
     }
 
+    #[cfg(test)]
     pub fn new_with_state(
         session_ref: [u8; 16],
         wal: W,
@@ -334,6 +363,8 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             term_initialized: false,
             tail_count: 0,
             tail_byte_budget,
+            clock_start: now,
+            clock_unix_ms: unix_now_ms(),
         }
     }
 
@@ -409,40 +440,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             .map(|claim| claim.map(Into::into))
     }
 
-    pub fn restore_pending_tail_claim(
-        &mut self,
-        claim: PendingTailClaim,
-    ) -> Result<(), WriterError> {
-        if claim.session_ref != self.session_ref || claim.claim_seq != self.next_claim_seq {
-            return Err(WriterError::Wal(
-                "pending tail claim does not match writer position".into(),
-            ));
-        }
-        self.pending_tail = Some(claim);
-        Ok(())
-    }
-
-    pub fn persist_pending_tail_claim(
-        &self,
-        store: &engram_store::EngramStore,
-    ) -> Result<(), engram_store::EngramStoreError> {
-        if let Some(claim) = &self.pending_tail {
-            store.put_pending_tail_claim(&claim.into())?;
-        }
-        Ok(())
-    }
-
-    pub fn clear_persisted_tail_claim(
-        &self,
-        store: &engram_store::EngramStore,
-    ) -> Result<(), engram_store::EngramStoreError> {
-        store.clear_pending_tail_claim(self.session_ref)
-    }
-
-    pub fn pending_tail_claim(&self) -> Option<&PendingTailClaim> {
-        self.pending_tail.as_ref()
-    }
-
+    #[cfg(test)]
     pub fn next_claim_seq(&self) -> u64 {
         self.next_claim_seq
     }
@@ -548,6 +546,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         );
     }
 
+    #[cfg(test)]
     pub fn durable_watermark(&self) -> u64 {
         self.durable_watermark
     }
@@ -560,9 +559,30 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     ) -> Result<(), engram_store::EngramStoreError> {
         store.put_durable_watermark(self.session_ref, self.durable_watermark)
     }
+    #[cfg(test)]
     pub fn debounce(&self) -> Duration {
         self.debounce
     }
+    fn local_now(&self, now: Instant) -> u64 {
+        self.clock_unix_ms
+            .saturating_add(now.saturating_duration_since(self.clock_start).as_millis() as u64)
+    }
+
+    fn persist_schedule(
+        &self,
+        store: &engram_store::EngramStore,
+        now: Instant,
+        delay: u64,
+    ) -> Result<(), WriterError> {
+        store
+            .put_writer_schedule(
+                self.session_ref,
+                self.local_now(now).saturating_add(delay),
+                self.debounce.as_millis() as u64,
+            )
+            .map_err(|error| WriterError::Wal(error.to_string()))
+    }
+    #[cfg(test)]
     pub fn into_parts(self) -> (W, U) {
         (self.wal, self.uploader)
     }
@@ -579,10 +599,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         }
         self.durable_watermark = watermark;
         self.barrier_count_since_fold = self.barrier_count_since_fold.saturating_add(1);
-        Ok(BarrierResult {
-            watermark,
-            queued_increments: 0,
-        })
+        Ok(BarrierResult { watermark })
     }
 
     /// Upload only fsynced data. The immutable claim is committed before the
@@ -595,6 +612,15 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     ) -> Result<usize, WriterError> {
         if !self.term_initialized {
             self.begin_lease_term(store, self.uploaded_through(), 0)?;
+        }
+        if let Some((retry_at, debounce)) = store
+            .writer_schedule(self.session_ref)
+            .map_err(|error| WriterError::Wal(error.to_string()))?
+        {
+            self.debounce = Duration::from_millis(debounce);
+            if self.local_now(now) < retry_at {
+                return Ok(0);
+            }
         }
         if self.retry_after.is_some_and(|until| now < until) {
             return Ok(0);
@@ -622,6 +648,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             && self.tail_count < engram_core::cloud::token::MAX_TOKEN_TAILS
         {
             let (account_generation, key_epoch) = self.uploader.claim_context();
+            let mut fresh_increment = None;
             let claim = if let Some(claim) = self.pending_tail.clone() {
                 if claim.account_generation != account_generation || claim.key_epoch != key_epoch {
                     self.next_claim_seq =
@@ -638,28 +665,19 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             } else {
                 // Pack forward seq-by-seq under the tail byte budget. Once this
                 // boundary is durable, later fsynced frames wait for the next claim.
-                let mut increment = self
+                let increment = self
                     .wal
-                    .read_sealed(self.next_upload_seq, self.next_upload_seq)
+                    .read_packed(
+                        self.next_upload_seq,
+                        self.durable_watermark,
+                        self.tail_byte_budget,
+                    )
                     .map_err(|error| WriterError::Wal(error.to_string()))?;
                 if increment.bytes.len() > MAX_RECORD_BYTES {
                     return Err(WriterError::Wal(format!(
                         "session record {} exceeds the slab plaintext ceiling",
                         self.next_upload_seq
                     )));
-                }
-                let mut through = self.next_upload_seq;
-                while through < self.durable_watermark {
-                    let next = self
-                        .wal
-                        .read_sealed(through + 1, through + 1)
-                        .map_err(|error| WriterError::Wal(error.to_string()))?;
-                    if increment.bytes.len() + next.bytes.len() > self.tail_byte_budget {
-                        break;
-                    }
-                    increment.bytes.extend_from_slice(&next.bytes);
-                    increment.last_seq = next.last_seq;
-                    through = next.last_seq;
                 }
                 let claim = PendingTailClaim {
                     session_ref: self.session_ref,
@@ -676,13 +694,17 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     .put_pending_tail_claim(&(&claim).into())
                     .map_err(|error| WriterError::Wal(error.to_string()))?;
                 self.pending_tail = Some(claim.clone());
+                fresh_increment = Some(increment);
                 claim
             };
 
-            let increment = self
-                .wal
-                .read_sealed(claim.first_seq, claim.last_seq)
-                .map_err(|error| WriterError::Wal(error.to_string()))?;
+            let increment = match fresh_increment {
+                Some(increment) => increment,
+                None => self
+                    .wal
+                    .read_sealed(claim.first_seq, claim.last_seq)
+                    .map_err(|error| WriterError::Wal(error.to_string()))?,
+            };
             if increment.bytes.len() as u64 != claim.wire_len
                 || *blake3::hash(&increment.bytes).as_bytes() != claim.wire_b3
             {
@@ -748,12 +770,19 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     self.completed_uploads.push(completed);
                     self.tail_count += 1;
                     self.retry_after = None;
+                    self.debounce = Duration::from_millis(250);
+                    self.persist_schedule(store, now, 0)?;
                     uploaded += 1;
                 }
                 Err(UploadError::BatchFloor { retry_after_do_ms }) => {
                     self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
                     self.retry_after =
                         Some(now + Duration::from_millis(retry_after_do_ms.min(30_000)));
+                    self.persist_schedule(
+                        store,
+                        now.max(Instant::now()),
+                        retry_after_do_ms.min(30_000),
+                    )?;
                     return if uploaded == 0 {
                         Err(WriterError::Backpressure(retry_after_do_ms))
                     } else {
@@ -781,19 +810,35 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     /// rejections are backpressure, not lease ambiguity.
     pub fn cas_token<P: TokenCasPublisher>(
         &mut self,
+        store: &engram_store::EngramStore,
         publisher: &mut P,
         request: TokenCasRequest,
-        ack_through_seq: u64,
         now: Instant,
-    ) -> Result<u64, WriterError> {
-        match publisher.cas(request, ack_through_seq) {
-            Ok(authorization_seq) => {
+    ) -> Result<(), WriterError> {
+        if let Some((retry_at, debounce)) = store
+            .writer_schedule(self.session_ref)
+            .map_err(|error| WriterError::Wal(error.to_string()))?
+        {
+            self.debounce = Duration::from_millis(debounce);
+            if self.local_now(now) < retry_at {
+                return Err(WriterError::Backpressure(retry_at - self.local_now(now)));
+            }
+        }
+        match publisher.cas(request) {
+            Ok(()) => {
                 self.retry_after = None;
-                Ok(authorization_seq)
+                self.debounce = Duration::from_millis(250);
+                self.persist_schedule(store, now, 0)?;
+                Ok(())
             }
             Err(UploadError::BatchFloor { retry_after_do_ms }) => {
                 self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
                 self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms.min(30_000)));
+                self.persist_schedule(
+                    store,
+                    now.max(Instant::now()),
+                    retry_after_do_ms.min(30_000),
+                )?;
                 Err(WriterError::Backpressure(retry_after_do_ms))
             }
             Err(error) => Err(WriterError::Upload(error)),
@@ -810,6 +855,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             || self.tail_bytes_since_fold >= FOLD_TAIL_BYTES
     }
 
+    #[cfg(test)]
     pub fn mark_fold_published(&mut self, now: Instant) {
         self.tail_count = 0;
         self.barrier_count_since_fold = 0;
@@ -820,15 +866,8 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     }
 }
 
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn tail_object_id(session_ref: [u8; 16], claim_seq: u64, increment: &SealedIncrement) -> [u8; 16] {
-    let mut material = Vec::with_capacity(16 + 8 + 16);
+    let mut material = Vec::with_capacity(b"engram/v1/tail".len() + 16 + 3 * 8);
     material.extend_from_slice(b"engram/v1/tail");
     material.extend_from_slice(&session_ref);
     material.extend_from_slice(&claim_seq.to_le_bytes());
@@ -841,11 +880,9 @@ fn tail_object_id(session_ref: [u8; 16], claim_seq: u64, increment: &SealedIncre
 #[derive(Debug, Clone, Copy)]
 pub struct TokenBuildContext {
     pub account_id: [u8; 16],
-    pub session_ref: [u8; 16],
     pub keyset_id: [u8; 16],
     pub key_epoch: u32,
     pub bmk: [u8; 32],
-    pub holder: [u8; 16],
     /// Durable header-chain state from the previously published token.
     /// Genesis uses the all-zero value.
     pub predecessor_header_hash: [u8; 32],
@@ -901,25 +938,6 @@ pub fn token_cas_request(
     fold_marker: Option<FoldMarker>,
     protected_union: Vec<[u8; 16]>,
 ) -> TokenCasRequest {
-    token_cas_request_with_ack(
-        expected_term,
-        expected_blob_b3,
-        token,
-        fold_marker,
-        protected_union,
-        0,
-    )
-}
-
-pub fn token_cas_request_with_ack(
-    expected_term: u64,
-    expected_blob_b3: [u8; 32],
-    token: BuiltToken,
-    fold_marker: Option<FoldMarker>,
-    protected_union: Vec<[u8; 16]>,
-    ack_through_seq: u64,
-) -> TokenCasRequest {
-    let _ = ack_through_seq;
     TokenCasRequest {
         expected_term,
         expected_blob_b3,
@@ -927,24 +945,6 @@ pub fn token_cas_request_with_ack(
         ancestry_header: token.ancestry_header,
         fold_marker,
         protected_union,
-    }
-}
-
-/// Request framing for a transport that authorizes each operation separately
-/// and acknowledges it by sequence (the in-memory model in engram-core does).
-/// The HTTP transport authenticates by worker token instead and never uses it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthorizedOperation {
-    pub ack_through_seq: u64,
-    pub body: Vec<u8>,
-}
-
-impl AuthorizedOperation {
-    pub fn new(body: Vec<u8>, ack_through_seq: u64) -> Self {
-        Self {
-            ack_through_seq,
-            body,
-        }
     }
 }
 
@@ -1058,12 +1058,12 @@ mod tests {
         events: Arc<Mutex<Vec<String>>>,
     }
     impl TokenCasPublisher for RecordingPublisher {
-        fn cas(&mut self, _: TokenCasRequest, _: u64) -> Result<u64, UploadError> {
+        fn cas(&mut self, _: TokenCasRequest) -> Result<(), UploadError> {
             self.events.lock().unwrap().push("token-cas".into());
-            Ok(1)
+            Ok(())
         }
     }
-    fn test_store() -> (std::path::PathBuf, engram_store::EngramStore) {
+    fn test_store() -> (crate::session::TestDirectory, engram_store::EngramStore) {
         static NEXT_STORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = format!(
             "writer-{}-{}-{}",
@@ -1085,7 +1085,7 @@ mod tests {
             },
         })
         .unwrap();
-        (dir, store)
+        (crate::session::TestDirectory(dir), store)
     }
     fn test_token_request(seq: u64, upload: &CompletedTail) -> TokenCasRequest {
         use engram_core::cloud::token::{ObjRef, TokenHints, TOKEN_FMT};
@@ -1122,11 +1122,9 @@ mod tests {
         let token = build_checkpoint_token(
             &TokenBuildContext {
                 account_id: [1; 16],
-                session_ref: upload.session_ref,
                 keyset_id: [5; 16],
                 key_epoch: 1,
                 bmk: [6; 32],
-                holder: [2; 16],
                 predecessor_header_hash: [0; 32],
             },
             body,
@@ -1172,11 +1170,11 @@ mod tests {
         let first = writer.take_completed_uploads().pop().unwrap();
         writer
             .cas_token(
+                &store,
                 &mut RecordingPublisher {
                     events: Arc::clone(&events),
                 },
                 test_token_request(1, &first),
-                0,
                 now,
             )
             .unwrap();
@@ -1213,11 +1211,11 @@ mod tests {
         let second = restarted.take_completed_uploads().pop().unwrap();
         restarted
             .cas_token(
+                &store,
                 &mut RecordingPublisher {
                     events: Arc::clone(&events),
                 },
                 test_token_request(2, &second),
-                1,
                 now,
             )
             .unwrap();
@@ -1606,6 +1604,49 @@ mod tests {
         assert!(writer.take_completed_uploads().is_empty());
         assert!(writer.debounce() > Duration::from_millis(250));
     }
+
+    #[test]
+    fn batch_floor_survives_writer_reconstruction() {
+        let (dir, store) = test_store();
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [8; 16],
+            Wal { watermark: 3 },
+            Upload {
+                calls: 0,
+                floor: true,
+            },
+            now,
+        );
+        writer.barrier().unwrap();
+        assert!(matches!(
+            writer.upload_after_barrier(&store, now),
+            Err(WriterError::Backpressure(20))
+        ));
+        drop(writer);
+        let mut restarted = WriterLoop::new(
+            [8; 16],
+            Wal { watermark: 3 },
+            Upload {
+                calls: 0,
+                floor: false,
+            },
+            now,
+        );
+        restarted.barrier().unwrap();
+        assert_eq!(restarted.upload_after_barrier(&store, now).unwrap(), 0);
+        assert_eq!(restarted.uploader.calls, 0);
+        assert_eq!(
+            restarted
+                .upload_after_barrier(&store, now + Duration::from_secs(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(restarted.debounce(), Duration::from_millis(250));
+        drop(restarted);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn batch_floor_mid_backlog_retries_only_the_unuploaded_tail() {
         let (_dir, store) = test_store();
@@ -1628,12 +1669,10 @@ mod tests {
         assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
         assert_eq!(writer.uploaded_through(), 1);
         assert_eq!(writer.take_completed_uploads().len(), 1);
-        assert_eq!(
-            writer
-                .upload_after_barrier(&store, now + Duration::from_millis(20))
-                .unwrap(),
-            2
-        );
+        // The delay starts when the refusal arrives, not before WAL sealing.
+        let retry_at = store.writer_schedule([3; 16]).unwrap().unwrap().0;
+        let retry = now + Duration::from_millis(retry_at - writer.local_now(now));
+        assert_eq!(writer.upload_after_barrier(&store, retry).unwrap(), 2);
         let (_, uploader) = writer.into_parts();
         assert_eq!(uploader.attempts, vec![(1, 1), (2, 2), (2, 2), (3, 3)]);
     }
@@ -1757,6 +1796,7 @@ mod tests {
 
     #[derive(Default)]
     struct ReadMeter {
+        calls: usize,
         outstanding: BTreeMap<u64, usize>,
         max_outstanding_bytes: usize,
     }
@@ -1780,6 +1820,7 @@ mod tests {
                 .copied()
                 .collect::<Vec<_>>();
             let mut meter = self.meter.lock().unwrap();
+            meter.calls += 1;
             for seq in from..=through {
                 meter
                     .outstanding
@@ -1799,6 +1840,30 @@ mod tests {
     struct CountingUpload {
         meter: Arc<Mutex<ReadMeter>>,
         tails: Arc<Mutex<Vec<(u64, u64, usize)>>>,
+    }
+
+    #[test]
+    fn fresh_tail_upload_does_not_reread_its_packed_wal() {
+        let (dir, store) = test_store();
+        let meter = Arc::new(Mutex::new(ReadMeter::default()));
+        let mut writer = WriterLoop::new(
+            [9; 16],
+            CountingWal {
+                records: vec![vec![7]],
+                meter: meter.clone(),
+            },
+            CountingUpload {
+                meter: meter.clone(),
+                tails: Default::default(),
+            },
+            Instant::now(),
+        );
+        writer.barrier().unwrap();
+        writer.upload_after_barrier(&store, Instant::now()).unwrap();
+        assert_eq!(meter.lock().unwrap().calls, 1);
+        drop(writer);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     impl TailUploader for CountingUpload {

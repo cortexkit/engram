@@ -673,7 +673,7 @@ fn token_cas_payload(
         fold_marker: None,
         protected_union: union,
     }
-    .encode_with_ack(0)
+    .encode()
     .unwrap();
     (payload, object_id, blob_b3, header_hash)
 }
@@ -715,25 +715,26 @@ fn cas_and_await_delivery(
 ) -> serde_json::Value {
     let (payload, object_id, blob_b3, header_hash) =
         token_cas_payload(account, session_ref, holder, seq, union);
-    let cas = worker
-        .post_v2(
-            account,
-            "session",
-            &serde_json::json!({
-                "operation": "token_head_cas",
-                "session_ref": session_ref,
-                "object_id": object_id,
-                "holder": holder,
-                "term": 1,
-                "expected_seq": seq.checked_sub(1),
-                "seq": seq,
-                "blob_b3": blob_b3,
-                "header_hash": header_hash,
-                "outbox_payload": payload,
-            }),
-            V2Credential::WorkerToken,
-        )
+    let body = serde_json::json!({
+        "operation":"token_head_cas","session_ref":session_ref,"object_id":object_id,
+        "holder":holder,"term":1,"expected_seq":seq.checked_sub(1),"seq":seq,
+        "blob_b3":blob_b3,"header_hash":header_hash,"outbox_payload":payload,
+    });
+    let mut cas = worker
+        .post_v2(account, "session", &body, V2Credential::WorkerToken)
         .unwrap();
+    if cas.status == 429 {
+        let refusal: serde_json::Value = serde_json::from_str(&cas.text()).unwrap();
+        assert_eq!(refusal["code"], "batch_floor");
+        let delay = refusal["retryAfterDoMs"].as_u64().unwrap();
+        assert!(delay > 0);
+        // Settlement can finish sooner than the next update interval. Retain
+        // the exact CAS while waiting for its explicitly reported duration.
+        std::thread::sleep(std::time::Duration::from_millis(delay.min(30_000) + 1));
+        cas = worker
+            .post_v2(account, "session", &body, V2Credential::WorkerToken)
+            .unwrap();
+    }
     assert_eq!(cas.status, 200, "{}", cas.text());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {

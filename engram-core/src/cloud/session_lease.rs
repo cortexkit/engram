@@ -4,6 +4,9 @@
 //! transition function has no clock, network, or storage side effects; its
 //! effects tell the caller what must be persisted before a network action.
 
+/// Maximum server-issued session lease lifetime.
+pub const LEASE_TTL_MS: u64 = 60_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseState {
     Inactive,

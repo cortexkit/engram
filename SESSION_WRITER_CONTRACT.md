@@ -169,10 +169,21 @@ with its own header. Archives omitted by a new cumulative index are removed
 from both the model and SQL persistence. After every confirmed token replacement,
 the writer re-attests the current full protected set, replacing obsolete roots.
 
-The v2 HTTP path authenticates devices at the edge and does not mint the core
-model's account authorization handles. The legacy acknowledgement cursor and
-handle helpers are compatibility/model infrastructure, not a live HTTP
-acknowledgement protocol.
+The v2 HTTP plane has no execution ledger, no single-use authorization handles,
+and no acknowledgement ledger. Edge-verified enrolled-device authentication
+(`session_routes::dispatch`) and the holder, term, expiry, sequence and exact-head
+CAS fence (`session_sql_state::process_session_request`) protect mutations against
+replay. The persisted settlement outbox (`outbox_plan` / `drain_outbox`) and the
+account's claim rows and watermarks (`session_routes::apply_claim_batch` /
+`rows::session_claim` / `rows::session_settle`)
+retain the data needed for crash-safe settlement instead of an execution ledger.
+
+Token CAS updates have a 250 ms minimum spacing per session. The session DO
+commits its last accepted update time with the head and outbox. Exact-head retries
+are idempotent and do not consume another interval. Requests inside the interval
+return the positive remaining duration as `retryAfterDoMs`; the writer persists
+its retry deadline across reconstruction and restart. A successful retry resets
+the debounce to 250 ms.
 
 Lease renewal runs independently of the capture/publication guard and the
 session upload lock. It mints credentials once with a five-second deadline and

@@ -122,20 +122,6 @@ impl TokenCasRequest {
         Ok(out)
     }
 
-    /// Encode the frozen request plus the signer acknowledgement trailer.
-    pub fn encode_with_ack(&self, ack_through_seq: u64) -> Result<Vec<u8>, SessionError> {
-        let mut out = self.encode()?;
-        out.extend_from_slice(&ack_through_seq.to_le_bytes());
-        Ok(out)
-    }
-
-    pub fn ack_through_seq(body: &[u8]) -> Result<u64, SessionError> {
-        if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
-            return Err(SessionError::Malformed);
-        }
-        Self::decode_fields_and_indexes(&body[1..], true).map(|(_, _, ack)| ack)
-    }
-
     fn decode_fields(body: &[u8]) -> Result<Self, SessionError> {
         Self::decode_fields_and_indexes(body, false).map(|(request, _, _)| request)
     }
@@ -224,7 +210,7 @@ impl TokenCasRequest {
         Self::decode_with_indexes_and_optional_ack(body).map(|(_, ids)| ids)
     }
 
-    fn decode_with_indexes_and_optional_ack(
+    pub fn decode_with_indexes_and_optional_ack(
         body: &[u8],
     ) -> Result<(Self, Vec<[u8; 16]>), SessionError> {
         if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {

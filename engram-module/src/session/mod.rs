@@ -6,6 +6,23 @@ pub(crate) mod renewal;
 pub mod state;
 pub mod writer;
 
+/// Test databases need cleanup even when an assertion panics. The store is
+/// bound after this owner so its connection drops before the directory.
+#[cfg(test)]
+pub(crate) struct TestDirectory(pub std::path::PathBuf);
+#[cfg(test)]
+impl AsRef<std::path::Path> for TestDirectory {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Bind deterministic retries to the exact plaintext. If the untrusted cloud
 /// repeats an object ID, different plaintext must not reuse its encryption
 /// key/nonce pair. Readers decrypt using the nonce transmitted in the header.
