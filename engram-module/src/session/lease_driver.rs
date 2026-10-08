@@ -85,9 +85,11 @@ pub struct AdmissionClassification {
 
 use engram_core::cloud::session_lease::LEASE_TTL_MS;
 
-/// A single-session lease driver. A server-reported remaining lifetime becomes
-/// a local durable deadline, because a process restart must not erase the only
-/// path from `Uncertain` to `LocalOnly`.
+/// A single-session lease driver. When renewal's outcome is unknown, the lease
+/// is `Uncertain`, and it may only be treated as lost (`LocalOnly`) once the
+/// server-reported lifetime has run out. That lifetime is saved as a local
+/// deadline, so a process restart still knows when the lease must have
+/// expired instead of staying `Uncertain` forever.
 pub struct LeaseDriver<'a, T> {
     store: &'a EngramStore,
     transport: T,
@@ -724,9 +726,10 @@ fn to_store_pub_ok(value: PubOk) -> engram_store::LeasePubOk {
     }
 }
 
-/// HTTP lease adapter for v2 device-token routes. The bounded CloudTarget
-/// mutation returns its authoritative status or reconciled error readback;
-/// successful replies do not need another HTTP lease read.
+/// HTTP lease adapter for v2 device-token routes. Each lease mutation already
+/// returns the lease's current status, or, when its reply is lost, the status
+/// read back to learn whether it landed. So a successful mutation needs no
+/// second lease read.
 pub struct CloudLeaseTransport {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
@@ -1038,9 +1041,11 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 ))),
             };
         }
-        // Only a confirmed head owns this binding. A definite batch-floor
-        // refusal permits a fresh token at the same sequence on retry; saving
-        // its uncommitted object here would fence that legitimate retry out.
+        // Record which objects this token protects only after its head is
+        // confirmed. When the cloud refuses an update for arriving too soon
+        // after the previous one, the retry builds a fresh token at the same
+        // sequence; a record saved for the refused token would make that
+        // retry look like a conflicting second binding and block it.
         self.store
             .put_session_protected_union(self.session_ref, object_id, seq, &request.protected_union)
             .map_err(|error| {

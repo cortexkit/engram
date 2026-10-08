@@ -6662,9 +6662,12 @@ impl EngramState {
             .as_ref()
             .is_err_and(|(code, _)| code == "batch_floor")
         {
-            // Synchronous publication callers still need their final head.
-            // Wait outside SQLite, using the durable receipt-time deadline,
-            // then re-observe once. The independent renewal job keeps running.
+            // The cloud refused this checkpoint update because it arrived inside
+            // the minimum spacing between updates, and has saved the time after
+            // which a retry is allowed. A caller that publishes synchronously
+            // needs the session's new head before it returns, so sleep until
+            // that saved time (outside any SQLite transaction) and try once
+            // more. Lease renewal runs on its own timer and is not blocked.
             if let Some((retry_at, _)) = store.writer_schedule(session_ref).map_err(store_error)? {
                 std::thread::sleep(std::time::Duration::from_millis(
                     retry_at
@@ -10112,8 +10115,10 @@ fn resume_writer_fold(
             if attempt == 1 {
                 return Err(format!("batch_floor: retry in {delay}ms"));
             }
-            // The immutable objects and memberships are already uploaded.
-            // Retry only the frozen CAS, never re-register the index closure.
+            // The fold's data pieces and its index registrations are already
+            // uploaded and immutable, and the compare-and-swap request that
+            // publishes them is fixed in the saved fold plan. Resend that same
+            // request; registering the indexes again would mint duplicates.
             std::thread::sleep(std::time::Duration::from_millis(delay.min(30_000) + 1));
             mutation = target.session_request(ks.account_id, &cas);
         }
@@ -29396,8 +29401,11 @@ mod tests {
                 let previous = body.last_seq;
                 body.last_seq = body.last_seq.max(store.session_wal_watermark(id).unwrap());
                 if previous < body.last_seq {
-                    // Authenticate the prospective suffix in this planner-only
-                    // fixture, just as the upload path binds real token tails.
+                    // The upload path records each new WAL range as a token tail
+                    // whose length and digest the fold planner checks local
+                    // records against. This planner-only fixture uploads
+                    // nothing, so it builds that tail reference from the WAL
+                    // bytes directly.
                     let raw = store
                         .read_session_wal(id, previous + 1, body.last_seq)
                         .unwrap();
