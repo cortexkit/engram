@@ -129,8 +129,13 @@ pub struct EngramAccountDo {
     /// Set only through the test route: the edge meter post is refused, so
     /// the real-Worker suite can show a GET survives a failed meter post.
     test_refuse_meter: Cell<bool>,
+    test_meter_refusals: Cell<u64>,
+    test_session_do_requests: Cell<u64>,
     test_meter_delay_ms: Cell<u64>,
     followup_sweeping: Cell<bool>,
+    pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
+    pub(super) sync_window: Cell<(u64, u32, u32)>,
+    verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
 }
 
 impl EngramAccountDo {
@@ -302,8 +307,13 @@ impl DurableObject for EngramAccountDo {
             publish_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
+            test_meter_refusals: Cell::new(0),
+            test_session_do_requests: Cell::new(0),
             test_meter_delay_ms: Cell::new(0),
             followup_sweeping: Cell::new(false),
+            wrapper_writer: futures_util::lock::Mutex::new(()),
+            sync_window: Cell::new((0, 0, 0)),
+            verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
         }
     }
 
@@ -374,6 +384,49 @@ impl DurableObject for EngramAccountDo {
 impl EngramAccountDo {
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = crate::request_now(&req, &self.env)?;
+        let sync_request = req.path().ends_with("/sync-challenge") || req.path().ends_with("/sync");
+        if sync_request {
+            // Public challenges and rejected signatures are server overhead,
+            // not billable account activity and must not create SQL work.
+            let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+            #[cfg(target_arch = "wasm32")]
+            let backend = Arc::new(self.state.storage().sql());
+            #[cfg(not(target_arch = "wasm32"))]
+            let backend = Arc::new(rows_sql::MockSqlBackend::new());
+            let rows =
+                rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
+                    .with_request_time(request_now)
+                    .with_schema_state(Arc::clone(&self.publish_schema_ready));
+            if !rows
+                .account_exists()
+                .map_err(|e| Error::RustError(e.to_string()))?
+            {
+                return self
+                    .attach_test_counters(Response::error("account not found", 404)?, &counters);
+            }
+            let post = req.method() == Method::Post;
+            let response = routes_v2::dispatch_sync(&mut req, &rows, self).await?;
+            if post && response.status_code() == 200 {
+                if let Err(error) = rows_sql::usage_rows::flush_request(
+                    &rows,
+                    rows_sql::metering::MeterDelta {
+                        do_requests: 1,
+                        worker_requests: 1,
+                        ..Default::default()
+                    },
+                    request_now,
+                ) {
+                    console_error!("verified sync usage not recorded: {error}");
+                }
+                self.rearm_publish_alarm(&rows).await?;
+            }
+            return self.attach_test_counters(response, &counters);
+        }
+        if (req.path().ends_with("/test-usage") || req.path().ends_with("/test-retain-row"))
+            && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_err()
+        {
+            return Response::error("not found", 404);
+        }
         if self.followup_sweeping.get() {
             if crate::is_agent_sync_path(&req.path()) {
                 return crate::agent_sync_unavailable();
@@ -383,22 +436,19 @@ impl EngramAccountDo {
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
         // A KV wipe page can erase the ordinary freeze key. The surviving
         // checkpoint fences enrollment until the whole wipe is marked ready.
-        let followup = self
-            .state
-            .storage()
-            .get::<purge_lifecycle::Followup>("purge_followup")
-            .await?;
+        let storage = self.state.storage();
+        let (followup, frozen) = futures_util::try_join!(
+            storage.get::<purge_lifecycle::Followup>("purge_followup"),
+            storage.get::<bool>("purge_usage_frozen")
+        )?;
         let wiping = followup
             .as_ref()
             .is_some_and(|f| !f.ready && f.wipe.is_some());
-        let frozen = self
-            .state
-            .storage()
-            .get::<bool>("purge_usage_frozen")
-            .await?
-            == Some(true)
-            || wiping;
-        if frozen && !purge_request && !req.path().ends_with("/test-usage") {
+        let frozen = frozen == Some(true) || wiping;
+        // The usage inspection hook is a runtime-test control, never a production freeze bypass.
+        let test_usage = req.path().ends_with("/test-usage")
+            && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();
+        if frozen && !purge_request && !test_usage {
             if crate::is_agent_sync_path(&req.path()) {
                 return crate::agent_sync_unavailable();
             }
@@ -475,8 +525,7 @@ impl EngramAccountDo {
             .get("x-engram-edge-request")
             .ok()
             .flatten()
-            .is_some_and(|value| value == "1")
-            || req.path().ends_with("/sync-rate");
+            .is_some_and(|value| value == "1");
         let meter_post = req.method() == Method::Post && req.path().ends_with("/meter");
         let mut test_response = None;
         self.stage_metering_override(&rows);
@@ -586,6 +635,18 @@ impl EngramAccountDo {
         }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("counts") => {
+                // Runtime tests wait for asynchronous edge meters before
+                // advancing the drain clock, rather than guessing a delay.
+                let counts = rows.counting().query_values(
+                    "SELECT COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops,COALESCE(SUM(egress_bytes),0) AS egress_bytes,COALESCE(SUM(do_requests),0) AS do_requests,COALESCE(SUM(do_sql_rows_read),0) AS do_sql_rows_read,COALESCE(SUM(do_sql_rows_written),0) AS do_sql_rows_written FROM v2_usage_open",
+                    &[],
+                ).map_err(Error::RustError)?;
+                let mut counts = (*counts[0]).clone();
+                counts["meter_refusals"] = self.test_meter_refusals.get().into();
+                counts["session_do_requests"] = self.test_session_do_requests.get().into();
+                Response::from_json(&counts)
+            }
             Some("account_alarm") => {
                 self.alarm().await?;
                 Response::from_json(
@@ -1408,17 +1469,4 @@ impl PurgeBackend for EngramAccountDo {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn hex_to_array<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut output = [0; N];
-    for (index, byte) in output.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(output)
-}
+use crate::{decode_hex as hex_to_array, hex};

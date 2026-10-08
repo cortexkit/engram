@@ -704,7 +704,9 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             account_id,
             keyset_id: [0x63; 16],
             device_pseudonym: pseudonym,
-            recovery_authority_pubkey: [0x64; 32],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x64; 32])
+                .verifying_key()
+                .to_bytes(),
             bmk_commitment: [0x65; 32],
             wrapper_locator: [0x66; 32],
             ts: 1,
@@ -1027,7 +1029,10 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         status, 409,
         "a different begin under the same id was accepted: {body}"
     );
-    assert_eq!(body, "publication_declaration_exists");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["code"],
+        "publication_declaration_exists"
+    );
     // Same staged fields, different declaration: also a different publication.
     let mut other_declaration = declaration.clone();
     other_declaration.entries[0].entry_pseudonym = [0x7a; 16];
@@ -1052,7 +1057,10 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         status, 409,
         "a begin with a different declaration under the same id was accepted: {body}"
     );
-    assert_eq!(body, "publication_declaration_exists");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["code"],
+        "publication_declaration_exists"
+    );
     let (status, body) = post_publish(
         &base_url,
         account_id,

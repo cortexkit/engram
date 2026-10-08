@@ -1,14 +1,41 @@
 use super::*;
+use crate::{decode_hex, typed_error};
 use engram_core::cloud::sync::{
     device_pseudonym, issue_challenge, verify_and_seal, SyncRequest, SyncStateView,
 };
-use rows_sql::{AccountRows, Effect, RateKey};
+use rows_sql::{AccountRows, Effect};
 use std::collections::BTreeSet;
 
 const DEVICE_KEY_HEADER: &str = "x-engram-device-key";
-const SYNC_SOURCE_HEADER: &str = "x-engram-sync-source";
 const CHALLENGE_LIMIT_PER_MINUTE: u32 = 30;
 const POST_LIMIT_PER_MINUTE: u32 = 60;
+
+fn take_budget(window: &std::cell::Cell<(u64, u32, u32)>, now: u64, challenge: bool) -> bool {
+    let (start, mut challenges, mut posts) = window.get();
+    let start = if now.saturating_sub(start) >= 60_000 {
+        challenges = 0;
+        posts = 0;
+        now
+    } else {
+        start
+    };
+    let count = if challenge {
+        &mut challenges
+    } else {
+        &mut posts
+    };
+    let limit = if challenge {
+        CHALLENGE_LIMIT_PER_MINUTE
+    } else {
+        POST_LIMIT_PER_MINUTE
+    };
+    if *count >= limit {
+        return false;
+    }
+    *count += 1;
+    window.set((start, challenges, posts));
+    true
+}
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -16,72 +43,29 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
-    let is_sync_route = path.ends_with("/sync-rate")
-        || path.ends_with("/sync-challenge")
-        || path.ends_with("/sync");
-    if is_sync_route {
-        if let Err(error) = rows.prepare_publish_schema() {
-            return Some(Response::error(
-                format!("sync storage unavailable: {error}"),
-                500,
-            ));
-        }
+    if !path.ends_with("/sync-challenge") && !path.ends_with("/sync") {
+        return None;
     }
-    if req.method() == Method::Post && path.ends_with("/sync-rate") {
-        return Some(rate_charge(req, rows, account_do).await);
+    let challenge = req.method() == Method::Get && path.ends_with("/sync-challenge");
+    match rows.registers() {
+        Ok(registers) if registers.purging => return Some(typed_error(409, "purge_in_progress")),
+        Err(error) => return Some(crate::internal_error("sync", &error)),
+        _ => {}
     }
-    if req.method() == Method::Get && path.ends_with("/sync-challenge") {
-        return Some(challenge(req, account_do));
+    if challenge {
+        return Some(challenge_reply(req, rows, account_do));
     }
-    if req.method() != Method::Post || !path.ends_with("/sync") {
+    if req.method() != Method::Post {
         return None;
     }
     Some(sync(req, rows, account_do).await)
 }
 
-async fn rate_charge<B: rows_sql::SqlBackend + 'static>(
+fn challenge_reply<B: rows_sql::SqlBackend>(
     req: &Request,
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Result<Response> {
-    let source = req
-        .headers()
-        .get(SYNC_SOURCE_HEADER)?
-        .unwrap_or_else(|| "unknown".into());
-    let class = req
-        .headers()
-        .get("x-engram-sync-rate-class")?
-        .unwrap_or_else(|| "post".into());
-    let limit = if class == "challenge" {
-        CHALLENGE_LIMIT_PER_MINUTE
-    } else {
-        POST_LIMIT_PER_MINUTE
-    };
-    let now = Date::now().as_millis();
-    let window_start = now.saturating_sub(60_000);
-    let key = RateKey {
-        key: format!("sync:{class}:{source}"),
-    };
-    match rows.rate_counter(&key, window_start) {
-        Ok(count) if count >= limit => typed_error(429, "sync_rate_limited"),
-        Ok(_) => match apply_effects(
-            rows,
-            account_do,
-            vec![Effect::RecordRate {
-                key,
-                timestamp: now,
-            }],
-        )
-        .await
-        {
-            Ok(()) => Response::from_json(&serde_json::json!({"charged":true})),
-            Err(error) => crate::internal_error("sync", &error),
-        },
-        Err(error) => crate::internal_error("sync", &error),
-    }
-}
-
-fn challenge(req: &Request, account_do: &EngramAccountDo) -> Result<Response> {
     let Some(device_public) = req
         .headers()
         .get(DEVICE_KEY_HEADER)?
@@ -89,13 +73,25 @@ fn challenge(req: &Request, account_do: &EngramAccountDo) -> Result<Response> {
     else {
         return typed_error(400, "device_key_required");
     };
+    match rows.resolve_bound_device(&device_public) {
+        Ok(Some(_)) => {}
+        Ok(None) => return typed_error(403, "device_not_enrolled"),
+        Err(error) => return crate::internal_error("sync", &error),
+    }
+    // A public account id alone must not consume enrolled devices' capacity
+    // to discover the current head. Only an enrolled key enters this budget.
+    if !take_budget(&account_do.sync_window, Date::now().as_millis(), true) {
+        return typed_error(429, "sync_rate_limited");
+    }
     let account = account_from_path(&req.path())?;
     let now = Date::now().as_millis();
     let mut random = [0u8; 16];
     if getrandom::getrandom(&mut random).is_err() {
         return typed_error(500, "challenge_entropy_unavailable");
     }
-    let do_key = sync_key(account_do);
+    let Some(do_key) = sync_key(account_do) else {
+        return typed_error(503, "sync_key_unavailable");
+    };
     Response::from_json(&issue_challenge(
         &do_key,
         account,
@@ -144,7 +140,9 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
         Ok(head) => head,
         Err(error) => return crate::internal_error("sync", &error),
     };
-    let do_key = sync_key(account_do);
+    let Some(do_key) = sync_key(account_do) else {
+        return typed_error(503, "sync_key_unavailable");
+    };
     let mut server_secret = [0u8; 32];
     if getrandom::getrandom(&mut server_secret).is_err() {
         return typed_error(500, "response_entropy_unavailable");
@@ -164,6 +162,11 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
         Ok(sealed) => sealed,
         Err(_) => return typed_error(403, "sync_verification_failed"),
     };
+    // Invalid signatures never take a slot from the account's real devices.
+    // Verification includes current roster membership and challenge binding.
+    if !take_budget(&account_do.sync_window, Date::now().as_millis(), false) {
+        return typed_error(429, "sync_rate_limited");
+    }
     if let Err(error) = apply_effects(
         rows,
         account_do,
@@ -179,13 +182,9 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     Response::from_json(&sealed)
 }
 
-fn sync_key(account_do: &EngramAccountDo) -> [u8; 32] {
-    account_do
-        .env
-        .secret("WORKER_TOKEN_SEED")
-        .ok()
-        .map(|secret| *blake3::hash(secret.to_string().as_bytes()).as_bytes())
-        .unwrap_or_else(|| *blake3::hash(b"engram-sync-development-key").as_bytes())
+fn sync_key(account_do: &EngramAccountDo) -> Option<[u8; 32]> {
+    crate::auth::worker_token_seed(&account_do.env)
+        .map(|seed| blake3::derive_key("engram/v2/sync-challenge-key", &seed))
 }
 
 fn account_from_path(path: &str) -> Result<[u8; 16]> {
@@ -196,23 +195,24 @@ fn account_from_path(path: &str) -> Result<[u8; 16]> {
         .ok_or_else(|| Error::RustError("invalid account id".into()))
 }
 
-fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0u8; N];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code":code}))?.with_status(status))
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verified_sync_budgets_are_separate_and_reset_together() {
+        let window = std::cell::Cell::new((60_000, 0, 0));
+        for _ in 0..30 {
+            assert!(super::take_budget(&window, 60_001, true));
+        }
+        assert!(!super::take_budget(&window, 60_001, true));
+        for _ in 0..60 {
+            assert!(super::take_budget(&window, 60_001, false));
+        }
+        assert!(!super::take_budget(&window, 60_001, false));
+        assert_eq!(window.get(), (60_000, 30, 60));
+        assert!(super::take_budget(&window, 120_000, false));
+        assert_eq!(window.get(), (120_000, 0, 1));
+        assert!(super::take_budget(&window, 120_000, true));
+    }
     #[test]
     fn non_ascii_device_key_is_refused_without_a_panic() {
         let value = format!("a{}a", "é".repeat(31));

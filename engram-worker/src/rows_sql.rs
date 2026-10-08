@@ -4008,6 +4008,42 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .transpose()
     }
 
+    fn wrapper_totals(&self) -> R<(u64, u64)> {
+        #[derive(serde::Deserialize)]
+        struct Totals {
+            count: u64,
+            bytes: u64,
+        }
+        let rows = self
+            .counting
+            .query_typed::<Totals>(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(wire_len),0) AS bytes FROM v2_wrappers",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        let row = rows
+            .first()
+            .ok_or_else(|| RowsError::Storage("wrapper totals missing".into()))?;
+        Ok((row.count, row.bytes))
+    }
+
+    fn pin_count(&self) -> R<u64> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            count: u64,
+        }
+        let rows = self
+            .counting
+            .query_typed::<Count>(
+                "SELECT COUNT(*) AS count FROM v2_pins WHERE expires_at > ?",
+                &[SqlParam::Integer(self.request_time() as i64)],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| row.count)
+            .ok_or_else(|| RowsError::Storage("pin count missing".into()))
+    }
+
     fn session_reseed_unacked(&self) -> R<bool> {
         let rows = self
             .counting

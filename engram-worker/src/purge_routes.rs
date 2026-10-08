@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use rows_sql::AccountRows;
 use worker::{Method, Request, Response, Result};
 
@@ -67,8 +68,4 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(error) => Err(error),
         },
     )
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
