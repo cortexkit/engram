@@ -6,7 +6,7 @@
 //! (§4.7) pin every byte; see `tests/vectors.rs` once generated.
 
 #[cfg(feature = "client")]
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 #[cfg(feature = "client")]
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
@@ -263,6 +263,19 @@ pub fn bucket_ct_len_for(object_type: ObjectType, ct_len: u64) -> Option<u64> {
     (bucket + fmt::OBJECT_HEADER_LEN as u64 <= cap).then_some(bucket)
 }
 
+#[cfg(feature = "client")]
+fn seal_size_error(object_type: ObjectType, unpadded_ct: u64) -> EnvelopeError {
+    if object_type == ObjectType::Manifest {
+        EnvelopeError::ManifestExceedsUploadLimit {
+            sealed_size: unpadded_ct.div_ceil(1024 * 1024) * 1024 * 1024
+                + fmt::OBJECT_HEADER_LEN as u64,
+            limit: EDGE_OBJECT_WIRE_LIMIT,
+        }
+    } else {
+        EnvelopeError::OverCap
+    }
+}
+
 /// Encode one object (§4.3): compress per encoding, build the canonical
 /// plaintext `encoded_len | raw_len | payload | padding`, pad the
 /// ciphertext length to its bucket, AEAD-seal with the header as AAD.
@@ -280,10 +293,41 @@ pub fn seal(
         return Err(EnvelopeError::OverCap);
     }
 
-    let payload: Vec<u8> = match ctx.encoding {
-        Encoding::Raw => content.to_vec(),
+    let payload: std::borrow::Cow<'_, [u8]> = match ctx.encoding {
+        Encoding::Raw => std::borrow::Cow::Borrowed(content),
         Encoding::Zstd => {
-            zstd::bulk::compress(content, 12).map_err(|_| EnvelopeError::Malformed)?
+            let wire_limit = match ctx.object_type {
+                ObjectType::StagingJournal | ObjectType::DedupMap => wire_cap(ctx.object_type),
+                _ => wire_cap(ctx.object_type).min(EDGE_OBJECT_WIRE_LIMIT),
+            };
+            let encoded_cap = (wire_limit
+                - fmt::OBJECT_HEADER_LEN as u64
+                - fmt::PLAINTEXT_PREFIX_LEN as u64
+                - fmt::TAG_LEN as u64) as usize;
+            // Compressibility cannot be inferred from raw length. A bounded
+            // destination lets zstd stop when output cannot fit, without first
+            // allocating compress_bound for a potentially 256 MiB input.
+            let capacity = zstd::zstd_safe::compress_bound(content.len()).min(encoded_cap);
+            let mut encoded = vec![0; capacity];
+            let mut compressor =
+                zstd::bulk::Compressor::new(12).map_err(|_| EnvelopeError::Malformed)?;
+            let len = compressor
+                .compress_to_buffer(content, &mut encoded[..])
+                .map_err(|_| {
+                    if capacity == encoded_cap {
+                        seal_size_error(
+                            ctx.object_type,
+                            encoded_cap as u64
+                                + fmt::PLAINTEXT_PREFIX_LEN as u64
+                                + fmt::TAG_LEN as u64
+                                + 1,
+                        )
+                    } else {
+                        EnvelopeError::Malformed
+                    }
+                })?;
+            encoded.truncate(len);
+            std::borrow::Cow::Owned(encoded)
         }
     };
     let encoded_len = payload.len() as u64;
@@ -308,30 +352,19 @@ pub fn seal(
     })?;
     let pad = (target_ct - unpadded_ct) as usize;
 
-    let mut plaintext = Vec::with_capacity(fmt::PLAINTEXT_PREFIX_LEN + payload.len() + pad);
-    plaintext.extend_from_slice(&encoded_len.to_le_bytes());
-    plaintext.extend_from_slice(&raw_len.to_le_bytes());
-    plaintext.extend_from_slice(&payload);
-    plaintext.resize(plaintext.len() + pad, 0);
-
-    let ct_len = plaintext.len() as u64 + fmt::TAG_LEN as u64;
-    debug_assert_eq!(ct_len, target_ct);
-
-    let header = encode_header(ctx, nonce, ct_len);
+    let mut wire = Vec::with_capacity(fmt::OBJECT_HEADER_LEN + target_ct as usize);
+    wire.extend_from_slice(&encode_header(ctx, nonce, target_ct));
+    wire.extend_from_slice(&encoded_len.to_le_bytes());
+    wire.extend_from_slice(&raw_len.to_le_bytes());
+    wire.extend_from_slice(&payload);
+    wire.resize(wire.len() + pad, 0);
     let key = object_key(bmk, ctx);
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: &plaintext,
-                aad: &header,
-            },
-        )
+    let (header, plaintext) = wire.split_at_mut(fmt::OBJECT_HEADER_LEN);
+    let tag = cipher
+        .encrypt_in_place_detached(XNonce::from_slice(nonce), header, plaintext)
         .map_err(|_| EnvelopeError::ObjectCorrupt)?;
-
-    let mut wire = header;
-    wire.extend_from_slice(&ciphertext);
+    wire.extend_from_slice(&tag);
     if wire.len() as u64 > wire_cap(ctx.object_type) {
         return Err(EnvelopeError::OverCap);
     }
@@ -429,7 +462,7 @@ pub fn open(
     let key = object_key(bmk, expected);
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let aad = &wire[..fmt::OBJECT_HEADER_LEN];
-    let plaintext = cipher
+    let mut plaintext = cipher
         .decrypt(
             XNonce::from_slice(&header.nonce),
             Payload { msg: body, aad },
@@ -446,20 +479,32 @@ pub fn open(
     if raw_len > raw_len_cap(expected.object_type) {
         return Err(EnvelopeError::OverCap);
     }
-    let payload_end = fmt::PLAINTEXT_PREFIX_LEN as u64 + encoded_len;
+    let payload_end = (fmt::PLAINTEXT_PREFIX_LEN as u64)
+        .checked_add(encoded_len)
+        .ok_or(EnvelopeError::ObjectCorrupt)?;
     if payload_end > plaintext.len() as u64 {
         return Err(EnvelopeError::ObjectCorrupt);
     }
     let payload = &plaintext[fmt::PLAINTEXT_PREFIX_LEN..payload_end as usize];
-    // Padding beyond payload_end is authenticated zeros — discarded
-    // without inspection (its authenticity came from the AEAD).
+    let unpadded_ct = payload_end
+        .checked_add(fmt::TAG_LEN as u64)
+        .ok_or(EnvelopeError::ObjectCorrupt)?;
+    if bucket_ct_len_for(expected.object_type, unpadded_ct) != Some(header.ct_len)
+        || plaintext[payload_end as usize..]
+            .iter()
+            .any(|byte| *byte != 0)
+    {
+        return Err(EnvelopeError::ObjectCorrupt);
+    }
 
     let content = match expected.encoding {
         Encoding::Raw => {
             if encoded_len != raw_len {
                 return Err(EnvelopeError::ObjectCorrupt);
             }
-            payload.to_vec()
+            plaintext.copy_within(fmt::PLAINTEXT_PREFIX_LEN..payload_end as usize, 0);
+            plaintext.truncate(raw_len as usize);
+            plaintext
         }
         Encoding::Zstd => {
             let out = zstd::bulk::decompress(payload, raw_len as usize)
@@ -490,6 +535,40 @@ mod tests {
 
     const BMK: [u8; 32] = [0x42; 32];
     const NONCE: [u8; 24] = [0x11; 24];
+
+    #[test]
+    fn security_regression_authenticated_bad_framing_rejects() {
+        let c = ctx(ObjectType::Chunk, Encoding::Raw);
+        for (encoded_len, ct_len, nonzero_pad) in
+            [(u64::MAX, 4096, false), (1, 4096, true), (1, 8192, false)]
+        {
+            let mut pt = vec![0; ct_len - fmt::TAG_LEN];
+            pt[..8].copy_from_slice(&encoded_len.to_le_bytes());
+            pt[8..16].copy_from_slice(&1u64.to_le_bytes());
+            pt[16] = 42;
+            if nonzero_pad {
+                pt[17] = 1;
+            }
+            let header = encode_header(&c, &NONCE, ct_len as u64);
+            let key = object_key(&BMK, &c);
+            let ct = XChaCha20Poly1305::new(key.as_ref().into())
+                .encrypt(
+                    XNonce::from_slice(&NONCE),
+                    Payload {
+                        msg: &pt,
+                        aad: &header,
+                    },
+                )
+                .unwrap();
+            let mut wire = header;
+            wire.extend_from_slice(&ct);
+            let result = std::panic::catch_unwind(|| open(&BMK, &c, &wire));
+            assert!(
+                result.is_ok_and(|r| r.is_err()),
+                "bad authenticated framing must fail without panic"
+            );
+        }
+    }
 
     #[test]
     fn roundtrip_zstd_chunk() {

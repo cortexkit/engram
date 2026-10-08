@@ -12,7 +12,7 @@
 use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::control::{bmk_commitment, sign_record, ControlRecord, RecordBody, RosterState};
 use crate::wrapper::{generate_code, seal_wrapper, ArgonParams, WrapperError};
@@ -20,10 +20,10 @@ use crate::wrapper::{generate_code, seal_wrapper, ArgonParams, WrapperError};
 const ENTRY_PSEUDONYM_INFO: &[u8] = b"engram/entry-pseudonym/v1";
 
 /// Derive the stable per-account entry pseudonym key from the epoch-zero BMK.
-pub fn derive_entry_pseudonym_key(bmk_epoch0: &[u8; 32]) -> [u8; 32] {
-    let mut key = [0u8; 32];
+pub fn derive_entry_pseudonym_key(bmk_epoch0: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, bmk_epoch0)
-        .expand(ENTRY_PSEUDONYM_INFO, &mut key)
+        .expand(ENTRY_PSEUDONYM_INFO, key.as_mut())
         .expect("32-byte HKDF output is valid");
     key
 }
@@ -45,13 +45,14 @@ pub struct GenesisOutput {
     pub recovery_key: SigningKey,
     /// Display form (grouped); shown ONCE, mandatory typed re-entry
     /// (§0 S0.3 UX contract — enforcement is module-layer).
-    pub recovery_code: String,
+    pub recovery_code: Zeroizing<String>,
     pub wrapper_wire: Vec<u8>,
     pub wrapper_locator: [u8; 32],
     pub genesis: ControlRecord,
 }
 
 /// Entropy the genesis ceremony consumes — drawn once by the caller.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct GenesisEntropy {
     pub bmk: [u8; 32],
     pub device_seed: [u8; 32],
@@ -74,14 +75,16 @@ pub fn build_wrapper_payload(
     recovery_key: &SigningKey,
     genesis_hash: &[u8; 32],
 ) -> Zeroizing<Vec<u8>> {
-    let mut p = Zeroizing::new(Vec::new());
+    // Reserve before writing any secrets: Vec growth would leave the previous
+    // allocation's BMKs behind even though the final allocation is wiped.
+    let mut p = Zeroizing::new(Vec::with_capacity(16 + 4 + bmks.len() * 36 + 32 + 32));
     p.extend_from_slice(keyset_id);
     p.extend_from_slice(&(bmks.len() as u32).to_le_bytes());
     for (epoch, bmk) in bmks {
         p.extend_from_slice(&epoch.to_le_bytes());
         p.extend_from_slice(bmk);
     }
-    p.extend_from_slice(&recovery_key.to_bytes());
+    p.extend_from_slice(Zeroizing::new(recovery_key.to_bytes()).as_ref());
     p.extend_from_slice(genesis_hash);
     p
 }
@@ -91,6 +94,22 @@ pub struct WrapperPayload {
     pub bmks: Vec<(u32, [u8; 32])>,
     pub recovery_seed: [u8; 32],
     pub genesis_hash: [u8; 32],
+}
+
+impl Zeroize for WrapperPayload {
+    fn zeroize(&mut self) {
+        for (_, key) in &mut self.bmks {
+            key.zeroize();
+        }
+        self.bmks.clear();
+        self.recovery_seed.zeroize();
+    }
+}
+impl ZeroizeOnDrop for WrapperPayload {}
+impl Drop for WrapperPayload {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 pub fn parse_wrapper_payload(payload: &[u8]) -> Option<WrapperPayload> {
@@ -105,22 +124,24 @@ pub fn parse_wrapper_payload(payload: &[u8]) -> Option<WrapperPayload> {
     if count > 4096 {
         return None; // parser cap, §4.3 spirit
     }
-    let mut bmks = Vec::with_capacity(count);
+    let mut parsed = WrapperPayload {
+        bmks: Vec::with_capacity(count),
+        recovery_seed: [0; 32],
+        genesis_hash: [0; 32],
+    };
     for _ in 0..count {
         let epoch = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
         let bmk: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
-        bmks.push((epoch, bmk));
+        parsed.bmks.push((epoch, bmk));
     }
-    let recovery_seed: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
-    let genesis_hash: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
+    parsed.recovery_seed = take(&mut at, 32)?.try_into().ok()?;
+    parsed.genesis_hash = take(&mut at, 32)?.try_into().ok()?;
     if at != payload.len() {
         return None; // trailing bytes = malformed
     }
-    Some(WrapperPayload {
-        bmks,
-        recovery_seed,
-        genesis_hash,
-    })
+    // Epoch order is preserved for compatibility; callers bind each epoch to
+    // its chain commitment rather than assigning meaning to vector position.
+    Some(parsed)
 }
 
 /// The genesis ceremony (§2.5): mint everything, seal the wrapper,
@@ -160,7 +181,9 @@ pub fn create_account(
     );
     let genesis_hash = crate::control::record_hash(&genesis);
 
-    let payload = build_wrapper_payload(&e.keyset_id, &[(0, e.bmk)], &recovery_key, &genesis_hash);
+    let mut bmks = [(0, e.bmk)];
+    let payload = build_wrapper_payload(&e.keyset_id, &bmks, &recovery_key, &genesis_hash);
+    bmks[0].1.zeroize();
     let wrapper_wire = seal_wrapper(
         &recovery_code,
         &account_id,
@@ -200,6 +223,8 @@ pub fn verify_transferred_bmks(
     roster: &RosterState,
     transferred: &[(u32, [u8; 32])],
 ) -> Result<(), EnrollError> {
+    // This authenticates only keys present in the transfer; completeness is
+    // checked by the recovery/enrollment ceremony against its expected epochs.
     for (epoch, bmk) in transferred {
         let Some(committed) = roster.bmk_commitments.get(epoch) else {
             return Err(EnrollError::UnknownEpoch { epoch: *epoch });
@@ -216,6 +241,41 @@ mod tests {
     use super::*;
     use crate::control::verify_chain;
     use crate::wrapper::open_wrapper;
+
+    #[test]
+    fn security_regression_secret_types_zeroize_on_drop() {
+        use std::marker::PhantomData;
+        struct Marker<T>(PhantomData<T>);
+        trait Detect {
+            fn detects(self) -> bool;
+        }
+        impl<T> Detect for &&Marker<T> {
+            fn detects(self) -> bool {
+                false
+            }
+        }
+        impl<T: zeroize::ZeroizeOnDrop> Detect for &Marker<T> {
+            fn detects(self) -> bool {
+                true
+            }
+        }
+        assert!((&Marker::<GenesisEntropy>(PhantomData)).detects());
+        assert!((&Marker::<WrapperPayload>(PhantomData)).detects());
+        let mut e = entropy();
+        e.zeroize();
+        assert_eq!(
+            (e.bmk, e.device_seed, e.recovery_seed, e.code),
+            ([0; 32], [0; 32], [0; 32], [0; 16])
+        );
+        let mut payload = WrapperPayload {
+            bmks: vec![(0, [42; 32])],
+            recovery_seed: [7; 32],
+            genesis_hash: [0; 32],
+        };
+        payload.zeroize();
+        assert!(payload.bmks.is_empty());
+        assert_eq!(payload.recovery_seed, [0; 32]);
+    }
 
     fn entropy() -> GenesisEntropy {
         GenesisEntropy {
@@ -446,7 +506,7 @@ pub fn recover_account(
     let (_wrapper_epoch, payload) =
         crate::wrapper::open_wrapper(code, &account_id, &roster.keyset_id, wrapper_wire)
             .map_err(|_| RecoverError::WrapperRejected)?;
-    let parsed = parse_wrapper_payload(&payload).ok_or(RecoverError::WrapperRejected)?;
+    let mut parsed = parse_wrapper_payload(&payload).ok_or(RecoverError::WrapperRejected)?;
 
     let genesis_hash = crate::control::record_hash(&chain[0]);
     if parsed.genesis_hash != genesis_hash {
@@ -472,7 +532,7 @@ pub fn recover_account(
                 return Err(RecoverError::ResetConflict);
             }
             return Ok(RecoveredAccount {
-                bmks: parsed.bmks,
+                bmks: std::mem::take(&mut parsed.bmks),
                 device_key,
                 device_pseudonym,
                 reset_record: pending.clone(),
@@ -489,12 +549,10 @@ pub fn recover_account(
         let (device_key, device_pseudonym) =
             matching_recovery_identity(pending, &parsed.recovery_seed, &account_id, &roster)
                 .ok_or(RecoverError::ResetConflict)?;
-        let mut extended = chain.to_vec();
-        extended.push(pending.clone());
-        let roster_after =
-            crate::control::verify_chain(&extended).map_err(|_| RecoverError::ResetConflict)?;
+        let roster_after = crate::control::verify_append(chain, pending)
+            .map_err(|_| RecoverError::ResetConflict)?;
         return Ok(RecoveredAccount {
-            bmks: parsed.bmks,
+            bmks: std::mem::take(&mut parsed.bmks),
             device_key,
             device_pseudonym,
             reset_record: pending.clone(),
@@ -511,7 +569,7 @@ pub fn recover_account(
         };
         if roster.devices.get(&device_key.verifying_key().to_bytes()) == Some(&device_pseudonym) {
             return Ok(RecoveredAccount {
-                bmks: parsed.bmks,
+                bmks: std::mem::take(&mut parsed.bmks),
                 device_key,
                 device_pseudonym,
                 reset_record: record.clone(),
@@ -540,13 +598,11 @@ pub fn recover_account(
             ts,
         },
     );
-    let mut extended = chain.to_vec();
-    extended.push(reset_record.clone());
-    let roster_after =
-        crate::control::verify_chain(&extended).map_err(|_| RecoverError::ChainInvalid)?;
+    let roster_after = crate::control::verify_append(chain, &reset_record)
+        .map_err(|_| RecoverError::ChainInvalid)?;
 
     Ok(RecoveredAccount {
-        bmks: parsed.bmks,
+        bmks: std::mem::take(&mut parsed.bmks),
         device_key,
         device_pseudonym,
         reset_record,

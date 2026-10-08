@@ -198,7 +198,55 @@ pub struct EnrollmentChallengeMaterial {
 
 impl EnrollmentChallengeMaterial {
     pub fn sas_display(&self) -> String {
-        format!("{}-{}-{}", &self.sas[..4], &self.sas[4..8], &self.sas[8..])
+        // Public material can be assembled by a caller, not only the decoder.
+        // Group by characters so malformed UTF-8 boundaries cannot panic.
+        let mut chars = self.sas.chars();
+        let first: String = chars.by_ref().take(4).collect();
+        let second: String = chars.by_ref().take(4).collect();
+        let rest: String = chars.collect();
+        format!("{first}-{second}-{rest}")
+    }
+}
+
+#[cfg(test)]
+mod secret_regression_tests {
+    use super::*;
+
+    #[test]
+    fn security_regression_transfer_debug_redacts_bmks() {
+        let transfer = EnrollmentTransfer {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            bmks: vec![(0, [42; 32])],
+            genesis_wire: vec![],
+            control_records: vec![],
+            last_data_root: vec![],
+            last_control_root: [0; 32],
+            token_roots: vec![],
+            retired_terminal_roots: vec![],
+        };
+        assert!(!format!("{transfer:?}").contains("42"));
+    }
+
+    #[test]
+    fn security_regression_transfer_encoding_does_not_grow() {
+        let transfer = EnrollmentTransfer {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            bmks: vec![(0, [42; 32])],
+            genesis_wire: vec![0; 513],
+            control_records: vec![vec![1; 273]],
+            last_data_root: vec![2; 177],
+            last_control_root: [0; 32],
+            token_roots: vec![],
+            retired_terminal_roots: vec![],
+        };
+        let encoded = transfer.encode().unwrap();
+        assert_eq!(
+            encoded.len(),
+            encoded.capacity(),
+            "secret encoding must preallocate its exact length"
+        );
     }
 }
 
@@ -286,12 +334,12 @@ pub fn transcript_hash(
 }
 
 /// Render the exact 65-bit SAS as 13 Crockford Base32 characters.
-pub fn sas_from_transcript(transcript_hash: &[u8; 32]) -> String {
+pub fn sas_from_transcript(sas_key: &[u8; 32]) -> String {
     // 13 base32 digits are exactly 65 bits.  Read the first 65 bits in
     // network order; no modulo reduction or shorter-than-canonical truncation
     // is possible here.
     let mut first_nine = [0u8; 9];
-    first_nine.copy_from_slice(&transcript_hash[..9]);
+    first_nine.copy_from_slice(&sas_key[..9]);
     let mut encoded = [0u8; 16];
     encoded[7..].copy_from_slice(&first_nine);
     let bits = u128::from_be_bytes(encoded) >> 7;
@@ -451,21 +499,6 @@ pub fn open_approve_blob(
     Ok(transfer)
 }
 
-/// Read the responder identity from an authenticated APPROVE header.  This is
-/// retained as a parsing helper only; callers must still supply the exact
-/// challenge to `open_approve_blob`.
-pub fn responder_signing_public(approve_wire: &[u8]) -> Result<[u8; 32], EnrollmentCodecError> {
-    let mut c = Cursor::new(approve_wire);
-    if c.take(8)? != APPROVE_MAGIC || c.u8()? != ENROLL_VERSION {
-        return Err(EnrollmentCodecError::Malformed);
-    }
-    c.fixed16()?;
-    c.fixed32()?;
-    c.fixed32()?;
-    c.fixed32()?;
-    c.fixed32()
-}
-
 fn transcript_hash_for_parts(
     request: &EnrollmentRequest,
     challenge: &EnrollmentChallenge,
@@ -545,7 +578,7 @@ pub struct EnrollmentRetiredRoot {
 /// The complete transfer set.  Secret BMKs are protected by the approval
 /// frame; the chain and roots are included so the receiving device verifies
 /// exactly the state from which those BMK commitments came.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnrollmentTransfer {
     pub account_id: [u8; 16],
     pub keyset_id: [u8; 16],
@@ -556,6 +589,14 @@ pub struct EnrollmentTransfer {
     pub last_control_root: [u8; 32],
     pub token_roots: Vec<EnrollmentTokenRoot>,
     pub retired_terminal_roots: Vec<EnrollmentRetiredRoot>,
+}
+
+impl std::fmt::Debug for EnrollmentTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollmentTransfer")
+            .field("bmks", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for EnrollmentTransfer {
@@ -589,7 +630,7 @@ impl Drop for BmkDecodeGuard {
 }
 
 impl EnrollmentTransfer {
-    pub fn encode(&self) -> Result<Vec<u8>, EnrollmentCodecError> {
+    pub fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, EnrollmentCodecError> {
         if self.bmks.len() > MAX_EPOCHS
             || self.genesis_wire.len() > MAX_RECORD_BYTES
             || self.last_data_root.len() > MAX_ROOT_BLOB
@@ -603,7 +644,27 @@ impl EnrollmentTransfer {
         {
             return Err(EnrollmentCodecError::OverLimit);
         }
-        let mut out = Vec::new();
+        let record_framing = if self.control_records.len() <= MAX_RECORDS {
+            4
+        } else {
+            9 + 4 * self.control_records.len().div_ceil(MAX_RECORDS)
+        };
+        let capacity = [
+            8 + 1 + 16 + 16 + 4,
+            self.bmks.len() * 36,
+            4 + self.genesis_wire.len(),
+            record_framing,
+            4 + self.last_data_root.len(),
+            32 + 4 + 4,
+            self.token_roots.len() * 56,
+            self.retired_terminal_roots.len() * 56,
+        ]
+        .into_iter()
+        .chain(self.control_records.iter().map(|r| 4 + r.len()))
+        .try_fold(0usize, |total, n| total.checked_add(n))
+        .ok_or(EnrollmentCodecError::OverLimit)?;
+        // Preallocation prevents BMKs surviving in freed growth allocations.
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
         out.extend_from_slice(b"ENPLv002");
         out.push(ENROLL_VERSION);
         out.extend_from_slice(&self.account_id);
@@ -840,7 +901,6 @@ mod tests {
         assert!(
             open_approve_blob(&request_wire, secret, &challenge.challenge_wire, &approve).is_ok()
         );
-        assert_eq!(responder_signing_public(&approve).unwrap(), [15; 32]);
     }
 
     #[test]

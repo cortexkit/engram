@@ -15,11 +15,11 @@
 //! the retention slice — the wire variant tag is reserved here so the
 //! encoding is forward-stable).
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::control::{roster_at, ChainError, ControlRecord, RosterFold};
+use crate::control::{ChainError, ControlRecord, RosterFold};
 
 pub const CTX_COMMIT: &str = "engram/v1/commit";
 pub const CTX_ENTRIES: &str = "engram/v1/entries";
@@ -264,7 +264,7 @@ impl SignedSessionCommit {
         let Ok(digest) = self.commit_hash() else {
             return false;
         };
-        key.verify(&digest, &Signature::from_bytes(&self.sig))
+        key.verify_strict(&digest, &Signature::from_bytes(&self.sig))
             .is_ok()
     }
 
@@ -330,54 +330,6 @@ pub struct Entry {
     /// Spike: FullSnapshot only (variant tag 0 on the wire; tag 1 =
     /// DeltaRef, reserved for the retention slice).
     pub items: Vec<Item>,
-}
-
-/// Count every `DataRef` that the canonical manifest body will encode.
-pub fn manifest_reference_count(entries: &[Entry]) -> usize {
-    entries
-        .iter()
-        .flat_map(|entry| &entry.items)
-        .map(|item| item.data.len())
-        .sum()
-}
-
-/// The same count as `manifest_reference_count`, broken down per entry.
-///
-/// The aggregate answers "how close is the cap"; this breakdown answers "who
-/// is consuming it". Counts come from the sealed manifest body, so they sum
-/// exactly to `manifest_reference_count` — a projection computed at planning
-/// time is a different quantity and must not be substituted here.
-pub fn entry_reference_counts(entries: &[Entry]) -> BTreeMap<String, u64> {
-    entries
-        .iter()
-        .map(|entry| {
-            let references = entry.items.iter().map(|item| item.data.len() as u64).sum();
-            (entry.entry_id.clone(), references)
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManifestReferenceProjectionError {
-    Drift { projected: usize, actual: usize },
-    OverBudget { actual: usize, budget: usize },
-}
-
-/// Keep the journal projection, canonical manifest construction, and fleet cap
-/// on one checked path immediately before sealing.
-pub fn validate_manifest_reference_projection(
-    projected: usize,
-    entries: &[Entry],
-    budget: usize,
-) -> Result<(), ManifestReferenceProjectionError> {
-    let actual = manifest_reference_count(entries);
-    if actual != projected {
-        return Err(ManifestReferenceProjectionError::Drift { projected, actual });
-    }
-    if actual > budget {
-        return Err(ManifestReferenceProjectionError::OverBudget { actual, budget });
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,21 +456,34 @@ pub fn validate_body_limits(entries: &[Entry]) -> Result<(), &'static str> {
 
 /// Encode canonical body bytes; callers supply sorted, unique entry ids.
 /// Collection and string bounds are enforced in all build profiles.
-pub fn encode_body(entries: &[Entry]) -> Vec<u8> {
-    validate_body_limits(entries).expect("manifest must satisfy decoder limits");
-    debug_assert!(
-        entries.windows(2).all(|w| w[0].entry_id < w[1].entry_id),
-        "entries must be sorted by entry_id, unique"
-    );
+pub fn encode_body(entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
+    validate_body_limits(entries)?;
+    if !entries.windows(2).all(|w| w[0].entry_id < w[1].entry_id) {
+        return Err("manifest_entries_not_canonical");
+    }
     let mut e = Enc::default();
     e.u32(entries.len() as u32);
     for en in entries {
         enc_entry(&mut e, en);
     }
-    e.0
+    Ok(e.0)
 }
 
-pub fn encode_header(h: &CommitHeader) -> Vec<u8> {
+pub fn encode_header(h: &CommitHeader) -> Result<Vec<u8>, &'static str> {
+    validate_header_limits(h)?;
+    Ok(header_bytes(h))
+}
+
+fn validate_header_limits(h: &CommitHeader) -> Result<(), &'static str> {
+    if h.parents.len() > 64 || h.checkpoint_anchors.len() > 64 || h.header_archives.len() > 4096 {
+        return Err("manifest_header_over_cap");
+    }
+    Ok(())
+}
+
+// Hashing is total even for caller-constructed headers; signing and verification
+// enforce decoder limits before using this representation as authority.
+fn header_bytes(h: &CommitHeader) -> Vec<u8> {
     let mut e = Enc::default();
     e.u64(h.fmt_features);
     e.bytes_fixed(&h.writer_device_id);
@@ -560,6 +525,8 @@ pub fn entries_hash(body_bytes: &[u8]) -> [u8; 32] {
 /// §6.1b: Merkle root over resolved entries. Leaf = hash(ctx || entry_id
 /// || canonical FullSnapshot bytes); sorted by entry_id (encode order);
 /// odd node promoted.
+/// Entry ids remain unprefixed because this is the frozen v1 root format;
+/// entries_hash independently binds the length-prefixed complete entry body.
 pub fn state_root(entries: &[Entry]) -> [u8; 32] {
     let mut level: Vec<[u8; 32]> = entries
         .iter()
@@ -608,42 +575,52 @@ pub struct SignedCommit {
 impl SignedCommit {
     /// Build + sign from body entries (computes entries_hash and
     /// state_root; the caller supplies everything else).
-    pub fn build(mut header: CommitHeader, entries: &[Entry], key: &SigningKey) -> Self {
-        let body = encode_body(entries);
+    pub fn build(
+        mut header: CommitHeader,
+        entries: &[Entry],
+        key: &SigningKey,
+    ) -> Result<Self, &'static str> {
+        let body = encode_body(entries)?;
         header.entries_hash = entries_hash(&body);
         header.state_root = state_root(entries);
-        let digest = ctx_hash(CTX_COMMIT, &encode_header(&header));
+        let digest = ctx_hash(CTX_COMMIT, &encode_header(&header)?);
         let sig = key.sign(&digest).to_bytes();
-        Self { header, sig }
+        Ok(Self { header, sig })
     }
 
     /// `commit_hash` = the signature's digest (§6.1: one value).
     pub fn commit_hash(&self) -> [u8; 32] {
-        ctx_hash(CTX_COMMIT, &encode_header(&self.header))
+        ctx_hash(CTX_COMMIT, &header_bytes(&self.header))
     }
 
     /// Header-record verification — works forever, body or no body.
     pub fn verify(&self, pubkey: &VerifyingKey) -> bool {
+        if validate_header_limits(&self.header).is_err() {
+            return false;
+        }
         let digest = self.commit_hash();
         let Ok(sig) = Signature::from_slice(&self.sig) else {
             return false;
         };
-        pubkey.verify(&digest, &sig).is_ok()
+        pubkey.verify_strict(&digest, &sig).is_ok()
     }
 
     /// Body validation (§6.1): entries_hash must match the decoded body.
     pub fn body_matches(&self, entries: &[Entry]) -> bool {
-        entries_hash(&encode_body(entries)) == self.header.entries_hash
+        encode_body(entries).is_ok_and(|body| {
+            entries_hash(&body) == self.header.entries_hash
+                && state_root(entries) == self.header.state_root
+        })
     }
 
     /// Stored manifest plaintext: {header, sig, body} (§6.1).
-    pub fn to_manifest_plaintext(&self, entries: &[Entry]) -> Vec<u8> {
-        let hb = encode_header(&self.header);
+    pub fn to_manifest_plaintext(&self, entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
+        let hb = encode_header(&self.header)?;
         let mut e = Enc::default();
         e.bytes(&hb);
         e.bytes_fixed(&self.sig);
-        e.bytes(&encode_body(entries));
-        e.0
+        e.bytes(&encode_body(entries)?);
+        Ok(e.0)
     }
 }
 
@@ -1049,6 +1026,8 @@ pub enum ManifestResolveError {
     NonCanonicalBody,
     #[error("manifest body hash does not match its header")]
     BodyHashMismatch,
+    #[error("manifest state root does not match its body")]
+    StateRootMismatch,
     #[error("manifest signature is not authorized")]
     UnauthorizedSignature,
     #[error("manifest object id does not match the expected CommitRef")]
@@ -1105,17 +1084,9 @@ pub fn verify_manifest_plaintext_at_chain(
     expected_control_head: Option<[u8; 32]>,
     chain: &[ControlRecord],
 ) -> Result<VerifiedManifest, ManifestResolveError> {
-    let control_head = manifest_control_head(plaintext)?;
-    let roster =
-        roster_at(chain, control_head).map_err(|_| ManifestResolveError::ControlHeadNotFound)?;
-    let authorized_keys: Vec<VerifyingKey> = roster
-        .devices
-        .keys()
-        .map(|key| {
-            VerifyingKey::from_bytes(key).map_err(|_| ManifestResolveError::UnauthorizedSignature)
-        })
-        .collect::<Result<_, _>>()?;
-    verify_manifest_plaintext(plaintext, expected, expected_control_head, &authorized_keys)
+    ManifestVerifier::new(chain)
+        .map_err(|_| ManifestResolveError::ControlHeadNotFound)?
+        .verify_plaintext(plaintext, expected, expected_control_head)
 }
 
 /// Verify a chain once for a batch of manifests. Unchanged rosters share key
@@ -1207,9 +1178,9 @@ pub struct VerifiedManifest {
     pub references: Vec<ManifestRef>,
 }
 
-/// Authenticate a decoded manifest against its expected object reference and
-/// the roster keys authorized at the supplied control head. The body is
-/// re-encoded and compared byte-for-byte before references are exposed.
+/// Authenticate the header before decoding the potentially large body. Canonical
+/// encodings are compared once; the frozen v1 state root is checked alongside
+/// the complete, length-prefixed entries hash before references are exposed.
 pub fn verify_manifest_plaintext(
     plaintext: &[u8],
     expected: &CommitRef,
@@ -1230,12 +1201,33 @@ pub fn verify_manifest_plaintext(
         .get(4..4 + header_len)
         .ok_or(ManifestResolveError::Malformed)?;
     let header = decode_header(header_bytes).ok_or(ManifestResolveError::Malformed)?;
+    let canonical_header = encode_header(&header).map_err(|_| ManifestResolveError::Malformed)?;
+    if canonical_header != header_bytes {
+        return Err(ManifestResolveError::NonCanonicalBody);
+    }
     let sig_at = 4 + header_len;
     let sig: [u8; 64] = plaintext
         .get(sig_at..sig_at + 64)
         .ok_or(ManifestResolveError::Malformed)?
         .try_into()
         .map_err(|_| ManifestResolveError::Malformed)?;
+    let digest = ctx_hash(CTX_COMMIT, &canonical_header);
+    if digest != expected.commit_hash {
+        return Err(ManifestResolveError::CommitHashMismatch);
+    }
+    if header.key_epoch != expected.key_epoch {
+        return Err(ManifestResolveError::KeyEpochMismatch);
+    }
+    if expected_control_head.is_some_and(|head| header.control_head != head) {
+        return Err(ManifestResolveError::ControlHeadMismatch);
+    }
+    let signature = Signature::from_bytes(&sig);
+    if !authorized_keys
+        .iter()
+        .any(|key| key.verify_strict(&digest, &signature).is_ok())
+    {
+        return Err(ManifestResolveError::UnauthorizedSignature);
+    }
     let body_len_at = sig_at + 64;
     let body_len = u32::from_le_bytes(
         plaintext
@@ -1245,42 +1237,35 @@ pub fn verify_manifest_plaintext(
             .map_err(|_| ManifestResolveError::Malformed)?,
     ) as usize;
     let body_at = body_len_at + 4;
-    let body = plaintext
-        .get(body_at..body_at + body_len)
-        .filter(|_| plaintext.len() == body_at + body_len)
+    let body_end = body_at
+        .checked_add(body_len)
         .ok_or(ManifestResolveError::Malformed)?;
-    let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
-    if encode_header(&header) != header_bytes || encode_body(&entries) != body {
-        return Err(ManifestResolveError::NonCanonicalBody);
-    }
-    let commit = SignedCommit { header, sig };
-    if !commit.body_matches(&entries) {
+    let body = plaintext
+        .get(body_at..body_end)
+        .filter(|_| plaintext.len() == body_end)
+        .ok_or(ManifestResolveError::Malformed)?;
+    if entries_hash(body) != header.entries_hash {
         return Err(ManifestResolveError::BodyHashMismatch);
     }
-    if commit.commit_hash() != expected.commit_hash {
-        return Err(ManifestResolveError::CommitHashMismatch);
+    let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
+    if encode_body(&entries).map_err(|_| ManifestResolveError::NonCanonicalBody)? != body {
+        return Err(ManifestResolveError::NonCanonicalBody);
     }
-    if commit.header.key_epoch != expected.key_epoch {
-        return Err(ManifestResolveError::KeyEpochMismatch);
+    if state_root(&entries) != header.state_root {
+        return Err(ManifestResolveError::StateRootMismatch);
     }
-    if let Some(control_head) = expected_control_head {
-        if commit.header.control_head != control_head {
-            return Err(ManifestResolveError::ControlHeadMismatch);
-        }
-    }
-    if !authorized_keys.iter().any(|key| commit.verify(key)) {
-        return Err(ManifestResolveError::UnauthorizedSignature);
-    }
+    let commit = SignedCommit { header, sig };
     let mut references = Vec::new();
     visit_refs(&commit, &entries, |reference| references.push(reference))?;
-    let mut by_id: BTreeMap<[u8; 16], ManifestRef> = BTreeMap::new();
+    let mut by_id: BTreeMap<[u8; 16], &ManifestRef> = BTreeMap::new();
     for reference in &references {
-        if let Some(previous) = by_id.insert(reference.object_id, reference.clone()) {
-            if previous != *reference {
-                return Err(ManifestResolveError::ConflictingReference(
-                    reference.object_id,
-                ));
-            }
+        if by_id
+            .insert(reference.object_id, reference)
+            .is_some_and(|previous| previous != reference)
+        {
+            return Err(ManifestResolveError::ConflictingReference(
+                reference.object_id,
+            ));
         }
     }
     Ok(VerifiedManifest {
@@ -1561,7 +1546,7 @@ mod tests {
     #[test]
     fn sign_verify_and_header_record_survives_body_pruning() {
         let entries = vec![entry("a", vec![item("x", 1)])];
-        let sc = SignedCommit::build(header(), &entries, &key());
+        let sc = SignedCommit::build(header(), &entries, &key()).unwrap();
         assert!(sc.verify(&key().verifying_key()));
         assert!(sc.body_matches(&entries));
         // Header record = {header, sig}: verification needs NO body.
@@ -1575,7 +1560,7 @@ mod tests {
     #[test]
     fn body_tamper_detected_via_entries_hash() {
         let entries = vec![entry("a", vec![item("x", 1)])];
-        let sc = SignedCommit::build(header(), &entries, &key());
+        let sc = SignedCommit::build(header(), &entries, &key()).unwrap();
         let tampered = vec![entry("a", vec![item("x", 9)])];
         assert!(!sc.body_matches(&tampered));
     }
@@ -1583,7 +1568,7 @@ mod tests {
     #[test]
     fn header_tamper_fails_signature() {
         let entries = vec![entry("a", vec![item("x", 1)])];
-        let mut sc = SignedCommit::build(header(), &entries, &key());
+        let mut sc = SignedCommit::build(header(), &entries, &key()).unwrap();
         sc.header.writer_device_seq = 8;
         assert!(!sc.verify(&key().verifying_key()));
     }
@@ -1615,10 +1600,10 @@ mod tests {
     #[test]
     fn commit_hash_binds_writer() {
         let entries = vec![entry("a", vec![item("x", 1)])];
-        let sc1 = SignedCommit::build(header(), &entries, &key());
+        let sc1 = SignedCommit::build(header(), &entries, &key()).unwrap();
         let mut h2 = header();
         h2.writer_device_id = [0xD2; 16];
-        let sc2 = SignedCommit::build(h2, &entries, &key());
+        let sc2 = SignedCommit::build(h2, &entries, &key()).unwrap();
         assert_ne!(sc1.commit_hash(), sc2.commit_hash());
     }
 
@@ -1650,7 +1635,7 @@ mod tests {
             symlink_target: String::new(),
         };
         let entries = vec![entry("e", vec![tomb, sliced])];
-        let sc = SignedCommit::build(header(), &entries, &key());
+        let sc = SignedCommit::build(header(), &entries, &key()).unwrap();
         assert!(sc.verify(&key().verifying_key()));
         assert!(sc.body_matches(&entries));
     }
@@ -1660,6 +1645,202 @@ mod tests {
 mod decode_tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn encoder_header_caps_return_error() {
+        let (sc, entries) = full_commit();
+        for field in 0..3 {
+            let mut h = sc.header.clone();
+            match field {
+                0 => h.parents = vec![h.parents[0].clone(); 65],
+                1 => h.checkpoint_anchors = vec![h.parents[0].clone(); 65],
+                _ => h.header_archives = vec![h.header_archives[0].clone(); 4097],
+            }
+            assert!(encode_header(&h).is_err());
+            assert!(
+                SignedCommit::build(h.clone(), &entries, &SigningKey::from_bytes(&[0x42; 32]))
+                    .is_err()
+            );
+            let mut invalid = SignedCommit {
+                header: h,
+                sig: sc.sig,
+            };
+            invalid.sig = SigningKey::from_bytes(&[0x42; 32])
+                .sign(&invalid.commit_hash())
+                .to_bytes();
+            assert!(!invalid.verify(&SigningKey::from_bytes(&[0x42; 32]).verifying_key()));
+        }
+    }
+
+    #[test]
+    fn invalid_signature_precedes_body_decoding() {
+        let (sc, entries) = full_commit();
+        let expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let mut wire = sc.to_manifest_plaintext(&entries).unwrap();
+        let header_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        wire[4 + header_len] ^= 1;
+        let body_start = 4 + header_len + 64 + 4;
+        wire[body_start..body_start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            verify_manifest_plaintext(
+                &wire,
+                &expected,
+                None,
+                &[SigningKey::from_bytes(&[0x42; 32]).verifying_key()]
+            ),
+            Err(ManifestResolveError::UnauthorizedSignature)
+        );
+    }
+
+    #[test]
+    fn cached_manifest_roster_preserves_historical_authority() {
+        use crate::control::{record_hash, sign_record, RecordBody};
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let other = SigningKey::from_bytes(&[3; 32]);
+        let g = sign_record(
+            [0; 32],
+            0,
+            &key,
+            RecordBody::Genesis {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: other.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0; 32],
+                ts: 0,
+            },
+        );
+        let a = sign_record(
+            record_hash(&g),
+            1,
+            &key,
+            RecordBody::RosterAdd {
+                new_pubkey: other.verifying_key().to_bytes(),
+                device_pseudonym: [2; 16],
+                ts: 1,
+            },
+        );
+        let r = sign_record(
+            record_hash(&a),
+            2,
+            &other,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: key.verifying_key().to_bytes(),
+                reason_class: 0,
+                ts: 2,
+            },
+        );
+        let (sc, entries) = full_commit();
+        let mut h = sc.header;
+        h.fmt_features = 0;
+        h.control_head = record_hash(&g);
+        let sc = SignedCommit::build(h, &entries, &key).unwrap();
+        let expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let verifier = ManifestVerifier::new(&[g, a, r]).unwrap();
+        for _ in 0..3 {
+            assert!(verifier
+                .verify_object(
+                    [9; 16],
+                    &sc.to_manifest_plaintext(&entries).unwrap(),
+                    &expected,
+                    None
+                )
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn security_regression_weak_commit_signature_rejects() {
+        let (mut sc, _) = full_commit();
+        let mut public = [0; 32];
+        public[0] = 1;
+        sc.sig = [0; 64];
+        sc.sig[0] = 1;
+        assert!(!sc.verify(&VerifyingKey::from_bytes(&public).unwrap()));
+    }
+
+    #[test]
+    fn weak_session_signature_rejects() {
+        let mut public = [0; 32];
+        public[0] = 1;
+        let body = SessionCommit {
+            closed_super_indexes: vec![],
+            open_super_index: None,
+            open_leaf: None,
+            open_slab: None,
+            folded_seq: 0,
+            retention_floor: 0,
+        };
+        let mut session =
+            SignedSessionCommit::build(body, &SigningKey::from_bytes(&[0x42; 32])).unwrap();
+        session.sig = [0; 64];
+        session.sig[0] = 1;
+        assert!(!session.verify(&VerifyingKey::from_bytes(&public).unwrap()));
+    }
+
+    #[test]
+    fn security_regression_signed_wrong_state_root_rejects() {
+        let (mut sc, entries) = full_commit();
+        sc.header.fmt_features = 0;
+        sc.header.state_root = [0; 32];
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        sc.sig = key.sign(&sc.commit_hash()).to_bytes();
+        let expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        assert!(verify_manifest_plaintext(
+            &sc.to_manifest_plaintext(&entries).unwrap(),
+            &expected,
+            None,
+            &[key.verifying_key()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn security_regression_duplicate_entries_return_error() {
+        let (mut sc, entries) = full_commit();
+        sc.header.fmt_features = 0;
+        let mut body = Enc::default();
+        body.u32(2);
+        enc_entry(&mut body, &entries[0]);
+        enc_entry(&mut body, &entries[0]);
+        sc.header.entries_hash = entries_hash(&body.0);
+        sc.header.state_root = state_root(&[entries[0].clone(), entries[0].clone()]);
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        sc.sig = key.sign(&sc.commit_hash()).to_bytes();
+        let expected = CommitRef {
+            object_id: [9; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let mut wire = Enc::default();
+        wire.bytes(&encode_header(&sc.header).unwrap());
+        wire.bytes_fixed(&sc.sig);
+        wire.bytes(&body.0);
+        let result = std::panic::catch_unwind(|| {
+            verify_manifest_plaintext(&wire.0, &expected, None, &[key.verifying_key()])
+        });
+        assert!(
+            result.is_ok_and(|r| r.is_err()),
+            "duplicate entries must be refused without panic"
+        );
+    }
 
     fn full_commit() -> (SignedCommit, Vec<Entry>) {
         let key = SigningKey::from_bytes(&[0x42; 32]);
@@ -1746,7 +1927,7 @@ mod decode_tests {
                 2,
             )],
         };
-        let sc = SignedCommit::build(header, &entries, &key);
+        let sc = SignedCommit::build(header, &entries, &key).unwrap();
         (sc, entries)
     }
 
@@ -1756,7 +1937,7 @@ mod decode_tests {
     #[test]
     fn manifest_plaintext_round_trip_and_truncation_sweep() {
         let (sc, entries) = full_commit();
-        let wire = sc.to_manifest_plaintext(&entries);
+        let wire = sc.to_manifest_plaintext(&entries).unwrap();
 
         let (back_sc, back_entries) = decode_manifest_plaintext(&wire).expect("decodes");
         assert_eq!(back_sc, sc);
@@ -1765,7 +1946,7 @@ mod decode_tests {
         assert!(back_sc.verify(&key.verifying_key()));
         assert!(back_sc.body_matches(&back_entries));
         assert_eq!(
-            back_sc.to_manifest_plaintext(&back_entries),
+            back_sc.to_manifest_plaintext(&back_entries).unwrap(),
             wire,
             "re-encode identity"
         );
@@ -1789,8 +1970,9 @@ mod decode_tests {
     fn authenticated_resolver_visits_every_reference_and_rejects_unknown_bits() {
         let (mut sc, entries) = full_commit();
         sc.header.fmt_features = 0;
-        sc = SignedCommit::build(sc.header, &entries, &SigningKey::from_bytes(&[0x42; 32]));
-        let plaintext = sc.to_manifest_plaintext(&entries);
+        sc =
+            SignedCommit::build(sc.header, &entries, &SigningKey::from_bytes(&[0x42; 32])).unwrap();
+        let plaintext = sc.to_manifest_plaintext(&entries).unwrap();
         let expected = CommitRef {
             object_id: [0x99; 16],
             commit_hash: sc.commit_hash(),
@@ -1815,8 +1997,8 @@ mod decode_tests {
 
         let mut unknown_header = sc.header.clone();
         unknown_header.fmt_features = 1;
-        let unknown = SignedCommit::build(unknown_header, &entries, &key);
-        let unknown_plaintext = unknown.to_manifest_plaintext(&entries);
+        let unknown = SignedCommit::build(unknown_header, &entries, &key).unwrap();
+        let unknown_plaintext = unknown.to_manifest_plaintext(&entries).unwrap();
         let unknown_expected = CommitRef {
             commit_hash: unknown.commit_hash(),
             ..expected
@@ -1835,7 +2017,7 @@ mod decode_tests {
     #[test]
     fn decode_body_strictness() {
         let (sc, entries) = full_commit();
-        let body = encode_body(&entries);
+        let body = encode_body(&entries).unwrap();
         assert_eq!(decode_body(&body).unwrap(), entries);
         assert!(sc.body_matches(&entries));
 
@@ -1894,13 +2076,13 @@ mod regression_tests {
     fn encoder_refuses_decoder_incompatible_strings() {
         let mut en = entry();
         en.items[0].path = "x".repeat(4097);
-        assert!(std::panic::catch_unwind(|| encode_body(&[en])).is_err());
+        assert!(encode_body(&[en]).is_err());
     }
 
     #[test]
     fn encoder_refuses_decoder_incompatible_ref_count() {
         let mut en = entry();
         en.items[0].data = vec![en.items[0].data[0].clone(); 65_537];
-        assert!(std::panic::catch_unwind(|| encode_body(&[en])).is_err());
+        assert!(encode_body(&[en]).is_err());
     }
 }

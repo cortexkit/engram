@@ -2968,7 +2968,8 @@ fn device_auth(
         900,
         [marker; 16],
         nonce,
-    );
+    )
+    .expect("fixed ASCII audience");
     client
         .post_device_auth(account_id, body)
         .expect("POST /auth")

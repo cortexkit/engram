@@ -1582,6 +1582,7 @@ fn device_auth_request(
         [marker; 16],
         account.client.next_nonce(),
     )
+    .expect("fixed ASCII audience")
 }
 
 fn auth_nonce_write_is_observed_by_replay_and_bearers_are_refused(
@@ -2694,7 +2695,8 @@ fn recovery_write_is_observed_by_chain_and_has_bidirectional_fences(
             900,
             [0x6b; 16],
             nonce,
-        ),
+        )
+        .expect("fixed ASCII audience"),
     )?;
     assert_response(&minted, 200, "recovered key mints a worker token")?;
     assert_status(
@@ -5807,7 +5809,8 @@ fn nonexistent_accounts_leave_no_rows_or_alarm(
             900,
             [0xac; 16],
             client.next_nonce(),
-        );
+        )
+        .expect("fixed ASCII audience");
         let auth = client.post_device_auth(account, auth_wire)?;
         assert_response(
             &auth,

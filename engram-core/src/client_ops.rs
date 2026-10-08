@@ -157,6 +157,7 @@ impl PublishTiming {
         self.sql_read_ms = self.sql_read_ms.saturating_add(other.sql_read_ms);
         self.r2_ms = self.r2_ms.saturating_add(other.r2_ms);
         self.r2_calls = self.r2_calls.saturating_add(other.r2_calls);
+        self.r2_max_in_flight = self.r2_max_in_flight.max(other.r2_max_in_flight);
         self.transaction_ms = self.transaction_ms.saturating_add(other.transaction_ms);
         self.apply_ms = self.apply_ms.saturating_add(other.apply_ms);
         self.after_ms = self.after_ms.saturating_add(other.after_ms);
@@ -185,6 +186,8 @@ impl PublishTiming {
 }
 
 const RESERVATION_RECEIPT_DOMAIN: &[u8] = b"engram/v2/reservation-receipt\0";
+// The v2 receipt/declaration protocol pins network-order integers; the older
+// object and control formats use little-endian. These byte orders are signed.
 const CLAIM_RECEIPT_DOMAIN: &[u8] = b"engram/v2/claim-receipt\0";
 const CLAIM_BATCH_DOMAIN: &[u8] = b"engram/v2/claim-batch\0";
 const RESERVATION_TOKEN_DOMAIN: &[u8] = b"engram/v2/reservation-token\0";
@@ -230,11 +233,8 @@ fn claim_receipt_payload(
 }
 
 fn mac_matches(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
-    actual
-        .iter()
-        .zip(expected)
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
+    use subtle::ConstantTimeEq;
+    bool::from(actual.ct_eq(expected))
 }
 
 impl ReservationToken {
@@ -496,6 +496,17 @@ impl PublicationCounts {
     /// The caps and the shape every valid declaration has: objects need at
     /// least one entry and at least one edge each, and edges need objects.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_caps()?;
+        if self.objects > 0 && (self.entries == 0 || self.support < self.objects) {
+            return Err("publication_counts_inconsistent");
+        }
+        if self.support > 0 && self.objects == 0 {
+            return Err("publication_counts_inconsistent");
+        }
+        Ok(())
+    }
+
+    fn validate_caps(&self) -> Result<(), &'static str> {
         if self.entries > PUBLICATION_ENTRY_CAP as u64 {
             return Err("publication_entry_cap");
         }
@@ -504,12 +515,6 @@ impl PublicationCounts {
         }
         if self.support > PUBLICATION_SUPPORT_CAP as u64 {
             return Err("publication_support_cap");
-        }
-        if self.objects > 0 && (self.entries == 0 || self.support < self.objects) {
-            return Err("publication_counts_inconsistent");
-        }
-        if self.support > 0 && self.objects == 0 {
-            return Err("publication_counts_inconsistent");
         }
         Ok(())
     }
@@ -546,6 +551,9 @@ pub fn encode_publication_record(
             };
             out.push(tag);
             if let Some(reason) = reason {
+                if reason.len() > 4096 {
+                    return Err("publication_reason_too_long");
+                }
                 let len = u32::try_from(reason.len()).map_err(|_| "publication_reason_too_long")?;
                 out.extend_from_slice(&len.to_be_bytes());
                 out.extend_from_slice(reason.as_bytes());
@@ -650,23 +658,18 @@ impl PublicationDeclaration {
     /// the Worker enforces record by record. Strictness also rules out
     /// duplicates.
     pub fn check_canonical_order(&self) -> Result<(), &'static str> {
-        let increasing = |keys: Vec<Vec<u8>>| keys.windows(2).all(|pair| pair[0] < pair[1]);
-        if !increasing(
-            self.entries
-                .iter()
-                .map(|entry| entry.entry_pseudonym.to_vec())
-                .collect(),
-        ) || !increasing(
-            self.closure
-                .iter()
-                .map(|claim| claim.object_id.to_vec())
-                .collect(),
-        ) || !increasing(
-            self.support
-                .iter()
-                .map(|edge| PublicationRecord::Support(edge.clone()).order_key())
-                .collect(),
-        ) {
+        if !self
+            .entries
+            .windows(2)
+            .all(|w| w[0].entry_pseudonym < w[1].entry_pseudonym)
+            || !self
+                .closure
+                .windows(2)
+                .all(|w| w[0].object_id < w[1].object_id)
+            || !self.support.windows(2).all(|w| {
+                (w[0].entry_pseudonym, w[0].object_id) < (w[1].entry_pseudonym, w[1].object_id)
+            })
+        {
             return Err("publication_order_not_canonical");
         }
         Ok(())
@@ -724,17 +727,13 @@ impl PublicationDeclaration {
     pub fn validate(&self) -> Result<(), &'static str> {
         use std::collections::{BTreeMap, BTreeSet};
 
-        if self.entries.len() > PUBLICATION_ENTRY_CAP {
-            return Err("publication_entry_cap");
-        }
-        if self.closure.len() > PUBLICATION_OBJECT_CAP {
-            return Err("publication_object_cap");
-        }
-        if self.support.len() > PUBLICATION_SUPPORT_CAP {
-            return Err("publication_support_cap");
-        }
+        self.counts().validate_caps()?;
         let mut entries = BTreeMap::new();
         for entry in &self.entries {
+            if matches!(&entry.disposition, PublicationDisposition::Skipped(reason) | PublicationDisposition::Excluded(reason) if reason.len() > 4096)
+            {
+                return Err("publication_reason_too_long");
+            }
             if entries
                 .insert(entry.entry_pseudonym, (entry, 0u64))
                 .is_some()
@@ -974,14 +973,16 @@ pub fn device_auth(
     requested_ttl_s: u32,
     idempotency_key: [u8; 16],
     nonce: [u8; 24],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     let suffix = aud_suffix.as_bytes();
-    assert!(suffix.len() <= u8::MAX as usize && suffix.is_ascii());
+    if suffix.len() > u8::MAX as usize || !suffix.is_ascii() {
+        return Err("invalid_audience_suffix");
+    }
     let mut body = Vec::with_capacity(1 + suffix.len() + 4);
     body.push(suffix.len() as u8);
     body.extend_from_slice(suffix);
     body.extend_from_slice(&requested_ttl_s.to_le_bytes());
-    build(
+    Ok(build(
         key,
         ctx,
         Operation::DeviceAuth,
@@ -989,12 +990,60 @@ pub fn device_auth(
         body,
         idempotency_key,
         nonce,
-    )
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_auth_invalid_input_returns_error() {
+        let context = OpContext {
+            account_id: [0; 16],
+            control_head: [0; 32],
+            account_generation: 0,
+            expiry_do_ms: 1,
+        };
+        for suffix in ["x".repeat(256), "é".into()] {
+            assert!(device_auth(
+                &SigningKey::from_bytes(&[1; 32]),
+                &context,
+                &suffix,
+                900,
+                [0; 16],
+                [0; 24]
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn security_regression_timing_retains_peak() {
+        let mut total = PublishTiming {
+            r2_max_in_flight: 2,
+            ..Default::default()
+        };
+        total.accumulate(&PublishTiming {
+            r2_max_in_flight: 5,
+            ..Default::default()
+        });
+        total.accumulate(&PublishTiming {
+            r2_max_in_flight: 3,
+            ..Default::default()
+        });
+        assert_eq!(total.r2_max_in_flight, 5);
+    }
+
+    #[test]
+    fn security_regression_reason_is_bounded() {
+        let record = PublicationRecord::Entry(PublicationEntry {
+            entry_pseudonym: [0; 16],
+            object_count: 0,
+            disposition: PublicationDisposition::Skipped("x".repeat(4097)),
+        });
+        assert!(encode_publication_record(&record, &mut Vec::new()).is_err());
+    }
 
     /// A HeadCas reply with timing beside it still decodes, unchanged, as the
     /// bare reply every older client expects, and the timing reads back.

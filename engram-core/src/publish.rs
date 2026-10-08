@@ -117,7 +117,9 @@ pub fn journal_to_entries(
                                         len: slice.len,
                                     }
                                 } else if staged.is_db {
-                                    DataRef::Whole { obj: object }
+                                    DataRef::Whole {
+                                        obj: epoch_resolved,
+                                    }
                                 } else if reference.object_type == ObjectType::Chunk {
                                     match dedup.to_objref(&reference.digest) {
                                         Some(remote) => DataRef::Whole { obj: remote },
@@ -205,6 +207,8 @@ pub fn publication_closure(
 /// (object_id, wire_len) for objects this publication PUTs; `pin_set`
 /// is object_ids reused by reference (dedup).
 pub struct PublicationIntent {
+    // The v1 schedule model still binds this digest; production v2 binds the
+    // paged PublicationDeclaration instead and does not use this reservation.
     pub upload_set: Vec<([u8; 16], u64)>,
     pub pin_set: Vec<[u8; 16]>,
     pub manifest: CommitRef,
@@ -346,7 +350,8 @@ pub fn build_publication(
 ) -> Result<(SignedCommit, DedupSplit, PublicationIntent), String> {
     let split = journal_to_entries(journal, dedup, key_epoch, capture_stamp)?;
     crate::commit::validate_body_limits(&split.entries).map_err(str::to_string)?;
-    let commit = SignedCommit::build(header, &split.entries, signing_key);
+    let commit =
+        SignedCommit::build(header, &split.entries, signing_key).map_err(str::to_string)?;
     validate_reference_inventory(
         &commit,
         &split.entries,
@@ -358,16 +363,30 @@ pub fn build_publication(
         object_id: manifest_object_id,
         commit_hash: commit.commit_hash(),
         key_epoch,
-        encoding_id: 1,
+        // The publication driver seals manifests with the pinned Zstd codec.
+        encoding_id: crate::envelope::Encoding::Zstd as u8,
     };
-    let upload_set: Vec<([u8; 16], u64)> = staged_wire_lens
+    let mut lengths = std::collections::BTreeMap::new();
+    for &(id, len) in staged_wire_lens {
+        if lengths.insert(id, len).is_some() {
+            return Err("publication_duplicate_upload_id".into());
+        }
+    }
+    let upload_set: Vec<_> = split
+        .upload_ids
         .iter()
-        .filter(|(id, _)| split.upload_ids.binary_search(id).is_ok())
-        .copied()
-        .collect::<std::collections::BTreeMap<_, _>>()
-        .into_iter()
-        .collect();
-    let total_bytes: u64 = upload_set.iter().map(|(_, l)| l).sum();
+        .map(|id| {
+            lengths
+                .get(id)
+                .copied()
+                .map(|len| (*id, len))
+                .ok_or_else(|| "publication_upload_length_missing".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let total_bytes = upload_set
+        .iter()
+        .try_fold(0u64, |sum, (_, len)| sum.checked_add(*len))
+        .ok_or("publication_upload_bytes_overflow")?;
     let object_count = upload_set.len() as u64;
     let intent = PublicationIntent {
         upload_set,
@@ -403,9 +422,10 @@ pub fn validate_reference_inventory(
         closure.values().flatten().map(|r| r.object_id).collect();
     if !visited.is_subset(&declared) || expected != declared {
         return Err(format!(
-            "publication inventory mismatch: builder={}, resolver={}",
+            "publication inventory mismatch: inventory={}, direct_refs={}, declared_closure={}",
             expected.len(),
-            visited.len()
+            visited.len(),
+            declared.len()
         ));
     }
     Ok(())
@@ -416,6 +436,37 @@ mod tests {
     use super::*;
     use crate::staging::{ChunkRef, StagedItem};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn security_regression_upload_inventory_is_complete_and_unique() {
+        for lens in [vec![], vec![([2; 16], 4139), ([2; 16], 4139)]] {
+            assert!(build_publication(
+                &journal(),
+                &DedupMap::default(),
+                &lens,
+                [8; 16],
+                header(),
+                &SigningKey::from_bytes(&[1; 32]),
+                0,
+                0,
+                head(0)
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn security_regression_db_uses_capture_epoch() {
+        let mut j = journal();
+        let item = &mut j.entries.values_mut().next().unwrap()[0];
+        item.is_db = true;
+        item.chunks[0].object_type = ObjectType::PageMap;
+        let split = journal_to_entries(&j, &DedupMap::default(), 7, 0).unwrap();
+        let DataRef::Whole { obj } = &split.entries[0].items[0].data[0] else {
+            panic!("map tip");
+        };
+        assert_eq!(obj.key_epoch, 7);
+    }
 
     fn journal() -> Journal {
         let mut entries = BTreeMap::new();
@@ -602,7 +653,8 @@ mod tests {
         item.closure_only.push(indirect);
         let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0).unwrap();
         let commit =
-            SignedCommit::build(header(), &split.entries, &SigningKey::from_bytes(&[1; 32]));
+            SignedCommit::build(header(), &split.entries, &SigningKey::from_bytes(&[1; 32]))
+                .unwrap();
         assert!(validate_reference_inventory(
             &commit,
             &split.entries,

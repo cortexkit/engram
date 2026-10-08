@@ -358,7 +358,8 @@ impl CloudTarget {
                 900,
                 idempotency,
                 Self::nonce(),
-            );
+            )
+            .map_err(|error| CloudError::Http(error.to_string()))?;
             let reply = exchange(self.client().post(&url).body(body))?;
             if reply.status != 200 {
                 return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
