@@ -126,12 +126,10 @@ fn power_from_supply_class(root: &Path) -> Power {
                     None => {}
                 }
             }
-            Some("Battery") => {
-                // A battery that reports itself absent (an empty bay) says
-                // nothing about where power comes from.
-                if read(&supply, "present").as_deref() != Some("0") {
-                    battery = true;
-                }
+            // A battery that reports itself absent (an empty bay) says
+            // nothing about where power comes from.
+            Some("Battery") if read(&supply, "present").as_deref() != Some("0") => {
+                battery = true;
             }
             _ => {}
         }
@@ -290,7 +288,8 @@ mod tests {
     /// `ADP0` adapter was read as absent by the old fixed name list.
     #[test]
     fn linux_supplies_are_classified_by_type_not_name() {
-        let cases: [(&[(&str, &[(&str, &str)])], Power); 6] = [
+        type Supplies<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+        let cases: [(Supplies, Power); 6] = [
             (
                 &[
                     ("ADP0", &[("type", "Mains"), ("online", "1")]),

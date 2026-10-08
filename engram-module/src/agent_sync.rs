@@ -224,9 +224,11 @@ impl ChainCache {
 /// for.
 struct VerifiedChain {
     account_id: [u8; 16],
-    /// head → (sequence number, device key → pseudonym) at that head.
-    rosters: BTreeMap<[u8; 32], (u64, BTreeMap<[u8; 32], [u8; 16]>)>,
+    rosters: BTreeMap<[u8; 32], RosterAtHead>,
 }
+
+/// A head's sequence number and its device key → pseudonym roster.
+type RosterAtHead = (u64, BTreeMap<[u8; 32], [u8; 16]>);
 
 impl VerifiedChain {
     fn replay(
