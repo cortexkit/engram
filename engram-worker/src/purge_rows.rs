@@ -24,6 +24,9 @@ pub fn wipe_sql_page<B: SqlBackend>(rows: &SqlRows<B>, progress: &mut WipeProgre
     rows.counting()
         .exec_direct("DROP TRIGGER IF EXISTS v2_usage_origin_kept", &[])
         .map_err(RowsError::Storage)?;
+    rows.counting()
+        .exec_direct("DROP TRIGGER IF EXISTS v2_usage_product_origin_kept", &[])
+        .map_err(RowsError::Storage)?;
     const SCHEMA_PAGE_TABLES: usize = 64;
     let tables = rows.counting().query_typed::<Table>(
         "SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,3)='v2_' AND name>? ORDER BY name LIMIT ?",

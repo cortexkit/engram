@@ -300,9 +300,14 @@ async fn record_edge_meter<B: rows_sql::SqlBackend + 'static>(
             .set(account_do.test_meter_refusals.get() + 1);
         return Response::error("meter refused for the test", 503);
     }
-    let Ok(delta) = req.json::<rows_sql::metering::MeterDelta>().await else {
+    let Ok(report) = req.json::<rows_sql::metering::EdgeMeterReport>().await else {
         return Response::error("malformed meter delta", 400);
     };
+    // The edge has already authenticated the account. Never trust a pin's
+    // presence alone: delayed reports can outlive a release or expiration.
+    rows.counting()
+        .counters()
+        .add_restore_reads(report.restore_reads);
     // The post itself is a Durable Object request; the flush counts it. Only
     // edge work is taken from the body.
     rows.counting()
@@ -311,7 +316,7 @@ async fn record_edge_meter<B: rows_sql::SqlBackend + 'static>(
             do_requests: 0,
             do_sql_rows_read: 0,
             do_sql_rows_written: 0,
-            ..delta
+            ..report.costs
         });
     Response::from_json(&serde_json::json!({"status": "metered"}))
 }

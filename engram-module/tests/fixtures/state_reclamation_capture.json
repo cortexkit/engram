@@ -66,6 +66,12 @@
     ],
     "session_reseed_unacked": false,
     "usage": {
+      "product": {
+        "stored_live_byte_hours": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
+        "uploaded_bytes": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
+        "restore_ops": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
+        "restored_bytes": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}}
+      },
       "ledger_refused": null,
       "drain_deadline": 1790337200000,
       "emitted_watermark": 1790330400000,
@@ -121,6 +127,12 @@
     ],
     "session_reseed_unacked": false,
     "usage": {
+      "product": {
+        "stored_live_byte_hours": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
+        "uploaded_bytes": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
+        "restore_ops": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}},
+        "restored_bytes": {"current_hour": null, "quantity": null, "metered_since": null, "metered_since_iso": null, "ledger_metered_since": {"outcome": null, "stored": null, "at": null, "incident": false}}
+      },
       "ledger_refused": null,
       "drain_deadline": 1790327100000,
       "emitted_watermark": 0,

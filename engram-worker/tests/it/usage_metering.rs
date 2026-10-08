@@ -293,6 +293,7 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
     };
     // accepted, duplicate, rejected; worker_requests gets no outcome at all.
     let response = IngestResponse {
+        metered_since_by_resource: Default::default(),
         metered_since: None,
         watermark: None,
         outcomes: vec![
@@ -331,6 +332,7 @@ fn outcomes_settle_or_flag_each_fact_and_the_watermark_passes_only_settled_facts
     // Settling the pending fact still leaves the flagged one holding it.
     let (_, sent) = usage::build_batch(ACCOUNT, &next, 0, since(&rows), T0 + H + 3).unwrap();
     let response = IngestResponse {
+        metered_since_by_resource: Default::default(),
         metered_since: None,
         watermark: None,
         outcomes: vec![outcome(&sent[0].0, "accepted", None)],
@@ -356,6 +358,7 @@ fn the_watermark_advances_through_hours_whose_facts_all_settled() {
     let facts = usage::pending_batch(&rows, metering::MAX_INGEST_BATCH).unwrap();
     let (_, sent) = usage::build_batch(ACCOUNT, &facts, 0, since(&rows), T0 + H + 2).unwrap();
     let response = IngestResponse {
+        metered_since_by_resource: Default::default(),
         metered_since: None,
         watermark: None,
         outcomes: sent
@@ -550,6 +553,7 @@ fn settle_all(rows: &mut SqlRows<Sqlite>, now: u64) -> usage::OutcomeReport {
     let pending = usage::pending_batch(rows, metering::MAX_INGEST_BATCH).unwrap();
     let (_, sent) = usage::build_batch(ACCOUNT, &pending, 0, since(rows), now).unwrap();
     let response = IngestResponse {
+        metered_since_by_resource: Default::default(),
         outcomes: sent
             .iter()
             .map(|(id, _)| outcome(id, "accepted", None))
@@ -666,6 +670,7 @@ fn the_watermark_holds_at_the_hour_of_metered_since_until_its_facts_settle() {
 
 fn ack(outcome: &str, stored: &str) -> Option<metering::BatchAck> {
     Some(metering::BatchAck {
+        relabeled_complete_hours: None,
         outcome: outcome.into(),
         stored: Some(stored.into()),
     })
@@ -690,6 +695,7 @@ fn reply(
         "every batch carries meteredSince"
     );
     let response = IngestResponse {
+        metered_since_by_resource: Default::default(),
         outcomes: sent
             .iter()
             .map(|(id, _)| outcome(id, "accepted", None))
@@ -781,6 +787,7 @@ fn zero_storage_can_send_empty_watermark_batches_without_requests() {
             ])
         );
         let response = IngestResponse {
+            metered_since_by_resource: Default::default(),
             outcomes: vec![],
             watermark: ack("applied", &batch.watermark_through_hour.clone().unwrap()),
             metered_since: ack("unchanged", &batch.metered_since.clone().unwrap()),
@@ -823,6 +830,7 @@ fn null_stored_and_not_applied_are_decoded_and_recorded_without_losing_facts() {
     )
     .unwrap();
     let response = IngestResponse {
+        metered_since_by_resource: Default::default(),
         outcomes: sent
             .iter()
             .map(|(id, _)| outcome(id, "accepted", None))
@@ -1157,4 +1165,285 @@ fn corrupt_usage_counter_is_refused_without_deleting_open_hour() {
             .len(),
         1
     );
+}
+
+fn product_object(marker: u8, state: ObjectState, bytes: u64) -> Effect {
+    Effect::InsertObject(ObjectRow {
+        object_id: [marker; 16],
+        object_type: 0,
+        state,
+        wire_len: bytes,
+        wire_b3: [marker; 32],
+        upload_seq: 1,
+        refcount: 0,
+        unreferenced_since: None,
+        session_provenance: None,
+        claim_expiry: None,
+    })
+}
+
+fn product_fact(rows: &SqlRows<Sqlite>, resource: &str, hour: u64) -> Option<String> {
+    fact_keys(rows)
+        .into_iter()
+        .find(|(key, _, _)| *key == format!("{resource}@{hour}"))
+        .map(|(_, quantity, _)| quantity)
+}
+
+#[test]
+fn product_live_integral_activation_boundary_idle_and_mid_hour_change_are_exact() {
+    let mut rows = account_rows(T0);
+    // Activation sees a nonempty account but never scans its object inventory.
+    rows.apply(&[product_object(1, ObjectState::Live, 100)])
+        .unwrap();
+    rows = rows
+        .with_product_meters(true, true)
+        .with_request_time(T0 + H / 4);
+    rows.atomic(|| usage::product::activate(&rows, T0 + H / 4))
+        .unwrap();
+    rows.set_request_time(T0 + H / 2);
+    rows.apply(&[product_object(2, ObjectState::Live, 200)])
+        .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + 2 * H).unwrap();
+    // Quarter hour at 100, half hour at 300, then idle full hour at 300.
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0),
+        Some("175".into())
+    );
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0 + H),
+        Some("300".into())
+    );
+    let starts = usage::product::starts_to_send(&rows).unwrap();
+    assert_eq!(starts.len(), 4);
+    assert!(starts
+        .values()
+        .all(|start| *start == metering::iso_timestamp((T0 + H / 4) as i64)));
+    assert_eq!(
+        rows.usage_meta().unwrap().watermark,
+        T0 as i64,
+        "product fact holds completeness"
+    );
+    // Removing Live bytes integrates the old level before changing it.
+    rows.set_request_time(T0 + 2 * H + H / 2);
+    rows.apply(&[Effect::UpdateObjectState {
+        id: [2; 16],
+        state: ObjectState::DeletePending,
+    }])
+    .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + 3 * H).unwrap();
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0 + 2 * H),
+        Some("200".into())
+    );
+}
+
+#[test]
+fn product_live_storage_does_not_discard_a_long_idle_gap() {
+    let mut rows = account_rows(T0).with_product_meters(true, true);
+    rows.apply(&[product_object(1, ObjectState::Live, 7)])
+        .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + 722 * H).unwrap();
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0),
+        Some("7".into())
+    );
+    assert_eq!(
+        product_fact(&rows, "stored_live_byte_hours", T0 + 721 * H),
+        Some("7".into())
+    );
+    assert_eq!(
+        fact_keys(&rows)
+            .iter()
+            .filter(|(key, _, _)| key.starts_with("stored_live_byte_hours@"))
+            .count(),
+        722
+    );
+}
+
+#[test]
+fn product_uploads_count_physical_materialization_once_not_reuse_or_expiry() {
+    let mut rows = account_rows(T0).with_product_meters(true, true);
+    rows.apply(&[
+        product_object(1, ObjectState::Claimed, 17),
+        product_object(2, ObjectState::Claimed, 23),
+    ])
+    .unwrap();
+    // A reservation/claim is not an uploaded-byte product event.
+    assert_eq!(
+        usage::product::summary(&rows).unwrap()["uploaded_bytes"]["quantity"],
+        serde_json::Value::Null
+    );
+    rows.set_request_time(T0 + H + 10);
+    rows.apply(&[Effect::UpdateObjectState {
+        id: [1; 16],
+        state: ObjectState::Live,
+    }])
+    .unwrap();
+    rows.apply(&[Effect::UpdateObjectState {
+        id: [1; 16],
+        state: ObjectState::Live,
+    }])
+    .unwrap();
+    rows.apply(&[Effect::UpdateObjectState {
+        id: [2; 16],
+        state: ObjectState::DeletePending,
+    }])
+    .unwrap();
+    // Reuse may return DeletePending to Live; that is not an upload.
+    rows.apply(&[
+        product_object(3, ObjectState::DeletePending, 31),
+        Effect::UpdateObjectState {
+            id: [3; 16],
+            state: ObjectState::Live,
+        },
+    ])
+    .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + 2 * H).unwrap();
+    assert_eq!(product_fact(&rows, "uploaded_bytes", T0), None);
+    assert_eq!(
+        product_fact(&rows, "uploaded_bytes", T0 + H),
+        Some("17".into())
+    );
+}
+
+#[test]
+fn product_effect_rollback_leaves_no_uploaded_bytes_or_live_level_change() {
+    let rows = account_rows(T0).with_product_meters(true, true);
+    let mut page = rows.fork();
+    page.apply(&[product_object(1, ObjectState::Claimed, 17)])
+        .unwrap();
+    let result: R<()> = rows.atomic(|| {
+        page.apply(&[Effect::UpdateObjectState {
+            id: [1; 16],
+            state: ObjectState::Live,
+        }])?;
+        Err(RowsError::Conflict("roll back counting transaction".into()))
+    });
+    assert!(result.is_err());
+    let state = usage::product::summary(&rows).unwrap();
+    assert_eq!(state["uploaded_bytes"]["quantity"], serde_json::Value::Null);
+    assert_eq!(state["stored_live_byte_hours"]["quantity"], "0");
+}
+
+#[test]
+fn product_gate_off_has_no_rows_state_facts_or_coverage_map() {
+    let mut rows = account_rows(T0);
+    rows.apply(&[
+        product_object(1, ObjectState::Claimed, 17),
+        Effect::UpdateObjectState {
+            id: [1; 16],
+            state: ObjectState::Live,
+        },
+    ])
+    .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + H).unwrap();
+    assert!(usage::product::starts_to_send(&rows).unwrap().is_empty());
+    assert!(fact_keys(&rows)
+        .iter()
+        .all(|(key, _, _)| !key.starts_with("uploaded_bytes")
+            && !key.starts_with("stored_live_byte_hours")));
+    let meta = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE name LIKE 'v2_usage_product%' OR name='v2_usage_live'", &[]).unwrap();
+    assert!(
+        meta.is_empty(),
+        "gate off does not initialize product schema/state"
+    );
+    let (batch, _) = usage::build_batch(ACCOUNT, &[], T0 as i64, since(&rows), T0 + H).unwrap();
+    assert!(serde_json::to_value(batch)
+        .unwrap()
+        .get("meteredSinceByResource")
+        .is_none());
+}
+
+#[test]
+fn product_coverage_is_immutable_resends_until_matching_ack_and_flags_refusals() {
+    let mut rows = account_rows(T0).with_product_meters(true, true);
+    rows.atomic(|| usage::product::activate(&rows, T0)).unwrap();
+    let starts = usage::product::starts_to_send(&rows).unwrap();
+    assert_eq!(starts.len(), 4);
+    assert!(rows
+        .counting()
+        .exec_usage(
+            "UPDATE v2_usage_product_origin SET metered_since=? WHERE resource='uploaded_bytes'",
+            &[((T0 + H) as i64).into()]
+        )
+        .is_err());
+    let response: IngestResponse = serde_json::from_value(serde_json::json!({
+        "outcomes": [], "meteredSinceByResource": {
+            "uploaded_bytes": {"outcome":"recorded","stored":starts["uploaded_bytes"],"relabeledCompleteHours":2},
+            "restored_bytes": {"outcome":"refused","stored":null},
+            "restore_ops": {"outcome":"unchanged","stored":"2020-01-01T00:00:00Z"}
+        }
+    })).unwrap();
+    usage::apply_outcomes(
+        &mut rows,
+        &[],
+        &response,
+        usage::BatchFields {
+            resources: starts.clone(),
+            ..Default::default()
+        },
+        T0 + H,
+    )
+    .unwrap();
+    let resend = usage::product::starts_to_send(&rows).unwrap();
+    assert_eq!(resend.len(), 3);
+    assert!(!resend.contains_key("uploaded_bytes"));
+    assert_eq!(resend["restored_bytes"], starts["restored_bytes"]);
+    let summary = usage::product::summary(&rows).unwrap();
+    assert_eq!(
+        summary["restored_bytes"]["ledger_metered_since"]["outcome"],
+        "refused"
+    );
+    assert_eq!(
+        summary["restored_bytes"]["ledger_metered_since"]["incident"],
+        true
+    );
+    assert_eq!(
+        summary["stored_live_byte_hours"]["ledger_metered_since"]["outcome"],
+        "absent"
+    );
+}
+
+#[test]
+fn product_materialization_retry_counts_the_committed_upload_once() {
+    let mut rows = account_rows(T0).with_product_meters(true, true);
+    let pub_id = [9; 16];
+    rows.apply(&[
+        product_object(1, ObjectState::Claimed, 17),
+        Effect::InsertPending(PendingRow {
+            pub_id,
+            object_id: [1; 16],
+            object_type: 0,
+            wire_len: 17,
+            wire_b3: [1; 32],
+            state: ObjectState::Claimed,
+            in_closure: true,
+        }),
+        Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state: ReservationState::Committed,
+            bytes: 17,
+            unspent_allotment: 0,
+            created_at: T0,
+            expires_at: T0 + H,
+        }),
+    ])
+    .unwrap();
+    // The public reader already regards the committed binding as Live. Product
+    // uploads count its physical transition, not that effective-state projection.
+    assert_eq!(
+        rows.object(&[1; 16]).unwrap().unwrap().state,
+        ObjectState::Live
+    );
+    materialize_publication_page(&mut rows, pub_id, None, T0 + 10).unwrap();
+    materialize_publication_page(&mut rows, pub_id, None, T0 + 20).unwrap();
+    // Replaying an already-applied materialization effect writes Live -> Live,
+    // not another upload. Its original physical transition is the dedup guard.
+    rows.apply(&[Effect::UpdateObjectState {
+        id: [1; 16],
+        state: ObjectState::Live,
+    }])
+    .unwrap();
+    usage::seal_and_fold(&mut rows, T0 + H).unwrap();
+    assert_eq!(product_fact(&rows, "uploaded_bytes", T0), Some("17".into()));
 }

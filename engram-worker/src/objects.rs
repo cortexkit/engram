@@ -455,15 +455,29 @@ pub async fn get_object(
         }
         None => Response::error("not found", 404)?,
     };
-    crate::defer_edge_meter(
+    let mut restore_reads = std::collections::BTreeMap::new();
+    if egress_bytes > 0 {
+        if let Some(pin) = req.headers().get(crate::metering::RESTORE_PIN_HEADER)? {
+            if parse_hex::<16>(&pin).is_ok() && pin == pin.to_ascii_lowercase() {
+                restore_reads.insert(pin, egress_bytes);
+            }
+        }
+    }
+    // Pin validity is checked by the account object on the edge's internal
+    // report; no caller can post directly to its meter route. Failed reports
+    // are never retried, preserving the lossy, user's-favour guarantee.
+    crate::defer_edge_read_meter(
         ctx,
         env,
         &account_hex,
-        crate::metering::MeterDelta {
-            r2_class_b_ops: 1,
-            worker_requests: 1,
-            egress_bytes,
-            ..Default::default()
+        crate::metering::EdgeMeterReport {
+            costs: crate::metering::MeterDelta {
+                r2_class_b_ops: 1,
+                worker_requests: 1,
+                egress_bytes,
+                ..Default::default()
+            },
+            restore_reads,
         },
     );
     Ok(response)

@@ -397,16 +397,26 @@ fn read_manifest_wire(
     cloud: Option<&cloud::CloudTarget>,
     manifest_object_id: &[u8; 16],
 ) -> Result<Vec<u8>, (String, String)> {
+    read_manifest_wire_pinned(staged, cloud, manifest_object_id, None)
+}
+
+fn read_manifest_wire_pinned(
+    staged: &std::path::Path,
+    cloud: Option<&cloud::CloudTarget>,
+    manifest_object_id: &[u8; 16],
+    pin: Option<&cloud::CloudRestorePin>,
+) -> Result<Vec<u8>, (String, String)> {
     let local_problem = match std::fs::read(staged) {
         Ok(wire) => return Ok(wire),
         Err(error) => format!("staged copy {}: {error}", staged.display()),
     };
-    let cloud_problem = match cloud.map(|cloud| cloud.get_object(manifest_object_id)) {
-        Some(Ok(Some(wire))) => return Ok(wire),
-        Some(Ok(None)) => "the cloud has no such object".to_string(),
-        Some(Err(error)) => format!("cloud read failed: {error:?}"),
-        None => "no cloud target is configured".to_string(),
-    };
+    let cloud_problem =
+        match cloud.map(|cloud| cloud.get_object_with_restore_pin(manifest_object_id, pin)) {
+            Some(Ok(Some(wire))) => return Ok(wire),
+            Some(Ok(None)) => "the cloud has no such object".to_string(),
+            Some(Err(error)) => format!("cloud read failed: {error:?}"),
+            None => "no cloud target is configured".to_string(),
+        };
     Err((
         "objects_unavailable".to_string(),
         format!(
@@ -457,7 +467,7 @@ impl StagingSource {
         // Cloud fallback — the AEAD open below authenticates; a
         // malicious/corrupt response cannot slip past it (the object
         // key binds account/keyset/object_id/type, design §4.2).
-        match cloud.get_object(object_id) {
+        match cloud.get_object_with_restore_pin(object_id, self.restore_pin.as_ref()) {
             Ok(Some(wire)) => Ok(Some(wire)),
             Ok(None) => {
                 if let Ok(mut missing) = self.missing_cloud_objects.lock() {
@@ -1880,6 +1890,7 @@ fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, Strin
     let (drain_deadline_ms, drain_deadline) =
         instant(optional_count(usage, "usage.", "drain_deadline")?);
     let metering = json!({
+        "product": usage.get("product").cloned().unwrap_or(serde_json::Value::Null),
         "meteredSinceMs": metered_since_ms,
         "meteredSince": metered_since,
         "meteredSinceSource": optional_text(usage, "usage.", "metered_since_source")?,
@@ -14853,10 +14864,11 @@ impl EngramState {
         // verification here is the authority: signature against the
         // device key, body against entries_hash). Local staging first,
         // cloud GET fallback — same policy as chunks.
-        let manifest_wire = read_manifest_wire(
+        let manifest_wire = read_manifest_wire_pinned(
             &staging_dir.join(hex16(&manifest_object_id)),
             cloud.as_ref(),
             &manifest_object_id,
+            restore_pin.as_ref(),
         )?;
         let manifest_header =
             engram_core::envelope::parse_header(&manifest_wire).map_err(|_| {
@@ -20909,6 +20921,27 @@ mod tests {
             assert_eq!(ack["incident"], json!(true), "{rendered}");
         }
         assert_eq!(metering["ledgerMeteredSince"]["outcome"], json!("refused"));
+    }
+
+    #[test]
+    fn product_status_preserves_current_totals_coverage_and_unknowns() {
+        let mut state = captured_state("populated");
+        state["usage"]["product"]["uploaded_bytes"] = json!({
+            "current_hour": "2026-01-01T01:00:00Z", "quantity": "123",
+            "metered_since": 1767225600000u64, "metered_since_iso": "2026-01-01T00:00:00Z",
+            "ledger_metered_since": {"outcome":"refused", "stored":null,"at":1767225600010u64,"incident":true}
+        });
+        let rendered = render_gc_state(&state).unwrap();
+        assert_eq!(rendered["metering"]["product"], state["usage"]["product"]);
+        assert_eq!(
+            rendered["metering"]["product"]["restored_bytes"]["quantity"],
+            serde_json::Value::Null
+        );
+        state["usage"].as_object_mut().unwrap().remove("product");
+        assert_eq!(
+            render_gc_state(&state).unwrap()["metering"]["product"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
