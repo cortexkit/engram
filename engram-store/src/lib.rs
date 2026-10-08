@@ -8234,12 +8234,29 @@ mod tests {
     #[test]
     fn retirement_crash_after_reservation_delete_preserves_retry_identity() {
         let dir = store_dir();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::retirement_crash_child"])
             .env("ENGRAM_RETIREMENT_CRASH_DIR", &dir)
-            .status()
+            // A nested libtest banner must not split the parent's verdict line.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        assert_eq!(status.code(), Some(73));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("retirement crash child never reached its crash hook");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert_eq!(status.code(), Some(73), "crash child: {stderr}");
         let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
         assert!(s.generation(Some(1)).unwrap().is_some());
         assert_eq!(s.publication_attempt(1).unwrap().unwrap().pub_id, [2; 16]);
@@ -8577,11 +8594,18 @@ mod tests {
             !name.starts_with(STORE_OWNED_TABLE_PREFIX) && name != UNENROLL_FLOORED_TABLE
         };
 
+        let before = counts(&s);
         assert!(
-            counts(&s)
-                .iter()
-                .any(|(name, n)| *n > 0 && account_owned(name)),
+            before.iter().any(|(name, n)| *n > 0 && account_owned(name)),
             "fixture populated no account-owned table, so the check below proves nothing"
+        );
+        let store_owned_before: Vec<_> = before
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(STORE_OWNED_TABLE_PREFIX))
+            .collect();
+        assert!(
+            store_owned_before.iter().any(|(_, n)| *n > 0),
+            "fixture populated no store-owned table"
         );
 
         s.clear_for_unenroll().unwrap();
@@ -8595,10 +8619,15 @@ mod tests {
             survivors.is_empty(),
             "account state survived an unenrolment: {survivors:?}"
         );
-        assert!(
-            after
-                .iter()
-                .any(|(name, n)| name.starts_with(STORE_OWNED_TABLE_PREFIX) && *n > 0),
+        let store_owned_after: Vec<_> = after
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(STORE_OWNED_TABLE_PREFIX))
+            .collect();
+        // Keeping just the lease row can hide an erased migration ledger.
+        // Each store-owned table must retain its own rows, not merely leave
+        // some other store-owned table populated.
+        assert_eq!(
+            store_owned_after, store_owned_before,
             "the store's own ledger must survive, or every migration re-runs"
         );
         // The floored table survives with its VALUE reset, which is a different

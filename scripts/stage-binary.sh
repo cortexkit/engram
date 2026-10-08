@@ -26,12 +26,24 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 # No release ships while a safety rule's guarding test has stopped failing
-# when the rule is broken. The controls build HEAD in their own worktree and
-# target directory, so nothing they plant reaches the binary built below.
-if ! scripts/mutation-controls.sh; then
-  echo "stage-binary: refusing: a standing mutation control did not report CAUGHT" >&2
+# when the rule is broken. Replay just the original seven data-safety rows in
+# an isolated target directory. ckdev-mutate restores sources and refreshes the
+# clean fixture before returning, so no mutant can reach the release below.
+# The runner is pinned in CI; refuse another local version rather than silently
+# running a different proof protocol before a release.
+if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.9.1" ]; then
+  echo "stage-binary: refusing: install the pinned ckdev-mutate from MUTATIONS.md" >&2
   exit 1
 fi
+mkdir -p target/mutations
+for control in publish-readback reclaim-recheck-before-delete declaration-commitment \
+  r2-head-before-admit restore-symlink-refusal retention-keeps-newest control-head-sync; do
+  if ! ENGRAM_REQUIRE_WORKER_RUNTIME=1 CARGO_TARGET_DIR="$PWD/target/mutations" \
+    ckdev-mutate run --only "$control" --report "target/mutations/stage-$control.json"; then
+    echo "stage-binary: refusing: mutation control $control did not report CAUGHT" >&2
+    exit 1
+  fi
+done
 
 staging_dir=${1:-"$HOME/.local/share/cortexkit/engram/staging-bin"}
 short=$(git rev-parse --short=8 HEAD)

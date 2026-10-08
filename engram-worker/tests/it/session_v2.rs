@@ -311,6 +311,75 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
 }
 
 #[test]
+fn session_claim_batch_cap_refuses_before_writing_any_claim() {
+    let Some((harness, account, device, control_head)) = start_with_quota(1_000_000) else {
+        return;
+    };
+    let mut client = harness.client_for_account(account).unwrap();
+    client
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let expiry = now_ms() + 60_000;
+    // The protocol ceiling covers a maximum fold plan and its input tails.
+    // Keep the boundary fixture explicit so a wrong production cap cannot
+    // compute its own expected answer.
+    let claims: Vec<_> = (0u32..521)
+        .map(|index| {
+            let mut object_id = [0xB1; 16];
+            object_id[..4].copy_from_slice(&index.to_be_bytes());
+            session_claim_request(serde_json::json!({"claim": {
+                "object_id": object_id,
+                "object_type": engram_core::envelope::ObjectType::Slab as u8,
+                "state": "Claimed", "wire_len": 6, "wire_b3": ([0xB2; 32]),
+                "upload_seq": index, "refcount": 0, "unreferenced_since": null,
+                "claim_expiry": expiry,
+                "session_provenance": {"session_ref": ([0xB3; 16]), "claim_seq": index + 1,
+                    "first_seq": index, "last_seq": index, "account_generation": 1, "key_epoch": 0}
+            }}))["claims"][0]
+                .clone()
+        })
+        .collect();
+    let response = client
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({"operation":"session_claim_batch", "claims":claims}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(
+        response.status,
+        400,
+        "over-cap session claims must be refused before any writes: {}",
+        response.text()
+    );
+    assert_eq!(
+        response.json().unwrap()["code"],
+        "session_claim_batch_size_invalid"
+    );
+    let state = client.state(account).unwrap().json().unwrap();
+    assert_eq!(state["used_bytes"], 0, "over-cap batch cannot charge quota");
+    let response = client
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({"operation":"session_claim_batch", "claims":&claims[..520]}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(
+        response.status,
+        200,
+        "the cap itself must be admitted: {}",
+        response.text()
+    );
+    assert_eq!(
+        client.state(account).unwrap().json().unwrap()["used_bytes"],
+        520 * 6
+    );
+}
+
+#[test]
 fn two_session_claims_compete_in_one_account_quota_transaction() {
     let Some((harness, account, device, control_head)) = start() else {
         return;

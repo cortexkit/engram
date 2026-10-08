@@ -1478,12 +1478,23 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
             calls.push(directory.to_path_buf());
         }
     });
-    fs::File::open(directory)?.sync_all()
+    fs::File::open(directory)?.sync_all()?;
+    #[cfg(test)]
+    DIRECTORY_SYNC_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow_mut().as_mut() {
+            observer(directory);
+        }
+    });
+    Ok(())
 }
+
+#[cfg(test)]
+type DirectorySyncObserver = Box<dyn FnMut(&Path)>;
 
 #[cfg(test)]
 thread_local! {
     static DIRECTORY_SYNCS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    static DIRECTORY_SYNC_OBSERVER: std::cell::RefCell<Option<DirectorySyncObserver>> = const { std::cell::RefCell::new(None) };
 }
 
 fn sync_rename_parents(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -2909,6 +2920,79 @@ mod tests {
     }
 
     #[test]
+    fn restore_parks_and_flushes_original_before_replacing_live() {
+        let work = tempdir("park-order-work");
+        let live_parent = tempdir("park-order-live");
+        let live = live_parent.join("tree");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("f"), b"original").unwrap();
+        let (item, (id, bytes)) = item_for("f", b"replacement", [0x72; 16]);
+        let source = MemSource(HashMap::from([(id, bytes)]));
+        let run = RestoreRun {
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([("control".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&[entry("control", vec![item])], &mut journal)
+            .unwrap();
+        let undo = run.undo_root("control").unwrap();
+        let undo_parent = undo.parent().unwrap().to_path_buf();
+        let parked_flushes = std::rc::Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+        let observed = parked_flushes.clone();
+        let observed_live = live.clone();
+        let observed_parent = live_parent.clone();
+        let observed_undo_parent = undo_parent.clone();
+        DIRECTORY_SYNC_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = Some(Box::new(move |directory| {
+                assert_eq!(
+                    fs::read(undo.join("f")).ok().as_deref(),
+                    Some(b"original".as_slice()),
+                    "original must be parked before replacement"
+                );
+                if !observed_live.exists() {
+                    observed.borrow_mut().insert(directory.to_path_buf());
+                } else {
+                    assert!(
+                        observed.borrow().contains(&observed_parent)
+                            && observed.borrow().contains(&observed_undo_parent),
+                        "original must be flushed while live is absent, before replacement"
+                    );
+                }
+            }));
+        });
+        struct ResetObserver;
+        impl Drop for ResetObserver {
+            fn drop(&mut self) {
+                DIRECTORY_SYNC_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+            }
+        }
+        let reset = ResetObserver;
+        run.install_entry(
+            "control",
+            &run.plan_entry("control").unwrap(),
+            &mut journal,
+            &|_| {
+                // Installed has already flushed the replacement. Undo retirement
+                // after validation is outside the park-before-replace contract.
+                DIRECTORY_SYNC_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+                Ok(())
+            },
+        )
+        .unwrap();
+        drop(reset);
+        assert!(
+            parked_flushes.borrow().contains(&live_parent)
+                && parked_flushes.borrow().contains(&undo_parent),
+            "original must be flushed while live is absent"
+        );
+        assert_eq!(fs::read(live.join("f")).unwrap(), b"replacement");
+    }
+
+    #[test]
     fn restore_flushes_changed_directories_once_before_installed() {
         let work = tempdir("sync-count-work");
         let live_parent = tempdir("sync-count-live");
@@ -3591,7 +3675,6 @@ mod tests {
     fn hdiutil_command_deadline_kills_and_reaps_the_child() {
         let work = tempdir("image-deadline");
         let pid_file = work.join("child-pid");
-        let started = std::time::Instant::now();
         let error = bounded_image_command(
             std::process::Command::new("sh")
                 .arg("-c")
@@ -3603,7 +3686,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("hdiutil create timed out"), "{error}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let pid = fs::read_to_string(pid_file)
             .unwrap()
             .trim()

@@ -760,7 +760,8 @@ mod tests {
         let ks = kf.load().unwrap().unwrap();
         assert_eq!(
             (ks.control_head, ks.control_seq, ks.account_generation),
-            ([0xC5; 32], 5, 2)
+            ([0xC5; 32], 5, 2),
+            "a synced root must persist head, sequence and generation atomically"
         );
         assert_eq!(ks.roster_devices, roster);
 

@@ -2891,7 +2891,7 @@ mod sweep_tests {
             .recv_timeout(std::time::Duration::from_secs(3))
             .expect("capture must return instead of blocking while opening the FIFO")
             .expect("a skipped FIFO must not fail the capture");
-        capture.join().unwrap();
+        crate::join_test_thread(capture).unwrap();
 
         let items = &journal.entries["m/tree"];
         assert_eq!(items.len(), 1);

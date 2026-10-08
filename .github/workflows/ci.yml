@@ -25,6 +25,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: engram
+          fetch-depth: 0
 
       # Runs before anything is built so drift in this file fails in
       # seconds, not after nine minutes of the real gate.
@@ -93,3 +94,21 @@ jobs:
         run: |
           cargo build -p engram-worker --target wasm32-unknown-unknown --locked
           cargo clippy -p engram-worker --target wasm32-unknown-unknown --locked -- -D warnings
+
+      # Deliberately unconditional: train and master execute identical gates.
+      - name: Install pinned mutation runner
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 0097d269a4c409db13306a11fc2c504057629791 cortexkit-mutate
+
+      - name: Replay touched mutation controls
+        env:
+          ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
+        run: |
+          mkdir -p target/mutations
+          ckdev-mutate run --diff origin/master --report target/mutations/touched.json
+
+      - name: Mutation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: touched-mutations
+          path: engram/target/mutations/touched.json

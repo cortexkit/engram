@@ -17370,25 +17370,35 @@ mod tests {
         }
     }
 
-    /// A module whose connection closed must exit without waiting for blocking
-    /// work still in flight. The blocking task here sleeps far longer than the
-    /// test allows; a runtime that waited for it (a plain drop) fails the bound.
-    /// The control is that the future's own result still comes back.
+    /// A closed connection returns its own result while blocking work is still
+    /// parked. Release that work only after observing runtime completion; a
+    /// deadline bounds a hang, rather than asserting teardown speed.
     #[test]
     fn the_module_exits_promptly_while_blocking_work_is_still_running() {
-        let started = std::time::Instant::now();
-        let result = run_to_completion(async {
-            tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(60)));
-            Err(ModuleError::Message("connection closed".into()))
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let result = run_to_completion(async {
+                tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+                });
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                Err(ModuleError::Message("connection closed".into()))
+            });
+            result_tx.send(result).unwrap();
         });
-        let elapsed = started.elapsed();
+        let result = result_rx.recv_timeout(std::time::Duration::from_secs(10));
+        // Unpark even on failure, so the test leaves no blocking task behind.
+        let _ = release_tx.send(());
+        let result = result.expect("runtime must return before blocking work is released");
+        engram_worker_harness::join_test_thread(runner).unwrap();
         assert!(
             matches!(&result, Err(ModuleError::Message(m)) if m == "connection closed"),
             "the module's own result must be returned: {result:?}"
-        );
-        assert!(
-            elapsed < BLOCKING_WORK_EXIT_GRACE + std::time::Duration::from_secs(3),
-            "exit waited {elapsed:?} for blocking work"
         );
     }
 
@@ -26364,7 +26374,10 @@ mod tests {
             .collect();
         let parallel: Vec<_> = handles
             .into_iter()
-            .map(|handle| handle.join().expect("fixture allocation thread panicked"))
+            .map(|handle| {
+                engram_worker_harness::join_test_thread(handle)
+                    .expect("fixture allocation thread panicked")
+            })
             .collect();
         assert!(parallel.iter().all(|path| path.is_dir()));
         assert_eq!(parallel.iter().collect::<BTreeSet<_>>().len(), THREADS);
@@ -31222,7 +31235,7 @@ mod tests {
             drop(guard);
         }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let operations = server.join().unwrap();
+        let operations = engram_worker_harness::join_test_thread(server).unwrap();
         assert!(
             !operations
                 .iter()
@@ -33200,7 +33213,6 @@ mod tests {
         // cannot see the end of the channel until that task finishes.
         let in_flight = tx.clone();
         drop(tx);
-        let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             finish_egress(writer, std::time::Duration::from_millis(200)),
@@ -33208,7 +33220,10 @@ mod tests {
         .await
         .expect("the egress drain is bounded by its cap, not by in-flight work")
         .unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            !in_flight.is_closed(),
+            "shutdown must stop waiting while the writer still awaits in-flight work"
+        );
         drop(in_flight);
     }
 
