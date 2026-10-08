@@ -4488,13 +4488,30 @@ mod cascade_tests {
         let kept = harness.kept_failure_dir().expect("failure evidence kept");
         assert!(report.contains(&kept.display().to_string()), "{report}");
         assert!(report.contains("lines of workerd's own output"), "{report}");
-        assert!(report.contains("Received signal"), "{report}");
+        // SIGSEGV usually makes workerd's crash handler print a `*** Received
+        // signal` banner, but not always: on a loaded Linux runner it can die
+        // before writing it. What this test owns is that the killed runtime's
+        // own output is kept apart from its replacement's. So assert on a line
+        // workerd itself wrote while it was alive, read from the killed pid's
+        // log, and that the replacement's output did not stand in for it.
         let workerd_log = fs::read_to_string(kept.join(format!("workerd-{workerd}.log"))).unwrap();
         assert!(
             workerd_log.contains(&format!("workerd pid {workerd} starting")),
             "{workerd_log}"
         );
-        assert!(workerd_log.contains("Received signal"), "{workerd_log}");
+        assert!(
+            workerd_log.contains("Inspector is listening"),
+            "{workerd_log}"
+        );
+        assert_eq!(
+            workerd_log.matches("starting: serve").count(),
+            1,
+            "the killed runtime's log must hold only its own start: {workerd_log}"
+        );
+        assert!(
+            report.contains(&format!("Worker runtime, pid {workerd}")),
+            "{report}"
+        );
         assert!(kept.join(evidence::WORKERD_LOG).is_file());
         let wrangler_log = fs::read_to_string(kept.join(evidence::WRANGLER_LOG)).unwrap();
         assert!(
