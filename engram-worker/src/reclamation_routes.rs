@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use engram_core::cloud::reclamation::{claim_delete, delete_generation, demote_entry};
 use engram_core::cloud::reconstruction::{
     admit_reconstructed_payload, begin_reconstruction, reattest_with_restored_pin,
@@ -72,30 +73,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     // (the edge sets it only from a verified worker token) keeps a future
     // edge routing change from turning it into a JWT-only deletion path, the
     // same second check restore and roster make.
-    if req
+    let caller = req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)
         .ok()
         .flatten()
-        .and_then(|value| hex_to_array::<16>(&value))
-        .is_none()
-    {
+        .and_then(|value| hex_to_array::<16>(&value));
+    let Some(caller) = caller else {
         return Some(typed_error(403, "device_token_required"));
-    }
-    if let Err(error) = rows.prepare_publish_schema() {
-        return Some(Response::error(
-            format!("reclamation storage unavailable: {error}"),
-            500,
-        ));
-    }
+    };
     let request = match req.json::<ReclamationRequest>().await {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_reclamation_request")),
     };
-    // Device tokens must not replace the roster, attest on behalf of other
-    // devices, or invoke scheduler-owned deletions. These operations are
-    // rejected unless TEST_ROW_COUNTERS is present; the runtime suite supplies
-    // that binding to drive the server's internal operations directly.
+    // Scheduler controls exist for runtime tests only and require the test binding.
     if scheduler_owned(&request)
         && account_do
             .env
@@ -208,23 +199,39 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             pin_id,
             _ignored_now_ms: _,
             expires_at,
-        } => reattest_with_restored_pin(
-            rows,
-            req.headers()
-                .get(crate::DEVICE_PSEUDONYM_HEADER)
-                .ok()
-                .flatten()
-                .and_then(|value| hex_to_array::<16>(&value))
-                .expect("device header checked above"),
-            device,
-            rank,
-            entry,
-            object_id,
-            pin_id,
-            now,
-            expires_at,
-        )
-        .map_err(reconstruction_rows_error),
+        } => {
+            if let Err(error) = restore_routes::pin_deadline(now, expires_at) {
+                return Some(index_refusal(error));
+            }
+            if rows.pin(&pin_id).ok().flatten().is_none() {
+                match rows.pin_count() {
+                    Ok(count) if count >= restore_routes::MAX_ACCOUNT_PINS => {
+                        return Some(typed_error(409, "pin_count_limit"))
+                    }
+                    Err(error) => {
+                        return Some(crate::internal_error("reconstruction pin count", &error))
+                    }
+                    _ => {}
+                }
+            }
+            reattest_with_restored_pin(
+                rows,
+                req.headers()
+                    .get(crate::DEVICE_PSEUDONYM_HEADER)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| hex_to_array::<16>(&value))
+                    .expect("device header checked above"),
+                device,
+                rank,
+                entry,
+                object_id,
+                pin_id,
+                now,
+                expires_at,
+            )
+            .map_err(reconstruction_rows_error)
+        }
         ReclamationRequest::ReconstructionUnfreeze => {
             unfreeze_reconstruction(rows).map_err(reconstruction_rows_error)
         }
@@ -270,18 +277,37 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let effects = match effects {
         Ok(effects) => effects,
         Err(rows_sql::RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
-        Err(error) => return Some(typed_error(409, &error.to_string())),
+        Err(rows_sql::RowsError::InvalidInput(code)) => return Some(typed_error(400, &code)),
+        Err(rows_sql::RowsError::NotFound(code)) => return Some(typed_error(404, &code)),
+        Err(error) => return Some(crate::internal_error("reclamation", &error)),
     };
     let delete_token = effects.iter().find_map(|effect| match effect {
         rows_sql::Effect::InsertDelete(row) => Some(row.token.clone()),
         _ => None,
     });
-    Some(match apply_effects(rows, account_do, effects).await {
-        Ok(()) => {
-            Response::from_json(&serde_json::json!({"applied":true, "delete_token":delete_token}))
-        }
-        Err(error) => crate::internal_error("reclamation", &error),
-    })
+    Some(
+        match account_do
+            .in_row_transaction(rows, move |page| {
+                require_enrolled(&*page, &caller)?;
+                page.apply(&effects)
+            })
+            .await
+        {
+            Ok(()) => Response::from_json(
+                &serde_json::json!({"applied":true, "delete_token":delete_token}),
+            ),
+            Err(error) => index_refusal(error),
+        },
+    )
+}
+
+fn index_refusal(error: rows_sql::RowsError) -> Result<Response> {
+    match error {
+        rows_sql::RowsError::InvalidInput(code) => typed_error(400, &code),
+        rows_sql::RowsError::Conflict(code) => typed_error(409, &code),
+        rows_sql::RowsError::NotFound(code) => typed_error(404, &code),
+        error => crate::internal_error("reclamation", &error),
+    }
 }
 
 #[cfg(test)]
@@ -291,10 +317,6 @@ fn prepare_delete_execute(
     now_ms: u64,
 ) -> rows_sql::R<Vec<rows_sql::Effect>> {
     engram_core::cloud::reclamation::confirm_delete(rows, token, now_ms)
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code":code}))?.with_status(status))
 }
 
 fn reconstruction_rows_error(error: ReconstructionError) -> rows_sql::RowsError {

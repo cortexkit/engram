@@ -111,10 +111,16 @@ pub struct FleetDiscovery {
 /// trees, worktrees holding checkouts of this very repo). Recursing would put
 /// every worktree back in the list and undo the separation this exists to make.
 ///
+/// SQLite files carry no one extension: modules in this fleet name theirs
+/// `.db`, `.sqlite` or `.sqlite3` (Magic Context's `state/mc.sqlite3`), and
+/// `.db3` is SQLite's own suggestion, so all four count.
+///
 /// A read failure counts as zero rather than refusing. This feeds a status
 /// figure, not a capture decision, and a directory that cannot be listed is
 /// already reported through its own row; failing the fleet walk over an
 /// unreadable scratch directory would be a worse trade than under-reporting one.
+const SQLITE_EXTENSIONS: [&str; 4] = ["db", "sqlite", "sqlite3", "db3"];
+
 fn count_top_level_stores(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -122,7 +128,10 @@ fn count_top_level_stores(dir: &Path) -> usize {
     entries
         .flatten()
         .filter(|entry| {
-            entry.path().extension().is_some_and(|ext| ext == "db")
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| SQLITE_EXTENSIONS.iter().any(|known| ext == *known))
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
         .count()
@@ -130,58 +139,31 @@ fn count_top_level_stores(dir: &Path) -> usize {
 
 /// Walk `<data_home>/cortexkit/*/engram-catalog.json`.
 pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
-    let entries = match std::fs::read_dir(cortexkit_data_home) {
-        Ok(entries) => entries,
+    let engram_core::catalog_placement::ModuleDirectories {
+        dirs,
+        unreadable_links,
+    } = match engram_core::catalog_placement::module_directories(cortexkit_data_home) {
+        Ok(found) => found,
         Err(error) => {
             return FleetDiscovery {
                 modules: Vec::new(),
-                error: Some(format!(
-                    "reading fleet data home {}: {error}",
-                    cortexkit_data_home.display()
-                )),
-            };
+                error: Some(error),
+            }
         }
     };
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                return FleetDiscovery {
-                    modules: Vec::new(),
-                    error: Some(format!("reading fleet data home entry: {error}")),
-                };
-            }
-        };
-        match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
-            Ok(file_type) if file_type.is_symlink() => match std::fs::metadata(entry.path()) {
-                Ok(metadata) if metadata.is_dir() => dirs.push(entry.path()),
-                Ok(_) => {}
-                Err(error) => {
-                    return FleetDiscovery {
-                        modules: Vec::new(),
-                        error: Some(format!(
-                            "reading fleet symlink target for {}: {error}",
-                            entry.path().display()
-                        )),
-                    }
-                }
-            },
-            Ok(_) => {}
-            Err(error) => {
-                return FleetDiscovery {
-                    modules: Vec::new(),
-                    error: Some(format!(
-                        "reading fleet entry type for {}: {error}",
-                        entry.path().display()
-                    )),
-                };
-            }
-        }
-    }
-    dirs.sort();
     let mut walked = Vec::new();
+    for (link, error) in unreadable_links {
+        walked.push(Walked::Classified(ModuleCatalog::Invalid {
+            module_id: link
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            error: format!(
+                "reading fleet symlink target for {}: {error}",
+                link.display()
+            ),
+        }));
+    }
     for dir in dirs {
         let module_id = dir
             .file_name()
@@ -354,6 +336,46 @@ mod tests {
         assert_eq!(found.modules.len(), 1);
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A link whose target is gone holds no module data; the walk passes over
+    /// it and still reports every real module.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_does_not_fail_the_fleet_walk() {
+        let home = tempdir();
+        std::fs::create_dir_all(home.join("realmod")).unwrap();
+        std::os::unix::fs::symlink(home.join("gone"), home.join("dangling")).unwrap();
+        let found = discover(&home);
+        assert!(found.error.is_none(), "{found:?}");
+        assert!(
+            matches!(
+                found.modules.as_slice(),
+                [ModuleCatalog::NotEnrolled { module_id, .. }] if module_id == "realmod"
+            ),
+            "{found:?}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Every SQLite naming the fleet uses counts as a store.
+    #[test]
+    fn not_enrolled_counts_every_sqlite_extension() {
+        let home = tempdir();
+        let module = home.join("mc");
+        std::fs::create_dir_all(&module).unwrap();
+        for name in ["a.db", "b.sqlite", "c.sqlite3", "d.db3", "notes.txt"] {
+            std::fs::write(module.join(name), b"x").unwrap();
+        }
+        let found = discover(&home);
+        assert!(
+            matches!(
+                found.modules.as_slice(),
+                [ModuleCatalog::NotEnrolled { stores: 4, .. }]
+            ),
+            "{found:?}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     fn tempdir() -> PathBuf {

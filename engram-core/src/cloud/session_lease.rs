@@ -115,6 +115,8 @@ pub enum LeaseEvent {
     PublicationCleared,
 }
 
+/// Descriptive transition obligations, not execution acknowledgements: the
+/// client driver performs the RPCs and persistence explicitly for each phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseEffect {
     Persist,
@@ -232,11 +234,11 @@ pub fn transition(mut state: ClientState, event: LeaseEvent) -> Transition {
             return match state.lease {
                 LeaseState::AcquireAmbiguous => {
                     state.term = term;
-                    Transition::changed(state, LeaseState::TakeoverVerify, &[])
+                    Transition::changed(state, LeaseState::TakeoverVerify, &[LeaseEffect::Persist])
                 }
                 LeaseState::TakeoverVerify => {
                     state.term = term;
-                    Transition::changed(state, LeaseState::TakeoverVerify, &[])
+                    Transition::changed(state, LeaseState::TakeoverVerify, &[LeaseEffect::Persist])
                 }
                 LeaseState::Inactive
                 | LeaseState::Active
@@ -273,7 +275,7 @@ pub fn transition(mut state: ClientState, event: LeaseEvent) -> Transition {
         LeaseEvent::AcquireStillCurrent => {
             return match state.lease {
                 LeaseState::AcquireAmbiguous => {
-                    Transition::changed(state, LeaseState::TakeoverVerify, &[])
+                    Transition::changed(state, LeaseState::TakeoverVerify, &[LeaseEffect::Persist])
                 }
                 LeaseState::Inactive
                 | LeaseState::Active
@@ -595,23 +597,6 @@ pub fn classify_turn(state: ClientState) -> TurnAdmission {
         | LeaseState::Handoff
         | LeaseState::TakeoverVerify
         | LeaseState::Parked => TurnAdmission::Refuse,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LeaseMachine {
-    pub state: ClientState,
-}
-
-impl LeaseMachine {
-    pub fn apply(&mut self, event: LeaseEvent) -> Vec<LeaseEffect> {
-        let result = transition(self.state, event);
-        self.state = result.state;
-        result.effects
-    }
-
-    pub fn admit(&self) -> TurnAdmission {
-        classify_turn(self.state)
     }
 }
 

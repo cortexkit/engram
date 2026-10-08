@@ -28,6 +28,18 @@ pub const LEGACY_ENCODING: &str = "declaration_encoding_unsupported";
 
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
+#[cfg(test)]
+#[test]
+fn generic_large_hex_serializer_uses_heap_fallback() {
+    #[derive(serde::Serialize)]
+    struct Large {
+        #[serde(with = "super::wire_hex")]
+        bytes: [u8; 65],
+    }
+    let encoded = serde_json::to_value(Large { bytes: [0xab; 65] }).unwrap();
+    assert_eq!(encoded["bytes"], "ab".repeat(65));
+}
+
 /// True when a serde error message says the input used the retired
 /// number-array encoding.
 pub fn is_legacy_encoding_error(message: &str) -> bool {
@@ -70,6 +82,8 @@ pub fn serialize<const N: usize, S: Serializer>(
         let text = std::str::from_utf8(&buffer[..N * 2]).expect("hex digits are ASCII");
         serializer.serialize_str(text)
     } else {
+        // Public generic serializers also support fields larger than the stack
+        // buffer; those callers need an allocation rather than a size refusal.
         let text: String = bytes
             .iter()
             .flat_map(|byte| {

@@ -119,8 +119,16 @@ async fn execute_purge_slice<B: PurgeBackend>(
     }
 }
 
+enum UsageBatchReply {
+    Accepted(std::result::Result<rows_sql::metering::IngestResponse, String>),
+    AccountNotActive,
+    Rejected { status: u16, body: String },
+}
+
 #[durable_object]
 pub struct EngramAccountDo {
+    #[cfg(target_arch = "wasm32")]
+    worker_sql: rows_sql::WorkerSqlBackend,
     pub(super) state: State,
     pub(super) env: Env,
     instance_gauge: Arc<rows_sql::InstanceGauge>,
@@ -129,8 +137,16 @@ pub struct EngramAccountDo {
     /// Set only through the test route: the edge meter post is refused, so
     /// the real-Worker suite can show a GET survives a failed meter post.
     test_refuse_meter: Cell<bool>,
+    test_meter_refusals: Cell<u64>,
+    test_session_do_requests: Cell<u64>,
     test_meter_delay_ms: Cell<u64>,
+    alarm_tasks_ready: Cell<bool>,
+    purge_cache_epoch: Cell<u64>,
+    purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     followup_sweeping: Cell<bool>,
+    pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
+    pub(super) sync_window: Cell<(u64, u32, u32)>,
+    verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
 }
 
 impl EngramAccountDo {
@@ -172,117 +188,59 @@ impl EngramAccountDo {
         &self,
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<()> {
-        if self
-            .state
-            .storage()
-            .get::<bool>("purge_usage_frozen")
-            .await?
-            == Some(true)
-        {
+        let (followup, frozen) = self.purge_runtime_state().await?;
+        if followup.as_ref().is_some_and(|f| !f.ready) {
+            self.state.storage().set_alarm(1i64).await?;
+            return Ok(());
+        }
+        if frozen {
+            let deadline = rows_sql::usage_rows::ledger_alarm_deadline(rows)
+                .map_err(|error| Error::RustError(error.to_string()))?
+                .unwrap_or_else(|| Date::now().as_millis() + rows_sql::usage_rows::DRAIN_RETRY_MS);
             self.state
                 .storage()
-                .set_alarm(rows_sql::usage_rows::DRAIN_RETRY_MS as i64)
+                .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
                 .await?;
             return Ok(());
         }
-        if !rows
-            .account_exists()
-            .map_err(|e| Error::RustError(e.to_string()))?
-        {
-            if let Some(followup) = self
-                .state
-                .storage()
-                .get::<purge_lifecycle::Followup>("purge_followup")
-                .await?
+        let followup_deadline = followup.map(|f| f.deadline);
+        if !self.alarm_tasks_ready.get() {
+            if !rows
+                .account_exists()
+                .map_err(|e| Error::RustError(e.to_string()))?
             {
-                self.state
-                    .storage()
-                    .set_alarm(
-                        followup
-                            .deadline
-                            .saturating_sub(Date::now().as_millis())
-                            .max(1) as i64,
-                    )
-                    .await?;
-            } else {
-                self.state.storage().delete_alarm().await?;
+                if let Some(deadline) = followup_deadline {
+                    self.state
+                        .storage()
+                        .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
+                        .await?;
+                } else {
+                    self.state.storage().delete_alarm().await?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            rows.prepare_publish_schema()
+                .map_err(|e| Error::RustError(e.to_string()))?;
+            rows.atomic(|| {
+                rows.backfill_reservation_alarm()?;
+                rows.refresh_unfinished_index_alarm()?;
+                rows_sql::reclamation_tasks::ensure_reclamation_tasks(rows, Date::now().as_millis())
+            })
+            .map_err(|e| Error::RustError(e.to_string()))?;
+            self.alarm_tasks_ready.set(true);
         }
-        let expiry = match rows.task(rows_sql::TaskKind::ExpirySweep) {
-            Ok(task) => task,
-            Err(_) => {
-                rows.prepare_publish_schema()
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                rows.task(rows_sql::TaskKind::ExpirySweep)
-                    .map_err(|error| Error::RustError(error.to_string()))?
-            }
-        };
-        rows.backfill_reservation_alarm()
-            .map_err(|error| Error::RustError(error.to_string()))?;
-        // Arm every reclamation task whose work exists, so an account that has
-        // never had one (every account before the scheduler shipped) starts
-        // draining on its next request without any client action.
-        rows_sql::reclamation_tasks::ensure_reclamation_tasks(rows, Date::now().as_millis())
-            .map_err(|error| Error::RustError(error.to_string()))?;
-        // Say out loud whether an obligation now exists. Without this line the
-        // only observable is used_bytes, and a FLAT used_bytes cannot separate
-        // "this object never woke, so nothing ran" from "the sweep ran and found
-        // nothing to refund" -- the absent-versus-cannot-look split, on the one
-        // number an operator watches after deploying this. Both readings are
-        // reachable here: the live account was stranded precisely because no
-        // request had woken the object.
-        match rows.task(rows_sql::TaskKind::ReservationSweep) {
-            Ok(Some(task)) => console_log!(
-                "reservation sweep armed, deadline {} (now {})",
-                task.deadline,
-                Date::now().as_millis()
-            ),
-            Ok(None) => console_log!("reservation sweep not armed: no open reservation"),
-            Err(error) => console_error!("reservation sweep arming unreadable: {error}"),
-        }
-        let followup_deadline = self
-            .state
-            .storage()
-            .get::<purge_lifecycle::Followup>("purge_followup")
-            .await?
-            .map(|f| f.deadline);
-        let immediate = expiry.is_some()
-            || rows
-                .task(rows_sql::TaskKind::PublicationMaterialize)
-                .map_err(|error| Error::RustError(error.to_string()))?
-                .is_some();
-        if immediate {
-            self.state.storage().set_alarm(1i64).await?;
-        } else if let Some(deadline) = [
-            rows_sql::TaskKind::HeadCas,
-            rows_sql::TaskKind::ReservationSweep,
-        ]
-        .into_iter()
-        .map(|kind| rows.task(kind))
-        .collect::<rows_sql::R<Vec<_>>>()
-        .map_err(|error| Error::RustError(error.to_string()))?
-        .into_iter()
-        .flatten()
-        .map(|task| task.deadline)
-        .chain(
-            rows_sql::reclamation_tasks::earliest_reclamation_deadline(rows)
-                .map_err(|error| Error::RustError(error.to_string()))?,
-        )
-        .chain(
-            rows_sql::usage_rows::drain_deadline(rows)
-                .map_err(|error| Error::RustError(error.to_string()))?,
-        )
-        .chain(
-            rows_sql::reclamation_tasks::pin_sweep_deadline(rows)
-                .map_err(|error| Error::RustError(error.to_string()))?,
-        )
-        .chain(followup_deadline)
-        .min()
-        {
-            // workers-rs interprets integer alarm times as delays, not Unix timestamps.
-            let delay = deadline.saturating_sub(Date::now().as_millis()).max(1);
-            self.state.storage().set_alarm(delay as i64).await?;
+        // Effects arm new obligations; compatibility backfills run once per object instance.
+        let deadline = rows
+            .earliest_alarm_deadline()
+            .map_err(|e| Error::RustError(e.to_string()))?
+            .into_iter()
+            .chain(followup_deadline)
+            .min();
+        if let Some(deadline) = deadline {
+            self.state
+                .storage()
+                .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
+                .await?;
         } else {
             self.state.storage().delete_alarm().await?;
         }
@@ -292,18 +250,30 @@ impl EngramAccountDo {
 
 impl DurableObject for EngramAccountDo {
     fn new(state: State, env: Env) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let (state, worker_sql) = rows_sql::WorkerSqlBackend::split_state(state);
         static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = format!("{:016x}{:08x}", Date::now().as_millis(), seq);
         Self {
+            #[cfg(target_arch = "wasm32")]
+            worker_sql,
             state,
             env,
             instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
             publish_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
+            test_meter_refusals: Cell::new(0),
+            test_session_do_requests: Cell::new(0),
             test_meter_delay_ms: Cell::new(0),
+            alarm_tasks_ready: Cell::new(false),
+            purge_cache_epoch: Cell::new(0),
+            purge_state_cache: RefCell::new(None),
             followup_sweeping: Cell::new(false),
+            wrapper_writer: futures_util::lock::Mutex::new(()),
+            sync_window: Cell::new((0, 0, 0)),
+            verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
         }
     }
 
@@ -335,34 +305,8 @@ impl DurableObject for EngramAccountDo {
             Ok(response) => Ok(response),
             Err(error) => {
                 console_error!("account /alarm failed: {error}");
-                // Only enrolled accounts or unfinished purges own recurring work.
-                // Unknown objects rely on the runtime's exception retry, not a new alarm.
-                #[cfg(target_arch = "wasm32")]
-                let backend = Arc::new(self.state.storage().sql());
-                #[cfg(not(target_arch = "wasm32"))]
-                let backend = Arc::new(rows_sql::MockSqlBackend::new());
-                let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(
-                    backend,
-                    rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
-                ));
-                let owns_work = rows.account_exists().unwrap_or(false)
-                    || self
-                        .state
-                        .storage()
-                        .get::<purge_lifecycle::Followup>("purge_followup")
-                        .await?
-                        .is_some()
-                    || self
-                        .state
-                        .storage()
-                        .get::<u64>("purge_usage_frozen_at")
-                        .await?
-                        .is_some();
-                if owns_work {
-                    if let Err(rearm_error) = self.state.storage().set_alarm(1000i64).await {
-                        console_error!("account /alarm retry could not be armed: {rearm_error}");
-                    }
-                }
+                // The runtime owns exception retry and exponential backoff; a
+                // second fixed-delay alarm would override that retry policy.
                 // Cloudflare retries uncaught alarm exceptions with backoff
                 // (starting at two seconds, up to six retries).
                 Err(error)
@@ -374,6 +318,49 @@ impl DurableObject for EngramAccountDo {
 impl EngramAccountDo {
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = crate::request_now(&req, &self.env)?;
+        let sync_request = req.path().ends_with("/sync-challenge") || req.path().ends_with("/sync");
+        if sync_request {
+            // Public challenges and rejected signatures are server overhead,
+            // not billable account activity and must not create SQL work.
+            let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+            #[cfg(target_arch = "wasm32")]
+            let backend = Arc::new(self.worker_sql.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let backend = Arc::new(rows_sql::MockSqlBackend::new());
+            let rows =
+                rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
+                    .with_request_time(request_now)
+                    .with_schema_state(Arc::clone(&self.publish_schema_ready));
+            if !rows
+                .account_exists()
+                .map_err(|e| Error::RustError(e.to_string()))?
+            {
+                return self
+                    .attach_test_counters(Response::error("account not found", 404)?, &counters);
+            }
+            let post = req.method() == Method::Post;
+            let response = routes_v2::dispatch_sync(&mut req, &rows, self).await?;
+            if post && response.status_code() == 200 {
+                if let Err(error) = rows_sql::usage_rows::flush_request(
+                    &rows,
+                    rows_sql::metering::MeterDelta {
+                        do_requests: 1,
+                        worker_requests: 1,
+                        ..Default::default()
+                    },
+                    request_now,
+                ) {
+                    console_error!("verified sync usage not recorded: {error}");
+                }
+                self.rearm_publish_alarm(&rows).await?;
+            }
+            return self.attach_test_counters(response, &counters);
+        }
+        if (req.path().ends_with("/test-usage") || req.path().ends_with("/test-retain-row"))
+            && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_err()
+        {
+            return Response::error("not found", 404);
+        }
         if self.followup_sweeping.get() {
             if crate::is_agent_sync_path(&req.path()) {
                 return crate::agent_sync_unavailable();
@@ -383,22 +370,15 @@ impl EngramAccountDo {
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
         // A KV wipe page can erase the ordinary freeze key. The surviving
         // checkpoint fences enrollment until the whole wipe is marked ready.
-        let followup = self
-            .state
-            .storage()
-            .get::<purge_lifecycle::Followup>("purge_followup")
-            .await?;
+        let (followup, usage_frozen) = self.purge_runtime_state().await?;
         let wiping = followup
             .as_ref()
             .is_some_and(|f| !f.ready && f.wipe.is_some());
-        let frozen = self
-            .state
-            .storage()
-            .get::<bool>("purge_usage_frozen")
-            .await?
-            == Some(true)
-            || wiping;
-        if frozen && !purge_request && !req.path().ends_with("/test-usage") {
+        let frozen = usage_frozen || wiping;
+        // The usage inspection hook is a runtime-test control, never a production freeze bypass.
+        let test_usage = req.path().ends_with("/test-usage")
+            && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();
+        if frozen && !purge_request && !test_usage {
             if crate::is_agent_sync_path(&req.path()) {
                 return crate::agent_sync_unavailable();
             }
@@ -410,7 +390,7 @@ impl EngramAccountDo {
         }
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
         #[cfg(target_arch = "wasm32")]
-        let backend = Arc::new(self.state.storage().sql());
+        let backend = Arc::new(self.worker_sql.clone());
         #[cfg(not(target_arch = "wasm32"))]
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters.clone()))
@@ -475,8 +455,7 @@ impl EngramAccountDo {
             .get("x-engram-edge-request")
             .ok()
             .flatten()
-            .is_some_and(|value| value == "1")
-            || req.path().ends_with("/sync-rate");
+            .is_some_and(|value| value == "1");
         let meter_post = req.method() == Method::Post && req.path().ends_with("/meter");
         let mut test_response = None;
         self.stage_metering_override(&rows);
@@ -586,10 +565,23 @@ impl EngramAccountDo {
         }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("counts") => {
+                // Runtime tests wait for asynchronous edge meters before
+                // advancing the drain clock, rather than guessing a delay.
+                let counts = rows.counting().query_typed::<serde_json::Value>(
+                    "SELECT COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops,COALESCE(SUM(egress_bytes),0) AS egress_bytes,COALESCE(SUM(do_requests),0) AS do_requests,COALESCE(SUM(do_sql_rows_read),0) AS do_sql_rows_read,COALESCE(SUM(do_sql_rows_written),0) AS do_sql_rows_written FROM v2_usage_open",
+                    &[],
+                ).map_err(Error::RustError)?;
+                let mut counts = (*counts[0]).clone();
+                counts["meter_refusals"] = self.test_meter_refusals.get().into();
+                counts["session_do_requests"] = self.test_session_do_requests.get().into();
+                Response::from_json(&counts)
+            }
             Some("account_alarm") => {
                 self.alarm().await?;
+                let deadline = self.state.storage().get_alarm().await?;
                 Response::from_json(
-                    &serde_json::json!({"armed": self.state.storage().get_alarm().await?.is_some()}),
+                    &serde_json::json!({"armed":deadline.is_some(),"deadline":deadline}),
                 )
             }
             Some("seed_purge_kv") => {
@@ -611,8 +603,17 @@ impl EngramAccountDo {
                     .get_stub()?;
                 let mut response = stub
                     .fetch_with_request(Request::new(
-                        &format!("https://do/session/{account}/{session}/test-alarm"),
-                        if body["arm"].as_bool() == Some(true) {
+                        &format!(
+                            "https://do/session/{account}/{session}/{}",
+                            if body["run"].as_bool() == Some(true) {
+                                "test-alarm-release"
+                            } else {
+                                "test-alarm"
+                            }
+                        ),
+                        if body["arm"].as_bool() == Some(true)
+                            || body["run"].as_bool() == Some(true)
+                        {
                             Method::Post
                         } else {
                             Method::Get
@@ -637,6 +638,11 @@ impl EngramAccountDo {
                 }
                 Response::from_json(&serde_json::json!({"ran":ran,"pending":true}))
             }
+            Some("atomicity_probe") => {
+                // This branch is reached only after the test-binding gate in fetch_inner.
+                self.atomicity_probe(rows, body["mode"].as_str().unwrap_or("errors"))
+                    .await
+            }
             Some("alarm_fail_once") => {
                 self.state
                     .storage()
@@ -652,7 +658,7 @@ impl EngramAccountDo {
                 Response::from_json(&serde_json::json!({"status":"armed"}))
             }
             Some("alarm_attempts") => Response::from_json(
-                &serde_json::json!({"attempts": self.state.storage().get::<u64>("test_alarm_attempts").await?.unwrap_or(0)}),
+                &serde_json::json!({"attempts": self.state.storage().get::<u64>("test_alarm_attempts").await?.unwrap_or(0),"retry_delay_ms":self.state.storage().get::<u64>("test_alarm_retry_delay").await?}),
             ),
             Some("publication_failure") => {
                 let sql = if body["on"].as_bool() == Some(true) {
@@ -697,6 +703,142 @@ impl EngramAccountDo {
         }
     }
 
+    async fn atomicity_probe<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        mode: &str,
+    ) -> Result<Response> {
+        if mode == "alarm_cost" {
+            let statements = rows
+                .counting()
+                .counters()
+                .phases
+                .sql_statements
+                .load(Ordering::SeqCst);
+            let writes = rows
+                .counting()
+                .counters()
+                .rows_written
+                .load(Ordering::SeqCst);
+            self.rearm_publish_alarm(rows).await?;
+            return Response::from_json(
+                &serde_json::json!({"statements":rows.counting().counters().phases.sql_statements.load(Ordering::SeqCst)-statements,"writes":rows.counting().counters().rows_written.load(Ordering::SeqCst)-writes}),
+            );
+        }
+        let exec = |sql| {
+            rows.counting()
+                .exec_direct(sql, &[])
+                .map_err(Error::RustError)
+        };
+        exec("CREATE TABLE IF NOT EXISTS v2_atomicity_probe(id INTEGER NOT NULL)")?;
+        if mode == "errors" {
+            exec("DELETE FROM v2_atomicity_probe")?;
+            let failed: rows_sql::R<()> = rows.atomic(|| {
+                rows.counting()
+                    .exec_direct("INSERT INTO v2_atomicity_probe VALUES(1)", &[])
+                    .map_err(rows_sql::RowsError::Storage)?;
+                Err(rows_sql::RowsError::Storage("inner failure".into()))
+            });
+            if failed.is_ok() {
+                return Err(Error::RustError("inner failure was swallowed".into()));
+            }
+            let page = rows.fork();
+            self.state
+                .storage()
+                .transaction(move |_| async move {
+                    let failed: rows_sql::R<()> = page.atomic(|| {
+                        page.counting()
+                            .exec_direct("INSERT INTO v2_atomicity_probe VALUES(2)", &[])
+                            .map_err(rows_sql::RowsError::Storage)?;
+                        Err(rows_sql::RowsError::Storage("inner failure".into()))
+                    });
+                    if failed.is_ok() {
+                        return Err(Error::RustError("inner failure was swallowed".into()));
+                    }
+                    page.counting()
+                        .exec_direct("INSERT INTO v2_atomicity_probe VALUES(3)", &[])
+                        .map_err(Error::RustError)?;
+                    Ok(())
+                })
+                .await?;
+            let page = rows.fork();
+            let failed = self
+                .state
+                .storage()
+                .transaction(move |_| async move {
+                    page.atomic(|| {
+                        page.counting()
+                            .exec_direct("INSERT INTO v2_atomicity_probe VALUES(4)", &[])
+                            .map_err(rows_sql::RowsError::Storage)
+                    })
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                    Err(Error::RustError("outer failure".into()))
+                })
+                .await;
+            if failed.is_ok() {
+                return Err(Error::RustError("outer failure was swallowed".into()));
+            }
+            let page = rows.fork();
+            self.state
+                .storage()
+                .transaction(move |_| async move {
+                    page.atomic(|| {
+                        page.atomic(|| {
+                            page.counting()
+                                .exec_direct("INSERT INTO v2_atomicity_probe VALUES(5)", &[])
+                                .map_err(rows_sql::RowsError::Storage)
+                        })
+                    })
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                    Ok(())
+                })
+                .await?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if mode == "panic" {
+            let failed: rows_sql::R<()> = rows.atomic(|| {
+                rows.counting()
+                    .exec_direct("INSERT INTO v2_atomicity_probe VALUES(6)", &[])
+                    .map_err(rows_sql::RowsError::Storage)?;
+                panic!("injected synchronous transaction panic");
+            });
+            if failed.is_ok() {
+                return Err(Error::RustError("panic was swallowed".into()));
+            }
+        }
+        if mode == "resume" {
+            exec("INSERT INTO v2_atomicity_probe VALUES(7)")?;
+        }
+        let values = rows
+            .counting()
+            .query_typed::<serde_json::Value>("SELECT id FROM v2_atomicity_probe ORDER BY id", &[])
+            .map_err(Error::RustError)?;
+        let values: Vec<_> = values.iter().map(|row| row["id"].clone()).collect();
+        Response::from_json(&serde_json::json!({"ids":values}))
+    }
+
+    /// Delete only one server-age-bounded page; its remaining obligation is
+    /// committed with the deletions so a restart cannot strand another page.
+    async fn run_abandoned_index_registration_page<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        now: u64,
+    ) -> Result<Option<String>> {
+        self.in_row_transaction(rows, move |page| {
+            if !page.unfinished_index_alarm_due(now)? {
+                return Ok(None);
+            }
+            let (effects, _) = rows_sql::sweep_unfinished_indexes(&*page, now, None)?;
+            page.apply(&effects)?;
+            if effects.is_empty() {
+                page.refresh_unfinished_index_alarm()?;
+            }
+            Ok(Some(format!("unfinished indexes swept: {}", effects.len())))
+        })
+        .await
+        .map_err(|error| Error::RustError(error.to_string()))
+    }
+
     async fn alarm_inner(&self) -> Result<Response> {
         if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
             && self.state.storage().get::<bool>("test_alarm_probe").await? == Some(true)
@@ -708,6 +850,25 @@ impl EngramAccountDo {
                 .await?
                 .unwrap_or(0)
                 + 1;
+            if attempts == 1 {
+                self.state
+                    .storage()
+                    .put("test_alarm_first_at", Date::now().as_millis())
+                    .await?;
+            } else if let Some(first) = self
+                .state
+                .storage()
+                .get::<u64>("test_alarm_first_at")
+                .await?
+            {
+                self.state
+                    .storage()
+                    .put(
+                        "test_alarm_retry_delay",
+                        Date::now().as_millis().saturating_sub(first),
+                    )
+                    .await?;
+            }
             self.state
                 .storage()
                 .put("test_alarm_attempts", attempts)
@@ -726,18 +887,18 @@ impl EngramAccountDo {
             return Response::ok("alarm retry completed");
         }
         let now = Date::now().as_millis();
-        if let Some(followup) = self
-            .state
-            .storage()
-            .get::<purge_lifecycle::Followup>("purge_followup")
-            .await?
-        {
-            if followup.deadline <= now {
+        if let (Some(followup), _) = self.purge_runtime_state().await? {
+            if !followup.ready || followup.deadline <= now {
                 return self.purge_followup(followup, now).await;
             }
+            // A wiped account still owns its delayed late-upload sweep.
+            self.state
+                .storage()
+                .set_alarm(followup.deadline.saturating_sub(now).max(1) as i64)
+                .await?;
         }
         #[cfg(target_arch = "wasm32")]
-        let backend = Arc::new(self.state.storage().sql());
+        let backend = Arc::new(self.worker_sql.clone());
         #[cfg(not(target_arch = "wasm32"))]
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
@@ -754,23 +915,23 @@ impl EngramAccountDo {
                 .await?
                 .is_none()
         {
-            self.state.storage().delete_alarm().await?;
+            if self.purge_runtime_state().await?.0.is_none() {
+                self.state.storage().delete_alarm().await?;
+            }
             return Response::ok("account not found");
         }
         rows.prepare_publish_schema()
             .map_err(|error| Error::RustError(error.to_string()))?;
         self.stage_metering_override(&rows);
-        if let Some(frozen_at) = self
+        if self
             .state
             .storage()
             .get::<u64>("purge_usage_frozen_at")
             .await?
+            .is_some()
         {
-            self.usage_drain(&mut rows, frozen_at).await?;
-            self.state
-                .storage()
-                .set_alarm(rows_sql::usage_rows::DRAIN_RETRY_MS as i64)
-                .await?;
+            self.usage_drain(&mut rows, now).await?;
+            self.rearm_publish_alarm(&rows).await?;
             return Response::ok("terminal purge usage retry");
         }
 
@@ -802,6 +963,11 @@ impl EngramAccountDo {
             self.pin_sweep_page(&mut rows, now).await?
         } else if let Some(kind) = due {
             self.run_reclamation_page(&mut rows, kind, now).await?
+        } else if let Some(message) = self
+            .run_abandoned_index_registration_page(&rows, now)
+            .await?
+        {
+            message
         } else if drain_due {
             // Lowest priority: late facts are legal, so the drain yields to
             // every storage obligation.
@@ -842,8 +1008,15 @@ impl EngramAccountDo {
         use rows_sql::metering::MAX_INGEST_BATCH;
         use rows_sql::usage_rows as usage;
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
+        let watermark_before_seal = rows.usage_meta().map_err(failed)?.watermark;
+        let seal_at = self
+            .state
+            .storage()
+            .get::<u64>("purge_usage_frozen_at")
+            .await?
+            .unwrap_or(now);
         let sealed = self
-            .in_row_transaction(rows, move |page| usage::seal_and_fold(page, now))
+            .in_row_transaction(rows, move |page| usage::seal_and_fold(page, seal_at))
             .await
             .map_err(failed)?;
         let Some(account) = rows.account_identity().map_err(failed)? else {
@@ -856,7 +1029,18 @@ impl EngramAccountDo {
         };
         let facts = usage::pending_batch(rows, MAX_INGEST_BATCH).map_err(failed)?;
         let meta = rows.usage_meta().map_err(failed)?;
-        if facts.is_empty() && !usage::watermark_needs_ack(&meta) {
+        if let Some(deadline) = usage::held_recheck_deadline(&meta) {
+            usage::schedule_held_seal(rows, now).map_err(failed)?;
+            if deadline > now {
+                usage::set_drain_deadline(rows, Some(deadline)).map_err(failed)?;
+                return Ok(
+                    serde_json::json!({"sealed":sealed.facts_added,"sent":0,"next":deadline,"held":meta.refused}),
+                );
+            }
+            // Commit the check time before the network await so another drain cannot duplicate it.
+            usage::record_held_recheck(rows, now).map_err(failed)?;
+        }
+        if facts.is_empty() && !usage::watermark_needs_ack(&meta) && meta.refused.is_none() {
             let deadline = usage::next_drain_deadline(rows, now, true).map_err(failed)?;
             usage::set_drain_deadline(rows, deadline).map_err(failed)?;
             return Ok(
@@ -868,7 +1052,24 @@ impl EngramAccountDo {
             usage::build_batch(&account, &facts, meta.watermark, metered_since, now)
                 .map_err(failed)?;
         let fields = usage::BatchFields::of(&batch);
-        match self.send_usage_batch(&batch).await {
+        let result = match self.send_usage_batch(&batch).await {
+            Ok(UsageBatchReply::Accepted(response)) => {
+                // HTTP 200 ends the batch-level hold even if its outcome vector is malformed.
+                usage::clear_ledger_hold(rows).map_err(failed)?;
+                response.map_err(Error::RustError)
+            }
+            Ok(UsageBatchReply::AccountNotActive) => {
+                usage::hold_inactive_ledger(rows, now, watermark_before_seal).map_err(failed)?;
+                return Ok(
+                    serde_json::json!({"sealed":sealed.facts_added,"sent":batch.events.len(),"held":rows.usage_meta().map_err(failed)?.refused,"next":now.saturating_add(usage::LEDGER_RECHECK_MS)}),
+                );
+            }
+            Ok(UsageBatchReply::Rejected { status, body }) => Err(Error::RustError(format!(
+                "ingest answered {status}: {body}"
+            ))),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(response) => {
                 let report = self
                     .in_row_transaction(rows, move |page| {
@@ -960,7 +1161,7 @@ impl EngramAccountDo {
     async fn send_usage_batch(
         &self,
         batch: &rows_sql::metering::IngestBatch,
-    ) -> Result<rows_sql::metering::IngestResponse> {
+    ) -> Result<UsageBatchReply> {
         let mut init = RequestInit::new();
         init.with_method(Method::Post);
         let headers = Headers::new();
@@ -973,13 +1174,16 @@ impl EngramAccountDo {
             .fetch("https://usage-ingest/v1/usage/ingest", Some(init))
             .await?;
         let status = response.status_code();
-        if status != 200 {
-            let text = response.text().await.unwrap_or_default();
-            return Err(Error::RustError(format!(
-                "ingest answered {status}: {text}"
-            )));
+        let text = response.text().await?;
+        if status == 200 {
+            return Ok(UsageBatchReply::Accepted(
+                serde_json::from_str(&text).map_err(|error| error.to_string()),
+            ));
         }
-        response.json().await
+        if rows_sql::usage_rows::inactive_account_reply(status, &text) {
+            return Ok(UsageBatchReply::AccountNotActive);
+        }
+        Ok(UsageBatchReply::Rejected { status, body: text })
     }
 
     /// One page of the publish machinery, which owns the `expiry_sweep` slot
@@ -1399,17 +1603,4 @@ impl PurgeBackend for EngramAccountDo {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn hex_to_array<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut output = [0; N];
-    for (index, byte) in output.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(output)
-}
+use crate::{decode_hex as hex_to_array, hex};

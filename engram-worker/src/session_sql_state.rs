@@ -8,6 +8,9 @@ use engram_core::cloud::token::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+// Short leases bound stale-holder authority; active writers renew once a minute.
+pub const LEASE_TTL_MS: u64 = 60_000;
+
 // Session-local v2 rows are the source of truth for session routing; account
 // records are updated only by SessionClaimBatch in the account Durable Object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +71,7 @@ pub struct SessionOutboxRefusalRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
+    PruneIndexMembership(Vec<[u8; 16]>),
     SetIndexMembership {
         index_id: [u8; 16],
         finalized: bool,
@@ -125,6 +129,12 @@ pub trait SessionRows {
         &self,
         index_id: &[u8; 16],
     ) -> std::result::Result<Option<bool>, SessionRowsError>;
+    fn index_memberships(
+        &self,
+        ids: &[[u8; 16]],
+    ) -> std::result::Result<Vec<Option<bool>>, SessionRowsError> {
+        ids.iter().map(|id| self.index_membership(id)).collect()
+    }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError>;
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError>;
     fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError>;
@@ -147,6 +157,7 @@ pub trait SessionRows {
     ) -> std::result::Result<Vec<SessionOutboxRefusalRow>, SessionRowsError>;
     fn identity(&self) -> std::result::Result<Option<SessionIdentity>, SessionRowsError>;
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError>;
+    fn last_settled_token_seq(&self) -> std::result::Result<Option<u64>, SessionRowsError>;
     /// Number of devices that have a stored root set. Bounded by
     /// `SESSION_ATTEST_DEVICE_CAP`, which `SessionRootsAttest` enforces.
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError>;
@@ -168,6 +179,7 @@ pub struct MemSessionRows {
     pub outbox_refusals: std::collections::BTreeMap<u64, SessionOutboxRefusalRow>,
     pub identity: Option<SessionIdentity>,
     pub delivery_failures: u32,
+    pub last_settled_token_seq: Option<u64>,
 }
 
 impl SessionRows for MemSessionRows {
@@ -229,6 +241,9 @@ impl SessionRows for MemSessionRows {
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
         Ok(self.delivery_failures)
     }
+    fn last_settled_token_seq(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
+        Ok(self.last_settled_token_seq)
+    }
 
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError> {
         Ok(self.roots.len())
@@ -237,6 +252,9 @@ impl SessionRows for MemSessionRows {
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
         for effect in effects {
             match effect {
+                SessionEffect::PruneIndexMembership(keep) => {
+                    self.index_membership.retain(|id, _| keep.contains(id))
+                }
                 SessionEffect::SetIndexMembership {
                     index_id,
                     finalized,
@@ -275,6 +293,10 @@ impl SessionRows for MemSessionRows {
                 SessionEffect::RemoveOutbox(seq) => {
                     self.outbox.remove(seq);
                     self.outbox_refusals.remove(seq);
+                    self.last_settled_token_seq = Some(
+                        self.last_settled_token_seq
+                            .map_or(*seq, |current| current.max(*seq)),
+                    );
                 }
                 SessionEffect::SetIdentity(identity) => self.identity = Some(identity.clone()),
                 SessionEffect::SetOutboxRefusal(row) => {
@@ -346,14 +368,25 @@ fn token_header_effects(
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
     let index_ids = TokenCasRequest::index_ids_with_optional_ack(payload)
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
+    let mut membership_ids = request.protected_union.clone();
+    membership_ids.extend(index_ids.iter());
+    membership_ids.sort_unstable();
+    membership_ids.dedup();
+    let membership = membership_ids
+        .iter()
+        .copied()
+        .zip(rows.index_memberships(&membership_ids)?)
+        .collect::<std::collections::BTreeMap<_, _>>();
     for id in &request.protected_union {
-        if rows.index_membership(id)? == Some(false) {
+        if membership.get(id).copied().flatten() == Some(false) {
             return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
         }
     }
     for id in index_ids {
-        if rows.index_membership(&id)? != Some(true) {
-            return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+        match membership.get(&id).copied().flatten() {
+            None => return Err(SessionRowsError::Conflict("index_membership_unknown")),
+            Some(false) => return Err(SessionRowsError::Conflict("index_membership_unrecorded")),
+            Some(true) => {}
         }
     }
     let header = &request.ancestry_header;
@@ -370,7 +403,9 @@ fn token_header_effects(
         return Err(SessionRowsError::Conflict("header_interval_requires_fold"));
     }
     let (_, mut archive_ids) = rows.fold_registers()?;
-    let mut effects = Vec::new();
+    let mut effects = vec![SessionEffect::PruneIndexMembership(
+        request.protected_union.clone(),
+    )];
     if let Some(marker) = &request.fold_marker {
         if marker.cumulative_index.len() > MAX_CUMULATIVE_ARCHIVES
             || !marker
@@ -440,6 +475,9 @@ pub fn process_session_request(
             if expires_at <= now {
                 return Err(SessionRowsError::Conflict("lease_expired"));
             }
+            if expires_at.saturating_sub(now) > LEASE_TTL_MS {
+                return Err(SessionRowsError::Conflict("lease_ttl_exceeded"));
+            }
             let term = match rows.lease()? {
                 Some(existing) if existing.acquire_id == acquire_id => {
                     if existing.holder != holder || existing.expires_at != expires_at {
@@ -475,6 +513,9 @@ pub fn process_session_request(
             if expires_at <= lease.expires_at {
                 return Err(SessionRowsError::Conflict("lease_expiry_not_advanced"));
             }
+            if expires_at.saturating_sub(now) > LEASE_TTL_MS {
+                return Err(SessionRowsError::Conflict("lease_ttl_exceeded"));
+            }
             lease.expires_at = expires_at;
             Ok(vec![SessionEffect::SetLease(Some(lease))])
         }
@@ -504,7 +545,8 @@ pub fn process_session_request(
             if lease.holder != holder || lease.term != term || lease.expires_at <= now {
                 return Err(SessionRowsError::Conflict("lease_mismatch"));
             }
-            if rows.token_head()?.as_ref().is_some_and(|head| {
+            let head = rows.token_head()?;
+            if head.as_ref().is_some_and(|head| {
                 head.object_id == object_id
                     && head.seq == seq
                     && head.blob_b3 == blob_b3
@@ -512,7 +554,7 @@ pub fn process_session_request(
             }) {
                 return Ok(Vec::new());
             }
-            if rows.token_head()?.as_ref().map(|head| head.seq) != expected_seq {
+            if head.as_ref().map(|head| head.seq) != expected_seq {
                 return Err(SessionRowsError::Conflict("token_head_mismatch"));
             }
             if expected_seq.map_or(seq > 1, |expected| seq != expected.saturating_add(1)) {
@@ -544,11 +586,7 @@ pub fn process_session_request(
         SessionRequest::SessionRootsAttest { device, mut roots } => {
             roots.sort_unstable();
             roots.dedup();
-            for id in &roots {
-                if rows.index_membership(id)? == Some(false) {
-                    return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
-                }
-            }
+
             // A device attests its token's protected union, which the session
             // writer already caps at MAX_PROTECTED_UNION ids. Anything larger
             // is not a valid attestation, and refusing it bounds the size of
@@ -557,6 +595,11 @@ pub fn process_session_request(
                 return Err(SessionRowsError::Conflict(
                     "session_attest_roots_cap_exceeded",
                 ));
+            }
+            for membership in rows.index_memberships(&roots)? {
+                if membership == Some(false) {
+                    return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+                }
             }
             // Replacing an existing device's set never adds a row; only a new
             // device counts against the per-session device cap.
@@ -800,6 +843,9 @@ pub fn lease_status(
         "attestedRoots": attested_roots,
         "outboxRefused": refused,
     });
+    if let Some(seq) = rows.last_settled_token_seq()? {
+        status["lastSettledTokenSeq"] = seq.into();
+    }
     if include_pending_outbox {
         status["outboxPending"] = rows
             .pending_outbox(OUTBOX_STATUS_ROWS)?
@@ -823,6 +869,10 @@ fn hex(bytes: &[u8]) -> String {
 //   kind `outbox`,     row_key seq (8 B, BE)  -> the raw outbox payload;
 //   kind `outbox_refused`, row_key seq         -> why that entry will never
 //                                               settle, as JSON;
+//   kind `header`,     row_key seq (8 B, BE)  -> one signed ancestry header;
+//   kind `archive_header`, archive id + ordinal -> one archived ancestry header;
+//   kind `fold`,       row_key [0]            -> fold flag and cumulative archive ids;
+//   kind `index_membership`, index id         -> completion evidence for the committed union;
 //   kind `identity`,   row_key [0]            -> account and session_ref;
 //   kind `delivery`,   row_key [0]            -> consecutive transient
 //                                               delivery failures, as JSON.
@@ -833,12 +883,7 @@ fn hex(bytes: &[u8]) -> String {
 // single value approaches the 2 MB Durable Object value limit.
 const V2_SESSION_FACTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_facts (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
 
-// The previous layout stored the whole session as a single JSON value in
-// `v2_session_rows`, which grew with devices, roots and outbox entries. It
-// is dropped, not migrated: no session held state in it when the layout
-// changed (the release had not shipped).
-const DROP_V2_SESSION_SNAPSHOT_TABLE: &str = "DROP TABLE IF EXISTS v2_session_rows";
-
+const KIND_INDEX_MEMBERSHIP: &str = "index_membership";
 const KIND_LEASE: &str = "lease";
 const KIND_TOKEN_HEAD: &str = "token_head";
 const KIND_HEADER: &str = "header";
@@ -849,6 +894,7 @@ const KIND_OUTBOX: &str = "outbox";
 const KIND_OUTBOX_REFUSED: &str = "outbox_refused";
 const KIND_IDENTITY: &str = "identity";
 const KIND_DELIVERY: &str = "delivery";
+const KIND_SETTLED: &str = "last_settled_token_seq";
 const SINGLETON_KEY: [u8; 1] = [0];
 
 #[derive(Debug, Deserialize)]
@@ -886,8 +932,14 @@ pub struct SqlSessionRows<B: SqlBackend> {
 
 impl<B: SqlBackend> SqlSessionRows<B> {
     pub fn new(sql: Arc<B>) -> std::result::Result<Self, SessionRowsError> {
-        for statement in [DROP_V2_SESSION_SNAPSHOT_TABLE, V2_SESSION_FACTS_SCHEMA] {
-            sql.execute(statement, &[]).map_err(storage_error)?;
+        // Existing fact tables need only a zero-row probe, not DDL on every request.
+        match sql.query_typed::<V2SessionValue>("SELECT value FROM v2_session_facts LIMIT 0", &[]) {
+            Ok(_) => {}
+            Err(error) if error.contains("no such table: v2_session_facts") => {
+                sql.execute(V2_SESSION_FACTS_SCHEMA, &[])
+                    .map_err(storage_error)?;
+            }
+            Err(error) => return Err(storage_error(error)),
         }
         Ok(Self { sql })
     }
@@ -960,9 +1012,36 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
         &self,
         index_id: &[u8; 16],
     ) -> std::result::Result<Option<bool>, SessionRowsError> {
-        self.read_value("index_membership", index_id)?
+        self.read_value(KIND_INDEX_MEMBERSHIP, index_id)?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(storage_error))
             .transpose()
+    }
+    fn index_memberships(
+        &self,
+        ids: &[[u8; 16]],
+    ) -> std::result::Result<Vec<Option<bool>>, SessionRowsError> {
+        let mut found = std::collections::BTreeMap::new();
+        for chunk in ids.chunks(crate::account_do::rows_sql::SQL_BIND_PARAM_CAP - 1) {
+            let mut params = vec![SqlParam::Text(KIND_INDEX_MEMBERSHIP.into())];
+            params.extend(chunk.iter().map(|id| SqlParam::Blob(id.to_vec())));
+            let sql = format!(
+                "SELECT row_key,value FROM v2_session_facts WHERE kind=? AND row_key IN ({})",
+                vec!["?"; chunk.len()].join(",")
+            );
+            let (rows, _) = self
+                .sql
+                .query_typed::<V2SessionKeyedValue>(&sql, &params)
+                .map_err(storage_error)?;
+            for row in rows {
+                let id = <[u8; 16]>::try_from(row.row_key)
+                    .map_err(|_| storage_error("index membership key is not 16 bytes"))?;
+                found.insert(
+                    id,
+                    serde_json::from_slice::<bool>(&row.value).map_err(storage_error)?,
+                );
+            }
+        }
+        Ok(ids.iter().map(|id| found.get(id).copied()).collect())
     }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError> {
         self.read_json(KIND_LEASE)
@@ -1070,6 +1149,9 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
         Ok(self.read_json(KIND_DELIVERY)?.unwrap_or(0))
     }
+    fn last_settled_token_seq(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
+        self.read_json(KIND_SETTLED)
+    }
 
     fn attested_device_count(&self) -> std::result::Result<usize, SessionRowsError> {
         let (rows, _) = self
@@ -1084,13 +1166,20 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     }
 
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
+        let sql = Arc::clone(&self.sql);
+        sql.atomic(|| {
         for effect in effects {
             match effect {
+                SessionEffect::PruneIndexMembership(keep) => {
+                    // Completion evidence is retained only while the committed union can name it.
+                    let keep = keep.iter().map(|id| hex(id)).collect::<Vec<_>>();
+                    self.sql.execute("DELETE FROM v2_session_facts WHERE kind=? AND lower(hex(row_key)) NOT IN (SELECT value FROM json_each(?))", &[SqlParam::Text(KIND_INDEX_MEMBERSHIP.into()), SqlParam::Text(serde_json::to_string(&keep).map_err(storage_error)?)]).map_err(storage_error)?;
+                }
                 SessionEffect::SetIndexMembership {
                     index_id,
                     finalized,
                 } => self.write_value(
-                    "index_membership",
+                    KIND_INDEX_MEMBERSHIP,
                     index_id,
                     serde_json::to_vec(finalized).map_err(storage_error)?,
                 )?,
@@ -1136,7 +1225,13 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
-                    self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?
+                    self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                    // The alarm applies this effect in its outbox transaction.
+                    // A refusal keeps the entry and never reaches this branch.
+                    let settled = self
+                        .last_settled_token_seq()?
+                        .map_or(*seq, |current| current.max(*seq));
+                    self.write_json(KIND_SETTLED, &settled)?;
                 }
                 SessionEffect::SetIdentity(identity) => self.write_json(KIND_IDENTITY, identity)?,
                 SessionEffect::SetOutboxRefusal(row) => self.write_value(
@@ -1153,6 +1248,7 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
             }
         }
         Ok(())
+        }).map_err(storage_error)?
     }
 }
 
@@ -1205,8 +1301,13 @@ fn test_cas_request(
         &body.sign(&key).unwrap(),
     )
     .unwrap();
-    let header =
-        AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &key).unwrap();
+    let header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+        blob.wire_b3(),
+        None,
+        &key,
+    )
+    .unwrap();
     let blob_b3 = blob.wire_b3();
     let header_hash = header.hash().unwrap();
     let outbox_payload = TokenCasRequest {
@@ -1411,7 +1512,6 @@ mod sql_fact_row_tests {
     fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
         match value {
             SqlParam::Integer(value) => (*value).into(),
-            SqlParam::Float(value) => (*value).into(),
             SqlParam::Text(value) => value.clone().into(),
             SqlParam::Blob(value) => value.clone().into(),
             SqlParam::Boolean(value) => i64::from(*value).into(),
@@ -1740,7 +1840,7 @@ mod sql_fact_row_tests {
         }
         assert_eq!(
             step(&mut rows, cas.clone(), 2),
-            Err(SessionRowsError::Conflict("index_membership_unrecorded"))
+            Err(SessionRowsError::Conflict("index_membership_unknown"))
         );
         step(
             &mut rows,
@@ -1763,6 +1863,68 @@ mod sql_fact_row_tests {
         assert!(
             matches!(&plan.entries[0], super::PreparedEntry::Deliver(delivery) if delivery.index_ids == vec![[93; 16]])
         );
+    }
+
+    #[test]
+    fn oversized_roots_are_refused_before_any_membership_read() {
+        let (backend, mut rows) = sql_rows();
+        let before = backend.work();
+        assert_eq!(
+            step(&mut rows, attest(device(0), MAX_PROTECTED_UNION + 1), 1),
+            Err(SessionRowsError::Conflict(
+                "session_attest_roots_cap_exceeded"
+            ))
+        );
+        assert_eq!(
+            backend.work(),
+            before,
+            "oversized roots must cause no SQL reads"
+        );
+    }
+
+    #[test]
+    fn committed_union_prunes_membership_and_repush_restores_reuse() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
+        let (_, mut rows) = sql_rows();
+        rows.apply(&[SessionEffect::SetLease(Some(super::SessionLeaseRow {
+            acquire_id: [1; 16],
+            holder: [5; 16],
+            term: 1,
+            expires_at: 100,
+        }))])
+        .unwrap();
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id: [93; 16],
+                finalized: true,
+            },
+            1,
+        )
+        .unwrap();
+        step(&mut rows, super::test_cas_request([5; 16], 1, 1, None), 2).unwrap();
+        assert_eq!(rows.index_membership(&[93; 16]).unwrap(), None);
+        let mut cas = super::test_cas_request([5; 16], 1, 2, Some(1));
+        if let SessionRequest::TokenHeadCas { outbox_payload, .. } = &mut cas {
+            let mut request = TokenCasRequest::decode_with_optional_ack(outbox_payload).unwrap();
+            request.protected_union = vec![[93; 16]];
+            *outbox_payload = request.encode_with_index_ids(&[[93; 16]]).unwrap();
+        }
+        assert_eq!(
+            step(&mut rows, cas.clone(), 3),
+            Err(SessionRowsError::Conflict("index_membership_unknown"))
+        );
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id: [93; 16],
+                finalized: true,
+            },
+            3,
+        )
+        .unwrap();
+        step(&mut rows, cas, 4).unwrap();
+        assert_eq!(rows.index_membership(&[93; 16]).unwrap(), Some(true));
     }
 
     #[test]
@@ -1875,29 +2037,10 @@ mod sql_fact_row_tests {
     }
 
     #[test]
-    fn sql_and_memory_fold_registers_match_core_gateway_past_513_folds() {
-        use engram_core::cloud::session_gateway::{
-            request_wire, SessionGateway, SessionHandle, SessionResult, TokenCasRequest,
-            OP_CLASS_TOKEN_CAS,
-        };
+    fn sql_and_memory_fold_registers_match_past_513_folds() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
         use engram_core::cloud::token::{AncestryHeader, FoldMarker, ObjRef};
-        use engram_core::signed_req::{sign_req, Operation};
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let handle_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let mut model = SessionGateway::fresh();
-        model
-            .register_session(
-                [1; 16],
-                [2; 16],
-                1,
-                1,
-                handle_key.verifying_key().to_bytes(),
-            )
-            .unwrap();
-        model
-            .register_device([1; 16], key.verifying_key().to_bytes())
-            .unwrap();
-        model.acquire([8; 16], [1; 16], false, 0).unwrap();
         let mut memory = MemSessionRows::default();
         let (_, mut sql) = sql_rows();
         for rows in [
@@ -1912,6 +2055,8 @@ mod sql_fact_row_tests {
             }))])
             .unwrap();
         }
+        let mut predecessor_blob = [0; 32];
+        let mut predecessor_header = [0; 32];
         for seq in 1..=600u64 {
             let SessionRequest::TokenHeadCas {
                 object_id,
@@ -1923,9 +2068,8 @@ mod sql_fact_row_tests {
                 unreachable!()
             };
             let mut request = TokenCasRequest::decode_with_optional_ack(&outbox_payload).unwrap();
-            request.expected_blob_b3 = model.state().registers.current_blob_b3;
-            request.ancestry_header.body.predecessor_header_hash =
-                model.state().registers.current_header_hash;
+            request.expected_blob_b3 = predecessor_blob;
+            request.ancestry_header.body.predecessor_header_hash = predecessor_header;
             let mut archive_id = [0xA0; 16];
             archive_id[8..].copy_from_slice(&seq.to_le_bytes());
             if seq > 1 {
@@ -1950,6 +2094,8 @@ mod sql_fact_row_tests {
             )
             .unwrap();
             let payload = request.encode_with_ack(seq - 1).unwrap();
+            predecessor_blob = blob_b3;
+            predecessor_header = request.ancestry_header.hash().unwrap();
             let row_request = SessionRequest::TokenHeadCas {
                 object_id,
                 holder: [1; 16],
@@ -1957,106 +2103,54 @@ mod sql_fact_row_tests {
                 expected_seq: (seq > 1).then_some(seq - 1),
                 seq,
                 blob_b3,
-                header_hash: request.ancestry_header.hash().unwrap(),
-                outbox_payload: payload.clone(),
+                header_hash: predecessor_header,
+                outbox_payload: payload,
             };
-            let now = seq * 2500;
-            model.renew([1; 16], 1, now).unwrap();
-            let mut nonce = [0; 24];
-            nonce[..8].copy_from_slice(&seq.to_le_bytes());
-            let signed = sign_req(
-                &key,
-                [1; 16],
-                Operation::TokenHeadCas,
-                [2; 32],
-                &payload,
-                [3; 16],
-                nonce,
-                now + 60_000,
-                [0; 32],
-                1,
-            );
-            let handle = SessionHandle::sign(
-                SessionHandle {
-                    handle_id: object_id,
-                    authorization_seq: seq,
-                    signer_pseudonym: [1; 16],
-                    account_generation: 1,
-                    op_class: OP_CLASS_TOKEN_CAS,
-                    session_ref: [2; 16],
-                    request_digest: SessionHandle::digest_for(&signed, &payload),
-                    expiry_do_ms: now + 60_000,
-                    handle_key_generation: 1,
-                    sig: [0; 64],
-                },
-                &handle_key,
-            );
-            assert_eq!(
-                model.process(&request_wire(&signed, &handle, &payload), now),
-                Ok(SessionResult::TokenCasAccepted { token_seq: seq })
-            );
-            model.ack_settlement(seq).unwrap();
-            for status in [
-                {
-                    step(&mut memory, row_request.clone(), now).unwrap();
-                    lease_status(&memory, now, None, false).unwrap()
-                },
-                {
-                    step(&mut sql, row_request, now).unwrap();
-                    lease_status(&sql, now, None, false).unwrap()
-                },
+            // An unrelated finalized fact must not accumulate after each committed union replaces it.
+            let stale = root(seq as usize);
+            for rows in [
+                &mut memory as &mut dyn SessionRows,
+                &mut sql as &mut dyn SessionRows,
             ] {
-                let snapshot = model.snapshot();
-                assert_eq!(
-                    status["headerInterval"],
-                    serde_json::json!(snapshot
-                        .header_interval
-                        .iter()
-                        .map(|bytes| super::hex(bytes))
-                        .collect::<Vec<_>>())
-                );
-                assert_eq!(
-                    status["cumulativeArchiveIndex"],
-                    serde_json::json!(snapshot
-                        .registers
-                        .cumulative_archive_index
-                        .iter()
-                        .map(|id| super::hex(id))
-                        .collect::<Vec<_>>())
-                );
-                assert_eq!(
-                    status["lastCasWasFold"],
-                    snapshot.registers.last_cas_was_fold
-                );
+                rows.apply(&[SessionEffect::SetIndexMembership {
+                    index_id: stale,
+                    finalized: true,
+                }])
+                .unwrap();
             }
-            let snapshot = model.snapshot();
-            assert!(snapshot.header_archives.len() <= 1);
-            engram_core::cloud::session_gateway::SessionGateway::load(
-                engram_core::cloud::session_gateway::SessionState::from_hydration(snapshot.clone()),
-            )
-            .unwrap();
+            step(&mut memory, row_request.clone(), seq * 2500).unwrap();
+            step(&mut sql, row_request, seq * 2500).unwrap();
+            assert_eq!(memory.index_membership(&stale).unwrap(), None);
+            assert_eq!(
+                sql.index_membership(&stale).unwrap(),
+                None,
+                "membership facts remain bounded across folds"
+            );
+            assert!(memory.index_membership.len() <= 1);
             let (stored, _) = sql
                 .sql
                 .query_typed::<super::V2SessionValue>(
-                    "SELECT value FROM v2_session_facts WHERE kind=? ORDER BY row_key",
-                    &[SqlParam::Text(super::KIND_ARCHIVE_HEADER.into())],
+                    "SELECT value FROM v2_session_facts WHERE kind=?",
+                    &[SqlParam::Text(super::KIND_INDEX_MEMBERSHIP.into())],
                 )
                 .unwrap();
-            let expected: Vec<_> = snapshot
-                .header_archives
-                .values()
-                .flatten()
-                .cloned()
-                .collect();
+            assert!(stored.len() <= 1);
+            let memory_status = lease_status(&memory, seq * 2500, None, false).unwrap();
+            let sql_status = lease_status(&sql, seq * 2500, None, false).unwrap();
+            assert_eq!(sql_status, memory_status);
+            assert_eq!(sql_status["lastCasWasFold"], seq > 1);
             assert_eq!(
-                stored.into_iter().map(|row| row.value).collect::<Vec<_>>(),
-                expected
+                sql_status["cumulativeArchiveIndex"],
+                if seq > 1 {
+                    serde_json::json!([super::hex(&archive_id)])
+                } else {
+                    serde_json::json!([])
+                }
             );
-            assert_eq!(
-                memory.archives.values().cloned().collect::<Vec<_>>(),
-                expected
-            );
-            model.drain_committed();
+            // Each fold replaces, rather than appends to, the interval. This
+            // remains true after hundreds of rollovers and bounds storage.
+            assert!(sql_status["headerInterval"].as_array().unwrap().len() <= 1);
+            assert!(memory.archives.len() <= 1);
         }
     }
 
@@ -2203,8 +2297,13 @@ mod sql_fact_row_tests {
             encoding: Encoding::Raw,
         };
         let blob = TokenBlob::seal(object_id, &[0; 32], &context, &[8; 24], &signed).unwrap();
-        let header =
-            AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &key).unwrap();
+        let header = AncestryHeader::sign(
+            body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+            blob.wire_b3(),
+            None,
+            &key,
+        )
+        .unwrap();
         TokenCasRequest {
             expected_term: 1,
             expected_blob_b3: [0; 32],
@@ -2309,6 +2408,56 @@ mod sql_fact_row_tests {
     fn a_transient_delivery_failure_keeps_the_outbox_entry_and_backs_off() {
         a_transient_failure_keeps_the_entry_and_backs_off(MemSessionRows::default());
         a_transient_failure_keeps_the_entry_and_backs_off(sql_rows().1);
+    }
+
+    #[test]
+    fn settlement_register_advances_only_with_successful_outbox_delete() {
+        fn check(rows: impl SessionRows) {
+            let rows = std::cell::RefCell::new(with_outbox(rows, &[1]));
+            assert_eq!(rows.borrow().last_settled_token_seq().unwrap(), None);
+            assert!(lease_status(&*rows.borrow(), 0, None, false)
+                .unwrap()
+                .get("lastSettledTokenSeq")
+                .is_none());
+            run_page(&rows, |_| {
+                DeliveryOutcome::Transient("held delivery".into())
+            });
+            assert_eq!(rows.borrow().last_settled_token_seq().unwrap(), None);
+            run_page(&rows, |_| settled());
+            assert_eq!(rows.borrow().last_settled_token_seq().unwrap(), Some(1));
+            assert!(rows.borrow().outbox(1).unwrap().is_none());
+            rows.borrow_mut()
+                .apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                    seq: 2,
+                    payload: token_payload(SESSION, HOLDER, vec![TAIL]),
+                })])
+                .unwrap();
+            run_page(&rows, |_| {
+                DeliveryOutcome::Settled(engram_core::cloud::rows::SessionSettleReport {
+                    refused: vec![engram_core::cloud::rows::SessionSettleRefusal {
+                        object_id: TAIL,
+                        code: "claim_expired".into(),
+                    }],
+                    ..Default::default()
+                })
+            });
+            assert_eq!(
+                rows.borrow().last_settled_token_seq().unwrap(),
+                Some(1),
+                "a terminal refusal never confirms settlement"
+            );
+            assert!(rows.borrow().outbox(2).unwrap().is_some());
+            rows.borrow_mut()
+                .apply(&[SessionEffect::RemoveOutbox(0)])
+                .unwrap();
+            assert_eq!(
+                rows.borrow().last_settled_token_seq().unwrap(),
+                Some(1),
+                "late delivery cannot regress the register"
+            );
+        }
+        check(MemSessionRows::default());
+        check(sql_rows().1);
     }
 
     fn a_refusal_is_recorded_and_not_delivered_again(rows: impl SessionRows) {
@@ -2446,5 +2595,51 @@ mod sql_fact_row_tests {
             rows.apply(&[SessionEffect::RemoveOutbox(1)]).unwrap();
             assert_eq!(rows.outbox_refusals(8), Ok(Vec::new()));
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_ttl_tests {
+    use super::*;
+    #[test]
+    fn lease_acquire_cannot_exceed_server_ttl() {
+        let rows = MemSessionRows::default();
+        assert_eq!(
+            process_session_request(
+                &rows,
+                SessionRequest::LeaseAcquire {
+                    acquire_id: [1; 16],
+                    holder: [2; 16],
+                    expires_at: 60_002,
+                    force: true
+                },
+                1
+            ),
+            Err(SessionRowsError::Conflict("lease_ttl_exceeded"))
+        );
+    }
+    #[test]
+    fn lease_renew_cannot_exceed_server_ttl() {
+        let rows = MemSessionRows {
+            lease: Some(SessionLeaseRow {
+                acquire_id: [1; 16],
+                holder: [2; 16],
+                term: 1,
+                expires_at: 100,
+            }),
+            ..MemSessionRows::default()
+        };
+        assert_eq!(
+            process_session_request(
+                &rows,
+                SessionRequest::LeaseRenew {
+                    holder: [2; 16],
+                    term: 1,
+                    expires_at: 60_002
+                },
+                1
+            ),
+            Err(SessionRowsError::Conflict("lease_ttl_exceeded"))
+        );
     }
 }

@@ -1,7 +1,7 @@
-// Each suite mounts rows_sql beside its own host SQL adapter. Sharing one module
-// would remove the per-suite copies of its embedded tests from the test inventory,
-// so retain those copies when combining the suites into one binary.
-#![allow(clippy::duplicate_mod)]
+// Mount the production SQL layer once so its embedded tests run once.
+#[path = "../../src/rows_sql.rs"]
+pub mod rows_sql;
+mod sqlite;
 
 mod publish_v2;
 mod reclamation_scheduler;

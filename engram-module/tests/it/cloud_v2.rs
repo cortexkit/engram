@@ -1400,8 +1400,10 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         )
         .await;
 
-        // Refuse the third object PUT of batch 1: two of its objects land and
-        // are read back, the rest never leave the device.
+        // Refuse the third object PUT of batch 1: the two before it land and
+        // are read back, and the batch stops there. Uploads run several lanes
+        // at once, so a few PUTs started beside the refused one may land too;
+        // the rest of the batch never leaves the device.
         const INTERRUPTED_BATCH: u64 = 1;
         let mut current_batch = None;
         let mut puts_in_batch = 0usize;
@@ -1436,10 +1438,14 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
             .filter(|id| first_batches[1].1.contains(*id))
             .cloned()
             .collect();
-        assert_eq!(
-            landed_in_interrupted.len(),
-            2,
-            "two objects of the interrupted batch landed before the refusal"
+        // At least the two PUTs sent before the refused one landed. More may
+        // have: the upload lanes run side by side, so PUTs already in flight
+        // beside the refused one finish. What matters is checked below: the
+        // batch is not marked, and the resume sends all of it.
+        assert!(
+            landed_in_interrupted.len() >= 2,
+            "the objects of the interrupted batch sent before the refusal landed: {}",
+            landed_in_interrupted.len()
         );
         assert_eq!(
             stored_batch_markers(&daemon.temp_dir),
@@ -2903,7 +2909,8 @@ fn assert_refused(response: &engram_worker_harness::HttpResponse, status: u16, c
 }
 
 /// Run the unauthenticated sync challenge and signed sync request for `key`
-/// and return the status of the sync POST.
+/// and return the status of the first refusal, or of the sync POST. A key
+/// the roster no longer binds is refused at the challenge, before any POST.
 fn sync_status(
     client: &engram_worker_harness::WorkerClient,
     account_id: [u8; 16],
@@ -2918,7 +2925,9 @@ fn sync_status(
             &hex(&key.verifying_key().to_bytes()),
         )
         .expect("GET /sync-challenge");
-    assert_eq!(challenge.status, 200, "{}", challenge.text());
+    if challenge.status != 200 {
+        return challenge.status;
+    }
     let challenge: engram_core::cloud::sync::SyncChallenge =
         serde_json::from_slice(&challenge.body).unwrap();
     let secret = x25519_dalek::StaticSecret::from([0xA7; 32]);
@@ -2968,7 +2977,8 @@ fn device_auth(
         900,
         [marker; 16],
         nonce,
-    );
+    )
+    .expect("fixed ASCII audience");
     client
         .post_device_auth(account_id, body)
         .expect("POST /auth")
@@ -5059,7 +5069,8 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (a, _a_module, mut a_stream, a_route) = open_engram_route_with_storage().await;
+        let (a, _a_module, mut a_stream, a_route, a_log) = open_engram_route_with_storage_logged().await;
+        a_log.keep_lease_timeline(worker.diagnostic_log("module-a-lease.log").unwrap());
         let (code, a_keys) = enroll_and_publish_for_recovery(&mut a_stream, a_route, &a.temp_dir, &url, &jwt).await;
         let config_dir = a.temp_dir.join("config/cortexkit");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -5079,7 +5090,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
                 Some(ProxyFault::DelayResponse(std::time::Duration::from_secs(6)))
             } else { None }
         })));
-        // Wait for the independent half-TTL scheduler to start a renewal, then
+        // Wait for the independent lease timer to start a renewal, then
         // admit WAL while its response is stalled beyond the old five-second bound.
         let renew_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
         while !stalled_renew.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5138,10 +5149,19 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let error = rpc_error(&mut a_stream, a_route, 401, "session.admit", mismatch).await;
         assert_eq!(error["code"], "offset_mismatch", "{error}");
         assert_eq!(error["expectedOffset"], offsets["mc"], "{error}");
+        let mut archive_params = params.clone(); archive_params["includeCloudArchives"] = true.into();
+        let archive_status = rpc(&mut a_stream, a_route, 600, "session.status", archive_params).await;
+        let archives = &archive_status["result"]["sessions"][0]["cloudArchives"];
+        let direct = archives["direct"].as_array().expect("production archive inspection supplies direct ids");
+        let indexed = archives["indexed"].as_array().expect("production indexed reader supplies archive ids");
+        assert_eq!(direct.len(), 1, "only the newest archive is direct: {archive_status}");
+        let all: BTreeSet<_> = direct.iter().chain(indexed).map(|id| id.as_str().unwrap()).collect();
+        assert!(all.len() >= 4, "folds must land before takeover: {archive_status}");
+        assert!(indexed.iter().any(|id| !direct.contains(id)), "older archives must be leaf children: {archive_status}");
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&a_keys, "device_seed")), bytes::<32>(&a_keys, "control_head"), a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
             let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&a_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap().json().unwrap();
-            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() >= 4, "folds must land before takeover: {status}");
+            assert_eq!(status["cumulativeArchiveIndex"].as_array().unwrap().len(), 1, "only newest archive stays direct: {status}");
             let roots = status["attestedRoots"].as_array().expect("each CAS must attest the current holder's roots");
             assert!(!roots.is_empty() && roots.len() < 64, "obsolete roots must not accumulate during the original writer's life: {status}");
             assert_eq!(status["outboxRefused"], json!([]), "{status}");
@@ -5149,6 +5169,7 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let handed = rpc(&mut a_stream, a_route, 402, "session.handoff", params.clone()).await;
         assert_eq!(handed["result"]["leaseState"], "inactive", "{handed}");
         let (b, _b_module, mut b_stream, b_route, b_log) = open_engram_route_with_storage_logged().await;
+        b_log.keep_lease_timeline(worker.diagnostic_log("module-b-lease.log").unwrap());
         recover_on_fresh_machine(&mut b_stream, b_route, &url, &jwt, account, &code).await;
         let b_keys: Value = serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
         assert_ne!(bytes::<16>(&a_keys, "device_pseudonym"), bytes::<16>(&b_keys, "device_pseudonym"));
@@ -5164,16 +5185,24 @@ fn session_two_streams_fold_past_256_turns_handoff_and_replay_from_real_worker()
         let continued = rpc(&mut b_stream, b_route, 407, "session.admit", next).await;
         assert!(continued["result"]["writerUpload"]["error"].is_null(), "{continued}");
         assert_eq!(continued["result"]["durableOffset"], offsets["mc"] + 3, "takeover must import stream cursors: {continued}");
-        assert_eq!(b_log.lines().iter().filter(|line| line.contains("session claim cursor advanced to")).count(), 1, "the fresh device must learn the account watermark from exactly one refusal");
+        assert_eq!(b_log.lines().iter().filter(|line| line.contains("session claim cursor advanced to")).count(), 0, "the fresh device reads the authoritative account cursor before allocating claims, without a refusal");
         let read = rpc(&mut b_stream, b_route, 408, "session.read", params.clone()).await;
         expected.push(json!({"stream": "mc", "offset": offsets["mc"], "walBytes": "aa00ff"}));
         assert_eq!(read["result"]["records"], json!(expected));
+        let mut archive_params = params.clone(); archive_params["includeCloudArchives"] = true.into();
+        let archive_status = rpc(&mut b_stream, b_route, 601, "session.status", archive_params).await;
+        let archives = &archive_status["result"]["sessions"][0]["cloudArchives"];
+        let direct = archives["direct"].as_array().unwrap();
+        let indexed = archives["indexed"].as_array().unwrap();
+        assert_eq!(direct.len(), 1, "only newest archive stays direct after takeover: {archive_status}");
+        assert!(direct.iter().chain(indexed).map(|id| id.as_str().unwrap()).collect::<BTreeSet<_>>().len() >= 4, "folds must land after takeover: {archive_status}");
+        assert!(indexed.iter().any(|id| !direct.contains(id)), "older archives stay indexed after takeover: {archive_status}");
         tokio::task::block_in_place(|| {
             client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&b_keys, "device_seed")), bytes::<32>(&b_keys, "control_head"), b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
             let status = client.post_v2(account, "session", &json!({"operation": "lease_read", "session_ref": vec![0x73u8; 16], "device": bytes::<16>(&b_keys, "device_pseudonym")}), V2Credential::WorkerToken).unwrap();
             assert_eq!(status.status, 200, "{}", status.text());
             let status = status.json().unwrap();
-            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() >= 4, "folds must land: {status}");
+            assert_eq!(status["cumulativeArchiveIndex"].as_array().unwrap().len(), 1, "only newest archive stays direct: {status}");
             assert_eq!(status["outboxRefused"], json!([]), "settlement must not hit the root bound: {status}");
             assert!(status["attestedRoots"].as_array().unwrap().len() < 64, "folds must compact the protected closure: {status}");
         });
@@ -5225,4 +5254,377 @@ fn deliberate_module_assertion_keeps_panic_and_rpc_reply() {
         .next()
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(failed).unwrap(), reply);
+}
+
+// Fold traffic is classified by referenced object id: commits and indexes use
+// Slab envelopes too, so the envelope type cannot distinguish record payloads.
+fn session_fixture_open(
+    client: &engram_worker_harness::WorkerClient,
+    keys: &Value,
+    id: [u8; 16],
+) -> Vec<u8> {
+    use engram_core::envelope::{self, ObjectContext};
+    let response = client.get_object(&hex(&id)).unwrap();
+    assert_eq!(response.status, 200, "{}", response.text());
+    let header = envelope::parse_header(&response.body).unwrap();
+    let epoch_key = keys["bmks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pair| pair[0].as_u64() == Some(u64::from(header.key_epoch)))
+        .unwrap();
+    let key: [u8; 32] = std::array::from_fn(|i| epoch_key[1][i].as_u64().unwrap() as u8);
+    envelope::open(
+        &key,
+        &ObjectContext {
+            account_id: bytes(keys, "account_id"),
+            keyset_id: bytes(keys, "keyset_id"),
+            object_id: id,
+            object_type: header.object_type,
+            key_epoch: header.key_epoch,
+            encoding: header.encoding,
+        },
+        &response.body,
+    )
+    .unwrap()
+}
+
+fn session_fixture_state(
+    client: &engram_worker_harness::WorkerClient,
+    keys: &Value,
+    session: [u8; 16],
+) -> (
+    engram_core::cloud::token::TokenBody,
+    engram_core::commit::SessionCommit,
+    Vec<(
+        engram_core::commit::ObjRef,
+        engram_core::commit::SessionIndex,
+    )>,
+) {
+    use engram_core::{
+        cloud::token::SignedToken,
+        commit::{SessionIndex, SessionIndexLevel as Level, SignedSessionCommit},
+    };
+    let status = client
+        .post_v2(
+            bytes(keys, "account_id"),
+            "session",
+            &json!({"operation": "lease_read", "session_ref": session}),
+            V2Credential::WorkerToken,
+        )
+        .unwrap()
+        .json()
+        .unwrap();
+    let token_id = fixed_hex(status["currentObjectId"].as_str().unwrap());
+    let token = SignedToken::decode_plaintext(&session_fixture_open(client, keys, token_id))
+        .unwrap()
+        .body;
+    let reference = token.folded_commit.as_ref().unwrap();
+    let commit = SignedSessionCommit::decode_plaintext(&session_fixture_open(
+        client,
+        keys,
+        reference.object_id,
+    ))
+    .unwrap();
+    assert_eq!(commit.commit_hash().unwrap(), reference.commit_hash);
+    let mut indexes = Vec::new();
+    for reference in commit
+        .body
+        .closed_super_indexes
+        .iter()
+        .chain(commit.body.open_super_index.iter())
+        .chain(commit.body.open_leaf.iter())
+    {
+        let index =
+            SessionIndex::decode(&session_fixture_open(client, keys, reference.object_id)).unwrap();
+        if index.level == Level::Super {
+            for child in &index.entries {
+                indexes.push((
+                    child.obj.clone(),
+                    SessionIndex::decode(&session_fixture_open(client, keys, child.obj.object_id))
+                        .unwrap(),
+                ));
+            }
+        }
+        indexes.push((reference.clone(), index));
+    }
+    (token, commit.body, indexes)
+}
+
+fn session_fixture_sealed_slab_size(size: usize) -> u64 {
+    use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+    envelope::seal(
+        &[0; 32],
+        &ObjectContext {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            object_id: [0; 16],
+            object_type: ObjectType::Slab,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        },
+        &[0; 24],
+        &vec![0; size],
+    )
+    .unwrap()
+    .len() as u64
+}
+
+fn assert_session_fold_transfer(
+    requests: &[ProxiedRequest],
+    old: &engram_core::commit::SessionCommit,
+    state: &engram_core::commit::SessionCommit,
+    tails: &[engram_core::commit::ObjRef],
+    old_indexes: &[(
+        engram_core::commit::ObjRef,
+        engram_core::commit::SessionIndex,
+    )],
+    indexes: &[(
+        engram_core::commit::ObjRef,
+        engram_core::commit::SessionIndex,
+    )],
+) {
+    use engram_core::commit::SessionIndexChildKind as Kind;
+    let slab_refs: Vec<_> = old_indexes
+        .iter()
+        .chain(indexes)
+        .flat_map(|(_, index)| &index.entries)
+        .filter(|entry| entry.kind == Kind::Slab)
+        .map(|entry| &entry.obj)
+        .chain(old.open_slab.iter())
+        .chain(state.open_slab.iter())
+        .chain(tails.iter())
+        .collect();
+    let slabs: BTreeSet<_> = slab_refs.iter().map(|r| hex(&r.object_id)).collect();
+    let puts: BTreeSet<_> = requests
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| r.path.trim_start_matches("/o/").to_owned())
+        .collect();
+    let new_full: std::collections::BTreeMap<_, _> = indexes
+        .iter()
+        .flat_map(|(_, i)| &i.entries)
+        .filter(|e| e.kind == Kind::Slab && puts.contains(&hex(&e.obj.object_id)))
+        .map(|e| (hex(&e.obj.object_id), &e.obj))
+        .collect();
+    let allowance = new_full
+        .values()
+        .map(|r| session_fixture_sealed_slab_size(r.raw_len as usize))
+        .sum::<u64>()
+        + session_fixture_sealed_slab_size(3 * 1024 * 1024);
+    let written_indexes: Vec<_> = indexes
+        .iter()
+        .filter(|(r, _)| puts.contains(&hex(&r.object_id)))
+        .collect();
+    assert!(written_indexes.len() <= 2);
+    let rows = written_indexes
+        .iter()
+        .map(|(_, i)| i.entries.len() as u64 * 17)
+        .sum::<u64>();
+    let mut metadata = rows;
+    let mut slab_put = 0;
+    let mut control = 0;
+    let mut chunks = 0;
+    let mut batches = 0;
+    let mut commit_download = 0;
+    let mut index_download = 0;
+    for request in requests {
+        if request
+            .json_body
+            .as_ref()
+            .is_some_and(|body| body["operation"] == "lease_renew")
+        {
+            continue;
+        }
+        assert!(
+            !request.refused && request.fault.is_none(),
+            "unexpected recovery: {request:?}"
+        );
+        assert!(
+            request.response_body_bytes.is_some(),
+            "unfinished request: {request:?}"
+        );
+        let id = request.path.trim_start_matches("/o/");
+        if request.method == "PUT" {
+            if slabs.contains(id) {
+                slab_put += request.request_body_bytes;
+            } else {
+                metadata += request.request_body_bytes;
+            }
+        } else if request.method == "GET" && request.path.starts_with("/o/") {
+            assert!(
+                !slabs.contains(id),
+                "fold downloaded slab payload: {request:?}"
+            );
+            assert!(
+                !puts.contains(id),
+                "fold read back an object it wrote: {request:?}"
+            );
+            if old_indexes.iter().any(|(r, _)| hex(&r.object_id) == id) {
+                index_download += request.response_body_bytes.unwrap();
+            } else {
+                commit_download += request.response_body_bytes.unwrap();
+            }
+        } else if request.path.ends_with("/chunk") {
+            chunks += request.request_body_bytes;
+        } else if !request
+            .json_body
+            .as_ref()
+            .is_some_and(|b| b["operation"] == "lease_renew")
+        {
+            control += request.request_body_bytes;
+            if request
+                .json_body
+                .as_ref()
+                .is_some_and(|b| b["operation"] == "session_claim_batch")
+            {
+                batches += 1;
+            }
+        }
+    }
+    assert_eq!(
+        chunks, rows,
+        "membership row encoding is exactly 17 bytes per child"
+    );
+    assert_eq!(batches, 1, "fold claims all objects in one batch");
+    assert!(
+        slab_put <= allowance,
+        "slab upload {slab_put} > sealed allowance {allowance}"
+    );
+    assert!(metadata <= 196_608, "metadata {metadata}");
+    assert!(
+        control <= 65_536 + 512 * (new_full.len() + usize::from(state.open_slab.is_some())) as u64,
+        "control {control}"
+    );
+    assert!(
+        commit_download <= 65_536,
+        "commit download {commit_download}"
+    );
+    assert!(
+        index_download <= 131_072,
+        "open index download {index_download}"
+    );
+    eprintln!("fixed-cap fold: {slab_put} slab PUT, {metadata} metadata, {control} control, zero slab GET");
+}
+
+#[test]
+fn session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker() {
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xDB; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (a, _module, mut stream, route, _log) = open_engram_route_with_storage_logged().await;
+        let (_code, keys) = enroll_and_publish_for_recovery(&mut stream, route, &a.temp_dir, &url, &jwt).await;
+        // The independent renewal timer reads the persisted cloud target, just
+        // as a long-lived shipped module does, while the fixture admits >256 MiB.
+        let config_dir = a.temp_dir.join("config/cortexkit");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let jwt_path = config_dir.join("account.jwt"); std::fs::write(&jwt_path, &jwt).unwrap();
+        std::fs::write(config_dir.join("engram.jsonc"), serde_json::to_vec(&json!({"workerUrl": url.replace("127.0.0.1", "localhost"), "jwtPath": jwt_path})).unwrap()).unwrap();
+        let id = [0x74; 16]; let params = json!({"sessionRef": hex(&id), "workerUrl": url, "accountJwt": jwt});
+        rpc(&mut stream, route, 40, "session.register", params.clone()).await;
+        let mut take = params.clone(); take["confirm"] = true.into();
+        rpc(&mut stream, route, 41, "session.force_take", take.clone()).await;
+        let mut offset = 0u64; let mut seq = 0u64;
+        for mib in [64u64, 256] {
+            while offset < mib * 1024 * 1024 {
+                let raw = packed_fixture_bytes(700_000, seq + 1); seq += 1;
+                let mut admit = params.clone(); admit["stream"] = "host".into(); admit["fromOffset"] = offset.into(); admit["walBytes"] = hex(&raw).into();
+                let admitted = rpc(&mut stream, route, 100 + seq, "session.admit", admit).await;
+                assert!(admitted["result"]["writerUpload"]["error"].is_null(), "{admitted}"); offset += raw.len() as u64;
+                assert_eq!(admitted["result"]["durableOffset"], offset);
+            }
+            tokio::task::block_in_place(|| client.mint_worker_token(account, &SigningKey::from_bytes(&bytes(&keys, "device_seed")), bytes(&keys, "control_head"), keys["account_generation"].as_u64().unwrap() as u32).unwrap());
+            // Empty admissions exercise the production barrier-count fold
+            // trigger without releasing/reacquiring the lease and replaying the
+            // large baseline. Takeover itself is covered by the scale fixture.
+            let mut baseline_folded = false;
+            for barrier in 0..192u64 {
+                let progress = rpc(&mut stream, route, 1000 + seq + barrier, "session.admit", params.clone()).await;
+                assert!(progress["result"]["writerUpload"]["error"].is_null(), "{progress}");
+                if barrier % 16 == 15 {
+                    let (token, _, _) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
+                    if token.last_seq == seq && token.tails.is_empty() { baseline_folded = true; break; }
+                }
+            }
+            assert!(baseline_folded, "barrier trigger must cover the complete baseline before measuring a small delta");
+            let (old_token, old, old_indexes) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
+            let mut delta = params.clone(); delta["stream"] = "host".into(); delta["fromOffset"] = offset.into(); delta["walBytes"] = hex(&packed_fixture_bytes(100_000, seq + 999)).into(); seq += 1; offset += 100_000;
+            let admitted = rpc(&mut stream, route, 3000 + seq, "session.admit", delta).await;
+            assert!(admitted["result"]["writerUpload"]["error"].is_null(), "{admitted}");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let progress = rpc(&mut stream, route, 3500 + seq, "session.admit", params.clone()).await;
+                assert!(progress["result"]["writerUpload"]["error"].is_null(), "{progress}");
+                if progress["result"]["classification"]["cloudDurable"] == true { break; }
+                assert_ne!(progress["result"]["writerUpload"]["leaseState"], "local_only", "delta requires an unexpired lease: {progress}");
+                assert!(tokio::time::Instant::now() < deadline, "delta checkpoint not durable: {progress}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Completed tail upload must not prune the retained open slab or
+            // the suffix waiting for a covering fold.
+            let db = rusqlite::Connection::open(a.temp_dir.join("data/cortexkit/engram/store.db")).unwrap();
+            let count: u64 = db.query_row("SELECT COUNT(*) FROM session_wal_records WHERE session_ref=?1 AND seq>=?2 AND seq<=?3", rusqlite::params![id.as_slice(), old.retention_floor, seq], |r| r.get(0)).unwrap();
+            assert_eq!(count, seq - old.retention_floor + 1, "full WAL must retain the open slab and (F,L] after upload");
+            let (input_token, _, _) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
+            assert_eq!(input_token.last_seq, seq, "fold input ends at the published tail's L");
+            proxy.take_requests();
+            let handed = rpc(&mut stream, route, 4000 + seq, "session.handoff", params.clone()).await;
+            assert_eq!(handed["result"]["leaseState"], "inactive");
+            let mut requests = proxy.take_requests();
+            let cas = requests.iter().position(|r| r.json_body.as_ref().is_some_and(|b| b["operation"] == "token_head_cas")).expect("fold CAS must execute");
+            let confirmed = requests.iter().enumerate().skip(cas + 1).find(|(_, r)| r.json_body.as_ref().is_some_and(|b| b["operation"] == "lease_read")).map(|(at, _)| at).expect("publication is confirmed by lease readback");
+            // Handoff subsequently reads the new token to check coverage and
+            // releases the lease. That is after the fold attempt's confirmation,
+            // not post-PUT verification by the fold upload path.
+            requests.truncate(confirmed + 1);
+            let fold_start = requests.iter().position(|r| r.method == "GET" && r.path == format!("/o/{}", hex(&old_token.folded_commit.as_ref().unwrap().object_id))).expect("planner reads the old commit before issuing any fold claim");
+            // Renewal may refresh pre-existing claims before planning begins.
+            // Measure the attempt from its first planner read, after that cycle.
+            requests.drain(..fold_start);
+            let (token, state, indexes) = tokio::task::block_in_place(|| session_fixture_state(&client, &keys, id));
+            assert_eq!(token.last_seq, seq); assert!(token.tails.is_empty());
+            assert_session_fold_transfer(&requests, &old, &state, &input_token.tails, &old_indexes, &indexes);
+            let covered: u64 = db.query_row("SELECT covered_through FROM writer_fold_watermarks WHERE session_ref=?1", rusqlite::params![id.as_slice()], |r| r.get(0)).unwrap(); assert_eq!(covered, seq);
+            if mib != 256 { rpc(&mut stream, route, 5000 + seq, "session.force_take", take.clone()).await; }
+        }
+    });
+}
+
+#[test]
+fn session_claim_entry_maximum_fields_fit_the_512_byte_allowance() {
+    use engram_core::cloud::rows::{SessionClaimProvenanceWire, SessionClaimWire};
+    let claim = SessionClaimWire {
+        object_id: [255; 16],
+        object_type: u8::MAX,
+        wire_len: u64::MAX,
+        wire_b3: [255; 32],
+        session_provenance: SessionClaimProvenanceWire {
+            session_ref: [255; 16],
+            claim_seq: u64::MAX,
+            first_seq: u64::MAX,
+            last_seq: u64::MAX,
+            account_generation: u64::MAX,
+            key_epoch: u64::MAX,
+        },
+        claim_expiry: u64::MAX,
+    };
+    let encoded = serde_json::to_vec(&claim).unwrap();
+    assert!(
+        encoded.len() <= 512,
+        "maximum claim entry is {} bytes",
+        encoded.len()
+    );
 }

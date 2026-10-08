@@ -1,18 +1,23 @@
 use super::*;
+use crate::typed_error;
 use rows_sql::{AccountRows, ObjectRow, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, RequestInit, Response, Result};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionClaimBatchRequest {
+    claims: Vec<engram_core::cloud::rows::SessionClaimWire>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum SessionRouteRequest {
-    SessionClaimBatch {
-        // Remove `claim` when session writers switch to sending batches through `claims`.
-        #[serde(default)]
-        claim: Option<engram_core::cloud::rows::SessionClaimWire>,
-        #[serde(default)]
-        claims: Vec<engram_core::cloud::rows::SessionClaimWire>,
+    SessionClaimWatermark {
+        session_ref: [u8; 16],
+        account_generation: u64,
     },
+    SessionClaimBatch(SessionClaimBatchRequest),
     LeaseAcquire {
         session_ref: [u8; 16],
         acquire_id: [u8; 16],
@@ -63,7 +68,7 @@ impl SessionRouteRequest {
     fn session_request(self) -> Option<([u8; 16], crate::session_sql_state::SessionRequest)> {
         use crate::session_sql_state::SessionRequest;
         match self {
-            Self::SessionClaimBatch { .. } => None,
+            Self::SessionClaimBatch(_) | Self::SessionClaimWatermark { .. } => None,
             Self::LeaseAcquire {
                 session_ref,
                 acquire_id,
@@ -187,14 +192,32 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
     }
     let request = match request {
-        SessionRouteRequest::SessionClaimBatch { claim, mut claims } => {
-            if let Some(claim) = claim {
-                if !claims.is_empty() {
-                    return Some(typed_error(400, "session_claim_binding_invalid"));
-                }
-                claims.push(claim);
+        SessionRouteRequest::SessionClaimWatermark {
+            session_ref,
+            account_generation,
+        } => {
+            // The account row is authoritative even if a holder dies before
+            // notifying the session object about its last accepted claim.
+            let generation = match rows.registers() {
+                Ok(registers) => registers.account_generation,
+                Err(error) => return Some(crate::internal_error("session", &error)),
+            };
+            if generation != account_generation {
+                return Some(typed_error(409, "account_generation_mismatch"));
             }
-            if claims.is_empty() || claims.len() > 512 {
+            return Some(match rows.session_watermark(&session_ref) {
+                Ok(row) => Response::from_json(
+                    &serde_json::json!({"claim_seq": row.map_or(0, |row| row.watermark)}),
+                ),
+                Err(error) => crate::internal_error("session", &error),
+            });
+        }
+        SessionRouteRequest::SessionClaimBatch(SessionClaimBatchRequest { claims }) => {
+            // A full batch at the per-entry encoding bound stays far below the
+            // session route's declared-length limit at the edge.
+            if claims.is_empty()
+                || claims.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH
+            {
                 return Some(typed_error(400, "session_claim_batch_size_invalid"));
             }
             let claims: Vec<ObjectRow> = claims.into_iter().map(ObjectRow::from).collect();
@@ -248,9 +271,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 });
             }
             let now = rows.request_time();
+            let expires_at = expires_at.min(now.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
             return Some(
                 match account_do
-                    .in_row_transaction(rows, move |page| apply_claim_batch(page, claims, now))
+                    .in_row_transaction(rows, move |page| {
+                        require_enrolled(&*page, &authenticated_device)?;
+                        page.refuse_receipt_while_purging()?;
+                        apply_claim_batch(page, claims, now)?;
+                        page.record_receipt_deadline(expires_at)
+                    })
                     .await
                 {
                     Ok(()) => {
@@ -268,19 +297,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             Ok(key) => key,
                             Err(error) => return Some(Err(error)),
                         };
-                        let expires_at = expires_at.min(
-                            rows.request_time()
-                                .saturating_add(crate::MAX_EDGE_UPLOAD_MS),
-                        );
-                        if let Err(error) = rows.refuse_receipt_while_purging() {
-                            return Some(match error {
-                                RowsError::Conflict(code) => typed_error(409, &code),
-                                error => crate::internal_error("session", &error),
-                            });
-                        }
-                        if let Err(error) = rows.record_receipt_deadline(expires_at) {
-                            return Some(Response::error(error.to_string(), 500));
-                        }
                         let receipt = engram_core::client_ops::ClaimReceipt::sign(
                             &receipt_key,
                             engram_core::client_ops::ReceiptDomain::Session,
@@ -300,9 +316,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
                     )
                     .map(|response| response.with_status(409)),
-                    Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
-                        typed_error(409, &code)
-                    }
+                    Err(RowsError::Conflict(code)) => typed_error(409, &code),
+                    Err(RowsError::InvalidInput(code)) => typed_error(400, &code),
                     Err(error) => crate::internal_error("session", &error),
                 },
             );
@@ -330,11 +345,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
             let mut checks = Vec::with_capacity(roots.len());
-            for object_id in &roots {
-                let object = match rows.object(object_id) {
-                    Ok(Some(object)) => object,
-                    Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
-                    Err(error) => return Some(crate::internal_error("session", &error)),
+            let mut objects = Vec::with_capacity(roots.len());
+            for chunk in roots.chunks(rows_sql::PUBLISH_BATCH_CAP) {
+                let ids = match rows_sql::IdSet::<256>::new(chunk.to_vec()) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(index_error(error)),
+                };
+                match rows.objects(&ids) {
+                    Ok(batch) => objects.extend(batch),
+                    Err(error) => return Some(index_error(error)),
+                }
+            }
+            for (object_id, object) in roots.iter().zip(objects) {
+                let Some(object) = object else {
+                    return Some(typed_error(409, "session_root_object_missing"));
                 };
                 if object
                     .session_provenance
@@ -361,13 +385,30 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Ok(needed) => needed,
                 Err(error) => return Some(index_error(error)),
             };
-            for binding in needed {
-                if !checks.iter().any(|(id, _)| *id == binding.object_id) {
-                    match rows.object(&binding.object_id) {
-                        Ok(Some(object)) => checks.push((binding.object_id, object)),
-                        Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
-                        Err(error) => return Some(index_error(error)),
-                    }
+            let mut checked: std::collections::BTreeSet<_> =
+                checks.iter().map(|(id, _)| *id).collect();
+            let missing: Vec<_> = needed
+                .into_iter()
+                .filter_map(|binding| {
+                    checked
+                        .insert(binding.object_id)
+                        .then_some(binding.object_id)
+                })
+                .collect();
+            for chunk in missing.chunks(rows_sql::PUBLISH_BATCH_CAP) {
+                let ids = match rows_sql::IdSet::<256>::new(chunk.to_vec()) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(index_error(error)),
+                };
+                let objects = match rows.objects(&ids) {
+                    Ok(objects) => objects,
+                    Err(error) => return Some(index_error(error)),
+                };
+                for (id, object) in chunk.iter().zip(objects) {
+                    let Some(object) = object else {
+                        return Some(typed_error(409, "session_root_object_missing"));
+                    };
+                    checks.push((*id, object));
                 }
             }
             let heads: Vec<_> = checks
@@ -437,6 +478,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let attest_indexes = index_ids.clone();
             match account_do
                 .in_row_transaction(rows, move |page| {
+                    require_enrolled(&*page, &authenticated_device)?;
                     require_recorded_indexes(&*page, &attest_indexes)?;
                     let effects =
                         attest_effects(&*page, &session_ref, &device, &attest_roots, &heads)?;
@@ -464,16 +506,17 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let path = req.path();
     let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
     if let Err(error) = rows.refuse_receipt_while_purging() {
-        return Some(Response::error(error.to_string(), 409));
+        return Some(index_error(error));
     }
     if let Err(error) = rows.record_session_object(&session_ref) {
         return Some(crate::internal_error("session registry", &error));
     }
-    Some(forward_session(account_do, account, session_ref, &request).await)
+    Some(forward_session(account_do, rows, account, session_ref, &request).await)
 }
 
-async fn forward_session(
+async fn forward_session<B: rows_sql::SqlBackend>(
     account_do: &EngramAccountDo,
+    rows: &rows_sql::SqlRows<B>,
     account: &str,
     session_ref: [u8; 16],
     request: &crate::session_sql_state::SessionRequest,
@@ -490,6 +533,21 @@ async fn forward_session(
         .fetch_with_request(Request::new_with_init(&url, &init)?)
         .await?;
     let status = response.status_code();
+    if let Some(usage) = response.headers().get(crate::SESSION_USAGE_HEADER)? {
+        let delta = serde_json::from_str::<crate::metering::MeterDelta>(&usage)?;
+        rows.counting().counters().add_usage(delta);
+        if account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+        {
+            // Observe the request's actual billable counter before background
+            // alarms can add their independent requests to the stored total.
+            account_do
+                .test_session_do_requests
+                .set(rows.counting().counters().metered_usage().do_requests);
+        }
+    }
     Response::from_bytes(response.bytes().await?).map(|response| response.with_status(status))
 }
 
@@ -536,9 +594,6 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     else {
         return typed_error(400, "malformed_session_settle");
     };
-    if let Err(error) = rows.prepare_publish_schema() {
-        return Response::error(format!("session settle storage unavailable: {error}"), 503);
-    }
     if let Err(error) = require_recorded_indexes(rows, &delivery.index_ids) {
         return index_error(error);
     }
@@ -553,7 +608,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded" => {
             return typed_error(409, &code)
         }
-        Err(error) => return Response::error(error.to_string(), 503),
+        Err(error) => return crate::internal_unavailable("session settle", &error),
     };
     // R2 is the witness that the bytes landed, read by this object: the same
     // size and `b3` metadata check publish admission makes. The heads run in
@@ -588,7 +643,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     for result in results {
         match result {
             Ok(head) => heads.push(head),
-            Err(error) => return Response::error(format!("session settle R2 head: {error}"), 503),
+            Err(error) => return crate::internal_unavailable("session settle R2", &error),
         }
     }
     // The heads were awaits: rows may have changed. The decision re-reads
@@ -614,17 +669,11 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded" => {
             typed_error(409, &code)
         }
+        // Settlement is an internal retrying outbox delivery; a changed claim
+        // is transient here, not a permanent client mutation refusal.
         Err(RowsError::Conflict(code)) => typed_error(503, &code),
-        Err(error) => Response::error(error.to_string(), 503),
+        Err(error) => crate::internal_unavailable("session settle", &error),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
 
 fn apply_claim_batch<S: AccountRows>(
@@ -695,6 +744,9 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                 Ok(value) => value,
                 Err(error) => return index_error(error),
             };
+            if let Err(code) = crate::bounded_sql_integer(declaration.registration.child_count) {
+                return typed_error(400, code);
+            }
             let bound = match rows.resolve_bound_device(&declaration.signer_pubkey) {
                 Ok(value) => value,
                 Err(error) => return index_error(error),
@@ -706,11 +758,13 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
             }
             account_do
                 .in_row_transaction(rows, move |page| {
+                    require_enrolled(&*page, &device)?;
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
-                    let effects = rows_sql::declare_index(&*page, declaration.registration)?;
-                    page.apply(&effects)
+                    let effects =
+                        rows_sql::declare_index(&*page, declaration.registration, device)?;
+                    page.apply(&effects).map(|_| false)
                 })
                 .await
         }
@@ -724,8 +778,13 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
-                    let effects = rows_sql::register_index_chunk(&*page, index_id, &children)?;
-                    page.apply(&effects)
+                    authorize_index_mutation(&*page, &index_id, &device)?;
+                    let outcome = rows_sql::register_index_chunk(&*page, index_id, &children)?;
+                    page.apply(outcome.effects())?;
+                    Ok(matches!(
+                        outcome,
+                        rows_sql::IndexChunkOutcome::ChildrenMismatch(_)
+                    ))
                 })
                 .await
         }
@@ -738,15 +797,22 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
-                    let effects = rows_sql::finalize_index(&*page, index_id)?;
-                    page.apply(&effects)
+                    authorize_index_mutation(&*page, &index_id, &device)?;
+                    let outcome = rows_sql::finalize_index(&*page, index_id)?;
+                    page.apply(outcome.effects())?;
+                    Ok(matches!(
+                        outcome,
+                        rows_sql::IndexFinalizeOutcome::ChildrenMismatch(_)
+                    ))
                 })
                 .await
         }
         _ => return typed_error(400, "index_request_malformed"),
     };
-    if let Err(error) = result {
-        return index_error(error);
+    match result {
+        Err(error) => return index_error(error),
+        Ok(true) => return typed_error(409, "index_children_mismatch"),
+        Ok(false) => {}
     }
     if *operation == "chunk" {
         return Response::from_json(&serde_json::json!({"applied": true}));
@@ -757,6 +823,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
     // push fails. Never acknowledge it until the session object acknowledges.
     forward_session(
         account_do,
+        rows,
         account,
         session_ref,
         &crate::session_sql_state::SessionRequest::IndexMembership {
@@ -769,10 +836,37 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
 
 fn index_error(error: RowsError) -> Result<Response> {
     match error {
+        RowsError::Conflict(code)
+            if matches!(
+                code.as_str(),
+                "device_not_enrolled" | "index_signer_mismatch" | "index_owner_missing"
+            ) =>
+        {
+            typed_error(403, &code)
+        }
         RowsError::Conflict(code) => typed_error(409, &code),
         RowsError::InvalidInput(code) => typed_error(400, &code),
+        RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("index registration", &error),
     }
+}
+
+fn authorize_index_mutation(
+    rows: &impl AccountRows,
+    index_id: &[u8; 16],
+    device: &[u8; 16],
+) -> rows_sql::R<()> {
+    require_enrolled(rows, device)?;
+    let registration = rows
+        .index_registration(index_id)?
+        .ok_or_else(|| RowsError::NotFound("index_registration_missing".into()))?;
+    if registration.declared_by == [0; 16] {
+        return Err(RowsError::Conflict("index_owner_missing".into()));
+    }
+    if registration.declared_by != *device {
+        return Err(RowsError::Conflict("index_signer_mismatch".into()));
+    }
+    Ok(())
 }
 
 fn verify_index_declaration(
@@ -862,7 +956,9 @@ mod tests {
                 account_id: account,
                 keyset_id: [0x83; 16],
                 device_pseudonym: pseudonym,
-                recovery_authority_pubkey: [0x84; 32],
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[0x84; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 bmk_commitment: [0x85; 32],
                 wrapper_locator: [0x86; 32],
                 ts: 1,
@@ -888,6 +984,8 @@ mod tests {
         }
         let mut declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id: index,
                 level: IndexLevel::Leaf,
                 child_count: 31,
@@ -1017,6 +1115,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(response.status, 200, "{}", response.text());
+        // An earlier partial chunk can contain the wrong id. A completing
+        // chunk proves the mismatch and must clear that partial poison before
+        // refusing, so a complete upload retry under the same declaration works.
+        let recovery_index = [44; 16];
+        let correct = [
+            rows_sql::IndexChild {
+                child_id: [45; 16],
+                kind: rows_sql::IndexChildKind::Slab,
+            },
+            rows_sql::IndexChild {
+                child_id: [46; 16],
+                kind: rows_sql::IndexChildKind::Slab,
+            },
+        ];
+        let mut hash = blake3::Hasher::new();
+        for child in &correct {
+            hash.update(&child.child_id);
+        }
+        let mut recovery = declaration.clone();
+        recovery.registration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
+            index_id: recovery_index,
+            level: IndexLevel::Leaf,
+            child_count: 2,
+            set_digest: *hash.finalize().as_bytes(),
+            finalized: false,
+        };
+        recovery.signature = device
+            .sign(&recovery.signing_bytes(&account, &session))
+            .to_bytes();
+        let recovery_route = format!(
+            "session-index/{}/{}/declare",
+            hex(&session),
+            hex(&recovery_index)
+        );
+        let response = client
+            .post_v2_bytes(
+                account,
+                &recovery_route,
+                recovery.encode(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        let chunks = recovery_route.replace("/declare", "/chunk");
+        let finish = recovery_route.replace("/declare", "/finalize");
+        let poison = [rows_sql::IndexChild {
+            child_id: [47; 16],
+            kind: rows_sql::IndexChildKind::Slab,
+        }];
+        let response = client
+            .post_v2_bytes(
+                account,
+                &chunks,
+                rows_sql::encode_index_chunk(&poison).unwrap(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        let response = client
+            .post_v2_bytes(
+                account,
+                &chunks,
+                rows_sql::encode_index_chunk(&correct[..1]).unwrap(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 409, "{}", response.text());
+        assert_eq!(response.json().unwrap()["code"], "index_children_mismatch");
+        let response = client
+            .post_v2_bytes(
+                account,
+                &finish,
+                rows_sql::encode_index_finalize(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 409, "{}", response.text());
+        for child in correct {
+            let response = client
+                .post_v2_bytes(
+                    account,
+                    &chunks,
+                    rows_sql::encode_index_chunk(&[child]).unwrap(),
+                    V2Credential::WorkerToken,
+                )
+                .unwrap();
+            assert_eq!(response.status, 200, "{}", response.text());
+        }
+        let response = client
+            .post_v2_bytes(
+                account,
+                &finish,
+                rows_sql::encode_index_finalize(),
+                V2Credential::WorkerToken,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1061,6 +1259,8 @@ mod tests {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let mut declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id: [3; 16],
                 level: IndexLevel::Leaf,
                 child_count: 31,
@@ -1130,6 +1330,26 @@ mod tests {
     }
 
     #[test]
+    fn session_claim_batch_requires_an_array_and_refuses_the_singular_field() {
+        let binding =
+            engram_core::cloud::rows::SessionClaimWire::try_from(claim(9, 1, 1000)).unwrap();
+        for body in [
+            serde_json::json!({"operation":"session_claim_batch", "claim": &binding}),
+            serde_json::json!({"operation":"session_claim_batch", "claim": &binding, "claims": [&binding]}),
+        ] {
+            assert!(serde_json::from_value::<SessionRouteRequest>(body).is_err());
+        }
+        let request = serde_json::from_value::<SessionRouteRequest>(
+            serde_json::json!({"operation":"session_claim_batch", "claims": [&binding]}),
+        )
+        .unwrap();
+        let SessionRouteRequest::SessionClaimBatch(batch) = request else {
+            panic!("wrong claim request variant");
+        };
+        assert_eq!(batch.claims, vec![binding]);
+    }
+
+    #[test]
     fn interrupted_registration_refuses_attestation_then_identical_retry_settles_children() {
         use rows_sql::{IndexChild, IndexChildKind, SessionSettleHead};
         let mut rows = MemRows::default();
@@ -1157,16 +1377,22 @@ mod tests {
             hash.update(&child.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: [10; 16],
             level: IndexLevel::Leaf,
             child_count: 2,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&rows_sql::declare_index(&rows, declaration.clone()).unwrap())
+        rows.apply(&rows_sql::declare_index(&rows, declaration.clone(), [1; 16]).unwrap())
             .unwrap();
-        rows.apply(&rows_sql::register_index_chunk(&rows, [10; 16], &children[..1]).unwrap())
-            .unwrap();
+        rows.apply(
+            rows_sql::register_index_chunk(&rows, [10; 16], &children[..1])
+                .unwrap()
+                .effects(),
+        )
+        .unwrap();
         let roots = [[10; 16]];
         assert!(
             matches!(require_recorded_indexes(&rows, &[[99; 16]]), Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded")
@@ -1191,11 +1417,15 @@ mod tests {
             matches!(attest_effects(&rows, &[2; 16], &[9; 16], &roots, &partial_heads), Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded")
         );
         assert!(rows_sql::finalize_index(&rows, [10; 16]).is_err());
-        rows.apply(&rows_sql::declare_index(&rows, declaration).unwrap())
+        rows.apply(&rows_sql::declare_index(&rows, declaration, [1; 16]).unwrap())
             .unwrap();
-        rows.apply(&rows_sql::register_index_chunk(&rows, [10; 16], &children).unwrap())
-            .unwrap();
-        rows.apply(&rows_sql::finalize_index(&rows, [10; 16]).unwrap())
+        rows.apply(
+            rows_sql::register_index_chunk(&rows, [10; 16], &children)
+                .unwrap()
+                .effects(),
+        )
+        .unwrap();
+        rows.apply(rows_sql::finalize_index(&rows, [10; 16]).unwrap().effects())
             .unwrap();
         require_recorded_indexes(&rows, &roots).unwrap();
         let mut heads: Vec<_> = rows_sql::session_settle_heads_needed(&rows, &[2; 16], &roots, 1)

@@ -265,20 +265,60 @@ pub struct Preflight {
     pub directories: Vec<DirectoryFinding>,
 }
 
-/// Read every descriptor under `root` and settle every misplaced one.
-///
-/// Read-only: opens no databases, makes no network calls, writes nothing. The
-/// errors it returns are about `root` itself; a failure inside one directory is
-/// a [`Finding`], not an aborted scan, because a pre-flight that stops at the
-/// first problem hides the others.
-pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
+/// Module-directory rule shared by daemon discovery and pre-flight. Directory
+/// symlinks are supported, but unreadable entries or targets invalidate the walk:
+/// treating an unknown directory as absent would silently omit a module.
+pub fn module_directories(root: &Path) -> Result<ModuleDirectories, String> {
     let entries = std::fs::read_dir(root).map_err(|error| error.to_string())?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
-        .map(|entry| entry.path())
-        .collect();
+    let mut dirs = Vec::new();
+    let mut unreadable_links = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading module directory entry: {error}"))?;
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("reading {} type: {error}", entry.path().display()))?;
+        if kind.is_dir() {
+            dirs.push(entry.path());
+        } else if kind.is_symlink() {
+            match std::fs::metadata(entry.path()) {
+                Ok(metadata) if metadata.is_dir() => dirs.push(entry.path()),
+                Ok(_) => {}
+                // A dangling link points at nothing, so it can hold no module
+                // data and passing over it drops nothing. Failing the walk over
+                // it stopped capture for every module in the fleet.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // A target that exists but cannot be inspected might be a
+                // module. It is reported by name through its own row, as an
+                // unreadable descriptor is, rather than hiding every other
+                // module's verdict.
+                Err(error) => unreadable_links.push((entry.path(), error.to_string())),
+            }
+        }
+    }
     dirs.sort();
+    unreadable_links.sort();
+    Ok(ModuleDirectories {
+        dirs,
+        unreadable_links,
+    })
+}
+
+/// The fleet data root's module directories, in name order, and the symlinked
+/// entries whose target exists but could not be inspected.
+#[derive(Debug, Default)]
+pub struct ModuleDirectories {
+    pub dirs: Vec<PathBuf>,
+    pub unreadable_links: Vec<(PathBuf, String)>,
+}
+
+/// Read every descriptor and settle misplaced ones without opening databases.
+/// Directory-walk errors abort discovery; descriptor failures are findings so
+/// the scan can report all of them. Coverage is supplied, never inferred.
+pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
+    let ModuleDirectories {
+        dirs,
+        unreadable_links,
+    } = module_directories(root)?;
 
     // First pass: read what is on disk. A mismatch cannot be judged yet — the
     // module it names may be enrolled in a directory this walk has not reached,
@@ -288,6 +328,19 @@ pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, Strin
         Misplaced(String),
     }
     let mut read = Vec::new();
+    for (link, error) in unreadable_links {
+        let directory = link
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| link.display().to_string());
+        read.push((
+            directory,
+            link.join(DESCRIPTOR_FILENAME),
+            Read::Settled(Finding::Unreadable(format!(
+                "reading symlink target: {error}"
+            ))),
+        ));
+    }
     for dir in dirs {
         let directory = dir
             .file_name()
@@ -687,6 +740,49 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_follows_module_directory_symlinks_skips_dangling_and_names_unreadable_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir();
+        let outside = tempdir();
+        write_descriptor(&outside, "owner", "owner");
+        std::os::unix::fs::symlink(outside.join("owner"), root.join("owner")).unwrap();
+        assert_eq!(
+            preflight(&root, ScanCoverage::WholeFleet)
+                .unwrap()
+                .directories
+                .len(),
+            1
+        );
+        // A dangling link can hold no module data, so the walk passes over it
+        // exactly as the daemon's fleet discovery does.
+        std::os::unix::fs::symlink(outside.join("absent"), root.join("dangling")).unwrap();
+        assert_eq!(
+            preflight(&root, ScanCoverage::WholeFleet)
+                .unwrap()
+                .directories
+                .len(),
+            1
+        );
+        // A target that exists behind an unreadable directory might be a
+        // module, so it is named as its own unreadable finding.
+        let locked = outside.join("locked");
+        std::fs::create_dir_all(locked.join("hidden")).unwrap();
+        std::os::unix::fs::symlink(locked.join("hidden"), root.join("behind_lock")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = preflight(&root, ScanCoverage::WholeFleet);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directories = scan.unwrap().directories;
+        let unreadable = directories
+            .iter()
+            .find(|found| found.directory == "behind_lock")
+            .expect("an uninspectable link target is reported by name");
+        assert!(matches!(unreadable.finding, Finding::Unreadable(_)));
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

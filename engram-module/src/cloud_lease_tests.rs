@@ -33,7 +33,11 @@ fn fixture() -> Option<Fixture> {
             account_id: account,
             keyset_id: [0x83; 16],
             device_pseudonym: holder,
-            recovery_authority_pubkey: [0x84; 32],
+            // New-key admission refuses a recovery key that is not a valid
+            // Ed25519 point, so the fixture uses a real key's public half.
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x84; 32])
+                .verifying_key()
+                .to_bytes(),
             bmk_commitment: [0x85; 32],
             wrapper_locator: [0x86; 32],
             ts: 1,
@@ -57,7 +61,7 @@ fn fixture() -> Option<Fixture> {
     let proxy = RecordingProxy::start(worker.base_url()).unwrap();
     let target = CloudTarget::new(proxy.url(), client.account_jwt().to_owned(), None);
     let creds = MintCreds {
-        device_seed: [0x82; 32],
+        device_seed: [0x82; 32].into(),
         account_id: account,
         control_head: head,
         account_generation: 1,
@@ -86,6 +90,8 @@ fn fault_once(proxy: &RecordingProxy, operation: &'static str, fault: ProxyFault
 }
 
 fn acquire(target: &CloudTarget, account: [u8; 16], holder: [u8; 16]) -> Value {
+    // Leave TTL headroom for the immediate renewal/force-acquire fixtures;
+    // extending a full-minute lease immediately would exceed the server bound.
     let status = target.session_status(account, [0x93; 16]).unwrap();
     target
         .session_request(
@@ -93,7 +99,7 @@ fn acquire(target: &CloudTarget, account: [u8; 16], holder: [u8; 16]) -> Value {
             &json!({
                 "operation": "lease_acquire", "session_ref": vec![0x93u8; 16],
                 "acquire_id": vec![0x94u8; 16], "holder": holder,
-                "expires_at": status["nowDoMs"].as_u64().unwrap() + 60_000, "force": false,
+                "expires_at": status["nowDoMs"].as_u64().unwrap() + 50_000, "force": false,
             }),
         )
         .unwrap()

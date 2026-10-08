@@ -111,7 +111,7 @@ fn mem_rows_generation_and_entries_paging() {
         .apply(&[Effect::InsertGeneration(gen.clone())])
         .unwrap();
     assert_eq!(store.generation(&dev, 1).unwrap(), Some(gen));
-    assert_eq!(store.generation_count(&dev).unwrap(), 1);
+    assert!(store.generations.keys().any(|(device, _)| *device == dev));
 
     for i in 0..5 {
         let entry_pseudo = [i as u8; 16];
@@ -259,7 +259,7 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
             Effect::SetStagedSettlement(staged.clone()),
             Effect::SetTask(TaskRow {
                 kind: TaskKind::HeadCas,
-                cursor: Some("page-1".into()),
+                cursor: Some(format!("{}|page-1", object_cursor(&pub_id))),
                 deadline: 200,
             }),
         ])
@@ -281,7 +281,7 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
             .unwrap()
             .cursor
             .as_deref(),
-        Some("page-1")
+        Some(format!("{}|page-1", object_cursor(&pub_id)).as_str())
     );
 
     store

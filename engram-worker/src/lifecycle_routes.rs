@@ -17,6 +17,7 @@
 //! the head.
 
 use super::*;
+use crate::typed_error;
 use engram_core::control::{ChainError, LifecycleAct, RecordBody, RosterState};
 use rows_sql::{AccountRows, Effect, ObjectState, RowsError};
 use serde::Deserialize;
@@ -119,9 +120,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let LifecycleRequest::SignedAct { record } = request {
         // Verify, derive, apply and append inside one transaction, so the
         // head the record was checked against is the head it moves.
+        let cache = std::rc::Rc::clone(&account_do.verified_fold);
         let applied = account_do
             .in_row_transaction(rows, move |write_rows| {
-                let (effects, new_head) = signed_act_effects(&*write_rows, &record)?;
+                let (effects, new_head) =
+                    signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
                 write_rows.apply(&effects)?;
                 Ok(new_head)
             })
@@ -165,10 +168,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 }
 
 /// Render a refusal as `{"code": ...}`: 403 when the credential or signer is
-/// not enough, 409 for every other typed refusal, 500 for storage failures.
+/// not enough, 400 for invalid input, 404 for missing rows, 409 for conflicts,
+/// and 500 for storage failures.
 fn refusal(error: RowsError) -> Result<Response> {
     match error {
-        RowsError::Conflict(code) | RowsError::InvalidInput(code) | RowsError::NotFound(code) => {
+        RowsError::Conflict(code) => {
             let status = if code == RECORD_REQUIRED || code == SIGNER_UNAUTHORIZED {
                 403
             } else {
@@ -176,6 +180,8 @@ fn refusal(error: RowsError) -> Result<Response> {
             };
             typed_error(status, &code)
         }
+        RowsError::InvalidInput(code) => typed_error(400, &code),
+        RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("lifecycle", &error),
     }
 }
@@ -185,7 +191,7 @@ fn refusal(error: RowsError) -> Result<Response> {
 /// `lifecycle_effects` refuses before anything is written.
 fn genesis_bindings(control_record: &[u8]) -> Vec<rows_sql::RosterKeyBinding> {
     engram_core::control::record_from_bytes(control_record)
-        .and_then(|record| engram_core::control::verify_chain(&[record]).ok())
+        .and_then(|record| engram_core::control::verify_append(&[], &record).ok())
         .map(|projection| rows_sql::chain_bindings(&projection))
         .unwrap_or_default()
 }
@@ -204,6 +210,8 @@ fn lifecycle_effects(
             control_record,
             device,
         } => {
+            crate::bounded_sql_integer(quota_bytes)
+                .map_err(|code| RowsError::InvalidInput(code.into()))?;
             u32::try_from(account_generation)
                 .map_err(|_| RowsError::InvalidInput("account_generation_overflow".into()))?;
             if rows.control_head()? != [0; 32] || !rows.roster()?.devices.is_empty() {
@@ -211,7 +219,7 @@ fn lifecycle_effects(
             }
             let record = engram_core::control::record_from_bytes(&control_record)
                 .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
-            let projection = engram_core::control::verify_chain(&[record])
+            let projection = engram_core::control::verify_append(&[], &record)
                 .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
             if projection.account_id != account_id
                 || projection.head != control_head
@@ -222,6 +230,15 @@ fn lifecycle_effects(
             }
             registers.account_generation = account_generation;
             registers.quota_bytes = quota_bytes;
+            // Bootstrap uploads precede quota enrollment; charge those accepted
+            // bytes now, without discarding any starting usage in the registers.
+            registers.used_bytes = registers
+                .used_bytes
+                .checked_add(rows.wrapper_totals()?.1)
+                .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
+            if registers.used_bytes > quota_bytes {
+                return Err(RowsError::Conflict("quota_exceeded".into()));
+            }
             Ok(vec![
                 Effect::UpdateRegisters(registers),
                 Effect::SetControlHead(control_head),
@@ -235,6 +252,8 @@ fn lifecycle_effects(
             ])
         }
         LifecycleRequest::QuotaSet { quota_bytes } => {
+            crate::bounded_sql_integer(quota_bytes)
+                .map_err(|code| RowsError::InvalidInput(code.into()))?;
             // Lowering the quota to `used_bytes` stops every publish, so it
             // needs a device signature (`QuotaLower`). Raising does not.
             if quota_bytes < registers.quota_bytes {
@@ -257,12 +276,22 @@ fn lifecycle_effects(
 /// including a replay of a record that already landed),
 /// `control_sequence_conflict`, `lifecycle_signer_unauthorized`,
 /// `control_record_invalid`, and the per-act refusals in `act_effects`.
+#[cfg(test)]
 fn signed_act_effects(
     rows: &impl AccountRows,
     wire: &[u8],
 ) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
+    signed_act_effects_cached(rows, wire, None)
+}
+
+fn signed_act_effects_cached(
+    rows: &impl AccountRows,
+    wire: &[u8],
+    cache: Option<&VerifiedFoldCache>,
+) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
     let record = engram_core::control::record_from_bytes(wire)
         .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+    crate::bounded_sql_integer(record.seq).map_err(|code| RowsError::InvalidInput(code.into()))?;
     let RecordBody::Lifecycle(act) = &record.body else {
         return Err(RowsError::InvalidInput("lifecycle_record_expected".into()));
     };
@@ -273,19 +302,14 @@ fn signed_act_effects(
     if record.parent != head {
         return Err(RowsError::Conflict("control_head_mismatch".into()));
     }
-    let chain = rows_sql::stored_control_chain(rows)?;
-    if record.seq != chain.len() as u64 {
+    let mut fold = verified_fold(rows, cache)?;
+    if record.seq != fold.state().head_seq + 1 {
         return Err(RowsError::Conflict("control_sequence_conflict".into()));
-    }
-    let mut fold = engram_core::control::RosterFold::default();
-    for stored in &chain {
-        fold.push(stored)
-            .map_err(|_| RowsError::InvalidInput("stored_control_chain_invalid".into()))?;
     }
     let roster = fold.state().clone();
     // The fold is the signer check: roster device for every act, the current
     // recovery authority for `ReseedOverride`.
-    fold.push(&record).map_err(|error| match error {
+    fold.push_new(&record).map_err(|error| match error {
         ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
             RowsError::Conflict(SIGNER_UNAUTHORIZED.into())
         }
@@ -294,6 +318,9 @@ fn signed_act_effects(
         _ => RowsError::InvalidInput("control_record_invalid".into()),
     })?;
     let new_head = fold.state().head;
+    if let Some(cache) = cache {
+        cache.remember(rows.registers()?.account_generation, fold);
+    }
     let mut effects = act_effects(rows, act, &roster, &record.signer_pubkey)?;
     effects.push(Effect::SetControlHead(new_head));
     effects.push(Effect::InsertChain(rows_sql::ChainRow {
@@ -315,6 +342,19 @@ fn act_effects(
     let mut registers = rows.registers()?;
     let current_generation = registers.account_generation;
     let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
+    let integers: Vec<u64> = match act {
+        LifecycleAct::QuotaLower { quota_bytes } => vec![*quota_bytes],
+        LifecycleAct::RetentionPolicySet {
+            keep_generations, ..
+        } => vec![*keep_generations],
+        LifecycleAct::ReleaseEntryFloors { floors } => {
+            floors.iter().map(|floor| floor.rank).collect()
+        }
+        _ => Vec::new(),
+    };
+    for value in integers {
+        crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
+    }
     match act {
         LifecycleAct::PurgeRequest => {
             registers.purging = true;
@@ -445,10 +485,6 @@ fn act_effects(
     }
 }
 
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
-}
-
 #[cfg(test)]
 mod tests {
     use super::rows_sql::{AccountRows, Effect, MemRows, ObjectRow, ObjectState, RowsError};
@@ -486,7 +522,9 @@ mod tests {
                 account_id: ACCOUNT,
                 keyset_id: [0x22; 16],
                 device_pseudonym: [1; 16],
-                recovery_authority_pubkey: [0x33; 32],
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[0x33; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 bmk_commitment: [0x44; 32],
                 wrapper_locator: [0x55; 32],
                 ts: 1,
@@ -993,7 +1031,9 @@ mod attestation_tests {
                 account_id: [2; 16],
                 keyset_id: [3; 16],
                 device_pseudonym: [4; 16],
-                recovery_authority_pubkey: [5; 32],
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 bmk_commitment: [6; 32],
                 wrapper_locator: [7; 32],
                 ts: 1,
@@ -1040,5 +1080,55 @@ mod attestation_tests {
             genesis_attestation_binding(Some(&bad), false, [2; 16], &wire),
             Err("engram_enable_attestation_binding_mismatch")
         );
+    }
+}
+#[cfg(test)]
+mod bootstrap_usage_tests {
+    use super::*;
+    use rows_sql::MemRows;
+
+    #[test]
+    fn genesis_preserves_starting_usage_when_adding_bootstrap_wrappers() {
+        let mut rows = MemRows::new();
+        let mut registers = rows.registers().unwrap();
+        registers.used_bytes = 7;
+        rows.apply(&[
+            Effect::UpdateRegisters(registers),
+            Effect::UpsertWrapper(super::rows_sql::WrapperRow {
+                locator: [1; 32],
+                wire_b3: [2; 32],
+                wire_len: 96,
+            }),
+        ])
+        .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &key,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [3; 16],
+                keyset_id: [4; 16],
+                device_pseudonym: [5; 16],
+                recovery_authority_pubkey: key.verifying_key().to_bytes(),
+                bmk_commitment: [6; 32],
+                wrapper_locator: [1; 32],
+                ts: 1,
+            },
+        );
+        let effects = lifecycle_effects(
+            &rows,
+            [3; 16],
+            LifecycleRequest::GenesisCreate {
+                account_generation: 1,
+                quota_bytes: 1000,
+                device: [5; 16],
+                control_head: engram_core::control::record_hash(&record),
+                control_record: engram_core::control::record_to_bytes(&record),
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.registers().unwrap().used_bytes, 103);
     }
 }

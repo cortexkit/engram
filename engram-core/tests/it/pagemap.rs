@@ -25,10 +25,9 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use engram_core::capture_db::{
-    audit_map_closure, check_patch_prev, compute_repack_selection, materialize_page_map,
-    plan_repack_selection, verify_page_row, AuditPending, MaterializedPageMap, PageMap,
-    PageMapError, PageMapHeader, PageMapKind, PageMapRow, SlabRef, PAGE_MAP_FORMAT_VERSION,
-    PAGE_MAP_ROW_BYTES,
+    audit_map_closure, materialize_page_map, plan_repack_selection, verify_page_row,
+    MaterializedPageMap, PageMap, PageMapError, PageMapHeader, PageMapKind, PageMapRow, SlabRef,
+    PAGE_MAP_FORMAT_VERSION, PAGE_MAP_ROW_BYTES,
 };
 use engram_core::commit::ObjRef;
 use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
@@ -633,7 +632,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
     // -----------------------------------------------------------------------
     // Injected Arm (b) & (c): HeadCas LANDS and response lost -> cache has stale
     // head N-1; capture against stale head yields Patch with prev == N-1;
-    // publish gate (check_patch_prev) refuses typed; re-plans against head N.
+    // capture binds its stale predecessor; re-plan against the new head binds N.
     // -----------------------------------------------------------------------
     {
         // Step 1: Head N-1 is captured and lands.
@@ -684,16 +683,8 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             "capture against stale head N-1 must have prev == tip N-1"
         );
 
-        // Step 4: Publish gate (check_patch_prev) against true head N must refuse typed!
-        let gate_err = check_patch_prev(&stale_mat.header, &tip_n)
-            .expect_err("check_patch_prev must refuse patch pointing to stale head");
-        assert!(matches!(
-            gate_err,
-            PageMapError::PrevMismatch(ref mismatch)
-                if mismatch.expected.object_id == tip_n.object_id
-                    && mismatch.actual.as_ref().map(|a| a.object_id) == Some(tip_n_minus_1.object_id)
-        ));
-
+        // The authenticated Expected-Head CAS fences publication in the module,
+        // not this local map. This fixture checks capture's predecessor binding.
         // Step 5: Re-materialise from true head N, re-plan/capture, assert prev == tip N
         let replanned_capture = staging
             .capture_page_db("test_entry", &db_path, &mut minter, Some(&mat_n))
@@ -704,16 +695,13 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             tip_n.object_id,
             "replanned capture must have prev == tip N"
         );
-        // Publish gate accepts!
-        assert!(check_patch_prev(&replanned_mat.header, &tip_n).is_ok());
 
         // Update current_head_map to replanned
         current_head_map = Some(replanned_mat);
     }
 
     // -----------------------------------------------------------------------
-    // Injected Arm (d): Crash between LANDED and self-audit -> AuditPending
-    // serialised, handles dropped, deserialised, audit passes; with one
+    // Closure verification walks every declared support object; with one
     // declared slab removed, asserts PageMapError::Incomplete naming the slab.
     // -----------------------------------------------------------------------
     {
@@ -743,22 +731,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             next = map.header.prev;
         }
 
-        let gen_seq = 42u64;
         let tip_ref = head.tip_ref.clone();
-
-        // 1. Create AuditPending record and serialize to JSON
-        let pending_record = AuditPending::new(gen_seq, tip_ref.clone(), declared_closure.clone());
-        let serialized = serde_json::to_vec(&pending_record).unwrap();
-
-        // 2. Drop all in-memory handles ("crash")
-        drop(pending_record);
-        drop(declared_closure);
-
-        // 3. Deserialise at boot and run audit -> must pass Ok(())
-        let resumed_record: AuditPending = serde_json::from_slice(&serialized).unwrap();
-        assert_eq!(resumed_record.generation, gen_seq);
-        assert_eq!(resumed_record.tip_ref.object_id, tip_ref.object_id);
-
         let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
             let ctx = ObjectContext {
                 account_id: [0; 16],
@@ -771,10 +744,10 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             let wire = fs::read(stage_dir.join(hex(&obj.object_id))).unwrap();
             open(&BMK, &ctx, &wire).map_err(|e| PageMapError::ChainBroken(format!("{e:?}")))
         };
-        assert!(resumed_record.audit(&fetch_map).is_ok());
+        assert!(audit_map_closure(&tip_ref, &declared_closure, &fetch_map).is_ok());
 
         // 4. Second arm: remove one declared slab from closure -> must fail PageMapError::Incomplete naming that slab!
-        let mut incomplete_closure = resumed_record.declared_closure.clone();
+        let mut incomplete_closure = declared_closure;
         let omitted_slab_id = head
             .rows
             .values()
@@ -782,9 +755,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             .unwrap();
         incomplete_closure.remove(&omitted_slab_id);
 
-        let incomplete_record = AuditPending::new(gen_seq, tip_ref, incomplete_closure);
-        let audit_err = incomplete_record
-            .audit(&fetch_map)
+        let audit_err = audit_map_closure(&tip_ref, &incomplete_closure, &fetch_map)
             .expect_err("audit with omitted slab must fail");
         assert!(matches!(audit_err, PageMapError::Incomplete(_)));
         let err_msg = audit_err.to_string();
@@ -877,7 +848,15 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
             dirty.insert(i as u32);
         }
 
-        let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+        let repack = plan_repack_selection(
+            &map,
+            &dirty,
+            None,
+            page_count,
+            map.header.page_bytes,
+            slab_pages,
+            None,
+        );
         assert!(repack.predicate_reached || repack.l_after_projected <= 2 * c + 1);
         assert!(!repack.selected_slabs.is_empty());
     }
@@ -986,7 +965,15 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
             dirty.insert(i as u32);
         }
 
-        let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+        let repack = plan_repack_selection(
+            &map,
+            &dirty,
+            None,
+            page_count,
+            map.header.page_bytes,
+            slab_pages,
+            None,
+        );
         assert!(repack.predicate_reached || repack.l_after_projected <= 2 * c + 1);
     }
 
@@ -1034,7 +1021,15 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
         for i in 0..d_count {
             dirty.insert(i as u32);
         }
-        let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+        let repack = plan_repack_selection(
+            &map,
+            &dirty,
+            None,
+            page_count,
+            map.header.page_bytes,
+            slab_pages,
+            None,
+        );
         let l_start = 20; // 1000 / 50 = 20 slabs > 2C = 8
         assert!(l_start > 2 * c);
         // Either predicate reached and delta_L <= -1, or all killed and L <= 2C + 1
@@ -1632,12 +1627,29 @@ fn test_pagemap_repack_cap_escalation() {
     // 20 slabs of 50 live pages over 1000 pages (C = 4). The 2C rule alone
     // selects 2 slabs: 18 survivors + 1 stream slab, and the Patch adds a root
     // to the one head map object, so 21 closure objects.
-    let unpressured = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+    let unpressured = plan_repack_selection(
+        &map,
+        &dirty,
+        None,
+        page_count,
+        map.header.page_bytes,
+        slab_pages,
+        None,
+    );
     assert_eq!(unpressured.selected_slabs.len(), 2);
     assert!(!unpressured.escalated);
     assert_eq!(unpressured.projected_closure, 18 + 1 + 2);
     assert_eq!(
-        compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(21)).selected_slabs,
+        plan_repack_selection(
+            &map,
+            &dirty,
+            None,
+            page_count,
+            map.header.page_bytes,
+            slab_pages,
+            Some(21)
+        )
+        .selected_slabs,
         unpressured.selected_slabs,
         "a target the rule already meets changes nothing"
     );
@@ -1645,7 +1657,15 @@ fn test_pagemap_repack_cap_escalation() {
     // Target 10: escalation selects 12 more slabs. 6 survivors plus
     // ceil(700 / 256) = 3 stream slabs; 700 moved rows are over half the file,
     // so the map re-bases to one object and drops the head's chain.
-    let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(10));
+    let repack = plan_repack_selection(
+        &map,
+        &dirty,
+        None,
+        page_count,
+        map.header.page_bytes,
+        slab_pages,
+        Some(10),
+    );
     assert!(repack.escalated);
     assert_eq!(repack.escalation_slabs, 12);
     assert_eq!(repack.escalation_pages, 600);
@@ -1655,7 +1675,15 @@ fn test_pagemap_repack_cap_escalation() {
 
     // An unreachable target consolidates fully: C slabs and a Base root, the
     // entry's minimum closure, and no less.
-    let floor = compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(1));
+    let floor = plan_repack_selection(
+        &map,
+        &dirty,
+        None,
+        page_count,
+        map.header.page_bytes,
+        slab_pages,
+        Some(1),
+    );
     assert_eq!(floor.selected_slabs.len(), 20);
     assert_eq!(
         floor.projected_closure,
@@ -1901,7 +1929,7 @@ fn materialising_onto_a_cached_ancestor_fetches_only_the_newer_links() {
     let onto = engram_core::capture_db::materialize_page_map_onto(
         &patch_map.tip_ref,
         &fetch,
-        Some(&base_map),
+        Some(base_map.clone()),
     )
     .unwrap();
     assert_same_map(&onto, &patch_map);
@@ -1918,7 +1946,7 @@ fn materialising_onto_a_cached_ancestor_fetches_only_the_newer_links() {
     let full = engram_core::capture_db::materialize_page_map_onto(
         &patch_map.tip_ref,
         &fetch,
-        Some(&stranger),
+        Some(stranger),
     )
     .unwrap();
     assert_same_map(&full, &patch_map);
@@ -2100,7 +2128,7 @@ fn a_production_sized_head_map_is_cached_and_reloaded_without_fetching_map_objec
         ))
     };
     let head =
-        engram_core::capture_db::materialize_page_map_onto(&map.tip_ref, &fetch, Some(&loaded))
+        engram_core::capture_db::materialize_page_map_onto(&map.tip_ref, &fetch, Some(loaded))
             .expect("the cached map answers for its own tip");
     assert_eq!(fetches.get(), 0, "a cache hit must fetch no map object");
     assert_eq!(head.rows.len(), PAGES as usize);

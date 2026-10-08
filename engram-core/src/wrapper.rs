@@ -33,6 +33,8 @@ pub const ARGON_T_FLOOR: u32 = 3;
 pub const ARGON_P_FLOOR: u32 = 1;
 pub const ARGON_M_CEIL_KIB: u32 = 1024 * 1024;
 pub const ARGON_T_CEIL: u32 = 10;
+pub const ARGON_P_CEIL: u32 = 8;
+const ARGON_VERSION: u8 = Version::V0x13 as u8;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -51,9 +53,9 @@ pub enum WrapperError {
 
 /// Generate a recovery code from 128 bits of entropy: 26 Crockford
 /// symbols + 2 checksum symbols, grouped 4-4-4-4-4-4-4 for display.
-pub fn generate_code(entropy: &[u8; 16]) -> String {
+pub fn generate_code(entropy: &[u8; 16]) -> Zeroizing<String> {
     // 128 bits → 26 symbols (130 bit capacity, top 2 bits zero-padded).
-    let mut bits: Vec<bool> = Vec::with_capacity(130);
+    let mut bits = Zeroizing::new(Vec::with_capacity(130));
     bits.push(false);
     bits.push(false);
     for byte in entropy {
@@ -61,33 +63,34 @@ pub fn generate_code(entropy: &[u8; 16]) -> String {
             bits.push((byte >> i) & 1 == 1);
         }
     }
-    let mut symbols: Vec<u8> = bits
-        .chunks(5)
-        .map(|c| {
-            let mut v = 0u8;
-            for b in c {
-                v = (v << 1) | (*b as u8);
-            }
-            CROCKFORD[v as usize]
-        })
-        .collect();
+    let mut symbols = Zeroizing::new(Vec::with_capacity(28));
+    symbols.extend(bits.chunks(5).map(|c| {
+        let mut v = 0u8;
+        for b in c {
+            v = (v << 1) | (*b as u8);
+        }
+        CROCKFORD[v as usize]
+    }));
     // Checksum: BLAKE3 of the 26 payload symbols, 2 symbols appended.
     let digest = blake3::hash(&symbols);
     symbols.push(CROCKFORD[(digest.as_bytes()[0] & 0x1F) as usize]);
     symbols.push(CROCKFORD[(digest.as_bytes()[1] & 0x1F) as usize]);
 
-    symbols
-        .chunks(4)
-        .map(|c| std::str::from_utf8(c).unwrap().to_string())
-        .collect::<Vec<_>>()
-        .join("-")
+    let mut display = Zeroizing::new(String::with_capacity(34));
+    for (index, &symbol) in symbols.iter().enumerate() {
+        if index > 0 && index % 4 == 0 {
+            display.push('-');
+        }
+        display.push(symbol as char);
+    }
+    display
 }
 
 /// Normalize + checksum-verify a typed code (§4.5): strip separators
 /// and whitespace, uppercase, fold I/L→1 and O→0, verify the 2-symbol
 /// checksum. Returns the canonical 28-symbol string.
-pub fn normalize_code(input: &str) -> Result<String, WrapperError> {
-    let mut symbols: Vec<u8> = Vec::with_capacity(28);
+pub fn normalize_code(input: &str) -> Result<Zeroizing<String>, WrapperError> {
+    let mut symbols = Zeroizing::new(String::with_capacity(28));
     for ch in input.chars() {
         let c = match ch.to_ascii_uppercase() {
             '-' | ' ' | '_' => continue,
@@ -98,19 +101,22 @@ pub fn normalize_code(input: &str) -> Result<String, WrapperError> {
         if !c.is_ascii() || !CROCKFORD.contains(&(c as u8)) {
             return Err(WrapperError::BadCode);
         }
-        symbols.push(c as u8);
+        if symbols.len() == 28 {
+            return Err(WrapperError::BadCode);
+        }
+        symbols.push(c);
     }
     if symbols.len() != 28 {
         return Err(WrapperError::BadCode);
     }
-    let (payload, check) = symbols.split_at(26);
+    let (payload, check) = symbols.as_bytes().split_at(26);
     let digest = blake3::hash(payload);
     if check[0] != CROCKFORD[(digest.as_bytes()[0] & 0x1F) as usize]
         || check[1] != CROCKFORD[(digest.as_bytes()[1] & 0x1F) as usize]
     {
         return Err(WrapperError::BadCode);
     }
-    Ok(String::from_utf8(symbols).unwrap())
+    Ok(symbols)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +135,14 @@ impl Default for ArgonParams {
             t: ARGON_T_FLOOR,
             p: ARGON_P_FLOOR,
         }
+    }
+}
+
+impl ArgonParams {
+    fn allowed(self) -> bool {
+        (ARGON_M_FLOOR_KIB..=ARGON_M_CEIL_KIB).contains(&self.m_kib)
+            && (ARGON_T_FLOOR..=ARGON_T_CEIL).contains(&self.t)
+            && (ARGON_P_FLOOR..=ARGON_P_CEIL).contains(&self.p)
     }
 }
 
@@ -151,7 +165,7 @@ fn encode_frame(wrapper_epoch: u32, p: ArgonParams, salt: &[u8; 16], nonce: &[u8
     f.extend_from_slice(&crate::fmt::WRAPPER_MAGIC);
     f.push(crate::fmt::ENGRAM_FMT);
     f.extend_from_slice(&wrapper_epoch.to_le_bytes());
-    f.push(0x13); // argon2id version, pinned
+    f.push(ARGON_VERSION); // Argon2id's pinned wire version
     f.extend_from_slice(&p.m_kib.to_le_bytes());
     f.extend_from_slice(&p.t.to_le_bytes());
     f.extend_from_slice(&p.p.to_le_bytes());
@@ -174,13 +188,7 @@ pub fn seal_wrapper(
     nonce: [u8; 24],
     payload: &[u8],
 ) -> Result<Vec<u8>, WrapperError> {
-    if params.m_kib < ARGON_M_FLOOR_KIB
-        || params.t < ARGON_T_FLOOR
-        || params.p < ARGON_P_FLOOR
-        || params.m_kib > ARGON_M_CEIL_KIB
-        || params.t > ARGON_T_CEIL
-        || params.p > 8
-    {
+    if !params.allowed() {
         return Err(WrapperError::ParamsOutOfBounds);
     }
     let canonical = normalize_code(code)?;
@@ -215,7 +223,7 @@ pub fn open_wrapper(
     account_id: &[u8; 16],
     keyset_id: &[u8; 16],
     wire: &[u8],
-) -> Result<(u32, Vec<u8>), WrapperError> {
+) -> Result<(u32, Zeroizing<Vec<u8>>), WrapperError> {
     if wire.len() < WRAPPER_FRAME_LEN + 16 {
         return Err(WrapperError::BadFrame);
     }
@@ -224,7 +232,7 @@ pub fn open_wrapper(
         return Err(WrapperError::BadFrame);
     }
     let wrapper_epoch = u32::from_le_bytes(frame[5..9].try_into().unwrap());
-    if frame[9] != 0x13 {
+    if frame[9] != ARGON_VERSION {
         return Err(WrapperError::BadFrame);
     }
     let params = ArgonParams {
@@ -235,13 +243,7 @@ pub fn open_wrapper(
     // Ceiling check BEFORE the KDF (KDF-DoS guard, F7). Floor check
     // too: a below-floor CLAIM is hostile (§4.4 — claims are
     // attacker-influenceable; our own writes never go below floor).
-    if params.m_kib > ARGON_M_CEIL_KIB
-        || params.t > ARGON_T_CEIL
-        || params.m_kib < ARGON_M_FLOOR_KIB
-        || params.t < ARGON_T_FLOOR
-        || params.p < ARGON_P_FLOOR
-        || params.p > 8
-    {
+    if !params.allowed() {
         return Err(WrapperError::ParamsOutOfBounds);
     }
     let salt: [u8; 16] = frame[22..38].try_into().unwrap();
@@ -264,12 +266,39 @@ pub fn open_wrapper(
             },
         )
         .map_err(|_| WrapperError::OpenFailed)?;
-    Ok((wrapper_epoch, pt))
+    Ok((wrapper_epoch, Zeroizing::new(pt)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_regression_recovery_code_is_zeroizing() {
+        let code = generate_code(&[7; 16]);
+        assert!(std::any::type_name_of_val(&code).starts_with("zeroize::Zeroizing<"));
+        let canonical = normalize_code(&code).unwrap();
+        assert!(std::any::type_name_of_val(&canonical).starts_with("zeroize::Zeroizing<"));
+    }
+
+    #[test]
+    fn wrapper_plaintext_is_zeroizing() {
+        let code = generate_code(&[7; 16]);
+        let wire = seal_wrapper(
+            &code,
+            &[1; 16],
+            &[2; 16],
+            0,
+            ArgonParams::default(),
+            [3; 16],
+            [4; 24],
+            b"secret",
+        )
+        .unwrap();
+        let (_, plaintext) = open_wrapper(&code, &[1; 16], &[2; 16], &wire).unwrap();
+        assert_eq!(&*plaintext, b"secret");
+        assert!(std::any::type_name_of_val(&plaintext).starts_with("zeroize::Zeroizing<"));
+    }
 
     /// Fast params for tests: the floor Argon2id run costs ~1s; tests
     /// exercise the CODE and FRAME paths with a reduced-memory profile
@@ -458,7 +487,7 @@ mod tests {
         .unwrap();
         let (epoch, pt) = open_wrapper(&code, &[1; 16], &[2; 16], &wire).unwrap();
         assert_eq!(epoch, 1);
-        assert_eq!(pt, b"production-payload");
+        assert_eq!(&*pt, b"production-payload");
     }
 }
 

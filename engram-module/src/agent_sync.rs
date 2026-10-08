@@ -2,6 +2,7 @@
 use engram_core::agent_sync::{self as wire, *};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -33,9 +34,7 @@ pub type Result<T> = std::result::Result<T, Value>;
 fn refusal(code: &str) -> Value {
     json!({"error":code})
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use crate::hex_bytes as hex;
 fn invalid() -> Value {
     refusal("invalid_request")
 }
@@ -161,6 +160,96 @@ fn mark_held_elsewhere(view: &mut Value) {
 #[derive(Default)]
 pub struct LocalClaims {
     lane: Mutex<()>,
+    /// The account's control chain as last read from the cloud. Every read
+    /// and claim verifies against the whole chain, which only ever grows, so
+    /// each call fetches just the records past the cached tail.
+    chain: ChainCache,
+}
+
+#[derive(Default)]
+pub struct ChainCache(Mutex<Option<CachedChain>>);
+
+struct CachedChain {
+    account_id: [u8; 16],
+    records: Vec<engram_core::control::ControlRecord>,
+}
+
+impl ChainCache {
+    /// The account's whole chain: the cached prefix plus whatever `fetch_from`
+    /// returns past it. A tail that does not extend the cached prefix (the
+    /// cloud's chain diverged from what was cached) discards the cache and
+    /// reads the chain from genesis, so the caller always verifies a chain the
+    /// cloud served as one piece. The result is verified by the caller either
+    /// way; the cache saves only the download.
+    fn read(
+        &self,
+        account_id: [u8; 16],
+        fetch_from: impl Fn(u64) -> Result<Vec<engram_core::control::ControlRecord>>,
+    ) -> Result<Vec<engram_core::control::ControlRecord>> {
+        use engram_core::control::record_hash;
+        let mut cache = self.0.lock().map_err(|_| refusal("unavailable"))?;
+        if let Some(cached) = cache
+            .as_mut()
+            .filter(|cached| cached.account_id == account_id)
+        {
+            let next_seq = cached.records.len() as u64;
+            let tail = fetch_from(next_seq)?;
+            let extends = tail.first().is_none_or(|first| {
+                first.seq == next_seq
+                    && cached
+                        .records
+                        .last()
+                        .is_some_and(|last| first.parent == record_hash(last))
+            });
+            if extends {
+                cached.records.extend(tail);
+                return Ok(cached.records.clone());
+            }
+        }
+        let records = fetch_from(0)?;
+        *cache = Some(CachedChain {
+            account_id,
+            records: records.clone(),
+        });
+        Ok(records)
+    }
+}
+
+/// The rosters one call needs, from a single replay of the control chain.
+///
+/// Verifying an envelope needs the whole chain verified plus the roster at
+/// two heads (the persisted one and the one the envelope was signed under).
+/// Doing each as its own replay cost three full replays per envelope, 384 for
+/// a full identity-log page; this replays once and keeps only the heads asked
+/// for.
+struct VerifiedChain {
+    account_id: [u8; 16],
+    rosters: BTreeMap<[u8; 32], RosterAtHead>,
+}
+
+/// A head's sequence number and its device key → pseudonym roster.
+type RosterAtHead = (u64, BTreeMap<[u8; 32], [u8; 16]>);
+
+impl VerifiedChain {
+    fn replay(
+        chain: &[engram_core::control::ControlRecord],
+        heads: &BTreeSet<[u8; 32]>,
+    ) -> Result<Self> {
+        let mut fold = engram_core::control::RosterFold::default();
+        let mut rosters = BTreeMap::new();
+        for record in chain {
+            fold.push(record).map_err(|_| refusal("verify_failed"))?;
+            let state = fold.state();
+            if heads.contains(&state.head) {
+                rosters.insert(state.head, (state.head_seq, state.devices.clone()));
+            }
+        }
+        let live = fold.finish().map_err(|_| refusal("verify_failed"))?;
+        Ok(Self {
+            account_id: live.account_id,
+            rosters,
+        })
+    }
 }
 impl LocalClaims {
     fn path(root: &Path, row: &[u8; 32]) -> PathBuf {
@@ -188,20 +277,36 @@ impl LocalClaims {
         let dir = path.parent().ok_or_else(|| refusal("unavailable"))?;
         let persist = || -> std::io::Result<()> {
             use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            std::fs::create_dir_all(dir)?;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            let temp = path.with_extension("tmp");
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(&serde_json::to_vec(&record)?)?;
-            file.sync_all()?;
-            std::fs::rename(temp, &path)?;
-            std::fs::File::open(dir)?.sync_all()
+            // Every directory created on the way is owner-only, not just the
+            // last one; the claim records name which device holds an agent.
+            engram_core::private_fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            // A fresh temporary name per write: a fixed one is shared by any
+            // other writer of the same row, and one writer's rename would then
+            // publish the other's half-written file.
+            let mut nonce = [0u8; 8];
+            getrandom::getrandom(&mut nonce)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), hex(&nonce)));
+            let written = (|| {
+                let mut file = engram_core::private_fs::open_options()
+                    .create_new(true)
+                    .open(&temp)?;
+                file.write_all(&serde_json::to_vec(&record)?)?;
+                file.sync_all()?;
+                std::fs::rename(&temp, &path)
+            })();
+            if written.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            written?;
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
         };
         persist().map_err(|_| refusal("unavailable"))?;
         Ok(result)
@@ -219,11 +324,39 @@ impl LocalClaims {
         view["confirmed_at"] = json!(record.confirmed_at);
         Ok(view)
     }
-    fn pending(&self, root: &Path, row: &[u8; 32], epoch: u64, request_id: [u8; 16]) -> Result<()> {
+    /// Mark a move away from this device as in flight, and return what the
+    /// record held before, for `refused` to put back.
+    fn pending(
+        &self,
+        root: &Path,
+        row: &[u8; 32],
+        epoch: u64,
+        request_id: [u8; 16],
+    ) -> Result<Ownership> {
         self.update(root, row, epoch, |r| {
+            let previous = r.ownership.clone();
             // A stale attempt must not replace a newer unresolved release.
             if !matches!(r.ownership, Ownership::ReleasePending { epoch: n, .. } if n > epoch) {
                 r.ownership = Ownership::ReleasePending { epoch, request_id };
+            }
+            Ok(previous)
+        })
+    }
+    /// The cloud answered this move with a refusal, so it did not apply: put
+    /// back what the record held before it, unless a later attempt has since
+    /// replaced the pending mark. Left in place, the mark would read as "held
+    /// elsewhere" for a claim this device still holds.
+    fn refused(
+        &self,
+        root: &Path,
+        row: &[u8; 32],
+        request_id: [u8; 16],
+        previous: Ownership,
+    ) -> Result<()> {
+        self.update(root, row, 0, |r| {
+            if matches!(r.ownership, Ownership::ReleasePending { request_id: pending, .. } if pending == request_id)
+            {
+                r.ownership = previous;
             }
             Ok(())
         })
@@ -298,23 +431,22 @@ impl Context<'_> {
     /// Verify an envelope against the account's control chain and return the
     /// pseudonym its signing key belonged to at the head it was signed under.
     /// The pseudonym is stable across device key rotation, unlike the key.
-    fn verify(
-        &self,
-        envelope: &Envelope,
-        chain: &[engram_core::control::ControlRecord],
-    ) -> Result<[u8; 16]> {
-        use engram_core::control::{roster_at, verify_chain};
+    fn verify(&self, envelope: &Envelope, chain: &VerifiedChain) -> Result<[u8; 16]> {
         let common = envelope.header.common();
-        let live = verify_chain(chain).map_err(|_| refusal("verify_failed"))?;
-        let anchor =
-            roster_at(chain, self.ks.control_head).map_err(|_| refusal("verify_failed"))?;
-        let signed = roster_at(chain, common.control_head).map_err(|_| refusal("verify_failed"))?;
-        let signer_pseudonym = match signed.devices.get(&common.signer) {
+        let anchor = chain
+            .rosters
+            .get(&self.ks.control_head)
+            .ok_or_else(|| refusal("verify_failed"))?;
+        let (signed_seq, signed_devices) = chain
+            .rosters
+            .get(&common.control_head)
+            .ok_or_else(|| refusal("verify_failed"))?;
+        let signer_pseudonym = match signed_devices.get(&common.signer) {
             Some(pseudonym)
-                if live.account_id == self.ks.account_id
-                    && anchor.head_seq == self.ks.control_seq
+                if chain.account_id == self.ks.account_id
+                    && anchor.0 == self.ks.control_seq
                     && common.account_id == self.ks.account_id
-                    && signed.head_seq == common.control_seq =>
+                    && *signed_seq == common.control_seq =>
             {
                 *pseudonym
             }
@@ -438,12 +570,38 @@ impl Context<'_> {
                 if rows.len() > limit as usize {
                     return Err(refusal("verify_failed"));
                 }
-                for row in rows {
-                    let position = number(row, "position")?;
+                let with_position = |position: u64| {
+                    move |mut e: Value| {
+                        e["position"] = json!(position);
+                        e
+                    }
+                };
+                // Decode every envelope first, so one chain replay can serve
+                // the heads all of them were signed under. A row that fails
+                // here still fails in its own turn below.
+                let decoded = rows
+                    .iter()
+                    .map(|row| {
+                        let position = number(row, "position")?;
+                        let envelope = bytes(row, "envelope")
+                            .and_then(|wire| Envelope::decode_log(&wire).map_err(crypto))
+                            .map_err(with_position(position));
+                        Ok((position, envelope))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut heads = BTreeSet::from([self.ks.control_head]);
+                heads.extend(decoded.iter().filter_map(|(_, envelope)| {
+                    envelope
+                        .as_ref()
+                        .ok()
+                        .map(|envelope| envelope.header.common().control_head)
+                }));
+                let verified = VerifiedChain::replay(&chain, &heads);
+                for (position, envelope) in decoded {
                     let decode = || -> Result<Value> {
-                        let envelope =
-                            Envelope::decode_log(&bytes(row, "envelope")?).map_err(crypto)?;
-                        let signer_pseudonym = self.verify(&envelope, &chain)?;
+                        let envelope = envelope?;
+                        let verified = verified.as_ref().map_err(Clone::clone)?;
+                        let signer_pseudonym = self.verify(&envelope, verified)?;
                         let Header::Log {
                             common,
                             entry_id,
@@ -468,10 +626,7 @@ impl Context<'_> {
                             "kind":match entry.kind { EntryKind::Change => "change", EntryKind::Snapshot => "snapshot" },"entry":hex(&entry.data)}),
                         )
                     };
-                    entries.push(decode().map_err(|mut e| {
-                        e["position"] = json!(position);
-                        e
-                    })?);
+                    entries.push(decode().map_err(with_position(position))?);
                     previous = position;
                 }
                 let head = number(&reply, "head")?;
@@ -524,7 +679,9 @@ impl Context<'_> {
                 }
                 other => other?,
             };
-            self.verify(&envelope, &chain)?;
+            let common = envelope.header.common();
+            let heads = BTreeSet::from([self.ks.control_head, common.control_head]);
+            self.verify(&envelope, &VerifiedChain::replay(&chain, &heads)?)?;
             let Header::Claim {
                 common,
                 row_key: signed_row,
@@ -611,10 +768,14 @@ impl Context<'_> {
             &ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed),
         )
         .map_err(crypto)?;
-        if kind == ClaimKind::Move && holder != self.ks.device_pseudonym {
-            self.local
-                .pending(self.root, row_key, expected_epoch, request_id)?;
-        }
+        let previous = if kind == ClaimKind::Move && holder != self.ks.device_pseudonym {
+            Some(
+                self.local
+                    .pending(self.root, row_key, expected_epoch, request_id)?,
+            )
+        } else {
+            None
+        };
         let reply = transport.request(
             "claim/change",
             Some(
@@ -625,7 +786,18 @@ impl Context<'_> {
                 }
                 .encode(),
             ),
-        )?;
+        );
+        let reply = match (reply, previous) {
+            // `unavailable` is the one answer that leaves the outcome unknown
+            // (a lost reply), so only it keeps the pending mark; every other
+            // refusal is the cloud's verdict that the move did not apply.
+            (Err(error), Some(previous)) if error["error"] != "unavailable" => {
+                self.local
+                    .refused(self.root, row_key, request_id, previous)?;
+                return Err(error);
+            }
+            (reply, _) => reply?,
+        };
         let epoch = number(&reply, "epoch")?;
         self.local.outcome(self.root, row_key, epoch, request_id)?;
         Ok(json!({"epoch":epoch}))
@@ -637,6 +809,7 @@ struct CloudTransport<'a> {
     ks: &'a crate::keystore::Keystore,
     kf: &'a crate::keystore::KeystoreFile,
     target: std::cell::OnceCell<crate::cloud::CloudTarget>,
+    chain: &'a ChainCache,
 }
 impl CloudTransport<'_> {
     fn target(&self) -> Result<&crate::cloud::CloudTarget> {
@@ -694,15 +867,17 @@ impl Transport for CloudTransport<'_> {
             .map_err(cloud_error)
     }
     fn chain(&self) -> Result<Vec<engram_core::control::ControlRecord>> {
-        self.target()?
-            .get_chain(&self.ks.account_id, 0)
-            .map_err(cloud_error)?
-            .iter()
-            .map(|wire| {
-                engram_core::control::record_from_bytes(wire)
-                    .ok_or_else(|| refusal("verify_failed"))
-            })
-            .collect()
+        self.chain.read(self.ks.account_id, |from_seq| {
+            self.target()?
+                .get_chain(&self.ks.account_id, from_seq)
+                .map_err(cloud_error)?
+                .iter()
+                .map(|wire| {
+                    engram_core::control::record_from_bytes(wire)
+                        .ok_or_else(|| refusal("verify_failed"))
+                })
+                .collect()
+        })
     }
 }
 pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Result<Value> {
@@ -716,6 +891,7 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
         ks: &ks,
         kf,
         target: std::cell::OnceCell::new(),
+        chain: &state.agent_claims.chain,
     };
     Context {
         ks: &ks,
@@ -1444,6 +1620,133 @@ mod tests {
             Ownership::Released { epoch: 2 }
         ));
     }
+    /// A move the cloud refused did not apply, so the claim goes back to
+    /// what it was rather than staying marked as moving away (which reads as
+    /// held elsewhere). A lost reply is not a refusal and keeps the mark.
+    #[test]
+    fn a_refused_move_puts_the_claim_back() {
+        let f = Fixture::new();
+        let cloud = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
+        };
+        f.context().execute(&cloud, "claim.read", &read()).unwrap();
+        let refusing = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Err(refusal("not_holder"))),
+        };
+        assert_eq!(
+            f.context()
+                .execute(
+                    &refusing,
+                    "claim.move",
+                    &change("claim.move", 1, 2, [9; 16])
+                )
+                .unwrap_err()["error"],
+            "not_holder"
+        );
+        assert!(matches!(
+            LocalClaims::load(f.dir.path(), &f.row()).unwrap().ownership,
+            Ownership::Held { epoch: 1 }
+        ));
+        let offline = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Err(refusal("unavailable"))),
+        };
+        assert_eq!(
+            f.context()
+                .execute(&offline, "claim.read", &read())
+                .unwrap()["held_here"],
+            true
+        );
+    }
+
+    /// Claim records and every directory created to hold them are
+    /// owner-only, including parents that did not exist yet.
+    #[cfg(unix)]
+    #[test]
+    fn claim_record_directories_are_private_from_the_first_one_created() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let root = f.dir.path().join("fresh/data");
+        let context = Context {
+            ks: &f.ks,
+            root: &root,
+            local: &f.local,
+        };
+        let cloud = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
+        };
+        context.execute(&cloud, "claim.read", &read()).unwrap();
+        for dir in [
+            f.dir.path().join("fresh"),
+            root.clone(),
+            root.join("claims"),
+        ] {
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
+        let names: Vec<_> = std::fs::read_dir(root.join("claims"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names.len(),
+            1,
+            "no temporary file is left behind: {names:?}"
+        );
+    }
+
+    /// The cached chain is extended by its tail on each call, and a tail that
+    /// does not continue it sends the read back to genesis.
+    #[test]
+    fn the_chain_cache_reads_only_the_tail_and_restarts_on_divergence() {
+        let f = Fixture::new();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let body = || RecordBody::RosterRevoke {
+            revoked_pubkey: [7; 32],
+            reason_class: 0,
+            ts: 2,
+        };
+        let next = sign_record(record_hash(&f.chain[0]), 1, &key, body());
+        let forked = sign_record([0xEE; 32], 1, &key, body());
+        let cache = ChainCache::default();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let serve = |records: Vec<ControlRecord>| {
+            let asked = &asked;
+            move |from: u64| {
+                asked.borrow_mut().push(from);
+                Ok(records[from as usize..].to_vec())
+            }
+        };
+        let first = cache
+            .read([1; 16], serve(vec![f.chain[0].clone()]))
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let grown = cache
+            .read([1; 16], serve(vec![f.chain[0].clone(), next.clone()]))
+            .unwrap();
+        assert_eq!(grown, vec![f.chain[0].clone(), next.clone()]);
+        assert_eq!(*asked.borrow(), vec![0, 1]);
+        // A record at the next sequence that does not name the cached head as
+        // its parent: the cache is dropped and the chain read whole.
+        asked.borrow_mut().clear();
+        let mut diverged = vec![f.chain[0].clone(), next, forked.clone()];
+        diverged[2] = sign_record([0xEE; 32], 2, &key, body());
+        let reread = cache.read([1; 16], serve(diverged.clone())).unwrap();
+        assert_eq!(reread, diverged);
+        assert_eq!(*asked.borrow(), vec![2, 0]);
+        // Another account never reuses the cache.
+        asked.borrow_mut().clear();
+        cache.read([2; 16], serve(vec![forked])).unwrap();
+        assert_eq!(*asked.borrow(), vec![0]);
+    }
+
     #[test]
     fn lost_reply_force_never_establishes_cached_hold() {
         let f = Fixture::new();

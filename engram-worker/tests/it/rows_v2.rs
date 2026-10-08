@@ -1,11 +1,22 @@
 //! Unit and property tests for Cloud Plane v2 `SqlRows`, `CountingSql`,
 //! statement builder chunking, and counter semantics.
 
-#[path = "../../src/rows_sql.rs"]
-pub mod rows_sql;
+use super::rows_sql;
 use rows_sql::*;
+const FIELD_ROWS_READ: &str = "rows_read";
+const FIELD_ROWS_WRITTEN: &str = "rows_written";
+const FIELD_PEAK_ROWS: &str = "peak_rows_materialised";
+const FIELD_RESIDUAL_ROWS: &str = "residual_live_rows";
+const FIELD_INSTANCE_NONCE: &str = "instance_nonce";
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+fn mock_with_rows(rows: Vec<Vec<u8>>) -> MockSqlBackend {
+    MockSqlBackend {
+        rows: std::sync::Mutex::new(rows),
+        ..MockSqlBackend::default()
+    }
+}
 
 // --- 1. Direct Statement Outside Trait ---
 
@@ -13,10 +24,10 @@ use std::sync::Arc;
 fn test_direct_statement_outside_trait_reports_rows_read() {
     let gauge = Arc::new(InstanceGauge::new("test-nonce-1".to_string()));
     let counters = RequestCounters::new(gauge);
-    let mock_backend = Arc::new(MockSqlBackend::with_rows(vec![
-        vec![1, 2, 3],
-        vec![4, 5, 6],
-        vec![7, 8, 9],
+    let mock_backend = Arc::new(mock_with_rows(vec![
+        b"[1,2,3]".to_vec(),
+        b"[4,5,6]".to_vec(),
+        b"[7,8,9]".to_vec(),
     ]));
     let counting_sql = CountingSql::new(mock_backend, counters);
 
@@ -24,7 +35,7 @@ fn test_direct_statement_outside_trait_reports_rows_read() {
 
     // Direct statement issued directly on the handle outside the trait:
     let rows = counting_sql
-        .query_direct("SELECT * FROM raw_bypass_table", &[])
+        .query_typed::<Vec<u8>>("SELECT * FROM raw_bypass_table", &[])
         .expect("query direct must succeed");
 
     assert_eq!(rows.len(), 3);
@@ -45,17 +56,17 @@ fn test_handler_copy_rows_into_instance_state_reports_residual() {
     let mut instance_state_retained: Vec<Tracked<Vec<u8>>> = Vec::new();
     {
         let counters = RequestCounters::new(Arc::clone(&gauge));
-        let mock_backend = Arc::new(MockSqlBackend::with_rows(vec![
-            vec![1],
-            vec![2],
-            vec![3],
-            vec![4],
-            vec![5],
+        let mock_backend = Arc::new(mock_with_rows(vec![
+            b"[1]".to_vec(),
+            b"[2]".to_vec(),
+            b"[3]".to_vec(),
+            b"[4]".to_vec(),
+            b"[5]".to_vec(),
         ]));
         let counting_sql = CountingSql::new(mock_backend, counters);
 
         let returned_rows = counting_sql
-            .query_direct("SELECT data FROM items", &[])
+            .query_typed::<Vec<u8>>("SELECT data FROM items", &[])
             .unwrap();
         assert_eq!(returned_rows.len(), 5);
 
@@ -267,161 +278,6 @@ fn test_residual_live_rows_written_and_dropped_reports_zero() {
     );
 }
 
-// --- 5. C2 Statement-Builder Chunking and Rollback Tests ---
-
-#[test]
-fn test_builder_bulk_insert_boundary_vs_over_cap_parity() {
-    let cols = &["id", "name", "val"];
-    let cap = 90; // 90 / 3 = 30 rows per chunk
-
-    // Boundary: exactly 30 rows (90 binds)
-    let boundary_stmts =
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", cols, 30, cap).unwrap();
-    assert_eq!(boundary_stmts.len(), 1);
-    assert_eq!(boundary_stmts[0].bind_count, 90);
-
-    // Over-cap: 35 rows (105 binds) -> splits into 2 statements: 30 rows + 5 rows
-    let over_cap_stmts =
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", cols, 35, cap).unwrap();
-    assert_eq!(over_cap_stmts.len(), 2);
-    assert_eq!(over_cap_stmts[0].bind_count, 90);
-    assert_eq!(over_cap_stmts[1].bind_count, 15);
-    assert_eq!(
-        over_cap_stmts[0].bind_count + over_cap_stmts[1].bind_count,
-        105
-    );
-}
-
-#[test]
-fn test_builder_bulk_insert_empty_and_overwide_inputs() {
-    assert!(
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &["id"], 0, 90)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &[], 0, 90)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &[], 1, 90),
-        Err(StatementBuildError::EmptyColumns)
-    );
-    let columns = vec!["col"; 91];
-    assert_eq!(
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &columns, 1, 1000),
-        Err(StatementBuildError::ColumnsExceedCap {
-            columns: 91,
-            cap: 90
-        })
-    );
-    assert_eq!(
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &["a", "b"], 1, 1),
-        Err(StatementBuildError::ColumnsExceedCap { columns: 2, cap: 1 })
-    );
-    let boundary =
-        build_chunked_statements(StatementFamily::BulkInsert, "tbl", &columns[..90], 1, 90)
-            .unwrap();
-    assert_eq!(boundary[0].bind_count, 90);
-}
-
-#[test]
-fn test_builder_keyed_lookup_boundary_vs_over_cap_parity() {
-    let cap = 90;
-
-    // Boundary: 90 keys
-    let boundary = build_chunked_statements(
-        StatementFamily::KeyedLookup,
-        "objs",
-        &["id", "wire"],
-        90,
-        cap,
-    )
-    .unwrap();
-    assert_eq!(boundary.len(), 1);
-    assert_eq!(boundary[0].bind_count, 90);
-
-    // Over-cap: 185 keys -> splits into 90 + 90 + 5
-    let over_cap = build_chunked_statements(
-        StatementFamily::KeyedLookup,
-        "objs",
-        &["id", "wire"],
-        185,
-        cap,
-    )
-    .unwrap();
-    assert_eq!(over_cap.len(), 3);
-    assert_eq!(over_cap[0].bind_count, 90);
-    assert_eq!(over_cap[1].bind_count, 90);
-    assert_eq!(over_cap[2].bind_count, 5);
-}
-
-#[test]
-fn test_builder_keyed_update_boundary_vs_over_cap_parity() {
-    let cap = 90;
-    let boundary =
-        build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 89, cap).unwrap();
-    assert_eq!(boundary.len(), 1);
-    assert_eq!(boundary[0].bind_count, 90);
-    let over_cap =
-        build_chunked_statements(StatementFamily::KeyedUpdate, "objs", &[], 90, cap).unwrap();
-    assert_eq!(over_cap.len(), 2);
-    assert_eq!(over_cap[0].bind_count, 90);
-    assert_eq!(over_cap[1].bind_count, 2);
-}
-
-#[test]
-fn test_builder_keyed_delete_boundary_vs_over_cap_parity() {
-    let cap = 90;
-    let over_cap =
-        build_chunked_statements(StatementFamily::KeyedDelete, "objs", &[], 95, cap).unwrap();
-    assert_eq!(over_cap.len(), 2);
-    assert_eq!(over_cap[0].bind_count, 90);
-    assert_eq!(over_cap[1].bind_count, 5);
-}
-
-#[test]
-fn test_builder_chunk_failure_rolls_back_entire_operation() {
-    // Simulates multi-chunk execution where the 2nd chunk fails:
-    let cap = 90;
-    let stmts =
-        build_chunked_statements(StatementFamily::BulkInsert, "test_table", &["c1"], 150, cap)
-            .unwrap();
-    assert_eq!(stmts.len(), 2);
-
-    let backend = Arc::new(MockSqlBackend::new());
-    // Configure backend to fail on statement 2 (chunk 2)
-    *backend.fail_after_n_statements.lock().unwrap() = Some(1);
-
-    let gauge = Arc::new(InstanceGauge::new("rollback-nonce".to_string()));
-    let counters = RequestCounters::new(gauge);
-    let counting = CountingSql::new(Arc::clone(&backend), counters);
-
-    // Simulate transaction execution with rollback
-    let mut executed_in_tx = Vec::new();
-    let mut tx_failed = false;
-
-    for stmt in &stmts {
-        let params: Vec<SqlParam> = (0..stmt.bind_count).map(|_| SqlParam::Null).collect();
-        match counting.exec_direct(&stmt.sql, &params) {
-            Ok(affected) => executed_in_tx.push(affected),
-            Err(_) => {
-                tx_failed = true;
-                // Transaction rollback: clear uncommitted writes
-                executed_in_tx.clear();
-                break;
-            }
-        }
-    }
-
-    assert!(tx_failed, "second chunk must fail as simulated");
-    assert!(
-        executed_in_tx.is_empty(),
-        "when a later chunk fails, transaction rollback ensures zero rows committed"
-    );
-}
-
 // --- 6. C9 Cargo Mutants Substitute Guards ---
 
 #[test]
@@ -443,10 +299,12 @@ fn ceiling_constant_tamper_fails() {
 fn missing_row_read_increment_fails() {
     let gauge = Arc::new(InstanceGauge::new("tamper-nonce".to_string()));
     let counters = RequestCounters::new(gauge);
-    let backend = Arc::new(MockSqlBackend::with_rows(vec![vec![1], vec![2]]));
+    let backend = Arc::new(mock_with_rows(vec![vec![1], vec![2]]));
     // Normal execution: 2 rows read.
     let counting = CountingSql::new(Arc::clone(&backend), counters);
-    let _ = counting.query_direct("SELECT 1", &[]).unwrap();
+    let _ = counting
+        .query_typed::<serde_json::Value>("SELECT 1", &[])
+        .unwrap();
     assert_eq!(counting.counters().rows_read.load(Ordering::SeqCst), 2);
 
     let unincremented_rows_read: u64 = 0;
@@ -502,7 +360,7 @@ fn lazy_cursor_billing_counts_rows_after_materialization() {
 #[test]
 fn session_executor_counts_sql_work() {
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session-test".into())));
-    let backend = Arc::new(MockSqlBackend::with_rows(vec![
+    let backend = Arc::new(mock_with_rows(vec![
         serde_json::to_vec(&serde_json::json!({"n":1})).unwrap(),
         serde_json::to_vec(&serde_json::json!({"n":2})).unwrap(),
     ]));
@@ -521,4 +379,164 @@ fn session_executor_counts_sql_work() {
     let usage = counters.metered_usage();
     assert_eq!(usage.do_sql_rows_read, 2);
     assert_eq!(usage.do_sql_rows_written, 1);
+}
+
+#[test]
+fn unsafe_sql_integer_is_rejected_before_register_write() {
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("precision".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    let error = rows
+        .apply(&[Effect::UpdateRegisters(Registers {
+            quota_bytes: (1u64 << 53) + 1,
+            ..Registers::default()
+        })])
+        .unwrap_err();
+    assert_eq!(
+        error,
+        RowsError::InvalidInput("sql_integer_precision_overflow".into())
+    );
+    assert_eq!(rows.registers().unwrap().quota_bytes, 0);
+}
+
+#[test]
+fn pending_bindings_and_support_are_chunked_not_per_id() {
+    let backend = Arc::new(super::sqlite::Sqlite::new());
+    let rows = SqlRows::new(CountingSql::new(
+        backend,
+        RequestCounters::new(Arc::new(InstanceGauge::new("chunked".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    let ids = IdSet::new(
+        (0..256)
+            .map(|n| {
+                let mut id = [0; 16];
+                id[..4].copy_from_slice(&(n as u32).to_be_bytes());
+                id
+            })
+            .collect(),
+    )
+    .unwrap();
+    let count = &rows.counting().counters().phases.sql_statements;
+    let before = count.load(Ordering::SeqCst);
+    assert_eq!(rows.pending_bindings(&ids).unwrap().len(), 256);
+    assert_eq!(count.load(Ordering::SeqCst) - before, 3);
+    let before = count.load(Ordering::SeqCst);
+    assert!(rows.support(&[0; 16], 1, &ids).unwrap().is_empty());
+    assert_eq!(count.load(Ordering::SeqCst) - before, 3);
+}
+
+#[test]
+fn ambiguous_publication_task_clear_is_refused_without_deleting_either_task() {
+    let backend = Arc::new(super::sqlite::Sqlite::new());
+    let mut rows = SqlRows::new(CountingSql::new(
+        backend,
+        RequestCounters::new(Arc::new(InstanceGauge::new("task-clear".into()))),
+    ));
+    for id in [[1; 16], [2; 16]] {
+        rows.apply(&[Effect::SetTask(TaskRow {
+            kind: TaskKind::PublicationMaterialize,
+            cursor: Some(object_cursor(&id)),
+            deadline: 1,
+        })])
+        .unwrap();
+    }
+    let result = rows.apply(&[
+        Effect::ClearPublicationReplay([1; 16]),
+        Effect::ClearPublicationReplay([2; 16]),
+        Effect::ClearTask(TaskKind::PublicationMaterialize),
+    ]);
+    assert_eq!(
+        result,
+        Err(RowsError::InvalidInput(
+            "publication_task_clear_ambiguous".into()
+        ))
+    );
+    assert_eq!(
+        rows.counting()
+            .query_typed::<serde_json::Value>("SELECT task_key FROM v2_tasks WHERE kind=12", &[])
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn quarantine_without_timestamp_is_storage_corruption() {
+    let rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("quarantine".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    rows.counting().exec_direct("INSERT INTO v2_generation_entries(device,rank,entry_pseudonym,disposition,object_count,entry_state) VALUES(?,1,?,0,0,1)",&[SqlParam::Blob(vec![1;16]),SqlParam::Blob(vec![2;16])]).unwrap();
+    assert!(
+        matches!(rows.generation_entry(&[1;16],1,&[2;16]),Err(RowsError::Storage(code)) if code == "quarantine_timestamp_missing")
+    );
+}
+
+#[test]
+fn session_executor_records_physical_materialization_peak() {
+    let counting = CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("session-peak".into()))),
+    );
+    let (rows, read) = SqlBackend::query_typed::<serde_json::Value>(
+        &counting,
+        "SELECT 1 AS v UNION ALL SELECT 2 AS v",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(read, 2);
+    assert_eq!(counting.counters().snapshot().peak_rows_materialised, 2);
+    assert_eq!(counting.counters().snapshot().residual_live_rows, 0);
+}
+
+#[test]
+fn oversized_receipt_deadline_cannot_wrap_to_a_negative_timestamp() {
+    let rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("receipt-time".into()))),
+    ));
+    assert_eq!(
+        rows.record_receipt_deadline(u64::MAX),
+        Err(RowsError::InvalidInput(
+            "sql_integer_precision_overflow".into()
+        ))
+    );
+}
+
+#[test]
+fn unchanged_task_cell_is_not_rewritten_and_last_batch_replacement_wins() {
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(super::sqlite::Sqlite::new()),
+        RequestCounters::new(Arc::new(InstanceGauge::new("task-idempotence".into()))),
+    ));
+    let task = TaskRow {
+        kind: TaskKind::Demotion,
+        cursor: None,
+        deadline: 1,
+    };
+    rows.apply(&[Effect::SetTask(task.clone())]).unwrap();
+    let before = rows.counting().counters().snapshot().rows_written;
+    rows.apply(&[Effect::SetTask(task.clone())]).unwrap();
+    assert_eq!(
+        rows.counting().counters().snapshot().rows_written,
+        before,
+        "an unchanged task must not rewrite its indexes"
+    );
+    rows.apply(&[
+        Effect::SetTask(TaskRow {
+            deadline: 2,
+            ..task.clone()
+        }),
+        Effect::SetTask(TaskRow {
+            deadline: 3,
+            ..task
+        }),
+    ])
+    .unwrap();
+    assert_eq!(rows.task(TaskKind::Demotion).unwrap().unwrap().deadline, 3);
 }

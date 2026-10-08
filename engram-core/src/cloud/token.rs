@@ -13,6 +13,21 @@ pub const CTX_TOKEN: &[u8] = b"engram/v1/token";
 pub const CTX_TOKEN_HEADER: &[u8] = b"engram/v1/token-header";
 pub const MAX_TOKEN_BLOB_BYTES: usize = 64 * 1024;
 pub const MAX_TOKEN_TAILS: usize = 256;
+pub const MAX_FOLD_RECORD_OBJECTS: usize = MAX_TOKEN_TAILS + 1;
+pub const MAX_FOLD_INDEX_OBJECTS: usize = 2;
+pub const MAX_FOLD_ARCHIVE_OBJECTS: usize = 1;
+pub const MAX_FOLD_COMMIT_OBJECTS: usize = 1;
+pub const MAX_FOLD_TOKEN_OBJECTS: usize = 1;
+pub const MAX_FOLD_PLAN_OBJECTS: usize = MAX_FOLD_RECORD_OBJECTS
+    + MAX_FOLD_INDEX_OBJECTS
+    + MAX_FOLD_ARCHIVE_OBJECTS
+    + MAX_FOLD_COMMIT_OBJECTS
+    + MAX_FOLD_TOKEN_OBJECTS;
+/// One claim batch can refresh a maximum fold plan together with every
+/// unpublished input tail; the cap is derived from those protocol limits.
+pub const MAX_SESSION_CLAIM_BATCH: usize =
+    (MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS).div_ceil(10) * 10;
+const _: () = assert!(MAX_FOLD_PLAN_OBJECTS + MAX_TOKEN_TAILS <= MAX_SESSION_CLAIM_BATCH);
 /// Archives named directly by the fold marker, excluding archives protected
 /// through leaf-index membership.
 pub const MAX_CUMULATIVE_ARCHIVES: usize = 62;
@@ -27,7 +42,6 @@ pub enum TokenError {
     OverCap,
     InvalidObjectType,
     InvalidSignature,
-    GenerationRegression,
     InvalidFold,
 }
 
@@ -228,14 +242,6 @@ impl TokenBody {
         Ok(token_hash(&self.canonical_bytes()?))
     }
 
-    pub fn hash(&self) -> Result<[u8; 32], TokenError> {
-        self.plaintext_hash()
-    }
-
-    pub fn header_body(&self) -> Result<TokenHeaderBody, TokenError> {
-        self.header_body_with_predecessor_hash([0; 32])
-    }
-
     /// Build the public ancestry header while explicitly naming its previous
     /// header. The token body keeps its separate plaintext predecessor hash;
     /// this additional field is only for the DO-visible header chain.
@@ -268,16 +274,6 @@ impl TokenBody {
             body: self.clone(),
             sig,
         })
-    }
-
-    pub fn reject_generation_regression(previous: &Self, next: &Self) -> Result<(), TokenError> {
-        if previous.account_id != next.account_id
-            || previous.session_ref != next.session_ref
-            || next.account_generation < previous.account_generation
-        {
-            return Err(TokenError::GenerationRegression);
-        }
-        Ok(())
     }
 }
 
@@ -448,10 +444,6 @@ impl TokenHeaderBody {
             }
         }
         Ok(out)
-    }
-
-    pub fn from_body(body: &TokenBody) -> Result<Self, TokenError> {
-        body.header_body()
     }
 }
 
@@ -784,8 +776,16 @@ mod tests {
         let key = SigningKey::from_bytes(&[42; 32]);
         let signed = body().sign(&key).unwrap();
         assert!(signed.verify(&key.verifying_key()));
-        let h =
-            AncestryHeader::sign(signed.body.header_body().unwrap(), [3; 32], None, &key).unwrap();
+        let h = AncestryHeader::sign(
+            signed
+                .body
+                .header_body_with_predecessor_hash([0; 32])
+                .unwrap(),
+            [3; 32],
+            None,
+            &key,
+        )
+        .unwrap();
         assert!(h.verify(&key.verifying_key()));
         assert_eq!(
             AncestryHeader::decode(&h.canonical_bytes().unwrap()).unwrap(),
@@ -855,10 +855,15 @@ mod tests {
     #[test]
     fn header_archive_round_trips_and_rejects_invalid_lengths() {
         let key = SigningKey::from_bytes(&[42; 32]);
-        let header = AncestryHeader::sign(body().header_body().unwrap(), [3; 32], None, &key)
-            .unwrap()
-            .canonical_bytes()
-            .unwrap();
+        let header = AncestryHeader::sign(
+            body().header_body_with_predecessor_hash([0; 32]).unwrap(),
+            [3; 32],
+            None,
+            &key,
+        )
+        .unwrap()
+        .canonical_bytes()
+        .unwrap();
         let archive = encode_header_archive(&[header.clone(), header.clone()]);
         assert_eq!(
             decode_header_archive(&archive).unwrap(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use engram_core::cloud::gateway::{mint_device_auth, verify_device_auth_fences};
 use engram_core::signed_req::{req_from_bytes, Operation};
 use rows_sql::{AccountRows, Effect, RowsError};
@@ -104,8 +105,4 @@ fn prepare_auth<B: rows_sql::SqlBackend + 'static>(
     let mint = mint_device_auth(&signed, &wire[signed_end..], &roster, generation, now, seed)
         .map_err(|error| RowsError::Conflict(format!("device_auth_refused:{error:?}")))?;
     Ok((mint.token, signed.nonce, now))
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }

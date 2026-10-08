@@ -426,7 +426,9 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         // Signed readback is the authority: an advanced expiry restores Active,
         // an unchanged expiry permits one retry, and a foreign holder or term
         // proves this writer lost the lease.
-        match self.transport.signed_read(self.session_ref) {
+        let readback = self.transport.signed_read(self.session_ref);
+        eprintln!("session lease renewal readback session={} at={} term={} deadline={} send_error={send_error:?} result={readback:?}", crate::hex16(&self.session_ref), wall_now_ms(), term, deadline);
+        match readback {
             Ok(read) => match classify_renewal_readback(read, holder, term, deadline) {
                 RenewalReadback::Landed => self.complete_renewal(RenewReply {
                     term: read.term,
@@ -744,7 +746,6 @@ fn to_row(
     LeaseRow {
         session_ref,
         state: to_store_state(state.lease),
-        classification_blob: None,
         classification_term: Some(state.term),
         classification_token_hash: Some(state.base_token_hash),
         classification_cloud_durable: Some(matches!(state.pub_ok, PubOk::Ok)),
@@ -1409,7 +1410,7 @@ mod tests {
                 read_results: VecDeque::new(),
                 acquire_results: vec![Ok(AcquireReply {
                     term: 1,
-                    expiry_do_ms: u64::MAX,
+                    expiry_do_ms: wall_now_ms() + 100 * 365 * 24 * 60 * 60 * 1000,
                 })],
                 renew_results: VecDeque::new(),
                 release_results: VecDeque::new(),

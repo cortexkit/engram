@@ -31,7 +31,9 @@ fn start_with_fixtures(
             account_id: account,
             keyset_id: [0x83; 16],
             device_pseudonym: pseudonym,
-            recovery_authority_pubkey: [0x84; 32],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x84; 32])
+                .verifying_key()
+                .to_bytes(),
             bmk_commitment: [0x85; 32],
             wrapper_locator: [0x86; 32],
             ts: 1,
@@ -435,7 +437,7 @@ fn repeat_acquire_is_idempotent_and_lost_response_retry_converges() {
         "session_ref": vec![0xA1u8; 16],
         "acquire_id": vec![0xA2u8; 16],
         "holder": engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes()),
-        "expires_at": 2_000_000_000_000u64,
+        "expires_at": now_ms() + 60_000,
         "force": false,
     });
 
@@ -496,7 +498,7 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "session_ref": session_ref,
         "acquire_id": vec![0xB2u8; 16],
         "holder": first_holder,
-        "expires_at": 2_000_000_000_000u64,
+        "expires_at": now_ms() + 60_000,
         "force": false,
     });
     let acquired = client
@@ -515,7 +517,7 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "session_ref": session_ref,
         "acquire_id": vec![0xB4u8; 16],
         "holder": second_holder,
-        "expires_at": 2_000_000_100_000u64,
+        "expires_at": now_ms() + 60_000,
         "force": true,
     });
     let mut takeover_client = harness.client_for_account(account).unwrap();
@@ -535,7 +537,7 @@ fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
         "session_ref": session_ref,
         "holder": first_holder,
         "term": 1,
-        "expires_at": 2_000_000_200_000u64,
+        "expires_at": now_ms() + 60_000,
     });
     let refused = client
         .post_v2(account, "session", &old_renew, V2Credential::WorkerToken)
@@ -721,7 +723,13 @@ fn token_cas_payload(
     };
     let blob = TokenBlob::seal(object_id, &[0x90; 32], &context, &[8; 24], &signed).unwrap();
     let blob_b3 = blob.wire_b3();
-    let header = AncestryHeader::sign(body.header_body().unwrap(), blob_b3, None, &key).unwrap();
+    let header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+        blob_b3,
+        None,
+        &key,
+    )
+    .unwrap();
     let header_hash = header.hash().unwrap();
     let payload = TokenCasRequest {
         expected_term: 1,
@@ -751,7 +759,7 @@ fn acquire_lease(
                 "session_ref": session_ref,
                 "acquire_id": vec![0xACu8; 16],
                 "holder": holder,
-                "expires_at": now_ms() + 60 * 60 * 1000,
+                "expires_at": now_ms() + 60_000,
                 "force": false,
             }),
             V2Credential::WorkerToken,
@@ -1142,9 +1150,12 @@ fn a_root_whose_r2_bytes_lack_the_claimed_binding_is_refused_and_stays_claimed()
 
 fn session_claim_request(mut request: serde_json::Value) -> serde_json::Value {
     let row: engram_core::cloud::rows::ObjectRow =
-        serde_json::from_value(request["claim"].take()).unwrap();
-    request["claim"] =
-        serde_json::to_value(engram_core::cloud::rows::SessionClaimWire::try_from(row).unwrap())
-            .unwrap();
+        serde_json::from_value(request.as_object_mut().unwrap().remove("claim").unwrap()).unwrap();
+    request["claims"] =
+        serde_json::to_value(vec![engram_core::cloud::rows::SessionClaimWire::try_from(
+            row,
+        )
+        .unwrap()])
+        .unwrap();
     request
 }

@@ -16,9 +16,6 @@ use std::collections::BTreeSet;
 
 use engram_core::cloud::account::{AccountDo, OpResult};
 use engram_core::cloud::explore::{explore, Delivery, Schedule};
-use engram_core::cloud::session_gateway::{
-    AcquireResult, LeaseClient, LeaseState, SessionDo, Token,
-};
 use engram_core::cloud::types::{CommitRef, Envelope};
 
 const DEV_A: u64 = 1;
@@ -122,77 +119,6 @@ fn publication_exactly_once_under_all_schedules() {
         // The ledger holds exactly one result per idem key — replay
         // returned the recorded value rather than re-applying (REQ-2A-27).
         assert!(acc.exec_ledger.len() <= 2);
-    });
-}
-
-/// §16.2: self-succession with a lost acquire response. Property: the
-/// device reconciles via its persisted acquire_id and NEVER concludes
-/// FORKED against itself (closure finding: lost `t→t+1` + retry at `t`
-/// must not fabricate a fork).
-#[test]
-fn self_succession_never_forks_against_itself() {
-    explore(2, |schedule| {
-        let mut sdo = SessionDo::default();
-        let mut client = LeaseClient::new(DEV_A);
-
-        // Setup: client held term 1 and went LOCAL_ONLY (expiry passed).
-        let base = Token {
-            term: 1,
-            token_seq: 5,
-            holder: DEV_A,
-            predecessor_hash: 0,
-            last_seq: 50,
-            hash: 0xA5,
-        };
-        sdo.term = 1;
-        sdo.holder = Some(DEV_A);
-        sdo.current = Some(base);
-        sdo.tick(10); // expiry long past
-        client.state = LeaseState::LocalOnly;
-        client.term = 1;
-        client.last_token = Some(base);
-        client.local_seq = 60; // unpublished tail 51..60
-
-        // Exit from LOCAL_ONLY: acquire term+1 (self-succession). The
-        // acquire_id is persisted BEFORE the call (durable), so a lost
-        // response is retried with the SAME id.
-        client.inflight_acquire = Some(0xACE);
-        let mut acquired_term = None;
-        for _ in 0..2 {
-            if acquired_term.is_some() {
-                break;
-            }
-            client.state = LeaseState::AcquireAmbiguous; // durable pre-call
-            match call(schedule, || sdo.acquire(0xACE, DEV_A, false)) {
-                Some(AcquireResult::Ok { term }) => acquired_term = Some(term),
-                Some(AcquireResult::HeldUnexpired) => {
-                    panic!("expiry passed; must not be held")
-                }
-                None => {}
-            }
-        }
-
-        match acquired_term {
-            Some(term) => {
-                // Reconciled: the SAME term both times (idempotent), and
-                // since we succeeded ourselves, our tail publishes
-                // normally — no fork.
-                assert_eq!(term, 2, "self-succession must land exactly one term bump");
-                assert_eq!(sdo.term, 2);
-                assert_eq!(sdo.holder, Some(DEV_A));
-                client.state = LeaseState::Active;
-                assert!(client.unpublished_tail(), "tail publishes, not forks");
-            }
-            None => {
-                // Both deliveries failed entirely: still ACQUIRE_AMBIGUOUS,
-                // nothing observable happened OR the term moved under a
-                // lost response — but never a double bump.
-                assert!(sdo.term == 1 || sdo.term == 2);
-                assert_eq!(client.state, LeaseState::AcquireAmbiguous);
-            }
-        }
-        // The critical invariant either way: at most ONE term advance.
-        assert!(sdo.term <= 2, "acquire replay double-bumped the term");
     });
 }
 

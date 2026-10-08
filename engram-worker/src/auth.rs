@@ -26,7 +26,6 @@ pub enum CredentialProfile {
 pub struct AuthenticatedRequest {
     pub sub: String,
     pub profile: CredentialProfile,
-    #[allow(dead_code)]
     pub worker: Option<WorkerTokenClaims>,
 }
 
@@ -155,27 +154,34 @@ where
 /// Decode the optional signing seed before an account DO transaction starts.
 pub fn worker_token_seed(env: &Env) -> Option<[u8; 32]> {
     let value = env.secret("WORKER_TOKEN_SEED").ok()?.to_string();
-    decode_hex::<32>(&value)
+    crate::decode_hex::<32>(value.trim())
 }
 
 pub fn worker_token_keys(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
     let seed = worker_token_seed(env).ok_or_else(|| "WORKER_TOKEN_SEED unavailable".to_string())?;
+    let extras = env
+        .var("WORKER_TOKEN_PUBKEYS_EXTRA")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let fingerprint = format!("{}:{extras}", blake3::hash(&seed));
+    if let Ok(cache) = WORKER_KEYS.lock() {
+        if let Some((key, keys)) = cache.as_ref().filter(|(key, _)| key == &fingerprint) {
+            let _ = key;
+            return Ok(keys.clone());
+        }
+    }
     let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
     let mut keys = vec![JwksKey {
         kid: worker_kid(&signing.verifying_key()),
         key: signing.verifying_key(),
     }];
-    let extras = env
-        .var("WORKER_TOKEN_PUBKEYS_EXTRA")
-        .map(|value| value.to_string())
-        .unwrap_or_default();
     for value in extras
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let bytes =
-            decode_hex::<32>(value).ok_or_else(|| "invalid extra worker pubkey".to_string())?;
+        let bytes = crate::decode_hex::<32>(value)
+            .ok_or_else(|| "invalid extra worker pubkey".to_string())?;
         let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
             .map_err(|_| "invalid extra worker pubkey".to_string())?;
         let kid = worker_kid(&key);
@@ -183,8 +189,15 @@ pub fn worker_token_keys(env: &Env) -> std::result::Result<Vec<JwksKey>, String>
             keys.push(JwksKey { kid, key });
         }
     }
+    if let Ok(mut cache) = WORKER_KEYS.lock() {
+        *cache = Some((fingerprint, keys.clone()));
+    }
     Ok(keys)
 }
+
+static WORKER_KEYS: std::sync::Mutex<Option<(String, Vec<JwksKey>)>> = std::sync::Mutex::new(None);
+static ACCOUNT_KEYS: std::sync::Mutex<Option<(String, u64, Vec<JwksKey>)>> =
+    std::sync::Mutex::new(None);
 
 pub fn worker_kid(key: &ed25519_dalek::VerifyingKey) -> String {
     format!(
@@ -194,20 +207,6 @@ pub fn worker_kid(key: &ed25519_dalek::VerifyingKey) -> String {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     )
-}
-
-fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    let value = value.trim();
-    if value.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
-        out[index] = ((high << 4) | low) as u8;
-    }
-    Some(out)
 }
 
 /// Fetch and parse the account trust root.
@@ -230,6 +229,20 @@ async fn load_jwks(env: &Env, force_refresh: bool) -> std::result::Result<Vec<Jw
         .to_string()
         .parse()
         .map_err(|e| format!("JWKS url: {e}"))?;
+    let now = Date::now().as_millis();
+    // Bound cache lifetime and key it by URL so deployment trust-root changes
+    // and explicit rotation retries cannot reuse a previous issuer's keys.
+    if !force_refresh {
+        if let Ok(cache) = ACCOUNT_KEYS.lock() {
+            if let Some((_, _, keys)) = cache
+                .as_ref()
+                .filter(|(source, expiry, _)| source == url.as_str() && now < *expiry)
+            {
+                return Ok(keys.clone());
+            }
+        }
+    }
+    let source = url.to_string();
     let request = if force_refresh {
         let mut init = RequestInit::new();
         // cacheTtl 0 expires the entry immediately, so this request goes
@@ -249,8 +262,15 @@ async fn load_jwks(env: &Env, force_refresh: bool) -> std::result::Result<Vec<Jw
         .send()
         .await
         .map_err(|e| format!("JWKS fetch: {e}"))?;
+    if resp.status_code() != 200 {
+        return Err(format!("JWKS HTTP {}", resp.status_code()));
+    }
     let body = resp.text().await.map_err(|e| format!("JWKS body: {e}"))?;
-    parse_jwks(&body).map_err(|e| format!("fetched JWKS: {e:?}"))
+    let keys = parse_jwks(&body).map_err(|e| format!("fetched JWKS: {e:?}"))?;
+    if let Ok(mut cache) = ACCOUNT_KEYS.lock() {
+        *cache = Some((source, now.saturating_add(300_000), keys.clone()));
+    }
+    Ok(keys)
 }
 
 pub fn account_hex_from_sub(sub: &str) -> Option<String> {

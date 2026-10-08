@@ -5,8 +5,9 @@
 //! and the response returns; the call is delivered but the RESPONSE is
 //! lost (effect applied, caller times out); or the call is dropped
 //! entirely (no effect, caller times out). The explorer enumerates every
-//! combination across a run's decision points, so a passing property
-//! holds under every crash/loss interleaving the protocol admits.
+//! combination across the selected prefix of decision points. Decisions after
+//! that prefix default to successful delivery; the caller chooses the prefix
+//! whose crash/loss combinations it intends to cover.
 //!
 //! This is deliberately brute-force: runs in the suites keep decision
 //! points small (≤ 8 ⇒ ≤ 6561 schedules), which is exhaustive where a
@@ -29,7 +30,6 @@ pub enum Delivery {
 pub struct Schedule {
     choices: Vec<Delivery>,
     cursor: usize,
-    used: usize,
 }
 
 impl Schedule {
@@ -41,7 +41,6 @@ impl Schedule {
             .copied()
             .unwrap_or(Delivery::Ok);
         self.cursor += 1;
-        self.used = self.used.max(self.cursor);
         d
     }
 }
@@ -63,11 +62,7 @@ pub fn explore<F: Fn(&mut Schedule)>(points: usize, f: F) {
             n /= 3;
         }
         let printable = format!("{choices:?}");
-        let mut schedule = Schedule {
-            choices,
-            cursor: 0,
-            used: 0,
-        };
+        let mut schedule = Schedule { choices, cursor: 0 };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut schedule)));
         if let Err(e) = result {
             let msg = e

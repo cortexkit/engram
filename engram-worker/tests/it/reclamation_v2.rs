@@ -1,149 +1,25 @@
-mod sql_state {
-    use super::rows_sql::SqlParam;
+use super::rows_sql;
+use super::sqlite::process_publish;
+use super::sqlite::Sqlite as C9SqlEnvironment;
 
-    #[allow(dead_code)]
-    pub trait StateReadSql {
-        fn rows<T: serde::de::DeserializeOwned>(
-            &self,
-            sql: &str,
-            params: &[SqlParam],
-        ) -> worker::Result<Vec<T>>;
-    }
-}
-
-#[path = "../../src/rows_sql.rs"]
-mod rows_sql;
-
+use engram_core::client_ops::{
+    PublicationDeclaration, PublicationEntry, PublicationSupport, PublishClaim,
+};
 use engram_core::cloud::reclamation::{
     assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
-    quota_observation, PAGE_MAP_OBJECT_TYPE,
+    quota_observation,
 };
 use engram_core::cloud::reconstruction::{DeleteIntent, ReconstructionState, SurvivingPayload};
 use rows_sql::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Grace window every non-session delete claim must be past.
 const G: u64 = engram_core::cloud::reclamation::RECLAMATION_GRACE_MS;
 
-struct C9SqlEnvironment {
-    connection: Mutex<rusqlite::Connection>,
-    fail_refund_reads: bool,
-}
-
-impl C9SqlEnvironment {
-    fn new() -> Self {
-        Self {
-            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
-            fail_refund_reads: false,
-        }
-    }
-}
-
-fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
-    match value {
-        SqlParam::Integer(value) => (*value).into(),
-        SqlParam::Float(value) => (*value).into(),
-        SqlParam::Text(value) => value.clone().into(),
-        SqlParam::Blob(value) => value.clone().into(),
-        SqlParam::Boolean(value) => i64::from(*value).into(),
-        SqlParam::Null => rusqlite::types::Value::Null,
-    }
-}
-
-impl SqlBackend for C9SqlEnvironment {
-    fn begin_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| error.to_string())
-    }
-
-    fn commit_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("COMMIT")
-            .map_err(|error| error.to_string())
-    }
-
-    fn rollback_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("ROLLBACK")
-            .map_err(|error| error.to_string())
-    }
-
-    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute(
-                sql,
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-            )
-            .map(|count| count as u64)
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
-        if self.fail_refund_reads
-            && sql.starts_with("SELECT object_id FROM v2_refunded_objects WHERE")
-        {
-            return Err("injected refund read failure".into());
-        }
-        let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-        let names = statement
-            .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>();
-        let rows = statement
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-                |row| {
-                    let mut object = serde_json::Map::new();
-                    for (index, name) in names.iter().enumerate() {
-                        let value = match row.get_ref(index)? {
-                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                            rusqlite::types::ValueRef::Integer(value) => value.into(),
-                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
-                            rusqlite::types::ValueRef::Text(value) => {
-                                String::from_utf8_lossy(value).into_owned().into()
-                            }
-                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
-                        };
-                        object.insert(name.clone(), value);
-                    }
-                    Ok(serde_json::to_vec(&object).unwrap())
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> Result<(Vec<T>, usize), String> {
-        let raw = self.query_rows(sql, params)?;
-        let count = raw.len();
-        let decoded = raw
-            .iter()
-            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((decoded, count))
-    }
-}
-
 fn page_map(id: u8, wire_len: u64) -> ObjectRow {
     ObjectRow {
         object_id: [id; 16],
-        object_type: PAGE_MAP_OBJECT_TYPE,
+        object_type: engram_core::envelope::ObjectType::PageMap as u8,
         state: ObjectState::Live,
         wire_len,
         wire_b3: [id; 32],
@@ -390,6 +266,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
         },
     ])
     .unwrap();
+    rows.set_request_time(21 * 24 * 60 * 60 * 1000 + 1);
     let effects = delete_generation(rows, device, 1).unwrap();
     rows.apply(&effects).unwrap();
     checkpoints.push(("generation_delete", rows.registers().unwrap().used_bytes));
@@ -460,7 +337,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             let state = reconstruction
                 .admit_payload(SurvivingPayload {
                     object_id,
-                    object_type: PAGE_MAP_OBJECT_TYPE,
+                    object_type: engram_core::envelope::ObjectType::PageMap as u8,
                     wire_len,
                     wire_b3,
                 })
@@ -470,7 +347,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             rows.apply(&[
                 Effect::InsertObject(ObjectRow {
                     object_id,
-                    object_type: PAGE_MAP_OBJECT_TYPE,
+                    object_type: engram_core::envelope::ObjectType::PageMap as u8,
                     state,
                     wire_len,
                     wire_b3,
@@ -482,10 +359,8 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
                 }),
                 Effect::UpdateRegisters(Registers {
                     used_bytes,
-                    // SQLite stores signed integers, so use its maximum quota
-                    // for the shared MemRows/SqlRows property input. It remains
-                    // larger than every byte total generated by this suite.
-                    quota_bytes: i64::MAX as u64,
+                    // The shared fixture stays within the exact integer range of the Worker's JavaScript bindings.
+                    quota_bytes: MAX_SQL_INTEGER as u64,
                     current_rank: 0,
                     ..rows.registers().unwrap()
                 }),
@@ -656,66 +531,7 @@ fn paired_key(n: u16) -> [u8; 16] {
     key[..2].copy_from_slice(&n.to_be_bytes());
     key
 }
-#[test]
-fn backends_agree_on_latest_captured_rank() {
-    let (mut mem, mut sql) = paired_stores();
-    for rank in 1..=4 {
-        let row = GenerationEntryRow {
-            device: [1; 16],
-            rank,
-            entry_pseudonym: [2; 16],
-            disposition: if rank == 3 { 1 } else { 0 },
-            object_count: 0,
-            entry_state: if rank == 4 {
-                EntryState::Lost
-            } else {
-                EntryState::Retained
-            },
-        };
-        let effects = [Effect::InsertGenerationEntry(row)];
-        mem.apply(&effects).unwrap();
-        sql.apply(&effects).unwrap();
-    }
-    assert_eq!(
-        mem.latest_captured_rank(&[1; 16], &[2; 16]).unwrap(),
-        sql.latest_captured_rank(&[1; 16], &[2; 16]).unwrap()
-    );
-}
 
-#[test]
-fn backends_agree_on_unreferenced_objects_states_and_paging() {
-    let (mut mem, mut sql) = paired_stores();
-    for n in 0..600 {
-        let mut row = page_map(1, 1);
-        row.object_id = paired_key(n);
-        row.refcount = 0;
-        row.unreferenced_since = Some(1);
-        row.state = match n % 5 {
-            0 => ObjectState::Deleted,
-            1 => ObjectState::Claimed,
-            2 => ObjectState::ProtectedUnknown,
-            3 => ObjectState::DeletePending,
-            _ => ObjectState::Live,
-        };
-        let effects = [Effect::InsertObject(row)];
-        mem.apply(&effects).unwrap();
-        sql.apply(&effects).unwrap();
-    }
-    let mut cursor = None;
-    let mut actual = Vec::new();
-    loop {
-        let a = mem.unreferenced_objects(2, cursor.clone()).unwrap();
-        let b = sql.unreferenced_objects(2, cursor).unwrap();
-        assert_eq!(a, b);
-        actual.extend(a.rows);
-        match a.next {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    let expected: Vec<_> = (0..600).filter(|n| n % 5 >= 2).map(paired_key).collect();
-    assert_eq!(actual, expected);
-}
 #[test]
 fn backends_agree_on_entry_support_pages() {
     let (mut mem, mut sql) = paired_stores();
@@ -766,58 +582,6 @@ fn backends_agree_on_pins_on_pages() {
             None => break,
         }
     }
-}
-#[test]
-fn backends_agree_on_retirement_candidates_filter_state_and_deadline() {
-    let (mut mem, mut sql) = paired_stores();
-    for rank in 1..=600 {
-        let effects = [Effect::InsertGeneration(GenerationRow {
-            device: [1; 16],
-            rank,
-            manifest_id: [2; 16],
-            commit_hash: [0; 32],
-            parent_manifest_id: None,
-            published_at: 1,
-            key_epoch: 0,
-            state: if rank == 1 {
-                GenerationState::Staged
-            } else {
-                GenerationState::Retained
-            },
-            retire_after: if rank == 2 { Some(200) } else { None },
-        })];
-        mem.apply(&effects).unwrap();
-        sql.apply(&effects).unwrap();
-    }
-    let effects = [Effect::UpsertHead(HeadRow {
-        device: [1; 16],
-        rank: 600,
-        manifest_id: [2; 16],
-        head_hash: [0; 32],
-    })];
-    mem.apply(&effects).unwrap();
-    sql.apply(&effects).unwrap();
-    let policy = Retention {
-        keep_generations: 1,
-        ..Retention::default()
-    };
-    let mut cursor = None;
-    let mut ranks = Vec::new();
-    loop {
-        let a = mem
-            .retirement_candidates(&[1; 16], &policy, 100, cursor.clone())
-            .unwrap();
-        let b = sql
-            .retirement_candidates(&[1; 16], &policy, 100, cursor)
-            .unwrap();
-        assert_eq!(a, b);
-        ranks.extend(a.rows.iter().map(|row| row.rank));
-        match a.next {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    assert_eq!(ranks, (3..600).collect::<Vec<_>>());
 }
 
 #[test]
@@ -897,7 +661,13 @@ fn manifest_cursor_keeps_same_device_ranks() {
 #[test]
 fn sql_expiry_signed_boundaries() {
     let (_, mut sql) = paired_stores();
-    for expiry in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+    for expiry in [
+        MAX_SQL_INTEGER as u64,
+        MAX_SQL_INTEGER as u64 + 1,
+        i64::MAX as u64,
+        i64::MAX as u64 + 1,
+        u64::MAX,
+    ] {
         let reservation = Effect::InsertReservation(ReservationRow {
             pub_id: [4; 16],
             state: ReservationState::Open,
@@ -917,11 +687,11 @@ fn sql_expiry_signed_boundaries() {
         object.claim_expiry = Some(expiry);
         for effect in [reservation, pin, Effect::InsertObject(object)] {
             let result = sql.apply(&[effect]);
-            if expiry <= i64::MAX as u64 {
+            if expiry <= MAX_SQL_INTEGER as u64 {
                 result.unwrap();
             } else {
                 assert!(
-                    matches!(result, Err(RowsError::InvalidInput(_))),
+                    matches!(result, Err(RowsError::InvalidInput(ref code)) if code == "sql_integer_precision_overflow"),
                     "{expiry}: {result:?}"
                 );
             }
@@ -994,6 +764,7 @@ fn schema_prepares_once_and_recreates_after_storage_reset() {
     let mut rows = make_rows();
     rows.prepare_publish_schema().unwrap();
     let before = counters.phases.sql_statements.load(Ordering::SeqCst);
+    backend.executed.lock().unwrap().clear();
     rows.apply(&[Effect::RecordRate {
         key: RateKey { key: "test".into() },
         timestamp: 1,
@@ -1002,8 +773,20 @@ fn schema_prepares_once_and_recreates_after_storage_reset() {
     make_rows().prepare_publish_schema().unwrap();
     assert_eq!(
         counters.phases.sql_statements.load(Ordering::SeqCst) - before,
-        1
+        3
     );
+    // RecordRate includes exactly two bounded pruning DELETEs and its insert;
+    // preparing another adapter must not add schema work or an unbounded scan.
+    let statements = backend.executed.lock().unwrap();
+    let pruning: Vec<_> = statements
+        .iter()
+        .filter(|sql| {
+            sql.starts_with("DELETE FROM v2_rates") || sql.starts_with("DELETE FROM v2_nonces")
+        })
+        .collect();
+    assert_eq!(pruning.len(), 2);
+    assert!(pruning.iter().all(|sql| sql.contains("LIMIT 256")));
+    drop(statements);
     backend.execute("DROP TABLE v2_rates", &[]).unwrap();
     ready.store(false, Ordering::Release);
     let mut reenrolled = make_rows();

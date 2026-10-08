@@ -10,7 +10,7 @@
 //! the in-memory account-DO model enforces them today, the Worker/DO
 //! port will inherit both.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::control::RosterState;
 
@@ -134,47 +134,6 @@ pub fn parse_token_head_cas_body(body: &[u8]) -> Result<TokenHeadCasBody, ReqErr
     TokenHeadCasBody::decode(body)
 }
 
-impl TokenHeadCasBody {
-    pub fn from_bytes(body: &[u8]) -> Result<Self, ReqError> {
-        Self::decode(body)
-    }
-}
-
-impl Operation {
-    pub fn parse_body(self, body: &[u8]) -> Result<Option<TokenHeadCasBody>, ReqError> {
-        match self {
-            Self::TokenHeadCas => Ok(Some(TokenHeadCasBody::decode(body)?)),
-            Self::GenesisCreate
-            | Self::ControlHeadCas
-            | Self::ManifestHeadCas
-            | Self::ObjectReserve
-            | Self::ObjectCommit
-            | Self::GcPlanSubmit
-            | Self::GcUnquarantine
-            | Self::LeaseAcquire
-            | Self::LeaseRenew
-            | Self::LeaseRelease
-            | Self::QuotaReserve
-            | Self::JournalIntentAppend
-            | Self::DoReseed
-            | Self::AccountPurgeRequest
-            | Self::RestorePin
-            | Self::ReseedConfirm
-            | Self::ReseedOverride
-            | Self::RestorePinRelease
-            | Self::SessionRootsAttest
-            | Self::DeviceAuth
-            | Self::QuotaAdjust
-            | Self::ManifestRetire
-            | Self::ManifestRescue
-            | Self::RetentionPolicySet
-            | Self::RegisterHistorical
-            | Self::RegistrationComplete
-            | Self::MigrationExclude => Ok(None),
-        }
-    }
-}
-
 impl Operation {
     pub fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
@@ -246,12 +205,6 @@ impl Operation {
         ]
     }
 
-    /// Retirement Q and D are body phases of `ManifestRetire`, not separate
-    /// operation values. This helper documents that wire-level distinction.
-    pub const fn is_manifest_retire(self) -> bool {
-        matches!(self, Self::ManifestRetire)
-    }
-
     /// Ops validated by a typed BOOTSTRAP predicate instead of
     /// roster-membership-at-current-head (REQ-2A-4(b)).
     pub fn is_bootstrap(self) -> bool {
@@ -265,6 +218,8 @@ pub struct SignedReq {
     pub operation: Operation,
     pub resource_id: [u8; 32],
     pub body_digest: [u8; 32],
+    /// Retained as part of the signed v1 wire format even though gateways do
+    /// not consume it for deduplication; removing it would change signatures.
     pub idempotency_key: [u8; 16],
     pub nonce: [u8; 24],
     pub expiry_do_ms: u64,
@@ -374,8 +329,8 @@ pub fn req_to_bytes(r: &SignedReq) -> Vec<u8> {
     w
 }
 
-/// Strict decode: exact length, known fmt + operation. The round-trip
-/// re-encode check makes non-canonical encodings unrepresentable.
+/// Decode the fixed-width envelope: exact length and known fmt + operation
+/// leave no alternate integer or field encodings.
 pub fn req_from_bytes(wire: &[u8]) -> Option<SignedReq> {
     const LEN: usize = 1 + 16 + 1 + 32 + 32 + 16 + 24 + 8 + 32 + 4 + 32 + 64;
     if wire.len() != LEN || wire[0] != crate::fmt::ENGRAM_FMT {
@@ -421,7 +376,7 @@ pub enum ReqError {
     /// Envelope names a control head other than the verifier's current
     /// head (STALE_CONTROL_HEAD) — closes the revocation race.
     StaleControlHead,
-    /// Envelope generation older than the verifier's
+    /// Envelope generation differs from the verifier's current generation
     /// (STALE_GENERATION, REQ-2A-7b).
     StaleGeneration,
     /// Body bytes don't hash to body_digest.
@@ -431,9 +386,6 @@ pub enum ReqError {
     MalformedTokenBody,
 }
 
-/// Stateless verification (REQ-2A-4 a–c): signature, authorization
-/// predicate, head freshness, generation fence, body binding. The
-/// nonce/expiry ledger checks (d) live with the DO state.
 /// Verify the envelope's cryptographic binding only: account, body
 /// digest, and Ed25519 signature over the canonical bytes. Membership /
 /// head / generation policy is layered on top by the callers below.
@@ -458,12 +410,14 @@ fn verify_req_crypto(req: &SignedReq, body: &[u8], roster: &RosterState) -> Resu
     );
     let vk = VerifyingKey::from_bytes(&req.signer_pubkey).map_err(|_| ReqError::BadSignature)?;
     let sig = Signature::from_slice(&req.sig).map_err(|_| ReqError::BadSignature)?;
-    if vk.verify(&digest(&canonical), &sig).is_err() {
+    if vk.verify_strict(&digest(&canonical), &sig).is_err() {
         return Err(ReqError::BadSignature);
     }
     Ok(())
 }
 
+/// Stateless signature, account/body binding, head, membership and generation
+/// checks. Gateways enforce nonce and expiry before dispatching mutations.
 pub fn verify_req(
     req: &SignedReq,
     body: &[u8],
@@ -473,70 +427,11 @@ pub fn verify_req(
     verify_req_crypto(req, body, roster)?;
 
     if !req.operation.is_bootstrap() {
-        // Ordinary ops: unrevoked member AT the current head, envelope
-        // must name that exact head.
-        //
-        // THIS ORDER PICKS WHICH ORACLE TO EXPOSE, and the choice is
-        // deliberate. `verify_req_crypto` above verifies the signature
-        // against the key the REQUEST CARRIES and never consults the roster,
-        // so an unenrolled caller can self-sign an envelope with a fresh
-        // keypair and reach whichever of these two checks comes first.
-        // Head-before-membership means such a caller learns only "stale
-        // head" and never whether a key is enrolled; the refusal must
-        // therefore stay opaque, since a refusal carrying the current head
-        // would make any route reachable without a bearer — including the
-        // bearer-less device-auth mint — an unauthenticated oracle for it,
-        // while /chain, the legitimate read, is bearer-gated.
-        // Membership-before-head would trade that away for the opposite
-        // disclosure: an unenrolled caller would learn its key is unknown.
-        // NEITHER ORDER HIDES BOTH. The membership oracle is judged the more
-        // valuable secret because a device key is the account's authority,
-        // while the head is already known to every enrolled device.
-        //
-        // The cost is that a device holding a stale head cannot be told the
-        // current one, so it cannot mint and cannot read the chain that
-        // would teach it — recoverable only with an account JWT. That is not
-        // theoretical: it stranded a live deployment once, when an operation
-        // advanced the chain and failed before persisting the new head. The
-        // device then refused every request until a human logged in.
-        //
-        // DO NOT REVERSE THE ORDER TO FIX THAT. It is load-bearing against
-        // replay, which is not obvious from here because the protection is
-        // incidental to the sequence. This function checks neither envelope
-        // expiry nor nonce reuse — both live in the gateway's
-        // `consume_authorization_nonce`, which every handler calls only
-        // AFTER this returns. So a replayed envelope from an enrolled signer
-        // passes crypto, and today stops at the head check having disclosed
-        // nothing. Under membership-first it would PASS membership, because
-        // the signer really is enrolled — possession is not what membership
-        // proves — and reach the head disclosure. Freshness sits behind the
-        // check that refuses it, so that replay window is unbounded: one
-        // captured envelope would become a permanent oracle for the current
-        // head. In this design the server sees every envelope ever sent, and
-        // a compromised server is the adversary these checks exist for.
-        //
-        // ON THE REPLAY ARGUMENT ABOVE, corrected 2026-08-06 after reading
-        // the caller rather than reasoning from this function: FRESHNESS AND
-        // NONCE ARE ALREADY CHECKED AHEAD OF THIS. `process_with_seed` is the
-        // single entry for every signed operation and tests both before it
-        // dispatches, so a replayed envelope is refused for its nonce and an
-        // expired one for its expiry, whatever their head says. Pinned by
-        // `freshness_and_nonce_are_checked_before_the_head_check`.
-        //
-        // So the objection to disclosing the head here is NOT an unbounded
-        // replay oracle. It is narrower and still real: `verify_req_crypto`
-        // above verifies against the key the request CARRIES, so a stranger
-        // can self-sign a FRESH envelope and reach this check, and a refused
-        // request does not consume its nonce — the insert runs only after a
-        // handler succeeds. The window is therefore bounded by the envelope's
-        // own expiry (capped at MAX_ENVELOPE_WINDOW_MS) rather than closed by
-        // nonce consumption. Disclosure would be an unauthenticated read of
-        // the account's head, repeatable within that window.
-        //
-        // That is the actual trade to argue, and it is a smaller one than the
-        // comment previously claimed. Still a protocol change to be reviewed
-        // as one, not a local edit — but the argument against it should be
-        // the one that survives reading the caller.
+        // Head freshness precedes membership so a fresh self-signed request
+        // with a stale head does not reveal whether its key is enrolled. Keep
+        // refusals opaque: returning the current head would make this check an
+        // unauthenticated read. Gateway expiry/nonce checks bound replay before
+        // dispatch; they are not performed by this stateless verifier.
         if req.control_head != roster.head {
             return Err(ReqError::StaleControlHead);
         }
@@ -560,6 +455,32 @@ pub fn verify_req(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_regression_weak_request_signature_rejects() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let roster = RosterState::default();
+        let mut req = sign_req(
+            &key,
+            [0; 16],
+            Operation::GenesisCreate,
+            [0; 32],
+            b"",
+            [0; 16],
+            [0; 24],
+            1,
+            [0; 32],
+            0,
+        );
+        req.signer_pubkey = [0; 32];
+        req.signer_pubkey[0] = 1;
+        req.sig = [0; 64];
+        req.sig[0] = 1;
+        assert_eq!(
+            verify_req_crypto(&req, b"", &roster),
+            Err(ReqError::BadSignature)
+        );
+    }
     use crate::control::{sign_record, verify_chain, RecordBody};
 
     fn key(seed: u8) -> SigningKey {
@@ -726,17 +647,8 @@ mod tests {
                 1,
             );
             assert_eq!(req_from_bytes(&req_to_bytes(&request)), Some(request));
-            if *operation == Operation::TokenHeadCas {
-                assert!(operation
-                    .parse_body(&[TokenHeadCasSubtype::ForcedRetire as u8])
-                    .is_ok());
-            } else {
-                assert_eq!(operation.parse_body(b"phase-body"), Ok(None));
-            }
         }
         assert!(Operation::from_u8(28).is_none());
-        assert!(Operation::ManifestRetire.is_manifest_retire());
-        assert!(!Operation::ManifestRescue.is_manifest_retire());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());

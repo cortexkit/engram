@@ -9,6 +9,75 @@
 use super::*;
 use rows_sql::AccountRows;
 use worker::{Method, Request, Response, Result};
+#[derive(Default)]
+pub(super) struct VerifiedFoldCache(
+    std::cell::RefCell<Option<(u64, engram_core::control::RosterFold)>>,
+);
+impl VerifiedFoldCache {
+    fn load(
+        &self,
+        rows: &impl rows_sql::AccountRows,
+    ) -> rows_sql::R<(engram_core::control::RosterFold, bool)> {
+        let head = rows.control_head()?;
+        let generation = rows.registers()?.account_generation;
+        if let Some((_, fold)) = self
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|(cached_generation, fold)| {
+                *cached_generation == generation && fold.state().head == head
+            })
+        {
+            return Ok((fold.clone(), true));
+        }
+        let mut fold = engram_core::control::RosterFold::default();
+        for record in rows_sql::stored_control_chain(rows)? {
+            fold.push(&record).map_err(|_| {
+                rows_sql::RowsError::InvalidInput("stored_control_chain_invalid".into())
+            })?;
+        }
+        if fold.state().head != head {
+            return Err(rows_sql::RowsError::InvalidInput(
+                "stored_control_head_mismatch".into(),
+            ));
+        }
+        self.remember(generation, fold.clone());
+        Ok((fold, false))
+    }
+    fn remember(&self, generation: u64, fold: engram_core::control::RosterFold) {
+        // A speculative append is safe: a failed transaction leaves a different
+        // durable head, so no subsequent request can hit this cache entry.
+        *self.0.borrow_mut() = Some((generation, fold));
+    }
+}
+
+fn verified_fold(
+    rows: &impl rows_sql::AccountRows,
+    cache: Option<&VerifiedFoldCache>,
+) -> rows_sql::R<engram_core::control::RosterFold> {
+    match cache {
+        Some(cache) => cache.load(rows).map(|(fold, _)| fold),
+        None => VerifiedFoldCache::default()
+            .load(rows)
+            .map(|(fold, _)| fold),
+    }
+}
+fn require_enrolled(rows: &impl rows_sql::AccountRows, device: &[u8; 16]) -> rows_sql::R<()> {
+    if rows.roster()?.devices.contains(device) {
+        Ok(())
+    } else {
+        Err(rows_sql::RowsError::Conflict("device_not_enrolled".into()))
+    }
+}
+pub(super) async fn dispatch_sync<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Result<Response> {
+    sync_routes::dispatch(req, rows, account_do)
+        .await
+        .unwrap_or_else(|| Response::error("not found", 404))
+}
 
 #[path = "agent_sync_routes.rs"]
 mod agent_sync_routes;
@@ -157,10 +226,6 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
                 *pub_id,
                 reservation.expires_at,
             );
-            rows.refuse_receipt_while_purging()
-                .map_err(|error| Error::RustError(error.to_string()))?;
-            rows.record_receipt_deadline(reservation.expires_at)
-                .map_err(|error| Error::RustError(error.to_string()))?;
             let receipt = ClaimReceipt::sign(
                 &key,
                 engram_core::client_ops::ReceiptDomain::Publish,
@@ -202,7 +267,7 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
 /// path cost an afternoon with no way in from outside, because the one tool that
 /// shows worker exceptions needs a network path that was itself unavailable.
 ///
-/// The strings are ours: route names and our own error text, never caller data.
+/// Log details with a correlation id; clients receive only the route and code.
 fn named(route: &str, response: Result<Response>) -> Result<Response> {
     match response {
         Ok(response) => Ok(response),
@@ -228,6 +293,11 @@ async fn record_edge_meter<B: rows_sql::SqlBackend + 'static>(
         .await;
     }
     if account_do.test_refuse_meter.get() {
+        // The runtime fixture observes completion before changing the refusal
+        // flag, so a deferred meter cannot slip into the next test phase.
+        account_do
+            .test_meter_refusals
+            .set(account_do.test_meter_refusals.get() + 1);
         return Response::error("meter refused for the test", 503);
     }
     let Ok(delta) = req.json::<rows_sql::metering::MeterDelta>().await else {
@@ -257,6 +327,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             path.trim_matches('/').split('/').nth(2),
             Some("identity-log" | "claim")
         ) {
+            worker::console_error!("agent sync schema unavailable: {error}");
             return Some(
                 Response::from_json(&serde_json::json!({"error":"unavailable"}))
                     .map(|r| r.with_status(503)),
@@ -297,6 +368,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             session_routes::settle(req, rows, account_do).await,
         ));
     }
+    if matches!(req.method(), Method::Post | Method::Delete) && !crate::is_agent_sync_path(&path) {
+        if let Some(device) = req
+            .headers()
+            .get(crate::DEVICE_PSEUDONYM_HEADER)
+            .ok()
+            .flatten()
+            .and_then(|value| hex_to_array::<16>(&value))
+        {
+            if let Err(error) = require_enrolled(rows, &device) {
+                return Some(match error {
+                    rows_sql::RowsError::Conflict(code) => crate::typed_error(403, &code),
+                    error => crate::internal_error("device roster", &error),
+                });
+            }
+        }
+    }
     if let Some(response) = agent_sync_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
@@ -327,9 +414,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let Some(response) = read_routes::dispatch(req, rows) {
         return Some(named("read", response));
     }
-    if let Some(response) = sync_routes::dispatch(req, rows, account_do).await {
-        return Some(named("sync", response));
-    }
     if let Some(response) = reclamation_routes::dispatch(req, rows, account_do).await {
         return Some(named("reclamation", response));
     }
@@ -338,12 +422,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         // advances only across I/O, so these split waiting time, not CPU time.
         let mut timing = engram_core::client_ops::PublishTiming::default();
         let route_started = rows_sql::wall_clock_ms();
-        if let Err(error) = rows.prepare_publish_schema() {
-            return Some(Response::error(
-                format!("publish storage unavailable: {error}"),
-                500,
-            ));
-        }
         let decode_started = rows_sql::wall_clock_ms();
         timing.sql_read_ms = decode_started.saturating_sub(route_started);
         let body = match req.bytes().await {
@@ -460,7 +538,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 checks.push((*object_id, binding));
             }
             use futures_util::StreamExt;
-            let is_test_binding = account_do.env.var("TEST_ROW_COUNTERS").is_ok();
+            let is_test_binding = account_do
+                .env
+                .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+                .is_ok();
             let test_concurrency = crate::objects::TestHeadConcurrency::default();
             let r2_started = rows_sql::wall_clock_ms();
             let results =
@@ -549,6 +630,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let transaction_started = rows_sql::wall_clock_ms();
         let result = account_do
             .in_row_transaction(rows, move |publish_rows| {
+                require_enrolled(&*publish_rows, &authenticated_device)?;
                 if publish_rows.registers()?.purging {
                     return Err(rows_sql::RowsError::Conflict("purge_in_progress".into()));
                 }
@@ -561,10 +643,23 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 // `Ok(Err(_))`: its abort batch must commit with this
                 // transaction, so it leaves the closure as success and is
                 // turned back into the refusal only after the commit.
+                let receipt_expiry = match &request {
+                    rows_sql::PublishRequest::ClaimBatch { pub_id, .. } => Some(
+                        publish_rows
+                            .reservation(pub_id)?
+                            .ok_or_else(|| rows_sql::RowsError::NotFound("reservation".into()))?
+                            .expires_at,
+                    ),
+                    _ => None,
+                };
                 let reply = match rows_sql::process_publish_outcome(publish_rows, request, now)? {
                     Ok(reply) => reply,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
+                if let Some(expiry) = receipt_expiry {
+                    publish_rows.refuse_receipt_while_purging()?;
+                    publish_rows.record_receipt_deadline(expiry)?;
+                }
                 if let rows_sql::PublishReply::Claimed { uploads, .. } = &reply {
                     // Buffered in the claim's own transaction: a batch that
                     // commits is counted exactly once, and a replay of it
@@ -611,9 +706,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 error @ (rows_sql::RowsError::CapacityExceeded { .. }
                 | rows_sql::RowsError::InvalidInput(_)),
             ) => Response::error(error.to_string(), 400),
-            Err(
-                rows_sql::RowsError::NotFound(message) | rows_sql::RowsError::Conflict(message),
-            ) => Response::error(message, 409),
+            Err(rows_sql::RowsError::NotFound(message)) => crate::typed_error(404, &message),
+            Err(rows_sql::RowsError::Conflict(message)) => crate::typed_error(409, &message),
             Err(rows_sql::RowsError::SessionClaimSeqConflict { watermark }) => Response::from_json(
                 &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
             )
@@ -706,4 +800,74 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         "migration_pending_count": state_counts["migration_pending_count"],
     });
     Some(Response::from_json(&payload))
+}
+
+#[cfg(test)]
+mod fold_cache_tests {
+    use super::*;
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+    #[test]
+    fn changed_chain_or_generation_never_reuses_a_cached_fold() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let device = [1; 16];
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &key,
+            RecordBody::Genesis {
+                account_id: [2; 16],
+                keyset_id: [3; 16],
+                device_pseudonym: device,
+                recovery_authority_pubkey: [4; 32],
+                bmk_commitment: [5; 32],
+                wrapper_locator: [6; 32],
+                ts: 1,
+            },
+        );
+        let mut rows = rows_sql::MemRows::new();
+        rows.apply(&[
+            rows_sql::Effect::InsertChain(rows_sql::ChainRow {
+                seq: 0,
+                wire: record_to_bytes(&genesis),
+            }),
+            rows_sql::Effect::SetControlHead(record_hash(&genesis)),
+        ])
+        .unwrap();
+        let cache = VerifiedFoldCache::default();
+        assert!(!cache.load(&rows).unwrap().1);
+        assert!(cache.load(&rows).unwrap().1);
+        let other = ed25519_dalek::SigningKey::from_bytes(&[10; 32]);
+        let append = sign_record(
+            record_hash(&genesis),
+            1,
+            &key,
+            RecordBody::RosterAdd {
+                new_pubkey: other.verifying_key().to_bytes(),
+                device_pseudonym: [7; 16],
+                ts: 2,
+            },
+        );
+        rows.apply(&[
+            rows_sql::Effect::InsertChain(rows_sql::ChainRow {
+                seq: 1,
+                wire: record_to_bytes(&append),
+            }),
+            rows_sql::Effect::SetControlHead(record_hash(&append)),
+        ])
+        .unwrap();
+        let (loaded, hit) = cache.load(&rows).unwrap();
+        assert!(!hit, "a head that moved elsewhere must be reverified");
+        assert_eq!(
+            loaded.state(),
+            &engram_core::control::verify_chain(&[genesis, append]).unwrap()
+        );
+        let mut registers = rows.registers().unwrap();
+        registers.account_generation += 1;
+        rows.apply(&[rows_sql::Effect::UpdateRegisters(registers)])
+            .unwrap();
+        assert!(
+            !cache.load(&rows).unwrap().1,
+            "generation changes invalidate the cache even at the same head"
+        );
+    }
 }

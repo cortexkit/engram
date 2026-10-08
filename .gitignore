@@ -19,3 +19,6 @@ staging/
 # of git; this root rule keeps it out of index corpora that walk ignore files
 # from the root and do not descend into an ignored subtree.
 engram-worker/build/
+
+# Wrangler writes the Cloudflare account id and owner email here.
+.wrangler/

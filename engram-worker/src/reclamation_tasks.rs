@@ -42,6 +42,8 @@ pub const REVOKE_PAGE_ROWS: usize = 64;
 pub const DEMOTION_SUPPORT_BUDGET: usize = 256;
 /// Entries examined per demotion page.
 pub const DEMOTION_ENTRY_BUDGET: usize = 64;
+/// Device/generation transitions, including skips, per demotion alarm.
+pub const DEMOTION_WALK_BUDGET: usize = 32;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -75,6 +77,7 @@ fn blob(bytes: &[u8]) -> SqlParam {
 }
 
 fn int(value: u64) -> SqlParam {
+    // An out-of-range sentinel is rejected by the executor's named precision check, never persisted.
     SqlParam::Integer(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
@@ -230,23 +233,6 @@ impl<B: SqlBackend> SqlRows<B> {
             .map(|row| row.account.clone()))
     }
 
-    /// Newest `Captured` rank of `entry` for `device` among RETAINED
-    /// generations (§7.3 per-(device, entry) floor). A staged generation is
-    /// excluded: its roster is not a copy until it commits, and counting it
-    /// would release the committed copy's floor for a staging that may expire.
-    fn retained_latest_captured_rank(
-        &self,
-        device: &Pseudonym,
-        entry: &[u8; 16],
-    ) -> R<Option<u64>> {
-        Ok(self
-            .scalar(
-                "SELECT MAX(ge.rank) AS value FROM v2_generation_entries ge JOIN v2_generations g ON g.device=ge.device AND g.rank=ge.rank WHERE ge.device=? AND ge.entry_pseudonym=? AND ge.disposition=0 AND ge.entry_state<>5 AND g.state=1",
-                &[blob(device), blob(entry)],
-            )?
-            .map(|rank| rank as u64))
-    }
-
     /// True when an unexpired restore pin covers the generation (§7.3: "any
     /// generation or entry under a restore pin is never retired").
     fn generation_pinned(&self, device: &Pseudonym, rank: u64, now: u64) -> R<bool> {
@@ -258,8 +244,8 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 /// Arm, without ever pushing back, every reclamation task whose work exists.
-/// Each probe is one indexed existence check, so this runs after every request
-/// and alarm; `INSERT OR IGNORE` leaves an armed task's deadline alone.
+/// Each indexed existence probe is used only for compatibility backfill when
+/// a Durable Object instance first prepares its alarm schedule.
 pub fn ensure_reclamation_tasks<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     let arms: [(TaskKind, &str); 6] = [
         (
@@ -321,20 +307,6 @@ fn reclamation_kind_list() -> String {
         .map(|kind| task_kind_code(*kind).to_string())
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Earliest deadline among reclamation tasks, for the alarm re-arm. One
-/// statement over at most six task rows: this runs after every request.
-pub fn earliest_reclamation_deadline<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
-    Ok(rows
-        .scalar(
-            &format!(
-                "SELECT MIN(deadline) AS value FROM v2_tasks WHERE kind IN ({})",
-                reclamation_kind_list()
-            ),
-            &[],
-        )?
-        .map(|deadline| deadline.max(0) as u64))
 }
 
 /// `/state` view of the scheduler: each armed reclamation task and its
@@ -568,9 +540,11 @@ fn next_demotion_generation<B: SqlBackend>(
     else {
         return Ok(None);
     };
-    let published_before = registers.retention_keep_days.map_or(u64::MAX, |days| {
-        now.saturating_sub(u64::from(days).saturating_mul(DAY_MS))
-    });
+    let published_before = registers
+        .retention_keep_days
+        .map_or(MAX_SQL_INTEGER as u64, |days| {
+            now.saturating_sub(u64::from(days).saturating_mul(DAY_MS))
+        });
     Ok(rows
         .scalar(
             "SELECT rank AS value FROM v2_generations WHERE device=? AND state=1 AND rank>=? AND rank<? AND published_at<=? ORDER BY rank LIMIT 1",
@@ -600,21 +574,27 @@ fn next_device<B: SqlBackend>(
         .transpose()
 }
 
-/// Whether the per-(device, entry) floor keeps `entry` in generation `rank`:
-/// true when `rank` is the newest retained generation that captured it,
-/// unless a human `ReleaseEntryFloor` named exactly that rank.
 fn entry_floor_holds<B: SqlBackend>(
     rows: &SqlRows<B>,
     device: &Pseudonym,
     rank: u64,
-    entry: &[u8; 16],
-) -> R<bool> {
-    if rows.retained_latest_captured_rank(device, entry)? != Some(rank) {
-        return Ok(false);
+    entries: &[GenerationEntryRow],
+) -> R<std::collections::BTreeSet<[u8; 16]>> {
+    let mut held = std::collections::BTreeSet::new();
+    for entries in entries.chunks(SQL_BIND_PARAM_CAP - 2) {
+        let mut params = vec![blob(device)];
+        params.extend(entries.iter().map(|entry| blob(&entry.entry_pseudonym)));
+        params.push(int(rank));
+        let sql = format!("WITH latest AS (SELECT ge.device,ge.entry_pseudonym,MAX(ge.rank) AS rank FROM v2_generation_entries ge JOIN v2_generations g ON g.device=ge.device AND g.rank=ge.rank WHERE ge.device=? AND ge.entry_pseudonym IN ({}) AND ge.disposition=0 AND ge.entry_state<>5 AND g.state=1 GROUP BY ge.device,ge.entry_pseudonym) SELECT latest.entry_pseudonym AS object_id FROM latest LEFT JOIN v2_floor_releases f ON f.device=latest.device AND f.entry_pseudonym=latest.entry_pseudonym WHERE latest.rank=? AND (f.rank IS NULL OR f.rank<>latest.rank)",vec!["?";entries.len()].join(","));
+        for row in rows
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(&sql, &params)
+            .map_err(storage)?
+        {
+            held.insert(fixed(row.object_id.clone(), "entry floor")?);
+        }
     }
-    Ok(rows
-        .floor_release(device, entry)?
-        .is_none_or(|release| release.rank != rank))
+    Ok(held)
 }
 
 /// One support-row page of an entry's demotion, as §4 "entry retirement":
@@ -631,11 +611,16 @@ fn demote_support_page<B: SqlBackend>(
     let page = rows.entry_support(device, rank, entry, after)?;
     let mut effects = Vec::with_capacity(page.rows.len() * 3);
     let count = page.rows.len();
-    for object_id in page.rows {
-        let support = rows
-            .support(device, rank, &IdSet::new(vec![object_id])?)?
-            .into_iter()
-            .next()
+    let ids = IdSet::new(page.rows.clone())?;
+    let support = rows
+        .support(device, rank, &ids)?
+        .into_iter()
+        .map(|row| (row.object_id, row))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let objects = rows.objects(&ids)?;
+    for (object_id, object) in page.rows.into_iter().zip(objects) {
+        let support = support
+            .get(&object_id)
             .ok_or_else(|| RowsError::Conflict("entry support has no support row".into()))?;
         if support.active_entries == 0 {
             return Err(RowsError::Conflict(
@@ -649,7 +634,7 @@ fn demote_support_page<B: SqlBackend>(
             delta: -1,
         });
         if support.active_entries == 1 {
-            let refcount = rows.object(&object_id)?.map_or(0, |object| object.refcount);
+            let refcount = object.map_or(0, |object| object.refcount);
             effects.push(Effect::UpdateObjectRefcount {
                 id: object_id,
                 delta: -1,
@@ -691,7 +676,18 @@ pub fn demotion_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<PageRe
     let mut support_budget = DEMOTION_SUPPORT_BUDGET;
     let mut quarantined_any = false;
 
+    let mut walk_budget = DEMOTION_WALK_BUDGET;
     loop {
+        // Skips also consume work: persist progress before visiting another bounded page.
+        if walk_budget == 0 {
+            rows.apply(&[continue_effect(
+                kind,
+                encode_cursor(cursor.as_ref().expect("walk has advanced"))?,
+                now,
+            )])?;
+            return Ok(report);
+        }
+        walk_budget -= 1;
         // Finish a page-wise (Retiring) entry before anything else, even if
         // its generation was pinned or left the candidate set meanwhile: a
         // Retiring entry is protective, and leaving it half-decremented would
@@ -836,20 +832,27 @@ pub fn demotion_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<PageRe
             continue;
         }
 
+        let held_floors = entry_floor_holds(rows, &device, rank, &entries)?;
         for entry in entries {
             report.examined += 1;
             let entry_id = entry.entry_pseudonym;
+            let previous_entry = current.entry.clone();
             current.entry = Some(hex_of(&entry_id));
-            if entry_floor_holds(rows, &device, rank, &entry_id)? {
+            if held_floors.contains(&entry_id) {
                 continue;
             }
-            let first = rows.entry_support(&device, rank, &entry_id, None)?;
-            if first.next.is_none() {
+            let support_count = rows.scalar("SELECT COUNT(*) AS value FROM (SELECT object_id FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=? LIMIT ?)",&[blob(&device),int(rank),blob(&entry_id),int((support_budget+1) as u64)])?.unwrap_or(0) as usize;
+            // Defer a whole entry rather than overshoot the remaining edge budget.
+            if support_count > support_budget && support_budget < DEMOTION_SUPPORT_BUDGET {
+                current.entry = previous_entry;
+                break;
+            }
+            if support_count <= support_budget && support_count < PAGE_CAP {
                 // Small entry: the core single-batch demotion covers it whole.
                 let effects = engram_core::cloud::reclamation::demote_entry(
                     &*rows, device, rank, entry_id, now,
                 )?;
-                support_budget = support_budget.saturating_sub(first.rows.len().max(1));
+                support_budget = support_budget.saturating_sub(support_count.max(1));
                 rows.apply(&effects)?;
                 report.changed += 1;
                 quarantined_any = true;
@@ -1053,6 +1056,7 @@ pub fn delete_claim_page<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<Pa
         if rows.delete_claim(&object_id)?.is_some() {
             continue;
         }
+        // Core claims allocate a shared fencing sequence and re-check live protection after each change.
         match claim_delete(&*rows, object_id, now) {
             Ok(effects) => {
                 rows.apply(&effects)?;
@@ -1287,6 +1291,9 @@ pub fn delete_execute_finish<S: AccountRows>(
 /// captured. Work that succeeded is reported as success only when the
 /// transaction also committed: if the commit failed, the work's writes are
 /// gone and reporting its captured success would hide that.
+// The commit callback exists only in the Wasm Durable Object path; host suites exercise the outcome rule directly.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub fn transaction_outcome<T>(committed: Result<(), String>, captured: Option<R<T>>) -> R<T> {
     match (committed, captured) {
         (_, Some(Err(error))) => Err(error),
@@ -1429,17 +1436,27 @@ pub async fn execute_delete_page<B: SqlBackend, Io: DeleteExecutorIo<B>>(
     let mut report = PageReport::default();
     let mut outcomes = Vec::with_capacity(page.len());
     let mut last = None;
-    for row in page {
-        report.examined += 1;
-        last = Some(row.object_id);
-        let outcome = execute_delete_token(io, rows, account, row.token, now).await?;
-        if outcome == TokenOutcome::Deleted {
-            report.changed += 1;
-        }
-        let frozen = outcome == TokenOutcome::Frozen;
-        outcomes.push(outcome);
-        if frozen {
-            break;
+    'batches: for chunk in page.chunks(8) {
+        // Each token still revalidates immediately before every delete; only
+        // independent R2 waits overlap, with bounded in-flight work.
+        let completed = futures_util::future::join_all(
+            chunk
+                .iter()
+                .map(|row| execute_delete_token(io, rows, account, row.token.clone(), now)),
+        )
+        .await;
+        for (row, outcome) in chunk.iter().zip(completed) {
+            let outcome = outcome?;
+            report.examined += 1;
+            last = Some(row.object_id);
+            if outcome == TokenOutcome::Deleted {
+                report.changed += 1;
+            }
+            let frozen = outcome == TokenOutcome::Frozen;
+            outcomes.push(outcome);
+            if frozen {
+                break 'batches;
+            }
         }
     }
     report.complete = !full;

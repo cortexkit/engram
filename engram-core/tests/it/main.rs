@@ -1,9 +1,11 @@
 mod cap_escalation;
 mod ckcred_contract;
+mod cloud_row_invariants;
 mod cloud_rows_regressions;
 mod device_lifecycle_e2e;
 mod filetree_packing;
 mod golden_vectors;
+mod index_metadata;
 mod local_loop_e2e;
 mod mem_rows;
 mod pagemap;
@@ -16,6 +18,5 @@ mod staging_pipeline;
 mod suite4_gc;
 mod suite4_reseed_ancestry;
 mod suite4_schedules;
-mod suite4_takeover;
 mod sync_v2;
 mod v2_symbol_absence;

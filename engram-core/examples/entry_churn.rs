@@ -73,7 +73,8 @@ fn main() {
         getrandom::getrandom(&mut idem).ok()?;
         getrandom::getrandom(&mut nonce).ok()?;
         let body =
-            engram_core::client_ops::device_auth(&key, &context, "engram-worker", 900, idem, nonce);
+            engram_core::client_ops::device_auth(&key, &context, "engram-worker", 900, idem, nonce)
+                .expect("fixed ASCII audience");
         let body_path = std::env::temp_dir().join("engram-churn-mint.bin");
         std::fs::write(&body_path, &body).ok()?;
         let acct = hex16(&account);

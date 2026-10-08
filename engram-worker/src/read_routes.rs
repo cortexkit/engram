@@ -80,6 +80,9 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
             Ok(from) => from.unwrap_or(0),
             Err(_) => return Response::error("invalid_chain_from", 400),
         };
+        if let Err(code) = crate::bounded_sql_integer(from) {
+            return crate::typed_error(400, code);
+        }
         ReadRequest::Chain {
             from,
             cursor: params.remove("cursor"),
@@ -100,9 +103,12 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
                     return Response::error("invalid_device", 400);
                 };
                 let rank = match rank.parse::<u64>() {
-                    Ok(rank) if rank <= i64::MAX as u64 => rank,
+                    Ok(rank) => rank,
                     _ => return Response::error("invalid_rank", 400),
                 };
+                if let Err(code) = crate::bounded_sql_integer(rank) {
+                    return crate::typed_error(400, code);
+                }
                 ReadRequest::Entries {
                     device,
                     rank,
@@ -112,9 +118,6 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
             _ => return Response::error("device_and_rank_required", 400),
         }
     };
-    if let Err(error) = rows.prepare_publish_schema() {
-        return row_error(error);
-    }
     match request {
         ReadRequest::Chain { from, cursor } => {
             let page = match rows.chain_page(from, cursor) {

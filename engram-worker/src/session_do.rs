@@ -7,6 +7,7 @@
 //! alarm is this object's own scheduler, separate from the account's.
 
 use crate::account_do::rows_sql::{CountingSql, InstanceGauge, RequestCounters, SqlBackend};
+use crate::decode_hex as hex_to_array;
 use crate::session_sql_state::{
     drain_outbox, lease_status, outbox_plan, process_session_request, AlarmNext, DeliveryOutcome,
     SessionEffect, SessionIdentity, SessionRequest, SessionRows, SessionRowsError, SettleDelivery,
@@ -15,26 +16,59 @@ use crate::session_sql_state::{
 use std::sync::Arc;
 use worker::*;
 
+fn session_alarm_test_hook(path: &str, test_binding: bool) -> bool {
+    test_binding && (path.ends_with("/test-alarm") || path.ends_with("/test-alarm-release"))
+}
+
+#[cfg(test)]
+#[test]
+fn session_alarm_hold_and_release_are_refused_without_test_binding() {
+    for path in ["/test-alarm", "/test-alarm-release"] {
+        assert!(!session_alarm_test_hook(path, false));
+        assert!(session_alarm_test_hook(path, true));
+    }
+    assert!(!session_alarm_test_hook("/lease", true));
+}
+
 #[durable_object]
 pub struct EngramSessionDo {
+    #[cfg(target_arch = "wasm32")]
+    worker_sql: crate::account_do::rows_sql::WorkerSqlBackend,
     state: State,
     env: Env,
+    meter_account: std::cell::RefCell<Option<String>>,
 }
 
 impl DurableObject for EngramSessionDo {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        #[cfg(target_arch = "wasm32")]
+        let (state, worker_sql) = crate::account_do::rows_sql::WorkerSqlBackend::split_state(state);
+        Self {
+            state,
+            env,
+            meter_account: std::cell::RefCell::new(None),
+            #[cfg(target_arch = "wasm32")]
+            worker_sql,
+        }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        if req.path().ends_with("/test-alarm")
-            && self
-                .env
+        if session_alarm_test_hook(
+            &req.path(),
+            self.env
                 .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
-                .is_ok()
-        {
+                .is_ok(),
+        ) {
             if req.method() == Method::Post {
-                self.state.storage().set_alarm(600_000i64).await?;
+                if req.path().ends_with("/test-alarm-release") {
+                    // Release an existing alarm without running its handler
+                    // inline, preserving the runtime's real delivery path.
+                    if self.state.storage().get_alarm().await?.is_some() {
+                        self.state.storage().set_alarm(1i64).await?;
+                    }
+                } else {
+                    self.state.storage().set_alarm(600_000i64).await?;
+                }
             }
             return Response::from_json(
                 &serde_json::json!({"alarm":self.state.storage().get_alarm().await?}),
@@ -55,25 +89,47 @@ impl DurableObject for EngramSessionDo {
                 .await?;
                 self.state.storage().delete_alarm().await?;
                 self.state.storage().delete_all().await?;
+                self.meter_account.borrow_mut().take();
                 self.state.storage().delete_alarm().await?;
                 Response::ok("session purged")
             }
             .await;
             return match outcome {
                 Ok(response) => Ok(response),
-                Err(error) => Response::error(format!("session /purge failed: {error}"), 500),
+                Err(error) => crate::internal_error("session purge", &error),
             };
         }
         let counters = RequestCounters::new(Arc::new(InstanceGauge::new("session".into())));
         let account = identity_from_path(&req.path()).map(|identity| identity.account);
         if let Some(account) = &account {
-            self.state.storage().put("meter_account", account).await?;
+            let cached = self.meter_account.borrow().as_ref() == Some(account);
+            if !cached {
+                if self
+                    .state
+                    .storage()
+                    .get::<String>("meter_account")
+                    .await?
+                    .as_ref()
+                    != Some(account)
+                {
+                    self.state.storage().put("meter_account", account).await?;
+                }
+                *self.meter_account.borrow_mut() = Some(account.clone());
+            }
         }
         let response = self.fetch_inner(req, counters.clone()).await;
-        if let Some(account) = account {
-            self.report_usage(&account, &counters).await;
-        }
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => crate::internal_error("session", &error)?,
+        };
+        // The account is awaiting this reply. Return its session usage with the
+        // result instead of re-entering that same object with a meter request.
+        let mut usage = counters.metered_usage();
+        usage.do_requests += 1;
         response
+            .headers_mut()
+            .set(crate::SESSION_USAGE_HEADER, &serde_json::to_string(&usage)?)?;
+        Ok(response)
     }
 
     async fn alarm(&self) -> Result<Response> {
@@ -112,6 +168,21 @@ impl EngramSessionDo {
         };
         let now = Date::now().as_millis();
         let backend = Arc::new(CountingSql::new(self.backend(), counters));
+        let lease_mutation = matches!(
+            &request,
+            SessionRequest::LeaseAcquire { .. }
+                | SessionRequest::LeaseRenew { .. }
+                | SessionRequest::LeaseRelease { .. }
+        );
+        if lease_mutation {
+            console_log!(
+                "session lease request path={} now={} request={:?} row={:?}",
+                req.path(),
+                now,
+                request,
+                SqlSessionRows::new(Arc::clone(&backend)).and_then(|rows| rows.lease())
+            );
+        }
         let result = self
             .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
             .await;
@@ -123,17 +194,31 @@ impl EngramSessionDo {
                 if outbox_written {
                     self.arm_delivery().await?;
                 }
-                SqlSessionRows::new(backend)
+                SqlSessionRows::new(Arc::clone(&backend))
                     .and_then(|rows| lease_status(&rows, now, roots_device, include_pending_outbox))
             }
             Err(error) => Err(error),
         };
         match result {
-            Ok(status) => Response::from_json(&status),
+            Ok(status) => {
+                if lease_mutation {
+                    console_log!("session lease reply path={} now={} reply_at={} term={} acquire_id={} expiry={} unexpired={}", req.path(), now, Date::now().as_millis(), status["term"], status["currentAcquireId"], status["expiryDoMs"], status["unexpired"]);
+                }
+                Response::from_json(&status)
+            }
             Err(SessionRowsError::Conflict(code)) => {
+                console_log!(
+                    "session lease refusal path={} now={} reply_at={} code={} row={:?}",
+                    req.path(),
+                    now,
+                    Date::now().as_millis(),
+                    code,
+                    SqlSessionRows::new(Arc::clone(&backend)).and_then(|rows| rows.lease())
+                );
                 Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(409))
             }
-            Err(error) => Response::error(error.to_string(), 409),
+            Err(SessionRowsError::NotFound(code)) => crate::typed_error(404, code),
+            Err(error) => crate::internal_error("session rows-op", &error),
         }
     }
 
@@ -201,25 +286,14 @@ fn identity_from_path(path: &str) -> Option<SessionIdentity> {
     })
 }
 
-fn hex_to_array<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 fn rows_error(error: SessionRowsError) -> Error {
     Error::RustError(error.to_string())
 }
 
 impl EngramSessionDo {
     #[cfg(target_arch = "wasm32")]
-    fn backend(&self) -> std::sync::Arc<worker::SqlStorage> {
-        std::sync::Arc::new(self.state.storage().sql())
+    fn backend(&self) -> std::sync::Arc<crate::account_do::rows_sql::WorkerSqlBackend> {
+        std::sync::Arc::new(self.worker_sql.clone())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

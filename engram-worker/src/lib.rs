@@ -11,23 +11,20 @@
 //! there is no decryption code in the wasm binary at all (engram-core
 //! builds without the `client` feature).
 //!
-//! Route surface (v1):
+//! Route surface (v2):
 //!   GET  /health                    — liveness (no auth)
-//!   PUT  /o/:object_id              — object upload (JWT + reservation)
+//!   PUT  /o/:object_id              — object upload (device token + receipt)
 //!   GET  /o/:object_id              — object read (JWT)
-//!   POST /account/:account_id/op    — §2A signed mutating request →
-//!                                     forwarded to the ACCOUNT DO (the
-//!                                     single authorizer, REQ-2A-7)
-//!   GET  /account/:account_id/state — read view (heads, quota, GC alerts; JWT)
-//!   GET  /account/:account_id/inventory — lease-cut accounting inventory (JWT)
-//!   GET  /account/:account_id/gc-plan/:digest — immutable plan preimage (JWT)
-//!   DELETE /account/:account_id/purge — §13 purge job (JWT + purge
-//!                                     flag set by the signed request)
+//!   POST /a/:account_id/:route      — lifecycle, roster, publication and session
+//!                                     mutations, authorized by the account DO
+//!   GET  /a/:account_id/state       — heads, quota and reclamation status
+//!   GET  /a/:account_id/chain       — signed control-chain pages
+//!   DELETE /a/:account_id/purge     — device-authorized, after a signed purge act
+//!   PUT/GET /wrapper/:locator      — recovery-wrapper storage
 //!
 //! The ACCOUNT DO embeds the same `engram_core::cloud::account` model
 //! the suite-4 schedules exhaustively verified, wrapped with durable
-//! storage. Session DOs (stage 2) follow the same pattern when stage-2
-//! code lands.
+//! storage. Session DOs own lease, token and settlement-outbox rows.
 
 use worker::*;
 
@@ -53,7 +50,7 @@ pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
 /// The largest whole-wire cap any object type allows (manifest class,
 /// 16 MiB + header). No PUT body can legitimately exceed this, whatever
 /// its type — so a declared Content-Length above it is rejected BEFORE
-/// buffering a single byte (unmetered-write DoS guard, audit #2).
+/// buffering a single byte, bounding work even for unmetered rejected writes.
 pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
 /// Maximum upload duration. A claim receipt must remain valid for this full
 /// interval so it cannot expire while the edge is writing an object.
@@ -61,6 +58,51 @@ pub(crate) const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
 pub(crate) const CLAIM_RECEIPT_HEADER: &str = "x-engram-claim-receipt";
 pub(crate) const CLAIM_BATCH_HEADER: &str = "x-engram-claim-batch";
 pub(crate) const CLAIM_DOMAIN_HEADER: &str = "x-engram-claim-domain";
+
+/// JavaScript SQL bindings represent integers as doubles, so larger values
+/// cannot be persisted without changing their meaning.
+pub(crate) const MAX_SQL_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) fn bounded_sql_integer(value: u64) -> std::result::Result<(), &'static str> {
+    if value > MAX_SQL_INTEGER {
+        Err("sql_integer_precision_overflow")
+    } else {
+        Ok(())
+    }
+}
+
+fn json_integers_are_exact(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|n| n.abs() <= MAX_SQL_INTEGER as f64),
+        serde_json::Value::Array(values) => values.iter().all(json_integers_are_exact),
+        serde_json::Value::Object(values) => values.values().all(json_integers_are_exact),
+        _ => true,
+    }
+}
+
+pub(crate) fn typed_error(status: u16, code: &str) -> Result<Response> {
+    Ok(Response::from_json(&serde_json::json!({"code":code}))?.with_status(status))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Accept either hexadecimal case; canonical URL guards separately enforce
+/// lowercase so alternative paths cannot alias one storage key.
+pub(crate) fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0; N];
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out[index] = ((high << 4) | low) as u8;
+    }
+    Some(out)
+}
 
 fn receipt_key_from_hex(value: &str) -> Option<[u8; 32]> {
     let value = value.trim();
@@ -97,6 +139,7 @@ pub(crate) fn receipt_key(env: &Env) -> Result<[u8; 32]> {
 ///   `RECEIPT_KEY` secret, bound to the account id, so even a request that
 ///   did reach the route cannot be forged without that secret.
 pub(crate) const SESSION_SETTLE_MAC_HEADER: &str = "x-engram-session-settle-mac";
+pub(crate) const SESSION_USAGE_HEADER: &str = "x-engram-session-usage";
 
 pub(crate) fn session_settle_url(account: &str) -> String {
     format!("https://do/account/{account}/session-settle")
@@ -941,19 +984,45 @@ pub(crate) fn account_route_credential_denial(
         }
         (
             auth::CredentialProfile::AccountJwt,
-            "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "generations"
-            | "purge" | "identity-log" | "claim" | "session-index",
+            "publish" | "roster" | "restore" | "session" | "reclamation" | "generations" | "purge"
+            | "identity-log" | "claim" | "session-index",
         ) => Some("device_token_required"),
         _ => None,
     }
 }
 
-/// Keep metering alive after a streamed GET is returned, without making the
-/// account object's availability or latency part of the read's critical path.
+#[derive(Default)]
+struct PendingReadMeters(std::collections::BTreeMap<String, MeterDelta>);
+impl PendingReadMeters {
+    fn enqueue(&mut self, account: &str, meter: MeterDelta) -> bool {
+        if let Some(pending) = self.0.get_mut(account) {
+            pending.add_assign(meter);
+            false
+        } else {
+            self.0.insert(account.to_owned(), meter);
+            true
+        }
+    }
+}
+thread_local! {
+    static READ_METERS: std::cell::RefCell<PendingReadMeters> = std::cell::RefCell::new(PendingReadMeters::default());
+}
+
+/// Coalesce each account's simultaneous reads for five milliseconds. Every
+/// quantity is summed before removal; no sample or retry can lose or duplicate
+/// egress. The leader's wait_until keeps this best-effort flush alive.
 pub(crate) fn defer_edge_meter(ctx: &Context, env: &Env, account: &str, meter: MeterDelta) {
+    let leader = READ_METERS.with(|pending| pending.borrow_mut().enqueue(account, meter));
+    if !leader {
+        return;
+    }
     let env = env.clone();
     let account = account.to_owned();
     ctx.wait_until(async move {
+        worker::Delay::from(std::time::Duration::from_millis(5)).await;
+        let meter = READ_METERS
+            .with(|pending| pending.borrow_mut().0.remove(&account))
+            .unwrap_or_default();
         if let Err(error) = record_edge_meter(&env, &account, meter).await {
             console_error!("GET measurement skipped for account {account}: {error}");
         }
@@ -1022,6 +1091,66 @@ fn is_unauthenticated_sync_route(method: &Method, route: &str) -> bool {
         || (route == "sync" && *method == Method::Post)
 }
 
+const UNVERIFIED_SYNC_PER_SOURCE: u32 = 256;
+const MAX_SYNC_SOURCES: usize = 1024;
+
+#[derive(Default)]
+struct SyncSourceLimits(std::collections::BTreeMap<std::net::IpAddr, (u64, u32)>);
+
+impl SyncSourceLimits {
+    fn allows(&self, source: std::net::IpAddr, now: u64) -> bool {
+        self.0.get(&source).is_none_or(|(start, failures)| {
+            now.saturating_sub(*start) >= 60_000 || *failures < UNVERIFIED_SYNC_PER_SOURCE
+        })
+    }
+
+    fn rejected(&mut self, source: std::net::IpAddr, now: u64) {
+        self.0
+            .retain(|_, (start, _)| now.saturating_sub(*start) < 60_000);
+        if !self.0.contains_key(&source) && self.0.len() >= MAX_SYNC_SOURCES {
+            // Source rotation must not turn a bounded cache into a global
+            // admission refusal for unrelated clients.
+            if let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(source, _)| *source)
+            {
+                self.0.remove(&oldest);
+            }
+        }
+        let (_, failures) = self.0.entry(source).or_insert((now, 0));
+        *failures = failures.saturating_add(1);
+    }
+}
+
+thread_local! {
+    static SYNC_SOURCES: std::cell::RefCell<SyncSourceLimits> = std::cell::RefCell::new(SyncSourceLimits::default());
+}
+
+// Cloudflare supplies this header at public ingress. Missing internal/dev
+// headers are not grouped into a shared bucket that could strand every client.
+fn sync_source(req: &Request) -> Result<Option<std::net::IpAddr>> {
+    Ok(req
+        .headers()
+        .get("cf-connecting-ip")?
+        .and_then(|ip| ip.parse().ok()))
+}
+
+fn record_sync_rejection(source: Option<std::net::IpAddr>, status: u16) {
+    // Account-budget 429s already proved membership or a valid signature;
+    // those requests must not consume the unverified-source allowance.
+    if (400..500).contains(&status) && status != 429 {
+        if let Some(source) = source {
+            SYNC_SOURCES.with(|limits| {
+                limits
+                    .borrow_mut()
+                    .rejected(source, Date::now().as_millis())
+            });
+        }
+    }
+}
+
 fn account_do_url(
     account_id: &str,
     route: &str,
@@ -1048,11 +1177,15 @@ async fn forward_to_account_do(
 ) -> Result<Response> {
     let unauthenticated_sync = is_unauthenticated_sync_route(&req.method(), route);
     if unauthenticated_sync {
-        let source = req
-            .headers()
-            .get("cf-connecting-ip")?
-            .or(req.headers().get("x-forwarded-for")?)
-            .unwrap_or_else(|| "unknown".into());
+        // This isolate-local abuse bound is separate from account admission:
+        // after repeated unverified refusals, stop this source before DO/SQL
+        // work without consuming any enrolled device's per-account capacity.
+        let source = sync_source(&req)?;
+        if source.is_some_and(|source| {
+            !SYNC_SOURCES.with(|limits| limits.borrow().allows(source, Date::now().as_millis()))
+        }) {
+            return typed_error(429, "sync_source_rate_limited");
+        }
         let query = req
             .url()?
             .query()
@@ -1062,9 +1195,11 @@ async fn forward_to_account_do(
         let method = req.method();
         let body = if method == Method::Post {
             if let Some(response) = precheck_content_length(&req, 64 * 1024) {
+                record_sync_rejection(source, 413);
                 return response;
             }
             let Some(bytes) = read_limited_body(&mut req, 64 * 1024).await? else {
+                record_sync_rejection(source, 413);
                 return Response::error("sync request exceeds maximum size", 413);
             };
             Some(bytes)
@@ -1073,28 +1208,6 @@ async fn forward_to_account_do(
         };
         let ns = env.durable_object("ENGRAM_ACCOUNT")?;
         let stub = ns.id_from_name(account_id)?.get_stub()?;
-        let mut rate_init = RequestInit::new();
-        rate_init.with_method(Method::Post);
-        let rate_request = Request::new_with_init(
-            &account_do_url(account_id, "sync-rate", None, ""),
-            &rate_init,
-        )?;
-        rate_request
-            .headers()
-            .set("x-engram-sync-source", &source)?;
-        rate_request.headers().set(
-            "x-engram-sync-rate-class",
-            if route == "sync-challenge" {
-                "challenge"
-            } else {
-                "post"
-            },
-        )?;
-        let rate_response = stub.fetch_with_request(rate_request).await?;
-        if rate_response.status_code() != 200 {
-            return Ok(rate_response);
-        }
-
         let mut init = RequestInit::new();
         init.with_method(method);
         if let Some(body) = body {
@@ -1104,13 +1217,14 @@ async fn forward_to_account_do(
             &account_do_url(account_id, route, trailing_segment, &query),
             &init,
         )?;
-        forwarded.headers().set("x-engram-sync-source", &source)?;
         if let Some(device_key) = device_key {
             forwarded
                 .headers()
                 .set("x-engram-device-key", &device_key)?;
         }
-        return stub.fetch_with_request(forwarded).await;
+        let response = stub.fetch_with_request(forwarded).await?;
+        record_sync_rejection(source, response.status_code());
+        return Ok(response);
     }
 
     let claims = match auth::verify_request_jwt(&req, env).await {
@@ -1183,6 +1297,11 @@ async fn forward_to_account_do(
             }
             return Response::error("body exceeds maximum request size", 413);
         };
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if !json_integers_are_exact(&value) {
+                return typed_error(400, "sql_integer_precision_overflow");
+            }
+        }
         init.with_body(Some(body.into()));
     }
     let mut forwarded = Request::new_with_init(
@@ -1230,7 +1349,10 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
     else {
         return Response::error("malformed device-auth request", 400);
     };
-    let Some(signed) = body.get(4..4 + req_len) else {
+    let Some(end) = req_len.checked_add(4) else {
+        return typed_error(400, "device_auth_length_overflow");
+    };
+    let Some(signed) = body.get(4..end) else {
         return Response::error("malformed device-auth request", 400);
     };
     let Some(signed) = engram_core::signed_req::req_from_bytes(signed) else {
@@ -1373,8 +1495,75 @@ pub(crate) fn internal_error(route: &str, error: &dyn std::fmt::Display) -> Resu
     Ok(Response::from_json(&internal_error_details(route, error)?)?.with_status(500))
 }
 
+pub(crate) fn internal_unavailable(route: &str, error: &dyn std::fmt::Display) -> Result<Response> {
+    let mut details = internal_error_details(route, error)?;
+    details["code"] = "unavailable".into();
+    Ok(Response::from_json(&details)?.with_status(503))
+}
+
 #[cfg(test)]
 mod internal_failure_tests {
+    #[test]
+    fn sync_source_limits_expire_without_a_global_admission_cap() {
+        let source = std::net::IpAddr::from([192, 0, 2, 1]);
+        let other = std::net::IpAddr::from([192, 0, 2, 2]);
+        let mut limits = super::SyncSourceLimits::default();
+        for _ in 0..super::UNVERIFIED_SYNC_PER_SOURCE {
+            assert!(limits.allows(source, 1));
+            limits.rejected(source, 1);
+        }
+        assert!(!limits.allows(source, 1));
+        assert!(limits.allows(other, 1));
+        assert!(limits.allows(source, 60_001));
+        limits.rejected(source, 60_001);
+        assert_eq!(limits.0[&source], (60_001, 1));
+        for index in 0..=super::MAX_SYNC_SOURCES {
+            let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(index as u128 + 1));
+            assert!(limits.allows(ip, 60_002));
+            limits.rejected(ip, 60_002);
+        }
+        assert_eq!(limits.0.len(), super::MAX_SYNC_SOURCES);
+    }
+    #[test]
+    fn coalesced_reads_preserve_exact_egress_and_account_boundaries() {
+        let mut pending = super::PendingReadMeters::default();
+        for i in 0..20 {
+            assert_eq!(
+                pending.enqueue(
+                    "a",
+                    super::MeterDelta {
+                        egress_bytes: 96,
+                        worker_requests: 1,
+                        r2_class_b_ops: 1,
+                        ..Default::default()
+                    }
+                ),
+                i == 0
+            );
+        }
+        assert!(pending.enqueue(
+            "b",
+            super::MeterDelta {
+                egress_bytes: 7,
+                ..Default::default()
+            }
+        ));
+        let a = pending.0.remove("a").unwrap();
+        assert_eq!(
+            (a.egress_bytes, a.worker_requests, a.r2_class_b_ops),
+            (1920, 20, 20)
+        );
+        assert_eq!(pending.0.remove("b").unwrap().egress_bytes, 7);
+        assert!(pending.0.is_empty());
+        assert!(pending.enqueue(
+            "a",
+            super::MeterDelta {
+                egress_bytes: 3,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(pending.0.remove("a").unwrap().egress_bytes, 3);
+    }
     #[test]
     fn internal_error_body_is_opaque_and_traceable() {
         let (log, body) =

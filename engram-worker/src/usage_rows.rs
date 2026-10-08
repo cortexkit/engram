@@ -20,6 +20,9 @@ use super::*;
 /// the shared reclamation-and-publish schedule in `engram-core`, and the drain
 /// is a Worker-only concern. The code sits above every `TaskKind` code.
 pub const USAGE_DRAIN_TASK: i64 = 20;
+/// Hourly sealing remains separate from the daily inactive-ledger recheck.
+pub const HELD_SEAL_TASK: i64 = 22;
+pub const LEDGER_RECHECK_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long after an hour closes the drain wakes to seal and send it. The
 /// slack lets requests that started just before the boundary finish first.
 pub const DRAIN_SLACK_MS: u64 = 5 * 60 * 1000;
@@ -52,6 +55,7 @@ pub const USAGE_SCHEMA: &[&str] = &[
     "CREATE TRIGGER IF NOT EXISTS v2_usage_origin_kept BEFORE DELETE ON v2_usage_origin BEGIN SELECT RAISE(ABORT, 'metered_since is set once'); END",
     // The ledger's last acknowledgement of the batch-level fields.
     "CREATE TABLE IF NOT EXISTS v2_usage_ledger_ack (id INTEGER PRIMARY KEY CHECK(id = 1), since_outcome TEXT, since_stored TEXT, since_at INTEGER, wm_outcome TEXT, wm_stored TEXT, wm_incident INTEGER, wm_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS v2_usage_ledger_refusal (id INTEGER PRIMARY KEY CHECK(id=1), code TEXT NOT NULL, since_at INTEGER NOT NULL, last_checked INTEGER NOT NULL)",
     OPERATOR_TABLE,
 ];
 
@@ -89,6 +93,14 @@ pub struct LedgerAck {
     pub wm_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerRefusal {
+    pub code: String,
+    pub since: u64,
+    pub last_checked: u64,
+}
+
 /// The usage register row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageMeta {
@@ -102,6 +114,7 @@ pub struct UsageMeta {
     pub fold: StorageFoldState,
     /// `None` until the account's first metered request records it.
     pub origin: Option<UsageOrigin>,
+    pub refused: Option<LedgerRefusal>,
     pub ack: LedgerAck,
 }
 
@@ -114,6 +127,9 @@ struct OperatorRow {
 
 #[derive(Debug, Deserialize)]
 struct MetaRow {
+    refusal_code: Option<String>,
+    refusal_since: Option<i64>,
+    refusal_checked: Option<i64>,
     metered_since: Option<i64>,
     origin_source: Option<String>,
     origin_reseat: Option<String>,
@@ -212,11 +228,12 @@ fn storage(error: String) -> RowsError {
 }
 
 fn int(value: u64) -> SqlParam {
+    // Values outside the signed range become an unbindable sentinel, so precision loss is refused by name.
     SqlParam::Integer(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
-fn count(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
+fn count(value: i64) -> R<u64> {
+    u64::try_from(value).map_err(|_| RowsError::Storage("negative_usage_quantity".into()))
 }
 
 impl<B: SqlBackend> SqlRows<B> {
@@ -248,13 +265,30 @@ impl<B: SqlBackend> SqlRows<B> {
 
     fn load_usage_meta(&self) -> R<Option<UsageMeta>> {
         let rows = self.usage_query::<MetaRow>(
-            "SELECT m.watermark,m.open_floor,m.pending_facts,m.flagged_facts,m.fold_initialized,m.last_fold_hour,m.gauge_at_fold,m.gauge_changed_at,m.pending_byte_ms,o.metered_since AS metered_since,o.source AS origin_source,o.reseat AS origin_reseat,a.since_outcome,a.since_stored,a.since_at,a.wm_outcome,a.wm_stored,a.wm_incident,a.wm_at FROM v2_usage_meta m LEFT JOIN v2_usage_origin o ON o.id=1 LEFT JOIN v2_usage_ledger_ack a ON a.id=1 WHERE m.id=1",
+            "SELECT m.watermark,m.open_floor,m.pending_facts,m.flagged_facts,m.fold_initialized,m.last_fold_hour,m.gauge_at_fold,m.gauge_changed_at,m.pending_byte_ms,o.metered_since AS metered_since,o.source AS origin_source,o.reseat AS origin_reseat,a.since_outcome,a.since_stored,a.since_at,a.wm_outcome,a.wm_stored,a.wm_incident,a.wm_at,h.code AS refusal_code,h.since_at AS refusal_since,h.last_checked AS refusal_checked FROM v2_usage_meta m LEFT JOIN v2_usage_origin o ON o.id=1 LEFT JOIN v2_usage_ledger_ack a ON a.id=1 LEFT JOIN v2_usage_ledger_refusal h ON h.id=1 WHERE m.id=1",
             &[],
         )?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         Ok(Some(UsageMeta {
+            refused: row
+                .refusal_code
+                .as_ref()
+                .map(|code| {
+                    Ok::<_, RowsError>(LedgerRefusal {
+                        code: code.clone(),
+                        since: count(
+                            row.refusal_since.ok_or_else(|| {
+                                RowsError::Storage("refusal_since_missing".into())
+                            })?,
+                        )?,
+                        last_checked: count(row.refusal_checked.ok_or_else(|| {
+                            RowsError::Storage("refusal_checked_missing".into())
+                        })?)?,
+                    })
+                })
+                .transpose()?,
             origin: row.metered_since.map(|metered_since| UsageOrigin {
                 metered_since,
                 source: row.origin_source.clone().unwrap_or_default(),
@@ -276,7 +310,7 @@ impl<B: SqlBackend> SqlRows<B> {
             fold: StorageFoldState {
                 initialized: row.fold_initialized != 0,
                 last_fold_hour: row.last_fold_hour,
-                gauge_at_fold: count(row.gauge_at_fold),
+                gauge_at_fold: count(row.gauge_at_fold)?,
                 gauge_changed_at_ms: row.gauge_changed_at,
                 // Stored as text: bytes times milliseconds exceeds an SQLite
                 // integer past roughly 2.5 TB held for a full hour.
@@ -294,8 +328,10 @@ impl<B: SqlBackend> SqlRows<B> {
         let existed = loaded.is_some();
         let mut meta = loaded.unwrap_or_default();
         if meta.origin.is_none() {
-            establish_origin(self, &mut meta, existed, now as i64)?;
-            self.save_usage_meta(&meta)?;
+            self.atomic(|| {
+                establish_origin(self, &mut meta, existed, sql_i64(now)?)?;
+                self.save_usage_meta(&meta)
+            })?;
         }
         Ok(meta)
     }
@@ -316,6 +352,34 @@ impl<B: SqlBackend> SqlRows<B> {
             ],
         )?;
         Ok(())
+    }
+
+    fn insert_emissions(
+        &self,
+        meta: &mut UsageMeta,
+        emissions: Vec<(UsageResource, i64, String, Option<String>)>,
+        now: u64,
+    ) -> R<usize> {
+        let values = emissions
+            .into_iter()
+            .map(|(resource, period, quantity, reason)| {
+                vec![
+                    SqlParam::Text(emission_key(resource, period)),
+                    SqlParam::Text(resource.as_str().into()),
+                    SqlParam::Integer(period),
+                    SqlParam::Text(quantity),
+                    SqlParam::Text("emission".into()),
+                    SqlParam::Null,
+                    origin_reason(meta, period, reason).map_or(SqlParam::Null, SqlParam::Text),
+                    SqlParam::Integer(FACT_PENDING),
+                    SqlParam::Null,
+                    int(now),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let added = self.write_values("INSERT OR IGNORE INTO v2_usage_facts(fact_key,resource,period_start,quantity,kind,supersedes,reason,state,outcome,created_at) VALUES",&values,"",true)?;
+        meta.pending_facts += sql_i64(added)?;
+        usize::try_from(added).map_err(|_| RowsError::Storage("usage fact count overflow".into()))
     }
 
     /// Buffer one emission. Returns whether a row was added: a fact for the
@@ -504,12 +568,14 @@ fn establish_origin<B: SqlBackend>(
                 "SELECT used_bytes AS scalar FROM v2_registers WHERE id=1",
                 &[],
             )?
-            .map_or(0, count);
+            .map(count)
+            .transpose()?
+            .unwrap_or(0);
         metering::start_fold(&mut meta.fold, gauge, since);
     } else if let Some(op) = operator.filter(|_| source == ORIGIN_OPERATOR) {
         if let (Some(hour), Some(gauge)) = (op.reseat_start_hour, op.reseat_gauge) {
             reseat = Some(
-                match reseat_fold(rows, meta, since, hour, count(gauge), now as u64)? {
+                match reseat_fold(rows, meta, since, hour, count(gauge)?, now as u64)? {
                     Ok(done) => format!("applied: {done}"),
                     Err(why) => format!("refused: {why}"),
                 },
@@ -607,22 +673,19 @@ fn reseat_fold<B: SqlBackend>(
         "storage fold re-seated to begin at metered_since {}",
         metering::iso_timestamp(since)
     );
-    let mut late = 0;
-    for offset in 0..late_hours {
-        let hour = since_hour + offset * HOUR_MS;
-        if rows.fact_buffered(&emission_key(resource, hour))? {
-            continue;
-        }
-        let measured_from = hour.max(since);
-        late += usize::from(rows.insert_emission(
-            meta,
-            resource,
-            hour,
-            metering::byte_hours(gauge, hour + HOUR_MS - measured_from),
-            Some(format!("late fact: {restated}")),
-            now,
-        )?);
-    }
+    let emissions = (0..late_hours)
+        .map(|offset| {
+            let hour = since_hour + offset * HOUR_MS;
+            let measured_from = hour.max(since);
+            (
+                resource,
+                hour,
+                metering::byte_hours(gauge, hour + HOUR_MS - measured_from),
+                Some(format!("late fact: {restated}")),
+            )
+        })
+        .collect();
+    let late = rows.insert_emissions(meta, emissions, now)?;
     // The start hour's quantity is the part after `metered_since` when the
     // fold started in the same hour, otherwise the whole hour.
     let measured_from = start_hour.max(since);
@@ -658,8 +721,12 @@ pub fn record_counts<B: SqlBackend>(rows: &SqlRows<B>, delta: MeterDelta, now: u
     if delta.is_zero() {
         return Ok(());
     }
-    let meta = rows.usage_meta_at(now)?;
-    upsert_open_hour(rows, &meta, delta, now)
+    rows.atomic(|| {
+        let meta = rows.usage_meta_at(now)?;
+        let hour = metering::hour_start(now as i64).max(meta.open_floor);
+        arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
+        upsert_open_hour(rows, &meta, delta, now)
+    })
 }
 
 fn upsert_open_hour<B: SqlBackend>(
@@ -682,7 +749,7 @@ fn upsert_open_hour<B: SqlBackend>(
             int(delta.egress_bytes),
         ],
     )?;
-    arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)
+    Ok(())
 }
 
 /// Record one request's (or one alarm page's) usage: the quantities counted
@@ -696,13 +763,15 @@ fn upsert_open_hour<B: SqlBackend>(
 /// The first metered request of an account records `metered_since` here, in
 /// the same storage transaction as its counts.
 pub fn flush_request<B: SqlBackend>(rows: &SqlRows<B>, extra: MeterDelta, now: u64) -> R<()> {
-    let meta = rows.usage_meta_at(now)?;
-    let hour = metering::hour_start(now as i64).max(meta.open_floor);
-    arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
-    let mut delta = rows.counting.counters().metered_usage();
-    delta.add_assign(extra);
-    delta.do_sql_rows_written = delta.do_sql_rows_written.saturating_add(1);
-    upsert_open_hour(rows, &meta, delta, now)
+    rows.atomic(|| {
+        let meta = rows.usage_meta_at(now)?;
+        let hour = metering::hour_start(now as i64).max(meta.open_floor);
+        arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)?;
+        let mut delta = rows.counting.counters().metered_usage();
+        delta.add_assign(extra);
+        delta.do_sql_rows_written = delta.do_sql_rows_written.saturating_add(1);
+        upsert_open_hour(rows, &meta, delta, now)
+    })
 }
 
 /// Arm the drain unless it is already armed (any existing deadline is kept).
@@ -730,16 +799,26 @@ pub fn set_drain_deadline<B: SqlBackend>(rows: &SqlRows<B>, deadline: Option<u64
 }
 
 pub fn drain_deadline<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
-    Ok(rows
-        .usage_scalar(
-            "SELECT deadline AS scalar FROM v2_tasks WHERE kind=? AND task_key=''",
-            &[SqlParam::Integer(USAGE_DRAIN_TASK)],
-        )?
-        .map(count))
+    rows.usage_scalar(
+        "SELECT deadline AS scalar FROM v2_tasks WHERE kind=? AND task_key=''",
+        &[SqlParam::Integer(USAGE_DRAIN_TASK)],
+    )?
+    .map(count)
+    .transpose()
 }
 
 pub fn drain_due<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<bool> {
-    Ok(drain_deadline(rows)?.is_some_and(|deadline| deadline <= now))
+    let seal = rows
+        .usage_scalar(
+            "SELECT deadline AS scalar FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[SqlParam::Integer(HELD_SEAL_TASK)],
+        )?
+        .map(count)
+        .transpose()?;
+    Ok(
+        drain_deadline(rows)?.is_some_and(|deadline| deadline <= now)
+            || seal.is_some_and(|deadline| deadline <= now),
+    )
 }
 
 /// Integrate a change of the `used_bytes` register. Called by the effect
@@ -761,8 +840,10 @@ pub fn observe_gauge<B: SqlBackend>(rows: &SqlRows<B>, used_bytes: u64, now: u64
         // next fold integrates from the last observation at this same value.
         return Ok(());
     }
-    fold_into_buffer(rows, &mut meta, used_bytes, now)?;
-    rows.save_usage_meta(&meta)
+    rows.atomic(|| {
+        fold_into_buffer(rows, &mut meta, used_bytes, now)?;
+        rows.save_usage_meta(&meta)
+    })
 }
 
 fn fold_into_buffer<B: SqlBackend>(
@@ -771,35 +852,33 @@ fn fold_into_buffer<B: SqlBackend>(
     used_bytes: u64,
     now: u64,
 ) -> R<usize> {
-    let mut added = 0;
-    for hour in metering::fold_storage(&mut meta.fold, used_bytes, now as i64) {
-        // An hour with nothing stored is not emitted: below the watermark,
-        // an hour with no fact means zero.
-        if hour.quantity == "0" {
-            continue;
-        }
-        added += usize::from(rows.insert_emission(
-            meta,
-            UsageResource::R2StorageByteHours,
-            hour.period_start_ms,
-            hour.quantity,
-            hour.reason,
-            now,
-        )?);
-    }
-    Ok(added)
+    let emissions = metering::fold_storage(&mut meta.fold, used_bytes, now as i64)
+        .into_iter()
+        .filter(|hour| hour.quantity != "0")
+        .map(|hour| {
+            (
+                UsageResource::R2StorageByteHours,
+                hour.period_start_ms,
+                hour.quantity,
+                hour.reason,
+            )
+        })
+        .collect();
+    rows.insert_emissions(meta, emissions, now)
 }
 
 /// Turn every completed hour into pending facts: fold storage up to `now`
 /// and seal the open counter rows of hours before `now`'s hour.
 pub fn seal_and_fold<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealReport> {
-    seal_counters(rows, now, false)
+    let mut page = rows.fork();
+    rows.atomic(|| seal_counters(&mut page, now, false))
 }
 
 /// Seal a terminal snapshot, including the partial current hour. The caller
 /// fences further account work before taking it; retries only send its facts.
 pub fn seal_for_purge<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64) -> R<SealReport> {
-    seal_counters(rows, now, true)
+    let mut page = rows.fork();
+    rows.atomic(|| seal_counters(&mut page, now, true))
 }
 
 fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool) -> R<SealReport> {
@@ -809,7 +888,9 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
             "SELECT used_bytes AS scalar FROM v2_registers WHERE id=1",
             &[],
         )?
-        .map_or(0, count);
+        .map(count)
+        .transpose()?
+        .unwrap_or(0);
     let mut report = SealReport {
         facts_added: fold_into_buffer(rows, &mut meta, used_bytes, now)?,
         ..SealReport::default()
@@ -843,41 +924,48 @@ fn seal_counters<B: SqlBackend>(rows: &mut SqlRows<B>, now: u64, terminal: bool)
         ],
     )?;
     let mut next_floor = current_hour;
+    let mut emissions = Vec::new();
     for row in open.iter() {
         let delta = MeterDelta {
-            r2_class_a_ops: count(row.r2_class_a_ops),
-            r2_class_b_ops: count(row.r2_class_b_ops),
-            do_sql_rows_written: count(row.do_sql_rows_written),
-            do_sql_rows_read: count(row.do_sql_rows_read),
-            do_requests: count(row.do_requests),
-            worker_requests: count(row.worker_requests),
-            egress_bytes: count(row.egress_bytes),
+            r2_class_a_ops: count(row.r2_class_a_ops)?,
+            r2_class_b_ops: count(row.r2_class_b_ops)?,
+            do_sql_rows_written: count(row.do_sql_rows_written)?,
+            do_sql_rows_read: count(row.do_sql_rows_read)?,
+            do_requests: count(row.do_requests)?,
+            worker_requests: count(row.worker_requests)?,
+            egress_bytes: count(row.egress_bytes)?,
         };
         for (resource, quantity) in delta.values() {
             if quantity == 0 {
                 continue;
             }
-            report.facts_added += usize::from(rows.insert_emission(
-                &mut meta,
-                resource,
-                row.hour,
-                quantity.to_string(),
-                None,
-                now,
-            )?);
+            emissions.push((resource, row.hour, quantity.to_string(), None));
         }
-        rows.usage_exec(
-            "DELETE FROM v2_usage_open WHERE hour=?",
-            &[SqlParam::Integer(row.hour)],
-        )?;
+
         report.hours_sealed += 1;
         next_floor = row.hour + HOUR_MS;
+    }
+    report.facts_added += rows.insert_emissions(&mut meta, emissions, now)?;
+    if !open.is_empty() {
+        let sql = format!(
+            "DELETE FROM v2_usage_open WHERE hour IN ({})",
+            vec!["?"; open.len()].join(",")
+        );
+        rows.usage_exec(
+            &sql,
+            &open
+                .iter()
+                .map(|row| SqlParam::Integer(row.hour))
+                .collect::<Vec<_>>(),
+        )?;
     }
     if open.len() < SEAL_PAGE_HOURS {
         next_floor = current_hour;
     }
     meta.open_floor = meta.open_floor.max(next_floor);
-    meta.watermark = current_watermark(rows, &meta)?;
+    if meta.refused.is_none() {
+        meta.watermark = current_watermark(rows, &meta)?;
+    }
     rows.save_usage_meta(&meta)?;
     Ok(report)
 }
@@ -964,20 +1052,6 @@ pub fn record_empty_batch_unsupported<B: SqlBackend>(rows: &SqlRows<B>, now: u64
     Ok(())
 }
 
-/// Apply the ingest's per-fact outcome vector to the facts that were sent.
-///
-/// `accepted` and `duplicate` delete the fact: the ledger holds it. A
-/// `conflict` or `rejected` fact is flagged with the outcome text and never
-/// selected for sending again. A fact with no usable outcome stays pending.
-/// The watermark is recomputed afterwards and can only pass settled facts.
-///
-/// The ledger's acknowledgements of `meteredSince` and
-/// `watermarkThroughHour` are recorded too, for whichever of them the batch
-/// carried (`fields`). Neither ever affects the facts: a `refused` `meteredSince`
-/// is an incident to surface, not a failed batch, and this producer keeps
-/// its own value. A ledger watermark ahead of this producer's own is an
-/// incident as well: the ledger believes hours are complete that this
-/// producer has not settled.
 pub fn apply_outcomes<B: SqlBackend>(
     rows: &mut SqlRows<B>,
     sent: &[(String, String)],
@@ -985,52 +1059,40 @@ pub fn apply_outcomes<B: SqlBackend>(
     fields: BatchFields,
     now: u64,
 ) -> R<OutcomeReport> {
-    let outcomes: std::collections::HashMap<&str, &metering::IngestOutcome> = response
-        .outcomes
-        .iter()
-        .map(|outcome| (outcome.fact_id.as_str(), outcome))
-        .collect();
-    let mut meta = rows.usage_meta()?;
-    let mut report = OutcomeReport::default();
-    for (fact_id, fact_key) in sent {
-        match metering::settlement(outcomes.get(fact_id.as_str()).copied()) {
-            metering::Settlement::Settled => {
-                let removed = rows.usage_exec(
-                    "DELETE FROM v2_usage_facts WHERE fact_key=? AND state=?",
-                    &[
-                        SqlParam::Text(fact_key.clone()),
-                        SqlParam::Integer(FACT_PENDING),
-                    ],
-                )?;
-                if removed != 0 {
-                    meta.pending_facts -= 1;
-                    report.settled += 1;
-                }
+    rows.atomic(|| {
+        let outcomes = response.outcomes.iter().map(|outcome|(outcome.fact_id.as_str(),outcome)).collect::<std::collections::HashMap<_,_>>();
+        let mut settled = Vec::new();
+        let mut flagged = std::collections::BTreeMap::<String,Vec<String>>::new();
+        let mut report = OutcomeReport::default();
+        for (fact_id,key) in sent {
+            match metering::settlement(outcomes.get(fact_id.as_str()).copied()) {
+                metering::Settlement::Settled => settled.push(key.clone()),
+                metering::Settlement::Flagged(outcome) => flagged.entry(outcome).or_default().push(key.clone()),
+                metering::Settlement::Retry => report.retry += 1,
             }
-            metering::Settlement::Flagged(outcome) => {
-                let flagged = rows.usage_exec(
-                    "UPDATE v2_usage_facts SET state=?, outcome=? WHERE fact_key=? AND state=?",
-                    &[
-                        SqlParam::Integer(FACT_FLAGGED),
-                        SqlParam::Text(outcome),
-                        SqlParam::Text(fact_key.clone()),
-                        SqlParam::Integer(FACT_PENDING),
-                    ],
-                )?;
-                if flagged != 0 {
-                    meta.pending_facts -= 1;
-                    meta.flagged_facts += 1;
-                    report.flagged += 1;
-                }
-            }
-            metering::Settlement::Retry => report.retry += 1,
         }
-    }
-    meta.watermark = current_watermark(rows, &meta)?;
-    report.watermark = meta.watermark;
-    rows.save_usage_meta(&meta)?;
-    record_acknowledgements(rows, &mut meta, &mut report, response, fields, now)?;
-    Ok(report)
+        let mut meta = rows.usage_meta()?;
+        for keys in settled.chunks(SQL_BIND_PARAM_CAP-1) {
+            let sql = format!("DELETE FROM v2_usage_facts WHERE state=? AND fact_key IN ({})",vec!["?";keys.len()].join(","));
+            let mut params = vec![SqlParam::Integer(FACT_PENDING)]; params.extend(keys.iter().cloned().map(SqlParam::Text));
+            rows.usage_exec(&sql,&params)?;
+            let removed = rows.logical_changes()?;
+            meta.pending_facts -= sql_i64(removed)?; report.settled += removed as usize;
+        }
+        for (outcome,keys) in flagged {
+            for keys in keys.chunks(SQL_BIND_PARAM_CAP-3) {
+                let sql = format!("UPDATE v2_usage_facts SET state=?,outcome=? WHERE state=? AND fact_key IN ({})",vec!["?";keys.len()].join(","));
+                let mut params = vec![SqlParam::Integer(FACT_FLAGGED),SqlParam::Text(outcome.clone()),SqlParam::Integer(FACT_PENDING)]; params.extend(keys.iter().cloned().map(SqlParam::Text));
+                rows.usage_exec(&sql,&params)?;
+                let count = rows.logical_changes()?;
+                meta.pending_facts -= sql_i64(count)?; meta.flagged_facts += sql_i64(count)?; report.flagged += count as usize;
+            }
+        }
+        meta.watermark = current_watermark(rows,&meta)?; report.watermark = meta.watermark;
+        rows.save_usage_meta(&meta)?;
+        record_acknowledgements(rows,&mut meta,&mut report,response,fields,now)?;
+        Ok(report)
+    })
 }
 
 fn record_acknowledgements<B: SqlBackend>(
@@ -1135,6 +1197,10 @@ pub fn next_drain_deadline<B: SqlBackend>(
     now: u64,
     made_progress: bool,
 ) -> R<Option<u64>> {
+    let meta = rows.usage_meta()?;
+    if let Some(deadline) = held_recheck_deadline(&meta) {
+        return Ok(Some(deadline));
+    }
     let pending = rows
         .usage_scalar(
             "SELECT 1 AS scalar FROM v2_usage_facts WHERE state=? LIMIT 1",
@@ -1150,11 +1216,12 @@ pub fn next_drain_deadline<B: SqlBackend>(
     });
     let open_deadline = rows
         .usage_scalar("SELECT MIN(hour) AS scalar FROM v2_usage_open", &[])?
-        .map(|hour| count(hour + HOUR_MS) + DRAIN_SLACK_MS);
-    let meta = rows.usage_meta()?;
+        .map(|hour| count(hour + HOUR_MS).map(|hour| hour + DRAIN_SLACK_MS))
+        .transpose()?;
     let storage_deadline = (meta.fold.initialized
         && (meta.fold.gauge_at_fold > 0 || meta.origin.is_some()))
-    .then(|| count(metering::hour_start(now as i64) + HOUR_MS) + DRAIN_SLACK_MS);
+    .then(|| count(metering::hour_start(now as i64) + HOUR_MS).map(|hour| hour + DRAIN_SLACK_MS))
+    .transpose()?;
     Ok([pending_deadline, open_deadline, storage_deadline]
         .into_iter()
         .flatten()
@@ -1165,6 +1232,7 @@ pub fn next_drain_deadline<B: SqlBackend>(
 pub fn usage_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
     let meta = rows.usage_meta()?;
     Ok(serde_json::json!({
+        "ledger_refused": meta.refused,
         "pending_facts": meta.pending_facts,
         "flagged_facts": meta.flagged_facts,
         "emitted_watermark": meta.watermark,
@@ -1190,4 +1258,72 @@ pub fn usage_summary<B: SqlBackend>(rows: &SqlRows<B>) -> R<serde_json::Value> {
             "incident": meta.ack.wm_incident,
         },
     }))
+}
+
+/// Only the ledger's exact inactive-account refusal changes retry policy.
+pub fn inactive_account_reply(status: u16, body: &str) -> bool {
+    status == 409
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|body| body["code"].as_str() == Some("account_not_active"))
+}
+pub fn held_recheck_deadline(meta: &UsageMeta) -> Option<u64> {
+    meta.refused
+        .as_ref()
+        .map(|held| held.last_checked.saturating_add(LEDGER_RECHECK_MS))
+}
+pub fn schedule_held_seal<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    let deadline = (metering::hour_start(sql_i64(now)?) + HOUR_MS) as u64 + DRAIN_SLACK_MS;
+    rows.usage_exec(
+        "INSERT OR REPLACE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?)",
+        &[
+            SqlParam::Integer(HELD_SEAL_TASK),
+            SqlParam::Integer(sql_i64(deadline)?),
+        ],
+    )?;
+    Ok(())
+}
+pub fn hold_inactive_ledger<B: SqlBackend>(
+    rows: &SqlRows<B>,
+    now: u64,
+    watermark_before_seal: i64,
+) -> R<()> {
+    rows.atomic(|| {
+        rows.usage_exec("INSERT INTO v2_usage_ledger_refusal(id,code,since_at,last_checked) VALUES(1,'account_not_active',?,?) ON CONFLICT(id) DO UPDATE SET last_checked=excluded.last_checked",&[SqlParam::Integer(sql_i64(now)?),SqlParam::Integer(sql_i64(now)?)])?;
+        // A refused batch acknowledged nothing, including the seal's proposed watermark.
+        rows.usage_exec("UPDATE v2_usage_meta SET watermark=? WHERE id=1",&[SqlParam::Integer(watermark_before_seal)])?;
+        set_drain_deadline(rows,Some(now.saturating_add(LEDGER_RECHECK_MS)))?;
+        schedule_held_seal(rows,now)
+    })
+}
+pub fn record_held_recheck<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
+    rows.atomic(|| {
+        rows.usage_exec(
+            "UPDATE v2_usage_ledger_refusal SET last_checked=? WHERE id=1",
+            &[SqlParam::Integer(sql_i64(now)?)],
+        )?;
+        set_drain_deadline(rows, Some(now.saturating_add(LEDGER_RECHECK_MS)))
+    })
+}
+pub fn clear_ledger_hold<B: SqlBackend>(rows: &SqlRows<B>) -> R<()> {
+    rows.atomic(|| {
+        rows.usage_exec("DELETE FROM v2_usage_ledger_refusal WHERE id=1", &[])?;
+        rows.usage_exec(
+            "DELETE FROM v2_tasks WHERE kind=? AND task_key=''",
+            &[SqlParam::Integer(HELD_SEAL_TASK)],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn ledger_alarm_deadline<B: SqlBackend>(rows: &SqlRows<B>) -> R<Option<u64>> {
+    rows.usage_scalar(
+        "SELECT MIN(deadline) AS scalar FROM v2_tasks WHERE kind IN (?,?)",
+        &[
+            SqlParam::Integer(USAGE_DRAIN_TASK),
+            SqlParam::Integer(HELD_SEAL_TASK),
+        ],
+    )?
+    .map(count)
+    .transpose()
 }

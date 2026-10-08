@@ -1031,6 +1031,7 @@ pub struct WorkerHarness {
     /// the first is a restart and is marked as one in the log.
     wrangler_starts: usize,
     test_clock: bool,
+    bindings: HarnessBindings,
     session_databases: std::collections::BTreeMap<String, PathBuf>,
     /// Script Wrangler runs as `workerd` so its own output is kept (see
     /// `evidence`); `None` when it could not be written, with the reason in
@@ -1038,9 +1039,33 @@ pub struct WorkerHarness {
     workerd_wrapper: Option<PathBuf>,
 }
 
+/// Optional bindings default to the ordinary runtime-test configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct HarnessBindings {
+    pub test_row_counters: bool,
+    pub worker_token_seed: bool,
+}
+
+impl Default for HarnessBindings {
+    fn default() -> Self {
+        Self {
+            test_row_counters: true,
+            worker_token_seed: true,
+        }
+    }
+}
+
 impl WorkerHarness {
     pub fn start(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
         Self::start_with_clock(wrangler, fixtures, true)
+    }
+
+    pub fn start_with_bindings(
+        wrangler: PathBuf,
+        fixtures: &[R2Fixture],
+        bindings: HarnessBindings,
+    ) -> Result<Self, String> {
+        Self::start_configured(wrangler, fixtures, true, bindings)
     }
 
     pub fn start_without_test_clock(
@@ -1054,6 +1079,15 @@ impl WorkerHarness {
         wrangler: PathBuf,
         fixtures: &[R2Fixture],
         test_clock: bool,
+    ) -> Result<Self, String> {
+        Self::start_configured(wrangler, fixtures, test_clock, HarnessBindings::default())
+    }
+
+    fn start_configured(
+        wrangler: PathBuf,
+        fixtures: &[R2Fixture],
+        test_clock: bool,
+        bindings: HarnessBindings,
     ) -> Result<Self, String> {
         // Build before creating any state, so a build failure fails the test
         // with the build output rather than as a Wrangler startup error.
@@ -1105,6 +1139,7 @@ impl WorkerHarness {
             worker: None,
             wrangler_starts: 0,
             test_clock,
+            bindings,
             session_databases: std::collections::BTreeMap::new(),
             workerd_wrapper,
         };
@@ -1163,6 +1198,18 @@ impl WorkerHarness {
 
     pub fn persist_dir(&self) -> &Path {
         &self.persist_dir
+    }
+
+    /// Open a child-process diagnostic log that will be copied into failure bundles.
+    pub fn diagnostic_log(&self, name: &str) -> std::io::Result<fs::File> {
+        assert!(
+            !name.is_empty() && !name.contains(['/', '\\']),
+            "diagnostic log needs a file name"
+        );
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join(name))
     }
 
     /// Restarting the local runtime is the only supported way to force a cold
@@ -1920,11 +1967,7 @@ impl WorkerHarness {
                 .arg("--var")
                 .arg("ENGRAM_ENFORCE_ATTESTATION:0")
                 .arg("--var")
-                .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
-                .arg("--var")
                 .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
-                .arg("--var")
-                .arg("TEST_ROW_COUNTERS:1")
                 // `--log-level debug` captures runtime diagnostics for failure bundles:
                 // Wrangler prints workerd's debug and info lines too, not only its
                 // warnings, and makes miniflare start workerd with `--verbose`.
@@ -1935,14 +1978,26 @@ impl WorkerHarness {
                 .arg("--log-level")
                 .arg("debug")
                 .arg("--show-interactive-dev-session=false");
+            if self.bindings.worker_token_seed {
+                command
+                    .arg("--var")
+                    .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)));
+            }
+            if self.bindings.test_row_counters {
+                command.arg("--var").arg("TEST_ROW_COUNTERS:1");
+            }
         } else {
             let mut bindings = serde_json::json!({
                 "ACCOUNT_JWKS_URL": jwks_url,
                 "ENGRAM_ENFORCE_ATTESTATION": "0",
-                "WORKER_TOKEN_SEED": hex(&WORKER_TOKEN_SEED),
                 "RECEIPT_KEY": hex(&RECEIPT_KEY),
-                "TEST_ROW_COUNTERS": "1",
             });
+            if self.bindings.worker_token_seed {
+                bindings["WORKER_TOKEN_SEED"] = hex(&WORKER_TOKEN_SEED).into();
+            }
+            if self.bindings.test_row_counters {
+                bindings["TEST_ROW_COUNTERS"] = "1".into();
+            }
             if self.test_clock {
                 bindings["TEST_CLOCK"] = "1".into();
             }
@@ -2514,7 +2569,7 @@ impl WorkerClient {
             900,
             idempotency,
             nonce,
-        );
+        )?;
         let response = self.post_device_auth(account_id, body)?;
         if response.status != 200 {
             return Err(format!(
@@ -4517,6 +4572,7 @@ mod runtime_gate_tests {
             worker: None,
             wrangler_starts: 0,
             test_clock: true,
+            bindings: HarnessBindings::default(),
             session_databases: Default::default(),
             workerd_wrapper: None,
         };

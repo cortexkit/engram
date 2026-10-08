@@ -13,6 +13,8 @@ use engram_core::commit::{
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 
+pub const SESSION_ARCHIVE_OBJECT_TYPE: ObjectType = ObjectType::TokenHeaderArchive;
+
 fn object_error(code: &str, id: &[u8; 16]) -> String {
     let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{code}: {id}")
@@ -167,10 +169,6 @@ fn history_entries(
 
 /// Find archived signed token headers for checking publication ancestry.
 /// Walking index metadata suffices; record-bearing slabs are not downloaded.
-#[expect(
-    dead_code,
-    reason = "the fold publication driver in main.rs is the caller, landing in the next slice"
-)]
 pub fn archive_refs(
     target: &CloudTarget,
     ks: &Keystore,
@@ -199,7 +197,7 @@ pub fn read_bytes(
         for entry in history_entries(target, ks, &commit)? {
             let kind = match entry.kind {
                 ChildKind::Slab => ObjectType::Slab,
-                ChildKind::HeaderArchive => ObjectType::HeaderArchive,
+                ChildKind::HeaderArchive => SESSION_ARCHIVE_OBJECT_TYPE,
                 ChildKind::LeafIndex => return Err("session_index_child_kind_invalid".into()),
             };
             let raw = read_reference(target, ks, &entry.obj, kind)?;
@@ -252,13 +250,6 @@ impl From<super::writer::UploadError> for FoldError {
 /// Exact wire objects and memberships, ready for the publication driver to
 /// persist together with the token and header before the first upload.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the fold publication driver in main.rs persists these fields, landing in the next slice"
-    )
-)]
 pub struct IncrementalFoldPlan {
     pub previous_folded_seq: u64,
     pub state: SessionCommit,
@@ -269,6 +260,26 @@ pub struct IncrementalFoldPlan {
     /// slab. Saving these in the WAL makes a resumed fallback download-free.
     pub input_first_seq: u64,
     pub input_records: Vec<super::records::Record>,
+}
+
+/// Layout limits are explicit so small fixtures exercise the same packing and
+/// rollover code. The publication driver always uses the fixed protocol limits;
+/// these are not configuration supplied by a client or the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldLimits {
+    pub tail_byte_budget: usize,
+    pub fanout: usize,
+    pub slots: usize,
+}
+
+impl FoldLimits {
+    pub const fn production() -> Self {
+        Self {
+            tail_byte_budget: TAIL_BYTE_BUDGET,
+            fanout: SESSION_INDEX_FANOUT,
+            slots: SESSION_SUPER_SLOTS,
+        }
+    }
 }
 
 fn repack(
@@ -350,6 +361,7 @@ fn rollover(
 /// folded sequence through the input token's last sequence. On an empty or
 /// partial WAL only the open slab and current tails are fetched; immutable
 /// carried slabs are never part of this input.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     target: &CloudTarget,
     ks: &Keystore,
@@ -357,6 +369,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     writer: &mut WriterLoop<W, U>,
     store: &engram_store::EngramStore,
     archives: &[ObjRef],
+    limits: FoldLimits,
 ) -> Result<IncrementalFoldPlan, FoldError> {
     if body.tails.len() > 256 || archives.len() > 1 {
         return Err("session_fold_input_exceeded".into());
@@ -432,7 +445,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
     if records.len() as u64 != expected_count {
         return Err("session_fold_record_count_invalid".into());
     }
-    let slabs = repack(&records, first_seq, TAIL_BYTE_BUDGET)?;
+    let slabs = repack(&records, first_seq, limits.tail_byte_budget)?;
     if slabs.len() > 257 {
         return Err("session_fold_input_exceeded".into());
     }
@@ -444,8 +457,8 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
         &mut leaf,
         &mut super_index,
         full_count + archives.len(),
-        SESSION_INDEX_FANOUT,
-        SESSION_SUPER_SLOTS,
+        limits.fanout,
+        limits.slots,
     )?;
     let (epoch, bmk) = ks.write_key().ok_or("session write key is unavailable")?;
     let mut uploads = Vec::new();
@@ -570,6 +583,7 @@ pub fn plan_incremental_fold<W: WalSource, U: TailUploader>(
 /// Declare the complete child sets before uploading any index, then register
 /// and finalize their membership, leaves before supers. Only after success may
 /// the caller compare-and-swap a token head that protects these indexes.
+#[cfg(test)]
 pub fn upload_fold_plan(
     target: &CloudTarget,
     ks: &Keystore,
@@ -587,6 +601,7 @@ pub fn upload_fold_plan(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn compact<W: WalSource, U: TailUploader>(
     target: &CloudTarget,
     ks: &Keystore,
@@ -594,7 +609,15 @@ pub fn compact<W: WalSource, U: TailUploader>(
     writer: &mut WriterLoop<W, U>,
     store: &engram_store::EngramStore,
 ) -> Result<Vec<[u8; 16]>, FoldError> {
-    let plan = plan_incremental_fold(target, ks, body, writer, store, &[])?;
+    let plan = plan_incremental_fold(
+        target,
+        ks,
+        body,
+        writer,
+        store,
+        &[],
+        FoldLimits::production(),
+    )?;
     upload_fold_plan(target, ks, body.session_ref, body.account_generation, &plan)?;
     let ids = commit_roots(&plan.state)
         .iter()
@@ -735,8 +758,16 @@ pub(crate) mod tests {
         assert!(carried.iter().any(|entry| entry.kind == ChildKind::Slab));
         append(&store, &mut body, &mut records, 200_000);
         server.requests.lock().unwrap().clear();
-        let plan =
-            plan_incremental_fold(&server.target, &ks, &body, &mut writer, &store, &[]).unwrap();
+        let plan = plan_incremental_fold(
+            &server.target,
+            &ks,
+            &body,
+            &mut writer,
+            &store,
+            &[],
+            FoldLimits::production(),
+        )
+        .unwrap();
         assert_eq!(plan.previous_folded_seq, 8);
         assert_eq!(plan.input_first_seq, old.retention_floor);
         assert_eq!(
@@ -858,8 +889,16 @@ pub(crate) mod tests {
             writer.last_claim_seq(),
         );
         server.requests.lock().unwrap().clear();
-        let plan = plan_incremental_fold(&server.target, &ks, &body, &mut other, &empty_store, &[])
-            .unwrap();
+        let plan = plan_incremental_fold(
+            &server.target,
+            &ks,
+            &body,
+            &mut other,
+            &empty_store,
+            &[],
+            FoldLimits::production(),
+        )
+        .unwrap();
         assert_eq!(
             server
                 .requests

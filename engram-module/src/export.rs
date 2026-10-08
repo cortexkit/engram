@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use engram_core::commit::DataRef;
 
-use crate::{cloud, hex16, keystore};
+use crate::{cloud, hex16, hex_bytes as hex, keystore};
 
 const KEYSTORE_EXPORT_NAME: &str = "keystore.json";
 const MANIFEST_SHA256_RECORD: &str = "manifest.sha256";
@@ -61,13 +61,31 @@ fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
 /// object needed to locate and restore the generation. Payload fetch failures
 /// are accumulated in `missing`; the manifest itself must be available because
 /// no honest closure can be reported without decoding it.
-pub trait CloudObjectReader {
+pub trait CloudObjectReader: Sync {
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError>;
+
+    /// The account's control chain, read only when a manifest's signer is
+    /// outside the current roster, to authorize it at the manifest's own
+    /// control head. `Ok(None)`: this reader has no chain, so such a manifest
+    /// is refused.
+    fn control_chain(
+        &self,
+        _account_id: &[u8; 16],
+    ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
+        Ok(None)
+    }
 }
 
 impl CloudObjectReader for cloud::CloudTarget {
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
         cloud::CloudTarget::get_object(self, object_id)
+    }
+
+    fn control_chain(
+        &self,
+        account_id: &[u8; 16],
+    ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
+        self.get_chain(account_id, 0).map(Some)
     }
 }
 
@@ -89,7 +107,7 @@ pub fn export_generation(
         })?
         .ok_or(ExportError::GenerationNotFound(generation_seq))?;
     let staging_root = keystore_file.data_dir().join("staging");
-    if dir.starts_with(&staging_root) {
+    if resolves_inside(dir, &staging_root) {
         return Err(ExportError::InsideStaging);
     }
     create_private_directory(dir)?;
@@ -111,13 +129,27 @@ pub fn export_generation(
             })?,
         Err(error) => return Err(io(manifest_path, error)),
     };
-    let entries = super::decode_generation_manifest(&generation, keystore, &manifest_wire)
-        .map_err(|detail| ExportError::ManifestInvalid {
-            generation: generation_seq,
-            detail,
-        })?;
+    // Export must reach any retained generation, including one signed by a
+    // device since revoked or rotated away, so it authorizes the signer the
+    // way restore does: current roster first, then the historical chain.
+    let entries = super::decode_generation_manifest_with_chain(
+        &generation,
+        keystore,
+        &manifest_wire,
+        &|| {
+            target
+                .control_chain(&keystore.account_id)
+                .map_err(|error| format!("reading the control chain: {error:?}"))
+        },
+    )
+    .map_err(|detail| ExportError::ManifestInvalid {
+        generation: generation_seq,
+        detail,
+    })?;
 
-    let mut closure = BTreeSet::from([generation.manifest_object_id]);
+    // The payload objects the manifest references; the manifest itself is
+    // written separately below and counted in the result.
+    let mut closure = BTreeSet::new();
     for entry in entries {
         for item in entry.items {
             for data in item.data {
@@ -129,43 +161,25 @@ pub fn export_generation(
         }
     }
 
-    let mut objects = 0u64;
-    let mut bytes = 0u64;
-    let mut missing = Vec::new();
-    for object_id in closure {
-        let name = hex16(&object_id);
-        let wire = if object_id == generation.manifest_object_id {
-            Some(manifest_wire.clone())
-        } else {
-            let local_path = staging_dir.join(&name);
-            match fs::read(&local_path) {
-                Ok(wire) => Some(wire),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    match target.get_object(&object_id) {
-                        Ok(wire) => wire,
-                        Err(error) => {
-                            eprintln!("engram export: object {name} unavailable: {error:?}");
-                            None
-                        }
-                    }
-                }
-                Err(error) => return Err(io(local_path, error)),
-            }
-        };
-        let Some(wire) = wire else {
-            missing.push(name);
-            continue;
-        };
-        let output = dir.join(&name);
-        write_new_file(&output, &wire)?;
-        objects += 1;
-        bytes = bytes.saturating_add(wire.len() as u64);
-    }
+    // The manifest is already in hand; write it directly instead of fetching
+    // or copying it again with the payloads.
+    write_new_file(&dir.join(&manifest_name), &manifest_wire)?;
+    let payloads = closure.into_iter().collect::<Vec<_>>();
+    let copied = copy_payloads(&payloads, &staging_dir, dir, target)?;
 
-    let keystore_source = keystore_file.data_dir().join(KEYSTORE_EXPORT_NAME);
-    let keystore_destination = dir.join(KEYSTORE_EXPORT_NAME);
-    let keystore_bytes = fs::read(&keystore_source).map_err(|error| io(&keystore_source, error))?;
-    write_new_file(&keystore_destination, &keystore_bytes)?;
+    // The keystore that just opened the manifest is the one exported, so the
+    // export can never pair this closure with a keystore file that changed on
+    // disk since (a rotation, a re-enrollment). Serializing it from memory
+    // also keeps the plaintext inside the custody path: `load` checked the
+    // file's 0600 mode, and the buffer is scrubbed when it drops.
+    let keystore_bytes =
+        zeroize::Zeroizing::new(serde_json::to_vec_pretty(keystore).map_err(|error| {
+            io(
+                KEYSTORE_EXPORT_NAME,
+                std::io::Error::other(error.to_string()),
+            )
+        })?);
+    write_new_file(&dir.join(KEYSTORE_EXPORT_NAME), &keystore_bytes)?;
 
     let digest = sha256(&manifest_wire);
     let record = format!("{}  {}\n", hex(&digest), manifest_name);
@@ -173,10 +187,160 @@ pub fn export_generation(
 
     unfinished.0 = None;
     Ok(ExportResult {
-        objects,
-        bytes,
-        missing,
+        objects: copied.objects + 1,
+        bytes: copied.bytes.saturating_add(manifest_wire.len() as u64),
+        missing: copied.missing,
     })
+}
+
+/// How many payload objects are read and written at once. Most come from
+/// local staging; the ones that do not are cloud GETs, each a full round trip,
+/// so a few in flight hide the latency without competing with a publish.
+const EXPORT_LANES: usize = 4;
+
+#[derive(Default)]
+struct CopiedPayloads {
+    objects: u64,
+    bytes: u64,
+    missing: Vec<String>,
+}
+
+/// Copy every payload object into `dir`, from local staging when it is there
+/// and from the cloud otherwise. An object the cloud cannot supply is recorded
+/// in `missing`; a local read or write failure stops the export.
+fn copy_payloads(
+    payloads: &[[u8; 16]],
+    staging_dir: &Path,
+    dir: &Path,
+    target: &impl CloudObjectReader,
+) -> Result<CopiedPayloads, ExportError> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let copied = std::sync::Mutex::new(CopiedPayloads::default());
+    let failure = std::sync::Mutex::new(None::<ExportError>);
+    let lane = || loop {
+        if failure.lock().map_or(true, |failure| failure.is_some()) {
+            return;
+        }
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(object_id) = payloads.get(index) else {
+            return;
+        };
+        let name = hex16(object_id);
+        let local_path = staging_dir.join(&name);
+        let wire = match fs::read(&local_path) {
+            Ok(wire) => Some(wire),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match target.get_object(object_id) {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        eprintln!("engram export: object {name} unavailable: {error:?}");
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert(io(local_path, error));
+                return;
+            }
+        };
+        let outcome = match wire {
+            Some(wire) => write_new_file(&dir.join(&name), &wire).map(|()| Some(wire.len())),
+            None => Ok(None),
+        };
+        let mut copied = copied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match outcome {
+            Ok(Some(len)) => {
+                copied.objects += 1;
+                copied.bytes = copied.bytes.saturating_add(len as u64);
+            }
+            Ok(None) => copied.missing.push(name),
+            Err(error) => {
+                failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert(error);
+                return;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..EXPORT_LANES.min(payloads.len()) {
+            scope.spawn(lane);
+        }
+    });
+    if let Some(error) = failure
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(error);
+    }
+    let mut copied = copied
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Lanes finish in any order; report the misses in object order.
+    copied.missing.sort();
+    Ok(copied)
+}
+
+/// Whether `dir`, once created, would sit inside `root`. The comparison is on
+/// resolved paths: a lexical prefix test is fooled by `..` components and by a
+/// symlink that leads back into `root`. `dir` does not exist yet, so its
+/// nearest existing ancestor is resolved and the rest is normalised on top.
+fn resolves_inside(dir: &Path, root: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    let resolve = |path: &Path| {
+        let mut existing = path.to_path_buf();
+        let mut rest = Vec::new();
+        loop {
+            if let Ok(resolved) = existing.canonicalize() {
+                let mut full = resolved;
+                for component in rest.iter().rev() {
+                    full.push(component);
+                }
+                return normalize(&full);
+            }
+            let last = existing
+                .components()
+                .next_back()
+                .map(|component| component.as_os_str().to_os_string());
+            match (last, existing.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    existing = parent.to_path_buf();
+                }
+                // A root that cannot be resolved: fall back to the lexical
+                // form rather than claiming containment either way.
+                _ => return normalize(path),
+            }
+        }
+    };
+    let absolute = |path: &Path| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    };
+    resolve(&absolute(dir)).starts_with(resolve(&absolute(root)))
 }
 
 fn create_private_directory(dir: &Path) -> Result<(), ExportError> {
@@ -226,10 +390,6 @@ impl Drop for UnfinishedExport<'_> {
             }
         }
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn sha256(input: &[u8]) -> [u8; 32] {
@@ -384,6 +544,61 @@ mod transport_tests {
         )
         .is_err());
         assert!(!output.exists());
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A destination that reaches the staging root through `..` or a symlink
+    /// is inside it, though it does not start with the staging path as text.
+    #[cfg(unix)]
+    #[test]
+    fn export_into_staging_through_dotdot_or_a_symlink_is_refused() {
+        let (path, state, generation) = fixture();
+        std::os::unix::fs::symlink(&path, path.join("alias")).unwrap();
+        for dir in [
+            path.join("alias/staging/out"),
+            path.join("not-yet/../staging/out"),
+        ] {
+            let result = export_generation(
+                state.store.as_ref().unwrap(),
+                state.keystore.as_ref().unwrap(),
+                &state.enrollment().unwrap(),
+                &Offline,
+                generation.device_seq,
+                &dir,
+            );
+            assert!(
+                matches!(result, Err(ExportError::InsideStaging)),
+                "{}: {result:?}",
+                dir.display()
+            );
+        }
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The exported keystore is the one that opened the manifest, not
+    /// whatever the keystore file holds by the time the export copies it.
+    #[test]
+    fn exported_keystore_is_the_one_that_decoded_the_manifest() {
+        let (path, state, generation) = fixture();
+        let ks = state.enrollment().unwrap();
+        // The file on disk moves on after the keystore was loaded.
+        fs::write(path.join("keystore.json"), b"{\"replaced\": true}").unwrap();
+        let output = path.join("export");
+        export_generation(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &Offline,
+            generation.device_seq,
+            &output,
+        )
+        .unwrap();
+        let exported: keystore::Keystore =
+            serde_json::from_slice(&fs::read(output.join("keystore.json")).unwrap()).unwrap();
+        assert_eq!(exported.account_id, ks.account_id);
+        assert_eq!(exported.bmks, ks.bmks);
         drop(state);
         fs::remove_dir_all(path).unwrap();
     }

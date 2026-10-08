@@ -18,6 +18,12 @@
 // batch is refused; it is acknowledged as `applied` or `behind` (the stub
 // already held a later hour), with the stored hour.
 //
+// Every rule and every piece of ledger state belongs to one account. Control
+// bodies name it as `account` (its ULID, as batches carry it), and a rule set
+// for one account never answers another account's batch. The suite runs many
+// scenarios against one runtime, so a refusal scripted by one scenario and
+// never cleared would otherwise refuse every later scenario's usage drain.
+//
 // Control (POST /__stub/<op>, reached through the engram test route):
 //   rules    body {"<resource>": "duplicate" | "rejected" | "conflict" | "accepted",
 //                  "meteredSince": "refused" | "absent",
@@ -27,12 +33,17 @@
 //            answers with the hour sent plus one hour, `ahead` with the hour
 //            sent plus AHEAD_HOURS. `emptyBatch`: `reject` simulates the
 //            older ledger's 400 response for batches with no events.
-//   received returns every batch received so far
-//   reset    forgets batches, rules and the ledger
+//            `batchStatus`/`batchCode` refuse the whole batch with that status.
+//   received returns every batch this account's events arrived in
+//   reset    forgets this account's batches, rules and ledger
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], rules: {}, ledger: new Map(), since: new Map(), watermarks: new Map() };
+const state = { batches: [], rules: new Map(), ledger: new Map(), since: new Map(), watermarks: new Map() };
+
+function rulesFor(accountId) {
+  return state.rules.get(accountId) ?? {};
+}
 
 const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const HOUR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:00:00Z$/;
@@ -45,7 +56,7 @@ function hourPlus(hour, hours) {
 }
 
 function meteredSinceAck(accountId, sent) {
-  const rule = state.rules.meteredSince;
+  const rule = rulesFor(accountId).meteredSince;
   if (rule === "absent") return undefined;
   if (rule === "refused") return { outcome: "refused", stored: REFUSED_SINCE };
   const stored = state.since.get(accountId);
@@ -57,7 +68,7 @@ function meteredSinceAck(accountId, sent) {
 }
 
 function watermarkAck(accountId, sent) {
-  const rule = state.rules.watermark;
+  const rule = rulesFor(accountId).watermark;
   if (rule === "absent") return undefined;
   if (rule === "behind") return { outcome: "behind", stored: hourPlus(sent, 1) };
   if (rule === "ahead") return { outcome: "behind", stored: hourPlus(sent, AHEAD_HOURS) };
@@ -75,37 +86,44 @@ function json(body, status = 200) {
 }
 
 async function control(op, request) {
-  const body = await request.json().catch(() => ({}));
+  const { account, ...body } = (await request.json().catch(() => ({}))) ?? {};
+  if (typeof account !== "string" || !account) {
+    return json({ error: "stub control needs the account it applies to" }, 400);
+  }
+  const owns = (batch) => batch.accountId === account;
   if (op === "rules") {
-    state.rules = body ?? {};
+    state.rules.set(account, body);
     return json({ status: "set" });
   }
   if (op === "received") {
-    return json({ batches: state.batches });
+    return json({ batches: state.batches.filter(owns) });
   }
   if (op === "reset") {
-    state.batches = [];
-    state.rules = {};
-    state.ledger = new Map();
-    state.since = new Map();
-    state.watermarks = new Map();
+    state.batches = state.batches.filter((batch) => !owns(batch));
+    state.rules.delete(account);
+    for (const key of [...state.ledger.keys()]) {
+      if (key.startsWith(`${account}:`)) state.ledger.delete(key);
+    }
+    state.since.delete(account);
+    state.watermarks.delete(account);
     return json({ status: "reset" });
   }
   return json({ error: "unknown stub op" }, 400);
 }
 
 function outcomeFor(event) {
-  const rule = state.rules[event.resource];
+  const rule = rulesFor(event.accountId)[event.resource];
+  const key = `${event.accountId}:${event.factId}`;
   if (rule === "rejected") {
     return { factId: event.factId, outcome: "rejected", reason: "stub_rejected" };
   }
   if (rule === "duplicate" || rule === "conflict" || rule === "accepted") {
-    if (rule !== "conflict") state.ledger.set(event.factId, event.quantity);
+    if (rule !== "conflict") state.ledger.set(key, event.quantity);
     return { factId: event.factId, outcome: rule };
   }
-  const prior = state.ledger.get(event.factId);
+  const prior = state.ledger.get(key);
   if (prior === undefined) {
-    state.ledger.set(event.factId, event.quantity);
+    state.ledger.set(key, event.quantity);
     return { factId: event.factId, outcome: "accepted" };
   }
   return { factId: event.factId, outcome: prior === event.quantity ? "duplicate" : "conflict" };
@@ -118,13 +136,17 @@ async function handle(request) {
   }
   const batch = await request.json();
   state.batches.push(batch);
+  const rules = rulesFor(batch.accountId);
+  if (Number.isInteger(rules.batchStatus) && rules.batchStatus !== 200) {
+    return json({ error: "scripted batch refusal", code: rules.batchCode }, rules.batchStatus);
+  }
   if (batch.schemaVersion !== "cortexkit-cloud-usage-fact/v1") {
     return json({ error: "unknown schemaVersion", code: "bad_request" }, 400);
   }
   if (!Array.isArray(batch.events) || batch.events.length > 500) {
     return json({ error: "bad batch size", code: "bad_request" }, 400);
   }
-  if (batch.events.length === 0 && state.rules.emptyBatch === "reject") {
+  if (batch.events.length === 0 && rules.emptyBatch === "reject") {
     return json({ error: "empty batch", code: "bad_request" }, 400);
   }
   const accountId = batch.accountId;

@@ -6,7 +6,6 @@
 /// construction here; width is irrelevant to the transition logic.
 pub type DeviceId = u64;
 pub type ObjectId = u64;
-pub type SessionRef = u64;
 pub type PubId = u64;
 
 /// A CommitRef in the model: object id + commit hash stand-in.
@@ -28,19 +27,10 @@ pub struct Envelope {
     pub attempt: u32,
 }
 
-/// Authorization outcome recorded in the account DO's durable execution
-/// ledger (REQ-2A-7). The `authorization_seq` is the linearization point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Authorized {
-    pub authorization_seq: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denied {
     NotRosterMember,
     StaleGeneration,
-    StaleControlHead,
-    Entitlement,
     Quota,
     PreconditionFailed,
 }
