@@ -89,6 +89,8 @@ fn roster_effects_cached(
             }
             let candidate = engram_core::control::record_from_bytes(&record)
                 .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+            crate::bounded_sql_integer(candidate.seq)
+                .map_err(|code| RowsError::InvalidInput(code.into()))?;
             // A lifecycle record enters the chain only through the lifecycle
             // route, which applies its effect in the same transaction. Taking
             // one here would put a signed "purge" or "retention" on the chain

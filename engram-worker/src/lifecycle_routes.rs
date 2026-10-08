@@ -168,7 +168,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 }
 
 /// Render a refusal as `{"code": ...}`: 403 when the credential or signer is
-/// not enough, 409 for every other typed refusal, 500 for storage failures.
+/// not enough, 400 for invalid input, 404 for missing rows, 409 for conflicts,
+/// and 500 for storage failures.
 fn refusal(error: RowsError) -> Result<Response> {
     match error {
         RowsError::Conflict(code) => {
@@ -229,7 +230,12 @@ fn lifecycle_effects(
             }
             registers.account_generation = account_generation;
             registers.quota_bytes = quota_bytes;
-            registers.used_bytes = rows.wrapper_totals()?.1;
+            // Bootstrap uploads precede quota enrollment; charge those accepted
+            // bytes now, without discarding any starting usage in the registers.
+            registers.used_bytes = registers
+                .used_bytes
+                .checked_add(rows.wrapper_totals()?.1)
+                .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
             if registers.used_bytes > quota_bytes {
                 return Err(RowsError::Conflict("quota_exceeded".into()));
             }
@@ -285,6 +291,7 @@ fn signed_act_effects_cached(
 ) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
     let record = engram_core::control::record_from_bytes(wire)
         .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
+    crate::bounded_sql_integer(record.seq).map_err(|code| RowsError::InvalidInput(code.into()))?;
     let RecordBody::Lifecycle(act) = &record.body else {
         return Err(RowsError::InvalidInput("lifecycle_record_expected".into()));
     };
@@ -1073,5 +1080,55 @@ mod attestation_tests {
             genesis_attestation_binding(Some(&bad), false, [2; 16], &wire),
             Err("engram_enable_attestation_binding_mismatch")
         );
+    }
+}
+#[cfg(test)]
+mod bootstrap_usage_tests {
+    use super::*;
+    use rows_sql::MemRows;
+
+    #[test]
+    fn genesis_preserves_starting_usage_when_adding_bootstrap_wrappers() {
+        let mut rows = MemRows::new();
+        let mut registers = rows.registers().unwrap();
+        registers.used_bytes = 7;
+        rows.apply(&[
+            Effect::UpdateRegisters(registers),
+            Effect::UpsertWrapper(super::rows_sql::WrapperRow {
+                locator: [1; 32],
+                wire_b3: [2; 32],
+                wire_len: 96,
+            }),
+        ])
+        .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &key,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [3; 16],
+                keyset_id: [4; 16],
+                device_pseudonym: [5; 16],
+                recovery_authority_pubkey: key.verifying_key().to_bytes(),
+                bmk_commitment: [6; 32],
+                wrapper_locator: [1; 32],
+                ts: 1,
+            },
+        );
+        let effects = lifecycle_effects(
+            &rows,
+            [3; 16],
+            LifecycleRequest::GenesisCreate {
+                account_generation: 1,
+                quota_bytes: 1000,
+                device: [5; 16],
+                control_head: engram_core::control::record_hash(&record),
+                control_record: engram_core::control::record_to_bytes(&record),
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.registers().unwrap().used_bytes, 103);
     }
 }

@@ -129,6 +129,8 @@ pub struct EngramAccountDo {
     /// Set only through the test route: the edge meter post is refused, so
     /// the real-Worker suite can show a GET survives a failed meter post.
     test_refuse_meter: Cell<bool>,
+    test_meter_refusals: Cell<u64>,
+    test_session_do_requests: Cell<u64>,
     test_meter_delay_ms: Cell<u64>,
     followup_sweeping: Cell<bool>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
@@ -305,6 +307,8 @@ impl DurableObject for EngramAccountDo {
             publish_schema_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             test_retained_rows: RefCell::new(Vec::new()),
             test_refuse_meter: Cell::new(false),
+            test_meter_refusals: Cell::new(0),
+            test_session_do_requests: Cell::new(0),
             test_meter_delay_ms: Cell::new(0),
             followup_sweeping: Cell::new(false),
             wrapper_writer: futures_util::lock::Mutex::new(()),
@@ -631,6 +635,18 @@ impl EngramAccountDo {
         }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("counts") => {
+                // Runtime tests wait for asynchronous edge meters before
+                // advancing the drain clock, rather than guessing a delay.
+                let counts = rows.counting().query_values(
+                    "SELECT COALESCE(SUM(r2_class_b_ops),0) AS r2_class_b_ops,COALESCE(SUM(egress_bytes),0) AS egress_bytes,COALESCE(SUM(do_requests),0) AS do_requests,COALESCE(SUM(do_sql_rows_read),0) AS do_sql_rows_read,COALESCE(SUM(do_sql_rows_written),0) AS do_sql_rows_written FROM v2_usage_open",
+                    &[],
+                ).map_err(Error::RustError)?;
+                let mut counts = (*counts[0]).clone();
+                counts["meter_refusals"] = self.test_meter_refusals.get().into();
+                counts["session_do_requests"] = self.test_session_do_requests.get().into();
+                Response::from_json(&counts)
+            }
             Some("account_alarm") => {
                 self.alarm().await?;
                 Response::from_json(

@@ -10,6 +10,7 @@
 //! exactly the state where no device key exists to sign anything.
 
 use crate::auth;
+use crate::decode_hex as hex_to_32;
 use worker::*;
 
 fn key(account: &str, locator: &str) -> String {
@@ -31,10 +32,6 @@ fn attach_row_counters(mut response: Response, headers: &[(String, String)]) -> 
 }
 
 pub(crate) const MAX_WRAPPER_BYTES: u64 = 1024 * 1024;
-fn hex_to_32(s: &str) -> Option<[u8; 32]> {
-    crate::decode_hex(s)
-}
-
 pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,
@@ -54,7 +51,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         return Response::error("locator must be 64 lowercase hex chars", 400);
     }
     // Pre-buffer guard: the wrapper caps at 1 MiB, so refuse an
-    // advertised-larger body before reading it (audit #2).
+    // advertised-larger body before reading it.
     if let Some(resp) = crate::precheck_content_length(&req, MAX_WRAPPER_BYTES) {
         return resp;
     }
@@ -84,7 +81,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
             }
             Err(resp) => return resp,
         };
-        let locator_bytes = hex_to_32(locator);
+        let locator_bytes = hex_to_32::<32>(locator);
         if att.sub != claims.sub
             || locator_bytes != Some(att.wrapper_locator)
             || *digest.as_bytes() != att.wrapper_ct_hash

@@ -267,7 +267,7 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
 /// path cost an afternoon with no way in from outside, because the one tool that
 /// shows worker exceptions needs a network path that was itself unavailable.
 ///
-/// The strings are ours: route names and our own error text, never caller data.
+/// Log details with a correlation id; clients receive only the route and code.
 fn named(route: &str, response: Result<Response>) -> Result<Response> {
     match response {
         Ok(response) => Ok(response),
@@ -293,6 +293,11 @@ async fn record_edge_meter<B: rows_sql::SqlBackend + 'static>(
         .await;
     }
     if account_do.test_refuse_meter.get() {
+        // The runtime fixture observes completion before changing the refusal
+        // flag, so a deferred meter cannot slip into the next test phase.
+        account_do
+            .test_meter_refusals
+            .set(account_do.test_meter_refusals.get() + 1);
         return Response::error("meter refused for the test", 503);
     }
     let Ok(delta) = req.json::<rows_sql::metering::MeterDelta>().await else {
@@ -322,6 +327,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             path.trim_matches('/').split('/').nth(2),
             Some("identity-log" | "claim")
         ) {
+            worker::console_error!("agent sync schema unavailable: {error}");
             return Some(
                 Response::from_json(&serde_json::json!({"error":"unavailable"}))
                     .map(|r| r.with_status(503)),

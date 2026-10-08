@@ -7,6 +7,7 @@
 //! alarm is this object's own scheduler, separate from the account's.
 
 use crate::account_do::rows_sql::{CountingSql, InstanceGauge, RequestCounters, SqlBackend};
+use crate::decode_hex as hex_to_array;
 use crate::session_sql_state::{
     drain_outbox, lease_status, outbox_plan, process_session_request, AlarmNext, DeliveryOutcome,
     SessionEffect, SessionIdentity, SessionRequest, SessionRows, SessionRowsError, SettleDelivery,
@@ -277,10 +278,6 @@ fn identity_from_path(path: &str) -> Option<SessionIdentity> {
         account: (*account).to_string(),
         session_ref,
     })
-}
-
-fn hex_to_array<const N: usize>(value: &str) -> Option<[u8; N]> {
-    crate::decode_hex(value)
 }
 
 fn rows_error(error: SessionRowsError) -> Error {

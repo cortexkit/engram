@@ -50,7 +50,7 @@ pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
 /// The largest whole-wire cap any object type allows (manifest class,
 /// 16 MiB + header). No PUT body can legitimately exceed this, whatever
 /// its type — so a declared Content-Length above it is rejected BEFORE
-/// buffering a single byte (unmetered-write DoS guard, audit #2).
+/// buffering a single byte, bounding work even for unmetered rejected writes.
 pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
 /// Maximum upload duration. A claim receipt must remain valid for this full
 /// interval so it cannot expire while the edge is writing an object.

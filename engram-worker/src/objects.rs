@@ -227,7 +227,8 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     let Some(claim_batch) = claim_batch else {
         return typed_upload_error(400, "claim_batch_required");
     };
-    if claim_batch.is_empty() || claim_batch.len() > 256 {
+    if claim_batch.is_empty() || claim_batch.len() > crate::account_do::rows_sql::PUBLISH_BATCH_CAP
+    {
         return typed_upload_error(400, "claim_batch_size_invalid");
     }
 

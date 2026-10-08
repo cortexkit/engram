@@ -104,6 +104,7 @@ fn recovery_effects_cached(
 > {
     let candidate = engram_core::control::record_from_bytes(&record)
         .ok_or(Ok(Refusal::new(400, "control_record_malformed")))?;
+    crate::bounded_sql_integer(candidate.seq).map_err(|code| Ok(Refusal::new(400, code)))?;
     // Only a reset may arrive under a bare account JWT. Any other record type
     // is signed by a roster device, and a roster device has the roster route.
     if !matches!(candidate.body, RecordBody::RecoveryReset { .. }) {

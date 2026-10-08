@@ -387,13 +387,28 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             };
             let mut checked: std::collections::BTreeSet<_> =
                 checks.iter().map(|(id, _)| *id).collect();
-            for binding in needed {
-                if checked.insert(binding.object_id) {
-                    match rows.object(&binding.object_id) {
-                        Ok(Some(object)) => checks.push((binding.object_id, object)),
-                        Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
-                        Err(error) => return Some(index_error(error)),
-                    }
+            let missing: Vec<_> = needed
+                .into_iter()
+                .filter_map(|binding| {
+                    checked
+                        .insert(binding.object_id)
+                        .then_some(binding.object_id)
+                })
+                .collect();
+            for chunk in missing.chunks(rows_sql::PUBLISH_BATCH_CAP) {
+                let ids = match rows_sql::IdSet::<256>::new(chunk.to_vec()) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(index_error(error)),
+                };
+                let objects = match rows.objects(&ids) {
+                    Ok(objects) => objects,
+                    Err(error) => return Some(index_error(error)),
+                };
+                for (id, object) in chunk.iter().zip(objects) {
+                    let Some(object) = object else {
+                        return Some(typed_error(409, "session_root_object_missing"));
+                    };
+                    checks.push((*id, object));
                 }
             }
             let heads: Vec<_> = checks
@@ -521,6 +536,17 @@ async fn forward_session<B: rows_sql::SqlBackend>(
     if let Some(usage) = response.headers().get(crate::SESSION_USAGE_HEADER)? {
         let delta = serde_json::from_str::<crate::metering::MeterDelta>(&usage)?;
         rows.counting().counters().add_usage(delta);
+        if account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+        {
+            // Observe the request's actual billable counter before background
+            // alarms can add their independent requests to the stored total.
+            account_do
+                .test_session_do_requests
+                .set(rows.counting().counters().metered_usage().do_requests);
+        }
     }
     Response::from_bytes(response.bytes().await?).map(|response| response.with_status(status))
 }
@@ -810,6 +836,7 @@ fn index_error(error: RowsError) -> Result<Response> {
         }
         RowsError::Conflict(code) => typed_error(409, &code),
         RowsError::InvalidInput(code) => typed_error(400, &code),
+        RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("index registration", &error),
     }
 }

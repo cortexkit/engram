@@ -296,7 +296,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(()) => Response::from_json(
                 &serde_json::json!({"applied":true, "delete_token":delete_token}),
             ),
-            Err(error) => crate::internal_error("reclamation", &error),
+            Err(error) => index_refusal(error),
         },
     )
 }
@@ -305,6 +305,7 @@ fn index_refusal(error: rows_sql::RowsError) -> Result<Response> {
     match error {
         rows_sql::RowsError::InvalidInput(code) => typed_error(400, &code),
         rows_sql::RowsError::Conflict(code) => typed_error(409, &code),
+        rows_sql::RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("reclamation", &error),
     }
 }
