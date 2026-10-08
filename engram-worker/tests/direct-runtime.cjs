@@ -33,8 +33,13 @@ async function main() {
   const worker = resolveWorker(config);
   worker.name = "engram-worker";
   worker.bindings = { ...worker.bindings, ...JSON.parse(bindings) };
-  // Runtime scenarios restart the same persisted account before/after the
-  // deploy-ordering switch, without a test-only activation path in Rust.
+  // ENGRAM_PRODUCT_METERS is the deploy-ordering switch for the product
+  // meters. A scenario stops the runtime, writes `product-meters-enabled`
+  // into the persistence directory and restarts it, so the same persisted
+  // account, with objects it stored while the switch was off, is served first
+  // without and then with product meters. That tests activation on an
+  // existing account the way a production deploy does it. The Rust code has
+  // no test-only way to turn the meters on, so this binding is the only way.
   if (fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
     worker.bindings.ENGRAM_PRODUCT_METERS = "1";
   }

@@ -1,5 +1,11 @@
-//! Product units are activated together, independently of the older cost meters.
-//! All writes here are part of the caller's counting/effect/sealing transaction.
+//! The product meters: the four billable-unit resources in `RESOURCES`
+//! (`stored_live_byte_hours`, `uploaded_bytes`, `restore_ops`,
+//! `restored_bytes`). They are separate from the older cost meters (R2 ops, DO
+//! rows, requests, egress, `r2_storage_byte_hours`) that track what engram
+//! costs to run, and they switch on together under `ENGRAM_PRODUCT_METERS`.
+//! Nothing here opens its own transaction: every write runs inside the
+//! caller's transaction that also applies the counted effect or seals the
+//! hour, so a product count commits or rolls back with the change it counts.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -79,9 +85,16 @@ fn live_total<B: SqlBackend>(rows: &SqlRows<B>) -> R<u64> {
     .map(|total| total.unwrap_or(0))
 }
 
-/// This deploy-ordering switch remains off until the ledger registers all four
-/// resources. Activation is a metered moment even on a quiet account, not its
-/// first nonzero event. The pre-existing Live total is a keyed maintained row.
+/// Start product metering for this account, once. Does nothing while
+/// `ENGRAM_PRODUCT_METERS` is off; that switch stays off until the account
+/// service's ledger has registered all four resources, because the ledger
+/// refuses any batch that names an unregistered one. On first call it records
+/// one immutable start (`metered_since`) per resource at `now`, so coverage
+/// begins at activation even on a quiet account that never uploads or
+/// restores. The `stored_live_byte_hours` level starts from the
+/// `v2_object_totals` row for state Live, which every object state change
+/// keeps current, so an account that already holds objects costs one keyed
+/// read here instead of a scan of its objects.
 pub fn activate<B: SqlBackend>(rows: &SqlRows<B>, now: u64) -> R<()> {
     if !rows.product_meters || now == 0 || live(rows)?.is_some() {
         return Ok(());
@@ -182,8 +195,14 @@ pub fn record<B: SqlBackend>(
     arm_drain(rows, (hour + HOUR_MS) as u64 + DRAIN_SLACK_MS)
 }
 
-/// Pins arrive only on the edge's internal, never retried report. Check them
-/// again at accounting time; expiry/release during a delayed report undercounts.
+/// Count `restored_bytes` for object GETs the edge served under a restore
+/// pin. `reads` maps pin id to bytes and comes only from the edge's internal
+/// meter report, which is sent once and never retried. Each pin is looked up
+/// again here, at accounting time: the report can arrive after the pin
+/// expired or was released, and bytes reported under a pin that is no longer
+/// active (or is malformed, or belongs to another account) are not counted.
+/// That can undercount a late report; it never counts reads that no active
+/// pin of this account covers.
 pub fn record_reads<B: SqlBackend>(rows: &SqlRows<B>, reads: &BTreeMap<String, u64>) -> R<()> {
     if !rows.product_meters {
         return Ok(());
@@ -219,8 +238,13 @@ fn reason<B: SqlBackend>(
         }))
 }
 
-/// Integrate without the cost fold's idle-hour cap. Chunking keeps each vector
-/// bounded while preserving every hour, including after a long idle interval.
+/// Emit `stored_live_byte_hours` for every completed hour up to `now` (hours
+/// whose quantity is zero produce no fact), then set the level to `level`. The cost meter's storage fold
+/// (`metering::fold_storage`) emits at most `MAX_FOLD_HOURS` hours per call
+/// and drops the older idle hours after a longer gap. This product meter must
+/// bill every hour, so it calls the fold in chunks of at most
+/// `MAX_FOLD_HOURS` hours: each chunk stays bounded and the cap never
+/// triggers, so no hour is dropped even after a long idle interval.
 fn integrate<B: SqlBackend>(
     rows: &SqlRows<B>,
     meta: &mut UsageMeta,

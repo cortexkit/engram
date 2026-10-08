@@ -27,7 +27,9 @@ pub enum UsageResource {
     UploadedBytes,
     /// A failed restore after pinning still counts an operation; renewals do not.
     RestoreOps,
-    /// Metered only, never billable: best-effort GET reports undercount, never retry.
+    /// Sent to the ledger but never billable. The edge reports each restore
+    /// GET's bytes to the account object once and never retries, so a lost
+    /// report undercounts this resource; it never overcounts.
     RestoredBytes,
     R2StorageByteHours,
     R2ClassAOps,
@@ -113,8 +115,13 @@ pub struct MeterDelta {
     pub egress_bytes: u64,
 }
 
-/// Edge GET reports keep pin attribution separate from unpinned cost usage.
-/// The account object validates every pin against its own rows before counting.
+/// The edge's usage report for one object GET, sent to the account object.
+/// `costs` is the cost-meter usage every GET incurs. `restore_reads` maps a
+/// restore pin id (from the `x-engram-restore-pin` header) to the body bytes
+/// served under it, kept apart so those bytes can become `restored_bytes`
+/// without changing the cost counts. The edge does not trust the header: the
+/// account object looks each pin up in its own rows and counts only pins that
+/// exist for that account and have not expired.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EdgeMeterReport {
     #[serde(flatten)]
