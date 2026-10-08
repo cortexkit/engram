@@ -1411,7 +1411,7 @@ mod tests {
                 read_results: VecDeque::new(),
                 acquire_results: vec![Ok(AcquireReply {
                     term: 1,
-                    expiry_do_ms: u64::MAX,
+                    expiry_do_ms: wall_now_ms() + 100 * 365 * 24 * 60 * 60 * 1000,
                 })],
                 renew_results: VecDeque::new(),
                 release_results: VecDeque::new(),

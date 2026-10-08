@@ -4687,7 +4687,8 @@ impl EngramState {
             last_data_root: data_root,
             last_control_root: fresh_roster.head,
             token_roots: local_token_roots(store).map_err(store_error)?,
-            retired_terminal_roots: local_retired_roots(store).map_err(store_error)?,
+            // Preserve the enrollment wire field; session retirement has no emitter.
+            retired_terminal_roots: Vec::new(),
         };
         let approve_blob = engram_core::enrollment::seal_approve_blob(
             &intent.request_blob,
@@ -8557,31 +8558,11 @@ fn local_token_roots(
     Ok(roots)
 }
 
-fn local_retired_roots(
-    store: &engram_store::EngramStore,
-) -> Result<Vec<engram_core::enrollment::EnrollmentRetiredRoot>, engram_store::EngramStoreError> {
-    Ok(store
-        .retired_roots()?
-        .into_iter()
-        .map(|root| engram_core::enrollment::EnrollmentRetiredRoot {
-            session_ref: root.session_ref,
-            terminal_header_hash: root.terminal_header_hash,
-            terminal_token_seq: root.terminal_token_seq,
-        })
-        .collect())
-}
-
 fn local_root_set(
     store: &engram_store::EngramStore,
 ) -> Result<engram_core::roots::RootSet, (String, String)> {
-    let retired_rows = store.retired_roots().map_err(store_error)?;
-    let retired_refs: std::collections::BTreeSet<_> =
-        retired_rows.iter().map(|root| root.session_ref).collect();
     let mut live = Vec::new();
     for row in store.lease_states().map_err(store_error)? {
-        if retired_refs.contains(&row.session_ref) {
-            continue;
-        }
         if let Some(root) = store.session_root(row.session_ref).map_err(store_error)? {
             live.push(engram_core::roots::TokenRoot {
                 session_ref: root.session_ref,
@@ -8590,7 +8571,7 @@ fn local_root_set(
             });
         }
     }
-    if live.is_empty() && retired_rows.is_empty() {
+    if live.is_empty() {
         match store.root_set().map_err(store_error)? {
             Some(blob) => engram_core::roots::RootSet::decode(&blob).map_err(|_| {
                 (
@@ -8603,14 +8584,8 @@ fn local_root_set(
     } else {
         Ok(engram_core::roots::RootSet {
             live,
-            retired: retired_rows
-                .into_iter()
-                .map(|root| engram_core::roots::RetiredTokenRoot {
-                    session_ref: root.session_ref,
-                    terminal_header_hash: root.terminal_header_hash,
-                    terminal_token_seq: root.terminal_token_seq,
-                })
-                .collect(),
+            // Preserve the root-set wire shape; session retirement has no emitter.
+            retired: Vec::new(),
         })
     }
 }
@@ -16717,7 +16692,8 @@ mod tests {
             .store
             .as_ref()
             .unwrap()
-            .list_published_generations()
+            .published_history(usize::MAX)
+            .map(|history| history.recent)
             .unwrap();
         for (index, row) in rows.iter_mut().enumerate() {
             row.created_at = (index as u64 + 1) * 100;
@@ -16761,7 +16737,13 @@ mod tests {
         assert_eq!(status["captureAttempt"]["class"], "running");
         assert_eq!(status["captureAttempt"]["phase"], "staging");
         store
-            .record_capture_attempt(None, None, engram_store::CaptureCaller::Management)
+            .record_capture_attempt_with_cost(
+                None,
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Management,
+            )
             .unwrap();
         let status = state.status(&json!({}));
         assert_eq!(status["captureAttempt"]["class"], "ok");
@@ -16848,7 +16830,8 @@ mod tests {
             .store
             .as_ref()
             .unwrap()
-            .list_published_generations()
+            .published_history(usize::MAX)
+            .map(|history| history.recent)
             .unwrap();
         for (index, row) in rows.iter_mut().enumerate() {
             row.created_at = (index as u64) * 100;
@@ -16873,7 +16856,8 @@ mod tests {
             .store
             .as_ref()
             .unwrap()
-            .list_published_generations()
+            .published_history(usize::MAX)
+            .map(|history| history.recent)
             .unwrap();
         let row_count = rows.len();
         for (index, row) in rows.iter_mut().enumerate() {
@@ -17376,9 +17360,11 @@ mod tests {
         let store = state.store.as_ref().expect("fixture store");
         for _ in 0..CAPTURE_FAILURE_CEILING {
             store
-                .record_capture_attempt(
+                .record_capture_attempt_with_cost(
                     Some("catalog_invalid"),
                     Some("fixture failure"),
+                    None,
+                    None,
                     engram_store::CaptureCaller::Scheduler,
                 )
                 .expect("record a failed attempt");
@@ -17409,7 +17395,7 @@ mod tests {
         let store = state.store.as_ref().expect("fixture store");
         let stage = |seq: u64| {
             store
-                .record_generation(
+                .record_generation_full(
                     store.reserve_generation().expect("reserve a generation"),
                     [seq as u8; 16],
                     [seq as u8; 32],
@@ -17418,6 +17404,8 @@ mod tests {
                     engram_store::ChunkPolicy::ContentDefined,
                     1,
                     1,
+                    &[],
+                    None,
                 )
                 .expect("stage a generation");
         };
@@ -17523,7 +17511,7 @@ mod tests {
         let store = state.store.as_ref().expect("fixture store");
         let stage = |seq: u64| {
             store
-                .record_generation(
+                .record_generation_full(
                     store.reserve_generation().expect("reserve a generation"),
                     [seq as u8; 16],
                     [seq as u8; 32],
@@ -17532,6 +17520,8 @@ mod tests {
                     engram_store::ChunkPolicy::ContentDefined,
                     1,
                     1,
+                    &[],
+                    None,
                 )
                 .expect("stage a generation")
         };
@@ -17851,7 +17841,7 @@ mod tests {
     ) -> (u64, [u8; 16]) {
         let store = state.store.as_ref().unwrap();
         let generation = store
-            .record_generation(
+            .record_generation_full(
                 store.reserve_generation().unwrap(),
                 [0x71; 16],
                 [0x72; 32],
@@ -17860,6 +17850,8 @@ mod tests {
                 engram_store::ChunkPolicy::ContentDefined,
                 1,
                 4096,
+                &[],
+                None,
             )
             .unwrap();
         let pub_id = [0x74; 16];
@@ -17999,7 +17991,7 @@ mod tests {
         // Generation 2: staged later, never attempted, no reservation.
         let store = state.store.as_ref().unwrap();
         let newer = store
-            .record_generation(
+            .record_generation_full(
                 store.reserve_generation().unwrap(),
                 [0x81; 16],
                 [0x82; 32],
@@ -18008,6 +18000,8 @@ mod tests {
                 engram_store::ChunkPolicy::ContentDefined,
                 1,
                 4096,
+                &[],
+                None,
             )
             .unwrap();
         assert!(newer > older, "the fixture stages the generations in order");
@@ -18052,7 +18046,7 @@ mod tests {
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
-        let (generation, pub_id) = interrupted_publish_fixture(&state, expires_at, 2, 1);
+        let (generation, _pub_id) = interrupted_publish_fixture(&state, expires_at, 2, 1);
         state.refresh_health_cache();
         let (_, detail, _) = state.health_report();
         assert!(
@@ -18066,8 +18060,7 @@ mod tests {
         store
             .complete_publication(generation, 4096, 2, 1, [9; 16])
             .unwrap();
-        store.clear_publication_claim_batches(pub_id).unwrap();
-        store.clear_publication_attempt(generation).unwrap();
+
         state.refresh_health_cache();
 
         let (_, detail, metrics) = state.health_report();
@@ -18332,7 +18325,7 @@ mod tests {
         let pub_id = [0x5E; 16];
         let manifest_id = [0xAA; 16];
         let generation = store
-            .record_generation(
+            .record_generation_full(
                 store.reserve_generation().unwrap(),
                 pub_id,
                 [0x72; 32],
@@ -18341,6 +18334,8 @@ mod tests {
                 engram_store::ChunkPolicy::ContentDefined,
                 1,
                 4096,
+                &[],
+                None,
             )
             .unwrap();
 
@@ -18548,7 +18543,7 @@ mod tests {
         let store = state.store.as_ref().unwrap();
         let record = |fill: u8, policy| {
             store
-                .record_generation(
+                .record_generation_full(
                     store.reserve_generation().unwrap(),
                     [fill; 16],
                     [fill; 32],
@@ -18557,6 +18552,8 @@ mod tests {
                     policy,
                     1,
                     0,
+                    &[],
+                    None,
                 )
                 .unwrap()
         };
@@ -18651,9 +18648,11 @@ mod tests {
         let store = state.store.as_ref().expect("fixture store");
 
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("dedup_map_unreadable"),
                 Some("slabs unresolvable"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("seed the previous capture outcome");
@@ -18853,9 +18852,11 @@ mod tests {
         // A routine outcome. Its TIMESTAMP is the live-producer proof, so it is
         // recorded rather than skipped for being uninteresting.
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("nothing_to_capture"),
                 Some("no new data"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("latch a routine attempt");
@@ -18873,9 +18874,11 @@ mod tests {
 
         // The halt that actually happened.
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("dedup_map_unreadable"),
                 Some("slabs unresolvable"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("latch a halt");
@@ -18889,7 +18892,13 @@ mod tests {
 
         // Success resets the streak: it measures a run, not a lifetime.
         store
-            .record_capture_attempt(None, None, engram_store::CaptureCaller::Scheduler)
+            .record_capture_attempt_with_cost(
+                None,
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
             .expect("latch a success");
         let row = store.capture_attempt().unwrap().expect("a row must exist");
         assert!(row.outcome_code.is_none(), "success records no code");
@@ -18916,9 +18925,11 @@ mod tests {
         let store = state.store.as_ref().unwrap();
 
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("capture_failed"),
                 Some("not metered"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .unwrap();
@@ -18933,7 +18944,13 @@ mod tests {
         );
 
         store
-            .record_capture_attempt(None, None, engram_store::CaptureCaller::Scheduler)
+            .record_capture_attempt_with_cost(
+                None,
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
             .unwrap();
         store
             .record_capture_attempt_with_cost(
@@ -18958,7 +18975,13 @@ mod tests {
         );
 
         store
-            .record_capture_attempt(None, None, engram_store::CaptureCaller::Scheduler)
+            .record_capture_attempt_with_cost(
+                None,
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
             .unwrap();
         for detail in ["first", "second"] {
             store
@@ -19547,9 +19570,11 @@ mod tests {
 
         // Put the latch in the exact state that misled: a halt, with a streak.
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("dedup_map_unreadable"),
                 Some("slabs unresolvable"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("latch a halt");
@@ -19592,7 +19617,13 @@ mod tests {
         // and leaving the last one set reports a completed capture as
         // perpetually publishing.
         store
-            .record_capture_attempt(None, None, engram_store::CaptureCaller::Scheduler)
+            .record_capture_attempt_with_cost(
+                None,
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
             .expect("latch a success");
         let done = store.capture_attempt().unwrap().expect("row");
         assert!(
@@ -19632,9 +19663,11 @@ mod tests {
         let (path, state, source, _) = backup_test_fixture();
         let store = state.store.as_ref().expect("fixture store");
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("nothing_to_capture"),
                 Some("seeded failure"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("seed the failure streak");
@@ -19674,9 +19707,11 @@ mod tests {
         let (path, state, source, descriptor) = backup_test_fixture();
         let store = state.store.as_ref().expect("fixture store");
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("dedup_map_unreadable"),
                 Some("slabs unresolvable"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("seed the failure streak");
@@ -20038,9 +20073,11 @@ mod tests {
         let (path, state, source, _) = backup_test_fixture();
         let store = state.store.as_ref().expect("fixture store");
         store
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("stale_dedup_plan"),
                 Some("seeded loop failure"),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .expect("seed a scheduler-driven failure");
@@ -20306,7 +20343,7 @@ mod tests {
         std::fs::create_dir_all(&staging_dir).unwrap();
         std::fs::write(staging_dir.join(hex16(&manifest_object_id)), &wire).unwrap();
         store
-            .record_generation(
+            .record_generation_full(
                 reservation,
                 pub_id,
                 commit.commit_hash(),
@@ -20315,6 +20352,8 @@ mod tests {
                 engram_store::ChunkPolicy::ContentDefined,
                 entries.len() as u64,
                 wire.len() as u64,
+                &[],
+                None,
             )
             .unwrap();
         store.generation(Some(device_seq)).unwrap().unwrap()
@@ -22418,7 +22457,7 @@ mod tests {
 
         let store = state.store.as_ref().expect("fixture store");
         let generation = store
-            .record_generation(
+            .record_generation_full(
                 store.reserve_generation().unwrap(),
                 [0x11; 16],
                 [0x22; 32],
@@ -22427,13 +22466,21 @@ mod tests {
                 engram_store::ChunkPolicy::ContentDefined,
                 1,
                 0,
+                &[],
+                None,
             )
             .unwrap();
         store
             .complete_publication(generation, 0, 0, 1, [0x44; 16])
             .unwrap();
         store
-            .record_capture_attempt(None, None, engram_store::CaptureCaller::Scheduler)
+            .record_capture_attempt_with_cost(
+                None,
+                None,
+                None,
+                None,
+                engram_store::CaptureCaller::Scheduler,
+            )
             .expect("record a successful capture attempt");
 
         let state = Arc::new(state);
@@ -24284,7 +24331,7 @@ mod tests {
             .store
             .as_ref()
             .unwrap()
-            .record_generation(
+            .record_generation_full(
                 state.store.as_ref().unwrap().reserve_generation().unwrap(),
                 indexed_pub_id,
                 [0x51; 32],
@@ -24293,6 +24340,8 @@ mod tests {
                 engram_store::ChunkPolicy::ContentDefined,
                 1,
                 1,
+                &[],
+                None,
             )
             .unwrap();
 
@@ -25978,6 +26027,60 @@ mod tests {
                 .any(|(method, path, _)| method == "GET" && old_slab_paths.contains(path)));
             drop(remote);
             assert_eq!(f.replay().len(), 6);
+        }
+
+        #[test]
+        fn fold_completion_and_delayed_settlement_remove_closed_wal_rows_end_to_end() {
+            let f = Fixture::new();
+            for byte in 0..5 {
+                f.append(&vec![byte; 800_000]);
+            }
+            f.server.remote.lock().unwrap().auto_settle = false;
+            f.drive(true).unwrap();
+            assert!(f
+                .store()
+                .pending_writer_fold_plan(SESSION)
+                .unwrap()
+                .is_none());
+            let watermarks = f.store().writer_fold_watermarks(SESSION).unwrap().unwrap();
+            assert!(watermarks.retention_floor > 1, "a closed slab must exist");
+            assert!(
+                watermarks.retention_floor <= watermarks.covered_through,
+                "an open slab must remain"
+            );
+            let journal = read_fold_journal(f.store(), SESSION).unwrap();
+            assert_eq!(journal.publications.len(), 1, "settlement is still pending");
+            f.server.remote.lock().unwrap().settled = watermarks.completed_token_seq;
+            refresh_writer_claims(
+                f.store(),
+                &f.server.target,
+                &f.ks,
+                SESSION,
+                session_wall_now_ms() + 1_202_000,
+            )
+            .unwrap();
+            assert!(read_fold_journal(f.store(), SESSION)
+                .unwrap()
+                .publications
+                .is_empty());
+            assert!(
+                f.store()
+                    .read_session_wal(SESSION, 1, watermarks.retention_floor - 1)
+                    .is_err(),
+                "settled closed slabs must no longer occupy the local WAL"
+            );
+            assert!(
+                f.store()
+                    .read_session_wal(
+                        SESSION,
+                        watermarks.retention_floor,
+                        watermarks.covered_through
+                    )
+                    .is_ok(),
+                "the next fold must retain its open slab input"
+            );
+            assert_eq!(f.store().session_wal_watermark(SESSION).unwrap(), 5);
+            assert_eq!(f.replay().len(), 5);
         }
 
         #[test]
@@ -28456,9 +28559,11 @@ mod tests {
             .store
             .as_ref()
             .unwrap()
-            .record_capture_attempt(
+            .record_capture_attempt_with_cost(
                 Some("stale_dedup_plan"),
                 Some(&format!("re-planning {}", hex16(&refused))),
+                None,
+                None,
                 engram_store::CaptureCaller::Scheduler,
             )
             .unwrap();
@@ -28757,6 +28862,20 @@ mod tests {
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         let intent = enrollment_intent_fixture([0x40; 32]);
+        store
+            .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+                challenge_id: intent.challenge_id,
+                account_id: intent.account_id,
+                request_digest: intent.request_digest,
+                request_blob: intent.request_blob.clone(),
+                challenge_blob: intent.challenge_blob.clone(),
+                responder_ephemeral_secret: intent.responder_ephemeral_secret,
+                transcript_hash: intent.transcript_hash,
+                responder_signing_public: intent.responder_signing_public,
+                created_at: intent.created_at,
+                expires_at: intent.expires_at,
+            })
+            .unwrap();
         store.put_enrollment_intent(&intent).unwrap();
         store.put_enrollment_intent(&intent).unwrap();
         assert_eq!(

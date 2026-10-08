@@ -1450,7 +1450,7 @@ mod tests {
         assert_eq!(error.0, "cleanup_failed");
 
         let pending = store
-            .pending_restore_unit_run("session", "s-1", 7)
+            .pending_restore_unit_run_for_plan("session", "s-1", 7, None)
             .unwrap()
             .expect("cleanup failure remains retryable");
         assert_eq!(pending.state, "invoking");
@@ -1489,7 +1489,7 @@ mod tests {
         )
         .expect_err("non-traversable participant tree prevents cleanup");
         let pending = store
-            .pending_restore_unit_run("session", "s-1", 7)
+            .pending_restore_unit_run_for_plan("session", "s-1", 7, None)
             .unwrap()
             .expect("cleanup failure remains retryable");
         let landed_outcomes = pending.owner_outcomes_json.clone();
@@ -1677,7 +1677,7 @@ mod tests {
         )
         .unwrap();
         let pending = store
-            .pending_restore_unit_run("session", "s-1", 7)
+            .pending_restore_unit_run_for_plan("session", "s-1", 7, None)
             .unwrap()
             .expect("transport failure keeps the run pending");
         let calls_before_retry = owners.calls.len();
