@@ -734,7 +734,8 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
-                    let effects = rows_sql::declare_index(&*page, declaration.registration)?;
+                    let effects =
+                        rows_sql::declare_index(&*page, declaration.registration, device)?;
                     page.apply(&effects)
                 })
                 .await
@@ -914,6 +915,8 @@ mod tests {
         }
         let mut declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id: index,
                 level: IndexLevel::Leaf,
                 child_count: 31,
@@ -1087,6 +1090,8 @@ mod tests {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let mut declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id: [3; 16],
                 level: IndexLevel::Leaf,
                 child_count: 31,
@@ -1203,13 +1208,15 @@ mod tests {
             hash.update(&child.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: [10; 16],
             level: IndexLevel::Leaf,
             child_count: 2,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&rows_sql::declare_index(&rows, declaration.clone()).unwrap())
+        rows.apply(&rows_sql::declare_index(&rows, declaration.clone(), [1; 16]).unwrap())
             .unwrap();
         rows.apply(&rows_sql::register_index_chunk(&rows, [10; 16], &children[..1]).unwrap())
             .unwrap();
@@ -1237,7 +1244,7 @@ mod tests {
             matches!(attest_effects(&rows, &[2; 16], &[9; 16], &roots, &partial_heads), Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded")
         );
         assert!(rows_sql::finalize_index(&rows, [10; 16]).is_err());
-        rows.apply(&rows_sql::declare_index(&rows, declaration).unwrap())
+        rows.apply(&rows_sql::declare_index(&rows, declaration, [1; 16]).unwrap())
             .unwrap();
         rows.apply(&rows_sql::register_index_chunk(&rows, [10; 16], &children).unwrap())
             .unwrap();
