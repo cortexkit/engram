@@ -2333,11 +2333,13 @@ fn retry_on_transport<T>(
 /// Send a read, or a write whose exact replay the Worker answers as success,
 /// retrying transport losses with the shared bound and backoff.
 ///
-/// A 502, 503 or 504 is retried the same way. Those are answers about the path
-/// to the Worker (the edge's gateway errors) or the Worker's own "unavailable"
-/// for a dependency that is down for the moment; none says the request was
-/// refused, and an operation that may be resent loses nothing by asking again.
-/// If every attempt ends that way, the last such answer is returned as is.
+/// A 502 or 504 is retried the same way. Those are the edge's gateway errors:
+/// the request did not get an answer from the Worker, which is a lost reply by
+/// another name, and an operation that may be resent loses nothing by asking
+/// again. If every attempt ends that way, the last such answer is returned as
+/// is. A 503 stays a verdict: the Worker sends it itself as a typed
+/// "unavailable" answer that callers act on (agent-sync falls back to its
+/// cached claim, a purge poll reports the follow-up in progress).
 fn retrying<T>(
     what: &str,
     mut attempt: impl FnMut() -> Result<T, AttemptError>,
@@ -2369,7 +2371,7 @@ fn retrying<T>(
 
 /// The statuses `retrying` treats as "not answered yet" rather than as a verdict.
 fn gateway_status(status: u16) -> bool {
-    matches!(status, 502..=504)
+    matches!(status, 502 | 504)
 }
 
 /// What a readback says about a fenced write whose reply was lost.
@@ -7007,20 +7009,33 @@ mod tests {
         assert_eq!(attempts.get(), 1);
     }
 
-    /// A 503 on a read says the Worker could not answer yet, not that the
-    /// read was refused, so the read is asked again.
+    /// A gateway error on a read says the Worker's answer never arrived, not
+    /// that the read was refused, so the read is asked again. The Worker's own
+    /// 503 is an answer and is not.
     #[test]
-    fn a_read_answered_unavailable_is_asked_again() {
+    fn a_read_answered_by_a_gateway_error_is_asked_again() {
+        for status in [502, 504] {
+            let (target, server) = scripted_server(vec![
+                Step::Reply(status, b"<html>bad gateway</html>".to_vec()),
+                Step::Reply(200, b"object wire".to_vec()),
+            ]);
+            with_cached_worker_token(&target);
+            assert_eq!(
+                target.get_object(&[0x0B; 16]).unwrap().as_deref(),
+                Some(&b"object wire"[..])
+            );
+            assert_eq!(server.join().unwrap().len(), 2, "{status}");
+        }
         let (target, server) = scripted_server(vec![
             json_step(503, serde_json::json!({"error": "unavailable"})),
             Step::Reply(200, b"object wire".to_vec()),
         ]);
         with_cached_worker_token(&target);
-        assert_eq!(
-            target.get_object(&[0x0B; 16]).unwrap().as_deref(),
-            Some(&b"object wire"[..])
-        );
-        assert_eq!(server.join().unwrap().len(), 2);
+        assert!(matches!(
+            target.get_object(&[0x0B; 16]),
+            Err(CloudError::Rejected(503, _))
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }
 

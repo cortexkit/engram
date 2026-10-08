@@ -1400,8 +1400,10 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         )
         .await;
 
-        // Refuse the third object PUT of batch 1: two of its objects land and
-        // are read back, the rest never leave the device.
+        // Refuse the third object PUT of batch 1: the two before it land and
+        // are read back, and the batch stops there. Uploads run several lanes
+        // at once, so a few PUTs started beside the refused one may land too;
+        // the rest of the batch never leaves the device.
         const INTERRUPTED_BATCH: u64 = 1;
         let mut current_batch = None;
         let mut puts_in_batch = 0usize;
@@ -1436,10 +1438,14 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
             .filter(|id| first_batches[1].1.contains(*id))
             .cloned()
             .collect();
-        assert_eq!(
-            landed_in_interrupted.len(),
-            2,
-            "two objects of the interrupted batch landed before the refusal"
+        // At least the two PUTs sent before the refused one landed. More may
+        // have: the upload lanes run side by side, so PUTs already in flight
+        // beside the refused one finish. What matters is checked below: the
+        // batch is not marked, and the resume sends all of it.
+        assert!(
+            landed_in_interrupted.len() >= 2,
+            "the objects of the interrupted batch sent before the refusal landed: {}",
+            landed_in_interrupted.len()
         );
         assert_eq!(
             stored_batch_markers(&daemon.temp_dir),
