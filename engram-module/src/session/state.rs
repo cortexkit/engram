@@ -199,7 +199,7 @@ pub fn read_records(
     ),
     String,
 > {
-    let mut bytes = Vec::new();
+    let mut records = Vec::new();
     if let Some(reference) = &body.folded_commit {
         let commit = read_commit(target, ks, reference)?;
         if commit.folded_seq > body.last_seq {
@@ -213,18 +213,30 @@ pub fn read_records(
             };
             let raw = read_reference(target, ks, &entry.obj, kind)?;
             if entry.kind == ChildKind::Slab {
-                bytes.extend(raw);
+                records.extend(super::records::decode(&raw)?);
             }
             Ok(())
         })?;
         if let Some(reference) = &commit.open_slab {
-            bytes.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
+            records.extend(super::records::decode(&read_reference(
+                target,
+                ks,
+                reference,
+                ObjectType::Slab,
+            )?)?);
         }
     }
     for reference in &body.tails {
-        bytes.extend(read_reference(target, ks, reference, ObjectType::Slab)?);
+        records.extend(super::records::decode(&read_reference(
+            target,
+            ks,
+            reference,
+            ObjectType::Slab,
+        )?)?);
     }
-    let records = super::records::decode(&bytes)?;
+    // Packing retains complete framed records in each slab. Decode each
+    // authenticated object before fetching the next, avoiding a second full
+    // plaintext history buffer alongside the replay records.
     let offsets = super::records::stream_ends(&records)?;
     Ok((records, offsets))
 }
