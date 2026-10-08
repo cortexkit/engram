@@ -984,8 +984,8 @@ pub(crate) fn account_route_credential_denial(
         }
         (
             auth::CredentialProfile::AccountJwt,
-            "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "generations"
-            | "purge" | "identity-log" | "claim" | "session-index",
+            "publish" | "roster" | "restore" | "session" | "reclamation" | "generations" | "purge"
+            | "identity-log" | "claim" | "session-index",
         ) => Some("device_token_required"),
         _ => None,
     }
@@ -1276,7 +1276,10 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
     else {
         return Response::error("malformed device-auth request", 400);
     };
-    let Some(signed) = req_len.checked_add(4).and_then(|end| body.get(4..end)) else {
+    let Some(end) = req_len.checked_add(4) else {
+        return typed_error(400, "device_auth_length_overflow");
+    };
+    let Some(signed) = body.get(4..end) else {
         return Response::error("malformed device-auth request", 400);
     };
     let Some(signed) = engram_core::signed_req::req_from_bytes(signed) else {
@@ -1417,6 +1420,12 @@ pub(crate) fn internal_error_details(
 
 pub(crate) fn internal_error(route: &str, error: &dyn std::fmt::Display) -> Result<Response> {
     Ok(Response::from_json(&internal_error_details(route, error)?)?.with_status(500))
+}
+
+pub(crate) fn internal_unavailable(route: &str, error: &dyn std::fmt::Display) -> Result<Response> {
+    let mut details = internal_error_details(route, error)?;
+    details["code"] = "unavailable".into();
+    Ok(Response::from_json(&details)?.with_status(503))
 }
 
 #[cfg(test)]

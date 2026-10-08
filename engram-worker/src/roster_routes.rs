@@ -56,9 +56,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .await
         {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-            Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
-                typed_error(409, &code)
-            }
+            Err(RowsError::Conflict(code)) => typed_error(409, &code),
+            Err(RowsError::InvalidInput(code)) => typed_error(400, &code),
             Err(error) => crate::internal_error("roster", &error),
         },
     )
@@ -115,7 +114,7 @@ fn roster_effects_cached(
             if seq == 0 || seq != fold.state().head_seq + 1 {
                 return Err(RowsError::Conflict("control_sequence_conflict".into()));
             }
-            fold.push(&candidate)
+            fold.push_new(&candidate)
                 .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
             let projection = fold.state().clone();
             if let Some(cache) = cache {

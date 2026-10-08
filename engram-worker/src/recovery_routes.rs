@@ -119,12 +119,12 @@ fn recovery_effects_cached(
     let new_head = engram_core::control::record_hash(&candidate);
     // The fold is the signer check: a RECOVERY_RESET verifies only when the
     // account's current recovery authority signed it.
-    fold.push(&candidate).map_err(|error| {
+    fold.push_new(&candidate).map_err(|error| {
         Ok(match error {
             ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
                 Refusal::new(403, "recovery_reset_unauthorized")
             }
-            _ => Refusal::new(409, "control_record_invalid"),
+            _ => Refusal::new(400, "control_record_invalid"),
         })
     })?;
     let projection = fold.state().clone();

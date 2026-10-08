@@ -316,9 +316,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
                     )
                     .map(|response| response.with_status(409)),
-                    Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
-                        typed_error(409, &code)
-                    }
+                    Err(RowsError::Conflict(code)) => typed_error(409, &code),
+                    Err(RowsError::InvalidInput(code)) => typed_error(400, &code),
                     Err(error) => crate::internal_error("session", &error),
                 },
             );
@@ -569,9 +568,6 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     else {
         return typed_error(400, "malformed_session_settle");
     };
-    if let Err(error) = rows.prepare_publish_schema() {
-        return Response::error(format!("session settle storage unavailable: {error}"), 503);
-    }
     if let Err(error) = require_recorded_indexes(rows, &delivery.index_ids) {
         return index_error(error);
     }
@@ -586,7 +582,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded" => {
             return typed_error(409, &code)
         }
-        Err(error) => return Response::error(error.to_string(), 503),
+        Err(error) => return crate::internal_unavailable("session settle", &error),
     };
     // R2 is the witness that the bytes landed, read by this object: the same
     // size and `b3` metadata check publish admission makes. The heads run in
@@ -621,7 +617,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     for result in results {
         match result {
             Ok(head) => heads.push(head),
-            Err(error) => return Response::error(format!("session settle R2 head: {error}"), 503),
+            Err(error) => return crate::internal_unavailable("session settle R2", &error),
         }
     }
     // The heads were awaits: rows may have changed. The decision re-reads
@@ -647,8 +643,10 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded" => {
             typed_error(409, &code)
         }
+        // Settlement is an internal retrying outbox delivery; a changed claim
+        // is transient here, not a permanent client mutation refusal.
         Err(RowsError::Conflict(code)) => typed_error(503, &code),
-        Err(error) => Response::error(error.to_string(), 503),
+        Err(error) => crate::internal_unavailable("session settle", &error),
     }
 }
 
@@ -720,6 +718,9 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                 Ok(value) => value,
                 Err(error) => return index_error(error),
             };
+            if let Err(code) = crate::bounded_sql_integer(declaration.registration.child_count) {
+                return typed_error(400, code);
+            }
             let bound = match rows.resolve_bound_device(&declaration.signer_pubkey) {
                 Ok(value) => value,
                 Err(error) => return index_error(error),
@@ -731,6 +732,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
             }
             account_do
                 .in_row_transaction(rows, move |page| {
+                    require_enrolled(&*page, &device)?;
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
@@ -750,6 +752,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
+                    authorize_index_mutation(&*page, &index_id, &device)?;
                     let effects = rows_sql::register_index_chunk(&*page, index_id, &children)?;
                     page.apply(&effects)
                 })
@@ -764,6 +767,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
+                    authorize_index_mutation(&*page, &index_id, &device)?;
                     let effects = rows_sql::finalize_index(&*page, index_id)?;
                     page.apply(&effects)
                 })
@@ -796,10 +800,36 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
 
 fn index_error(error: RowsError) -> Result<Response> {
     match error {
+        RowsError::Conflict(code)
+            if matches!(
+                code.as_str(),
+                "device_not_enrolled" | "index_signer_mismatch" | "index_owner_missing"
+            ) =>
+        {
+            typed_error(403, &code)
+        }
         RowsError::Conflict(code) => typed_error(409, &code),
         RowsError::InvalidInput(code) => typed_error(400, &code),
         error => crate::internal_error("index registration", &error),
     }
+}
+
+fn authorize_index_mutation(
+    rows: &impl AccountRows,
+    index_id: &[u8; 16],
+    device: &[u8; 16],
+) -> rows_sql::R<()> {
+    require_enrolled(rows, device)?;
+    let registration = rows
+        .index_registration(index_id)?
+        .ok_or_else(|| RowsError::NotFound("index_registration_missing".into()))?;
+    if registration.declared_by == [0; 16] {
+        return Err(RowsError::Conflict("index_owner_missing".into()));
+    }
+    if registration.declared_by != *device {
+        return Err(RowsError::Conflict("index_signer_mismatch".into()));
+    }
+    Ok(())
 }
 
 fn verify_index_declaration(
@@ -889,7 +919,9 @@ mod tests {
                 account_id: account,
                 keyset_id: [0x83; 16],
                 device_pseudonym: pseudonym,
-                recovery_authority_pubkey: [0x84; 32],
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[0x84; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 bmk_commitment: [0x85; 32],
                 wrapper_locator: [0x86; 32],
                 ts: 1,

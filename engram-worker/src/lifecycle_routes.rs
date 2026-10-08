@@ -171,7 +171,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 /// not enough, 409 for every other typed refusal, 500 for storage failures.
 fn refusal(error: RowsError) -> Result<Response> {
     match error {
-        RowsError::Conflict(code) | RowsError::InvalidInput(code) | RowsError::NotFound(code) => {
+        RowsError::Conflict(code) => {
             let status = if code == RECORD_REQUIRED || code == SIGNER_UNAUTHORIZED {
                 403
             } else {
@@ -179,6 +179,8 @@ fn refusal(error: RowsError) -> Result<Response> {
             };
             typed_error(status, &code)
         }
+        RowsError::InvalidInput(code) => typed_error(400, &code),
+        RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("lifecycle", &error),
     }
 }
@@ -188,7 +190,7 @@ fn refusal(error: RowsError) -> Result<Response> {
 /// `lifecycle_effects` refuses before anything is written.
 fn genesis_bindings(control_record: &[u8]) -> Vec<rows_sql::RosterKeyBinding> {
     engram_core::control::record_from_bytes(control_record)
-        .and_then(|record| engram_core::control::verify_chain(&[record]).ok())
+        .and_then(|record| engram_core::control::verify_append(&[], &record).ok())
         .map(|projection| rows_sql::chain_bindings(&projection))
         .unwrap_or_default()
 }
@@ -216,7 +218,7 @@ fn lifecycle_effects(
             }
             let record = engram_core::control::record_from_bytes(&control_record)
                 .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
-            let projection = engram_core::control::verify_chain(&[record])
+            let projection = engram_core::control::verify_append(&[], &record)
                 .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
             if projection.account_id != account_id
                 || projection.head != control_head
@@ -300,7 +302,7 @@ fn signed_act_effects_cached(
     let roster = fold.state().clone();
     // The fold is the signer check: roster device for every act, the current
     // recovery authority for `ReseedOverride`.
-    fold.push(&record).map_err(|error| match error {
+    fold.push_new(&record).map_err(|error| match error {
         ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
             RowsError::Conflict(SIGNER_UNAUTHORIZED.into())
         }
@@ -513,7 +515,9 @@ mod tests {
                 account_id: ACCOUNT,
                 keyset_id: [0x22; 16],
                 device_pseudonym: [1; 16],
-                recovery_authority_pubkey: [0x33; 32],
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[0x33; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 bmk_commitment: [0x44; 32],
                 wrapper_locator: [0x55; 32],
                 ts: 1,
@@ -1020,7 +1024,9 @@ mod attestation_tests {
                 account_id: [2; 16],
                 keyset_id: [3; 16],
                 device_pseudonym: [4; 16],
-                recovery_authority_pubkey: [5; 32],
+                recovery_authority_pubkey: ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 bmk_commitment: [6; 32],
                 wrapper_locator: [7; 32],
                 ts: 1,

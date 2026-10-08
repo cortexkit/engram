@@ -14,6 +14,8 @@ fn wrapper_effects(rows: &impl AccountRows, row: &WrapperRow) -> rows_sql::R<Vec
         return Err(RowsError::Conflict("purge_in_progress".into()));
     }
     if let Some(existing) = rows.wrapper(&row.locator)? {
+        // Older rows were never charged; the caps bound that legacy storage.
+        // Returning no effects also keeps charged rows' retries from paying twice.
         return if existing == *row {
             Ok(Vec::new())
         } else {
@@ -113,6 +115,19 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     }
     let stored = existing.is_none();
     if stored {
+        // The runtime suite exercises an interrupted R2 write without creating
+        // persistent ownership for bytes the object store never accepted.
+        if account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+            && req
+                .headers()
+                .get("x-engram-test-wrapper-write-failure")?
+                .is_some()
+        {
+            return crate::internal_error("wrapper R2 write", &"injected wrapper R2 write failure");
+        }
         rows.counting()
             .counters()
             .add_usage(crate::metering::MeterDelta {

@@ -103,6 +103,18 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         .headers()
         .set("x-engram-wrapper-locator", locator)?;
     forwarded.headers().set("x-engram-edge-request", "1")?;
+    if env
+        .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
+        .is_ok()
+        && req
+            .headers()
+            .get("x-engram-test-wrapper-write-failure")?
+            .is_some()
+    {
+        forwarded
+            .headers()
+            .set("x-engram-test-wrapper-write-failure", "1")?;
+    }
     let mut response = stub.fetch_with_request(forwarded).await?;
     let status = response.status_code();
     let counter_headers = [

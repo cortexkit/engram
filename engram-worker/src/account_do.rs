@@ -432,21 +432,15 @@ impl EngramAccountDo {
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
         // A KV wipe page can erase the ordinary freeze key. The surviving
         // checkpoint fences enrollment until the whole wipe is marked ready.
-        let followup = self
-            .state
-            .storage()
-            .get::<purge_lifecycle::Followup>("purge_followup")
-            .await?;
+        let storage = self.state.storage();
+        let (followup, frozen) = futures_util::try_join!(
+            storage.get::<purge_lifecycle::Followup>("purge_followup"),
+            storage.get::<bool>("purge_usage_frozen")
+        )?;
         let wiping = followup
             .as_ref()
             .is_some_and(|f| !f.ready && f.wipe.is_some());
-        let frozen = self
-            .state
-            .storage()
-            .get::<bool>("purge_usage_frozen")
-            .await?
-            == Some(true)
-            || wiping;
+        let frozen = frozen == Some(true) || wiping;
         // The usage inspection hook is a runtime-test control, never a production freeze bypass.
         let test_usage = req.path().ends_with("/test-usage")
             && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();

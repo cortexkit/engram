@@ -700,9 +700,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 error @ (rows_sql::RowsError::CapacityExceeded { .. }
                 | rows_sql::RowsError::InvalidInput(_)),
             ) => Response::error(error.to_string(), 400),
-            Err(
-                rows_sql::RowsError::NotFound(message) | rows_sql::RowsError::Conflict(message),
-            ) => Response::error(message, 409),
+            Err(rows_sql::RowsError::NotFound(message)) => crate::typed_error(404, &message),
+            Err(rows_sql::RowsError::Conflict(message)) => crate::typed_error(409, &message),
             Err(rows_sql::RowsError::SessionClaimSeqConflict { watermark }) => Response::from_json(
                 &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
             )

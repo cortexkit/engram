@@ -130,9 +130,7 @@ pub(crate) async fn r2_object_matches_binding(
     wire_b3: &[u8; 32],
     test_concurrency: TestHeadConcurrency,
 ) -> Result<bool> {
-    // Only TEST_ROW_COUNTERS enables this delay; without it, this code does
-    // not sleep. Keep the counter local to this request so concurrent requests
-    // cannot change the maximum reported for this page.
+    // Test counters measure actual concurrent HEADs without adding latency.
     let _test_in_flight = if env
         .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
         .is_ok()

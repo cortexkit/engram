@@ -24,6 +24,41 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "edge_wrapper_failed_write_leaves_no_binding",
+        edge_wrapper_failed_write_leaves_no_binding,
+        &["wrapper"],
+    ),
+    (
+        "edge_wrapper_purge_is_fenced",
+        edge_wrapper_purge_is_fenced,
+        &["wrapper", "lifecycle"],
+    ),
+    (
+        "edge_genesis_new_key_is_validated",
+        edge_genesis_new_key_is_validated,
+        &["lifecycle"],
+    ),
+    (
+        "edge_roster_new_key_is_validated",
+        edge_roster_new_key_is_validated,
+        &["roster"],
+    ),
+    (
+        "edge_recovery_new_key_is_validated",
+        edge_recovery_new_key_is_validated,
+        &["recovery"],
+    ),
+    (
+        "edge_index_chunk_requires_declared_owner",
+        edge_index_chunk_requires_declared_owner,
+        &["session"],
+    ),
+    (
+        "edge_index_finalize_requires_declared_owner",
+        edge_index_finalize_requires_declared_owner,
+        &["session"],
+    ),
+    (
         "edge_session_storage_failure_is_retryable",
         edge_session_storage_failure_is_retryable,
         &["session"],
@@ -542,7 +577,14 @@ struct V2Account {
 
 impl V2Account {
     fn create(harness: &WorkerHarness, marker: u8, quota_bytes: u64) -> Result<Self, String> {
-        Self::create_with_recovery(harness, marker, quota_bytes, [marker.wrapping_add(3); 32])
+        Self::create_with_recovery(
+            harness,
+            marker,
+            quota_bytes,
+            SigningKey::from_bytes(&[marker.wrapping_add(3); 32])
+                .verifying_key()
+                .to_bytes(),
+        )
     }
 
     /// `create` with a chosen recovery authority, for trials that sign as it.
@@ -951,7 +993,9 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
             account_id: account,
             keyset_id: [0x33; 16],
             device_pseudonym,
-            recovery_authority_pubkey: [0x34; 32],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x34; 32])
+                .verifying_key()
+                .to_bytes(),
             bmk_commitment: [0x35; 32],
             wrapper_locator: [0x36; 32],
             ts: 1,
@@ -1016,7 +1060,9 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
             account_id: account,
             keyset_id: [0x44; 16],
             device_pseudonym: pseudonym,
-            recovery_authority_pubkey: [0x45; 32],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x45; 32])
+                .verifying_key()
+                .to_bytes(),
             bmk_commitment: [0x46; 32],
             wrapper_locator: [0x47; 32],
             ts: 1,
@@ -1591,7 +1637,9 @@ fn edge_forwards_the_enable_attestation_header_to_the_account_do(
             account_id: account,
             keyset_id: [0x58; 16],
             device_pseudonym: pseudonym,
-            recovery_authority_pubkey: [0x59; 32],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x59; 32])
+                .verifying_key()
+                .to_bytes(),
             bmk_commitment: [0x5A; 32],
             wrapper_locator: [0x5B; 32],
             ts: 1,
@@ -2206,7 +2254,7 @@ fn signed_retention_applies_the_record_not_the_request(
     let refused = send_signed_act(&account.client, account.id, &gc, None)?;
     assert_refusal(
         &refused,
-        409,
+        400,
         "lifecycle_record_expected",
         "non-lifecycle record",
     )?;
@@ -7570,6 +7618,11 @@ fn edge_wrapper_quota_and_bootstrap_cap(
         200,
         "wrapper replay",
     )?;
+    assert_equal(
+        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
+        Some(96),
+        "wrapper replay is not charged twice",
+    )?;
     assert_refusal(
         &account
             .client
@@ -7805,7 +7858,7 @@ fn edge_sync_missing_seed_fails_closed(_: &ScenarioMutex<WorkerHarness>) -> Resu
             account_id: id,
             keyset_id: [1; 16],
             device_pseudonym: device,
-            recovery_authority_pubkey: [2; 32],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes(),
             bmk_commitment: [3; 32],
             wrapper_locator: [4; 32],
             ts: 1,
@@ -7882,7 +7935,12 @@ fn edge_device_auth_length_is_checked(
         ))
         .body(u32::MAX.to_le_bytes().to_vec()),
     )?;
-    assert_response(&response, 400, "oversized device-auth length")
+    assert_refusal(
+        &response,
+        400,
+        "device_auth_length_overflow",
+        "oversized device-auth length",
+    )
 }
 
 fn sqlite_files(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
@@ -7899,6 +7957,279 @@ fn sqlite_files(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Strin
         }
     }
     Ok(files)
+}
+
+fn index_owner_trial(
+    harness: &ScenarioMutex<WorkerHarness>,
+    marker: u8,
+    finalize: bool,
+) -> Result<(), String> {
+    use ed25519_dalek::Signer;
+    use engram_core::cloud::rows::{
+        encode_index_chunk, encode_index_finalize, IndexChild, IndexChildKind, IndexLevel,
+        IndexRegistration, SignedIndexDeclaration,
+    };
+    let (mut account, _) = two_device_account(harness, marker)?;
+    let session = [marker; 16];
+    let index = [marker + 1; 16];
+    let child = IndexChild {
+        child_id: [marker + 2; 16],
+        kind: IndexChildKind::Slab,
+    };
+    let mut declaration = SignedIndexDeclaration {
+        registration: IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
+            index_id: index,
+            level: IndexLevel::Leaf,
+            child_count: 1,
+            set_digest: *blake3::hash(&child.child_id).as_bytes(),
+            finalized: false,
+        },
+        signer_pubkey: account.device.verifying_key().to_bytes(),
+        signature: [0; 64],
+    };
+    declaration.signature = account
+        .device
+        .sign(&declaration.signing_bytes(&account.id, &session))
+        .to_bytes();
+    let route = format!("session-index/{}/{}", hex(&session), hex(&index));
+    assert_response(
+        &account.client.post_v2_bytes(
+            account.id,
+            &format!("{route}/declare"),
+            declaration.encode(),
+            V2Credential::WorkerToken,
+        )?,
+        200,
+        "declare index as owner",
+    )?;
+    if finalize {
+        assert_response(
+            &account.client.post_v2_bytes(
+                account.id,
+                &format!("{route}/chunk"),
+                encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?,
+                V2Credential::WorkerToken,
+            )?,
+            200,
+            "owner fills index",
+        )?;
+    }
+    account.client.mint_worker_token(
+        account.id,
+        &SigningKey::from_bytes(&[0xC1; 32]),
+        account.control_head,
+        1,
+    )?;
+    let operation = if finalize { "finalize" } else { "chunk" };
+    let bytes = if finalize {
+        encode_index_finalize()
+    } else {
+        encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?
+    };
+    assert_refusal(
+        &account.client.post_v2_bytes(
+            account.id,
+            &format!("{route}/{operation}"),
+            bytes.clone(),
+            V2Credential::WorkerToken,
+        )?,
+        403,
+        "index_signer_mismatch",
+        "different enrolled device cannot complete index",
+    )?;
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    assert_response(
+        &account.client.post_v2_bytes(
+            account.id,
+            &format!("{route}/{operation}"),
+            bytes,
+            V2Credential::WorkerToken,
+        )?,
+        200,
+        "declared owner completes index",
+    )
+}
+fn edge_index_chunk_requires_declared_owner(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    index_owner_trial(harness, 0x18, false)
+}
+fn edge_index_finalize_requires_declared_owner(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    index_owner_trial(harness, 0x19, true)
+}
+
+fn weak_public_key() -> [u8; 32] {
+    let mut key = [0; 32];
+    key[0] = 1;
+    key
+}
+
+fn edge_wrapper_purge_is_fenced(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x1D, 1000)?;
+    let mut wire = vec![7; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    assert_response(
+        &account
+            .client
+            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        200,
+        "wrapper before purge",
+    )?;
+    assert_response(
+        &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
+        200,
+        "request purge",
+    )?;
+    assert_refusal(
+        &account
+            .client
+            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        409,
+        "purge_in_progress",
+        "wrapper retry cannot bypass purge fence",
+    )
+}
+fn edge_wrapper_failed_write_leaves_no_binding(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x1E, 1000)?;
+    let mut wire = vec![7; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    let http = engram_worker_harness::local_http_client()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = send_http(
+        http.put(format!("{}/wrapper/{}", harness.base_url(), hex(&[1; 32])))
+            .bearer_auth(account.client.account_jwt())
+            .header("x-engram-test-wrapper-write-failure", "1")
+            .body(wire.clone()),
+    )?;
+    assert_response(&response, 500, "injected R2 write refusal")?;
+    assert_equal(
+        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
+        Some(0),
+        "failed write debits no quota",
+    )?;
+    wire[5] ^= 1;
+    assert_response(
+        &account
+            .client
+            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        200,
+        "failed write leaves locator unbound",
+    )?;
+    assert_equal(
+        account
+            .client
+            .get_wrapper(&[1; 32], V2Credential::AccountJwt)?
+            .body,
+        wire,
+        "retry bytes persisted",
+    )
+}
+fn edge_genesis_new_key_is_validated(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = [0x1A; 16];
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let device = engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
+    let record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &key,
+        engram_core::control::RecordBody::Genesis {
+            account_id: account,
+            keyset_id: [1; 16],
+            device_pseudonym: device,
+            recovery_authority_pubkey: weak_public_key(),
+            bmk_commitment: [2; 32],
+            wrapper_locator: [3; 32],
+            ts: 1,
+        },
+    );
+    let client = harness.client_for_account(account)?;
+    let response=client.post_v2(account,"lifecycle",&serde_json::json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000,"control_head":engram_core::control::record_hash(&record),"control_record":engram_core::control::record_to_bytes(&record),"device":device}),V2Credential::AccountJwt)?;
+    assert_refusal(
+        &response,
+        400,
+        "control_record_invalid",
+        "weak genesis authority",
+    )?;
+    assert_response(
+        &client.state(account)?,
+        404,
+        "refused genesis persists no account",
+    )
+}
+fn edge_roster_new_key_is_validated(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x1B, 1000)?;
+    let record = engram_core::control::sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        engram_core::control::RecordBody::RosterAdd {
+            new_pubkey: weak_public_key(),
+            device_pseudonym: [5; 16],
+            ts: 2,
+        },
+    );
+    assert_refusal(
+        &roster_append(&account, &record, &[account.pseudonym, [5; 16]])?,
+        400,
+        "control_record_invalid",
+        "weak roster key",
+    )?;
+    assert_equal(
+        account.client.state(account.id)?.json()?["control_head"].as_str(),
+        Some(hex(&account.control_head).as_str()),
+        "refused roster leaves head intact",
+    )
+}
+fn edge_recovery_new_key_is_validated(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let recovery = SigningKey::from_bytes(&[12; 32]);
+    let account =
+        V2Account::create_with_recovery(&harness, 0x1C, 1000, recovery.verifying_key().to_bytes())?;
+    let record = engram_core::control::sign_record(
+        account.control_head,
+        1,
+        &recovery,
+        engram_core::control::RecordBody::RecoveryReset {
+            new_device_pubkey: weak_public_key(),
+            device_pseudonym: [5; 16],
+            recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+            wrapper_epoch: 0,
+            ts: 2,
+        },
+    );
+    let response = account.client.post_v2(
+        account.id,
+        "recovery",
+        &serde_json::json!({"record":engram_core::control::record_to_bytes(&record)}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_refusal(
+        &response,
+        400,
+        "control_record_invalid",
+        "weak recovery device",
+    )?;
+    assert_equal(
+        account.client.state(account.id)?.json()?["control_head"].as_str(),
+        Some(hex(&account.control_head).as_str()),
+        "refused recovery leaves head intact",
+    )
 }
 
 fn edge_session_storage_failure_is_retryable(
