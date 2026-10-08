@@ -46,7 +46,7 @@ impl Drop for TemporaryKeystoreFile {
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Keystore {
     pub account_id: [u8; 16],
     pub keyset_id: [u8; 16],
@@ -119,6 +119,35 @@ pub struct Keystore {
     pub unknown: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// Names the non-secret fields only. A derived `Debug` would print the device
+/// seed, the pending seed and every BMK into any log line or panic message that
+/// formats a keystore (an `unwrap_err` on a `Result<Keystore, _>` is enough).
+impl std::fmt::Debug for Keystore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keystore")
+            .field("account_id", &self.account_id)
+            .field("keyset_id", &self.keyset_id)
+            .field("device_pseudonym", &self.device_pseudonym)
+            .field("device_seed", &"<redacted>")
+            .field(
+                "pending_device_seed",
+                &self.pending_device_seed.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "bmk_epochs",
+                &self
+                    .bmks
+                    .iter()
+                    .map(|(epoch, _)| *epoch)
+                    .collect::<Vec<_>>(),
+            )
+            .field("control_seq", &self.control_seq)
+            .field("account_generation", &self.account_generation)
+            .field("cloud_purged", &self.cloud_purged)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Keystore {
     /// Scrub the secret key material (device seed + every epoch's BMK)
     /// from memory on drop (audit #9 — defense in depth; the on-disk
@@ -150,7 +179,6 @@ impl Keystore {
     /// The BMK to OPEN an object stamped with `epoch`. A stamped epoch
     /// with no matching BMK is unopenable — return None, never a wrong
     /// key (which would fail AEAD anyway, but this is the honest miss).
-    #[allow(dead_code)]
     pub fn bmk_for_epoch(&self, epoch: u32) -> Option<[u8; 32]> {
         self.bmks.iter().find(|(e, _)| *e == epoch).map(|(_, b)| *b)
     }
@@ -165,8 +193,24 @@ pub enum KeystoreError {
     /// File exists with permissions other than 0600.
     #[allow(dead_code)]
     BadMode(u32),
+    /// The file exists but does not parse as a keystore.
     Malformed,
     AlreadyEnrolled,
+    /// A mutation needs an enrolled keystore and none exists.
+    NotEnrolled,
+    /// A control root that would move the persisted one backwards, or replace
+    /// it with a different head at the same sequence number. Either is
+    /// rollback or equivocation evidence and is never persisted.
+    ControlRootRollback {
+        #[allow(dead_code)]
+        held_seq: u64,
+        #[allow(dead_code)]
+        offered_seq: u64,
+    },
+    /// A mutation whose precondition disagrees with what the keystore holds
+    /// (another account, another BMK at a held epoch, another pending seed).
+    #[allow(dead_code)]
+    Conflict(&'static str),
 }
 
 impl From<std::io::Error> for KeystoreError {
@@ -265,6 +309,12 @@ impl KeystoreFile {
         self.sync_parent()
     }
 
+    /// Load for a read-modify-write: a mutation of an absent keystore is a
+    /// typed refusal, not a parse failure.
+    fn load_enrolled(&self) -> Result<Keystore, KeystoreError> {
+        self.load()?.ok_or(KeystoreError::NotEnrolled)
+    }
+
     fn sync_parent(&self) -> Result<(), KeystoreError> {
         // The file fsync protects bytes; the directory fsync protects the new
         // name binding before a cloud operation relies on these keys.
@@ -332,12 +382,11 @@ impl KeystoreFile {
                 return Err(KeystoreError::BadMode(mode));
             }
         }
-        let mut body = fs::read(&self.path)?;
+        // The read buffer holds the plaintext keystore (secrets). The guard
+        // scrubs it on every exit, including a parse failure, which returns
+        // before any explicit scrub could run.
+        let body = zeroize::Zeroizing::new(fs::read(&self.path)?);
         let ks = serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
-        // The read buffer held the plaintext keystore (secrets) — scrub
-        // it before it drops (audit #9).
-        use zeroize::Zeroize;
-        body.zeroize();
         Ok(Some(ks))
     }
 
@@ -367,12 +416,12 @@ impl KeystoreFile {
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
+        let mut ks = self.load_enrolled()?;
         match ks.bmks.iter().find(|(existing, _)| *existing == epoch) {
             Some((_, existing_bmk)) if *existing_bmk != bmk => {
-                return Err(KeystoreError::Malformed)
+                return Err(KeystoreError::Conflict(
+                    "a different BMK is already held for this epoch",
+                ))
             }
             Some(_) => {}
             None => {
@@ -380,9 +429,7 @@ impl KeystoreFile {
                 ks.bmks.sort_by_key(|(stored_epoch, _)| *stored_epoch);
             }
         }
-        if control_seq < ks.control_seq {
-            return Err(KeystoreError::Malformed);
-        }
+        check_control_advance(&ks, control_head, control_seq)?;
         ks.wrapper_locator = wrapper_locator;
         ks.wrapper_wire = wrapper_wire;
         ks.control_head = control_head;
@@ -393,9 +440,7 @@ impl KeystoreFile {
 
     pub fn mark_cloud_purged(&self) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
+        let mut ks = self.load_enrolled()?;
         ks.cloud_purged = true;
         self.write_existing(&ks)
     }
@@ -406,23 +451,18 @@ impl KeystoreFile {
     pub fn remove(&self) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
         fs::remove_file(&self.path)?;
-        let parent = self
-            .path
-            .parent()
-            .expect("keystore path has a parent directory");
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        self.sync_parent()
     }
 
     /// Persist typed confirmation before the SQLite pending row is removed.
     /// Reapplying confirmation is idempotent so a failed row cleanup can retry.
     pub fn confirm_genesis_recovery(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
+        let mut ks = self.load_enrolled()?;
         if ks.account_id != account_id {
-            return Err(KeystoreError::Malformed);
+            return Err(KeystoreError::Conflict(
+                "the keystore is enrolled in another account",
+            ));
         }
         if ks.genesis_recovery_confirmed {
             return Ok(());
@@ -440,14 +480,16 @@ impl KeystoreFile {
         operational_seed: [u8; 32],
     ) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
+        let mut ks = self.load_enrolled()?;
         if ks.device_seed != bootstrap_seed {
-            return Err(KeystoreError::Malformed);
+            return Err(KeystoreError::Conflict(
+                "the device seed is not the rekey's bootstrap seed",
+            ));
         }
         match ks.pending_device_seed {
-            Some(existing) if existing != operational_seed => Err(KeystoreError::Malformed),
+            Some(existing) if existing != operational_seed => Err(KeystoreError::Conflict(
+                "a different operational seed is already pending",
+            )),
             Some(_) => Ok(()),
             None => {
                 ks.pending_device_seed = Some(operational_seed);
@@ -468,9 +510,7 @@ impl KeystoreFile {
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
+        let mut ks = self.load_enrolled()?;
         let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
             .verifying_key()
             .to_bytes();
@@ -481,21 +521,21 @@ impl KeystoreFile {
             ks.device_seed = new_seed;
             ks.pending_device_seed = None;
         } else if current_pubkey != new_pubkey || ks.pending_device_seed.is_some() {
-            return Err(KeystoreError::Malformed);
+            return Err(KeystoreError::Conflict(
+                "the rekey's keys match neither the pending nor the promoted shape",
+            ));
         }
-        if seq < ks.control_seq {
-            return Err(KeystoreError::Malformed);
-        }
+        check_control_advance(&ks, head, seq)?;
         ks.control_head = head;
         ks.control_seq = seq;
         ks.roster_devices = roster_devices;
         self.write_existing(&ks)
     }
 
-    /// Advance the persisted control root (§2: devices persist their
-    /// last-seen head; regression is rollback evidence, refused here).
-    /// The cloud sync loop consumes this; tests exercise it today.
-    #[allow(dead_code)]
+    /// Advance the persisted control root without a roster: the shape the
+    /// keystore and agent-sync tests use to stage a head. Production writes go
+    /// through `advance_synced_root` or `advance_control_root_with_roster`.
+    #[cfg(test)]
     pub fn advance_control_root(&self, head: [u8; 32], seq: u64) -> Result<(), KeystoreError> {
         self.advance_control_root_with_roster(head, seq, Vec::new())
     }
@@ -519,12 +559,8 @@ impl KeystoreFile {
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
-        if seq < ks.control_seq {
-            return Err(KeystoreError::Malformed);
-        }
+        let mut ks = self.load_enrolled()?;
+        check_control_advance(&ks, head, seq)?;
         ks.control_head = head;
         ks.control_seq = seq;
         ks.account_generation = generation;
@@ -538,9 +574,7 @@ impl KeystoreFile {
     #[cfg(test)]
     pub fn advance_account_generation(&self, generation: u32) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
+        let mut ks = self.load_enrolled()?;
         if ks.account_generation == generation {
             return Ok(());
         }
@@ -555,12 +589,8 @@ impl KeystoreFile {
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
         let _guard = mutation_guard();
-        let Some(mut ks) = self.load()? else {
-            return Err(KeystoreError::Malformed);
-        };
-        if seq < ks.control_seq {
-            return Err(KeystoreError::Malformed);
-        }
+        let mut ks = self.load_enrolled()?;
+        check_control_advance(&ks, head, seq)?;
         ks.control_head = head;
         ks.control_seq = seq;
         if !roster_devices.is_empty() {
@@ -568,6 +598,22 @@ impl KeystoreFile {
         }
         self.write_existing(&ks)
     }
+}
+
+/// The one rule every control-root write obeys (§2: a device persists its
+/// last-seen head, and regression is rollback evidence). A lower sequence
+/// number moves the root backwards. A DIFFERENT head at the SAME sequence
+/// number is a fork of the chain the device already accepted, which is the
+/// same evidence, so it is refused too. Rewriting the identical root is an
+/// idempotent replay and is allowed.
+fn check_control_advance(ks: &Keystore, head: [u8; 32], seq: u64) -> Result<(), KeystoreError> {
+    if seq < ks.control_seq || (seq == ks.control_seq && head != ks.control_head) {
+        return Err(KeystoreError::ControlRootRollback {
+            held_seq: ks.control_seq,
+            offered_seq: seq,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -722,6 +768,89 @@ mod tests {
             (ks.control_head, ks.control_seq, ks.account_generation),
             ([0xC5; 32], 5, 2)
         );
+    }
+
+    /// A head that differs from the persisted one at the SAME sequence number
+    /// is a fork of the accepted chain, so every control-root writer refuses
+    /// it and leaves the persisted root untouched, while an exact replay of the
+    /// persisted root stays an idempotent success.
+    #[test]
+    fn a_different_head_at_the_persisted_sequence_is_refused_as_rollback() {
+        let dir = tempdir();
+        let kf = KeystoreFile::new(&dir);
+        kf.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
+        kf.advance_synced_root([0xC5; 32], 5, 2, Vec::new())
+            .unwrap();
+
+        let forked = [0xF5; 32];
+        assert!(matches!(
+            kf.advance_synced_root(forked, 5, 2, Vec::new()),
+            Err(KeystoreError::ControlRootRollback {
+                held_seq: 5,
+                offered_seq: 5
+            })
+        ));
+        assert!(matches!(
+            kf.advance_control_root_with_roster(forked, 5, Vec::new()),
+            Err(KeystoreError::ControlRootRollback { .. })
+        ));
+        let held = kf.load().unwrap().unwrap();
+        assert!(matches!(
+            kf.update_after_rotation(
+                0,
+                [0x42; 32],
+                held.wrapper_locator,
+                held.wrapper_wire.clone(),
+                forked,
+                5,
+                held.roster_devices.clone(),
+            ),
+            Err(KeystoreError::ControlRootRollback { .. })
+        ));
+        let ks = kf.load().unwrap().unwrap();
+        assert_eq!((ks.control_head, ks.control_seq), ([0xC5; 32], 5));
+
+        // The identical root at the same sequence is a replay, not a fork.
+        kf.advance_synced_root([0xC5; 32], 5, 2, Vec::new())
+            .unwrap();
+        kf.advance_control_root_with_roster([0xC5; 32], 5, Vec::new())
+            .unwrap();
+    }
+
+    /// The keystore's Debug form names which secrets exist, never their bytes.
+    #[test]
+    fn debug_output_never_contains_secret_material() {
+        let dir = tempdir();
+        let kf = KeystoreFile::new(&dir);
+        kf.store_genesis(
+            &genesis(),
+            [0xAA; 16],
+            [0xBB; 16],
+            [0x01; 16],
+            [0xC1; 32],
+            None,
+        )
+        .unwrap();
+        let mut ks = kf.load().unwrap().unwrap();
+        ks.pending_device_seed = Some([0x5E; 32]);
+        let rendered = format!("{ks:?}");
+        // Each secret, as Debug would print an array of it.
+        for secret in [ks.device_seed, [0x5E; 32], ks.bmks[0].1] {
+            let as_debug = format!("{secret:?}");
+            assert!(
+                !rendered.contains(&as_debug[1..as_debug.len() - 1]),
+                "Debug printed secret bytes: {rendered}"
+            );
+        }
+        assert!(rendered.contains("redacted"), "{rendered}");
     }
 
     #[test]

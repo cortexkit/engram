@@ -8,8 +8,9 @@
 
 use std::{
     fs,
+    future::Future,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use engram_core::{
@@ -25,6 +26,15 @@ use tokio::net::TcpStream;
 use crate::config::{EngramConfig, RestoreParticipant};
 
 const OWNER_IMPORT_OP: &str = "import_unit";
+/// The longest one owner's `import_unit` may take, connect to reply.
+///
+/// The call runs under the restore run guard, so an owner that accepts the
+/// route and then never answers would otherwise hold every later restore
+/// behind it for good. An import is a bounded local install (a session WAL, a
+/// state file), so ten minutes is far past an honest one. A call that runs out
+/// is recorded as a retryable transport error; the retry reuses the run's
+/// command id, which owners treat as idempotent, so a late landing is safe.
+const OWNER_IMPORT_DEADLINE: Duration = Duration::from_secs(10 * 60);
 const PARTICIPANT_PLAN_DIGEST_DOMAIN: &[u8] = b"engram/restore-unit/participant-plan/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +67,7 @@ trait OwnerCaller {
 
 struct WireOwnerCaller {
     connection_file_path: PathBuf,
+    deadline: Duration,
 }
 
 impl OwnerCaller for WireOwnerCaller {
@@ -67,14 +78,53 @@ impl OwnerCaller for WireOwnerCaller {
         project_root: &Path,
         params: Value,
     ) -> Result<OwnerReply, OwnerWireError> {
-        tokio::runtime::Handle::current().block_on(call_owner_wire(
-            &self.connection_file_path,
-            module,
-            unit_id,
-            project_root,
-            params,
-        ))
+        block_on_bounded(
+            self.deadline,
+            call_owner_wire(
+                &self.connection_file_path,
+                module,
+                unit_id,
+                project_root,
+                params,
+            ),
+        )
+        .map_err(|elapsed| {
+            OwnerWireError::Transport(format!(
+                "owner {module} did not answer {OWNER_IMPORT_OP} within {elapsed:?}"
+            ))
+        })?
     }
+}
+
+/// Drive one owner call from blocking code, giving up after `deadline`.
+///
+/// Every owner call connects, authenticates, and then reads until the owner
+/// answers, and only the handshake carries its own bound; an owner that takes
+/// the request and goes quiet would block the caller forever. `Err` carries
+/// the deadline that ran out.
+///
+/// The callers run on the blocking pool, inside the module's runtime. Without
+/// one (a tool or test driving the module directly) a private single-threaded
+/// runtime runs the call rather than panicking.
+pub(crate) fn block_on_bounded<F: Future>(
+    deadline: Duration,
+    future: F,
+) -> Result<F::Output, Duration> {
+    let bounded = async move { tokio::time::timeout(deadline, future).await };
+    let outcome = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(bounded),
+        Err(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(bounded),
+            Err(error) => {
+                eprintln!("engram: no runtime for an owner call and none could be built: {error}");
+                return Err(Duration::ZERO);
+            }
+        },
+    };
+    outcome.map_err(|_| deadline)
 }
 
 /// Sanitize before looking up a generation or touching the filesystem. The
@@ -183,10 +233,7 @@ fn participant_plan_digest(participants: &[ResolvedParticipant]) -> [u8; 32] {
 }
 
 fn command_hex(command_id: &[u8; 16]) -> String {
-    command_id
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_bytes(command_id)
 }
 
 fn id_from_param(value: Option<&str>) -> Result<[u8; 16], (String, String)> {
@@ -195,30 +242,28 @@ fn id_from_param(value: Option<&str>) -> Result<[u8; 16], (String, String)> {
         getrandom::getrandom(&mut id).expect("OS CSPRNG");
         return Ok(id);
     };
-    if value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut id = [0u8; 16];
-        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            id[index] = (hex_value(pair[0]) << 4) | hex_value(pair[1]);
-        }
-        Ok(id)
-    } else {
-        // A stable compact form is useful to callers that keep a run token in
-        // a JSON database rather than exposing a hexadecimal implementation
-        // detail. The token is still persisted as the canonical 16-byte key.
-        let digest = blake3::hash(value.as_bytes());
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest.as_bytes()[..16]);
-        Ok(id)
+    if let Some(id) = crate::cloud::hex_array::<16>(value) {
+        return Ok(id);
     }
-}
-
-fn hex_value(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => 0,
+    // A run id this module returned is always 32 hex digits. Anything else
+    // made only of hex digits is one of those cut short or mistyped, and
+    // hashing it would quietly start a NEW run instead of resuming the one
+    // the caller meant, so it is refused.
+    if value.is_empty() || value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err((
+            "invalid_request".into(),
+            "runId must be the 32-hex-digit id a previous run returned, or a caller token \
+             that is not hexadecimal"
+                .into(),
+        ));
     }
+    // A stable compact form is useful to callers that keep a run token in
+    // a JSON database rather than exposing a hexadecimal implementation
+    // detail. The token is still persisted as the canonical 16-byte key.
+    let digest = blake3::hash(value.as_bytes());
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest.as_bytes()[..16]);
+    Ok(id)
 }
 
 fn unit_result(
@@ -233,7 +278,7 @@ fn unit_result(
         "generation": generation,
         "kind": kind,
         "id": id,
-        "runId": run_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        "runId": crate::hex_bytes(run_id),
         "commandId": command_hex(command_id),
         "owners": outcomes,
     })
@@ -529,17 +574,22 @@ pub(crate) async fn call_owner_method(
     let route: Value = serde_json::from_slice(&route_response.body).map_err(|error| {
         OwnerWireError::Transport(format!("route.open response is malformed: {error}"))
     })?;
+    // Out-of-range values are refused rather than truncated: a wrapped channel
+    // or epoch would address the request to a route this call never opened.
     let channel = route
         .get("route_channel")
         .and_then(Value::as_u64)
+        .and_then(|channel| u16::try_from(channel).ok())
         .ok_or_else(|| {
-            OwnerWireError::Transport("route.open response has no route_channel".into())
-        })? as u16;
+            OwnerWireError::Transport("route.open response has no valid route_channel".into())
+        })?;
     let epoch = route
         .get("route_epoch")
         .and_then(Value::as_u64)
-        .ok_or_else(|| OwnerWireError::Transport("route.open response has no route_epoch".into()))?
-        as u32;
+        .and_then(|epoch| u32::try_from(epoch).ok())
+        .ok_or_else(|| {
+            OwnerWireError::Transport("route.open response has no valid route_epoch".into())
+        })?;
 
     let request_corr = 2u64;
     let request = json!({"method": method, "params": params});
@@ -584,6 +634,7 @@ pub fn execute(
 ) -> Result<Value, (String, String)> {
     let mut caller = WireOwnerCaller {
         connection_file_path: connection_file_path.to_path_buf(),
+        deadline: OWNER_IMPORT_DEADLINE,
     };
     execute_with_caller(
         params,
@@ -646,6 +697,18 @@ fn execute_with_caller(
         }
     }
     let plan_digest = *request_hasher.finalize().as_bytes();
+    let project_root = match params.get("projectRoot") {
+        None => fleet_root(staging_root)?,
+        Some(value) => match value.as_str().map(PathBuf::from) {
+            Some(root) if root.is_absolute() => root,
+            _ => {
+                return Err((
+                    "invalid_request".into(),
+                    "projectRoot must be an absolute path".into(),
+                ))
+            }
+        },
+    };
 
     let run_id = match params.get("runId").and_then(Value::as_str) {
         Some(value) => id_from_param(Some(value))?,
@@ -708,12 +771,9 @@ fn execute_with_caller(
         ));
     }
 
-    let temp_root = staging_root.join("restore-unit").join(
-        run_id
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-    );
+    let temp_root = staging_root
+        .join("restore-unit")
+        .join(crate::hex_bytes(&run_id));
     if temp_root.exists() {
         fs::remove_dir_all(&temp_root)
             .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
@@ -771,11 +831,6 @@ fn execute_with_caller(
             &serde_json::to_vec(&prior_outcomes).unwrap(),
         )
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
-    let project_root = params
-        .get("projectRoot")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut outcomes = prior_outcomes;
     for (participant, root, source) in prepared {
         let mut owner_params = json!({
@@ -834,6 +889,22 @@ fn execute_with_caller(
         &command_id,
         &outcomes,
     ))
+}
+
+/// The project root an owner bind names when the caller gives none: the fleet
+/// data home, the parent of this module's data directory, which `staging_root`
+/// sits directly under. The capture-hold bracket names the same root. The
+/// process's working directory is not an identity: it is wherever the daemon
+/// happened to start the module.
+fn fleet_root(staging_root: &Path) -> Result<PathBuf, (String, String)> {
+    staging_root
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or((
+            "invalid_request".into(),
+            "projectRoot is required: the staging root has no fleet data home above it".into(),
+        ))
 }
 
 struct TempTreeGuard(PathBuf);
@@ -983,6 +1054,7 @@ mod tests {
     struct SimOwners {
         responses: BTreeMap<String, VecDeque<SimResponse>>,
         calls: Vec<(String, Value)>,
+        project_roots: Vec<PathBuf>,
         cleanup_obstruction: Option<PathBuf>,
         require_live_source: bool,
         assert_private_modes: bool,
@@ -1000,6 +1072,7 @@ mod tests {
             Self {
                 responses: queued,
                 calls: Vec::new(),
+                project_roots: Vec::new(),
                 cleanup_obstruction: None,
                 require_live_source: true,
                 assert_private_modes: false,
@@ -1026,9 +1099,10 @@ mod tests {
             &mut self,
             module: &str,
             _unit_id: &str,
-            _project_root: &Path,
+            project_root: &Path,
             params: Value,
         ) -> Result<OwnerReply, OwnerWireError> {
+            self.project_roots.push(project_root.to_path_buf());
             if self.require_live_source {
                 let source = params["source"].as_str().expect("source path");
                 let source = Path::new(source);
@@ -1251,7 +1325,7 @@ mod tests {
         let (entries, source) = fixture();
         let mut cfg = broca_only_config();
         cfg.restore_kinds.get_mut("session").unwrap()[0].paths = None;
-        let mut owners = SimOwners::with([]);
+        let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
         let error = execute_with_caller(
             &params(),
             &cfg,
@@ -1272,7 +1346,7 @@ mod tests {
         let (store_dir, store) = store();
         let staging = store_dir.join("staging");
         let (entries, source) = fixture();
-        let mut owners = SimOwners::with([]);
+        let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
         let cfg = broca_only_config();
         let result = execute_with_caller(
             &params(),
@@ -1900,5 +1974,189 @@ mod tests {
             assert!(!staging.join("restore-unit").exists());
             let _ = fs::remove_dir_all(store_dir);
         }
+    }
+
+    /// A stand-in subc daemon for the owner wire: it completes the real
+    /// connection handshake, then answers `route.open` with `route_open` (or
+    /// not at all) and never answers the owner request, like an owner that
+    /// took the call and went quiet. Returns the connection file to dial.
+    fn silent_owner_daemon(route_open: Option<Value>) -> PathBuf {
+        use subc_transport::{authenticate_server, ConnectionInfo, Endpoint, SCHEMA_VERSION};
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "engram-silent-owner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        engram_core::private_fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let key = vec![0x5A; 32];
+        let daemon_id = [7u8; 16];
+        let info = ConnectionInfo {
+            schema: SCHEMA_VERSION,
+            wire_version: None,
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: key.clone(),
+            daemon_id,
+            pid: std::process::id(),
+            daemon_ver: "silent-owner".into(),
+        };
+        let path = dir.join("connection.json");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write as _;
+        options
+            .open(&path)
+            .unwrap()
+            .write_all(&serde_json::to_vec(&info).unwrap())
+            .unwrap();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (mut stream, _) = listener.accept().await.unwrap();
+                authenticate_server(
+                    &mut stream,
+                    &key,
+                    &daemon_id,
+                    "silent-owner",
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                while let Ok(Some(frame)) = read_frame(&mut stream).await {
+                    if let (1, Some(reply)) = (frame.header.corr, route_open.as_ref()) {
+                        let response = Frame::build(
+                            FrameType::Response,
+                            Flags::new(false, Priority::Passive, false),
+                            0,
+                            0,
+                            1,
+                            serde_json::to_vec(reply).unwrap(),
+                        )
+                        .unwrap();
+                        write_frame(&mut stream, &response).await.unwrap();
+                    }
+                }
+            });
+        });
+        path
+    }
+
+    /// Run one wire owner call on its own thread and return what it answered,
+    /// failing (rather than hanging the suite) if it never returns.
+    fn wire_call_within(connection: PathBuf, deadline: Duration) -> Result<OwnerReply, String> {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut caller = WireOwnerCaller {
+                connection_file_path: connection,
+                deadline,
+            };
+            let reply = caller.call(
+                "subconscious-broca",
+                "s-1",
+                Path::new("/fleet"),
+                json!({"kind": "session", "id": "s-1"}),
+            );
+            let _ = sent.send(reply.map_err(|OwnerWireError::Transport(text)| text));
+        });
+        received
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the owner call must return on its own deadline, not hang")
+    }
+
+    /// An owner that accepts the route and never answers the import is cut
+    /// off at the call deadline and reads as a retryable transport error,
+    /// rather than holding the restore run guard forever. The call also runs
+    /// from a thread with no Tokio runtime, which must not panic.
+    #[test]
+    fn a_silent_owner_is_cut_off_at_the_call_deadline() {
+        let connection = silent_owner_daemon(Some(json!({"route_channel": 3, "route_epoch": 1})));
+        let started = std::time::Instant::now();
+        let error = wire_call_within(connection, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A route channel or epoch outside its wire width is refused, not
+    /// truncated into some other route's address.
+    #[test]
+    fn an_out_of_range_route_channel_is_refused_not_truncated() {
+        let connection =
+            silent_owner_daemon(Some(json!({"route_channel": 65_536 + 3, "route_epoch": 1})));
+        let error = wire_call_within(connection, Duration::from_secs(5)).unwrap_err();
+        assert!(error.contains("route_channel"), "{error}");
+        let connection = silent_owner_daemon(Some(
+            json!({"route_channel": 3, "route_epoch": u64::from(u32::MAX) + 1}),
+        ));
+        let error = wire_call_within(connection, Duration::from_secs(5)).unwrap_err();
+        assert!(error.contains("route_epoch"), "{error}");
+    }
+
+    /// A hexadecimal runId of the wrong length is a mangled run id, and is
+    /// refused instead of being hashed into a new run.
+    #[test]
+    fn a_mangled_hex_run_id_is_refused_not_hashed_into_a_new_run() {
+        let full = "0123456789abcdef0123456789abcdef";
+        assert!(id_from_param(Some(full)).is_ok());
+        for mangled in ["", &full[..31], &full[1..], "abc"] {
+            assert!(
+                matches!(id_from_param(Some(mangled)), Err((ref code, _)) if code == "invalid_request"),
+                "{mangled:?}"
+            );
+        }
+        // A caller token that is not hexadecimal still maps to a stable id.
+        assert_eq!(
+            id_from_param(Some("nightly-restore")).unwrap(),
+            id_from_param(Some("nightly-restore")).unwrap()
+        );
+    }
+
+    /// Without a projectRoot the owner bind names the fleet data home, never
+    /// the directory the module process happened to start in; a relative
+    /// projectRoot is refused before any run is recorded.
+    #[test]
+    fn an_absent_project_root_names_the_fleet_not_the_process_directory() {
+        let mut owners = SimOwners::with(Vec::<(String, SimResponse)>::new());
+        let (_, staging, store_dir) = run(&params(), &mut owners);
+        let fleet = staging.parent().unwrap().parent().unwrap().to_path_buf();
+        assert!(!owners.project_roots.is_empty());
+        assert!(
+            owners.project_roots.iter().all(|root| *root == fleet),
+            "{:?}",
+            owners.project_roots
+        );
+        let _ = fs::remove_dir_all(store_dir);
+
+        let (store_dir, store) = store();
+        let (entries, source) = fixture();
+        let mut relative = params();
+        relative["projectRoot"] = json!("relative/root");
+        let error = execute_with_caller(
+            &relative,
+            &config(),
+            &entries,
+            &source,
+            &store_dir.join("staging"),
+            &store,
+            &mut SimOwners::with(Vec::<(String, SimResponse)>::new()),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "invalid_request");
+        drop(store);
+        let _ = fs::remove_dir_all(store_dir);
     }
 }
