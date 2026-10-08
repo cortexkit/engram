@@ -17,9 +17,6 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS v2_usage_product_ack(resource TEXT PRIMARY KEY, outcome TEXT NOT NULL, stored TEXT, at INTEGER NOT NULL, relabeled_logged INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS v2_usage_live(id INTEGER PRIMARY KEY CHECK(id=1), hour INTEGER NOT NULL, level INTEGER NOT NULL, cursor INTEGER NOT NULL, byte_ms TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_usage_product_open(resource TEXT NOT NULL, hour INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY(resource,hour))",
-    // A physical Claimed -> Live transition normally happens only once. Keep an
-    // object key as well so even a reconstructed/replayed claim cannot count twice.
-    "CREATE TABLE IF NOT EXISTS v2_usage_uploaded(object_id BLOB PRIMARY KEY)",
 ];
 
 #[derive(Deserialize)]
@@ -155,18 +152,15 @@ pub fn object_changed<B: SqlBackend>(
         rows.save_usage_meta(&meta)?;
     }
     if old.is_some_and(|o| o.state == 0) && new.as_ref().is_some_and(|o| o.state == 1) {
-        rows.usage_exec(
-            "INSERT OR IGNORE INTO v2_usage_uploaded(object_id) VALUES(?)",
-            &[SqlParam::Blob(id.to_vec())],
+        // Object ids cannot be reused after retirement. Count the physical
+        // transition, not a Live -> Live replay or the reader's effective Live
+        // projection, so no per-object upload history needs to survive reclamation.
+        record(
+            rows,
+            UsageResource::UploadedBytes,
+            count(new.as_ref().unwrap().wire_len)?,
+            now,
         )?;
-        if rows.logical_changes()? != 0 {
-            record(
-                rows,
-                UsageResource::UploadedBytes,
-                count(new.as_ref().unwrap().wire_len)?,
-                now,
-            )?;
-        }
     }
     Ok(())
 }

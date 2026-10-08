@@ -89,7 +89,9 @@ transaction, after network awaits; backwards clocks use the newest open hour.
 Product tables are created lazily: `v2_usage_product_origin` (four immutable
 rows with update/delete triggers), `v2_usage_product_ack`, `v2_usage_live` (one
 level/integration cursor/byte-ms row), `v2_usage_product_open` (resource/hour
-counters), and `v2_usage_uploaded` (one dedup key per committed uploaded object).
+counters). Upload deduplication uses the physical Claimed → Live transition:
+Live → Live writes never count, and retired object ids cannot be claimed again.
+There is no separate per-object upload-history table to retain after reclamation.
 Sealing moves product counters and integrated hours into the existing fact
 buffer, so pending or flagged product facts hold the same account watermark.
 Every query is keyed or paged and every statement uses at most 90 binds.

@@ -1437,6 +1437,13 @@ fn product_materialization_retry_counts_the_committed_upload_once() {
     );
     materialize_publication_page(&mut rows, pub_id, None, T0 + 10).unwrap();
     materialize_publication_page(&mut rows, pub_id, None, T0 + 20).unwrap();
+    // Replaying an already-applied materialization effect writes Live -> Live,
+    // not another upload. Its original physical transition is the dedup guard.
+    rows.apply(&[Effect::UpdateObjectState {
+        id: [1; 16],
+        state: ObjectState::Live,
+    }])
+    .unwrap();
     usage::seal_and_fold(&mut rows, T0 + H).unwrap();
     assert_eq!(product_fact(&rows, "uploaded_bytes", T0), Some("17".into()));
 }
