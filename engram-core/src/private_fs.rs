@@ -26,7 +26,9 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     builder.create(path)
 }
 
-/// Open a new or truncated owner-only file.
+/// Open a writable new or truncated file. New files are owner-only on Unix;
+/// truncating an existing file preserves its permissions, so callers that own
+/// sensitive pre-existing files must restrict those permissions explicitly.
 pub fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
     let mut options = open_options();
     options.create(true).truncate(true).open(path)
@@ -77,4 +79,15 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// Lowercase object/path spelling shared by local persistence paths.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    out
 }

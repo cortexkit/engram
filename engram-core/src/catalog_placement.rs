@@ -271,14 +271,34 @@ pub struct Preflight {
 /// errors it returns are about `root` itself; a failure inside one directory is
 /// a [`Finding`], not an aborted scan, because a pre-flight that stops at the
 /// first problem hides the others.
-pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
+/// Module-directory rule shared by daemon discovery and pre-flight. Directory
+/// symlinks are supported, but unreadable entries or targets invalidate the walk:
+/// treating an unknown directory as absent would silently omit a module.
+pub fn module_directories(root: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = std::fs::read_dir(root).map_err(|error| error.to_string())?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
-        .map(|entry| entry.path())
-        .collect();
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading module directory entry: {error}"))?;
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("reading {} type: {error}", entry.path().display()))?;
+        if kind.is_dir()
+            || (kind.is_symlink()
+                && std::fs::metadata(entry.path())
+                    .map_err(|error| {
+                        format!("reading {} symlink target: {error}", entry.path().display())
+                    })?
+                    .is_dir())
+        {
+            dirs.push(entry.path());
+        }
+    }
     dirs.sort();
+    Ok(dirs)
+}
+
+pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
+    let dirs = module_directories(root)?;
 
     // First pass: read what is on disk. A mismatch cannot be judged yet — the
     // module it names may be enrolled in a directory this walk has not reached,
@@ -687,6 +707,26 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_follows_module_directory_symlinks_and_refuses_dangling_links() {
+        let root = tempdir();
+        let outside = tempdir();
+        write_descriptor(&outside, "owner", "owner");
+        std::os::unix::fs::symlink(outside.join("owner"), root.join("owner")).unwrap();
+        assert_eq!(
+            preflight(&root, ScanCoverage::WholeFleet)
+                .unwrap()
+                .directories
+                .len(),
+            1
+        );
+        std::os::unix::fs::symlink(outside.join("absent"), root.join("dangling")).unwrap();
+        assert!(preflight(&root, ScanCoverage::WholeFleet).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

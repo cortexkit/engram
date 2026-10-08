@@ -25,11 +25,11 @@ pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
 /// size is a power of two from 512 B through 64 KiB, and each of those sizes
 /// divides 262,144 exactly, so this constant is page-aligned without reading
 /// `PRAGMA page_size` at capture time.
-pub const FIXED_CHUNK: usize = 256 * 1024;
+#[cfg(test)]
+pub(crate) const FIXED_CHUNK: usize = 256 * 1024;
 
-/// Mask with `bits` one-bits spread per the FastCDC paper's approach —
-/// consecutive low bits work equally well for gear hashing because the
-/// gear values themselves are uniformly random.
+/// Mask with `bits` consecutive low one-bits. Uniformly random gear values
+/// make bit spreading unnecessary; this is not the paper's spread-bit mask.
 const fn mask(bits: u32) -> u64 {
     (1u64 << bits) - 1
 }
@@ -139,61 +139,6 @@ pub struct StreamChunker<'a> {
     /// `buf[start..]` is the unread region `cut` runs over.
     start: usize,
     out: Vec<Vec<u8>>,
-}
-
-/// Incremental fixed-size chunking for mechanisms whose source has stable
-/// page boundaries rather than byte shifts. The buffer contains at most the
-/// current partial chunk plus the caller's next feed.
-pub struct FixedChunker {
-    buf: Vec<u8>,
-    out: Vec<Vec<u8>>,
-}
-
-impl Default for FixedChunker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FixedChunker {
-    pub fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            out: Vec::new(),
-        }
-    }
-
-    /// Feed more bytes and emit every complete 256 KiB chunk. The caller can
-    /// keep feeding a reader-sized slice at a time; this never needs the whole
-    /// source in memory.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        self.buf.extend_from_slice(bytes);
-        while self.buf.len() >= FIXED_CHUNK {
-            self.out.push(self.buf.drain(..FIXED_CHUNK).collect());
-        }
-        std::mem::take(&mut self.out)
-    }
-
-    /// Emit the final short chunk, if any.
-    pub fn finish(mut self) -> Vec<Vec<u8>> {
-        if !self.buf.is_empty() {
-            self.out.push(std::mem::take(&mut self.buf));
-        }
-        self.out
-    }
-}
-
-/// Split a complete buffer using the fixed policy. Capture itself uses
-/// `FixedChunker`; this helper keeps boundary assertions readable in tests.
-pub fn fixed_chunk_lengths(data: &[u8]) -> Vec<usize> {
-    let mut chunker = FixedChunker::new();
-    let mut lengths = chunker
-        .feed(data)
-        .into_iter()
-        .map(|chunk| chunk.len())
-        .collect::<Vec<_>>();
-    lengths.extend(chunker.finish().into_iter().map(|chunk| chunk.len()));
-    lengths
 }
 
 impl StreamChunker<'_> {
@@ -322,111 +267,6 @@ mod tests {
         let g = gear(4);
         let d = data(10_000, 5);
         assert_eq!(g.chunk_lengths(&d), vec![10_000]);
-    }
-
-    #[test]
-    fn fixed_boundaries_stay_put_when_middle_bytes_change() {
-        let original = data(8 * FIXED_CHUNK + 17, 31);
-        let cdc_before = gear(8).chunk_lengths(&original);
-        // Mutate just before a known CDC cut. The location is still in the
-        // middle of the source and makes the boundary-moving assertion
-        // deterministic rather than relying on a probabilistic edit.
-        let mutation_start = cdc_before[0] - 3;
-        assert!(mutation_start > original.len() / 3 && mutation_start < 2 * original.len() / 3);
-        let mut changed = original.clone();
-        changed[mutation_start..mutation_start + 3].copy_from_slice(&[0xE1, 0xE2, 0xE3]);
-
-        let fixed_before = fixed_chunks(&original);
-        let fixed_after = fixed_chunks(&changed);
-        assert_eq!(
-            fixed_before.iter().map(Vec::len).collect::<Vec<_>>(),
-            fixed_after.iter().map(Vec::len).collect::<Vec<_>>(),
-            "fixed chunk boundaries must not move"
-        );
-        let changed_chunks = fixed_before
-            .iter()
-            .zip(&fixed_after)
-            .enumerate()
-            .filter_map(|(index, (before, after))| (before != after).then_some(index))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            changed_chunks,
-            vec![mutation_start / FIXED_CHUNK],
-            "only the fixed chunk containing the mutation should differ"
-        );
-
-        let cdc_after = gear(8).chunk_lengths(&changed);
-        assert_ne!(
-            boundaries(&cdc_before),
-            boundaries(&cdc_after),
-            "the same middle mutation must move a CDC boundary"
-        );
-    }
-
-    #[test]
-    fn fixed_boundaries_are_page_aligned_and_final_tail_is_short() {
-        for length in [
-            1,
-            FIXED_CHUNK - 1,
-            FIXED_CHUNK,
-            FIXED_CHUNK + 1,
-            3 * FIXED_CHUNK + 123,
-        ] {
-            let lengths = fixed_chunk_lengths(&vec![0xA5; length]);
-            assert_eq!(lengths.iter().sum::<usize>(), length);
-            let mut end = 0;
-            for (index, chunk_len) in lengths.iter().copied().enumerate() {
-                end += chunk_len;
-                if index + 1 < lengths.len() {
-                    assert_eq!(end % FIXED_CHUNK, 0);
-                } else {
-                    assert!(chunk_len <= FIXED_CHUNK);
-                }
-            }
-        }
-        for page_size in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
-            assert_eq!(FIXED_CHUNK % page_size, 0);
-        }
-    }
-
-    #[test]
-    fn fixed_chunker_is_fed_incrementally_for_large_sources() {
-        let source = data(20 * FIXED_CHUNK + 37, 41);
-        let mut chunker = FixedChunker::new();
-        let mut chunks = Vec::new();
-        for feed in source.chunks(64 * 1024) {
-            assert!(
-                feed.len() < source.len(),
-                "the source must not be handed whole"
-            );
-            chunks.extend(chunker.feed(feed));
-        }
-        chunks.extend(chunker.finish());
-        assert_eq!(
-            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            fixed_chunk_lengths(&source)
-        );
-        assert_eq!(chunks.concat(), source);
-    }
-
-    fn fixed_chunks(data: &[u8]) -> Vec<Vec<u8>> {
-        let mut chunker = FixedChunker::new();
-        let mut chunks = Vec::new();
-        for feed in data.chunks(64 * 1024) {
-            chunks.extend(chunker.feed(feed));
-        }
-        chunks.extend(chunker.finish());
-        chunks
-    }
-
-    fn boundaries(lengths: &[usize]) -> Vec<usize> {
-        lengths
-            .iter()
-            .scan(0, |offset, length| {
-                *offset += length;
-                Some(*offset)
-            })
-            .collect()
     }
 
     /// The streaming front end must produce EXACTLY the batch

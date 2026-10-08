@@ -25,7 +25,9 @@ pub struct RetiredTokenRoot {
 
 impl RetiredTokenRoot {
     /// Account-ledger terminal root: ancestry-header hash followed by the
-    /// terminal token sequence in the fixed 48-byte retirement format.
+    /// terminal token sequence in the fixed 48-byte retirement format. This
+    /// account-ledger format uses big-endian sequence bytes, unlike RootSet's
+    /// little-endian wire counters; both encodings are established protocols.
     pub fn terminal_root_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(48);
         out.extend_from_slice(&self.terminal_header_hash);
@@ -184,6 +186,8 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 fn put_u64(out: &mut Vec<u8>, value: u64) {
+    // RootSet counters are little-endian; account-ledger terminal roots use
+    // a separate big-endian format and must not be encoded through this helper.
     out.extend_from_slice(&value.to_le_bytes());
 }
 

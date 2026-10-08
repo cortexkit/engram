@@ -130,57 +130,15 @@ fn count_top_level_stores(dir: &Path) -> usize {
 
 /// Walk `<data_home>/cortexkit/*/engram-catalog.json`.
 pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
-    let entries = match std::fs::read_dir(cortexkit_data_home) {
-        Ok(entries) => entries,
+    let dirs = match engram_core::catalog_placement::module_directories(cortexkit_data_home) {
+        Ok(dirs) => dirs,
         Err(error) => {
             return FleetDiscovery {
                 modules: Vec::new(),
-                error: Some(format!(
-                    "reading fleet data home {}: {error}",
-                    cortexkit_data_home.display()
-                )),
-            };
+                error: Some(error),
+            }
         }
     };
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                return FleetDiscovery {
-                    modules: Vec::new(),
-                    error: Some(format!("reading fleet data home entry: {error}")),
-                };
-            }
-        };
-        match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
-            Ok(file_type) if file_type.is_symlink() => match std::fs::metadata(entry.path()) {
-                Ok(metadata) if metadata.is_dir() => dirs.push(entry.path()),
-                Ok(_) => {}
-                Err(error) => {
-                    return FleetDiscovery {
-                        modules: Vec::new(),
-                        error: Some(format!(
-                            "reading fleet symlink target for {}: {error}",
-                            entry.path().display()
-                        )),
-                    }
-                }
-            },
-            Ok(_) => {}
-            Err(error) => {
-                return FleetDiscovery {
-                    modules: Vec::new(),
-                    error: Some(format!(
-                        "reading fleet entry type for {}: {error}",
-                        entry.path().display()
-                    )),
-                };
-            }
-        }
-    }
-    dirs.sort();
     let mut walked = Vec::new();
     for dir in dirs {
         let module_id = dir

@@ -11,9 +11,10 @@
 /// measured from the alarm. The durable byte columns make this estimate
 /// replaceable as more observations accumulate instead of making it look
 /// derived from the current implementation.
-pub const SATURATION_ALARM: f64 = 0.85;
+pub const SATURATION_ALARM: f64 = SATURATION_PERCENT as f64 / RATIO_SCALE as f64;
 
 const RATIO_SCALE: u128 = 100;
+const SATURATION_PERCENT: u128 = 85;
 
 /// Whether the publish-loop saturation alarm has enough trustworthy history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +85,6 @@ pub struct GenerationMeasurement {
     /// Reported context only; not part of the predicate.
     pub uploaded_bytes: Option<u64>,
     pub staged_bytes: Option<u64>,
-    /// Optional context values. Neither duty measure participates in the
-    /// alarm predicate because both can remain above nominal during recovery.
-    pub duty_nominal: Option<f64>,
-    pub duty_actual: Option<f64>,
 }
 
 /// The values safe to render on `backup.status`.
@@ -135,17 +132,6 @@ fn latest_accounting_is_trustworthy(sample: &GenerationMeasurement) -> bool {
     manifest_objects != 0 && uploaded_objects <= manifest_objects
 }
 
-/// Sum the declared wire lengths for a generation. The caller supplies the
-/// publication's complete upload set, including objects a retry sidecar may
-/// already have transferred; this is intentionally not a count of successful
-/// PUT callbacks.
-pub fn sum_declared_upload_lengths(lengths: &[(u64, bool)]) -> u64 {
-    lengths
-        .iter()
-        .map(|(length, _already_transferred)| *length)
-        .sum()
-}
-
 /// Sum every object in the staged inventory. A dedup hit is still part of the
 /// denominator; only its upload is omitted from the numerator.
 pub fn sum_wire_lengths(lengths: &[u64]) -> u64 {
@@ -157,7 +143,8 @@ fn ratio(uploaded: u64, manifest: u64) -> f64 {
 }
 
 fn alarm_ratio(uploaded: u64, manifest: u64) -> bool {
-    let threshold = (SATURATION_ALARM * RATIO_SCALE as f64) as u128;
+    // The exact rational threshold avoids a float-to-integer rounding boundary.
+    let threshold = SATURATION_PERCENT;
     (uploaded as u128) * RATIO_SCALE >= (manifest as u128) * threshold
 }
 
@@ -185,7 +172,9 @@ pub fn classify(samples: &[GenerationMeasurement], capture_gated: bool) -> Satur
     };
 
     let mut intervals = Vec::with_capacity(samples.len().saturating_sub(1));
-    for pair in samples.windows(2) {
+    // Only the two intervals being compared can invalidate the current trend.
+    // A historical duplicate timestamp must not poison later measurements.
+    for pair in samples[samples.len().saturating_sub(3)..].windows(2) {
         // Older generations are history points only. Their swept accounting
         // cannot affect the latest ratio, so do not require a cross-check for
         // them; only their capture timestamps are needed for the trend.
@@ -270,10 +259,6 @@ mod tests {
             sample(1830 * 60, 78),
             sample((1830 + 94) * 60, 68),
         ];
-        let mut samples = samples;
-        samples[0].duty_nominal = Some(1.35);
-        samples[1].duty_nominal = Some(1.20);
-        samples[2].duty_nominal = Some(1.11);
         for end in 1..=samples.len() {
             assert_ne!(
                 classify(&samples[..end], false).state,
@@ -356,17 +341,25 @@ mod tests {
     }
 
     #[test]
-    fn uploaded_accounting_does_not_count_only_transferred_objects() {
-        // A retry may have transferred only the first object, but the durable
-        // generation metric is the declared upload set's full cost.
-        assert_eq!(
-            sum_declared_upload_lengths(&[(100, true), (200, false)]),
-            300
-        );
-    }
-
-    #[test]
     fn staged_accounting_counts_all_staged_objects() {
         assert_eq!(sum_wire_lengths(&[100, 200, 300]), 600);
+    }
+}
+
+#[cfg(test)]
+mod regression_history {
+    use super::*;
+    #[test]
+    fn old_equal_timestamps_do_not_poison_current_trend() {
+        let samples: Vec<_> = [1, 1, 10, 30]
+            .into_iter()
+            .map(|captured_at| GenerationMeasurement {
+                captured_at,
+                uploaded_objects: Some(95),
+                manifest_objects: Some(100),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(classify(&samples, false).state, SaturationState::Saturated);
     }
 }

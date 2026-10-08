@@ -58,8 +58,9 @@ impl ChunkSource for StagingSource<'_> {
 
 struct MemJournal(BTreeMap<String, RestoreState>);
 impl RestoreJournal for MemJournal {
-    fn record(&mut self, entry_id: &str, state: RestoreState) {
+    fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError> {
         self.0.insert(entry_id.to_string(), state);
+        Ok(())
     }
     fn states(&self) -> BTreeMap<String, RestoreState> {
         self.0.clone()

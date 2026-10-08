@@ -183,8 +183,8 @@ fn main() {
             let cache = cache(&dir);
             let (_, known) = cache.load_any(ENTRY).expect("run cache-write first");
             report("cache load_any (known ancestor)");
-            // The tip is the known map itself here, so this is the clone the
-            // module makes when the head has not moved.
+            // The tip is the known map itself here, so refreshing transfers
+            // ownership without allocating a second database-sized row map.
             let map = engram_core::capture_db::materialize_page_map_onto(
                 &tip,
                 &|object| {
@@ -208,11 +208,10 @@ fn main() {
                     };
                     Ok(engram_core::envelope::open(&BMK, &context, &wire).unwrap())
                 },
-                Some(&known),
+                Some(known),
             )
             .unwrap();
             report("materialize onto known");
-            drop(known);
             cache.store(&key(&tip), &map).unwrap();
             report("cache store");
         }

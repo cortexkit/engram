@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::commit::ObjRef;
 use crate::dedup::DedupMap;
 use crate::envelope::{Encoding, ObjectType};
+use crate::private_fs::hex;
 pub use crate::reference_budget::PageDbClosureCap;
 use crate::staging::{
     CapEscalationStatus, CaptureCost, ChunkRef, PageDbStatus, StageError, StagedItem, Staging,
@@ -101,6 +102,7 @@ pub struct PageMapRow {
 }
 
 pub const PAGE_MAP_FORMAT_VERSION: u16 = 3;
+const LEGACY_PAGE_MAP_FORMAT_VERSION: u16 = 2;
 pub const PAGE_MAP_ROW_BYTES: usize = PageMapRowWire::WIDTH;
 const PAGE_MAP_HEADER_LEN_BYTES: usize = 4;
 
@@ -161,10 +163,12 @@ fn collect_page_map_slab_refs(rows: &[PageMapRow]) -> Result<Vec<SlabRef>, PageM
     Ok(refs.into_values().map(Arc::unwrap_or_clone).collect())
 }
 
+#[cfg(test)]
 fn encode_page_map_rows(rows: &[PageMapRow], slabs: &[SlabRef]) -> Result<Vec<u8>, PageMapError> {
     encode_page_map_row_iter(rows.iter(), slabs)
 }
 
+#[cfg(test)]
 fn encode_page_map_row_iter<'r>(
     rows: impl ExactSizeIterator<Item = &'r PageMapRow>,
     slabs: &[SlabRef],
@@ -187,7 +191,10 @@ fn encode_page_map_row_iter_into<'r>(
         .checked_mul(PageMapRowWire::WIDTH)
         .ok_or_else(|| PageMapError::InternalSizeBound("row byte length overflow".into()))?;
     let start = out.len();
-    out.resize(start + encoded_len, 0);
+    let end = start
+        .checked_add(encoded_len)
+        .ok_or_else(|| PageMapError::InternalSizeBound("framed row byte length overflow".into()))?;
+    out.resize(end, 0);
     for (row, wire) in rows.zip(out[start..].as_chunks_mut::<{ PageMapRowWire::WIDTH }>().0) {
         wire[PageMapRowWire::PAGE_INDEX..PageMapRowWire::PAGE_DIGEST]
             .copy_from_slice(&row.page_index.to_le_bytes());
@@ -291,15 +298,18 @@ impl PageMap {
         if wire_header.slabs.is_empty() && self.rows.iter().any(|row| row.slab.is_some()) {
             wire_header.slabs = collect_page_map_slab_refs(&self.rows)?;
         }
-        let rows = encode_page_map_rows(&self.rows, &wire_header.slabs)?;
         let header = serde_json::to_vec(&wire_header)
             .map_err(|e| PageMapError::ChainBroken(format!("encode pagemap header: {e}")))?;
         let header_len = u32::try_from(header.len())
             .map_err(|_| PageMapError::InternalSizeBound("header exceeds u32".into()))?;
-        let mut encoded = Vec::with_capacity(PAGE_MAP_HEADER_LEN_BYTES + header.len() + rows.len());
+        let mut encoded = Vec::with_capacity(
+            PAGE_MAP_HEADER_LEN_BYTES
+                + header.len()
+                + self.rows.len().saturating_mul(PAGE_MAP_ROW_BYTES),
+        );
         encoded.extend_from_slice(&header_len.to_le_bytes());
         encoded.extend_from_slice(&header);
-        encoded.extend_from_slice(&rows);
+        encode_page_map_row_iter_into(self.rows.iter(), &wire_header.slabs, &mut encoded)?;
         Ok(encoded)
     }
 
@@ -367,7 +377,9 @@ impl PageMap {
         let header: PageMapHeader =
             serde_json::from_slice(&bytes[PAGE_MAP_HEADER_LEN_BYTES..header_end])
                 .map_err(|e| PageMapError::ChainBroken(format!("decode pagemap header: {e}")))?;
-        if header.format_version != 2 && header.format_version != PAGE_MAP_FORMAT_VERSION {
+        if header.format_version != LEGACY_PAGE_MAP_FORMAT_VERSION
+            && header.format_version != PAGE_MAP_FORMAT_VERSION
+        {
             return Err(PageMapError::UnsupportedFormatVersion(
                 header.format_version,
             ));
@@ -461,21 +473,10 @@ thread_local! {
 }
 
 fn check_page_map_closure(counts: &BTreeMap<String, u64>) -> Result<(), DbCaptureError> {
-    let _projection = crate::staging::generation_closure_over_cap(counts)?;
+    let limit = crate::staging::GENERATION_CLOSURE_LIMIT;
     #[cfg(test)]
-    PAGE_MAP_TEST_CLOSURE_LIMIT.with(|limit| {
-        if _projection.used > limit.get() {
-            return Err(DbCaptureError::GenerationClosureOverCap(
-                crate::staging::GenerationClosureOverCap {
-                    used: _projection.used,
-                    limit: limit.get(),
-                    top_consumers: _projection.top_consumers,
-                    detail: "page-map test closure limit".into(),
-                },
-            ));
-        }
-        Ok(())
-    })?;
+    let limit = PAGE_MAP_TEST_CLOSURE_LIMIT.with(|test_limit| limit.min(test_limit.get()));
+    crate::staging::generation_closure_within(counts, limit)?;
     Ok(())
 }
 
@@ -483,7 +484,6 @@ fn project_page_map_closure(
     entry_id: &str,
     pages: u64,
     page_bytes: u32,
-    _head: Option<&MaterializedPageMap>,
 ) -> Result<(), DbCaptureError> {
     let slab = SlabRef {
         object_id: [255; 16],
@@ -546,18 +546,6 @@ pub enum PageMapError {
     UnsupportedFormatVersion(u16),
     #[error("page_map_internal_size_bound: {0}")]
     InternalSizeBound(String),
-    /// The patch's `prev` is not the head's tip: the capture ran against a
-    /// stale head. Boxed so the error stays small on every `Result` in this
-    /// module; the two refs are only read by the refusal's reporter.
-    #[error("prev_mismatch: expected head tip {}, got patch prev {:?}", hex(&.0.expected.object_id), .0.actual)]
-    PrevMismatch(Box<PrevMismatch>),
-}
-
-/// Payload of [`PageMapError::PrevMismatch`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrevMismatch {
-    pub expected: ObjRef,
-    pub actual: Option<ObjRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +561,7 @@ pub struct MaterializedPageMap {
 
 #[derive(Debug)]
 pub enum DbCaptureError {
+    InvariantViolation(String),
     Open(String),
     Backup(String),
     PageSweep(String),
@@ -753,6 +742,10 @@ pub fn page_db_geometry(path: &Path) -> Result<(u64, u32), DbCaptureError> {
         )));
     }
     let connection = open_page_source(path)?;
+    read_page_geometry(&connection)
+}
+
+fn read_page_geometry(connection: &Connection) -> Result<(u64, u32), DbCaptureError> {
     let read = |pragma: &str| -> Result<i64, DbCaptureError> {
         connection
             .query_row(&format!("PRAGMA main.{pragma}"), [], |row| row.get(0))
@@ -938,22 +931,22 @@ pub fn materialize_page_map(
 pub fn materialize_page_map_onto(
     tip_ref: &ObjRef,
     fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
-    known: Option<&MaterializedPageMap>,
+    mut known: Option<MaterializedPageMap>,
 ) -> Result<MaterializedPageMap, PageMapError> {
     let is_known = |reference: &ObjRef| {
-        known.filter(|known| {
+        known.as_ref().is_some_and(|known| {
             known.tip_ref.object_id == reference.object_id
                 && known.tip_ref.digest == reference.digest
         })
     };
-    if let Some(known) = is_known(tip_ref) {
-        return Ok(known.clone());
+    if is_known(tip_ref) {
+        return Ok(known.take().expect("matched known map"));
     }
     let mut chain = Vec::new();
     let mut current_ref = tip_ref.clone();
     let mut visited = BTreeSet::new();
     let mut map_objects = BTreeMap::new();
-    let mut anchor: Option<&MaterializedPageMap> = None;
+    let mut anchored = false;
 
     loop {
         if !visited.insert(current_ref.object_id) {
@@ -972,7 +965,7 @@ pub fn materialize_page_map_onto(
         }
 
         let latest = chain.last().unwrap();
-        if latest.header.format_version != 2
+        if latest.header.format_version != LEGACY_PAGE_MAP_FORMAT_VERSION
             && latest.header.format_version != PAGE_MAP_FORMAT_VERSION
         {
             return Err(PageMapError::UnsupportedFormatVersion(
@@ -994,8 +987,8 @@ pub fn materialize_page_map_onto(
                         "Patch map must have prev != None".to_string(),
                     ));
                 };
-                if let Some(known) = is_known(prev_ref) {
-                    anchor = Some(known);
+                if is_known(prev_ref) {
+                    anchored = true;
                     break;
                 }
                 current_ref = prev_ref.clone();
@@ -1020,7 +1013,7 @@ pub fn materialize_page_map_onto(
         }
         if i + 1 < chain.len() {
             let prev = &chain[i + 1];
-            if curr.header.seq != prev.header.seq + 1 {
+            if Some(curr.header.seq) != prev.header.seq.checked_add(1) {
                 return Err(PageMapError::ChainBroken(format!(
                     "seq discontinuity: curr {} != prev {} + 1",
                     curr.header.seq, prev.header.seq
@@ -1029,11 +1022,11 @@ pub fn materialize_page_map_onto(
         }
     }
 
-    if let Some(known) = anchor {
+    if let Some(known) = known.as_ref().filter(|_| anchored) {
         let oldest = chain.last().expect("the walk fetched at least the tip");
         if oldest.header.entry_id != known.header.entry_id
             || oldest.header.page_bytes != known.header.page_bytes
-            || oldest.header.seq != known.header.seq + 1
+            || Some(oldest.header.seq) != known.header.seq.checked_add(1)
         {
             return Err(PageMapError::ChainBroken(format!(
                 "patch seq {} for {} does not continue the known map seq {} for {}",
@@ -1050,15 +1043,18 @@ pub fn materialize_page_map_onto(
         }
     }
 
-    let mut rows_map: BTreeMap<u32, PageMapRow> =
-        anchor.map(|known| known.rows.clone()).unwrap_or_default();
+    let mut rows_map: BTreeMap<u32, PageMapRow> = known
+        .take()
+        .filter(|_| anchored)
+        .map(|known| known.rows)
+        .unwrap_or_default();
     for map in chain.iter().rev() {
         let rows = if !map.header.chunks.is_empty() {
             let mut chunk_rows = Vec::new();
             for chunk_ref in &map.header.chunks {
                 map_objects.insert(chunk_ref.object_id, chunk_ref.clone());
                 let chunk_bytes = fetch_map(chunk_ref)?;
-                if map.header.format_version == 2 {
+                if map.header.format_version == LEGACY_PAGE_MAP_FORMAT_VERSION {
                     chunk_rows.extend(decode_page_map_rows(&chunk_bytes, &map.header.slabs)?);
                 } else {
                     read_page_map_tree(
@@ -1093,13 +1089,8 @@ pub fn materialize_page_map_onto(
             rows_map.len()
         )));
     }
-    for idx in 0..tip.header.page_count {
-        if !rows_map.contains_key(&idx) {
-            return Err(PageMapError::Incomplete(format!(
-                "hole in page map at index {idx}"
-            )));
-        }
-    }
+    // A sorted map with exactly page_count distinct nonnegative indices and no
+    // index beyond page_count is total; a second lookup per page adds no proof.
     if let Some((&max_idx, _)) = rows_map.iter().next_back() {
         if max_idx >= tip.header.page_count {
             return Err(PageMapError::Incomplete(format!(
@@ -1381,28 +1372,6 @@ impl<'a> CaptureClosureModel<'a> {
         }
     }
 }
-
-/// The repack selection with only the parameters the `2C` rule needs. Dirty
-/// pages are assumed never reused (an upper bound on new slabs) and the page
-/// size is the head's. Capture uses [`plan_repack_selection`].
-pub fn compute_repack_selection(
-    head_map: &MaterializedPageMap,
-    dirty_indices: &BTreeSet<u32>,
-    new_page_count: u32,
-    slab_pages: usize,
-    extra_escalation_target: Option<usize>,
-) -> RepackSelection {
-    plan_repack_selection(
-        head_map,
-        dirty_indices,
-        None,
-        new_page_count,
-        head_map.header.page_bytes,
-        slab_pages,
-        extra_escalation_target.map(|target| target as u64),
-    )
-}
-
 /// Choose the slabs one capture repacks (`CLOUD_PLANE_V2_PAGEMAP.md` §4).
 ///
 /// First the `2C` rule: while more than `2C` slabs would stay live, select
@@ -1492,6 +1461,9 @@ pub fn plan_repack_selection(
         // reusing pages to their next candidate, which may revive another
         // slab, so the cheapest is re-chosen after every step.
         while model.project(true).total() > target {
+            // Excluding a reuse-only slab changes which candidate serves each
+            // digest. Re-evaluate the minimum after that dependency changes;
+            // a static sorted order could repack a now-expensive revived slab.
             let next = model
                 .chosen_pages
                 .iter()
@@ -1545,10 +1517,6 @@ pub fn audit_map_closure(
         }
     }
     Ok(())
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Identity of one cached head page map.
@@ -1795,6 +1763,14 @@ impl PageMapCache<'_> {
         if rows.len() != body_header.header.page_count as usize {
             return None;
         }
+        // Cache writers emit the materialized map in index order. Enforcing
+        // that total order rejects duplicates, holes and tombstones without
+        // allocating another database-sized set beside the decoded rows.
+        for (index, row) in rows.iter().enumerate() {
+            if row.slab.is_none() || row.page_index as usize != index {
+                return None;
+            }
+        }
         let rows = rows
             .into_iter()
             .map(|row| (row.page_index, row))
@@ -1860,25 +1836,23 @@ impl PageMapCache<'_> {
         let mut seal_object_id = [0u8; 16];
         getrandom::getrandom(&mut seal_object_id).map_err(|error| error.to_string())?;
         let context = self.context(seal_object_id);
-        let mut sealed = Vec::new();
-        let mut chunk_wire_lens = Vec::new();
-        for piece in body.chunks(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET) {
-            let mut nonce = [0u8; 24];
-            getrandom::getrandom(&mut nonce).map_err(|error| error.to_string())?;
-            let wire = crate::envelope::seal(self.bmk, &context, &nonce, piece)
-                .map_err(|error| format!("seal cache chunk: {error:?}"))?;
-            chunk_wire_lens.push(wire.len() as u64);
-            sealed.extend_from_slice(&wire);
-        }
-        let file_header = serde_json::to_vec(&PageMapCacheFileHeader {
+        let mut file_header = PageMapCacheFileHeader {
             version: PAGE_MAP_CACHE_VERSION,
             head_manifest_id: key.head_manifest_id,
             tip_digest: key.tip_digest,
             seal_object_id,
-            body_digest: *blake3::hash(&body).as_bytes(),
-            chunk_wire_lens,
-        })
-        .map_err(|error| format!("encode cache file header: {error}"))?;
+            body_digest: [255; 32],
+            chunk_wire_lens: vec![
+                u64::MAX;
+                body.len().div_ceil(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET)
+            ],
+        };
+        // Reserve the largest JSON prefix before streaming ciphertext directly
+        // to disk. JSON permits trailing whitespace, so the final prefix can be
+        // padded without moving a database-sized encrypted body in memory.
+        let reserved = serde_json::to_vec(&file_header)
+            .map_err(|error| error.to_string())?
+            .len();
 
         crate::private_fs::create_dir_all(&self.dir)
             .map_err(|error| format!("create cache dir: {error}"))?;
@@ -1890,75 +1864,71 @@ impl PageMapCache<'_> {
         }
         let path = self.path(&key.entry_id);
         let temporary = path.with_extension("pagemap.tmp");
-        let write = || -> std::io::Result<()> {
-            let mut file = crate::private_fs::create_file(&temporary)?;
-            file.write_all(&(file_header.len() as u32).to_le_bytes())?;
-            file.write_all(&file_header)?;
-            file.write_all(&sealed)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)
+        let write = || -> Result<(), String> {
+            let mut file = crate::private_fs::create_file(&temporary).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(4 + reserved as u64))
+                .map_err(|e| e.to_string())?;
+            file_header.chunk_wire_lens.clear();
+            let mut hasher = blake3::Hasher::new();
+            for piece in body.chunks(PAGE_MAP_CACHE_CHUNK_PLAINTEXT_BUDGET) {
+                hasher.update(piece);
+                let mut nonce = [0; 24];
+                getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+                let wire = crate::envelope::seal(self.bmk, &context, &nonce, piece)
+                    .map_err(|e| format!("seal cache chunk: {e:?}"))?;
+                file_header.chunk_wire_lens.push(wire.len() as u64);
+                file.write_all(&wire).map_err(|e| e.to_string())?;
+            }
+            file_header.body_digest = *hasher.finalize().as_bytes();
+            let mut prefix = serde_json::to_vec(&file_header).map_err(|e| e.to_string())?;
+            if prefix.len() > reserved {
+                return Err("cache prefix exceeded reservation".into());
+            }
+            prefix.resize(reserved, b' ');
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            file.write_all(&(reserved as u32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            file.write_all(&prefix).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            fs::rename(&temporary, &path).map_err(|e| e.to_string())
         };
+        let mut write = write;
         write().map_err(|error| {
             let _ = fs::remove_file(&temporary);
             format!("write cache file {}: {error}", path.display())
         })
     }
-
-    /// Drop the cached map for `entry_id`; absent is success.
-    pub fn remove(&self, entry_id: &str) -> std::io::Result<()> {
-        match fs::remove_file(self.path(entry_id)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
-    }
 }
 
-/// Validate that a Patch's `prev` pointer matches the expected head tip before publish.
-///
-/// This is the core validation check of the Expected-Head fence (CP2P §3).
-pub fn check_patch_prev(
-    patch_header: &PageMapHeader,
-    head_tip: &ObjRef,
-) -> Result<(), PageMapError> {
-    match &patch_header.prev {
-        Some(prev_ref) if prev_ref.object_id == head_tip.object_id => Ok(()),
-        _actual => Err(PageMapError::PrevMismatch(Box::new(PrevMismatch {
-            expected: head_tip.clone(),
-            actual: patch_header.prev.clone(),
-        }))),
-    }
-}
-
-/// Durable post-commit self-audit record.
-///
-/// The durable row persistence is owned by the module layer (engram-store,
-/// `audit_pending` generation row); this struct is the core-produced serde-serialisable
-/// representation of the unverified generation closure state.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuditPending {
-    pub generation: u64,
-    pub tip_ref: ObjRef,
-    pub declared_closure: HashSet<[u8; 16]>,
-}
-
-impl AuditPending {
-    pub fn new(generation: u64, tip_ref: ObjRef, declared_closure: HashSet<[u8; 16]>) -> Self {
-        Self {
-            generation,
-            tip_ref,
-            declared_closure,
-        }
-    }
-
-    pub fn audit(
-        &self,
-        fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
-    ) -> Result<(), PageMapError> {
-        audit_map_closure(&self.tip_ref, &self.declared_closure, fetch_map)
-    }
-}
-
+// Publication fences belong to the authenticated Expected-Head CAS, not a
+// local page-map cache. A local prev comparison cannot fence another publisher.
 impl Staging<'_> {
+    fn flush_page_slab(
+        &self,
+        bytes: &mut Vec<u8>,
+        rows: &mut Vec<(u32, u16, [u8; 32])>,
+        final_rows: &mut Vec<PageMapRow>,
+        sealed_slabs: &mut Vec<SlabRef>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<(), DbCaptureError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let slab = Arc::new(SlabRef::from(self.seal_slab(bytes, mint_object_id)?));
+        final_rows.extend(
+            rows.drain(..)
+                .map(|(page_index, offset, page_digest)| PageMapRow {
+                    page_index,
+                    page_digest,
+                    slab: Some(slab.clone()),
+                    offset,
+                }),
+        );
+        sealed_slabs.push(SlabRef::clone(&slab));
+        bytes.clear();
+        Ok(())
+    }
+
     pub fn materialize_head_map(
         &self,
         tip_ref: &ObjRef,
@@ -1981,31 +1951,6 @@ impl Staging<'_> {
             })
         };
         materialize_page_map(tip_ref, &fetch_map)
-    }
-
-    pub fn audit_map_closure_staged(
-        &self,
-        tip_ref: &ObjRef,
-        declared_closure: &HashSet<[u8; 16]>,
-    ) -> Result<(), PageMapError> {
-        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
-            let path = self.dir.join(hex(&obj.object_id));
-            let wire = fs::read(&path).map_err(|e| {
-                PageMapError::ChainBroken(format!("read map {}: {e}", hex(&obj.object_id)))
-            })?;
-            let ctx = crate::envelope::ObjectContext {
-                account_id: self.account_id,
-                keyset_id: self.keyset_id,
-                object_id: obj.object_id,
-                object_type: ObjectType::PageMap,
-                key_epoch: self.key_epoch,
-                encoding: recorded_encoding(obj)?,
-            };
-            crate::envelope::open(self.bmk, &ctx, &wire).map_err(|e| {
-                PageMapError::ChainBroken(format!("open map {}: {e:?}", hex(&obj.object_id)))
-            })
-        };
-        audit_map_closure(tip_ref, declared_closure, &fetch_map)
     }
 
     pub fn capture_page_db(
@@ -2059,23 +2004,12 @@ impl Staging<'_> {
             let transaction = connection.transaction().map_err(|error| {
                 DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}"))
             })?;
-            let page_size_i64: i64 = transaction
-                .query_row("PRAGMA main.page_size", [], |row| row.get(0))
-                .map_err(|error| DbCaptureError::PageSweep(format!("read page_size: {error}")))?;
-            let page_count_i64: i64 = transaction
-                .query_row("PRAGMA main.page_count", [], |row| row.get(0))
-                .map_err(|error| DbCaptureError::PageSweep(format!("read page_count: {error}")))?;
-            let page_size = usize::try_from(page_size_i64)
-                .ok()
-                .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
-                .ok_or_else(|| {
-                    DbCaptureError::PageSweep(format!("invalid page_size {page_size_i64}"))
-                })?;
-            let page_count = usize::try_from(page_count_i64).map_err(|_| {
-                DbCaptureError::PageSweep(format!("invalid page_count {page_count_i64}"))
-            })?;
+            let (page_count, page_size) = read_page_geometry(&transaction)?;
+            let page_count = usize::try_from(page_count)
+                .map_err(|_| DbCaptureError::PageSweep("page_count overflows host size".into()))?;
+            let page_size = page_size as usize;
             let slab_pages = slab_pages_for(page_size);
-            project_page_map_closure(entry_id, page_count as u64, page_size as u32, head_map)?;
+            project_page_map_closure(entry_id, page_count as u64, page_size as u32)?;
             crate::private_fs::create_dir_all(&snapshot_dir)?;
             #[cfg(unix)]
             {
@@ -2101,9 +2035,12 @@ impl Staging<'_> {
                     let page_number: u64 = row.get(0).map_err(|error| {
                         DbCaptureError::PageSweep(format!("read page number: {error}"))
                     })?;
-                    let page: Vec<u8> = row.get(1).map_err(|error| {
-                        DbCaptureError::PageSweep(format!("read page bytes: {error}"))
-                    })?;
+                    let page = row
+                        .get_ref(1)
+                        .and_then(|value| value.as_blob().map_err(Into::into))
+                        .map_err(|error| {
+                            DbCaptureError::PageSweep(format!("read page bytes: {error}"))
+                        })?;
                     if page_number != expected_page || page.len() != page_size {
                         return Err(DbCaptureError::PageSweep(format!(
                             "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {page_number} of {} bytes",
@@ -2111,7 +2048,7 @@ impl Staging<'_> {
                         )));
                     }
                     let page_idx = (page_number - 1) as u32;
-                    let digest = *blake3::hash(&page).as_bytes();
+                    let digest = *blake3::hash(page).as_bytes();
                     page_digests.push(digest);
 
                     let is_dirty = match head_map {
@@ -2199,37 +2136,61 @@ impl Staging<'_> {
 
             // Spool the selected pages to private disk storage so sealing happens
             // after COMMIT without retaining a database-sized plaintext heap.
-            let mut copied_pages = crate::private_fs::open_options()
+            let copied_pages = crate::private_fs::open_options()
                 .create_new(true)
                 .read(true)
                 .write(true)
                 .open(snapshot_dir.join("pages"))?;
+            let mut copied_pages = std::io::BufWriter::with_capacity(1024 * 1024, copied_pages);
+            let mut next_write_offset = 0;
             if !pages_to_copy.is_empty() {
                 let mut statement = transaction
-                    .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
+                    .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
                     .map_err(|error| {
                         DbCaptureError::PageSweep(format!("prepare dbpage copy: {error}"))
                     })?;
-                let mut rows = statement.query([]).map_err(|error| {
-                    DbCaptureError::PageSweep(format!("query dbpage copy: {error}"))
-                })?;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|error| DbCaptureError::PageSweep(format!("read copy row: {error}")))?
-                {
-                    let pgno: u64 = row.get(0).map_err(|error| {
-                        DbCaptureError::PageSweep(format!("read copy pgno: {error}"))
-                    })?;
-                    let page_idx = (pgno - 1) as u32;
-                    if pages_to_copy.contains(&page_idx) {
-                        let page_bytes: Vec<u8> = row.get(1).map_err(|error| {
-                            DbCaptureError::PageSweep(format!("read copy page bytes: {error}"))
+                let mut selected = pages_to_copy.iter().copied().peekable();
+                while let Some(start) = selected.next() {
+                    let mut end = start;
+                    while selected.peek() == Some(&(end + 1)) {
+                        end = selected.next().unwrap();
+                    }
+                    let mut rows = statement
+                        .query([u64::from(start) + 1, u64::from(end) + 1])
+                        .map_err(|error| {
+                            DbCaptureError::PageSweep(format!("query dbpage copy: {error}"))
                         })?;
-                        copied_pages.seek(SeekFrom::Start(page_idx as u64 * page_size as u64))?;
-                        copied_pages.write_all(&page_bytes)?;
+                    while let Some(row) = rows.next().map_err(|error| {
+                        DbCaptureError::PageSweep(format!("read copy row: {error}"))
+                    })? {
+                        let pgno: u64 = row.get(0).map_err(|error| {
+                            DbCaptureError::PageSweep(format!("read copy pgno: {error}"))
+                        })?;
+                        let page_idx = (pgno - 1) as u32;
+                        if pages_to_copy.contains(&page_idx) {
+                            let page_bytes = row
+                                .get_ref(1)
+                                .and_then(|value| value.as_blob().map_err(Into::into))
+                                .map_err(|error| {
+                                    DbCaptureError::PageSweep(format!(
+                                        "read copy page bytes: {error}"
+                                    ))
+                                })?;
+                            let offset = page_idx as u64 * page_size as u64;
+                            if offset != next_write_offset {
+                                copied_pages.seek(SeekFrom::Start(offset))?;
+                            }
+                            copied_pages.write_all(page_bytes)?;
+                            next_write_offset = offset + page_size as u64;
+                        }
                     }
                 }
             }
+            copied_pages.flush()?;
+            let mut copied_pages = std::io::BufReader::with_capacity(
+                1024 * 1024,
+                copied_pages.into_inner().map_err(|e| e.into_error())?,
+            );
 
             transaction.commit().map_err(|error| {
                 DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
@@ -2256,129 +2217,60 @@ impl Staging<'_> {
             let mut current_slab_rows: Vec<(u32, u16, [u8; 32])> = Vec::new();
 
             let mut reused_slabs_set = BTreeSet::new();
-            let mut _reused_bytes = 0u64;
-
+            let mut next_read_offset = u64::MAX;
             for idx in 0..page_count as u32 {
                 let digest = page_digests[idx as usize];
-
-                if dirty_indices.contains(&idx) {
-                    if let Some((slab_ref, offset)) = digest_index.get(&digest) {
-                        reused_slabs_set.insert(slab_ref.object_id);
-                        _reused_bytes += page_size as u64;
-                        final_rows.push(PageMapRow {
-                            page_index: idx,
-                            page_digest: digest,
-                            slab: Some(slab_ref.clone()),
-                            offset: *offset,
-                        });
-                    } else {
-                        let mut page_bytes = vec![0; page_size];
-                        copied_pages.seek(SeekFrom::Start(idx as u64 * page_size as u64))?;
-                        copied_pages.read_exact(&mut page_bytes)?;
-                        let offset_in_slab = current_slab_rows.len() as u16;
-                        current_slab_bytes.extend_from_slice(&page_bytes);
-                        current_slab_rows.push((idx, offset_in_slab, digest));
-
-                        if current_slab_rows.len() == slab_pages {
-                            let slab_ref = Arc::new(SlabRef::from(
-                                self.seal_slab(&current_slab_bytes, mint_object_id)?,
-                            ));
-                            for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
-                                verify_page_row(
-                                    page_size,
-                                    &current_slab_bytes,
-                                    &PageMapRow {
-                                        page_index: p_idx,
-                                        page_digest: p_dig,
-                                        slab: Some(slab_ref.clone()),
-                                        offset: p_off,
-                                    },
-                                )?;
-                                final_rows.push(PageMapRow {
-                                    page_index: p_idx,
-                                    page_digest: p_dig,
-                                    slab: Some(slab_ref.clone()),
-                                    offset: p_off,
-                                });
-                            }
-                            sealed_slabs.push(SlabRef::clone(&slab_ref));
-                            current_slab_bytes.clear();
-                        }
-                    }
-                } else if let Some(head) = head_map {
-                    let head_row = head.rows.get(&idx).unwrap();
-                    let head_slab = head_row.slab.as_ref().unwrap();
-                    if repack.selected_slabs.contains(&head_slab.object_id) {
-                        let mut page_bytes = vec![0; page_size];
-                        copied_pages.seek(SeekFrom::Start(idx as u64 * page_size as u64))?;
-                        copied_pages.read_exact(&mut page_bytes)?;
-                        let offset_in_slab = current_slab_rows.len() as u16;
-                        current_slab_bytes.extend_from_slice(&page_bytes);
-                        current_slab_rows.push((idx, offset_in_slab, digest));
-
-                        if current_slab_rows.len() == slab_pages {
-                            let slab_ref = Arc::new(SlabRef::from(
-                                self.seal_slab(&current_slab_bytes, mint_object_id)?,
-                            ));
-                            for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
-                                verify_page_row(
-                                    page_size,
-                                    &current_slab_bytes,
-                                    &PageMapRow {
-                                        page_index: p_idx,
-                                        page_digest: p_dig,
-                                        slab: Some(slab_ref.clone()),
-                                        offset: p_off,
-                                    },
-                                )?;
-                                final_rows.push(PageMapRow {
-                                    page_index: p_idx,
-                                    page_digest: p_dig,
-                                    slab: Some(slab_ref.clone()),
-                                    offset: p_off,
-                                });
-                            }
-                            sealed_slabs.push(SlabRef::clone(&slab_ref));
-                            current_slab_bytes.clear();
-                        }
-                    } else {
-                        reused_slabs_set.insert(head_slab.object_id);
-                        _reused_bytes += page_size as u64;
-                        final_rows.push(PageMapRow {
-                            page_index: idx,
-                            page_digest: digest,
-                            slab: Some(head_slab.clone()),
-                            offset: head_row.offset,
-                        });
-                    }
-                }
-            }
-
-            if !current_slab_rows.is_empty() {
-                let slab_ref = Arc::new(SlabRef::from(
-                    self.seal_slab(&current_slab_bytes, mint_object_id)?,
-                ));
-                for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
-                    verify_page_row(
-                        page_size,
-                        &current_slab_bytes,
-                        &PageMapRow {
-                            page_index: p_idx,
-                            page_digest: p_dig,
-                            slab: Some(slab_ref.clone()),
-                            offset: p_off,
-                        },
-                    )?;
+                let reusable = if dirty_indices.contains(&idx) {
+                    digest_index.get(&digest).cloned()
+                } else {
+                    head_map
+                        .and_then(|head| head.rows.get(&idx))
+                        .and_then(|row| {
+                            row.slab
+                                .as_ref()
+                                .filter(|slab| !repack.selected_slabs.contains(&slab.object_id))
+                                .map(|slab| (slab.clone(), row.offset))
+                        })
+                };
+                if let Some((slab, offset)) = reusable {
+                    reused_slabs_set.insert(slab.object_id);
                     final_rows.push(PageMapRow {
-                        page_index: p_idx,
-                        page_digest: p_dig,
-                        slab: Some(slab_ref.clone()),
-                        offset: p_off,
+                        page_index: idx,
+                        page_digest: digest,
+                        slab: Some(slab),
+                        offset,
                     });
+                    continue;
                 }
-                sealed_slabs.push(SlabRef::clone(&slab_ref));
-                current_slab_bytes.clear();
+                let file_offset = idx as u64 * page_size as u64;
+                if file_offset != next_read_offset {
+                    copied_pages.seek(SeekFrom::Start(file_offset))?;
+                }
+                let start = current_slab_bytes.len();
+                current_slab_bytes.resize(start + page_size, 0);
+                copied_pages.read_exact(&mut current_slab_bytes[start..])?;
+                next_read_offset = file_offset + page_size as u64;
+                if *blake3::hash(&current_slab_bytes[start..]).as_bytes() != digest {
+                    return Err(PageMapError::DigestMismatch(format!("spooled page {idx}")).into());
+                }
+                current_slab_rows.push((idx, current_slab_rows.len() as u16, digest));
+                if current_slab_rows.len() == slab_pages {
+                    self.flush_page_slab(
+                        &mut current_slab_bytes,
+                        &mut current_slab_rows,
+                        &mut final_rows,
+                        &mut sealed_slabs,
+                        mint_object_id,
+                    )?;
+                }
             }
+            self.flush_page_slab(
+                &mut current_slab_bytes,
+                &mut current_slab_rows,
+                &mut final_rows,
+                &mut sealed_slabs,
+                mint_object_id,
+            )?;
 
             final_rows.sort_by_key(|r| r.page_index);
 
@@ -2398,13 +2290,13 @@ impl Staging<'_> {
                         if !new_slabs.contains(&slab.object_id) {
                             let Some(digest) = head_positions.get(&(slab.object_id, row.offset))
                             else {
-                                return Err(DbCaptureError::PageSweep(format!(
+                                return Err(DbCaptureError::InvariantViolation(format!(
                                     "Reuse check failed: no head map row names slab {} at offset {}",
                                     hex(&slab.object_id), row.offset
                                 )));
                             };
                             if *digest != row.page_digest {
-                                return Err(DbCaptureError::PageSweep(format!(
+                                return Err(DbCaptureError::InvariantViolation(format!(
                                     "Reuse check failed: head map row digest mismatch at page {}",
                                     row.page_index
                                 )));
@@ -2416,10 +2308,11 @@ impl Staging<'_> {
 
             for row in &final_rows {
                 if let Some(slab) = &row.slab {
-                    assert!(
-                        !repack.selected_slabs.contains(&slab.object_id),
-                        "invariant violation: row names a selected repack slab"
-                    );
+                    if repack.selected_slabs.contains(&slab.object_id) {
+                        return Err(DbCaptureError::InvariantViolation(
+                            "row names a selected repack slab".into(),
+                        ));
+                    }
                 }
             }
             let mut final_live_slabs = BTreeSet::new();
@@ -2429,10 +2322,11 @@ impl Staging<'_> {
                 }
             }
             for selected in &repack.selected_slabs {
-                assert!(
-                    !final_live_slabs.contains(selected),
-                    "invariant violation: selected slab was not killed"
-                );
+                if final_live_slabs.contains(selected) {
+                    return Err(DbCaptureError::InvariantViolation(
+                        "selected slab was not killed".into(),
+                    ));
+                }
             }
 
             let mut patch_rows = Vec::new();
@@ -2443,8 +2337,22 @@ impl Staging<'_> {
                 Some(_) => repack.is_base,
             };
 
+            let mut live_slabs = BTreeMap::new();
+            for row in &final_rows {
+                if let Some(slab) = &row.slab {
+                    live_slabs
+                        .entry(slab.object_id)
+                        .or_insert_with(|| slab.clone());
+                }
+            }
             let (kind, seq, prev, rows_to_emit, map_reused) = if is_base {
-                (PageMapKind::Base, 0, None, final_rows.clone(), false)
+                (
+                    PageMapKind::Base,
+                    0,
+                    None,
+                    std::mem::take(&mut final_rows),
+                    false,
+                )
             } else {
                 let head = head_map.unwrap();
                 for row in &final_rows {
@@ -2484,7 +2392,9 @@ impl Staging<'_> {
                 } else {
                     (
                         PageMapKind::Patch,
-                        head.header.seq + 1,
+                        head.header.seq.checked_add(1).ok_or_else(|| {
+                            PageMapError::ChainBroken("capture sequence overflow".into())
+                        })?,
                         Some(head.tip_ref.clone()),
                         patch_rows,
                         false,
@@ -2586,11 +2496,6 @@ impl Staging<'_> {
                 );
             }
             let new_slabs: HashSet<_> = sealed_slabs.iter().map(|slab| slab.object_id).collect();
-            let live_slabs: BTreeMap<_, _> = final_rows
-                .iter()
-                .filter_map(|row| row.slab.as_ref())
-                .map(|slab| (slab.object_id, slab))
-                .collect();
             closure_only.extend(live_slabs.values().map(|slab| {
                 reference(
                     &slab.to_obj_ref(),
@@ -2608,8 +2513,10 @@ impl Staging<'_> {
                 closure_only,
             };
 
-            let capture_cost =
-                CaptureCost::from_staged_items(std::slice::from_ref(&staged_item), 0);
+            let capture_cost = CaptureCost::from_staged_items(
+                std::slice::from_ref(&staged_item),
+                pages_to_copy.len() as u64 * page_size as u64,
+            );
 
             let status = PageDbStatus {
                 page_count: page_count as u32,
@@ -2661,7 +2568,9 @@ impl Staging<'_> {
     /// before returning, success or error).
     pub fn capture_whole_db(
         &self,
-        entry_id: &str,
+        // Kept for the common database-capture API; the caller assigns entries,
+        // while a WholeDb item's path is always the single database filename.
+        _entry_id: &str,
         source_db: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
@@ -2679,7 +2588,7 @@ impl Staging<'_> {
             let snap = snap_dir.join("db-snapshot");
             snapshot_db(source_db, &snap, crate::staging::CAPTURE_HOLD_DEADLINE)?;
             integrity_check(&snap)?;
-            let mut item = self.stage_file(entry_id, &snap, mint_object_id, dedup)?;
+            let mut item = self.stage_file(&snap, mint_object_id, dedup)?;
             item.mode = crate::staging::captured_mode(&fs::metadata(source_db)?);
             Ok(vec![item])
         })();
@@ -2995,7 +2904,13 @@ mod tests {
     fn page_db_restore_entry_points_agree() {
         struct Journal;
         impl crate::restore::RestoreJournal for Journal {
-            fn record(&mut self, _: &str, _: crate::restore::RestoreState) {}
+            fn record(
+                &mut self,
+                _: &str,
+                _: crate::restore::RestoreState,
+            ) -> Result<(), crate::restore::RestoreError> {
+                Ok(())
+            }
             fn states(&self) -> BTreeMap<String, crate::restore::RestoreState> {
                 BTreeMap::new()
             }
@@ -3077,8 +2992,9 @@ mod tests {
         assert_eq!(
             capture.capture_cost.local_bytes_written,
             head.map_objects.iter().map(|r| r.wire_len).sum::<u64>()
-                + capture.slabs_sealed.iter().map(|r| r.wire_len).sum::<u64>(),
-            "capture cost includes sealed slabs and map chunks"
+                + capture.slabs_sealed.iter().map(|r| r.wire_len).sum::<u64>()
+                + u64::from(capture.status.page_count) * u64::from(head.header.page_bytes),
+            "capture cost includes the plaintext page spool, sealed slabs and map chunks"
         );
         assert_eq!(
             declaration
@@ -3348,6 +3264,124 @@ mod tests {
         fs::remove_dir_all(tmp).unwrap();
     }
 
+    #[test]
+    fn cache_rejects_duplicate_indices_and_tombstones() {
+        let tmp = tempdir("bad-cache-rows");
+        let bmk = [42; 32];
+        let cache = PageMapCache {
+            dir: tmp.join("cache"),
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+        };
+        let map = shape_map(2);
+        let tip = map.header.slabs[0].to_obj_ref();
+        let key = PageMapCacheKey {
+            entry_id: map.header.entry_id.clone(),
+            head_manifest_id: [3; 16],
+            tip_digest: tip.digest,
+        };
+        for tombstone in [false, true] {
+            let mut rows: BTreeMap<_, _> = map
+                .rows
+                .iter()
+                .cloned()
+                .map(|r| (r.page_index, r))
+                .collect();
+            if tombstone {
+                rows.get_mut(&1).unwrap().slab = None;
+            } else {
+                rows.get_mut(&1).unwrap().page_index = 0;
+            }
+            let materialized = MaterializedPageMap {
+                tip_ref: tip.clone(),
+                header: map.header.clone(),
+                rows,
+                map_object_count: 1,
+                map_objects: vec![tip.clone()],
+            };
+            cache.store(&key, &materialized).unwrap();
+            assert!(
+                cache.load_any(&key.entry_id).is_none(),
+                "tombstone={tombstone}"
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn decoded_sequence_overflow_is_rejected_without_panicking() {
+        let base = shape_map(1);
+        let tip = base.header.slabs[0].to_obj_ref();
+        let mut known = MaterializedPageMap {
+            tip_ref: tip.clone(),
+            header: base.header.clone(),
+            rows: base
+                .rows
+                .iter()
+                .cloned()
+                .map(|r| (r.page_index, r))
+                .collect(),
+            map_object_count: 1,
+            map_objects: vec![tip.clone()],
+        };
+        known.header.seq = u32::MAX;
+        let mut patch = base;
+        patch.header.kind = PageMapKind::Patch;
+        patch.header.seq = 0;
+        patch.header.prev = Some(tip.clone());
+        let bytes = patch.encode().unwrap();
+        let mut patch_tip = tip;
+        patch_tip.object_id = [19; 16];
+        assert!(
+            materialize_page_map_onto(&patch_tip, &|_| Ok(bytes.clone()), Some(known)).is_err()
+        );
+    }
+
+    #[test]
+    fn page_restore_removes_partial_file_after_slab_failure() {
+        struct FailSlabs<'a>(&'a Staging<'a>);
+        impl crate::restore::ChunkSource for FailSlabs<'_> {
+            fn fetch(
+                &self,
+                obj: &ObjRef,
+                kind: ObjectType,
+            ) -> Result<Vec<u8>, crate::restore::RestoreError> {
+                if kind == ObjectType::Slab {
+                    return Err(crate::restore::RestoreError::ObjectCorrupt(obj.object_id));
+                }
+                crate::restore::ChunkSource::fetch(&StagedPageSource(self.0), obj, kind)
+            }
+        }
+        let tmp = tempdir("partial-page-restore");
+        let db = tmp.join("live.db");
+        let _conn = make_page_db(&db, 50);
+        let st = staging(&[42; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        let dest = tmp.join("partial.db");
+        assert!(crate::restore::restore_page_db(&FailSlabs(&st), &capture.map_tip, &dest).is_err());
+        assert!(!dest.exists());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn page_db_cost_includes_spooled_page_bytes() {
+        let tmp = tempdir("page-cost");
+        let db = tmp.join("live.db");
+        let _conn = make_page_db(&db, 50);
+        let st = staging(&[42; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        let sealed_bytes: u64 = fs::read_dir(&st.dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert_eq!(
+            capture.capture_cost.local_bytes_written,
+            capture.items[0].raw_len + sealed_bytes
+        );
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     fn shape_map(pages: u32) -> PageMap {
         let rows = (0..pages)
             .map(|index| {
@@ -3410,7 +3444,7 @@ mod tests {
 
     #[test]
     fn production_shape_plans_emits_and_materializes() {
-        project_page_map_closure("magic-context/context-db", 1_481_794, 4096, None).unwrap();
+        project_page_map_closure("magic-context/context-db", 1_481_794, 4096).unwrap();
         let tmp = tempdir("production-shape");
         let st = staging(&[0x65; 32], &tmp.join("stage"));
         fs::create_dir_all(&st.dir).unwrap();
@@ -3496,7 +3530,7 @@ mod tests {
             65_000
         );
         assert_eq!(page_db_minimum_closure(126_000, 4096), 556);
-        project_page_map_closure("db", 126_000, 4096, Some(&head)).unwrap();
+        project_page_map_closure("db", 126_000, 4096).unwrap();
         let selection = plan_repack_selection(
             &head,
             &BTreeSet::new(),
@@ -3513,11 +3547,11 @@ mod tests {
     #[test]
     fn impossible_map_refused_in_projection() {
         assert!(matches!(
-            project_page_map_closure("db", u32::MAX as u64, 4096, None),
+            project_page_map_closure("db", u32::MAX as u64, 4096),
             Err(DbCaptureError::GenerationClosureOverCap(_))
         ));
         assert!(matches!(
-            project_page_map_closure(&"x".repeat(PAGE_MAP_CHUNK_PLAINTEXT_BUDGET), 1, 4096, None),
+            project_page_map_closure(&"x".repeat(PAGE_MAP_CHUNK_PLAINTEXT_BUDGET), 1, 4096),
             Err(DbCaptureError::PageMap(PageMapError::InternalSizeBound(_)))
         ));
     }

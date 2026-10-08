@@ -123,7 +123,7 @@ fn projected(head: &[HeadPackLive], fresh: ClassBytes, selected: &BTreeSet<[u8; 
             kept += 1;
         }
     }
-    kept + pack_bound(stream)
+    kept.saturating_add(pack_bound(stream))
 }
 
 /// The refusal when even full consolidation cannot fit the cap: the fewest
@@ -183,9 +183,14 @@ pub fn select_repack(
         for pack in order.iter().filter(|pack| pack.total() < PACK_TARGET / 2) {
             selected.insert(pack.object_id);
             for class in Temperature::ALL {
-                moved[class.index()] += pack.live[class.index()];
+                moved[class.index()] =
+                    moved[class.index()].saturating_add(pack.live[class.index()]);
             }
-            let extra = pack_bound([fresh[0] + moved[0], fresh[1] + moved[1]]) - fresh_packs;
+            let extra = pack_bound([
+                fresh[0].saturating_add(moved[0]),
+                fresh[1].saturating_add(moved[1]),
+            ])
+            .saturating_sub(fresh_packs);
             if selected.len() as u64 > extra {
                 progress = true;
                 break;
@@ -200,6 +205,17 @@ pub fn select_repack(
     let unescalated_packs = projected(head, fresh, &selected);
 
     let mut projected_packs = unescalated_packs;
+    let mut kept = head.len().saturating_sub(selected.len()) as u64;
+    let mut streamed = fresh;
+    for pack in head
+        .iter()
+        .filter(|pack| selected.contains(&pack.object_id))
+    {
+        for class in Temperature::ALL {
+            streamed[class.index()] =
+                streamed[class.index()].saturating_add(pack.live[class.index()]);
+        }
+    }
     let mut escalated = false;
     if let Some(cap) = cap {
         // `bound` is the pack count when every file is repacked into new
@@ -214,7 +230,12 @@ pub fn select_repack(
                 }
                 if selected.insert(pack.object_id) {
                     escalated = true;
-                    projected_packs = projected(head, fresh, &selected);
+                    kept = kept.saturating_sub(1);
+                    for class in Temperature::ALL {
+                        streamed[class.index()] =
+                            streamed[class.index()].saturating_add(pack.live[class.index()]);
+                    }
+                    projected_packs = kept.saturating_add(pack_bound(streamed));
                 }
             }
         }

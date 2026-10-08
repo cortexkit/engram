@@ -239,7 +239,11 @@ impl engram_core::restore::ChunkSource for StartupRecoverySource {
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
-    fn record(&mut self, entry_id: &str, state: engram_core::restore::RestoreState) {
+    fn record(
+        &mut self,
+        entry_id: &str,
+        state: engram_core::restore::RestoreState,
+    ) -> Result<(), engram_core::restore::RestoreError> {
         use engram_core::restore::RestoreState as S;
         let state_str = match state {
             S::Prepared => "prepared",
@@ -256,12 +260,14 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                 restore_id: self.restore_id,
                 entry_id: entry_id.to_string(),
                 state: state_str.to_string(),
-                detail_blob: Some(
-                    serde_json::to_vec(&self.detail)
-                        .expect("restore recovery metadata must serialize"),
-                ),
+                detail_blob: Some(serde_json::to_vec(&self.detail).map_err(|error| {
+                    engram_core::restore::RestoreError::Io(std::io::Error::other(error))
+                })?),
             })
-            .expect("restore journal write must be durable");
+            .map_err(|error| {
+                engram_core::restore::RestoreError::Io(std::io::Error::other(error))
+            })?;
+        Ok(())
     }
 
     fn states(&self) -> std::collections::BTreeMap<String, engram_core::restore::RestoreState> {
@@ -1503,7 +1509,6 @@ fn saturation_status(
                 manifest_objects,
                 uploaded_bytes: row.uploaded_bytes,
                 staged_bytes: Some(row.staged_bytes),
-                ..Default::default()
             }
         })
         .collect::<Vec<_>>();
@@ -2331,9 +2336,8 @@ fn materialize_and_cache_head_map(
     let map = engram_core::capture_db::materialize_page_map_onto(
         tip,
         &|object| reader.fetch_map(object),
-        known.as_ref(),
+        known,
     )?;
-    drop(known);
     if let Err(error) = cache.store(key, &map) {
         eprintln!(
             "engram: page-map cache for {} not written: {error}; the next capture rebuilds \
@@ -3935,7 +3939,7 @@ impl EngramState {
                 // Skips are generation-local runtime facts. NULL means this
                 // generation predates the measurement; zero means its completed
                 // capture measured no omissions.
-                "skippedEntries": row.capture_skips.as_ref().map(Vec::len),
+                "skippedEntries": row.capture_skips.as_ref().map(|skips| skips.iter().map(|skip| &skip.entry_id).collect::<std::collections::BTreeSet<_>>().len()),
                 "skips": skips,
                 "newObjects": row.new_objects,
                 "newBytes": row.new_bytes,
@@ -11789,8 +11793,13 @@ impl EngramState {
                 // journal so the honesty report is complete across modules. Causes
                 // travel separately from prose so a later reader never has to infer
                 // the emitting code path by matching words in the reason.
-                journal.skip_causes.extend(one.skip_causes);
-                journal.skipped.extend(one.skipped);
+                for (entry_id, reports) in one.skip_reports {
+                    journal
+                        .skip_reports
+                        .entry(entry_id)
+                        .or_default()
+                        .extend(reports);
+                }
                 journal.capture_cost.merge(one.capture_cost);
             }
             Ok(())
@@ -11830,16 +11839,21 @@ impl EngramState {
             *capture_cost = Some(journal.capture_cost);
         }
         let capture_skips = journal
-            .skipped
+            .skip_reports
             .iter()
-            .map(|(entry_id, reason)| {
-                let cause = journal.skip_causes.get(entry_id).copied().ok_or_else(|| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("capture skip for {entry_id} has no emitting cause"),
-                    )
-                })?;
+            .flat_map(|(entry_id, reports)| {
+                reports
+                    .iter()
+                    .map(move |(cause, reason)| (entry_id, cause, reason))
+            })
+            .map(|(entry_id, cause, reason)| {
                 let cause = match cause {
+                    engram_core::staging::CaptureSkipCause::LegacyUnspecified => {
+                        return Err((
+                            "capture_failed".to_string(),
+                            format!("capture skip for {entry_id} predates typed causes"),
+                        ));
+                    }
                     engram_core::staging::CaptureSkipCause::ExcludedRootSymlink => {
                         engram_store::GenerationCaptureSkipCause::ExcludedRootSymlink
                     }
@@ -14222,7 +14236,13 @@ impl EngramState {
                 &mut journal,
                 &entry.entry_id,
                 engram_core::restore::RestoreState::Prepared,
-            );
+            )
+            .map_err(|error| {
+                (
+                    "restore_journal_failed".to_string(),
+                    format!("persist consented restore plan: {error:?}"),
+                )
+            })?;
         }
 
         let plan_json: Vec<serde_json::Value> = plan
@@ -15097,8 +15117,7 @@ async fn capture_scheduler_tick_with_evaluation(
                 Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
             }
         }
-        engram_core::scheduler::Decision::RunIncrements
-        | engram_core::scheduler::Decision::Idle => {}
+        engram_core::scheduler::Decision::Idle => {}
     }
 }
 
@@ -21235,7 +21254,8 @@ mod tests {
                     "validated_offline" => engram_core::restore::RestoreState::ValidatedOffline,
                     _ => engram_core::restore::RestoreState::Committed,
                 },
-            );
+            )
+            .unwrap();
             drop(store);
             let state = startup_restore_state(&path, &descriptor);
             state.recover_pending_restore_runs().unwrap();
@@ -23362,6 +23382,47 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn capture_preserves_all_skip_causes_for_same_entry() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(source.join("tree/pipe"))
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(source.join("tree/bad\\name"), b"data").unwrap();
+        state
+            .backup_run_management(
+                &json!({ "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true }),
+            )
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .unwrap();
+        let skips = generation.capture_skips.unwrap();
+        assert_eq!(skips.len(), 2);
+        assert!(skips.iter().all(|skip| skip.entry_id == "configs/tree"));
+        assert!(skips.iter().any(|skip| skip.cause
+            == engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry));
+        assert!(skips
+            .iter()
+            .any(|skip| skip.cause
+                == engram_store::GenerationCaptureSkipCause::UnrepresentableItemPath));
+        let status = state.status(&json!({}));
+        assert_eq!(status["lastGeneration"]["skippedEntries"], json!(1));
+        assert_eq!(
+            status["lastGeneration"]["skips"].as_array().unwrap().len(),
+            2
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
