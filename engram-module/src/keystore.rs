@@ -172,6 +172,11 @@ impl Keystore {
     /// another's (audit #10 — the write path used bmks.first() for the
     /// key but bmks.last() for the stamp; identical at one epoch, silent
     /// corruption the moment KEY_ROTATE adds a second).
+    ///
+    /// Returns a copy of the key, as `bmk_for_epoch` does, because the
+    /// engram-core seal and open paths take keys by value (`open_log` asks for
+    /// `Option<[u8; 32]>` per epoch); a borrowed or self-scrubbing return type
+    /// would not reach them. Callers hold the copy only for the one operation.
     pub fn write_key(&self) -> Option<(u32, [u8; 32])> {
         self.bmks.iter().max_by_key(|(e, _)| *e).copied()
     }
