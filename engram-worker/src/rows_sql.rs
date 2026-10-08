@@ -53,6 +53,8 @@ struct IdentityHeadSql {
 }
 
 pub const SQL_BIND_PARAM_CAP: usize = 90;
+// Worker-local obligation; the pure row decision supplies the cleanup effects.
+pub const UNFINISHED_INDEX_SWEEP_TASK: i64 = 23;
 pub const MAX_SQL_INTEGER: i64 = (1_i64 << 53) - 1;
 
 pub const HEADER_ROWS_READ: &str = "x-engram-rows-read";
@@ -2400,6 +2402,49 @@ impl<B: SqlBackend> SqlRows<B> {
             .transpose()
     }
 
+    /// Keep one durable wake for the oldest unfinished registration. Deleting
+    /// the first page exposes another past deadline, so the next alarm drains
+    /// another bounded page without requiring a client request or stored cursor.
+    pub fn refresh_unfinished_index_alarm(&self) -> R<()> {
+        if !self.index_membership_schema_exists()? {
+            return Ok(());
+        }
+        let next = match self.counting.query_typed::<V2CountSqlRow>(
+            "SELECT t.declared_at AS count FROM v2_index_declaration_times t JOIN v2_index_registrations r ON r.index_id=t.index_id WHERE r.finalized=0 ORDER BY t.declared_at,t.index_id LIMIT 1", &[],
+        ) {
+            Ok(rows) => rows.first().and_then(|row| row.count),
+            // Older registrations without server-age metadata cannot be aged safely.
+            Err(error) if error.contains("no such table: v2_index_declaration_times") => return Ok(()),
+            Err(error) => return Err(RowsError::Storage(error)),
+        };
+        if let Some(declared_at) = next {
+            let deadline = u64::try_from(declared_at)
+                .map_err(|_| RowsError::Storage("negative index declaration time".into()))?
+                .checked_add(UNFINISHED_INDEX_TTL_MS)
+                .ok_or_else(|| RowsError::Storage("index deadline overflow".into()))?;
+            self.counting.exec_direct(
+                "INSERT INTO v2_tasks(kind,task_key,cursor,deadline) VALUES (?,'',NULL,?) ON CONFLICT(kind,task_key) DO UPDATE SET deadline=excluded.deadline WHERE deadline IS NOT excluded.deadline",
+                &[SqlParam::Integer(UNFINISHED_INDEX_SWEEP_TASK), SqlParam::Integer(sql_i64(deadline)?)],
+            ).map_err(RowsError::Storage)?;
+        } else {
+            self.counting
+                .exec_direct(
+                    "DELETE FROM v2_tasks WHERE kind=? AND task_key=''",
+                    &[SqlParam::Integer(UNFINISHED_INDEX_SWEEP_TASK)],
+                )
+                .map_err(RowsError::Storage)?;
+        }
+        Ok(())
+    }
+
+    pub fn unfinished_index_alarm_due(&self, now: u64) -> R<bool> {
+        let task = self.counting.query_typed::<V2CountSqlRow>(
+            "SELECT deadline AS count FROM v2_tasks WHERE kind=? AND task_key='' AND deadline<=?",
+            &[SqlParam::Integer(UNFINISHED_INDEX_SWEEP_TASK), SqlParam::Integer(sql_i64(now)?)],
+        ).map_err(RowsError::Storage)?;
+        Ok(!task.is_empty())
+    }
+
     pub fn atomic<T>(&self, work: impl FnOnce() -> R<T>) -> R<T> {
         let result = self
             .counting
@@ -3146,6 +3191,13 @@ impl<B: SqlBackend> SqlRows<B> {
         if let Effect::UpsertIndexRegistration(row) = effect {
             if !row.finalized {
                 self.counting.exec_direct("INSERT OR REPLACE INTO v2_index_declaration_times(index_id,declared_at) VALUES (?,?)", &[SqlParam::Blob(row.index_id.to_vec()), SqlParam::Integer(sql_i64(row.declared_at)?)]).map_err(RowsError::Storage)?;
+            } else {
+                self.counting
+                    .exec_direct(
+                        "DELETE FROM v2_index_declaration_times WHERE index_id=?",
+                        &[SqlParam::Blob(row.index_id.to_vec())],
+                    )
+                    .map_err(RowsError::Storage)?;
             }
         }
         if let Effect::ClearIndexChildren(id) | Effect::DeleteUnfinishedIndex(id) = effect {
@@ -3340,6 +3392,9 @@ impl<B: SqlBackend> SqlRows<B> {
             }
             for kind in kinds {
                 self.counting.exec_direct("INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) VALUES(?,'',NULL,?)",&[SqlParam::Integer(kind),SqlParam::Integer(sql_i64(self.request_now)?)]).map_err(RowsError::Storage)?;
+            }
+            if effects.iter().any(|effect| matches!(effect, Effect::UpsertIndexRegistration(_) | Effect::DeleteUnfinishedIndex(_))) {
+                self.refresh_unfinished_index_alarm()?;
             }
             Ok(())
         })

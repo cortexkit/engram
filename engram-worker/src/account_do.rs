@@ -223,6 +223,7 @@ impl EngramAccountDo {
                 .map_err(|e| Error::RustError(e.to_string()))?;
             rows.atomic(|| {
                 rows.backfill_reservation_alarm()?;
+                rows.refresh_unfinished_index_alarm()?;
                 rows_sql::reclamation_tasks::ensure_reclamation_tasks(rows, Date::now().as_millis())
             })
             .map_err(|e| Error::RustError(e.to_string()))?;
@@ -816,13 +817,26 @@ impl EngramAccountDo {
         Response::from_json(&serde_json::json!({"ids":values}))
     }
 
-    /// Integration point for the core's server-age-bounded registration decision.
-    async fn run_abandoned_index_registration_page<B: rows_sql::SqlBackend>(
+    /// Delete only one server-age-bounded page; its remaining obligation is
+    /// committed with the deletions so a restart cannot strand another page.
+    async fn run_abandoned_index_registration_page<B: rows_sql::SqlBackend + 'static>(
         &self,
-        _rows: &rows_sql::SqlRows<B>,
-        _now: u64,
+        rows: &rows_sql::SqlRows<B>,
+        now: u64,
     ) -> Result<Option<String>> {
-        Ok(None)
+        self.in_row_transaction(rows, move |page| {
+            if !page.unfinished_index_alarm_due(now)? {
+                return Ok(None);
+            }
+            let (effects, _) = rows_sql::sweep_unfinished_indexes(&*page, now, None)?;
+            page.apply(&effects)?;
+            if effects.is_empty() {
+                page.refresh_unfinished_index_alarm()?;
+            }
+            Ok(Some(format!("unfinished indexes swept: {}", effects.len())))
+        })
+        .await
+        .map_err(|error| Error::RustError(error.to_string()))
     }
 
     async fn alarm_inner(&self) -> Result<Response> {

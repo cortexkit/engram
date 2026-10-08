@@ -24,6 +24,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "abandoned_index_alarm_removes_old_pages_and_preserves_finalized",
+        abandoned_index_alarm_removes_old_pages_and_preserves_finalized,
+        &["session"],
+    ),
+    (
         "edge_sync_junk_does_not_strand_enrolled_devices",
         edge_sync_junk_does_not_strand_enrolled_devices,
         &["sync"],
@@ -572,6 +577,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "nonexistent_accounts_leave_no_rows_or_alarm"
+        | "abandoned_index_alarm_removes_old_pages_and_preserves_finalized"
         | "edge_unauthenticated_sync_is_unbilled"
         | "edge_device_auth_length_is_checked"
         | "edge_session_storage_failure_is_retryable"
@@ -9278,4 +9284,216 @@ fn other_ledger_refusals_keep_fifteen_minute_retry(
         }
     }
     Ok(())
+}
+
+fn abandoned_index_alarm_removes_old_pages_and_preserves_finalized(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use ed25519_dalek::Signer;
+    use engram_core::cloud::rows::{
+        encode_index_chunk, encode_index_finalize, IndexChild, IndexChildKind, IndexLevel,
+        IndexRegistration, SignedIndexDeclaration, PAGE_CAP, UNFINISHED_INDEX_TTL_MS,
+    };
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x24, 1_000_000)?;
+    let session = [0x24; 16];
+    let old = [0xfa; 16];
+    let finalized = [0xfb; 16];
+    let fresh = [0xfc; 16];
+    let child = IndexChild {
+        child_id: [0xfd; 16],
+        kind: IndexChildKind::Slab,
+    };
+    for id in [old, finalized, fresh] {
+        let mut declaration = SignedIndexDeclaration {
+            registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
+                index_id: id,
+                level: IndexLevel::Leaf,
+                child_count: 1,
+                set_digest: *blake3::hash(&child.child_id).as_bytes(),
+                finalized: false,
+            },
+            signer_pubkey: account.device.verifying_key().to_bytes(),
+            signature: [0; 64],
+        };
+        declaration.signature = account
+            .device
+            .sign(&declaration.signing_bytes(&account.id, &session))
+            .to_bytes();
+        let route = format!("session-index/{}/{}", hex(&session), hex(&id));
+        assert_response(
+            &account.client.post_v2_bytes(
+                account.id,
+                &format!("{route}/declare"),
+                declaration.encode(),
+                V2Credential::WorkerToken,
+            )?,
+            200,
+            "declare index before cleanup",
+        )?;
+        assert_response(
+            &account.client.post_v2_bytes(
+                account.id,
+                &format!("{route}/chunk"),
+                encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?,
+                V2Credential::WorkerToken,
+            )?,
+            200,
+            "store index children before cleanup",
+        )?;
+        if id == finalized {
+            assert_response(
+                &account.client.post_v2_bytes(
+                    account.id,
+                    &format!("{route}/finalize"),
+                    encode_index_finalize(),
+                    V2Credential::WorkerToken,
+                )?,
+                200,
+                "finalize protected registration",
+            )?;
+        }
+    }
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        let deadline: u64 = db
+            .query_row("SELECT deadline FROM v2_tasks WHERE kind=23", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        if deadline <= now_ms() || deadline > now_ms() + UNFINISHED_INDEX_TTL_MS {
+            return Err(format!("declaration did not arm its age bound: {deadline}"));
+        }
+        let mut registration: IndexRegistration = serde_json::from_str(
+            &db.query_row::<String, _, _>(
+                "SELECT wire FROM v2_index_registrations WHERE index_id=?",
+                [old.to_vec()],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let aged = now_ms() - UNFINISHED_INDEX_TTL_MS - 1000;
+        registration.declared_at = aged;
+        db.execute(
+            "UPDATE v2_index_declaration_times SET declared_at=? WHERE index_id=?",
+            rusqlite::params![aged, old.to_vec()],
+        )
+        .map_err(|e| e.to_string())?;
+        // More than one page forces automatic continuation; the real declared
+        // index sorts after this first page and cannot disappear in its sweep.
+        for value in 0..PAGE_CAP {
+            registration.index_id = (value as u128).to_be_bytes();
+            db.execute(
+                "INSERT INTO v2_index_registrations(index_id,wire,finalized,level) VALUES(?,?,0,0)",
+                rusqlite::params![
+                    registration.index_id.to_vec(),
+                    serde_json::to_string(&registration).unwrap()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
+                "INSERT INTO v2_index_declaration_times VALUES(?,?)",
+                rusqlite::params![registration.index_id.to_vec(), aged],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
+                "INSERT INTO v2_index_members VALUES(?,?,?)",
+                rusqlite::params![
+                    registration.index_id.to_vec(),
+                    child.child_id.to_vec(),
+                    serde_json::to_string(&child.kind).unwrap()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // A finalized row with equally old metadata must still be ineligible.
+        db.execute(
+            "INSERT INTO v2_index_declaration_times VALUES(?,?)",
+            rusqlite::params![finalized.to_vec(), aged],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute(
+            "UPDATE v2_tasks SET deadline=? WHERE kind=23",
+            [now_ms() - 1],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    // One delivery starts the walk; remaining pages must be re-armed by the
+    // worker, not by repeatedly invoking the test alarm control.
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    let route = format!("session-index/{}/{}", hex(&session), hex(&old));
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let response = account.client.post_v2_bytes(
+            account.id,
+            &format!("{route}/chunk"),
+            encode_index_chunk(std::slice::from_ref(&child)).map_err(|e| e.to_string())?,
+            V2Credential::WorkerToken,
+        )?;
+        if response.status == 404 {
+            assert_refusal(
+                &response,
+                404,
+                "index_registration_missing",
+                "alarm removes unfinished registration",
+            )?;
+            break;
+        }
+        assert_response(&response, 200, "registration awaiting bounded cleanup")?;
+        if std::time::Instant::now() >= limit {
+            return Err("unfinished registration survived its alarm".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    harness.with_worker_stopped(|persist| {
+        let (db, _) = real_worker::open_account_do(persist, account.id)?;
+        for table in ["v2_index_registrations", "v2_index_members"] {
+            let count: u64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            assert_equal(count, 2, "only finalized and fresh index rows survive")?;
+        }
+        for id in [finalized, fresh] {
+            let stored: String = db
+                .query_row(
+                    "SELECT wire FROM v2_index_registrations WHERE index_id=?",
+                    [id.to_vec()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let registration: IndexRegistration =
+                serde_json::from_str(&stored).map_err(|e| e.to_string())?;
+            assert_equal(
+                registration.finalized,
+                id == finalized,
+                "surviving registrations retain finalization",
+            )?;
+            let count: u64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM v2_index_members WHERE index_id=? AND child_id=?",
+                    rusqlite::params![id.to_vec(), child.child_id.to_vec()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_equal(count, 1, "surviving index retains its child")?;
+        }
+        let deadline: u64 = db
+            .query_row("SELECT deadline FROM v2_tasks WHERE kind=23", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        if deadline <= now_ms() {
+            return Err(
+                "completed cleanup left a past alarm instead of the fresh declaration's deadline"
+                    .into(),
+            );
+        }
+        Ok(())
+    })
 }
