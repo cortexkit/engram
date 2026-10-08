@@ -33,6 +33,11 @@ async function main() {
   const worker = resolveWorker(config);
   worker.name = "engram-worker";
   worker.bindings = { ...worker.bindings, ...JSON.parse(bindings) };
+  // Runtime scenarios restart the same persisted account before/after the
+  // deploy-ordering switch, without a test-only activation path in Rust.
+  if (fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
+    worker.bindings.ENGRAM_PRODUCT_METERS = "1";
+  }
   const stub = resolveWorker(stubConfig);
   stub.name = "cortexkit-account";
   const runtime = new Miniflare(convertV4MiniflareOptions({

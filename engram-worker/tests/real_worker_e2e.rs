@@ -24,6 +24,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "product_meters_runtime_counts_pins_uploads_and_coverage",
+        product_meters_runtime_counts_pins_uploads_and_coverage,
+        &["publish", "object", "restore", "session", "state"],
+    ),
+    (
         "abandoned_index_alarm_removes_old_pages_and_preserves_finalized",
         abandoned_index_alarm_removes_old_pages_and_preserves_finalized,
         &["session"],
@@ -576,7 +581,8 @@ fn main() -> ExitCode {
 fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
-        "nonexistent_accounts_leave_no_rows_or_alarm"
+        "product_meters_runtime_counts_pins_uploads_and_coverage"
+        | "nonexistent_accounts_leave_no_rows_or_alarm"
         | "abandoned_index_alarm_removes_old_pages_and_preserves_finalized"
         | "edge_unauthenticated_sync_is_unbilled"
         | "edge_device_auth_length_is_checked"
@@ -9508,4 +9514,426 @@ fn abandoned_index_alarm_removes_old_pages_and_preserves_finalized(
         }
         Ok(())
     })
+}
+
+/// Exercise deploy activation and attribution through the real edge/DO runtime.
+fn product_meters_runtime_counts_pins_uploads_and_coverage(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x04, 1_000_000)?;
+    let chunk = gen_object(account.id, 0x04, 1);
+    let _first = account.publish_roster_generation(
+        1,
+        None,
+        0x04,
+        &[([0x04; 16], PublicationDisposition::Captured, vec![&chunk])],
+    )?;
+    wait_for(&account, "first publication materialization", |account| {
+        let state = account.client.state(account.id)?.json()?;
+        Ok(state["object_states"]["Claimed"]["objects"].as_u64() == Some(0))
+    })?;
+    // Off means no integration state, facts or resource-level start on the wire.
+    quiet_drain(&account, hour_of(now_ms()) + HOUR_MS + 1)?;
+    let off = usage_state(&account)?;
+    assert_equal(
+        off["product"]["uploaded_bytes"]["metered_since"].clone(),
+        serde_json::Value::Null,
+        "gate off has no coverage",
+    )?;
+    for batch in received_batches(&account)? {
+        if batch.get("meteredSinceByResource").is_some()
+            || batch["events"].as_array().unwrap().iter().any(|event| {
+                [
+                    "uploaded_bytes",
+                    "stored_live_byte_hours",
+                    "restore_ops",
+                    "restored_bytes",
+                ]
+                .contains(&event["resource"].as_str().unwrap_or(""))
+            })
+        {
+            return Err("gate off emitted a product field/fact".into());
+        }
+    }
+    // Keep the activation account at the real clock; the off-gate probe above
+    // used a synthetic future drain solely to observe its emitted batches.
+    let mut account = V2Account::create(&harness, 0x0d, 1_000_000)?;
+    let chunk = gen_object(account.id, 0x0d, 1);
+    let first = account.publish_roster_generation(
+        1,
+        None,
+        0x0d,
+        &[([0x0d; 16], PublicationDisposition::Captured, vec![&chunk])],
+    )?;
+    let flag = harness.persist_dir().join("product-meters-enabled");
+    harness.with_worker_stopped(|_| std::fs::write(&flag, b"1").map_err(|e| e.to_string()))?;
+    let outcome = (|| {
+        // The populated account starts its level from the maintained Live total.
+        usage_state(&account)?;
+        let active = usage_state(&account)?;
+        let since = active["product"]["stored_live_byte_hours"]["metered_since"]
+            .as_u64()
+            .ok_or("activation has no product start")?;
+        let live_bytes = first.wire.len() as u64 + chunk.wire.len() as u64;
+        let hour = hour_of(since);
+        stub(
+            &account,
+            "rules",
+            serde_json::json!({"meteredSinceByResource":{"stored_live_byte_hours":"absent","uploaded_bytes":"absent","restore_ops":"absent","restored_bytes":"absent"}}),
+        )?;
+        quiet_drain(&account, hour + 2 * HOUR_MS)?;
+        let events = received_events(&account)?;
+        let full = events_for(&events, "stored_live_byte_hours")
+            .find(|event| event["periodStart"] == iso_hour(hour + HOUR_MS))
+            .ok_or("missing idle Live-storage fact")?;
+        assert_equal(
+            full["quantity"].as_str(),
+            Some(live_bytes.to_string().as_str()),
+            "idle hour at activated live level",
+        )?;
+        assert_equal(
+            received_batches(&account)?.last().unwrap()["meteredSinceByResource"]
+                .as_object()
+                .map(|map| map.len()),
+            Some(4),
+            "first resource starts",
+        )?;
+        quiet_drain(&account, hour + 2 * HOUR_MS + 1)?;
+        assert_equal(
+            received_batches(&account)?.last().unwrap()["meteredSinceByResource"]
+                .as_object()
+                .map(|map| map.len()),
+            Some(4),
+            "unacknowledged starts resent",
+        )?;
+        stub(
+            &account,
+            "rules",
+            serde_json::json!({"relabeledCompleteHours":2}),
+        )?;
+        quiet_drain(&account, hour + 2 * HOUR_MS + 2)?;
+        let acked = usage_state(&account)?;
+        for resource in [
+            "stored_live_byte_hours",
+            "uploaded_bytes",
+            "restore_ops",
+            "restored_bytes",
+        ] {
+            assert_equal(
+                acked["product"][resource]["ledger_metered_since"]["outcome"].as_str(),
+                Some("recorded"),
+                "start acknowledgement",
+            )?;
+            assert_equal(
+                acked["product"][resource]["metered_since"].as_u64(),
+                Some(since),
+                "coverage remains immutable",
+            )?;
+        }
+        quiet_drain(&account, hour + 3 * HOUR_MS)?;
+        if received_batches(&account)?
+            .last()
+            .unwrap()
+            .get("meteredSinceByResource")
+            .is_some()
+        {
+            return Err("recorded starts were resent".into());
+        }
+        let logs = harness.logs();
+        for resource in [
+            "stored_live_byte_hours",
+            "uploaded_bytes",
+            "restore_ops",
+            "restored_bytes",
+        ] {
+            assert_equal(
+                logs.matches(&format!(
+                    "usage coverage for {resource} relabeled 2 complete hours"
+                ))
+                .count(),
+                1,
+                "relabel is logged once per resource",
+            )?;
+        }
+
+        // A new account has no counts from its open reservation; only committed
+        // uploads count. The second generation reuses the chunk, adding one manifest.
+        let mut uploads = V2Account::create(&harness, 0x05, 1_000_000)?;
+        let chunk = gen_object(uploads.id, 0x05, 1);
+        let first = uploads.publish_roster_generation(
+            1,
+            None,
+            0x05,
+            &[([0x05; 16], PublicationDisposition::Captured, vec![&chunk])],
+        )?;
+        let second = uploads.publish_roster_generation(
+            2,
+            Some(first.id),
+            0x06,
+            &[([0x05; 16], PublicationDisposition::Captured, vec![&chunk])],
+        )?;
+        let uploaded = first.wire.len() as u64 + second.wire.len() as u64 + chunk.wire.len() as u64;
+        wait_for(&uploads, "uploaded-byte materialization", |account| {
+            Ok(
+                usage_state(account)?["product"]["uploaded_bytes"]["quantity"].as_str()
+                    == Some(uploaded.to_string().as_str()),
+            )
+        })?;
+        // A commit retry/materialization retry never counts its manifest again.
+        let retry = uploads.publish(&PublishRequest::HeadCasCommit {
+            pub_id: {
+                let mut id = [0x06; 16];
+                id[1] = 0xbb;
+                id
+            },
+            device: uploads.pseudonym,
+            rank: 2,
+            manifest_id: second.id,
+            head_hash: [0x46; 32],
+        })?;
+        assert_refusal(
+            &retry,
+            409,
+            "head_cas_not_begun",
+            "settled materialization retry",
+        )?;
+        let expired_wire = object_wire(uploads.id, [0x07; 16], 0x07, ObjectType::Chunk);
+        let expired_claim = claim_for([0x07; 16], ObjectType::Chunk, &expired_wire);
+        let receipt =
+            uploads.reserve_and_claim([0x07; 16], now_ms() + 2_000, vec![expired_claim.clone()])?;
+        assert_response(
+            &uploads.client.put_object(
+                &hex(&[0x07; 16]),
+                &expired_wire,
+                Some((&receipt, &[expired_claim])),
+            )?,
+            200,
+            "uncommitted expired upload PUT",
+        )?;
+        wait_for(&uploads, "uncommitted upload expiration", |account| {
+            Ok(
+                account.client.state(account.id)?.json()?["object_states"]["Claimed"]["objects"]
+                    .as_u64()
+                    == Some(0),
+            )
+        })?;
+        assert_equal(
+            usage_state(&uploads)?["product"]["uploaded_bytes"]["quantity"].as_str(),
+            Some(uploaded.to_string().as_str()),
+            "expired upload does not count",
+        )?;
+
+        // Session attestation executes the same settlement path as the outbox.
+        let session = [0x08; 16];
+        let tail = [0x08; 16];
+        let wire = object_wire(uploads.id, tail, 0x08, ObjectType::Slab);
+        let claim = claim_for(tail, ObjectType::Slab, &wire);
+        let claimed=uploads.client.post_v2(uploads.id,"session",&session_claim_request(serde_json::json!({"operation":"session_claim_batch","claim":{
+            "object_id":tail,"object_type":claim.object_type,"state":"Claimed","wire_len":claim.wire_len,"wire_b3":claim.wire_b3,"upload_seq":1,"refcount":0,"unreferenced_since":null,"claim_expiry":now_ms()+600_000,"session_provenance":{"session_ref":session,"claim_seq":1,"first_seq":1,"last_seq":1,"account_generation":1,"key_epoch":0}
+        }})),V2Credential::WorkerToken)?;
+        assert_response(&claimed, 200, "product session claim")?;
+        let receipt: ClaimReceipt =
+            serde_json::from_value(claimed.json()?["claim_receipt"].clone())
+                .map_err(|e| e.to_string())?;
+        assert_response(
+            &uploads.client.put_object_with_domain(
+                &hex(&tail),
+                &wire,
+                Some((&receipt, &[claim])),
+                Some("session"),
+            )?,
+            200,
+            "product tail PUT",
+        )?;
+        for _ in 0..2 {
+            assert_response(&uploads.client.post_v2(uploads.id,"session",&serde_json::json!({"operation":"session_roots_attest","session_ref":session,"device":uploads.pseudonym,"roots":[tail]}),V2Credential::WorkerToken)?,200,"tail settlement retry")?;
+        }
+        assert_equal(
+            usage_state(&uploads)?["product"]["uploaded_bytes"]["quantity"].as_str(),
+            Some((uploaded + wire.len() as u64).to_string().as_str()),
+            "session tail counts once",
+        )?;
+
+        // Pin renew/set replay/release don't count another operation. Reads with
+        // no pin cover verify, readback and session callers, all using plain GET.
+        let pin = [0x09; 16];
+        let expired_pin = [0x0a; 16];
+        let foreign_pin = [0x0b; 16];
+        let set = |account: &V2Account, id: [u8; 16], deadline: u64| {
+            account.client.post_v2(account.id,"restore",&serde_json::json!({"operation":"pin_set","pin_id":id,"device":account.pseudonym,"rank":1,"expires_at":deadline}),V2Credential::WorkerToken)
+        };
+        assert_response(
+            &set(&uploads, pin, now_ms() + 600_000)?,
+            200,
+            "restore pin set",
+        )?;
+        assert_response(
+            &set(&uploads, pin, now_ms() + 610_000)?,
+            200,
+            "pin set replay",
+        )?;
+        assert_response(&uploads.client.post_v2(uploads.id,"restore",&serde_json::json!({"operation":"pin_renew","pin_id":pin,"expires_at":now_ms()+620_000}),V2Credential::WorkerToken)?,200,"restore pin renew")?;
+        assert_response(
+            &set(&account, foreign_pin, now_ms() + 600_000)?,
+            200,
+            "foreign account pin",
+        )?;
+        let deadline = now_ms() - 1;
+        assert_response(&uploads.client.post_v2_with_header(uploads.id,"restore",&serde_json::json!({"operation":"pin_set","pin_id":expired_pin,"device":uploads.pseudonym,"rank":1,"expires_at":deadline}),V2Credential::WorkerToken,"x-engram-test-now-ms",&(deadline-60_000).to_string())?,200,"already-expired pin fixture")?;
+        let http = real_worker::local_http_client()
+            .build()
+            .map_err(|error| error.to_string())?;
+        for (name, header) in [
+            ("verify", None),
+            ("readback", None),
+            ("session", None),
+            ("foreign", Some(foreign_pin)),
+            ("expired", Some(expired_pin)),
+            ("restore", Some(pin)),
+        ] {
+            let mut get = http
+                .get(format!("{}/o/{}", harness.base_url(), hex(&chunk.id)))
+                .bearer_auth(uploads.client.account_jwt());
+            if let Some(pin) = header {
+                get = get.header("x-engram-restore-pin", hex(&pin));
+            }
+            let response = get.send().map_err(|e| e.to_string())?;
+            assert_equal(response.status().as_u16(), 200, name)?;
+            let _ = response.bytes().map_err(|e| e.to_string())?;
+        }
+        wait_for(&uploads, "all product GET reports", |account| {
+            Ok(
+                test_usage(account, serde_json::json!({"op":"counts"}))?["egress_bytes"].as_u64()
+                    == Some(6 * chunk.wire.len() as u64),
+            )
+        })?;
+        assert_equal(
+            usage_state(&uploads)?["product"]["restored_bytes"]["quantity"].as_str(),
+            Some(chunk.wire.len().to_string().as_str()),
+            "only an active account pin attributes bytes",
+        )?;
+        assert_response(
+            &uploads.client.post_v2(
+                uploads.id,
+                "restore",
+                &serde_json::json!({"operation":"pin_release","pin_id":pin}),
+                V2Credential::WorkerToken,
+            )?,
+            200,
+            "restore pin release",
+        )?;
+        assert_equal(
+            usage_state(&uploads)?["product"]["restore_ops"]["quantity"].as_str(),
+            Some("2"),
+            "two new pins, no renew/replay/release operations",
+        )?;
+
+        // Closed registry refusal must not partially record an otherwise valid
+        // cost fact or either type of start, and the drain retains every fact.
+        let retained = V2Account::create(&harness, 0x0c, 1_000_000)?;
+        stub(
+            &retained,
+            "rules",
+            serde_json::json!({"unregistered":["uploaded_bytes"]}),
+        )?;
+        let drain = quiet_drain(&retained, hour_of(now_ms()) + HOUR_MS)?;
+        if drain.get("error").is_none() {
+            return Err(format!("unregistered resource not refused: {drain}"));
+        }
+        let ledger = stub(&retained, "ledger", serde_json::json!({}))?;
+        assert_equal(
+            ledger["meteredSince"].clone(),
+            serde_json::Value::Null,
+            "400 stores no service start",
+        )?;
+        assert_equal(
+            ledger["meteredSinceByResource"]
+                .as_object()
+                .map(|m| m.len()),
+            Some(0),
+            "400 stores no resource starts",
+        )?;
+        assert_equal(
+            ledger["facts"].as_object().map(|m| m.len()),
+            Some(0),
+            "400 stores no facts",
+        )?;
+        let pending = usage_state(&retained)?["pending_facts"]
+            .as_u64()
+            .ok_or("pending missing")?;
+        if pending == 0 {
+            return Err("400 discarded pending facts".into());
+        }
+        stub(&retained, "rules", serde_json::json!({}))?;
+        quiet_drain(&retained, hour_of(now_ms()) + HOUR_MS + 1)?;
+        assert_equal(
+            usage_state(&retained)?["pending_facts"].as_u64(),
+            Some(0),
+            "registration heals drain",
+        )?;
+        product_stub_coverage_contract(&retained)?;
+        Ok(())
+    })();
+    let cleanup =
+        harness.with_worker_stopped(|_| std::fs::remove_file(&flag).map_err(|e| e.to_string()));
+    outcome.and(cleanup)
+}
+
+fn product_stub_coverage_contract(account: &V2Account) -> Result<(), String> {
+    // Send explicit batches through the binding, independently of DO coverage.
+    stub(account, "reset", serde_json::json!({}))?;
+    let service = metering::iso_timestamp((now_ms() - 120_000) as i64);
+    let resource = metering::iso_timestamp((now_ms() - 60_000) as i64);
+    let batch = |service: &str, resource: &str| serde_json::json!({"schemaVersion":metering::SCHEMA_VERSION,"accountId":engram_core::ulid::encode(account.id),"events":[],"meteredSince":service,"meteredSinceByResource":{"uploaded_bytes":resource}});
+    let send = |body: serde_json::Value| {
+        test_usage(
+            account,
+            serde_json::json!({"op":"stub","path":"/ingest","body":body}),
+        )
+    };
+    let first = send(batch(&service, &resource))?;
+    assert_equal(
+        first["meteredSince"]["outcome"].as_str(),
+        Some("recorded"),
+        "service start recorded independently",
+    )?;
+    assert_equal(
+        first["meteredSinceByResource"]["uploaded_bytes"]["outcome"].as_str(),
+        Some("recorded"),
+        "resource start recorded independently",
+    )?;
+    let second = send(batch(&resource, &service))?;
+    assert_equal(
+        second["meteredSince"]["stored"].as_str(),
+        Some(service.as_str()),
+        "resource start never overwrites service",
+    )?;
+    assert_equal(
+        second["meteredSinceByResource"]["uploaded_bytes"]["stored"].as_str(),
+        Some(resource.as_str()),
+        "service start never overwrites resource",
+    )?;
+    for invalid in [
+        metering::iso_timestamp((now_ms() - 180_000) as i64),
+        metering::iso_timestamp((now_ms() + 600_000) as i64),
+    ] {
+        // Exercise validation on an unrecorded resource. A differing start
+        // on an already-recorded resource would be refused by first-write-wins
+        // even if the timestamp validation were accidentally removed.
+        let mut invalid_batch = batch(&service, &resource);
+        invalid_batch["meteredSinceByResource"] = serde_json::json!({"restore_ops": invalid});
+        let reply = send(invalid_batch)?;
+        assert_equal(
+            reply["meteredSinceByResource"]["restore_ops"]["outcome"].as_str(),
+            Some("refused"),
+            "ledger refuses before-service/future start",
+        )?;
+        assert_equal(
+            reply["meteredSinceByResource"]["restore_ops"]["stored"].clone(),
+            serde_json::Value::Null,
+            "invalid start stores nothing",
+        )?;
+    }
+    Ok(())
 }

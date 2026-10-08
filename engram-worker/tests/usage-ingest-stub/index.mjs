@@ -39,7 +39,16 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-const state = { batches: [], rules: new Map(), ledger: new Map(), since: new Map(), watermarks: new Map() };
+const state = { batches: [], rules: new Map(), ledger: new Map(), since: new Map(), resourceSince: new Map(), watermarks: new Map() };
+const REGISTERED_RESOURCES = new Set([
+  "r2_storage_byte_hours", "r2_class_a_ops", "r2_class_b_ops", "do_sql_rows_written",
+  "do_sql_rows_read", "do_requests", "worker_requests", "egress_bytes",
+  "stored_live_byte_hours", "uploaded_bytes", "restore_ops", "restored_bytes",
+]);
+
+function registered(accountId, resource) {
+  return REGISTERED_RESOURCES.has(resource) && !rulesFor(accountId).unregistered?.includes(resource);
+}
 
 function rulesFor(accountId) {
   return state.rules.get(accountId) ?? {};
@@ -65,6 +74,22 @@ function meteredSinceAck(accountId, sent) {
     return { outcome: "recorded", stored: sent };
   }
   return { outcome: stored === sent ? "unchanged" : "refused", stored };
+}
+
+function resourceSinceAck(accountId, resource, sent) {
+  const rule = rulesFor(accountId).meteredSinceByResource?.[resource];
+  if (rule === "absent") return undefined;
+  if (rule === "refused") return { outcome: "refused", stored: REFUSED_SINCE };
+  const key = `${accountId}:${resource}`;
+  const stored = state.resourceSince.get(key);
+  // Resource and service coverage have separate first-write-wins namespaces.
+  // A resource cannot assert measurement before its service or in the future.
+  if (sent < (state.since.get(accountId) ?? sent) || Date.parse(sent) > Date.now() + 300_000) {
+    return { outcome: "refused", stored: stored ?? null };
+  }
+  if (stored !== undefined) return { outcome: stored === sent ? "unchanged" : "refused", stored };
+  state.resourceSince.set(key, sent);
+  return { outcome: "recorded", stored: sent, relabeledCompleteHours: rulesFor(accountId).relabeledCompleteHours ?? 0 };
 }
 
 function watermarkAck(accountId, sent) {
@@ -98,6 +123,13 @@ async function control(op, request) {
   if (op === "received") {
     return json({ batches: state.batches.filter(owns) });
   }
+  if (op === "ledger") {
+    return json({
+      meteredSince: state.since.get(account) ?? null,
+      meteredSinceByResource: Object.fromEntries([...state.resourceSince].filter(([key]) => key.startsWith(`${account}:`)).map(([key, value]) => [key.slice(account.length + 1), value])),
+      facts: Object.fromEntries([...state.ledger].filter(([key]) => key.startsWith(`${account}:`))),
+    });
+  }
   if (op === "reset") {
     state.batches = state.batches.filter((batch) => !owns(batch));
     state.rules.delete(account);
@@ -105,6 +137,9 @@ async function control(op, request) {
       if (key.startsWith(`${account}:`)) state.ledger.delete(key);
     }
     state.since.delete(account);
+    for (const key of [...state.resourceSince.keys()]) {
+      if (key.startsWith(`${account}:`)) state.resourceSince.delete(key);
+    }
     state.watermarks.delete(account);
     return json({ status: "reset" });
   }
@@ -157,6 +192,17 @@ async function handle(request) {
   if (batch.meteredSince !== undefined && !INSTANT_RE.test(batch.meteredSince)) {
     return json({ error: "malformed meteredSince", code: "bad_request" }, 400);
   }
+  const starts = batch.meteredSinceByResource;
+  if (starts !== undefined && (!starts || typeof starts !== "object" || Array.isArray(starts) ||
+      Object.values(starts).some((sent) => typeof sent !== "string" || !INSTANT_RE.test(sent)))) {
+    return json({ error: "malformed meteredSinceByResource", code: "bad_request" }, 400);
+  }
+  // Validate the entire batch before touching facts or either coverage namespace.
+  // Telemetry above records attempted batches, not accepted ledger entries.
+  if (batch.events.some((event) => !registered(accountId, event.resource)) ||
+      Object.keys(starts ?? {}).some((resource) => !registered(accountId, resource))) {
+    return json({ error: "unregistered resource", code: "bad_request" }, 400);
+  }
   if (batch.watermarkThroughHour && !HOUR_RE.test(batch.watermarkThroughHour)) {
     return json({ error: "malformed watermark", code: "bad_request" }, 400);
   }
@@ -172,6 +218,13 @@ async function handle(request) {
   if (batch.meteredSince !== undefined) {
     const ack = meteredSinceAck(accountId, batch.meteredSince);
     if (ack) reply.meteredSince = ack;
+  }
+  if (starts !== undefined) {
+    reply.meteredSinceByResource = {};
+    for (const [resource, sent] of Object.entries(starts)) {
+      const ack = resourceSinceAck(accountId, resource, sent);
+      if (ack) reply.meteredSinceByResource[resource] = ack;
+    }
   }
   return json(reply);
 }
