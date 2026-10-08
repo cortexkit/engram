@@ -63,11 +63,29 @@ fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
 /// no honest closure can be reported without decoding it.
 pub trait CloudObjectReader: Sync {
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError>;
+
+    /// The account's control chain, read only when a manifest's signer is
+    /// outside the current roster, to authorize it at the manifest's own
+    /// control head. `Ok(None)`: this reader has no chain, so such a manifest
+    /// is refused.
+    fn control_chain(
+        &self,
+        _account_id: &[u8; 16],
+    ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
+        Ok(None)
+    }
 }
 
 impl CloudObjectReader for cloud::CloudTarget {
     fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, cloud::CloudError> {
         cloud::CloudTarget::get_object(self, object_id)
+    }
+
+    fn control_chain(
+        &self,
+        account_id: &[u8; 16],
+    ) -> Result<Option<Vec<Vec<u8>>>, cloud::CloudError> {
+        self.get_chain(account_id, 0).map(Some)
     }
 }
 
@@ -111,11 +129,23 @@ pub fn export_generation(
             })?,
         Err(error) => return Err(io(manifest_path, error)),
     };
-    let entries = super::decode_generation_manifest(&generation, keystore, &manifest_wire)
-        .map_err(|detail| ExportError::ManifestInvalid {
-            generation: generation_seq,
-            detail,
-        })?;
+    // Export must reach any retained generation, including one signed by a
+    // device since revoked or rotated away, so it authorizes the signer the
+    // way restore does: current roster first, then the historical chain.
+    let entries = super::decode_generation_manifest_with_chain(
+        &generation,
+        keystore,
+        &manifest_wire,
+        &|| {
+            target
+                .control_chain(&keystore.account_id)
+                .map_err(|error| format!("reading the control chain: {error:?}"))
+        },
+    )
+    .map_err(|detail| ExportError::ManifestInvalid {
+        generation: generation_seq,
+        detail,
+    })?;
 
     // The payload objects the manifest references; the manifest itself is
     // written separately below and counted in the result.
