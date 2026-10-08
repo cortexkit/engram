@@ -1951,8 +1951,13 @@ impl CloudTarget {
         self.get_object_with_restore_pin(object_id, None)
     }
 
-    /// Only the restore run supplies this pin. Verification, session reads and
-    /// publication readback use get_object and must not acquire restore usage.
+    /// GET one object, optionally on behalf of a restore run. Only the restore
+    /// run passes its `CloudRestorePin`; the pin id then goes out in the
+    /// `x-engram-restore-pin` header, and the worker counts the body bytes as
+    /// the account's `restored_bytes` product usage. Verification, session
+    /// reads and publication readback call `get_object` (no pin) because they
+    /// are not restores, and the account must not be metered as restoring for
+    /// them.
     pub fn get_object_with_restore_pin(
         &self,
         object_id: &[u8; 16],

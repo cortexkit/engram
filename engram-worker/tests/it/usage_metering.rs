@@ -1192,7 +1192,10 @@ fn product_fact(rows: &SqlRows<Sqlite>, resource: &str, hour: u64) -> Option<Str
 #[test]
 fn product_live_integral_activation_boundary_idle_and_mid_hour_change_are_exact() {
     let mut rows = account_rows(T0);
-    // Activation sees a nonempty account but never scans its object inventory.
+    // The account already holds 100 Live bytes when product meters activate,
+    // so the integral must start at that level from the activation instant
+    // (read from the maintained Live total), not at zero or from the hour's
+    // start.
     rows.apply(&[product_object(1, ObjectState::Live, 100)])
         .unwrap();
     rows = rows

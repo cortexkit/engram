@@ -9516,7 +9516,12 @@ fn abandoned_index_alarm_removes_old_pages_and_preserves_finalized(
     })
 }
 
-/// Exercise deploy activation and attribution through the real edge/DO runtime.
+/// Runs the real edge Worker and account Durable Object with product meters
+/// off, then restarts them with `ENGRAM_PRODUCT_METERS` on, and checks
+/// activation on an existing account, delivery and acknowledgement of the
+/// per-resource start instants (`meteredSinceByResource`), `uploaded_bytes`
+/// counting, `restore_ops`/`restored_bytes` attribution of pinned object GETs,
+/// and that a ledger refusing an unregistered resource loses no facts.
 fn product_meters_runtime_counts_pins_uploads_and_coverage(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -9533,7 +9538,9 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
         let state = account.client.state(account.id)?.json()?;
         Ok(state["object_states"]["Claimed"]["objects"].as_u64() == Some(0))
     })?;
-    // Off means no integration state, facts or resource-level start on the wire.
+    // With the switch off, a drain sends no product facts and no
+    // `meteredSinceByResource` map, and the account reports no product start
+    // (`metered_since` is null), i.e. no product state was created.
     quiet_drain(&account, hour_of(now_ms()) + HOUR_MS + 1)?;
     let off = usage_state(&account)?;
     assert_equal(
@@ -9569,7 +9576,10 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
     let flag = harness.persist_dir().join("product-meters-enabled");
     harness.with_worker_stopped(|_| std::fs::write(&flag, b"1").map_err(|e| e.to_string()))?;
     let outcome = (|| {
-        // The populated account starts its level from the maintained Live total.
+        // This account stored a manifest and a chunk before the restart.
+        // After activation its `stored_live_byte_hours` level starts from the
+        // existing Live total, so the first full idle hour equals those two
+        // objects' wire bytes.
         usage_state(&account)?;
         let active = usage_state(&account)?;
         let since = active["product"]["stored_live_byte_hours"]["metered_since"]
@@ -9680,7 +9690,10 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
                     == Some(uploaded.to_string().as_str()),
             )
         })?;
-        // A commit retry/materialization retry never counts its manifest again.
+        // A client retry of the second generation's head commit, after it has
+        // already committed and materialized, is refused. The uploaded_bytes
+        // check after the expired upload below confirms the manifest was not
+        // counted a second time.
         let retry = uploads.publish(&PublishRequest::HeadCasCommit {
             pub_id: {
                 let mut id = [0x06; 16];
@@ -9724,7 +9737,9 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             "expired upload does not count",
         )?;
 
-        // Session attestation executes the same settlement path as the outbox.
+        // A session's uploaded tail becomes Live when the session roots are
+        // attested, which runs the same settlement the session outbox runs.
+        // Attesting twice must count the tail's bytes in uploaded_bytes once.
         let session = [0x08; 16];
         let tail = [0x08; 16];
         let wire = object_wire(uploads.id, tail, 0x08, ObjectType::Slab);
@@ -9755,8 +9770,13 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             "session tail counts once",
         )?;
 
-        // Pin renew/set replay/release don't count another operation. Reads with
-        // no pin cover verify, readback and session callers, all using plain GET.
+        // restore_ops counts only newly created pins: setting the same pin
+        // again, renewing it and releasing it add nothing, so this account's
+        // two pins (`pin` and `expired_pin`) give 2. restored_bytes counts
+        // only the GET carrying this account's active pin; the plain GETs
+        // that stand in for verify, publication readback and session reads
+        // (no pin header), the other account's pin and the expired pin add
+        // nothing.
         let pin = [0x09; 16];
         let expired_pin = [0x0a; 16];
         let foreign_pin = [0x0b; 16];

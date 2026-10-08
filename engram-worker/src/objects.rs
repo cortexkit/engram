@@ -463,9 +463,12 @@ pub async fn get_object(
             }
         }
     }
-    // Pin validity is checked by the account object on the edge's internal
-    // report; no caller can post directly to its meter route. Failed reports
-    // are never retried, preserving the lossy, user's-favour guarantee.
+    // The edge does not check the pin here. It reports this GET's usage to
+    // the account object through the internal meter request, which callers
+    // cannot reach, and the account object counts the bytes as restored only
+    // if the pin is one of its own unexpired pins. The report is sent once and
+    // never retried: a lost report undercounts the user's usage, and no
+    // retry can ever count the same GET twice.
     crate::defer_edge_read_meter(
         ctx,
         env,

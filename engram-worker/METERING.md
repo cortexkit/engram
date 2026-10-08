@@ -22,7 +22,7 @@ content-shaped dimension exists.
 
 | Resource | Contract class | Source | Exact? |
 | --- | --- | --- | --- |
-| `stored_live_byte_hours` | product level | Physical Live object bytes only, initialized from the keyed `v2_object_totals(state=1)` row and integrated before every object state/length change in that effect's transaction. Idle sealing integrates the unchanged level too. | Exact byte-ms integral; rendered with the decimal rule below. Unlike the cost fold, no idle hours are discarded. |
+| `stored_live_byte_hours` | product level | Physical Live object bytes only, initialized from the keyed `v2_object_totals(state=1)` row and integrated before every object state/length change in that effect's transaction. Idle sealing integrates the unchanged level too. | Exact byte-ms integral; rendered with the decimal rule below. The cost fold for `r2_storage_byte_hours` emits at most `MAX_FOLD_HOURS` (30 days) of completed hours per call, so after a longer idle gap it drops the older idle hours. This resource is billed, so it runs the fold in chunks of at most `MAX_FOLD_HOURS` hours and emits every hour of the gap. |
 | `uploaded_bytes` | product counted | The physical Claimed → Live transition at publication materialization or session settlement, after size/digest verification. Wire length, once per object key. | Exactly once; Reuse, abandoned/expired/refused claims, rollbacks and retries never count. |
 | `restore_ops` | product counted | Creation of a new cloud restore pin, inside its effect transaction. | Once per new pin; renewals, set replays and releases do not count. A restore that fails immediately after pinning still counts one operation. |
 | `restored_bytes` | product counted, **metered only, not billable** | Successful object GET bodies whose `x-engram-restore-pin` identifies an active pin of the authenticated account, validated by that account's DO on the edge egress report. | Lossy in the user's favour: failed reports are never retried; delayed reports after expiry/release undercount. |
@@ -84,7 +84,11 @@ sets four immutable starts from its clock, independently of the older service
 `metered_since`. The physical Live total is a keyed maintained row, never a
 whole-account load. Object effects integrate the old level before installing
 the new one. Product counts read the clock within their synchronous counting
-transaction, after network awaits; backwards clocks use the newest open hour.
+transaction, after network awaits. If that clock reads earlier than the open
+floor (the first hour whose counters have not been sealed yet, for example
+because the clock went backwards after a later hour was sealed), the count is
+added to the open-floor hour instead: earlier hours have already been sealed
+into facts, and their counters cannot accept more.
 
 Product tables are created lazily: `v2_usage_product_origin` (four immutable
 rows with update/delete triggers), `v2_usage_product_ack`, `v2_usage_live` (one
@@ -102,8 +106,11 @@ mismatching acknowledgements remain visible and are resent. Cost meters still
 use only service-level `meteredSince`. Replies mirror the map with the existing
 `{outcome, stored}` acknowledgement shape. A resource's optional
 `relabeledCompleteHours` count is logged once at info level on acknowledgement,
-naming that resource. Refusal/mismatch is logged as the existing usage incident;
-per-fact accepted/duplicate settlement is independent of coverage acknowledgement.
+naming that resource. A refused or mismatched start is treated as a usage
+incident, like the service-level start: the worker logs a `USAGE INCIDENT:`
+error line naming the resource, and sets `incident: true` in that resource's
+`ledger_metered_since` (shown on `backup.status` under `metering.product`).
+Per-fact accepted/duplicate settlement is independent of coverage acknowledgement.
 The ledger refuses a start earlier than the service start or more than five
 minutes in its future. Starts never overwrite each other.
 

@@ -251,8 +251,13 @@ impl EngramAccountDo {
 
 impl DurableObject for EngramAccountDo {
     fn new(state: State, env: Env) -> Self {
-        // Deploy-ordering switch, not a tuning knob: enabling these resources
-        // before the ledger registers them would refuse every account batch.
+        // ENGRAM_PRODUCT_METERS=1 turns on the four product meters
+        // (stored_live_byte_hours, uploaded_bytes, restore_ops, restored_bytes).
+        // It is a deploy-ordering switch, not a tuning knob: the account
+        // service's usage ledger refuses a whole batch that names a resource
+        // it has not registered, so turning this on before the ledger
+        // registers all four would block every usage batch, cost facts
+        // included.
         let product_meters = env
             .var("ENGRAM_PRODUCT_METERS")
             .is_ok_and(|value| value.to_string() == "1");

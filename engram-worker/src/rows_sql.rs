@@ -2357,8 +2357,13 @@ impl<B: SqlBackend> SqlRows<B> {
         self
     }
 
-    /// Read inside the synchronous counting transaction, after any R2 awaits.
-    /// Only the existing gated runtime clock and host row tests use supplied time.
+    /// The instant product meters book usage at. Host builds (the row tests)
+    /// use the supplied request time, and so does the Worker when the
+    /// `TEST_ROW_COUNTERS` binding is set and the request carries the
+    /// `TEST_CLOCK_HEADER` test clock. Otherwise it reads the wall clock now.
+    /// Callers invoke it inside the synchronous counting transaction, after
+    /// any R2 await, so the instant is taken when the change commits rather
+    /// than when the request began, which may be long before.
     pub(crate) fn product_now(&self) -> u64 {
         if cfg!(not(target_arch = "wasm32")) || self.product_test_clock {
             self.request_now
