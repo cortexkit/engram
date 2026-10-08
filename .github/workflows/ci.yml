@@ -46,6 +46,18 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add wasm32-unknown-unknown
 
+      - name: Formatting
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+
+      - name: Tooling regression tests
+        run: python3 -m unittest scripts/test_audit_tooling.py -v
+
+      - name: Toolchain cache identity
+        id: toolchain
+        run: echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+
       - name: Node runtime for Wrangler
         uses: actions/setup-node@v7
         with:
@@ -56,11 +68,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: engram
-
-      - name: Formatting
-        run: |
-          rustup component add rustfmt
-          cargo fmt --all -- --check
+          key: ${{ steps.toolchain.outputs.version }}-${{ hashFiles('engram/Cargo.lock') }}
 
       # A lock that does not match Cargo.toml passes every local build that
       # quietly rewrites it, while origin stays unbuildable for everyone
@@ -97,7 +105,7 @@ jobs:
 
       # Deliberately unconditional: train and master execute identical gates.
       - name: Install pinned mutation runner
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 0097d269a4c409db13306a11fc2c504057629791 cortexkit-mutate
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 73c7e66145e131eadffdd874c82d93548868b668 cortexkit-mutate
 
       - name: Replay touched mutation controls
         env:
