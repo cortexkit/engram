@@ -19,7 +19,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::control::{roster_at, ControlRecord};
+use crate::control::{roster_at, ChainError, ControlRecord, RosterFold};
 
 pub const CTX_COMMIT: &str = "engram/v1/commit";
 pub const CTX_ENTRIES: &str = "engram/v1/entries";
@@ -1116,6 +1116,71 @@ pub fn verify_manifest_plaintext_at_chain(
         })
         .collect::<Result<_, _>>()?;
     verify_manifest_plaintext(plaintext, expected, expected_control_head, &authorized_keys)
+}
+
+/// Verify a chain once for a batch of manifests. Unchanged rosters share key
+/// arrays across control heads; later revocations never rewrite old authority.
+pub struct ManifestVerifier {
+    keys_by_head: BTreeMap<[u8; 32], std::sync::Arc<Vec<VerifyingKey>>>,
+}
+
+impl ManifestVerifier {
+    pub fn new(chain: &[ControlRecord]) -> Result<Self, ChainError> {
+        let mut fold = RosterFold::default();
+        let mut keys_by_head = BTreeMap::new();
+        let mut keys = std::sync::Arc::new(Vec::new());
+        for record in chain {
+            fold.push(record)?;
+            if matches!(
+                record.body,
+                crate::control::RecordBody::Genesis { .. }
+                    | crate::control::RecordBody::RosterAdd { .. }
+                    | crate::control::RecordBody::RosterRevoke { .. }
+                    | crate::control::RecordBody::RecoveryReset { .. }
+                    | crate::control::RecordBody::RosterRekey { .. }
+            ) {
+                // Malformed legacy additions cannot verify a signature, but must
+                // not prevent an unrelated historical signer from being read.
+                keys = std::sync::Arc::new(
+                    fold.state()
+                        .devices
+                        .keys()
+                        .filter_map(|bytes| VerifyingKey::from_bytes(bytes).ok())
+                        .collect(),
+                );
+            }
+            keys_by_head.insert(fold.state().head, keys.clone());
+        }
+        fold.finish()?;
+        Ok(Self { keys_by_head })
+    }
+
+    pub fn verify_plaintext(
+        &self,
+        plaintext: &[u8],
+        expected: &CommitRef,
+        expected_control_head: Option<[u8; 32]>,
+    ) -> Result<VerifiedManifest, ManifestResolveError> {
+        let head = manifest_control_head(plaintext)?;
+        let keys = self
+            .keys_by_head
+            .get(&head)
+            .ok_or(ManifestResolveError::ControlHeadNotFound)?;
+        verify_manifest_plaintext(plaintext, expected, expected_control_head, keys)
+    }
+
+    pub fn verify_object(
+        &self,
+        object_id: [u8; 16],
+        plaintext: &[u8],
+        expected: &CommitRef,
+        expected_control_head: Option<[u8; 32]>,
+    ) -> Result<VerifiedManifest, ManifestResolveError> {
+        if object_id != expected.object_id {
+            return Err(ManifestResolveError::ObjectIdMismatch);
+        }
+        self.verify_plaintext(plaintext, expected, expected_control_head)
+    }
 }
 
 /// Object-id-bound historical variant of [`verify_manifest_object`].

@@ -646,6 +646,41 @@ pub struct RosterFold {
 }
 
 impl RosterFold {
+    /// Admit a newly submitted record. Historical replay deliberately omits
+    /// the key-strength policy so old, accepted additions remain readable.
+    pub fn push_new(&mut self, r: &ControlRecord) -> Result<(), ChainError> {
+        let check = |bytes: &[u8; 32]| {
+            VerifyingKey::from_bytes(bytes)
+                .ok()
+                .filter(|key| !key.is_weak())
+                .ok_or(ChainError::Invalid {
+                    seq: r.seq,
+                    why: "new key must be a non-weak Ed25519 point",
+                })
+                .map(|_| ())
+        };
+        match &r.body {
+            RecordBody::Genesis {
+                recovery_authority_pubkey,
+                ..
+            } => {
+                check(&r.signer_pubkey)?;
+                check(recovery_authority_pubkey)?;
+            }
+            RecordBody::RosterAdd { new_pubkey, .. }
+            | RecordBody::RosterRekey { new_pubkey, .. } => check(new_pubkey)?,
+            RecordBody::RecoveryReset {
+                new_device_pubkey, ..
+            } => check(new_device_pubkey)?,
+            RecordBody::KeyRotate {
+                new_recovery_authority_pubkey,
+                ..
+            } => check(new_recovery_authority_pubkey)?,
+            _ => {}
+        }
+        self.push(r)
+    }
+
     pub fn push(&mut self, r: &ControlRecord) -> Result<(), ChainError> {
         let seq = self.next_seq;
         if r.seq != seq {
@@ -903,6 +938,20 @@ pub fn verify_chain(records: &[ControlRecord]) -> Result<RosterState, ChainError
     replay_chain(records, None).map(|(state, _)| state)
 }
 
+/// Replay accepted history, then apply the stronger new-key admission policy
+/// only to the proposed append.
+pub fn verify_append(
+    records: &[ControlRecord],
+    proposed: &ControlRecord,
+) -> Result<RosterState, ChainError> {
+    let mut fold = RosterFold::default();
+    for record in records {
+        fold.push(record)?;
+    }
+    fold.push_new(proposed)?;
+    fold.finish()
+}
+
 /// Return the roster state at the record identified by `head_hash`.
 /// Historical authorization is fail-closed when the claimed control head is
 /// not part of the verified chain.
@@ -917,6 +966,54 @@ pub fn roster_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_regression_new_keys_reject_without_rewriting_history() {
+        let d = key(1);
+        let rec = key(9);
+        let g = genesis(&d, &rec);
+        let mut weak = [0; 32];
+        weak[0] = 1;
+        for (signer, body) in [
+            (
+                &d,
+                RecordBody::RosterAdd {
+                    new_pubkey: weak,
+                    device_pseudonym: [2; 16],
+                    ts: 1,
+                },
+            ),
+            (
+                &rec,
+                RecordBody::RecoveryReset {
+                    new_device_pubkey: weak,
+                    device_pseudonym: [2; 16],
+                    recovery_authority_pubkey: pk(&rec),
+                    wrapper_epoch: 0,
+                    ts: 1,
+                },
+            ),
+            (
+                &d,
+                RecordBody::RosterRekey {
+                    old_pubkey: pk(&d),
+                    new_pubkey: weak,
+                    device_pseudonym: [1; 16],
+                    ts: 1,
+                },
+            ),
+        ] {
+            let proposed = sign_record(record_hash(&g), 1, signer, body);
+            assert!(
+                verify_chain(&[g.clone(), proposed.clone()]).is_ok(),
+                "accepted additions remain readable"
+            );
+            assert!(
+                verify_append(std::slice::from_ref(&g), &proposed).is_err(),
+                "new weak keys must be refused"
+            );
+        }
+    }
 
     #[test]
     fn revoked_pseudonym_cannot_be_reenrolled() {
