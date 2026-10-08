@@ -2625,16 +2625,34 @@ fn warm_local_head_members(
     generation: &engram_store::GenerationRow,
 ) {
     let staging_root = kf.data_dir().join("staging");
-    // A local-only device has no cloud to fetch a control chain from, so the
-    // manifest must verify against the current roster; one that does not is
-    // treated like an unreadable one and only costs member reuse.
+    // The manifest is this device's own staged copy, read only to vouch for
+    // pack members that are checked against the packs on disk below, so it is
+    // parsed rather than authenticated against a roster. Any failure only
+    // costs member reuse.
     let entries = std::fs::read(
         staging_root
             .join(hex16(&generation.pub_id))
             .join(hex16(&generation.manifest_object_id)),
     )
     .map_err(|error| format!("reading the staged manifest: {error}"))
-    .and_then(|wire| decode_generation_manifest(generation, ks, &wire));
+    .and_then(|wire| {
+        let bmk = ks
+            .bmk_for_epoch(generation.key_epoch)
+            .ok_or_else(|| format!("key epoch {} is not held", generation.key_epoch))?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &context, &wire)
+            .map_err(|error| format!("opening: {error:?}"))?;
+        engram_core::commit::decode_manifest_plaintext(&plaintext)
+            .map(|(_, entries)| entries)
+            .ok_or_else(|| "the manifest does not decode".to_string())
+    });
     let entries = match entries {
         Ok(entries) => entries,
         Err(error) => {
@@ -2905,6 +2923,9 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Ok(None);
         };
+        // Read per call rather than cached: ceremonies, syncs and rotations
+        // rewrite this file, and a cached copy would serve a superseded
+        // control head or key epoch.
         kf.load().map_err(keystore_unreadable)
     }
 
