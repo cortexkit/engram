@@ -2,102 +2,15 @@
 //! of the class A count taken from claim batches, over a real SQLite
 //! database. The ingest is simulated by building its outcome vector.
 
-mod sql_state {
-    use super::rows_sql::SqlParam;
+use super::rows_sql;
+use super::sqlite::process_publish;
+use super::sqlite::Sqlite;
 
-    #[allow(dead_code)]
-    pub trait StateReadSql {
-        fn rows<T: serde::de::DeserializeOwned>(
-            &self,
-            sql: &str,
-            params: &[SqlParam],
-        ) -> worker::Result<Vec<T>>;
-    }
-}
-
-#[path = "../../src/rows_sql.rs"]
-mod rows_sql;
-
+use engram_core::client_ops::PublishClaim;
 use rows_sql::metering::{self, IngestOutcome, IngestResponse, MeterDelta, HOUR_MS};
 use rows_sql::usage_rows as usage;
 use rows_sql::*;
-use std::sync::{Arc, Mutex};
-
-struct Sqlite {
-    connection: Mutex<rusqlite::Connection>,
-}
-
-fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
-    match value {
-        SqlParam::Integer(value) => (*value).into(),
-        SqlParam::Float(value) => (*value).into(),
-        SqlParam::Text(value) => value.clone().into(),
-        SqlParam::Blob(value) => value.clone().into(),
-        SqlParam::Boolean(value) => i64::from(*value).into(),
-        SqlParam::Null => rusqlite::types::Value::Null,
-    }
-}
-
-impl SqlBackend for Sqlite {
-    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute(
-                sql,
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-            )
-            .map(|count| count as u64)
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
-        let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-        let names = statement
-            .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>();
-        let rows = statement
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-                |row| {
-                    let mut object = serde_json::Map::new();
-                    for (index, name) in names.iter().enumerate() {
-                        let value = match row.get_ref(index)? {
-                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                            rusqlite::types::ValueRef::Integer(value) => value.into(),
-                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
-                            rusqlite::types::ValueRef::Text(value) => {
-                                String::from_utf8_lossy(value).into_owned().into()
-                            }
-                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
-                        };
-                        object.insert(name.clone(), value);
-                    }
-                    Ok(serde_json::to_vec(&object).unwrap())
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> Result<(Vec<T>, usize), String> {
-        let raw = self.query_rows(sql, params)?;
-        let count = raw.len();
-        let decoded = raw
-            .iter()
-            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((decoded, count))
-    }
-}
+use std::sync::Arc;
 
 const ACCOUNT: &str = "00112233445566778899aabbccddeeff";
 /// 2026-01-01T00:00:00Z, an hour boundary.
@@ -105,9 +18,7 @@ const T0: u64 = 1_767_225_600_000;
 const H: u64 = HOUR_MS as u64;
 
 fn account_rows(now: u64) -> SqlRows<Sqlite> {
-    let backend = Arc::new(Sqlite {
-        connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
-    });
+    let backend = Arc::new(Sqlite::new());
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("usage".into())));
     let rows = SqlRows::new(CountingSql::new(backend, counters)).with_request_time(now);
     rows.prepare_publish_schema().unwrap();
@@ -1224,4 +1135,26 @@ fn genesis_does_not_prepare_unused_receipt_or_session_bookkeeping() {
     rows.record_session_object(&[0x19; 16]).unwrap();
     let present = rows.counting().query_typed::<serde_json::Value>("SELECT name FROM sqlite_master WHERE name IN ('v2_receipt_deadline','v2_session_objects')", &[]).unwrap();
     assert_eq!(present.len(), 2);
+}
+
+#[test]
+fn corrupt_usage_counter_is_refused_without_deleting_open_hour() {
+    let mut rows = account_rows(T0);
+    rows.counting()
+        .exec_usage(
+            "INSERT INTO v2_usage_open VALUES(?, -1,0,0,0,0,0,0)",
+            &[SqlParam::Integer(T0 as i64)],
+        )
+        .unwrap();
+    assert_eq!(
+        usage::seal_and_fold(&mut rows, T0 + H),
+        Err(RowsError::Storage("negative_usage_quantity".into()))
+    );
+    assert_eq!(
+        rows.counting()
+            .query_usage::<serde_json::Value>("SELECT hour FROM v2_usage_open", &[])
+            .unwrap()
+            .len(),
+        1
+    );
 }

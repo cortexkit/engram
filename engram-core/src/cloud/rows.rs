@@ -1295,6 +1295,21 @@ pub trait AccountRows {
     fn object_generations(&self, id: &ObjectId, after: Option<Cursor>)
         -> R<Page<(Pseudonym, u64)>>;
     fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>>;
+    /// Keyed retirement evidence in input order; storage adapters can batch lookups.
+    fn retired_batch(&self, ids: &IdSet<256>) -> R<Vec<Option<RetiredRow>>> {
+        ids.iter().map(|id| self.retired(id)).collect()
+    }
+    /// Entries selected by identity, not by scanning a generation page.
+    fn generation_entries_by_ids(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        ids: &IdSet<256>,
+    ) -> R<Vec<Option<GenerationEntryRow>>> {
+        ids.iter()
+            .map(|id| self.generation_entry(dev, rank, id))
+            .collect()
+    }
     fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>>;
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;

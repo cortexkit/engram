@@ -1,153 +1,30 @@
 //! Row-backed publish route contracts.
 
-mod sql_state {
-    use super::rows_sql::SqlParam;
-
-    #[allow(dead_code)]
-    pub trait StateReadSql {
-        fn rows<T: serde::de::DeserializeOwned>(
-            &self,
-            sql: &str,
-            params: &[SqlParam],
-        ) -> worker::Result<Vec<T>>;
-    }
-}
-
+use super::rows_sql;
+use super::sqlite::process_publish;
+use super::sqlite::Sqlite as TestSqlBackend;
 use engram_worker_harness as real_worker;
-#[path = "../../src/rows_sql.rs"]
-mod rows_sql;
 
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::PublicationCounts;
+use engram_core::client_ops::{
+    PublicationDeclaration, PublicationEntry, PublicationSupport, PublishClaim,
+};
 use engram_core::envelope::{self, Encoding, ObjectContext};
 use real_worker::{hex, WorkerHarness};
 use rows_sql::*;
+const PUBLISH_RESERVE_ROWS_READ_MAX: u64 = 3;
+const PUBLISH_RESERVE_ROWS_WRITTEN_MAX: u64 = 2;
+const PUBLISH_CLAIM_ROWS_READ_MAX: u64 = 3 + (PUBLISH_BATCH_CAP as u64 * 3);
+const PUBLISH_CLAIM_ROWS_WRITTEN_MAX: u64 = 1 + (PUBLISH_BATCH_CAP as u64 * 3);
+const PUBLISH_HEAD_ROWS_READ_MAX: u64 = 3 + (PUBLISH_BATCH_CAP as u64 * 2);
+const PUBLISH_HEAD_ROWS_WRITTEN_MAX: u64 = 8 + (PUBLISH_BATCH_CAP as u64 * 2);
+const PUBLISH_JOURNAL_ROWS_READ_MAX: u64 = 3;
+const PUBLISH_JOURNAL_ROWS_WRITTEN_MAX: u64 = 1;
+const PUBLISH_RESIDUAL_ROWS: u64 = 0;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TestSqlBackend {
-    connection: Mutex<rusqlite::Connection>,
-    fail_matching: Mutex<Option<String>>,
-}
-
-impl TestSqlBackend {
-    fn new() -> Self {
-        Self {
-            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
-            fail_matching: Mutex::new(None),
-        }
-    }
-
-    fn fail_on(&self, needle: &str) {
-        *self.fail_matching.lock().unwrap() = Some(needle.into());
-    }
-}
-
-fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
-    match value {
-        SqlParam::Integer(value) => (*value).into(),
-        SqlParam::Float(value) => (*value).into(),
-        SqlParam::Text(value) => value.clone().into(),
-        SqlParam::Blob(value) => value.clone().into(),
-        SqlParam::Boolean(value) => i64::from(*value).into(),
-        SqlParam::Null => rusqlite::types::Value::Null,
-    }
-}
-
-impl SqlBackend for TestSqlBackend {
-    fn begin_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| error.to_string())
-    }
-
-    fn commit_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("COMMIT")
-            .map_err(|error| error.to_string())
-    }
-
-    fn rollback_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("ROLLBACK")
-            .map_err(|error| error.to_string())
-    }
-
-    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        if self
-            .fail_matching
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|needle| sql.contains(needle))
-        {
-            return Err(format!("forced failure for `{sql}`"));
-        }
-        self.connection
-            .lock()
-            .unwrap()
-            .execute(
-                sql,
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-            )
-            .map(|count| count as u64)
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
-        let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-        let names: Vec<String> = statement
-            .column_names()
-            .iter()
-            .map(|name| (*name).into())
-            .collect();
-        let rows = statement
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-                |row| {
-                    let mut object = serde_json::Map::new();
-                    for (index, name) in names.iter().enumerate() {
-                        let value = match row.get_ref(index)? {
-                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                            rusqlite::types::ValueRef::Integer(value) => value.into(),
-                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
-                            rusqlite::types::ValueRef::Text(value) => {
-                                String::from_utf8_lossy(value).into_owned().into()
-                            }
-                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
-                        };
-                        object.insert(name.clone(), value);
-                    }
-                    Ok(serde_json::to_vec(&object).unwrap())
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> Result<(Vec<T>, usize), String> {
-        let raw = self.query_rows(sql, params)?;
-        let count = raw.len();
-        let rows = raw
-            .iter()
-            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((rows, count))
-    }
-}
 
 use engram_core::envelope::ObjectType;
 
@@ -474,6 +351,16 @@ fn routed_sql_reads_decode_empty_result_sets_and_count_each_query() {
     // Inspection must not prune replay or rate evidence outside apply().
     assert_eq!(after.rows_written, before.rows_written);
     let statements = backend.statement_log.lock().unwrap();
+    // Each of the seventeen keyed/page reads issues one query. Read-only
+    // admission adds neither expiry DELETEs nor host savepoint statements.
+    assert_eq!(statements.len(), 17);
+    assert_eq!(
+        statements
+            .iter()
+            .filter(|(sql, _)| sql.starts_with("SAVEPOINT") || sql.starts_with("RELEASE"))
+            .count(),
+        0
+    );
     assert_eq!(
         statements
             .iter()

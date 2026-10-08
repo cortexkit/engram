@@ -139,6 +139,36 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["auth"],
     ),
     (
+        "inactive_ledger_holds_facts_rechecks_daily_and_recovers",
+        inactive_ledger_holds_facts_rechecks_daily_and_recovers,
+        &["state"],
+    ),
+    (
+        "other_ledger_refusals_keep_fifteen_minute_retry",
+        other_ledger_refusals_keep_fifteen_minute_retry,
+        &["state"],
+    ),
+    (
+        "purge_wipe_finishes_on_alarms_without_more_client_deletes",
+        purge_wipe_finishes_on_alarms_without_more_client_deletes,
+        &["purge"],
+    ),
+    (
+        "alarm_retry_uses_runtime_exponential_backoff",
+        alarm_retry_uses_runtime_exponential_backoff,
+        &["state"],
+    ),
+    (
+        "alarm_rearming_has_one_statement_and_no_schema_writes",
+        alarm_rearming_has_one_statement_and_no_schema_writes,
+        &[],
+    ),
+    (
+        "sql_transaction_sync_rolls_back_nested_errors_and_panics",
+        sql_transaction_sync_rolls_back_nested_errors_and_panics,
+        &[],
+    ),
+    (
         "session_claim_refresh_batch_cap_is_bounded",
         session_claim_refresh_batch_cap_is_bounded,
         &["session"],
@@ -547,6 +577,10 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "edge_session_storage_failure_is_retryable"
         | "edge_reclamation_storage_failure_is_retryable"
         | "edge_receipt_failure_rolls_back_claims"
+        | "inactive_ledger_holds_facts_rechecks_daily_and_recovers"
+        | "other_ledger_refusals_keep_fifteen_minute_retry"
+        | "purge_wipe_finishes_on_alarms_without_more_client_deletes"
+        | "sql_transaction_sync_rolls_back_nested_errors_and_panics"
         | "worker_500_response_keeps_route_and_body"
         | "scenario_error_keeps_logs_and_reasons"
         | "negative_trial_forced_restart_fails_with_nonce_mismatch"
@@ -6729,17 +6763,27 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
     let residue = harness
         .v2_row_residue(account.id)?
         .ok_or("wipe database vanished before completion")?;
-    if !residue
-        .iter()
-        .any(|(name, count)| name == "v2_generation_entries" && *count > 0)
+    // The restart may also deliver an armed wipe alarm before the next client request.
+    // A completed background wipe is valid only if the residue check proves it empty.
+    let mut complete = residue.iter().all(|(_, count)| *count == 0);
+    if !complete
+        && !residue
+            .iter()
+            .any(|(name, count)| name == "v2_generation_entries" && *count > 0)
     {
         return Err("first slice did not leave the large row family for later pages".into());
     }
-    let mut complete = false;
     for _ in 0..16 {
+        if complete {
+            break;
+        }
         let response = account
             .client
             .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+        if response.status == 404 {
+            complete = true;
+            break;
+        }
         assert_response(&response, 200, "resumed bounded wipe slice")?;
         assert_bounded(
             response.row_counters(),
@@ -6751,8 +6795,13 @@ fn purge_wipe_resumes_after_restart_with_bounded_slices(
             complete = true;
             break;
         }
+        let state = account.client.state(account.id)?;
+        if state.status == 404 {
+            complete = true;
+            break;
+        }
         assert_response(
-            &account.client.state(account.id)?,
+            &state,
             409,
             "account remains fenced between SQL and KV wipe pages",
         )?;
@@ -8932,4 +8981,301 @@ fn edge_sync_unverified_source_is_limited(
         200,
         "a different source retains the account budget",
     )
+}
+
+fn sql_transaction_sync_rolls_back_nested_errors_and_panics(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xec, 1_000_000)?;
+    let result = test_usage(&account, serde_json::json!({"op":"atomicity_probe"}))?;
+    assert_equal(
+        result["ids"].clone(),
+        serde_json::json!([3, 5]),
+        "nested error/success scopes",
+    )?;
+    if test_usage(
+        &account,
+        serde_json::json!({"op":"atomicity_probe", "mode":"panic"}),
+    )
+    .is_ok()
+    {
+        return Err("Rust panic unexpectedly completed its request".into());
+    }
+    let residue = harness
+        .v2_row_residue(account.id)?
+        .ok_or("panic residue database absent")?;
+    assert_equal(
+        residue
+            .iter()
+            .find(|(name, _)| name == "v2_atomicity_probe")
+            .map(|(_, count)| *count),
+        Some(2),
+        "panic abort rolls back the open synchronous transaction",
+    )?;
+    let result = test_usage(
+        &account,
+        serde_json::json!({"op":"atomicity_probe", "mode":"resume"}),
+    )?;
+    assert_equal(
+        result["ids"].clone(),
+        serde_json::json!([3, 5, 7]),
+        "the next transaction works after the aborted request",
+    )
+}
+
+fn alarm_rearming_has_one_statement_and_no_schema_writes(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xed, 1_000_000)?;
+    for _ in 0..2 {
+        let measured = test_usage(
+            &account,
+            serde_json::json!({"op":"atomicity_probe","mode":"alarm_cost"}),
+        )?;
+        assert_equal(
+            measured["statements"].as_u64(),
+            Some(1),
+            "warm alarm re-arm has one aggregate read",
+        )?;
+        assert_equal(
+            measured["writes"].as_u64(),
+            Some(0),
+            "warm alarm re-arm does not rewrite schema or ensure obligations",
+        )?;
+    }
+    Ok(())
+}
+
+fn purge_wipe_finishes_on_alarms_without_more_client_deletes(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xee, 1_000_000)?;
+    populate_v2_entries(&mut account, 700)?;
+    test_usage(&account, serde_json::json!({"op":"seed_purge_kv"}))?;
+    let object = [0xf5; 16];
+    let wire = object_wire(account.id, object, 0xf5, ObjectType::Chunk);
+    account.reserve_and_claim(
+        [0xf6; 16],
+        now_ms() + 600_000,
+        vec![claim_for(object, ObjectType::Chunk, &wire)],
+    )?;
+    assert_response(
+        &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
+        200,
+        "request purge",
+    )?;
+    let first = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_response(&first, 200, "start one bounded wipe page")?;
+    assert_equal(
+        first.json()?["complete"].as_bool(),
+        Some(false),
+        "large wipe starts incomplete",
+    )?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let response = account.client.state(account.id)?;
+        if response.status == 404 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("alarms did not finish wipe: {}", response.status));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let alarm = test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    if alarm["deadline"]
+        .as_u64()
+        .is_none_or(|deadline| deadline <= now_ms() + 60_000)
+    {
+        return Err("early alarm discarded the delayed purge follow-up deadline".into());
+    }
+    let residue = harness
+        .v2_row_residue(account.id)?
+        .ok_or("wipe database disappeared")?;
+    if residue.iter().any(|(_, count)| *count != 0) {
+        return Err(format!("alarm wipe left SQL rows: {residue:?}"));
+    }
+    Ok(())
+}
+
+fn alarm_retry_uses_runtime_exponential_backoff(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xef, 1_000_000)?;
+    test_usage(&account, serde_json::json!({"op":"alarm_fail_once"}))?;
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let result = test_usage(&account, serde_json::json!({"op":"alarm_attempts"}))?;
+    assert_equal(
+        result["attempts"].as_u64(),
+        Some(2),
+        "runtime retries the thrown alarm",
+    )?;
+    let delay = result["retry_delay_ms"]
+        .as_u64()
+        .ok_or("retry delay absent")?;
+    if delay < 1900 {
+        return Err(format!(
+            "fixed-delay rearm bypassed runtime backoff: {delay} ms"
+        ));
+    }
+    Ok(())
+}
+
+fn ledger_usage(account: &V2Account) -> Result<serde_json::Value, String> {
+    Ok(account.client.state(account.id)?.json()?["usage"].clone())
+}
+fn ledger_batch_count(account: &V2Account) -> Result<usize, String> {
+    let received = stub(account, "received", serde_json::json!({}))?;
+    let id = engram_core::ulid::encode(account.id);
+    Ok(received["batches"]
+        .as_array()
+        .ok_or("stub batches missing")?
+        .iter()
+        .filter(|batch| batch["accountId"].as_str() == Some(id.as_str()))
+        .count())
+}
+fn inactive_ledger_holds_facts_rechecks_daily_and_recovers(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xf1, 1_000_000)?;
+    stub(&account, "reset", serde_json::json!({}))?;
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"batchStatus":409,"batchCode":"account_not_active"}),
+    )?;
+    let before = ledger_usage(&account)?;
+    let h = 3_600_000;
+    let now = (now_ms() / h + 2) * h;
+    drain_usage(&account, now)?;
+    let held = ledger_usage(&account)?;
+    assert_equal(
+        held["ledger_refused"]["code"].as_str(),
+        Some("account_not_active"),
+        "inactive ledger holds the buffer",
+    )?;
+    assert_equal(
+        held["ledger_refused"]["since"].as_u64(),
+        Some(now),
+        "refusal first seen",
+    )?;
+    assert_equal(
+        held["ledger_refused"]["lastChecked"].as_u64(),
+        Some(now),
+        "refusal last checked",
+    )?;
+    assert_equal(
+        held["drain_deadline"].as_u64(),
+        Some(now + 24 * h),
+        "inactive recheck is scheduled daily",
+    )?;
+    assert_equal(
+        held["emitted_watermark"].clone(),
+        before["emitted_watermark"].clone(),
+        "refusal does not move the watermark",
+    )?;
+    assert_equal(
+        held["metered_since"].clone(),
+        before["metered_since"].clone(),
+        "refusal does not reseat origin",
+    )?;
+    if held["pending_facts"].as_u64().unwrap_or(0) == 0 {
+        return Err("held facts were dropped".into());
+    }
+    assert_equal(ledger_batch_count(&account)?, 1, "one initial send")?;
+    let hourly = drain_usage(&account, now + h)?;
+    assert_equal(
+        hourly["sent"].as_u64(),
+        Some(0),
+        "hourly seal does not resend held batch",
+    )?;
+    assert_equal(ledger_batch_count(&account)?, 1, "no recheck before a day")?;
+    let after_hour = ledger_usage(&account)?;
+    assert_equal(
+        after_hour["emitted_watermark"].clone(),
+        held["emitted_watermark"].clone(),
+        "held watermark stays fixed while sealing",
+    )?;
+    if after_hour["open_floor"].as_u64().unwrap_or(0) < now + h {
+        return Err("hourly sealing stopped while held".into());
+    }
+    stub(
+        &account,
+        "rules",
+        serde_json::json!({"batchStatus":503,"batchCode":"account_not_active"}),
+    )?;
+    drain_usage(&account, now + 24 * h)?;
+    let retrying = ledger_usage(&account)?;
+    assert_equal(
+        retrying["ledger_refused"]["code"].as_str(),
+        Some("account_not_active"),
+        "a transient recheck error does not clear the hold",
+    )?;
+    assert_equal(
+        retrying["drain_deadline"].as_u64(),
+        Some(now + 24 * h + 15 * 60_000),
+        "transient recheck uses ordinary retry deadline",
+    )?;
+    drain_usage(&account, now + 24 * h + 15 * 60_000)?;
+    assert_equal(
+        ledger_batch_count(&account)?,
+        2,
+        "even a transient recheck error cannot cause another send within a day",
+    )?;
+    stub(&account, "rules", serde_json::json!({}))?;
+    drain_usage(&account, now + 48 * h)?;
+    let resumed = ledger_usage(&account)?;
+    assert_equal(
+        resumed["ledger_refused"].clone(),
+        serde_json::Value::Null,
+        "200 clears held state",
+    )?;
+    assert_equal(
+        resumed["pending_facts"].as_u64(),
+        Some(0),
+        "200 settles retained facts",
+    )?;
+    assert_equal(ledger_batch_count(&account)?, 3, "one daily recheck")?;
+    Ok(())
+}
+fn other_ledger_refusals_keep_fifteen_minute_retry(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    for (marker, status, code) in [
+        (0xf2, 409, "ledger_contended"),
+        (0xf3, 503, "account_not_active"),
+    ] {
+        let account = V2Account::create(&harness, marker, 1_000_000)?;
+        stub(&account, "reset", serde_json::json!({}))?;
+        stub(
+            &account,
+            "rules",
+            serde_json::json!({"batchStatus":status,"batchCode":code}),
+        )?;
+        let now = (now_ms() / 3_600_000 + 2) * 3_600_000;
+        drain_usage(&account, now)?;
+        let usage = ledger_usage(&account)?;
+        assert_equal(
+            usage["ledger_refused"].clone(),
+            serde_json::Value::Null,
+            "only exact inactive 409 holds",
+        )?;
+        assert_equal(
+            usage["drain_deadline"].as_u64(),
+            Some(now + 15 * 60_000),
+            "other refusal retains normal retry",
+        )?;
+        if usage["pending_facts"].as_u64().unwrap_or(0) == 0 {
+            return Err("generic error discarded facts".into());
+        }
+    }
+    Ok(())
 }

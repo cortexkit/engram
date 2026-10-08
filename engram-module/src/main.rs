@@ -1889,6 +1889,7 @@ fn render_gc_state(state: &serde_json::Value) -> Result<serde_json::Value, Strin
         "flaggedFacts": count(usage, "usage.", "flagged_facts")?,
         "drainDeadlineMs": drain_deadline_ms,
         "drainDeadline": drain_deadline,
+        "ledgerRefused": field(usage,"usage.","ledger_refused")?.clone(),
         "ledgerMeteredSince": ledger_ack(usage, "ledger_metered_since")?,
         "ledgerWatermark": ledger_ack(usage, "ledger_watermark")?,
     });
@@ -20837,6 +20838,21 @@ mod tests {
             assert_eq!(ack["incident"], json!(true), "{rendered}");
         }
         assert_eq!(metering["ledgerMeteredSince"]["outcome"], json!("refused"));
+    }
+
+    #[test]
+    fn gc_status_exposes_held_ledger_refusal() {
+        let mut state = captured_state("populated");
+        assert_eq!(
+            gc_status_from_state("acct".into(), &state)["metering"]["ledgerRefused"],
+            serde_json::Value::Null
+        );
+        state["usage"]["ledger_refused"] =
+            json!({"code":"account_not_active","since":1000,"lastChecked":2000});
+        assert_eq!(
+            gc_status_from_state("acct".into(), &state)["metering"]["ledgerRefused"],
+            state["usage"]["ledger_refused"]
+        );
     }
 
     #[test]

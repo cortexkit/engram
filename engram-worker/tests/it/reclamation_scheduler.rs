@@ -4,125 +4,16 @@
 //! executor "delete" is the row decision followed by the confirm, which is
 //! all the Durable Object adds besides the R2 calls themselves.
 
-mod sql_state {
-    use super::rows_sql::SqlParam;
+use super::rows_sql;
+use super::sqlite::process_publish;
+use super::sqlite::Sqlite;
 
-    #[allow(dead_code)]
-    pub trait StateReadSql {
-        fn rows<T: serde::de::DeserializeOwned>(
-            &self,
-            sql: &str,
-            params: &[SqlParam],
-        ) -> worker::Result<Vec<T>>;
-    }
-}
-
-#[path = "../../src/rows_sql.rs"]
-mod rows_sql;
-
+use engram_core::client_ops::{
+    PublicationDeclaration, PublicationEntry, PublicationSupport, PublishClaim,
+};
 use rows_sql::reclamation_tasks::{self as tasks, ExecuteDecision, RECLAMATION_GRACE_MS};
 use rows_sql::*;
-use std::sync::{Arc, Mutex};
-
-struct Sqlite {
-    connection: Mutex<rusqlite::Connection>,
-}
-
-fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
-    match value {
-        SqlParam::Integer(value) => (*value).into(),
-        SqlParam::Float(value) => (*value).into(),
-        SqlParam::Text(value) => value.clone().into(),
-        SqlParam::Blob(value) => value.clone().into(),
-        SqlParam::Boolean(value) => i64::from(*value).into(),
-        SqlParam::Null => rusqlite::types::Value::Null,
-    }
-}
-
-impl SqlBackend for Sqlite {
-    fn begin_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| error.to_string())
-    }
-
-    fn commit_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("COMMIT")
-            .map_err(|error| error.to_string())
-    }
-
-    fn rollback_atomic(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute_batch("ROLLBACK")
-            .map_err(|error| error.to_string())
-    }
-
-    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        self.connection
-            .lock()
-            .unwrap()
-            .execute(
-                sql,
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-            )
-            .map(|count| count as u64)
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
-        let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-        let names = statement
-            .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>();
-        let rows = statement
-            .query_map(
-                rusqlite::params_from_iter(params.iter().map(sql_value)),
-                |row| {
-                    let mut object = serde_json::Map::new();
-                    for (index, name) in names.iter().enumerate() {
-                        let value = match row.get_ref(index)? {
-                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                            rusqlite::types::ValueRef::Integer(value) => value.into(),
-                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
-                            rusqlite::types::ValueRef::Text(value) => {
-                                String::from_utf8_lossy(value).into_owned().into()
-                            }
-                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
-                        };
-                        object.insert(name.clone(), value);
-                    }
-                    Ok(serde_json::to_vec(&object).unwrap())
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    }
-
-    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> Result<(Vec<T>, usize), String> {
-        let raw = self.query_rows(sql, params)?;
-        let count = raw.len();
-        let decoded = raw
-            .iter()
-            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((decoded, count))
-    }
-}
+use std::sync::Arc;
 
 const DEVICE: [u8; 16] = [0xd1; 16];
 const T0: u64 = 10_000_000;
@@ -131,9 +22,7 @@ const PAST_GRACE: u64 = RECLAMATION_GRACE_MS + 24 * 60 * 60 * 1000;
 const ACCOUNT: &str = "00112233445566778899aabbccddeeff";
 
 fn account_rows() -> SqlRows<Sqlite> {
-    let backend = Arc::new(Sqlite {
-        connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
-    });
+    let backend = Arc::new(Sqlite::new());
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("scheduler".into())));
     let mut rows = SqlRows::new(CountingSql::new(backend, counters)).with_request_time(T0);
     rows.prepare_publish_schema().unwrap();
@@ -1502,4 +1391,111 @@ fn sweeping_a_lapsed_pin_does_not_shorten_the_grace_window() {
 
     drive(&mut rows, T0 + PAST_GRACE);
     assert_eq!(state_of(&rows, &victim), ObjectState::Deleted);
+}
+
+#[test]
+fn demotion_skipped_generations_consume_a_page_budget() {
+    let mut rows = account_rows();
+    rows.apply(&[
+        Effect::UpdateRegisters(Registers {
+            retention_keep_generations: 1,
+            ..rows.registers().unwrap()
+        }),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::Demotion,
+            cursor: None,
+            deadline: T0,
+        }),
+    ])
+    .unwrap();
+    for rank in 0..128 {
+        rows.counting().exec_direct("INSERT INTO v2_generations(device,rank,manifest_id,commit_hash,published_at,key_epoch,state) VALUES(?,?,?,?,?,?,1)", &[SqlParam::Blob(DEVICE.to_vec()), SqlParam::Integer(rank), SqlParam::Blob(vec![1;16]), SqlParam::Blob(vec![2;32]), SqlParam::Integer(0), SqlParam::Integer(0)]).unwrap();
+        rows.counting()
+            .exec_direct(
+                "INSERT INTO v2_pins(pin_id,device,rank,created_at,expires_at) VALUES(?,?,?,?,?)",
+                &[
+                    SqlParam::Blob((rank as u128).to_be_bytes().to_vec()),
+                    SqlParam::Blob(DEVICE.to_vec()),
+                    SqlParam::Integer(rank),
+                    SqlParam::Integer(0),
+                    SqlParam::Integer((T0 + 1) as i64),
+                ],
+            )
+            .unwrap();
+    }
+    let before = rows
+        .counting()
+        .counters()
+        .phases
+        .sql_statements
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let report = tasks::demotion_page(&mut rows, T0).unwrap();
+    let used = rows
+        .counting()
+        .counters()
+        .phases
+        .sql_statements
+        .load(std::sync::atomic::Ordering::SeqCst)
+        - before;
+    assert!(
+        used <= 150,
+        "one alarm used {used} SQL statements on skipped generations"
+    );
+    assert!(
+        !report.complete,
+        "a skipped generation must leave a persisted continuation"
+    );
+}
+
+#[test]
+fn demotion_defers_an_entry_that_would_exceed_remaining_support_budget() {
+    let mut rows = account_rows();
+    let first = (0..200).map(|n| chunk(1, n, 1)).collect::<Vec<_>>();
+    let second = first.clone();
+    let manifest = publish(
+        &mut rows,
+        0,
+        None,
+        vec![
+            ([1; 16], PublicationDisposition::Captured, first),
+            ([2; 16], PublicationDisposition::Captured, second),
+        ],
+        T0,
+    );
+    publish(
+        &mut rows,
+        1,
+        Some(manifest.object_id),
+        vec![([3; 16], PublicationDisposition::Captured, vec![])],
+        T0,
+    );
+    rows.apply(&[
+        Effect::UpdateRegisters(Registers {
+            retention_keep_generations: 1,
+            ..rows.registers().unwrap()
+        }),
+        Effect::SetFloorRelease {
+            dev: DEVICE,
+            entry: [1; 16],
+            release: FloorRelease { rank: 0, at: T0 },
+        },
+        Effect::SetFloorRelease {
+            dev: DEVICE,
+            entry: [2; 16],
+            release: FloorRelease { rank: 0, at: T0 },
+        },
+    ])
+    .unwrap();
+    let report = tasks::demotion_page(&mut rows, T0).unwrap();
+    assert_eq!(
+        report.changed, 1,
+        "one alarm must not demote 400 support edges under a 256-edge budget"
+    );
+    assert_eq!(
+        rows.generation_entry(&DEVICE, 0, &[2; 16])
+            .unwrap()
+            .unwrap()
+            .entry_state,
+        EntryState::Retained
+    );
 }

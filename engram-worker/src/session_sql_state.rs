@@ -8,6 +8,9 @@ use engram_core::cloud::token::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+// Short leases bound stale-holder authority; active writers renew once a minute.
+pub const LEASE_TTL_MS: u64 = 60_000;
+
 // Session-local v2 rows are the source of truth for session routing; account
 // records are updated only by SessionClaimBatch in the account Durable Object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +71,7 @@ pub struct SessionOutboxRefusalRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
+    PruneIndexMembership(Vec<[u8; 16]>),
     SetIndexMembership {
         index_id: [u8; 16],
         finalized: bool,
@@ -125,6 +129,12 @@ pub trait SessionRows {
         &self,
         index_id: &[u8; 16],
     ) -> std::result::Result<Option<bool>, SessionRowsError>;
+    fn index_memberships(
+        &self,
+        ids: &[[u8; 16]],
+    ) -> std::result::Result<Vec<Option<bool>>, SessionRowsError> {
+        ids.iter().map(|id| self.index_membership(id)).collect()
+    }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError>;
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError>;
     fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError>;
@@ -242,6 +252,9 @@ impl SessionRows for MemSessionRows {
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
         for effect in effects {
             match effect {
+                SessionEffect::PruneIndexMembership(keep) => {
+                    self.index_membership.retain(|id, _| keep.contains(id))
+                }
                 SessionEffect::SetIndexMembership {
                     index_id,
                     finalized,
@@ -355,14 +368,25 @@ fn token_header_effects(
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
     let index_ids = TokenCasRequest::index_ids_with_optional_ack(payload)
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
+    let mut membership_ids = request.protected_union.clone();
+    membership_ids.extend(index_ids.iter());
+    membership_ids.sort_unstable();
+    membership_ids.dedup();
+    let membership = membership_ids
+        .iter()
+        .copied()
+        .zip(rows.index_memberships(&membership_ids)?)
+        .collect::<std::collections::BTreeMap<_, _>>();
     for id in &request.protected_union {
-        if rows.index_membership(id)? == Some(false) {
+        if membership.get(id).copied().flatten() == Some(false) {
             return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
         }
     }
     for id in index_ids {
-        if rows.index_membership(&id)? != Some(true) {
-            return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+        match membership.get(&id).copied().flatten() {
+            None => return Err(SessionRowsError::Conflict("index_membership_unknown")),
+            Some(false) => return Err(SessionRowsError::Conflict("index_membership_unrecorded")),
+            Some(true) => {}
         }
     }
     let header = &request.ancestry_header;
@@ -379,7 +403,9 @@ fn token_header_effects(
         return Err(SessionRowsError::Conflict("header_interval_requires_fold"));
     }
     let (_, mut archive_ids) = rows.fold_registers()?;
-    let mut effects = Vec::new();
+    let mut effects = vec![SessionEffect::PruneIndexMembership(
+        request.protected_union.clone(),
+    )];
     if let Some(marker) = &request.fold_marker {
         if marker.cumulative_index.len() > MAX_CUMULATIVE_ARCHIVES
             || !marker
@@ -449,6 +475,9 @@ pub fn process_session_request(
             if expires_at <= now {
                 return Err(SessionRowsError::Conflict("lease_expired"));
             }
+            if expires_at.saturating_sub(now) > LEASE_TTL_MS {
+                return Err(SessionRowsError::Conflict("lease_ttl_exceeded"));
+            }
             let term = match rows.lease()? {
                 Some(existing) if existing.acquire_id == acquire_id => {
                     if existing.holder != holder || existing.expires_at != expires_at {
@@ -484,6 +513,9 @@ pub fn process_session_request(
             if expires_at <= lease.expires_at {
                 return Err(SessionRowsError::Conflict("lease_expiry_not_advanced"));
             }
+            if expires_at.saturating_sub(now) > LEASE_TTL_MS {
+                return Err(SessionRowsError::Conflict("lease_ttl_exceeded"));
+            }
             lease.expires_at = expires_at;
             Ok(vec![SessionEffect::SetLease(Some(lease))])
         }
@@ -513,7 +545,8 @@ pub fn process_session_request(
             if lease.holder != holder || lease.term != term || lease.expires_at <= now {
                 return Err(SessionRowsError::Conflict("lease_mismatch"));
             }
-            if rows.token_head()?.as_ref().is_some_and(|head| {
+            let head = rows.token_head()?;
+            if head.as_ref().is_some_and(|head| {
                 head.object_id == object_id
                     && head.seq == seq
                     && head.blob_b3 == blob_b3
@@ -521,7 +554,7 @@ pub fn process_session_request(
             }) {
                 return Ok(Vec::new());
             }
-            if rows.token_head()?.as_ref().map(|head| head.seq) != expected_seq {
+            if head.as_ref().map(|head| head.seq) != expected_seq {
                 return Err(SessionRowsError::Conflict("token_head_mismatch"));
             }
             if expected_seq.map_or(seq > 1, |expected| seq != expected.saturating_add(1)) {
@@ -553,11 +586,7 @@ pub fn process_session_request(
         SessionRequest::SessionRootsAttest { device, mut roots } => {
             roots.sort_unstable();
             roots.dedup();
-            for id in &roots {
-                if rows.index_membership(id)? == Some(false) {
-                    return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
-                }
-            }
+
             // A device attests its token's protected union, which the session
             // writer already caps at MAX_PROTECTED_UNION ids. Anything larger
             // is not a valid attestation, and refusing it bounds the size of
@@ -566,6 +595,11 @@ pub fn process_session_request(
                 return Err(SessionRowsError::Conflict(
                     "session_attest_roots_cap_exceeded",
                 ));
+            }
+            for membership in rows.index_memberships(&roots)? {
+                if membership == Some(false) {
+                    return Err(SessionRowsError::Conflict("index_membership_unrecorded"));
+                }
             }
             // Replacing an existing device's set never adds a row; only a new
             // device counts against the per-session device cap.
@@ -835,6 +869,10 @@ fn hex(bytes: &[u8]) -> String {
 //   kind `outbox`,     row_key seq (8 B, BE)  -> the raw outbox payload;
 //   kind `outbox_refused`, row_key seq         -> why that entry will never
 //                                               settle, as JSON;
+//   kind `header`,     row_key seq (8 B, BE)  -> one signed ancestry header;
+//   kind `archive_header`, archive id + ordinal -> one archived ancestry header;
+//   kind `fold`,       row_key [0]            -> fold flag and cumulative archive ids;
+//   kind `index_membership`, index id         -> completion evidence for the committed union;
 //   kind `identity`,   row_key [0]            -> account and session_ref;
 //   kind `delivery`,   row_key [0]            -> consecutive transient
 //                                               delivery failures, as JSON.
@@ -845,12 +883,7 @@ fn hex(bytes: &[u8]) -> String {
 // single value approaches the 2 MB Durable Object value limit.
 const V2_SESSION_FACTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_facts (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
 
-// The previous layout stored the whole session as a single JSON value in
-// `v2_session_rows`, which grew with devices, roots and outbox entries. It
-// is dropped, not migrated: no session held state in it when the layout
-// changed (the release had not shipped).
-const DROP_V2_SESSION_SNAPSHOT_TABLE: &str = "DROP TABLE IF EXISTS v2_session_rows";
-
+const KIND_INDEX_MEMBERSHIP: &str = "index_membership";
 const KIND_LEASE: &str = "lease";
 const KIND_TOKEN_HEAD: &str = "token_head";
 const KIND_HEADER: &str = "header";
@@ -899,8 +932,14 @@ pub struct SqlSessionRows<B: SqlBackend> {
 
 impl<B: SqlBackend> SqlSessionRows<B> {
     pub fn new(sql: Arc<B>) -> std::result::Result<Self, SessionRowsError> {
-        for statement in [DROP_V2_SESSION_SNAPSHOT_TABLE, V2_SESSION_FACTS_SCHEMA] {
-            sql.execute(statement, &[]).map_err(storage_error)?;
+        // Existing fact tables need only a zero-row probe, not DDL on every request.
+        match sql.query_typed::<V2SessionValue>("SELECT value FROM v2_session_facts LIMIT 0", &[]) {
+            Ok(_) => {}
+            Err(error) if error.contains("no such table: v2_session_facts") => {
+                sql.execute(V2_SESSION_FACTS_SCHEMA, &[])
+                    .map_err(storage_error)?;
+            }
+            Err(error) => return Err(storage_error(error)),
         }
         Ok(Self { sql })
     }
@@ -973,9 +1012,36 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
         &self,
         index_id: &[u8; 16],
     ) -> std::result::Result<Option<bool>, SessionRowsError> {
-        self.read_value("index_membership", index_id)?
+        self.read_value(KIND_INDEX_MEMBERSHIP, index_id)?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(storage_error))
             .transpose()
+    }
+    fn index_memberships(
+        &self,
+        ids: &[[u8; 16]],
+    ) -> std::result::Result<Vec<Option<bool>>, SessionRowsError> {
+        let mut found = std::collections::BTreeMap::new();
+        for chunk in ids.chunks(crate::account_do::rows_sql::SQL_BIND_PARAM_CAP - 1) {
+            let mut params = vec![SqlParam::Text(KIND_INDEX_MEMBERSHIP.into())];
+            params.extend(chunk.iter().map(|id| SqlParam::Blob(id.to_vec())));
+            let sql = format!(
+                "SELECT row_key,value FROM v2_session_facts WHERE kind=? AND row_key IN ({})",
+                vec!["?"; chunk.len()].join(",")
+            );
+            let (rows, _) = self
+                .sql
+                .query_typed::<V2SessionKeyedValue>(&sql, &params)
+                .map_err(storage_error)?;
+            for row in rows {
+                let id = <[u8; 16]>::try_from(row.row_key)
+                    .map_err(|_| storage_error("index membership key is not 16 bytes"))?;
+                found.insert(
+                    id,
+                    serde_json::from_slice::<bool>(&row.value).map_err(storage_error)?,
+                );
+            }
+        }
+        Ok(ids.iter().map(|id| found.get(id).copied()).collect())
     }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError> {
         self.read_json(KIND_LEASE)
@@ -1100,13 +1166,20 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     }
 
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
+        let sql = Arc::clone(&self.sql);
+        sql.atomic(|| {
         for effect in effects {
             match effect {
+                SessionEffect::PruneIndexMembership(keep) => {
+                    // Completion evidence is retained only while the committed union can name it.
+                    let keep = keep.iter().map(|id| hex(id)).collect::<Vec<_>>();
+                    self.sql.execute("DELETE FROM v2_session_facts WHERE kind=? AND lower(hex(row_key)) NOT IN (SELECT value FROM json_each(?))", &[SqlParam::Text(KIND_INDEX_MEMBERSHIP.into()), SqlParam::Text(serde_json::to_string(&keep).map_err(storage_error)?)]).map_err(storage_error)?;
+                }
                 SessionEffect::SetIndexMembership {
                     index_id,
                     finalized,
                 } => self.write_value(
-                    "index_membership",
+                    KIND_INDEX_MEMBERSHIP,
                     index_id,
                     serde_json::to_vec(finalized).map_err(storage_error)?,
                 )?,
@@ -1175,6 +1248,7 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
             }
         }
         Ok(())
+        }).map_err(storage_error)?
     }
 }
 
@@ -1438,7 +1512,6 @@ mod sql_fact_row_tests {
     fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
         match value {
             SqlParam::Integer(value) => (*value).into(),
-            SqlParam::Float(value) => (*value).into(),
             SqlParam::Text(value) => value.clone().into(),
             SqlParam::Blob(value) => value.clone().into(),
             SqlParam::Boolean(value) => i64::from(*value).into(),
@@ -1767,7 +1840,7 @@ mod sql_fact_row_tests {
         }
         assert_eq!(
             step(&mut rows, cas.clone(), 2),
-            Err(SessionRowsError::Conflict("index_membership_unrecorded"))
+            Err(SessionRowsError::Conflict("index_membership_unknown"))
         );
         step(
             &mut rows,
@@ -1790,6 +1863,68 @@ mod sql_fact_row_tests {
         assert!(
             matches!(&plan.entries[0], super::PreparedEntry::Deliver(delivery) if delivery.index_ids == vec![[93; 16]])
         );
+    }
+
+    #[test]
+    fn oversized_roots_are_refused_before_any_membership_read() {
+        let (backend, mut rows) = sql_rows();
+        let before = backend.work();
+        assert_eq!(
+            step(&mut rows, attest(device(0), MAX_PROTECTED_UNION + 1), 1),
+            Err(SessionRowsError::Conflict(
+                "session_attest_roots_cap_exceeded"
+            ))
+        );
+        assert_eq!(
+            backend.work(),
+            before,
+            "oversized roots must cause no SQL reads"
+        );
+    }
+
+    #[test]
+    fn committed_union_prunes_membership_and_repush_restores_reuse() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
+        let (_, mut rows) = sql_rows();
+        rows.apply(&[SessionEffect::SetLease(Some(super::SessionLeaseRow {
+            acquire_id: [1; 16],
+            holder: [5; 16],
+            term: 1,
+            expires_at: 100,
+        }))])
+        .unwrap();
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id: [93; 16],
+                finalized: true,
+            },
+            1,
+        )
+        .unwrap();
+        step(&mut rows, super::test_cas_request([5; 16], 1, 1, None), 2).unwrap();
+        assert_eq!(rows.index_membership(&[93; 16]).unwrap(), None);
+        let mut cas = super::test_cas_request([5; 16], 1, 2, Some(1));
+        if let SessionRequest::TokenHeadCas { outbox_payload, .. } = &mut cas {
+            let mut request = TokenCasRequest::decode_with_optional_ack(outbox_payload).unwrap();
+            request.protected_union = vec![[93; 16]];
+            *outbox_payload = request.encode_with_index_ids(&[[93; 16]]).unwrap();
+        }
+        assert_eq!(
+            step(&mut rows, cas.clone(), 3),
+            Err(SessionRowsError::Conflict("index_membership_unknown"))
+        );
+        step(
+            &mut rows,
+            SessionRequest::IndexMembership {
+                index_id: [93; 16],
+                finalized: true,
+            },
+            3,
+        )
+        .unwrap();
+        step(&mut rows, cas, 4).unwrap();
+        assert_eq!(rows.index_membership(&[93; 16]).unwrap(), Some(true));
     }
 
     #[test]
@@ -1971,8 +2106,35 @@ mod sql_fact_row_tests {
                 header_hash: predecessor_header,
                 outbox_payload: payload,
             };
+            // An unrelated finalized fact must not accumulate after each committed union replaces it.
+            let stale = root(seq as usize);
+            for rows in [
+                &mut memory as &mut dyn SessionRows,
+                &mut sql as &mut dyn SessionRows,
+            ] {
+                rows.apply(&[SessionEffect::SetIndexMembership {
+                    index_id: stale,
+                    finalized: true,
+                }])
+                .unwrap();
+            }
             step(&mut memory, row_request.clone(), seq * 2500).unwrap();
             step(&mut sql, row_request, seq * 2500).unwrap();
+            assert_eq!(memory.index_membership(&stale).unwrap(), None);
+            assert_eq!(
+                sql.index_membership(&stale).unwrap(),
+                None,
+                "membership facts remain bounded across folds"
+            );
+            assert!(memory.index_membership.len() <= 1);
+            let (stored, _) = sql
+                .sql
+                .query_typed::<super::V2SessionValue>(
+                    "SELECT value FROM v2_session_facts WHERE kind=?",
+                    &[SqlParam::Text(super::KIND_INDEX_MEMBERSHIP.into())],
+                )
+                .unwrap();
+            assert!(stored.len() <= 1);
             let memory_status = lease_status(&memory, seq * 2500, None, false).unwrap();
             let sql_status = lease_status(&sql, seq * 2500, None, false).unwrap();
             assert_eq!(sql_status, memory_status);
@@ -2433,5 +2595,51 @@ mod sql_fact_row_tests {
             rows.apply(&[SessionEffect::RemoveOutbox(1)]).unwrap();
             assert_eq!(rows.outbox_refusals(8), Ok(Vec::new()));
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_ttl_tests {
+    use super::*;
+    #[test]
+    fn lease_acquire_cannot_exceed_server_ttl() {
+        let rows = MemSessionRows::default();
+        assert_eq!(
+            process_session_request(
+                &rows,
+                SessionRequest::LeaseAcquire {
+                    acquire_id: [1; 16],
+                    holder: [2; 16],
+                    expires_at: 60_002,
+                    force: true
+                },
+                1
+            ),
+            Err(SessionRowsError::Conflict("lease_ttl_exceeded"))
+        );
+    }
+    #[test]
+    fn lease_renew_cannot_exceed_server_ttl() {
+        let rows = MemSessionRows {
+            lease: Some(SessionLeaseRow {
+                acquire_id: [1; 16],
+                holder: [2; 16],
+                term: 1,
+                expires_at: 100,
+            }),
+            ..MemSessionRows::default()
+        };
+        assert_eq!(
+            process_session_request(
+                &rows,
+                SessionRequest::LeaseRenew {
+                    holder: [2; 16],
+                    term: 1,
+                    expires_at: 60_002
+                },
+                1
+            ),
+            Err(SessionRowsError::Conflict("lease_ttl_exceeded"))
+        );
     }
 }

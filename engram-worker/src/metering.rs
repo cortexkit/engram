@@ -145,21 +145,6 @@ impl MeterDelta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UsageFactKind {
-    Emission,
-    Correction,
-}
-
-impl UsageFactKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Emission => "emission",
-            Self::Correction => "correction",
-        }
-    }
-}
-
 /// Storage-fold state, kept in the account object's usage register row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageFoldState {

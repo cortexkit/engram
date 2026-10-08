@@ -20,7 +20,6 @@ impl Sqlite {
 fn param(p: &SqlParam) -> rusqlite::types::Value {
     match p {
         SqlParam::Integer(v) => (*v).into(),
-        SqlParam::Float(v) => (*v).into(),
         SqlParam::Text(v) => v.clone().into(),
         SqlParam::Blob(v) => v.clone().into(),
         SqlParam::Boolean(v) => i64::from(*v).into(),
@@ -28,27 +27,6 @@ fn param(p: &SqlParam) -> rusqlite::types::Value {
     }
 }
 impl SqlBackend for Sqlite {
-    fn begin_atomic(&self) -> Result<(), String> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|e| e.to_string())
-    }
-    fn commit_atomic(&self) -> Result<(), String> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute_batch("COMMIT")
-            .map_err(|e| e.to_string())
-    }
-    fn rollback_atomic(&self) -> Result<(), String> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute_batch("ROLLBACK")
-            .map_err(|e| e.to_string())
-    }
     fn execute(&self, sql: &str, ps: &[SqlParam]) -> Result<u64, String> {
         if *self.fail.lock().unwrap() && sql.starts_with("INSERT INTO v2_agent_receipts") {
             return Err("effect-batch fault".into());

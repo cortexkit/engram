@@ -34,6 +34,38 @@ struct OwnedWrapper {
 }
 
 impl EngramAccountDo {
+    pub(super) async fn purge_runtime_state(&self) -> Result<(Option<Followup>, bool)> {
+        loop {
+            if let Some(state) = self.purge_state_cache.borrow().clone() {
+                return Ok(state);
+            }
+            let epoch = self.purge_cache_epoch.get();
+            let state = (
+                self.state
+                    .storage()
+                    .get::<Followup>("purge_followup")
+                    .await?,
+                self.state
+                    .storage()
+                    .get::<bool>("purge_usage_frozen")
+                    .await?
+                    == Some(true),
+            );
+            // A purge mutation during an await must not repopulate the cache with its older snapshot.
+            if epoch != self.purge_cache_epoch.get() {
+                continue;
+            }
+            *self.purge_state_cache.borrow_mut() = Some(state.clone());
+            return Ok(state);
+        }
+    }
+
+    fn invalidate_purge_runtime_state(&self) {
+        self.purge_cache_epoch
+            .set(self.purge_cache_epoch.get().wrapping_add(1));
+        *self.purge_state_cache.borrow_mut() = None;
+    }
+
     pub(super) async fn finish_purge<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &rows_sql::SqlRows<B>,
@@ -53,33 +85,47 @@ impl EngramAccountDo {
                 &[],
             )
             .map_err(Error::RustError)?;
-        for session in &sessions {
-            let name = format!("{account}:{}", hex(&session.session_ref));
-            let stub = self
-                .env
-                .durable_object("ENGRAM_SESSION")?
-                .id_from_name(&name)?
-                .get_stub()?;
-            let request = Request::new(
-                &format!(
-                    "https://do/session/{account}/{}/purge",
-                    hex(&session.session_ref)
-                ),
-                Method::Delete,
-            )?;
-            let mut response = stub.fetch_with_request(request).await?;
-            if response.status_code() != 200 {
-                return Err(Error::RustError(format!(
-                    "session purge was not acknowledged: {} {}",
-                    response.status_code(),
-                    response.text().await?
-                )));
+        for batch in sessions.chunks(8) {
+            // Independent session stores can acknowledge concurrently without
+            // allowing an unbounded number of in-flight purges.
+            let completed = futures_util::future::join_all(batch.iter().map(|session| async {
+                let name = format!("{account}:{}", hex(&session.session_ref));
+                let stub = self
+                    .env
+                    .durable_object("ENGRAM_SESSION")?
+                    .id_from_name(&name)?
+                    .get_stub()?;
+                let request = Request::new(
+                    &format!(
+                        "https://do/session/{account}/{}/purge",
+                        hex(&session.session_ref)
+                    ),
+                    Method::Delete,
+                )?;
+                let mut response = stub.fetch_with_request(request).await?;
+                if response.status_code() != 200 {
+                    return Err(Error::RustError(format!(
+                        "session purge was not acknowledged: {} {}",
+                        response.status_code(),
+                        response.text().await?
+                    )));
+                }
+                Ok::<(), Error>(())
+            }))
+            .await;
+            for result in completed {
+                result?;
             }
+            let params = batch
+                .iter()
+                .map(|session| rows_sql::SqlParam::Blob(session.session_ref.clone()))
+                .collect::<Vec<_>>();
+            let sql = format!(
+                "DELETE FROM v2_session_objects WHERE session_ref IN ({})",
+                vec!["?"; params.len()].join(",")
+            );
             rows.counting()
-                .exec_direct(
-                    "DELETE FROM v2_session_objects WHERE session_ref=?",
-                    &[rows_sql::SqlParam::Blob(session.session_ref.clone())],
-                )
+                .exec_direct(&sql, &params)
                 .map_err(Error::RustError)?;
         }
         if sessions.len() == 90 {
@@ -139,6 +185,7 @@ impl EngramAccountDo {
                         Ok(())
                     })
                     .await?;
+                self.invalidate_purge_runtime_state();
                 now
             }
         };
@@ -146,7 +193,8 @@ impl EngramAccountDo {
             .await
             .map_err(failed)?;
         let mut drain_rows = rows.fork();
-        self.usage_drain(&mut drain_rows, frozen_at).await?;
+        self.usage_drain(&mut drain_rows, rows.request_time())
+            .await?;
         let meta = rows.usage_meta().map_err(failed)?;
         let open = rows
             .counting()
@@ -184,6 +232,7 @@ impl EngramAccountDo {
                 },
             )
             .await?;
+        self.invalidate_purge_runtime_state();
         self.state
             .storage()
             .set_alarm(deadline.saturating_sub(Date::now().as_millis()).max(1) as i64)
@@ -249,7 +298,10 @@ impl EngramAccountDo {
             let _ = rows;
             true
         };
+        self.invalidate_purge_runtime_state();
         if complete {
+            rows.invalidate_schema_state();
+            self.alarm_tasks_ready.set(false);
             // Cleanup dropped a schema trigger. Prepare again on this instance
             // only after the wipe has finished, never between deletion pages.
             self.publish_schema_ready
@@ -269,6 +321,9 @@ impl EngramAccountDo {
                         .max(1) as i64,
                 )
                 .await?;
+        } else {
+            // The checkpoint owns progress even after the initiating client disconnects.
+            self.state.storage().set_alarm(1i64).await?;
         }
         Ok(complete)
     }
@@ -289,8 +344,16 @@ impl EngramAccountDo {
         now: u64,
     ) -> Result<Response> {
         if !followup.ready {
-            self.state.storage().set_alarm(60_000i64).await?;
-            return Response::ok("purge cleanup still pending");
+            #[cfg(target_arch = "wasm32")]
+            let backend = Arc::new(self.worker_sql.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let backend = Arc::new(rows_sql::MockSqlBackend::new());
+            let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(
+                backend,
+                rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
+            ));
+            self.delete_all_state(&rows).await?;
+            return Response::ok("purge wipe page complete");
         }
         self.followup_sweeping.set(true);
         let result = self.purge_followup_page(&mut followup, now).await;
@@ -300,7 +363,7 @@ impl EngramAccountDo {
 
     async fn purge_followup_page(&self, followup: &mut Followup, now: u64) -> Result<Response> {
         #[cfg(target_arch = "wasm32")]
-        let backend = Arc::new(self.state.storage().sql());
+        let backend = Arc::new(self.worker_sql.clone());
         #[cfg(not(target_arch = "wasm32"))]
         let backend = Arc::new(rows_sql::MockSqlBackend::new());
         let rows = rows_sql::SqlRows::new(rows_sql::CountingSql::new(
@@ -390,9 +453,11 @@ impl EngramAccountDo {
                 .storage()
                 .put("purge_followup", &*followup)
                 .await?;
+            self.invalidate_purge_runtime_state();
             self.state.storage().set_alarm(1i64).await?;
         } else {
             self.state.storage().delete("purge_followup").await?;
+            self.invalidate_purge_runtime_state();
             self.rearm_publish_alarm(&rows).await?;
         }
         Response::ok("purge follow-up page complete")
