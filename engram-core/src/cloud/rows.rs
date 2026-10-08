@@ -863,6 +863,12 @@ pub enum IndexChildKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexRegistration {
+    /// Server clock at the first authenticated declaration, outside the signed wire.
+    #[serde(default)]
+    pub declared_at: u64,
+    /// Verified declaration signer; chunk/finalize authorization uses this owner.
+    #[serde(default)]
+    pub declared_by: Pseudonym,
     pub index_id: ObjectId,
     pub level: IndexLevel,
     pub child_count: u64,
@@ -916,6 +922,8 @@ impl SignedIndexDeclaration {
         };
         Ok(Self {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id,
                 level,
                 child_count: u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
@@ -985,9 +993,15 @@ pub fn decode_index_finalize(bytes: &[u8]) -> R<()> {
 pub fn declare_index<S: AccountRows>(
     rows: &S,
     mut declaration: IndexRegistration,
+    verified_declarer: Pseudonym,
 ) -> R<Vec<Effect>> {
+    declaration.declared_at = rows.request_time();
+    declaration.declared_by = verified_declarer;
     declaration.finalized = false;
     if let Some(mut existing) = rows.index_registration(&declaration.index_id)? {
+        // Replays preserve the original clock and signer. Neither is client
+        // metadata, and an otherwise identical request cannot transfer ownership.
+        declaration.declared_at = existing.declared_at;
         existing.finalized = false;
         if existing != declaration {
             return Err(RowsError::Conflict("index_membership_conflict".into()));
@@ -2898,13 +2912,15 @@ mod session_settle_tests {
             hash.update(&c.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: id,
             level,
             child_count: children.len() as u64,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(rows, declaration).unwrap())
+        rows.apply(&declare_index(rows, declaration, [1; 16]).unwrap())
             .unwrap();
         for chunk in children.chunks(INDEX_ROWS_PER_CHUNK) {
             rows.apply(&register_index_chunk(rows, id, chunk).unwrap())
@@ -2928,13 +2944,15 @@ mod session_settle_tests {
             hash.update(&c.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: index,
             level: IndexLevel::Leaf,
             child_count: 61,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(&rows, declaration.clone()).unwrap())
+        rows.apply(&declare_index(&rows, declaration.clone(), [1; 16]).unwrap())
             .unwrap();
         rows.apply(&register_index_chunk(&rows, index, &children[..30]).unwrap())
             .unwrap();
@@ -2949,8 +2967,8 @@ mod session_settle_tests {
         assert!(session_settle_heads_needed(&rows, &SESSION, &[index], 2).is_err());
         let mut conflicting = declaration.clone();
         conflicting.child_count -= 1;
-        assert!(declare_index(&rows, conflicting).is_err());
-        assert!(declare_index(&rows, declaration.clone())
+        assert!(declare_index(&rows, conflicting, [1; 16]).is_err());
+        assert!(declare_index(&rows, declaration.clone(), [1; 16])
             .unwrap()
             .is_empty());
         for chunk in children.chunks(30) {
@@ -2959,7 +2977,9 @@ mod session_settle_tests {
         }
         rows.apply(&finalize_index(&rows, index).unwrap()).unwrap();
         assert!(rows.session_root_protected(&children[60].child_id).unwrap());
-        assert!(declare_index(&rows, declaration).unwrap().is_empty());
+        assert!(declare_index(&rows, declaration, [1; 16])
+            .unwrap()
+            .is_empty());
         assert!(finalize_index(&rows, index).unwrap().is_empty());
         assert!(register_index_chunk(
             &rows,
@@ -2973,13 +2993,15 @@ mod session_settle_tests {
         let super_id = [91; 16];
         let leaf = [92; 16];
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: super_id,
             level: IndexLevel::Super,
             child_count: 1,
             set_digest: *blake3::hash(&leaf).as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(&rows, declaration).unwrap())
+        rows.apply(&declare_index(&rows, declaration, [1; 16]).unwrap())
             .unwrap();
         rows.apply(
             &register_index_chunk(
@@ -3511,6 +3533,8 @@ mod index_codec_tests {
     fn binary_index_codec_round_trip_and_caps() {
         let declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id: [9; 16],
                 level: IndexLevel::Super,
                 child_count: 448,

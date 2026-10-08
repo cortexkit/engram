@@ -3137,6 +3137,8 @@ impl CloudTarget {
         let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
         let mut declaration = SignedIndexDeclaration {
             registration: IndexRegistration {
+                declared_at: 0,
+                declared_by: [0; 16],
                 index_id,
                 level: match index.level {
                     engram_core::commit::SessionIndexLevel::Leaf => IndexLevel::Leaf,

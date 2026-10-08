@@ -5039,6 +5039,8 @@ mod index_membership_tests {
                 }
                 _ => rows
                     .apply(&[Effect::UpsertIndexRegistration(IndexRegistration {
+                        declared_at: 0,
+                        declared_by: [0; 16],
                         index_id: [1; 16],
                         level: IndexLevel::Leaf,
                         child_count: 0,
@@ -5076,13 +5078,15 @@ mod index_membership_tests {
             hash.update(&c.child_id);
         }
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: leaf,
             level: IndexLevel::Leaf,
             child_count: 31,
             set_digest: *hash.finalize().as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(&rows, declaration.clone()).unwrap())
+        rows.apply(&declare_index(&rows, declaration.clone(), [1; 16]).unwrap())
             .unwrap();
         rows.apply(&register_index_chunk(&rows, leaf, &children[..30]).unwrap())
             .unwrap();
@@ -5099,7 +5103,9 @@ mod index_membership_tests {
         assert_eq!(rows.index_children(&leaf, None).unwrap().len(), 30);
         assert_eq!(rows.index_children(&leaf, Some([29; 16])).unwrap().len(), 1);
         rows.apply(&finalize_index(&rows, leaf).unwrap()).unwrap();
-        assert!(declare_index(&rows, declaration).unwrap().is_empty());
+        assert!(declare_index(&rows, declaration, [1; 16])
+            .unwrap()
+            .is_empty());
         assert!(rows.session_root_protected(&[0; 16]).unwrap());
         rows.apply(&[Effect::RemoveSessionRoot {
             session_ref: [1; 16],
@@ -5108,13 +5114,15 @@ mod index_membership_tests {
         }])
         .unwrap();
         let declaration = IndexRegistration {
+            declared_at: 0,
+            declared_by: [0; 16],
             index_id: super_id,
             level: IndexLevel::Super,
             child_count: 1,
             set_digest: *blake3::hash(&leaf).as_bytes(),
             finalized: false,
         };
-        rows.apply(&declare_index(&rows, declaration).unwrap())
+        rows.apply(&declare_index(&rows, declaration, [1; 16]).unwrap())
             .unwrap();
         rows.apply(
             &register_index_chunk(
