@@ -14,9 +14,10 @@ use crate::catalog::{CaptureMechanism, CapturePlan, EntryRoot};
 use crate::chunker::Gear;
 use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
+use crate::private_fs::hex;
 
-/// A range inside a slab. `len` can span consecutive database pages, so one
-/// local journal record becomes one run in the published manifest.
+/// A filetree member's range inside a pack, or a legacy database slab range.
+/// Current PageDb rows live in page maps and do not use this direct slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedSlice {
     pub offset: u64,
@@ -39,7 +40,7 @@ pub struct ChunkRef {
     pub encoding_id: u8,
     #[serde(default)]
     pub key_epoch: u32,
-    /// Present only for PageDb slab runs.
+    /// Present for filetree pack members and legacy PageDb slab runs.
     #[serde(default)]
     pub slice: Option<StagedSlice>,
     /// Sealed ciphertext length when known. A dedup hit inherits the length
@@ -444,20 +445,14 @@ impl PageDbHeadMaps for NoPublishedHead {}
 /// The staging journal: the would-be commit body plus enough state to
 /// resume (§7 STAGED). Serialized, then sealed under the INDEX role.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "JournalRead")]
 pub struct Journal {
     pub module_id: String,
     pub entries: BTreeMap<String, Vec<StagedItem>>,
-    /// Entries the walk could NOT capture, with the reason (entry_id →
-    /// reason). A backup that silently omits declared data is a lie in
-    /// a backup product — every skip is surfaced so backup.run reports
-    /// it and the generation is honestly labelled incomplete-for-these.
+    /// Every omission per exact declared entry id. Several causes can coexist
+    /// in a single entry, so no later report may replace an earlier one.
     #[serde(default)]
-    pub skipped: BTreeMap<String, String>,
-    /// The code path that emitted each human-readable skip reason. This is a
-    /// source fact, not a policy disposition: future coverage policy can map it
-    /// without parsing prose or freezing that future policy into today's journal.
-    #[serde(default)]
-    pub skip_causes: BTreeMap<String, CaptureSkipCause>,
+    pub skip_reports: BTreeMap<String, Vec<(CaptureSkipCause, String)>>,
     /// Dedup decision and predecessor persisted with the staged generation.
     /// A resumed publication must reserve and CAS the same sets even after the
     /// local cache or cloud head has changed.
@@ -482,6 +477,54 @@ pub struct Journal {
     pub complete: bool,
 }
 
+/// Read-only compatibility for already staged journals. Only `Journal` is
+/// serialized, so replacement journals never write the lossy legacy maps.
+#[derive(serde::Deserialize)]
+struct JournalRead {
+    module_id: String,
+    entries: BTreeMap<String, Vec<StagedItem>>,
+    #[serde(default)]
+    skip_reports: BTreeMap<String, Vec<(CaptureSkipCause, String)>>,
+    #[serde(default)]
+    skipped: BTreeMap<String, String>,
+    #[serde(default)]
+    skip_causes: BTreeMap<String, CaptureSkipCause>,
+    #[serde(default)]
+    publication: Option<PublicationPlan>,
+    #[serde(default)]
+    page_db: BTreeMap<String, PageDbStatus>,
+    #[serde(default)]
+    filetree: BTreeMap<String, FiletreeStatus>,
+    #[serde(default)]
+    capture_cost: CaptureCost,
+    complete: bool,
+}
+
+impl From<JournalRead> for Journal {
+    fn from(mut read: JournalRead) -> Self {
+        for (entry_id, reason) in read.skipped {
+            let cause = read
+                .skip_causes
+                .remove(&entry_id)
+                .unwrap_or(CaptureSkipCause::LegacyUnspecified);
+            read.skip_reports
+                .entry(entry_id)
+                .or_default()
+                .push((cause, reason));
+        }
+        Self {
+            module_id: read.module_id,
+            entries: read.entries,
+            skip_reports: read.skip_reports,
+            publication: read.publication,
+            page_db: read.page_db,
+            filetree: read.filetree,
+            capture_cost: read.capture_cost,
+            complete: read.complete,
+        }
+    }
+}
+
 /// The mechanically distinct code path that emitted a capture skip.
 ///
 /// These names describe what happened, not how a later coverage policy should
@@ -490,6 +533,9 @@ pub struct Journal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureSkipCause {
+    /// Read-only legacy journal data predating typed causes. Never infer a
+    /// cause from prose, since doing so would manufacture coverage evidence.
+    LegacyUnspecified,
     ExcludedRootSymlink,
     ExcludedPathAbsent,
     NonRegularFilesystemEntry,
@@ -564,19 +610,11 @@ pub struct CaptureHoldContext<'h> {
 
 impl Journal {
     fn record_skip(&mut self, entry_id: String, cause: CaptureSkipCause, reason: String) {
-        self.skip_causes.insert(entry_id.clone(), cause);
-        self.skipped.insert(entry_id, reason);
+        self.skip_reports
+            .entry(entry_id)
+            .or_default()
+            .push((cause, reason));
     }
-}
-
-/// Count the references that `journal_to_entries` is projected to encode.
-pub fn journal_reference_count(journal: &Journal) -> usize {
-    journal
-        .entries
-        .values()
-        .flatten()
-        .map(|item| item.chunks.len())
-        .sum()
 }
 
 pub struct Staging<'a> {
@@ -686,6 +724,8 @@ impl<'a> CaptureRoots<'a> {
     /// Every filetree entry's pack reserve for a [`PageDbClosureBudget`]: `C`,
     /// the most packs full consolidation of its small files can need, summed
     /// per temperature class (`FILETREE_PACKING.md`). A stat walk, no reads:
+    /// the later capture walks again because sources can change after admission;
+    /// caching this inventory would omit files created between those moments.
     /// the reserve depends only on the members' sizes and modification times.
     /// Large-file chunks are not reserved; they are charged exactly as each
     /// entry is captured.
@@ -767,6 +807,11 @@ impl<'a> CaptureRoots<'a> {
 
 #[derive(Debug)]
 pub enum StageError {
+    #[cfg(feature = "capture-db")]
+    DbCapture {
+        entry_id: String,
+        error: Box<crate::capture_db::DbCaptureError>,
+    },
     Io(std::io::Error),
     Envelope(EnvelopeError),
     /// A portable filetree's capture path contains a symlink component.
@@ -831,38 +876,23 @@ impl Staging<'_> {
         }
     }
 
-    fn ctx_raw(&self, object_id: [u8; 16], object_type: ObjectType) -> ObjectContext {
-        ObjectContext {
-            account_id: self.account_id,
-            keyset_id: self.keyset_id,
-            object_id,
-            object_type,
-            key_epoch: self.key_epoch,
-            encoding: Encoding::Raw,
-        }
-    }
-
-    /// Seal one slab: page-db pages or filetree pack members, concatenated.
-    /// Both kinds share the object type, key derivation and digest rule, so a
-    /// `DataRef::Slice` (which carries no object type) opens either.
-    pub(crate) fn seal_slab(
+    /// Seal payloads through one identity, ciphertext and local-write path.
+    /// Callers supply a digest they already computed, avoiding a second full
+    /// hash after the chunk dedup lookup.
+    fn seal_payload(
         &self,
         plaintext: &[u8],
+        digest: [u8; 32],
+        object_type: ObjectType,
+        encoding: Encoding,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<crate::commit::ObjRef, StageError> {
         let object_id = mint_object_id();
-        // The digest is over the uncompressed bytes, so slab validation and
-        // slice offsets are the same whichever encoding the envelope uses.
-        let digest = *blake3::hash(plaintext).as_bytes();
-        #[cfg(feature = "capture-db")]
-        let encoding = crate::capture_db::slab_encoding();
-        #[cfg(not(feature = "capture-db"))]
-        let encoding = Encoding::Zstd;
         let wire = seal(
             self.bmk,
             &ObjectContext {
                 encoding,
-                ..self.ctx(object_id, ObjectType::Slab)
+                ..self.ctx(object_id, object_type)
             },
             &fresh_nonce(),
             plaintext,
@@ -882,6 +912,27 @@ impl Staging<'_> {
         })
     }
 
+    /// Seal one slab: page-db pages or filetree pack members, concatenated.
+    /// Both kinds share the object type, key derivation and digest rule, so a
+    /// `DataRef::Slice` (which carries no object type) opens either.
+    pub(crate) fn seal_slab(
+        &self,
+        plaintext: &[u8],
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<crate::commit::ObjRef, StageError> {
+        #[cfg(feature = "capture-db")]
+        let encoding = crate::capture_db::slab_encoding();
+        #[cfg(not(feature = "capture-db"))]
+        let encoding = Encoding::Zstd;
+        self.seal_payload(
+            plaintext,
+            *blake3::hash(plaintext).as_bytes(),
+            ObjectType::Slab,
+            encoding,
+            mint_object_id,
+        )
+    }
+
     #[cfg(feature = "capture-db")]
     pub(crate) fn seal_pagemap(
         &self,
@@ -895,27 +946,13 @@ impl Staging<'_> {
                 ),
             ));
         }
-        let object_id = mint_object_id();
-        let digest = *blake3::hash(plaintext).as_bytes();
-        let wire = seal(
-            self.bmk,
-            &self.ctx_raw(object_id, ObjectType::PageMap),
-            &fresh_nonce(),
+        self.seal_payload(
             plaintext,
-        )?;
-        let wire_len = wire.len() as u64;
-        let wire_b3 = *blake3::hash(&wire).as_bytes();
-        let mut file = crate::private_fs::create_file(self.dir.join(hex(&object_id)))?;
-        file.write_all(&wire)?;
-        Ok(crate::commit::ObjRef {
-            object_id,
-            digest,
-            encoding_id: Encoding::Raw as u8,
-            key_epoch: self.key_epoch,
-            raw_len: plaintext.len() as u64,
-            wire_len,
-            wire_b3,
-        })
+            *blake3::hash(plaintext).as_bytes(),
+            ObjectType::PageMap,
+            Encoding::Raw,
+            mint_object_id,
+        )
     }
 
     /// CAPTURING: resolve each entry's typed root, then walk, chunk, and seal it.
@@ -1175,11 +1212,9 @@ impl Staging<'_> {
                     let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
                     let items = self
                         .capture_whole_db(&entry.entry_id, &db_path, mint_object_id, dedup)
-                        .map_err(|e| {
-                            StageError::Io(std::io::Error::other(format!(
-                                "{}: whole-db capture: {e:?}",
-                                entry.entry_id
-                            )))
+                        .map_err(|error| StageError::DbCapture {
+                            entry_id: entry.entry_id.clone(),
+                            error: Box::new(error),
                         })?;
                     let snapshot_bytes = items
                         .iter()
@@ -1215,10 +1250,10 @@ impl Staging<'_> {
                             crate::capture_db::DbCaptureError::GenerationClosureOverCap(
                                 refusal,
                             ) => StageError::GenerationClosureOverCap(refusal),
-                            e => StageError::Io(std::io::Error::other(format!(
-                                "{}: page-db capture: {e:?}",
-                                entry.entry_id
-                            ))),
+                            error => StageError::DbCapture {
+                                entry_id: entry.entry_id.clone(),
+                                error: Box::new(error),
+                            },
                         })?;
                     // Charge the same count the generation closure gate makes:
                     // distinct objects across the entry's items.
@@ -1293,6 +1328,8 @@ impl Staging<'_> {
     ///    A small file whose digest this entry's member rows name is unchanged
     ///    and is reused as its range of a parent-head pack, unread again. The
     ///    repack selection is made from what this pass found.
+    ///    Re-reading selected small files avoids holding a tree-sized plaintext
+    ///    heap while admission is planned, and observes changes before sealing.
     /// 2. The sealing pass reads every other file once and seals exactly the
     ///    bytes it read: its digest, length and size class all come from that
     ///    read, so a file that changed between the passes is captured as its
@@ -1340,6 +1377,9 @@ impl Staging<'_> {
         let mut status = FiletreeStatus::default();
         let mut items = Vec::with_capacity(candidates.len());
         let mut modes = BTreeMap::new();
+        // Identical chunks in different files of this entry share one staged
+        // object even when there is no published dedup cache yet.
+        let mut local_chunks = std::collections::HashMap::new();
 
         // Pass 1: stat and hash.
         let mut reused: Vec<ReusedMember> = Vec::new();
@@ -1416,6 +1456,7 @@ impl Staging<'_> {
                         mint_object_id,
                         gear,
                         dedup,
+                        &mut local_chunks,
                     )?);
                     status.large_files += 1;
                 }
@@ -1532,6 +1573,7 @@ impl Staging<'_> {
                                 mint_object_id,
                                 gear,
                                 dedup,
+                                &mut local_chunks,
                             )?);
                             status.large_files += 1;
                             continue;
@@ -1594,6 +1636,7 @@ impl Staging<'_> {
 
     /// Chunk one file too large to pack, continuing the read that found it
     /// large, so its digest and chunks come from one read.
+    #[allow(clippy::too_many_arguments)]
     fn stage_large_file(
         &self,
         prefix: Vec<u8>,
@@ -1602,15 +1645,15 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
         dedup: Option<&DedupMap>,
+        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
     ) -> Result<StagedItem, StageError> {
         use std::io::Read as _;
-        let mode = captured_mode(&file.metadata()?);
         let mut reader = std::io::Cursor::new(prefix).chain(file);
         // Use content-defined boundaries so an insertion changes only nearby
         // filetree chunks instead of shifting every later chunk boundary.
-        let mut item = self.stage_stream_inner(&mut reader, mint_object_id, gear, dedup)?;
+        let mut item =
+            self.stage_stream_with_local(&mut reader, mint_object_id, gear, dedup, local)?;
         item.path = item_path;
-        item.mode = mode;
         Ok(item)
     }
 
@@ -1668,9 +1711,9 @@ impl Staging<'_> {
 
     /// Seal one complete chunk into staging (write only). Durability is
     /// NOT per-chunk: the ciphertext lands in the page cache here and is
-    /// flushed in one batch by `write_journal` before the journal commit
-    /// point — see that method for the crash contract. (Inlining an fsync per
-    /// chunk serialized ~1000 syscalls per GB of capture.)
+    /// synced by `write_journal` before the journal commit point. That still
+    /// opens and syncs each object serially; deferral separates sealing from
+    /// the durability barrier, rather than reducing the number of fsyncs.
     ///
     /// The dedup key is the plaintext digest, so it is computed FIRST. A
     /// hit against `dedup` skips the compress/encrypt/write entirely and
@@ -1685,8 +1728,12 @@ impl Staging<'_> {
         piece: &[u8],
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
+        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
     ) -> Result<ChunkRef, StageError> {
         let digest = *blake3::hash(piece).as_bytes();
+        if let Some(reference) = local.get(&digest) {
+            return Ok(reference.clone());
+        }
         if let Some(map) = dedup {
             if let Some(row) = map.lookup(&digest) {
                 if row.slice.is_none() {
@@ -1705,30 +1752,27 @@ impl Staging<'_> {
                 }
             }
         }
-        let object_id = mint_object_id();
-        let wire = seal(
-            self.bmk,
-            &self.ctx(object_id, ObjectType::Chunk),
-            &fresh_nonce(),
+        let object = self.seal_payload(
             piece,
+            digest,
+            ObjectType::Chunk,
+            Encoding::Zstd,
+            mint_object_id,
         )?;
-        let wire_len = wire.len() as u64;
-        let wire_b3 = *blake3::hash(&wire).as_bytes();
-        let f = self.dir.join(hex(&object_id));
-        let mut fh = crate::private_fs::create_file(&f)?;
-        fh.write_all(&wire)?;
-        Ok(ChunkRef {
+        let reference = ChunkRef {
             object_type: ObjectType::Chunk,
-            object_id,
+            object_id: object.object_id,
             digest,
             raw_len: piece.len() as u64,
             encoding_id: Encoding::Zstd as u8,
             key_epoch: self.key_epoch,
             slice: None,
-            wire_len: Some(wire_len),
-            wire_b3: Some(wire_b3),
+            wire_len: Some(object.wire_len),
+            wire_b3: Some(object.wire_b3),
             staged_locally: true,
-        })
+        };
+        local.insert(digest, reference.clone());
+        Ok(reference)
     }
 
     /// Additional ids let the generation owner add artifacts such as the
@@ -1749,7 +1793,7 @@ impl Staging<'_> {
             .collect();
         object_ids.extend(additional_object_ids.iter().copied());
         for object_id in object_ids {
-            fs::File::open(self.dir.join(hex(&object_id)))?.sync_all()?;
+            open_staged_object_for_sync(&self.dir.join(hex(&object_id)))?.sync_all()?;
         }
         Ok(())
     }
@@ -1763,27 +1807,23 @@ impl Staging<'_> {
         Ok(())
     }
 
-    /// Stage one source stream INCREMENTALLY (the flat-memory path:
-    /// bounded by the reader's buffer + the chunker's ≤ MAX_CHUNK
-    /// lookahead — never the whole source). Used by every file-capture
-    /// path and, when the owner-export contract lands, by the export
-    /// route's chunk consumer.
-    pub fn stage_stream(
+    pub(crate) fn stage_stream(
         &self,
         reader: &mut dyn std::io::Read,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
-        self.stage_stream_inner(reader, mint_object_id, gear, dedup)
+        self.stage_stream_with_local(reader, mint_object_id, gear, dedup, &mut Default::default())
     }
 
-    fn stage_stream_inner(
+    fn stage_stream_with_local(
         &self,
         reader: &mut dyn std::io::Read,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
         dedup: Option<&DedupMap>,
+        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
     ) -> Result<StagedItem, StageError> {
         let mut stream = gear.stream();
         let mut hasher = blake3::Hasher::new();
@@ -1798,11 +1838,11 @@ impl Staging<'_> {
             raw_len += n as u64;
             hasher.update(&buf[..n]);
             for piece in stream.feed(&buf[..n]) {
-                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup)?);
+                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
             }
         }
         for piece in stream.finish() {
-            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup)?);
+            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
         }
         Ok(StagedItem {
             path: String::new(),
@@ -1821,11 +1861,13 @@ impl Staging<'_> {
     #[cfg(feature = "capture-db")]
     pub(crate) fn stage_file(
         &self,
-        _entry_id: &str,
         file: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
+        // WholeDb capture is also callable without a filetree pass. Deriving
+        // the small table here keeps that standalone path tied to epoch zero
+        // rather than depending on mutable capture-wide key state.
         let gear = Gear::derive(self.chunker_bmk_epoch0);
         let mut fh = fs::File::open(file)?;
         // Content-defined chunking, like every other mechanism.
@@ -1839,7 +1881,7 @@ impl Staging<'_> {
         // fixed size that improves amplification. Fewer, larger objects
         // therefore publish faster even while uploading more bytes, and cycle
         // time is what the capture loop's stability depends on.
-        let mut item = self.stage_stream_inner(&mut fh, mint_object_id, &gear, dedup)?;
+        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear, dedup)?;
         item.mode = captured_mode(&fh.metadata()?);
         item.path = "db".to_string();
         Ok(item)
@@ -1865,7 +1907,11 @@ impl Staging<'_> {
         let Ok(entries) = fs::read_dir(staging_root) else {
             return removed;
         };
-        for dir in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        for dir in entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+        {
             // Stranded plaintext snapshot subdir: always removable.
             let snap = dir.join("snapshot");
             if snap.exists() && fs::remove_dir_all(&snap).is_ok() {
@@ -1873,7 +1919,7 @@ impl Staging<'_> {
             }
             // Incomplete staging: discard ONLY on definite evidence —
             // journal files absent (CAPTURING crashed before the
-            // two-file commit) or a journal that decrypts to
+            // atomic journal publication) or a journal that decrypts to
             // complete=false. A PRESENT journal that fails to decrypt
             // is NOT deleted (e.g. sealed under an older key epoch:
             // deleting would destroy a possibly-unpublished backup);
@@ -1882,10 +1928,6 @@ impl Staging<'_> {
                 .join("journal.bin")
                 .try_exists()
                 .is_ok_and(|exists| !exists)
-                || dir
-                    .join("journal.id")
-                    .try_exists()
-                    .is_ok_and(|exists| !exists)
                 || {
                     let staging = Staging {
                         bmk,
@@ -1907,7 +1949,7 @@ impl Staging<'_> {
     /// Commit a STAGED journal encrypted under the INDEX role (V2).
     ///
     /// The ordering is the crash contract: sync every staged object (including
-    /// caller-supplied artifacts), write and sync both journal files, then sync
+    /// caller-supplied artifacts), write and sync the framed journal, then sync
     /// the directory that names all of them. Only after this returns may a
     /// caller commit a ledger row that makes the generation selectable.
     pub fn write_journal(
@@ -1915,6 +1957,16 @@ impl Staging<'_> {
         journal: &Journal,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         additional_object_ids: &[[u8; 16]],
+    ) -> Result<u64, StageError> {
+        self.write_journal_with_handoff(journal, mint_object_id, additional_object_ids, || Ok(()))
+    }
+
+    fn write_journal_with_handoff(
+        &self,
+        journal: &Journal,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        additional_object_ids: &[[u8; 16]],
+        before_publish: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<u64, StageError> {
         self.sync_staged_objects(journal, additional_object_ids)?;
         let body = serde_json::to_vec(journal).expect("journal serializes");
@@ -1925,17 +1977,20 @@ impl Staging<'_> {
             &fresh_nonce(),
             &body,
         )?;
-        // Two-file commit: id file names the journal object; both fsynced.
+        // Identity and ciphertext share one atomic publication. Two independently
+        // replaced sidecars can pair new ciphertext with an old authenticated id.
         let jf = self.dir.join("journal.bin");
-        let idf = self.dir.join("journal.id");
-        let mut fh = crate::private_fs::create_file(&jf)?;
+        let temporary = self.dir.join("journal.tmp");
+        let mut fh = crate::private_fs::create_file(&temporary)?;
+        fh.write_all(b"EJ02")?;
+        fh.write_all(&object_id)?;
         fh.write_all(&wire)?;
         fh.sync_all()?;
-        let mut fh = crate::private_fs::create_file(&idf)?;
-        fh.write_all(&object_id)?;
-        fh.sync_all()?;
+        before_publish()?;
+        drop(fh);
+        fs::rename(&temporary, &jf)?;
         self.sync_staging_directory()?;
-        Ok((wire.len() as u64).saturating_add(object_id.len() as u64))
+        Ok((wire.len() as u64).saturating_add(20))
     }
 
     /// Resume: decrypt + validate the journal. A definitely missing or partial
@@ -1953,13 +2008,29 @@ impl Staging<'_> {
                 }
             })
         };
-        let id_bytes = read_committed(&idf)?;
-        let object_id: [u8; 16] = id_bytes.try_into().map_err(|_| StageError::Incomplete)?;
-        let wire = read_committed(&jf)?;
+        let framed = read_committed(&jf)?;
+        let (object_id, wire): ([u8; 16], &[u8]) = if framed.starts_with(b"EJ02") {
+            (
+                framed
+                    .get(4..20)
+                    .ok_or(StageError::Incomplete)?
+                    .try_into()
+                    .map_err(|_| StageError::Incomplete)?,
+                &framed[20..],
+            )
+        } else {
+            // Read-only compatibility with journals committed before framing.
+            (
+                read_committed(&idf)?
+                    .try_into()
+                    .map_err(|_| StageError::Incomplete)?,
+                &framed,
+            )
+        };
         let body = open(
             self.bmk,
             &self.ctx(object_id, ObjectType::StagingJournal),
-            &wire,
+            wire,
         )?;
         let journal: Journal = serde_json::from_slice(&body).map_err(|error| {
             StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
@@ -1994,7 +2065,10 @@ impl Staging<'_> {
     /// Read one locally staged item's bytes back: each reference's object,
     /// narrowed to its slice when it names one, checked against the item's
     /// length and digest.
-    pub fn read_item(&self, item: &StagedItem) -> Result<Vec<u8>, StageError> {
+    /// This fixture-only oracle is not a production materialization API;
+    /// production restores go through the typed, bounded ChunkSource path.
+    #[cfg(test)]
+    fn read_item(&self, item: &StagedItem) -> Result<Vec<u8>, StageError> {
         let mut bytes = Vec::new();
         for reference in &item.chunks {
             let object = self.read_chunk(reference)?;
@@ -2168,14 +2242,16 @@ mod resume_tests {
     }
 }
 
+fn open_staged_object_for_sync(path: &Path) -> std::io::Result<fs::File> {
+    // FlushFileBuffers requires a writable handle on Windows, even when the
+    // caller only needs to make bytes written by a previous handle durable.
+    fs::OpenOptions::new().write(true).open(path)
+}
+
 fn fresh_nonce() -> [u8; 24] {
     let mut n = [0u8; 24];
     getrandom::getrandom(&mut n).expect("OS CSPRNG");
     n
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Refuse a symlink anywhere from the trusted capture base to the declared root.
@@ -2225,8 +2301,19 @@ struct WalkedFiles {
 /// the replacement race. Closing it requires opening safely and checking the
 /// descriptor with `fstat` before reading it.
 fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
+    walk_files_with_handoff(root, |_| {})
+}
+
+fn walk_files_with_handoff(
+    root: &Path,
+    mut before_read_dir: impl FnMut(&Path),
+) -> std::io::Result<WalkedFiles> {
     let mut walked = WalkedFiles::default();
-    let root_type = fs::symlink_metadata(root)?.file_type();
+    let root_type = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(walked),
+        Err(error) => return Err(error),
+    };
     if root_type.is_file() {
         walked.regular.push(root.to_path_buf());
         return Ok(walked);
@@ -2238,9 +2325,23 @@ fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
 
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
+        before_read_dir(&dir);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let file_type = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             if file_type.is_symlink() {
                 continue; // never followed at capture (§8.1)
             } else if file_type.is_dir() {
@@ -2711,8 +2812,13 @@ mod sweep_tests {
     struct MemoryRestoreJournal(std::collections::BTreeMap<String, crate::restore::RestoreState>);
 
     impl crate::restore::RestoreJournal for MemoryRestoreJournal {
-        fn record(&mut self, entry_id: &str, state: crate::restore::RestoreState) {
+        fn record(
+            &mut self,
+            entry_id: &str,
+            state: crate::restore::RestoreState,
+        ) -> Result<(), crate::restore::RestoreError> {
             self.0.insert(entry_id.to_owned(), state);
+            Ok(())
         }
 
         fn states(&self) -> std::collections::BTreeMap<String, crate::restore::RestoreState> {
@@ -2792,14 +2898,20 @@ mod sweep_tests {
         assert_eq!(items[0].path, "regular.txt");
         assert_eq!(items[0].digest, *blake3::hash(b"regular bytes").as_bytes());
         assert_eq!(
-            journal.skipped.get("m/tree").map(String::as_str),
+            journal
+                .skip_reports
+                .get("m/tree")
+                .map(|reports| reports[0].1.as_str()),
             Some(
                 "non-regular filesystem entries have no restorable file content and were skipped: \
                  'events.fifo'"
             )
         );
         assert_eq!(
-            journal.skip_causes.get("m/tree"),
+            journal
+                .skip_reports
+                .get("m/tree")
+                .map(|reports| &reports[0].0),
             Some(&CaptureSkipCause::NonRegularFilesystemEntry)
         );
     }
@@ -2840,14 +2952,20 @@ mod sweep_tests {
             .expect("a skipped socket must not fail the capture");
         assert_eq!(socket_journal.entries["m/tree"].len(), 1);
         assert_eq!(
-            socket_journal.skipped.get("m/tree").map(String::as_str),
+            socket_journal
+                .skip_reports
+                .get("m/tree")
+                .map(|reports| reports[0].1.as_str()),
             Some(
                 "non-regular filesystem entries have no restorable file content and were skipped: \
                  'service.sock'"
             )
         );
         assert_eq!(
-            socket_journal.skip_causes.get("m/tree"),
+            socket_journal
+                .skip_reports
+                .get("m/tree")
+                .map(|reports| &reports[0].0),
             Some(&CaptureSkipCause::NonRegularFilesystemEntry)
         );
 
@@ -2883,7 +3001,10 @@ mod sweep_tests {
             .expect("a skipped device node must not fail the capture");
         assert!(device_journal.entries["m/device"].is_empty());
         assert_eq!(
-            device_journal.skipped.get("m/device").map(String::as_str),
+            device_journal
+                .skip_reports
+                .get("m/device")
+                .map(|reports| reports[0].1.as_str()),
             Some(
                 "non-regular filesystem entries have no restorable file content and were skipped: \
                  'null'"
@@ -2922,7 +3043,7 @@ mod sweep_tests {
             )
             .unwrap();
 
-        assert!(journal.skipped.is_empty());
+        assert!(journal.skip_reports.is_empty());
         assert_eq!(
             journal.entries["m/tree"]
                 .iter()
@@ -3022,7 +3143,7 @@ mod sweep_tests {
     }
 
     /// §11 honesty: a declared owner-export entry the walk cannot
-    /// capture is RECORDED in journal.skipped, never silently omitted
+    /// capture is RECORDED in journal.skip_reports, never silently omitted
     /// from a "complete" generation. The filetree sibling still
     /// captures — the skip is per-entry, not fatal.
     #[test]
@@ -3058,12 +3179,15 @@ mod sweep_tests {
         assert!(journal.entries.contains_key("mixed/tree"));
         assert!(!journal.entries.contains_key("mixed/mid"));
         assert!(
-            journal.skipped.contains_key("mixed/mid"),
+            journal.skip_reports.contains_key("mixed/mid"),
             "owner-export skip must be visible, got {:?}",
-            journal.skipped
+            journal.skip_reports
         );
         assert_eq!(
-            journal.skip_causes.get("mixed/mid"),
+            journal
+                .skip_reports
+                .get("mixed/mid")
+                .map(|reports| &reports[0].0),
             Some(&CaptureSkipCause::UnimplementedMechanism)
         );
     }
@@ -3290,8 +3414,8 @@ mod sweep_tests {
         assert!(!journal.entries.contains_key("m/local"));
         assert_eq!(
             fs::read_dir(stage_dir).unwrap().count(),
-            3,
-            "only the portable chunk and two journal files may be staged"
+            2,
+            "only the portable chunk and atomic framed journal may be staged"
         );
     }
 
@@ -3334,11 +3458,16 @@ mod sweep_tests {
         assert_eq!(journal.entries.len(), 1);
         assert_eq!(journal.entries["m/portable"][0].path, "visible.txt");
         assert!(
-            journal.skipped["m/local"].contains("is a symlink and was not followed"),
+            journal.skip_reports["m/local"][0]
+                .1
+                .contains("is a symlink and was not followed"),
             "the excluded symlink must carry a specific reason"
         );
         assert_eq!(
-            journal.skip_causes.get("m/local"),
+            journal
+                .skip_reports
+                .get("m/local")
+                .map(|reports| &reports[0].0),
             Some(&CaptureSkipCause::ExcludedRootSymlink)
         );
         let captured = journal.entries["m/portable"][0]
@@ -3690,11 +3819,11 @@ mod sweep_tests {
             .capture_filetrees(&plan, roots, &mut || [3; 16], None)
             .expect("missing excluded source must not refuse capture");
         assert_eq!(
-            journal.skip_causes["m/absent"],
+            journal.skip_reports["m/absent"][0].0,
             CaptureSkipCause::ExcludedPathAbsent
         );
-        assert!(journal.skipped["m/absent"].contains("missing"));
-        assert!(!journal.skipped.contains_key("m/present"));
+        assert!(journal.skip_reports["m/absent"][0].1.contains("missing"));
+        assert!(!journal.skip_reports.contains_key("m/present"));
     }
 
     /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
@@ -3702,7 +3831,7 @@ mod sweep_tests {
     /// oversight worth softening.
     ///
     /// The two nearby outcomes are both worse. Recording the entry in
-    /// `journal.skipped` (as this walk does for mechanisms it cannot
+    /// `journal.skip_reports` (as this walk does for mechanisms it cannot
     /// capture) would publish a generation marked complete while
     /// silently missing data its own descriptor promised. Capturing the
     /// rest and reporting success would do the same thing more quietly.
@@ -3752,9 +3881,9 @@ mod sweep_tests {
         .expect("an absent device-local path must not disturb capture");
         assert!(journal.entries.contains_key("m/present"));
         assert!(
-            journal.skipped.is_empty(),
+            journal.skip_reports.is_empty(),
             "an excluded entry is not a skip: it never enters the walk, got {:?}",
-            journal.skipped
+            journal.skip_reports
         );
 
         // Treatment: the same absent path declared PORTABLE fails the
@@ -3865,7 +3994,7 @@ mod sweep_tests {
         )
         .expect("an absent device-local config path must not disturb capture");
         assert!(journal.entries.contains_key("m/present"));
-        assert!(journal.skipped.is_empty());
+        assert!(journal.skip_reports.is_empty());
 
         let err = capture(
             r#"{"schema_version":1,"module_id":"m","entries":[
@@ -4622,6 +4751,21 @@ mod regression_tests {
         crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"files","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap()
     }
 
+    #[test]
+    fn large_file_chunks_are_deduplicated_across_one_entry() {
+        let root = directory("intra-entry-dedup");
+        fs::create_dir(root.join("tree")).unwrap();
+        let bytes = vec![0x55; crate::filetree_pack::PACK_MEMBER_MAX as usize + 1];
+        fs::write(root.join("tree/a"), &bytes).unwrap();
+        fs::write(root.join("tree/b"), &bytes).unwrap();
+        let journal = capture(&root, &[3; 32], &[3; 32], 0, None);
+        let items = &journal.entries["files"];
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].chunks, items[1].chunks);
+        assert_eq!(journal.filetree["files"].closure_objects, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn capture(
         root: &Path,
         bmk: &[u8; 32],
@@ -4681,14 +4825,18 @@ mod regression_tests {
             vec!["good"]
         );
         assert_eq!(
-            journal.skip_causes["files"],
+            journal.skip_reports["files"][0].0,
             CaptureSkipCause::UnrepresentableItemPath
         );
-        assert!(journal.skipped["files"].contains(&hex(backslash.as_os_str().as_encoded_bytes())));
+        assert!(journal.skip_reports["files"][0]
+            .1
+            .contains(&hex(backslash.as_os_str().as_encoded_bytes())));
         if invalid_supported {
-            assert!(journal.skipped["files"].contains(&hex(invalid.as_os_str().as_encoded_bytes())));
+            assert!(journal.skip_reports["files"][0]
+                .1
+                .contains(&hex(invalid.as_os_str().as_encoded_bytes())));
         }
-        assert!(journal.skipped["files"].len() < 17 * 1024);
+        assert!(journal.skip_reports["files"][0].1.len() < 17 * 1024);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4836,10 +4984,10 @@ mod regression_tests {
                 next.to_le_bytes()
             };
             let base = stage(0, &[3; 32])
-                .stage_file("db", &root.join("tree/large"), &mut mint, None)
+                .stage_file(&root.join("tree/large"), &mut mint, None)
                 .unwrap();
             let rotated = stage(1, &[4; 32])
-                .stage_file("db", &root.join("tree/large"), &mut mint, None)
+                .stage_file(&root.join("tree/large"), &mut mint, None)
                 .unwrap();
             assert_eq!(
                 base.chunks
@@ -4884,5 +5032,174 @@ mod regression_tests {
             .iter()
             .all(|r| !r.staged_locally && r.key_epoch == 0));
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod regression_walk {
+    use super::*;
+    fn tempdir(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "engram-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+    #[test]
+    fn legacy_journal_fixture_decodes_and_only_new_shape_is_written() {
+        let root = tempdir("legacy-journal");
+        let st = Staging {
+            bmk: &[0; 32],
+            chunker_bmk_epoch0: &[0; 32],
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            key_epoch: 0,
+            dir: root.clone(),
+        };
+        let old = br#"{"module_id":"m","entries":{},"skipped":{"m/tree":"socket omitted"},"skip_causes":{"m/tree":"non_regular_filesystem_entry"},"complete":true}"#;
+        let object_id = [1; 16];
+        let wire = seal(
+            st.bmk,
+            &st.ctx(object_id, ObjectType::StagingJournal),
+            &[2; 24],
+            old,
+        )
+        .unwrap();
+        fs::write(root.join("journal.bin"), wire).unwrap();
+        fs::write(root.join("journal.id"), object_id).unwrap();
+        let journal = st.resume().unwrap();
+        assert_eq!(
+            journal.skip_reports["m/tree"],
+            vec![(
+                CaptureSkipCause::NonRegularFilesystemEntry,
+                "socket omitted".into()
+            )]
+        );
+        let value = serde_json::to_value(&journal).unwrap();
+        assert!(value.get("skipped").is_none());
+        assert!(value.get("skip_causes").is_none());
+        assert!(value.get("skip_reports").is_some());
+        st.write_journal(&journal, &mut || [3; 16], &[]).unwrap();
+        assert_eq!(st.resume().unwrap(), journal);
+        let unspecified: Journal = serde_json::from_str(
+            r#"{"module_id":"m","entries":{},"skipped":{"m/tree":"legacy"},"complete":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unspecified.skip_reports["m/tree"][0].0,
+            CaptureSkipCause::LegacyUnspecified
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn journal_rewrite_crash_keeps_previous_complete_journal() {
+        let root = tempdir("journal-crash");
+        let st = Staging {
+            bmk: &[0; 32],
+            chunker_bmk_epoch0: &[0; 32],
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            key_epoch: 0,
+            dir: root.clone(),
+        };
+        let old = Journal {
+            module_id: "old".into(),
+            complete: true,
+            ..Default::default()
+        };
+        st.write_journal(&old, &mut || [1; 16], &[]).unwrap();
+        let new = Journal {
+            module_id: "new".into(),
+            ..old.clone()
+        };
+        // Process loss after syncing the new bytes but before publishing their id.
+        assert!(st
+            .write_journal_with_handoff(&new, &mut || [2; 16], &[], || Err(std::io::Error::other(
+                "crash before publication"
+            )))
+            .is_err());
+        assert_eq!(st.resume().unwrap(), old);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_skip_causes_are_retained() {
+        let mut journal = Journal::default();
+        journal.record_skip(
+            "e".into(),
+            CaptureSkipCause::NonRegularFilesystemEntry,
+            "socket".into(),
+        );
+        journal.record_skip(
+            "e".into(),
+            CaptureSkipCause::UnrepresentableItemPath,
+            "invalid-name".into(),
+        );
+        assert!(journal.skip_reports["e"]
+            .iter()
+            .any(|(_, reason)| reason.contains("socket")));
+        assert!(journal.skip_reports["e"]
+            .iter()
+            .any(|(cause, _)| *cause == CaptureSkipCause::NonRegularFilesystemEntry));
+        assert!(journal.skip_reports["e"]
+            .iter()
+            .any(|(cause, _)| *cause == CaptureSkipCause::UnrepresentableItemPath));
+    }
+
+    #[test]
+    fn object_sync_opens_a_writable_handle_without_truncating() {
+        let root = tempdir("sync-access");
+        let path = root.join("object");
+        fs::write(&path, b"sealed").unwrap();
+        let file = open_staged_object_for_sync(&path).unwrap();
+        // Keeping the same length tests write access on Unix too, without
+        // changing the sealed bytes or depending on Windows to run this test.
+        file.set_len(6).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"sealed");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn directory_deleted_mid_walk_keeps_remaining_files() {
+        let root = tempdir("deleted-mid-walk");
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("keep"), b"data").unwrap();
+        let walked = walk_files_with_handoff(&root, |dir| {
+            if dir.ends_with("sub") {
+                fs::remove_dir(dir).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(walked.regular, vec![root.join("keep")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disappeared_directory_does_not_abort_walk() {
+        let path = std::env::temp_dir().join(format!("engram-gone-{}", std::process::id()));
+        assert!(!path.exists());
+        assert!(walk_files(&path).unwrap().regular.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sweep_does_not_follow_staging_child_symlink() {
+        let root = tempdir("sweep-link-regression");
+        let outside = tempdir("sweep-outside-regression");
+        fs::create_dir(outside.join("snapshot")).unwrap();
+        fs::write(outside.join("snapshot/only-copy"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        Staging::sweep_staging_root(&root, &[0; 32], [0; 16], [0; 16], 0);
+        assert_eq!(
+            fs::read(outside.join("snapshot/only-copy")).unwrap(),
+            b"secret"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 }

@@ -139,58 +139,18 @@ fn count_top_level_stores(dir: &Path) -> usize {
 
 /// Walk `<data_home>/cortexkit/*/engram-catalog.json`.
 pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
-    let entries = match std::fs::read_dir(cortexkit_data_home) {
-        Ok(entries) => entries,
+    let engram_core::catalog_placement::ModuleDirectories {
+        dirs,
+        unreadable_links,
+    } = match engram_core::catalog_placement::module_directories(cortexkit_data_home) {
+        Ok(found) => found,
         Err(error) => {
             return FleetDiscovery {
                 modules: Vec::new(),
-                error: Some(format!(
-                    "reading fleet data home {}: {error}",
-                    cortexkit_data_home.display()
-                )),
-            };
+                error: Some(error),
+            }
         }
     };
-    let mut dirs = Vec::new();
-    let mut unreadable_links = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                return FleetDiscovery {
-                    modules: Vec::new(),
-                    error: Some(format!("reading fleet data home entry: {error}")),
-                };
-            }
-        };
-        match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
-            Ok(file_type) if file_type.is_symlink() => match std::fs::metadata(entry.path()) {
-                Ok(metadata) if metadata.is_dir() => dirs.push(entry.path()),
-                Ok(_) => {}
-                // A dangling link points at nothing, so it can hold no module
-                // data and passing over it drops nothing. Failing the walk over
-                // it stopped capture for every module in the fleet.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                // A target that exists but cannot be inspected might be a
-                // module, so it is reported by name and refuses capture through
-                // its own row, as an unreadable descriptor does, rather than
-                // hiding every other module's verdict.
-                Err(error) => unreadable_links.push((entry.path(), error.to_string())),
-            },
-            Ok(_) => {}
-            Err(error) => {
-                return FleetDiscovery {
-                    modules: Vec::new(),
-                    error: Some(format!(
-                        "reading fleet entry type for {}: {error}",
-                        entry.path().display()
-                    )),
-                };
-            }
-        }
-    }
-    dirs.sort();
     let mut walked = Vec::new();
     for (link, error) in unreadable_links {
         walked.push(Walked::Classified(ModuleCatalog::Invalid {

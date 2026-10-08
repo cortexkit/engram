@@ -239,7 +239,11 @@ impl engram_core::restore::ChunkSource for StartupRecoverySource {
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
-    fn record(&mut self, entry_id: &str, state: engram_core::restore::RestoreState) {
+    fn record(
+        &mut self,
+        entry_id: &str,
+        state: engram_core::restore::RestoreState,
+    ) -> Result<(), engram_core::restore::RestoreError> {
         use engram_core::restore::RestoreState as S;
         let state_str = match state {
             S::Prepared => "prepared",
@@ -256,12 +260,14 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                 restore_id: self.restore_id,
                 entry_id: entry_id.to_string(),
                 state: state_str.to_string(),
-                detail_blob: Some(
-                    serde_json::to_vec(&self.detail)
-                        .expect("restore recovery metadata must serialize"),
-                ),
+                detail_blob: Some(serde_json::to_vec(&self.detail).map_err(|error| {
+                    engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
+                })?),
             })
-            .expect("restore journal write must be durable");
+            .map_err(|error| {
+                engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
+            })?;
+        Ok(())
     }
 
     fn states(&self) -> std::collections::BTreeMap<String, engram_core::restore::RestoreState> {
@@ -1596,11 +1602,8 @@ fn saturation_history_status(
     if status["sampleCount"].as_u64().unwrap_or(0) > 0 {
         if let Some(history) = history {
             status["sampleCount"] = json!(history.sample_count);
-            if !history.intervals_valid {
-                status["state"] = json!("unknown");
-                status["intervalSeconds"] = serde_json::Value::Null;
-                status["intervalTrend"] = json!("unknown");
-            }
+            // Core validates the two recent intervals. A history-wide duplicate
+            // flag cannot invalidate a later, well-formed trend.
         }
     }
     status
@@ -1643,7 +1646,6 @@ fn saturation_status(
                 manifest_objects,
                 uploaded_bytes: row.uploaded_bytes,
                 staged_bytes: Some(row.staged_bytes),
-                ..Default::default()
             }
         })
         .collect::<Vec<_>>();
@@ -2505,9 +2507,8 @@ fn materialize_and_cache_head_map(
     let map = engram_core::capture_db::materialize_page_map_onto(
         tip,
         &|object| reader.fetch_map(object),
-        known.as_ref(),
+        known,
     )?;
-    drop(known);
     if let Err(error) = cache.store(key, &map) {
         eprintln!(
             "engram: page-map cache for {} not written: {error}; the next capture rebuilds \
@@ -4261,7 +4262,7 @@ impl EngramState {
                 // Skips are generation-local runtime facts. NULL means this
                 // generation predates the measurement; zero means its completed
                 // capture measured no omissions.
-                "skippedEntries": row.capture_skips.as_ref().map(Vec::len),
+                "skippedEntries": row.capture_skips.as_ref().map(|skips| skips.iter().map(|skip| &skip.entry_id).collect::<std::collections::BTreeSet<_>>().len()),
                 "skips": skips,
                 "newObjects": row.new_objects,
                 "newBytes": row.new_bytes,
@@ -12449,8 +12450,13 @@ impl EngramState {
                 // journal so the honesty report is complete across modules. Causes
                 // travel separately from prose so a later reader never has to infer
                 // the emitting code path by matching words in the reason.
-                journal.skip_causes.extend(one.skip_causes);
-                journal.skipped.extend(one.skipped);
+                for (entry_id, reports) in one.skip_reports {
+                    journal
+                        .skip_reports
+                        .entry(entry_id)
+                        .or_default()
+                        .extend(reports);
+                }
                 journal.capture_cost.merge(one.capture_cost);
             }
             Ok(())
@@ -12490,16 +12496,21 @@ impl EngramState {
             *capture_cost = Some(journal.capture_cost);
         }
         let capture_skips = journal
-            .skipped
+            .skip_reports
             .iter()
-            .map(|(entry_id, reason)| {
-                let cause = journal.skip_causes.get(entry_id).copied().ok_or_else(|| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("capture skip for {entry_id} has no emitting cause"),
-                    )
-                })?;
+            .flat_map(|(entry_id, reports)| {
+                reports
+                    .iter()
+                    .map(move |(cause, reason)| (entry_id, cause, reason))
+            })
+            .map(|(entry_id, cause, reason)| {
                 let cause = match cause {
+                    engram_core::staging::CaptureSkipCause::LegacyUnspecified => {
+                        return Err((
+                            "capture_failed".to_string(),
+                            format!("capture skip for {entry_id} predates typed causes"),
+                        ));
+                    }
                     engram_core::staging::CaptureSkipCause::ExcludedRootSymlink => {
                         engram_store::GenerationCaptureSkipCause::ExcludedRootSymlink
                     }
@@ -14959,6 +14970,12 @@ impl EngramState {
 
         let report = match run.prepare(&entries, &mut journal) {
             Ok(report) => report,
+            Err(engram_core::restore::RestoreError::JournalWrite(error)) => {
+                return Err((
+                    "restore_journal_failed".to_string(),
+                    format!("prepare: {error}"),
+                ));
+            }
             Err(error) => {
                 return Err(("restore_failed".to_string(), format!("prepare target-local sibling scratch (target parent must be writable): {error:?}")));
             }
@@ -14982,7 +14999,13 @@ impl EngramState {
                 &mut journal,
                 &entry.entry_id,
                 engram_core::restore::RestoreState::Prepared,
-            );
+            )
+            .map_err(|error| {
+                (
+                    "restore_journal_failed".to_string(),
+                    format!("persist consented restore plan: {error:?}"),
+                )
+            })?;
         }
 
         let plan_json: Vec<serde_json::Value> = plan
@@ -15076,6 +15099,10 @@ impl EngramState {
                     &|_| Ok(()),
                 )
                 .map_err(|e| match e {
+                    engram_core::restore::RestoreError::JournalWrite(error) => (
+                        "restore_journal_failed".to_string(),
+                        format!("install {}: {error}", entry.entry_id),
+                    ),
                     engram_core::restore::RestoreError::PlanChanged {
                         entry_id,
                         consequences,
@@ -15995,8 +16022,7 @@ async fn capture_scheduler_tick_with_evaluation(
                 Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
             }
         }
-        engram_core::scheduler::Decision::RunIncrements
-        | engram_core::scheduler::Decision::Idle => {}
+        engram_core::scheduler::Decision::Idle => {}
     }
 }
 
@@ -17529,19 +17555,31 @@ mod tests {
         rows.insert(0, old);
         let ks = state.enrollment().unwrap();
         let kf = state.keystore.as_ref().unwrap();
-        for valid in [true, false] {
-            if !valid {
-                rows[0].created_at = rows[1].created_at;
+        for (old_duplicate, recent_duplicate) in [(false, false), (true, false), (false, true)] {
+            let mut samples = rows.clone();
+            if old_duplicate {
+                samples[0].created_at = samples[1].created_at;
+            }
+            if recent_duplicate {
+                samples[3].created_at = samples[2].created_at;
             }
             let history = engram_store::PublishedHistory {
-                recent: rows[1..].to_vec(),
-                sample_count: rows.len(),
-                intervals_valid: valid,
+                recent: samples[1..].to_vec(),
+                sample_count: samples.len(),
+                intervals_valid: !old_duplicate && !recent_duplicate,
             };
-            let full = saturation_status(&rows, false, Some(kf), Some(&ks));
+            let full = saturation_status(&samples, false, Some(kf), Some(&ks));
             assert_eq!(
                 full["sampleCount"], 4,
                 "the latest manifest must be exercised"
+            );
+            assert_eq!(
+                full["state"],
+                if recent_duplicate {
+                    "unknown"
+                } else {
+                    "healthy"
+                }
             );
             assert_eq!(
                 saturation_history_status(Some(&history), false, Some(kf), Some(&ks)),
@@ -21899,7 +21937,11 @@ mod tests {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         let original = b"the only pre-restore copy";
         std::fs::write(live_entry.join("data.bin"), original).unwrap();
-        std::fs::write(path.join("restore-backups"), b"blocks backup retirement").unwrap();
+        let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_post_install_record BEFORE INSERT ON restore_journal
+             WHEN NEW.state = 'validated_offline' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+        ).unwrap();
 
         let error = state
             .restore_run(&json!({
@@ -21910,7 +21952,7 @@ mod tests {
             }))
             .unwrap_err();
 
-        assert_eq!(error.0, "restore_failed");
+        assert_eq!(error.0, "restore_journal_failed");
         assert!(error.1.contains("install configs/tree"), "{}", error.1);
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
@@ -21934,8 +21976,64 @@ mod tests {
             "an install-phase failure must preserve the parked original for recovery"
         );
 
+        drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
+        for failed_state in [
+            "prepared",
+            "installing",
+            "installed",
+            "validated_offline",
+            "committed",
+        ] {
+            let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+            std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
+            let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
+                 WHEN NEW.state = '{failed_state}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+            )).unwrap();
+            let error = state
+                .restore_run(&json!({
+                    "generation": generation, "targetRoot": target_root,
+                    "overwrite": true, "keepBackup": false, "captureOnly": true,
+                }))
+                .unwrap_err();
+            assert_eq!(
+                error.0, "restore_journal_failed",
+                "{failed_state}: {error:?}"
+            );
+            // Failures after the swap leave the installed tree and the only
+            // original in undo for boot recovery if validation was entered.
+            if matches!(failed_state, "validated_offline" | "committed") {
+                let scratch = std::fs::read_dir(&target_root)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .contains(".engram-restore-")
+                    })
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(scratch.join("undo/configs_tree/data.bin")).unwrap(),
+                    b"original"
+                );
+            } else {
+                assert_eq!(
+                    std::fs::read(live_entry.join("data.bin")).unwrap(),
+                    b"original"
+                );
+            }
+            drop(conn);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
@@ -22100,7 +22198,8 @@ mod tests {
                     "validated_offline" => engram_core::restore::RestoreState::ValidatedOffline,
                     _ => engram_core::restore::RestoreState::Committed,
                 },
-            );
+            )
+            .unwrap();
             drop(store);
             let state = startup_restore_state(&path, &descriptor);
             state.recover_pending_restore_runs().unwrap();
@@ -24235,6 +24334,47 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn capture_preserves_all_skip_causes_for_same_entry() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(source.join("tree/pipe"))
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(source.join("tree/bad\\name"), b"data").unwrap();
+        state
+            .backup_run_management(
+                &json!({ "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true }),
+            )
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .unwrap();
+        let skips = generation.capture_skips.unwrap();
+        assert_eq!(skips.len(), 2);
+        assert!(skips.iter().all(|skip| skip.entry_id == "configs/tree"));
+        assert!(skips.iter().any(|skip| skip.cause
+            == engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry));
+        assert!(skips
+            .iter()
+            .any(|skip| skip.cause
+                == engram_store::GenerationCaptureSkipCause::UnrepresentableItemPath));
+        let status = state.status(&json!({}));
+        assert_eq!(status["lastGeneration"]["skippedEntries"], json!(1));
+        assert_eq!(
+            status["lastGeneration"]["skips"].as_array().unwrap().len(),
+            2
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

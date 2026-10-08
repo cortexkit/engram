@@ -29,11 +29,6 @@ use std::collections::BTreeMap;
 /// week still moves the horizon.
 pub const RATE_WINDOW_SAMPLES: usize = 8;
 
-/// How many per-entry consumers the report names. Aggregate occupancy answers
-/// "how close is the cap"; only a named list answers "who is consuming it",
-/// which is the question that previously took a manual manifest decode.
-pub const TOP_CONSUMER_COUNT: usize = 5;
-
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Whether the budget horizon is a countdown, a measured non-event, or
@@ -64,66 +59,6 @@ impl HorizonState {
     }
 }
 
-/// Durable facts for one generation, ordered by capture time.
-///
-/// `references` is the count of `DataRef`s sealed into that generation's
-/// manifest body; `entry_references` breaks the same count down by entry.
-/// Both are `None` for any generation captured before this accounting was
-/// recorded: unknown, never zero.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReferenceSample {
-    pub captured_at: u64,
-    pub references: Option<u64>,
-    pub entry_references: Option<BTreeMap<String, u64>>,
-}
-
-/// One named consumer of the budget in the latest measured generation.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EntryConsumption {
-    pub entry_id: String,
-    pub references: u64,
-    pub growth_per_day: Option<f64>,
-    /// Days until THIS entry alone would exhaust the fleet's remaining budget
-    /// at its own measured rate. Charging the whole spare capacity to one
-    /// entry is deliberately conservative: it is the soonest moment that
-    /// entry could single-handedly force the planning-time refusal.
-    pub days_to_budget: Option<f64>,
-    pub horizon: HorizonState,
-}
-
-/// The values safe to render on `backup.status`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReferenceBudgetReport {
-    pub budget: u64,
-    /// References in the newest measured generation's sealed manifest.
-    pub used: Option<u64>,
-    pub spare: Option<u64>,
-    /// Fleet-wide growth in references per day over the window.
-    pub growth_per_day: Option<f64>,
-    /// Days until the measured growth rate exhausts `spare`.
-    pub days_to_budget: Option<f64>,
-    pub horizon: HorizonState,
-    /// How many measured generations the window held. Zero means nothing has
-    /// ever been measured and every field above is absent.
-    pub sample_count: usize,
-    pub top_consumers: Vec<EntryConsumption>,
-}
-
-impl ReferenceBudgetReport {
-    fn unmeasured(budget: u64) -> Self {
-        Self {
-            budget,
-            used: None,
-            spare: None,
-            growth_per_day: None,
-            days_to_budget: None,
-            horizon: HorizonState::Unknown,
-            sample_count: 0,
-            top_consumers: Vec::new(),
-        }
-    }
-}
-
 /// Growth between two measured points, in references per day. A zero-length
 /// interval yields no rate: dividing by it would invent one.
 fn rate_per_day(first_at: u64, first_refs: u64, last_at: u64, last_refs: u64) -> Option<f64> {
@@ -140,96 +75,6 @@ fn horizon_for(spare: u64, rate: Option<f64>) -> (Option<f64>, HorizonState) {
         None => (None, HorizonState::Unknown),
         Some(rate) if rate > 0.0 => (Some(spare as f64 / rate), HorizonState::CountingDown),
         Some(_) => (None, HorizonState::NotGrowing),
-    }
-}
-
-/// Classify the reference-budget occupancy of the newest measured generation.
-///
-/// `samples` must be ordered by capture time. Unmeasured generations
-/// (`references: None`) are skipped, not zeroed: a ledger mixing legacy and
-/// measured rows derives its rate only from rows that carry the measurement.
-pub fn classify(samples: &[ReferenceSample], budget: u64) -> ReferenceBudgetReport {
-    let measured: Vec<&ReferenceSample> = samples
-        .iter()
-        .filter(|sample| sample.references.is_some())
-        .collect();
-    let Some(latest) = measured.last() else {
-        return ReferenceBudgetReport::unmeasured(budget);
-    };
-    let used = latest.references.expect("filtered to measured samples");
-    let spare = budget.saturating_sub(used);
-
-    let window = &measured[measured.len().saturating_sub(RATE_WINDOW_SAMPLES)..];
-    let fleet_rate = if window.len() < 2 {
-        None
-    } else {
-        let first = window[0];
-        rate_per_day(
-            first.captured_at,
-            first.references.expect("filtered to measured samples"),
-            latest.captured_at,
-            used,
-        )
-    };
-    let (days_to_budget, horizon) = horizon_for(spare, fleet_rate);
-
-    let mut top_consumers: Vec<EntryConsumption> = latest
-        .entry_references
-        .as_ref()
-        .map(|entries| {
-            let mut ranked: Vec<(&String, &u64)> = entries.iter().collect();
-            ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            ranked
-                .into_iter()
-                .take(TOP_CONSUMER_COUNT)
-                .map(|(entry_id, references)| {
-                    // An entry absent from a window sample was not measured
-                    // there (it may not have been captured at all), so only
-                    // samples naming the entry feed its rate.
-                    let history: Vec<(u64, u64)> = window
-                        .iter()
-                        .filter_map(|sample| {
-                            sample
-                                .entry_references
-                                .as_ref()
-                                .and_then(|entries| entries.get(entry_id.as_str()))
-                                .map(|count| (sample.captured_at, *count))
-                        })
-                        .collect();
-                    let entry_rate = if history.len() < 2 {
-                        None
-                    } else {
-                        let (first_at, first_refs) = history[0];
-                        let (last_at, last_refs) = history[history.len() - 1];
-                        rate_per_day(first_at, first_refs, last_at, last_refs)
-                    };
-                    let (entry_days, entry_horizon) = horizon_for(spare, entry_rate);
-                    EntryConsumption {
-                        entry_id: entry_id.clone(),
-                        references: *references,
-                        growth_per_day: entry_rate,
-                        days_to_budget: entry_days,
-                        horizon: entry_horizon,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Defensive: the take() above already bounds the list, but the render
-    // contract is "top consumers", so never let an implementation drift
-    // surface the whole fleet here.
-    top_consumers.truncate(TOP_CONSUMER_COUNT);
-
-    ReferenceBudgetReport {
-        budget,
-        used: Some(used),
-        spare: Some(spare),
-        growth_per_day: fleet_rate,
-        days_to_budget,
-        horizon,
-        sample_count: measured.len(),
-        top_consumers,
     }
 }
 
@@ -314,7 +159,7 @@ pub fn classify_generation_closure(
     let (days_to_budget, horizon) = horizon_for(spare, fleet_rate);
 
     let top_consumers = if let Some(entries) = &latest.entry_objects {
-        let proj = generation_closure_over_cap(entries).unwrap_or_else(|err| {
+        let proj = generation_closure_within(entries, limit).unwrap_or_else(|err| {
             GenerationClosureProjection {
                 used: err.used,
                 limit: err.limit,
@@ -422,7 +267,10 @@ pub fn generation_closure_within(
     entries: &BTreeMap<String, u64>,
     limit: u64,
 ) -> Result<GenerationClosureProjection, GenerationClosureOverCap> {
-    let used: u64 = entries.values().copied().sum();
+    let checked = entries
+        .values()
+        .try_fold(0u64, |sum, &value| sum.checked_add(value));
+    let used = checked.unwrap_or(u64::MAX);
     let mut ranked: Vec<ClosureConsumer> = entries
         .iter()
         .map(|(entry_id, &objects)| ClosureConsumer {
@@ -443,7 +291,7 @@ pub fn generation_closure_within(
         top_consumers: ranked,
     };
 
-    if used > limit {
+    if checked.is_none() || used > limit {
         let mut details = Vec::new();
         for consumer in &projection.top_consumers {
             details.push(format!(
@@ -533,7 +381,15 @@ impl PageDbClosureBudget {
     ) -> Result<Self, GenerationClosureOverCap> {
         let mut floor = fixed.clone();
         for (entry_id, need) in &pending {
-            *floor.entry(entry_id.clone()).or_insert(0) += need.minimum;
+            let count = floor.entry(entry_id.clone()).or_insert(0);
+            *count = count
+                .checked_add(need.minimum)
+                .ok_or_else(|| GenerationClosureOverCap {
+                    used: u64::MAX,
+                    limit,
+                    top_consumers: Vec::new(),
+                    detail: format!("closure count overflow for {entry_id}"),
+                })?;
         }
         generation_closure_within(&floor, limit).map_err(|mut refusal| {
             refusal.detail = format!(
@@ -564,12 +420,15 @@ impl PageDbClosureBudget {
                 limit: spare,
             };
         };
-        let total_weight: u64 = self.pending.values().map(|need| need.weight).sum();
-        let share = if total_weight == 0 {
-            spare
-        } else {
-            (u128::from(spare) * u128::from(need.weight) / u128::from(total_weight)) as u64
-        };
+        let total_weight: u128 = self
+            .pending
+            .values()
+            .map(|need| u128::from(need.weight))
+            .sum();
+        let share = (u128::from(spare) * u128::from(need.weight))
+            .checked_div(total_weight)
+            .map(|share| share as u64)
+            .unwrap_or(spare);
         PageDbClosureCap {
             target: need.minimum + share,
             limit: need.minimum + spare,
@@ -594,30 +453,87 @@ mod tests {
 
     const DAY: u64 = 86_400;
 
-    fn measured(at: u64, references: u64) -> ReferenceSample {
-        ReferenceSample {
+    #[test]
+    fn consumer_projection_uses_the_supplied_limit() {
+        let sample = GenerationClosureSample {
+            captured_at: 1,
+            closure_objects: Some(20),
+            entry_objects: Some(BTreeMap::from([("a".into(), 20)])),
+        };
+        let report = classify_generation_closure(&[sample], 10);
+        assert_eq!(report.limit, 10);
+        assert_eq!(report.spare, Some(0));
+        assert_eq!(report.top_consumers[0].objects, 20);
+    }
+
+    #[test]
+    fn budget_overflow_is_refused() {
+        let entries = BTreeMap::from([("a".into(), u64::MAX), ("b".into(), 1)]);
+        assert!(generation_closure_within(&entries, u64::MAX).is_err());
+        assert!(PageDbClosureBudget::new(
+            u64::MAX,
+            &BTreeMap::from([("a".into(), u64::MAX)]),
+            BTreeMap::from([(
+                "a".into(),
+                PageDbClosureNeed {
+                    minimum: 1,
+                    weight: 1
+                }
+            )])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn closure_weight_sum_does_not_overflow() {
+        let budget = PageDbClosureBudget::new(
+            100,
+            &BTreeMap::new(),
+            BTreeMap::from([
+                (
+                    "a".into(),
+                    PageDbClosureNeed {
+                        minimum: 1,
+                        weight: u64::MAX,
+                    },
+                ),
+                (
+                    "b".into(),
+                    PageDbClosureNeed {
+                        minimum: 1,
+                        weight: u64::MAX,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(budget.cap_for("a").target, 50);
+    }
+
+    fn measured(at: u64, references: u64) -> GenerationClosureSample {
+        GenerationClosureSample {
             captured_at: at,
-            references: Some(references),
-            entry_references: None,
+            closure_objects: Some(references),
+            entry_objects: None,
         }
     }
 
-    fn measured_entries(at: u64, entries: &[(&str, u64)]) -> ReferenceSample {
-        let entry_references: BTreeMap<String, u64> = entries
+    fn measured_entries(at: u64, entries: &[(&str, u64)]) -> GenerationClosureSample {
+        let entry_objects: BTreeMap<String, u64> = entries
             .iter()
             .map(|(id, count)| ((*id).to_string(), *count))
             .collect();
-        let references = entry_references.values().sum();
-        ReferenceSample {
+        let references = entry_objects.values().sum();
+        GenerationClosureSample {
             captured_at: at,
-            references: Some(references),
-            entry_references: Some(entry_references),
+            closure_objects: Some(references),
+            entry_objects: Some(entry_objects),
         }
     }
 
     #[test]
     fn occupancy_reports_the_measured_value() {
-        let report = classify(&[measured(0, 37_000)], 60_000);
+        let report = classify_generation_closure(&[measured(0, 37_000)], 60_000);
         assert_eq!(report.used, Some(37_000));
         assert_eq!(report.spare, Some(23_000));
         assert_eq!(report.sample_count, 1);
@@ -625,26 +541,26 @@ mod tests {
 
     #[test]
     fn never_measured_is_not_zero() {
-        let legacy = ReferenceSample {
+        let legacy = GenerationClosureSample {
             captured_at: 0,
-            references: None,
-            entry_references: None,
+            closure_objects: None,
+            entry_objects: None,
         };
-        let report = classify(&[legacy], 60_000);
+        let report = classify_generation_closure(&[legacy], 60_000);
         assert_eq!(report.used, None);
         assert_eq!(report.spare, None);
         assert_eq!(report.horizon, HorizonState::Unknown);
         assert_eq!(report.sample_count, 0);
 
         // Measured-and-zero is a real, distinct measurement.
-        let report = classify(&[measured(0, 0)], 60_000);
+        let report = classify_generation_closure(&[measured(0, 0)], 60_000);
         assert_eq!(report.used, Some(0));
         assert_eq!(report.spare, Some(60_000));
     }
 
     #[test]
     fn insufficient_history_is_unknown_not_unbounded() {
-        let report = classify(&[measured(0, 3_000)], 60_000);
+        let report = classify_generation_closure(&[measured(0, 3_000)], 60_000);
         assert_eq!(report.horizon, HorizonState::Unknown);
         assert_eq!(report.days_to_budget, None);
         assert_eq!(report.growth_per_day, None);
@@ -652,14 +568,15 @@ mod tests {
         assert_ne!(report.horizon.as_str(), "notGrowing");
 
         // Two measured samples at the same instant still yield no rate.
-        let report = classify(&[measured(DAY, 3_000), measured(DAY, 4_000)], 60_000);
+        let report =
+            classify_generation_closure(&[measured(DAY, 3_000), measured(DAY, 4_000)], 60_000);
         assert_eq!(report.horizon, HorizonState::Unknown);
         assert_eq!(report.days_to_budget, None);
     }
 
     #[test]
     fn unmeasured_generations_are_skipped_not_zeroed() {
-        let legacy = |at: u64| ReferenceSample {
+        let legacy = |at: u64| GenerationClosureSample {
             captured_at: at,
             ..Default::default()
         };
@@ -669,7 +586,7 @@ mod tests {
             legacy(2 * DAY),
             measured(3 * DAY, 12_000),
         ];
-        let report = classify(&samples, 60_000);
+        let report = classify_generation_closure(&samples, 60_000);
         assert_eq!(report.sample_count, 2);
         // Rate spans the two measured points only: +2000 over two days.
         assert_eq!(report.growth_per_day, Some(1_000.0));
@@ -680,7 +597,7 @@ mod tests {
     #[test]
     fn shrinking_usage_is_measured_not_a_countdown() {
         let samples = [measured(0, 40_000), measured(DAY, 30_000)];
-        let report = classify(&samples, 60_000);
+        let report = classify_generation_closure(&samples, 60_000);
         assert_eq!(report.horizon, HorizonState::NotGrowing);
         assert_eq!(report.days_to_budget, None);
         assert_eq!(report.growth_per_day, Some(-10_000.0));
@@ -698,7 +615,7 @@ mod tests {
         let mut horizons = Vec::new();
         for day in 0..5 {
             samples.push(measured(day * DAY, references));
-            let report = classify(&samples, 60_000);
+            let report = classify_generation_closure(&samples, 60_000);
             horizons.push((report.horizon, report.days_to_budget));
             references *= 2;
         }
@@ -722,11 +639,11 @@ mod tests {
             measured_entries(0, &[("big", 1_000), ("flat", 500)]),
             measured_entries(DAY, &[("big", 3_000), ("flat", 500)]),
         ];
-        let report = classify(&samples, 60_000);
+        let report = classify_generation_closure(&samples, 60_000);
         assert_eq!(report.used, Some(3_500));
         let big = &report.top_consumers[0];
         assert_eq!(big.entry_id, "big");
-        assert_eq!(big.references, 3_000);
+        assert_eq!(big.objects, 3_000);
         assert_eq!(big.growth_per_day, Some(2_000.0));
         assert_eq!(big.horizon, HorizonState::CountingDown);
         // The entry horizon charges the whole fleet spare to this entry alone.
@@ -742,7 +659,7 @@ mod tests {
             measured_entries(0, &[("old", 2_000)]),
             measured_entries(DAY, &[("old", 2_000), ("new", 4_000)]),
         ];
-        let report = classify(&samples, 60_000);
+        let report = classify_generation_closure(&samples, 60_000);
         let new = report
             .top_consumers
             .iter()
@@ -756,10 +673,10 @@ mod tests {
     fn window_limits_the_rate_to_recent_history() {
         // One hundred flat generations, then growth. The windowed rate must
         // see the recent growth, not drown it in ancient flat history.
-        let mut samples: Vec<ReferenceSample> =
+        let mut samples: Vec<GenerationClosureSample> =
             (0..100).map(|day| measured(day * DAY, 10_000)).collect();
         samples.push(measured(100 * DAY, 20_000));
-        let report = classify(&samples, 60_000);
+        let report = classify_generation_closure(&samples, 60_000);
         assert_eq!(report.sample_count, 101);
         // Window covers days 93..=100: flat until day 99, then +10k in a day.
         // Window covers days 93..=100: flat until day 99, then +10k in a day.

@@ -18,13 +18,8 @@
 //! digests, which must not sit readable on disk.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
-use std::path::Path;
 
 use crate::commit::{DataRef, Entry, ItemKind, ObjRef};
-use crate::envelope::{open, seal, Encoding, ObjectContext, ObjectType};
-use crate::staging::StageError;
 
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DedupMap {
@@ -112,12 +107,25 @@ pub struct MapRow {
 /// failure. Adding a retirement path without that ordered protocol creates a
 /// manifest that can publish successfully and become unrestorable after GC.
 fn hexd(d: &[u8; 32]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+    std::str::from_utf8(&hex_key(d))
+        .expect("hex is ASCII")
+        .to_owned()
+}
+
+fn hex_key(digest: &[u8; 32]) -> [u8; 64] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut key = [0; 64];
+    for (byte, pair) in digest.iter().zip(key.as_chunks_mut::<2>().0) {
+        pair[0] = DIGITS[(byte >> 4) as usize];
+        pair[1] = DIGITS[(byte & 15) as usize];
+    }
+    key
 }
 
 impl DedupMap {
     pub fn lookup(&self, digest: &[u8; 32]) -> Option<&MapRow> {
-        self.rows.get(&hexd(digest))
+        self.rows
+            .get(std::str::from_utf8(&hex_key(digest)).expect("hex is ASCII"))
     }
 
     pub fn insert(&mut self, digest: [u8; 32], row: MapRow) {
@@ -327,68 +335,6 @@ impl DedupMap {
             Some(wire_len),
         ))
     }
-
-    /// Persist encrypted under the INDEX role (one sealed object +
-    /// id file, same two-file pattern as the staging journal).
-    pub fn save(
-        &self,
-        bmk: &[u8; 32],
-        account_id: [u8; 16],
-        keyset_id: [u8; 16],
-        key_epoch: u32,
-        dir: &Path,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<(), StageError> {
-        crate::private_fs::create_dir_all(dir)?;
-        let body = serde_json::to_vec(self).expect("map serializes");
-        let object_id = mint_object_id();
-        let ctx = ObjectContext {
-            account_id,
-            keyset_id,
-            object_id,
-            object_type: ObjectType::DedupMap,
-            key_epoch,
-            encoding: Encoding::Zstd,
-        };
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let wire = seal(bmk, &ctx, &nonce, &body)?;
-        let mut fh = crate::private_fs::create_file(dir.join("dedup.bin"))?;
-        fh.write_all(&wire)?;
-        fh.sync_all()?;
-        let mut fh = crate::private_fs::create_file(dir.join("dedup.id"))?;
-        fh.write_all(&object_id)?;
-        fh.sync_all()?;
-        Ok(())
-    }
-
-    /// Load; a missing, unreadable, or tampered map is an EMPTY map —
-    /// it is a cache, and fail-open-to-empty costs duplicate uploads,
-    /// never correctness (§5.3).
-    pub fn load(
-        bmk: &[u8; 32],
-        account_id: [u8; 16],
-        keyset_id: [u8; 16],
-        key_epoch: u32,
-        dir: &Path,
-    ) -> Self {
-        let load_inner = || -> Result<Self, StageError> {
-            let id_bytes = fs::read(dir.join("dedup.id"))?;
-            let object_id: [u8; 16] = id_bytes.try_into().map_err(|_| StageError::Incomplete)?;
-            let wire = fs::read(dir.join("dedup.bin"))?;
-            let ctx = ObjectContext {
-                account_id,
-                keyset_id,
-                object_id,
-                object_type: ObjectType::DedupMap,
-                key_epoch,
-                encoding: Encoding::Zstd,
-            };
-            let body = open(bmk, &ctx, &wire)?;
-            serde_json::from_slice(&body).map_err(|_| StageError::Incomplete)
-        };
-        load_inner().unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -546,96 +492,6 @@ mod member_tests {
 mod tests {
     use super::*;
     use crate::commit::{Item, ItemKind};
-
-    fn row(fill: u8) -> MapRow {
-        MapRow {
-            object_id: [fill; 16],
-            encoding_id: 1,
-            key_epoch: 0,
-            raw_len: 100,
-            slice: None,
-            wire_len: Some(110),
-            wire_b3: Some([fill.wrapping_add(1); 32]),
-        }
-    }
-
-    fn tempdir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "engram-dedup-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dedup_directory_and_sidecars_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempdir();
-        let dir = root.join("cache/dedup");
-        DedupMap::default()
-            .save(&[9; 32], [1; 16], [2; 16], 0, &dir, &mut || [3; 16])
-            .unwrap();
-        for path in [root.join("cache"), dir.clone()] {
-            assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-        }
-        for name in ["dedup.bin", "dedup.id"] {
-            assert_eq!(
-                fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn encrypted_roundtrip() {
-        let dir = tempdir();
-        let bmk = [9u8; 32];
-        let mut m = DedupMap::default();
-        m.insert([1; 32], row(2));
-        let mut ids = || [0xAB; 16];
-        m.save(&bmk, [1; 16], [2; 16], 0, &dir, &mut ids).unwrap();
-        let loaded = DedupMap::load(&bmk, [1; 16], [2; 16], 0, &dir);
-        assert_eq!(loaded, m);
-        // No plaintext digest hex on disk.
-        let bytes = fs::read(dir.join("dedup.bin")).unwrap();
-        let needle = hexd(&[1; 32]);
-        assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_bytes()));
-    }
-
-    /// Cache discipline: tamper (or wrong key) loads as EMPTY, never an
-    /// error — duplicate uploads, not broken publication.
-    #[test]
-    fn tampered_or_missing_map_is_empty() {
-        let dir = tempdir();
-        let bmk = [9u8; 32];
-        let mut m = DedupMap::default();
-        m.insert([1; 32], row(2));
-        let mut ids = || [0xAB; 16];
-        m.save(&bmk, [1; 16], [2; 16], 0, &dir, &mut ids).unwrap();
-
-        let mut bytes = fs::read(dir.join("dedup.bin")).unwrap();
-        let mid = bytes.len() / 2;
-        bytes[mid] ^= 1;
-        fs::write(dir.join("dedup.bin"), &bytes).unwrap();
-        assert_eq!(
-            DedupMap::load(&bmk, [1; 16], [2; 16], 0, &dir),
-            DedupMap::default()
-        );
-        assert_eq!(
-            DedupMap::load(&bmk, [1; 16], [2; 16], 0, &tempdir()),
-            DedupMap::default()
-        );
-    }
 
     #[test]
     fn legacy_row_without_wire_binding_is_not_reusable() {

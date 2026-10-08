@@ -27,6 +27,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
+use crate::private_fs::hex as hex_id;
 
 #[cfg(test)]
 const ABSENT_MARKER: &str = ".engram-was-absent";
@@ -34,9 +35,10 @@ const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
 
 /// Durable journal sink (engram-store's restore_journal table in the
 /// module; in-memory in tests). Writes must be durable when they
-/// return.
+/// return; persistence errors use `RestoreError::JournalWrite` so callers can
+/// distinguish a failed transition from a failed filesystem operation.
 pub trait RestoreJournal {
-    fn record(&mut self, entry_id: &str, state: RestoreState);
+    fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError>;
     fn states(&self) -> BTreeMap<String, RestoreState>;
     /// A failed durable read must not be interpreted as an empty journal.
     fn try_states(&self) -> Result<BTreeMap<String, RestoreState>, RestoreError> {
@@ -69,6 +71,9 @@ pub trait ChunkSource {
 #[derive(Debug)]
 pub enum RestoreError {
     Io(std::io::Error),
+    /// The durable transition failed; callers must not report a generic swap
+    /// failure or assume the next state was recorded.
+    JournalWrite(std::io::Error),
     /// The current filesystem target could not be read, so restore cannot
     /// determine which action to perform for that path.
     TargetRead {
@@ -215,6 +220,19 @@ pub(crate) fn validate_restore_item_paths<'a>(
             });
         }
     }
+    for (key, path) in &paths_by_key {
+        let mut prefix = key.as_str();
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if let Some(first) = paths_by_key.get(parent) {
+                return Err(RestoreError::ItemPathCollision {
+                    entry_id: entry_id.to_owned(),
+                    first: (*first).to_owned(),
+                    second: (*path).to_owned(),
+                });
+            }
+            prefix = parent;
+        }
+    }
     Ok(())
 }
 
@@ -309,6 +327,20 @@ fn set_private_file(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
+/// Remove a file that failed partway through materialization, including I/O
+/// failures. A verified file is the only one a caller may hand to install.
+struct IncompleteFile<'a> {
+    path: &'a Path,
+    complete: bool,
+}
+impl Drop for IncompleteFile<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 #[cfg(not(unix))]
 fn set_private_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
@@ -351,15 +383,23 @@ pub fn fetch_verified_object(
     Ok(bytes)
 }
 
-fn hex_id(id: &[u8; 16]) -> String {
-    id.iter().map(|byte| format!("{byte:02x}")).collect()
+struct DataPiece {
+    bytes: std::rc::Rc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl std::ops::Deref for DataPiece {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.range.clone()]
+    }
 }
 
 fn fetch_data_piece(
     source: &dyn ChunkSource,
     data: &DataRef,
     item_path: &str,
-) -> Result<Vec<u8>, RestoreError> {
+) -> Result<DataPiece, RestoreError> {
     let (object, object_type, offset, length) = data_ref_parts(data);
     // Restore collapses every unreadable or mismatched object into one error
     // (design §4.6); only a missing key epoch keeps its own variant.
@@ -370,7 +410,12 @@ fn fetch_data_piece(
         }
         Err(_) => return Err(RestoreError::ObjectCorrupt(object.object_id)),
     };
-    Ok(data_piece_range(&bytes, offset, length, item_path)?.to_vec())
+    let range = data_piece_range(&bytes, offset, length, item_path)?;
+    let end = offset as usize + range.len();
+    Ok(DataPiece {
+        bytes: std::rc::Rc::new(bytes),
+        range: offset as usize..end,
+    })
 }
 
 /// How many fetched slabs a restore keeps. Items are materialised grouped by
@@ -396,12 +441,17 @@ impl SlabCache {
         source: &dyn ChunkSource,
         data: &DataRef,
         item_path: &str,
-    ) -> Result<Vec<u8>, RestoreError> {
+    ) -> Result<DataPiece, RestoreError> {
         let DataRef::Slice { slab, offset, len } = data else {
             return fetch_data_piece(source, data, item_path);
         };
         let bytes = self.bytes(source, slab)?;
-        Ok(data_piece_range(&bytes, *offset, Some(*len), item_path)?.to_vec())
+        let range = data_piece_range(&bytes, *offset, Some(*len), item_path)?;
+        let end = *offset as usize + range.len();
+        Ok(DataPiece {
+            bytes,
+            range: *offset as usize..end,
+        })
     }
 
     fn bytes(
@@ -514,12 +564,20 @@ pub fn fetch_page_map(
     source: &dyn ChunkSource,
     tip_ref: &ObjRef,
 ) -> Result<crate::capture_db::MaterializedPageMap, RestoreError> {
+    let missing_epoch = std::cell::Cell::new(None);
     let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, crate::capture_db::PageMapError> {
         source.fetch(obj, ObjectType::PageMap).map_err(|e| {
+            if let RestoreError::KeyUnavailable(epoch) = e {
+                missing_epoch.set(Some(epoch));
+            }
             crate::capture_db::PageMapError::ChainBroken(format!("fetch map object: {e:?}"))
         })
     };
-    crate::capture_db::materialize_page_map(tip_ref, &fetch_map).map_err(RestoreError::PageMap)
+    crate::capture_db::materialize_page_map(tip_ref, &fetch_map).map_err(|error| {
+        missing_epoch
+            .get()
+            .map_or(RestoreError::PageMap(error), RestoreError::KeyUnavailable)
+    })
 }
 
 /// Fetch one page-db slab. Its content is checked page by page against the
@@ -539,39 +597,60 @@ pub fn restore_page_db(
     tip_ref: &ObjRef,
     dest: &Path,
 ) -> Result<(), RestoreError> {
+    restore_page_db_with_mode(source, tip_ref, dest, None)
+}
+
+#[cfg(feature = "capture-db")]
+fn restore_page_db_with_mode(
+    source: &dyn ChunkSource,
+    tip_ref: &ObjRef,
+    dest: &Path,
+    mode: Option<u16>,
+) -> Result<(), RestoreError> {
     let map = fetch_page_map(source, tip_ref)?;
 
     let page_bytes = map.header.page_bytes as usize;
-    let page_count = map.header.page_count as usize;
 
     if let Some(parent) = dest.parent() {
         crate::private_fs::create_dir_all(parent)?;
         set_private_dir(parent)?;
     }
 
-    let mut file = crate::private_fs::create_file(dest)?;
+    let mut file =
+        std::io::BufWriter::with_capacity(1024 * 1024, crate::private_fs::create_file(dest)?);
     set_private_file(dest)?;
 
     let mut slab_cache = SlabCache::default();
 
-    for idx in 0..map.header.page_count {
-        let (row, slab_ref) = page_map_row(&map, idx)?;
+    let result = (|| -> Result<(), RestoreError> {
+        for idx in 0..map.header.page_count {
+            let (row, slab_ref) = page_map_row(&map, idx)?;
 
-        let slab_bytes = slab_cache.bytes(source, &slab_ref.to_obj_ref())?;
+            let slab_bytes = slab_cache.bytes(source, &slab_ref.to_obj_ref())?;
 
-        crate::capture_db::verify_page_row(page_bytes, &slab_bytes, row)
-            .map_err(RestoreError::PageMap)?;
+            crate::capture_db::verify_page_row(page_bytes, &slab_bytes, row)
+                .map_err(RestoreError::PageMap)?;
 
-        let offset = row.offset as usize;
-        let page_slice = &slab_bytes[offset * page_bytes..(offset + 1) * page_bytes];
+            let offset = row.offset as usize;
+            let page_slice = &slab_bytes[offset * page_bytes..(offset + 1) * page_bytes];
+            use std::io::Write as _;
+            file.write_all(page_slice)?;
+        }
+
         use std::io::Write as _;
-        file.write_all(page_slice)?;
+        file.flush()?;
+        if let Some(mode) = mode {
+            set_item_mode(dest, mode)?;
+        }
+        file.get_ref().sync_all()?;
+        verify_page_db(dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(dest);
     }
-
-    file.set_len((page_count as u64) * (page_bytes as u64))?;
-    file.sync_all()?;
-    verify_page_db(dest)?;
-    Ok(())
+    result
 }
 
 /// The row for page `idx` of a materialized map and the slab holding it. The
@@ -709,7 +788,22 @@ pub fn plan_entry_verification(entry: &Entry, source: &dyn ChunkSource) -> Entry
             };
             match data_positions.get(&object.object_id) {
                 Some(&position) => {
-                    if let VerifyObject::Data { ranges, .. } = &mut plan.objects[position] {
+                    if let VerifyObject::Data {
+                        object: first,
+                        object_type: first_type,
+                        ranges,
+                        ..
+                    } = &mut plan.objects[position]
+                    {
+                        if first != object || first_type != &object_type {
+                            plan.failures.push(VerifyFailure {
+                                item_path: item.path.clone(),
+                                object_id: object.object_id,
+                                problem: "conflicting authenticated references for one object id"
+                                    .into(),
+                            });
+                            continue;
+                        }
                         ranges.push(range);
                     }
                 }
@@ -941,9 +1035,6 @@ pub fn materialize_selected(
     for entry in entries {
         for index in pack_grouped_order(&entry.items) {
             let item = &entry.items[index];
-            if !path_ok(&item.path) {
-                return Err(RestoreError::HostilePath(item.path.clone()));
-            }
             if wanted
                 .as_ref()
                 .is_some_and(|paths| !paths.contains(item.path.as_str()))
@@ -982,6 +1073,10 @@ pub fn materialize_selected(
             }
 
             use std::io::Write as _;
+            let mut incomplete = IncompleteFile {
+                path: &dest,
+                complete: false,
+            };
             let mut file = crate::private_fs::create_file(&dest)?;
             set_private_file(&dest)?;
             let mut hasher = blake3::Hasher::new();
@@ -1004,6 +1099,7 @@ pub fn materialize_selected(
             if item.kind == crate::commit::ItemKind::Db {
                 verify_page_db(&dest)?;
             }
+            incomplete.complete = true;
             copied.push(item.path.clone());
         }
     }
@@ -1084,14 +1180,10 @@ pub fn reclaim_prepared_temp_root(
     work_dir: &Path,
     entry_id: &str,
 ) -> std::io::Result<Option<PathBuf>> {
-    let temp_root = work_dir.join("tmp");
-    let key = entry_id.replace('/', "_");
-    let temp = one_child_beneath(&temp_root, &key).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("restore entry '{entry_id}' does not derive one temp child"),
-        )
-    })?;
+    let invalid =
+        |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{error:?}"));
+    let temp = entry_temp_root(work_dir, entry_id).map_err(invalid)?;
+    refuse_symlinks_beneath(work_dir, &temp).map_err(invalid)?;
     match fs::remove_dir_all(&temp) {
         Ok(()) => Ok(Some(temp)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1314,10 +1406,23 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
             bytes,
         }));
     } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "restore plans support only files and symlinks beneath an entry",
-        ));
+        // Special nodes have no readable payload. Identify their kind and mode
+        // without opening a FIFO or socket, which could block the restore.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (b"node\0".as_slice(), metadata.mode().to_le_bytes().to_vec())
+        }
+        #[cfg(not(unix))]
+        {
+            (
+                b"node\0".as_slice(),
+                vec![
+                    u8::from(metadata.is_dir()),
+                    u8::from(metadata.permissions().readonly()),
+                ],
+            )
+        }
     };
     Ok(Some(PathFingerprint {
         digest: fingerprint_bytes(domain, &content),
@@ -1459,6 +1564,19 @@ fn set_item_mode(path: &Path, mode: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+fn fingerprint_key(root: &Path, path: &Path) -> Result<String, RestoreError> {
+    path.strip_prefix(root)
+        .expect("walk stays below root")
+        .to_str()
+        .ok_or_else(|| {
+            RestoreError::HostilePath(format!(
+                "unrepresentable filesystem path: {}",
+                path.display()
+            ))
+        })
+        .map(str::to_owned)
+}
+
 fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -1487,20 +1605,15 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
             // A symlink is a leaf even when its target is a directory. This also
             // prevents a manifest link to '.' from revisiting the prepared tree.
             if fs::symlink_metadata(&path)?.is_dir() {
-                stack.push(path);
-            } else if let Some(fingerprint) =
+                stack.push(path.clone());
+            }
+            if let Some(fingerprint) =
                 fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
                     path: path.clone(),
                     source,
                 })?
             {
-                nodes.insert(
-                    path.strip_prefix(root)
-                        .expect("walk stays below root")
-                        .to_string_lossy()
-                        .into_owned(),
-                    fingerprint,
-                );
+                nodes.insert(fingerprint_key(root, &path)?, fingerprint);
             }
         }
     }
@@ -1526,8 +1639,7 @@ fn preimage_mismatches(
             let path = entry?.path();
             let metadata = fs::symlink_metadata(&path)?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                stack.push(path);
-                continue;
+                stack.push(path.clone());
             }
             let rel = path
                 .strip_prefix(root)
@@ -1536,8 +1648,14 @@ fn preimage_mismatches(
                         "{entry_id}: parked preimage escaped its entry root"
                     ))
                 })?
-                .to_string_lossy()
-                .into_owned();
+                .to_str()
+                .ok_or_else(|| {
+                    RestoreError::HostilePath(format!(
+                        "unrepresentable filesystem path: {}",
+                        path.display()
+                    ))
+                })?
+                .to_owned();
             let Some(fingerprint) =
                 fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
                     path: path.clone(),
@@ -1659,9 +1777,7 @@ impl RestoreRun<'_> {
                 }
                 #[cfg(feature = "capture-db")]
                 if let Some(tip) = page_map_tip(item) {
-                    restore_page_db(self.source, tip, &dest)?;
-                    set_item_mode(&dest, item.mode)?;
-                    fs::File::open(&dest)?.sync_all()?;
+                    restore_page_db_with_mode(self.source, tip, &dest, Some(item.mode))?;
                     continue;
                 }
                 // Stream chunk-by-chunk into the temp file with a
@@ -1671,6 +1787,10 @@ impl RestoreRun<'_> {
                 // tree, so a final digest mismatch aborts before any
                 // install touches live data.
                 use std::io::Write as _;
+                let mut incomplete = IncompleteFile {
+                    path: &dest,
+                    complete: false,
+                };
                 let mut fh = crate::private_fs::create_file(&dest)?;
                 set_private_file(&dest)?;
                 let mut hasher = blake3::Hasher::new();
@@ -1706,9 +1826,10 @@ impl RestoreRun<'_> {
                 if item.kind == crate::commit::ItemKind::Db {
                     verify_page_db(&dest)?;
                 }
+                incomplete.complete = true;
             }
             sync_prepared_directories(&tmp, &mut changed)?;
-            journal.record(&entry.entry_id, RestoreState::Prepared);
+            journal.record(&entry.entry_id, RestoreState::Prepared)?;
         }
         Ok(report)
     }
@@ -1751,6 +1872,9 @@ impl RestoreRun<'_> {
         // consequences and disappeared Replace/Delete targets are both drift:
         // the current and consented destructive sets must agree on every target
         // that existed when the caller consented.
+        // This scan catches plan drift before durable journal intent or parking;
+        // late_write_before_revalidation_refuses_and_preserves_original_target
+        // exercises a writer changing live after consent.
         let current_plan = self.plan_entry(entry_id)?;
         let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
         if !consequences.is_empty() {
@@ -1766,6 +1890,9 @@ impl RestoreRun<'_> {
         // Installing would leave recovery to repair a half-done swap.
         self.refuse_symlinks_on_install_paths(entry_id, &live)?;
         ensure_same_filesystem(&tmp, &live)?;
+        if !undo.exists() {
+            self.clear_absence_marker(entry_id)?;
+        }
         if self.original_was_absent(entry_id)? {
             return Err(RestoreError::ValidationFailed(
                 "existing absence metadata must be recovered before another install".into(),
@@ -1778,7 +1905,7 @@ impl RestoreRun<'_> {
         // window is observed and rolled back. Without this the window
         // sat at Prepared — which recover() skips — stranding the parked
         // prior state and leaving the live path empty (data loss).
-        journal.record(entry_id, RestoreState::Installing);
+        journal.record(entry_id, RestoreState::Installing)?;
 
         // If a swap fails, reconcile now while the owner is still stopped;
         // boot recovery is only the fallback for a process crash.
@@ -1798,6 +1925,9 @@ impl RestoreRun<'_> {
                     // Each batch flushes changed parents, never unchanged ancestors.
                     changed.flush()?;
                     changed.0.clear();
+                    // A writer may change live during the handoff; hashing the
+                    // parked preimage catches that before replacement begins
+                    // (parked_preimage_refuses_nodes_outside_the_consented_plan).
                     let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
                     if !consequences.is_empty() {
                         match fs::metadata(&live) {
@@ -1805,7 +1935,7 @@ impl RestoreRun<'_> {
                                 fs::rename(&undo, &live)?;
                                 changed.renamed(&undo, &live);
                                 changed.flush()?;
-                                journal.record(entry_id, RestoreState::RolledBack);
+                                journal.record(entry_id, RestoreState::RolledBack)?;
                                 return Err(RestoreError::PlanChanged {
                                     entry_id: entry_id.to_string(),
                                     consequences,
@@ -1829,7 +1959,7 @@ impl RestoreRun<'_> {
                     false
                 }
                 Ok(_) => {
-                    journal.record(entry_id, RestoreState::RolledBack);
+                    journal.record(entry_id, RestoreState::RolledBack)?;
                     return Err(RestoreError::TargetRead {
                         path: live.clone(),
                         source: std::io::Error::new(
@@ -1847,7 +1977,7 @@ impl RestoreRun<'_> {
                         .cloned()
                         .collect::<Vec<_>>();
                     if !consequences.is_empty() {
-                        journal.record(entry_id, RestoreState::RolledBack);
+                        journal.record(entry_id, RestoreState::RolledBack)?;
                         return Err(RestoreError::PlanChanged {
                             entry_id: entry_id.to_string(),
                             consequences,
@@ -1874,7 +2004,7 @@ impl RestoreRun<'_> {
             changed.renamed(&tmp, &live);
             // Installed certifies both the parked original and installed tree.
             changed.flush()?;
-            journal.record(entry_id, RestoreState::Installed);
+            journal.record(entry_id, RestoreState::Installed)?;
             Ok(original_was_absent)
         })();
         let original_was_absent = match swap {
@@ -1888,7 +2018,7 @@ impl RestoreRun<'_> {
         // VALIDATE (offline).
         match offline_validate(&live) {
             Ok(()) => {
-                journal.record(entry_id, RestoreState::ValidatedOffline);
+                journal.record(entry_id, RestoreState::ValidatedOffline)?;
             }
             Err(why) => {
                 self.rollback_entry_against_plan(entry_id, Some(consented_plan), true, journal)?;
@@ -1908,7 +2038,7 @@ impl RestoreRun<'_> {
         // tree is bookkeeping about where the backup lives, not part of the
         // restore's correctness, so it runs after the commit record and is
         // finished by recovery if it is interrupted.
-        journal.record(entry_id, RestoreState::Committed);
+        journal.record(entry_id, RestoreState::Committed)?;
         Ok(InstallOutcome {
             retained_unconsented_data: self.finish_commit(
                 entry_id,
@@ -1921,7 +2051,7 @@ impl RestoreRun<'_> {
     fn publish_absent_undo(
         &self,
         entry_id: &str,
-        after_staging_created: impl FnOnce(&Path) -> std::io::Result<()>,
+        after_marker_created: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<(), RestoreError> {
         let undo = self.undo_root(entry_id)?;
         let incomplete = self.incomplete_absent_undo_root(entry_id)?;
@@ -1931,14 +2061,20 @@ impl RestoreRun<'_> {
             fs::remove_dir_all(&incomplete)?;
         }
         crate::private_fs::create_dir(&incomplete)?;
-        after_staging_created(&incomplete)?;
         let marker = self.absence_marker(entry_id)?;
         let marker_root = marker.parent().expect("absence marker has a parent");
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
         let mut marker_directories = ChangedDirectories::default();
         marker_directories.create_dir_all(marker_root)?;
-        crate::private_fs::write(&marker, b"1")?;
-        fs::File::open(&marker)?.sync_all()?;
+        let staged_marker = incomplete.join("marker");
+        let mut marker_file = crate::private_fs::create_file(&staged_marker)?;
+        after_marker_created(&incomplete)?;
+        use std::io::Write as _;
+        marker_file.write_all(b"1")?;
+        marker_file.sync_all()?;
+        // A visible marker is always complete, even if power is lost while
+        // writing its staging file. It must be durable before undo is published.
+        fs::rename(&staged_marker, &marker)?;
         marker_directories.0.insert(marker_root.to_path_buf());
         // Recovery treats visible undo as proof that the separate marker exists.
         // Persist marker creation before publishing undo, not merely at Installed.
@@ -1970,8 +2106,14 @@ impl RestoreRun<'_> {
         original_was_absent: Option<bool>,
     ) -> Result<Option<RetainedUnconsentedData>, RestoreError> {
         let undo = self.undo_root(entry_id)?;
+        // Boot recovery has not passed the install guard. Check the parked
+        // tree's whole path before reading, retiring, or renaming anything.
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
         let mut changed = ChangedDirectories::default();
         if !undo.exists() {
+            // A crash can retire undo before removing its separate absence
+            // marker. Committed recovery must finish that bookkeeping as well.
+            self.clear_absence_marker(entry_id)?;
             return Ok(None);
         }
         if self.original_was_absent(entry_id)? {
@@ -1993,7 +2135,11 @@ impl RestoreRun<'_> {
                 changed.create_dir_all(parent)?;
             }
             if kept.exists() {
-                fs::remove_dir_all(&kept)?;
+                return Ok(Some(RetainedUnconsentedData {
+                    entry_id: entry_id.into(),
+                    path: undo,
+                    unconsented_paths: Vec::new(),
+                }));
             }
             fs::rename(&undo, &kept)?;
             changed.renamed(&undo, &kept);
@@ -2046,6 +2192,9 @@ impl RestoreRun<'_> {
             return Ok(Vec::new());
         }
         let undo = self.undo_root(entry_id)?;
+        // Offline validation is another mutation boundary. Re-scan before
+        // retiring undo so newly unconsented content receives safety retention
+        // (late_write_after_preimage_binding_is_retained_when_backups_disabled).
         let mismatches = preimage_mismatches(entry_id, &undo, consented_plan.unwrap_or_default())?;
         Ok(mismatches.into_iter().map(|change| change.path).collect())
     }
@@ -2060,6 +2209,8 @@ impl RestoreRun<'_> {
         refuse_symlinks_beneath(live, live)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
         let target_nodes = fingerprint_tree(live)?;
+        // Prepared plaintext can change after prepare returns, so planning
+        // compares current disk bytes rather than trusting an old digest.
         let prepared_nodes = fingerprint_tree(&tmp)?;
         let mut plan = Vec::new();
         for (path, staged) in &prepared_nodes {
@@ -2092,14 +2243,6 @@ impl RestoreRun<'_> {
         Ok(plan)
     }
 
-    pub fn rollback_entry(
-        &self,
-        entry_id: &str,
-        journal: &mut dyn RestoreJournal,
-    ) -> Result<(), RestoreError> {
-        self.rollback_entry_against_plan(entry_id, None, true, journal)
-    }
-
     fn rollback_entry_against_plan(
         &self,
         entry_id: &str,
@@ -2108,17 +2251,19 @@ impl RestoreRun<'_> {
         journal: &mut dyn RestoreJournal,
     ) -> Result<(), RestoreError> {
         let undo = self.undo_root(entry_id)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
         let live = self
             .targets
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
+        refuse_symlinks_beneath(live, live)?;
         // If nothing was parked, the live tree is still the pre-swap state. A
         // crash after Installing but before the first rename must touch nothing.
         match fs::metadata(&undo) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.clear_absence_marker(entry_id)?;
-                journal.record(entry_id, RestoreState::RolledBack);
+                journal.record(entry_id, RestoreState::RolledBack)?;
                 return Ok(());
             }
             Err(source) => return Err(RestoreError::TargetRead { path: undo, source }),
@@ -2134,6 +2279,9 @@ impl RestoreRun<'_> {
         }
 
         if !installed_state_recorded {
+            // Absence metadata identifies the original, not the current live
+            // tree: an owner could have recreated live before Installed. Without
+            // proof of swap completion, preserve both rather than erase its work.
             match fs::metadata(live) {
                 Ok(_) => {
                     return Err(RestoreError::AmbiguousRollback {
@@ -2192,7 +2340,7 @@ impl RestoreRun<'_> {
             fs::rename(&undo, live)?;
             sync_rename_parents(&undo, live)?;
         }
-        journal.record(entry_id, RestoreState::RolledBack);
+        journal.record(entry_id, RestoreState::RolledBack)?;
         Ok(())
     }
 
@@ -2210,6 +2358,7 @@ impl RestoreRun<'_> {
         let states = journal.try_states()?;
         validate_restore_entry_ids(states.keys().map(String::as_str))?;
         let mut outcome = RecoveryOutcome::default();
+        let mut first_error = None;
         for (entry_id, state) in states {
             let result = (|| -> Result<(), RestoreError> {
                 match state {
@@ -2246,11 +2395,15 @@ impl RestoreRun<'_> {
                 Err(RestoreError::AmbiguousRollback { .. }) => {
                     outcome.ambiguous_entries.push(entry_id)
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
                 Ok(()) => {}
             }
         }
-        Ok(outcome)
+        first_error.map_or(Ok(outcome), Err)
     }
 
     fn absence_marker(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
@@ -2283,7 +2436,24 @@ impl RestoreRun<'_> {
     fn clear_absence_marker(&self, entry_id: &str) -> Result<(), RestoreError> {
         let marker = self.absence_marker(entry_id)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
-        if self.original_was_absent(entry_id)? {
+        // Before undo publication the marker cannot describe parked user data.
+        // Removing even a torn marker there is safe, and lets old interrupted
+        // runs converge instead of permanently blocking future restores.
+        let marker_present = if !self.undo_root(entry_id)?.exists() {
+            match fs::symlink_metadata(&marker) {
+                Ok(metadata) if metadata.is_file() => true,
+                Ok(_) => {
+                    return Err(RestoreError::ValidationFailed(
+                        "absence metadata is not a file".into(),
+                    ))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            self.original_was_absent(entry_id)?
+        };
+        if marker_present {
             fs::remove_file(&marker)?;
             let root = marker.parent().expect("absence marker has a parent");
             if fs::read_dir(root)?.next().is_none() {
@@ -2305,30 +2475,26 @@ impl RestoreRun<'_> {
     /// Retain by rename in the store only when it shares the scratch device.
     /// Otherwise keep the copy beside the target, reachable through its journal.
     pub fn backup_dir(&self, entry_id: &str, safety: bool) -> Option<PathBuf> {
+        // Recheck device placement on recovery as well as install: configured
+        // storage can be remounted between them, and EXDEV must not lose undo.
         let configured = if safety {
             &self.unconsented_backup_dir
         } else {
             &self.retain_backup_dir
         };
         configured.as_ref().map(|dir| {
-            self.scratch_dirs
-                .get(entry_id)
-                .filter(|scratch| {
-                    matches!(
-                        ensure_same_filesystem(scratch, dir),
-                        Err(RestoreError::ValidationFailed(_))
-                    )
+            let scratch = self.scratch_dir(entry_id);
+            // An unreadable device is not evidence of same-device safety. The
+            // default work directory needs this check just as an override does.
+            if ensure_same_filesystem(scratch, dir).is_err() {
+                scratch.join(if safety {
+                    "restore-unconsented"
+                } else {
+                    "restore-backups"
                 })
-                .map_or_else(
-                    || dir.clone(),
-                    |scratch| {
-                        scratch.join(if safety {
-                            "restore-unconsented"
-                        } else {
-                            "restore-backups"
-                        })
-                    },
-                )
+            } else {
+                dir.clone()
+            }
         })
     }
 
@@ -2383,8 +2549,9 @@ mod tests {
 
     pub(super) struct MemJournal(pub(super) BTreeMap<String, RestoreState>);
     impl RestoreJournal for MemJournal {
-        fn record(&mut self, entry_id: &str, state: RestoreState) {
+        fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError> {
             self.0.insert(entry_id.to_string(), state);
+            Ok(())
         }
         fn states(&self) -> BTreeMap<String, RestoreState> {
             self.0.clone()
@@ -2773,7 +2940,7 @@ mod tests {
                 BTreeMap::new()
             }
 
-            fn record(&mut self, _: &str, state: RestoreState) {
+            fn record(&mut self, _: &str, state: RestoreState) -> Result<(), RestoreError> {
                 if state == RestoreState::Installing {
                     DIRECTORY_SYNCS.with(|calls| calls.borrow_mut().as_mut().unwrap().clear());
                 }
@@ -2791,6 +2958,7 @@ mod tests {
                         }
                     });
                 }
+                Ok(())
             }
         }
         DIRECTORY_SYNCS.with(|calls| *calls.borrow_mut() = Some(Vec::new()));
@@ -3138,9 +3306,9 @@ mod tests {
         assert_eq!(
             paths,
             if manifest_link {
-                vec!["a.toml", "cur", "self", "sub/f.txt"]
+                vec!["a.toml", "cur", "self", "sub", "sub/f.txt"]
             } else {
-                vec!["a.toml", "cur", "sub/f.txt"]
+                vec!["a.toml", "cur", "sub", "sub/f.txt"]
             }
         );
         run.install_entry("configs/tree", &plan, &mut journal, &|_| Ok(()))
@@ -3305,21 +3473,188 @@ mod tests {
     #[cfg(unix)]
     struct SecondFilesystem {
         root: PathBuf,
-        mounted_image: bool,
+        image_tool: Option<PathBuf>,
+        command_timeout: std::time::Duration,
+    }
+
+    #[cfg(unix)]
+    fn bounded_image_command(
+        command: &mut std::process::Command,
+        step: &str,
+        timeout: std::time::Duration,
+    ) -> Result<std::process::ExitStatus, String> {
+        use std::os::unix::process::CommandExt;
+        let mut child = command
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("{step}: {error}"))?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => {
+                    // SAFETY: this child was spawned into its own process group;
+                    // the negative PID addresses only that group, not the tests.
+                    let killed = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    let kill_error = (killed != 0).then(std::io::Error::last_os_error);
+                    let reaped = child.wait();
+                    return Err(match result {
+                        Err(error) => format!("{step}: wait failed: {error}; kill={kill_error:?}; reap={reaped:?}"),
+                        _ => format!("{step} timed out after {timeout:?}; process group killed; kill={kill_error:?}; reap={reaped:?}"),
+                    });
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
     impl Drop for SecondFilesystem {
         fn drop(&mut self) {
-            if self.mounted_image {
-                let _ = std::process::Command::new("hdiutil")
-                    .args(["detach", "-force"])
-                    .arg(&self.root)
-                    .output();
+            if let Some(tool) = &self.image_tool {
+                let detached = bounded_image_command(
+                    std::process::Command::new(tool)
+                        .args(["detach", "-force"])
+                        .arg(&self.root),
+                    "hdiutil detach",
+                    self.command_timeout,
+                );
+                let failure = match detached {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some(format!("hdiutil detach failed: {status}")),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = failure {
+                    if std::thread::panicking() {
+                        eprintln!("{error}");
+                    } else {
+                        panic!("{error}");
+                    }
+                }
             } else {
                 let _ = fs::remove_dir_all(&self.root);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn second_filesystem_using(
+        work: &Path,
+        tool: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<SecondFilesystem, String> {
+        let image = work.join("second.dmg");
+        let root = work.join("volume");
+        fs::create_dir(&root).unwrap();
+        let mut volume = SecondFilesystem {
+            root,
+            image_tool: None,
+            command_timeout: timeout,
+        };
+        for args in [
+            vec![
+                "create",
+                "-size",
+                "32m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                "EngramRestoreTest",
+                "-ov",
+            ],
+            vec!["attach", "-nobrowse", "-mountpoint"],
+        ] {
+            let mut command = std::process::Command::new(tool);
+            command.args(&args);
+            if args[0] == "attach" {
+                // Attach can mount the image before its command returns. Arm
+                // cleanup before spawning so a failed or timed-out attach detaches too.
+                volume.image_tool = Some(tool.to_path_buf());
+                command.arg(&volume.root);
+            }
+            let step = format!("hdiutil {}", args[0]);
+            let status = bounded_image_command(command.arg(&image), &step, timeout)?;
+            if !status.success() {
+                return Err(format!("{step} failed: {status}"));
+            }
+        }
+        Ok(volume)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hdiutil_command_deadline_kills_and_reaps_the_child() {
+        let work = tempdir("image-deadline");
+        let pid_file = work.join("child-pid");
+        let started = std::time::Instant::now();
+        let error = bounded_image_command(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg("echo $$ > \"$1\"; exec sleep 3")
+                .arg("sh")
+                .arg(&pid_file),
+            "hdiutil create",
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(error.contains("hdiutil create timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let pid = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        // SAFETY: signal zero only probes the child PID recorded by this fixture.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hdiutil_attach_timeout_runs_detach_guard_and_names_the_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempdir("image-attach-deadline");
+        let tool = work.join("fake-hdiutil");
+        let log = work.join("steps");
+        fs::write(&tool, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = attach ]; then exec sleep 3; fi\nexit 0\n", log.display()
+        )).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = match second_filesystem_using(&work, &tool, std::time::Duration::from_secs(1)) {
+            Err(error) => error,
+            Ok(_) => panic!("hdiutil attach did not respect its deadline"),
+        };
+        assert!(error.contains("hdiutil attach timed out"), "{error}");
+        assert_eq!(fs::read_to_string(log).unwrap(), "create\nattach\ndetach\n");
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hdiutil_detach_timeout_fails_with_a_named_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempdir("image-detach-deadline");
+        let tool = work.join("fake-hdiutil");
+        fs::write(&tool, "#!/bin/sh\nexec sleep 3\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let volume = SecondFilesystem {
+            root: work.join("volume"),
+            image_tool: Some(tool),
+            command_timeout: std::time::Duration::from_secs(1),
+        };
+        let panic = std::panic::catch_unwind(|| drop(volume)).unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("hdiutil detach timed out"), "{message}");
+        fs::remove_dir_all(work).unwrap();
     }
 
     #[cfg(unix)]
@@ -3327,44 +3662,17 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         #[cfg(target_os = "macos")]
         {
-            let image = work.join("second.dmg");
-            let root = work.join("volume");
-            fs::create_dir(&root).unwrap();
-            for args in [
-                vec![
-                    "create",
-                    "-size",
-                    "32m",
-                    "-fs",
-                    "HFS+",
-                    "-volname",
-                    "EngramRestoreTest",
-                    "-ov",
-                ],
-                vec!["attach", "-nobrowse", "-mountpoint"],
-            ] {
-                let mut command = std::process::Command::new("hdiutil");
-                command.args(&args);
-                if args[0] == "attach" {
-                    command.arg(&root);
-                }
-                let output = command.arg(&image).output();
-                match output {
-                    Ok(output) if output.status.success() => {}
-                    other => {
-                        eprintln!("SKIP second-filesystem restore: hdiutil unavailable: {other:?}");
-                        return None;
-                    }
-                }
-            }
+            let volume = second_filesystem_using(
+                work,
+                Path::new("hdiutil"),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap_or_else(|error| panic!("second-filesystem restore: {error}"));
             assert_ne!(
                 fs::metadata(work).unwrap().dev(),
-                fs::metadata(&root).unwrap().dev()
+                fs::metadata(&volume.root).unwrap().dev()
             );
-            Some(SecondFilesystem {
-                root,
-                mounted_image: true,
-            })
+            Some(volume)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3375,7 +3683,8 @@ mod tests {
             {
                 Some(SecondFilesystem {
                     root,
-                    mounted_image: false,
+                    image_tool: None,
+                    command_timeout: std::time::Duration::from_secs(60),
                 })
             } else {
                 eprintln!("SKIP second-filesystem restore: writable tmpfs unavailable");
@@ -3538,7 +3847,9 @@ mod tests {
         let marker = run.absence_marker("configs/tree").unwrap();
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(marker, b"1").unwrap();
-        journal.record("configs/tree", RestoreState::Installed);
+        journal
+            .record("configs/tree", RestoreState::Installed)
+            .unwrap();
         let outcome = run.recover(&[], &mut journal).unwrap();
         assert_eq!(outcome.ambiguous_entries, vec!["configs/tree"]);
         assert_eq!(fs::read(undo.join("a.toml")).unwrap(), b"original");
@@ -3562,7 +3873,9 @@ mod tests {
         fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap()).unwrap();
         run.publish_absent_undo("configs/tree", |_| Ok(())).unwrap();
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
-        journal.record("configs/tree", RestoreState::Committed);
+        journal
+            .record("configs/tree", RestoreState::Committed)
+            .unwrap();
         assert!(run
             .recover(&plan, &mut journal)
             .unwrap()
@@ -4019,14 +4332,18 @@ mod tests {
 
         let undo = run.undo_root("configs/tree").unwrap();
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
-        journal.record("configs/tree", RestoreState::Installing);
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
         fs::rename(&live, &undo).unwrap();
         assert!(preimage_mismatches("configs/tree", &undo, &consented_plan)
             .unwrap()
             .is_empty());
         fs::write(undo.join("late.txt"), b"raced after preimage binding").unwrap();
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
-        journal.record("configs/tree", RestoreState::Committed);
+        journal
+            .record("configs/tree", RestoreState::Committed)
+            .unwrap();
 
         let outcome = run.recover(&consented_plan, &mut journal).unwrap();
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
@@ -4136,7 +4453,7 @@ mod tests {
             let mut j = MemJournal(BTreeMap::new());
             run.prepare(&entries, &mut j).unwrap();
             // Simulate the crash: only the intent landed, no rename ran.
-            j.record("configs/tree", RestoreState::Installing);
+            j.record("configs/tree", RestoreState::Installing).unwrap();
             let rolled = run.recover(&[], &mut j).unwrap();
             assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
             assert_eq!(
@@ -4162,7 +4479,7 @@ mod tests {
             };
             let mut j = MemJournal(BTreeMap::new());
             run.prepare(&entries, &mut j).unwrap();
-            j.record("configs/tree", RestoreState::Installing);
+            j.record("configs/tree", RestoreState::Installing).unwrap();
             // Simulate the partial mutation: original parked, live gone.
             let undo = run.undo_root("configs/tree").unwrap();
             fs::create_dir_all(undo.parent().unwrap()).unwrap();
@@ -4199,7 +4516,9 @@ mod tests {
         let consented_plan = run.plan_entry("configs/tree").unwrap();
         let undo = run.undo_root("configs/tree").unwrap();
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
-        journal.record("configs/tree", RestoreState::Installing);
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
         fs::rename(&live, &undo).unwrap();
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
         fs::write(live.join("owner-write.log"), b"new data after restart").unwrap();
@@ -4335,7 +4654,7 @@ mod tests {
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
         fs::rename(&live, &undo).unwrap();
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
-        j.record("configs/tree", RestoreState::Installed);
+        j.record("configs/tree", RestoreState::Installed).unwrap();
 
         let rolled = run.recover(&[], &mut j).unwrap();
         assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
@@ -4361,11 +4680,15 @@ mod tests {
         assert_eq!(consented_plan[0].action, PlannedAction::Replace);
 
         fs::remove_dir_all(&live).unwrap();
-        journal.record("configs/tree", RestoreState::Installing);
+        journal
+            .record("configs/tree", RestoreState::Installing)
+            .unwrap();
         fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap()).unwrap();
         run.publish_absent_undo("configs/tree", |_| Ok(())).unwrap();
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
-        journal.record("configs/tree", RestoreState::Installed);
+        journal
+            .record("configs/tree", RestoreState::Installed)
+            .unwrap();
         fs::write(live.join("owner-write.log"), b"written after the crash").unwrap();
 
         let recovery = run.recover(&consented_plan, &mut journal);
@@ -4468,7 +4791,7 @@ mod tests {
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
-        j.record("configs/tree", RestoreState::Installing);
+        j.record("configs/tree", RestoreState::Installing).unwrap();
         fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap()).unwrap();
 
         let interrupted = run.publish_absent_undo("configs/tree", |created| {
@@ -4644,7 +4967,7 @@ mod safety_tests {
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
         fs::rename(live, &undo).unwrap();
         fs::rename(run.temp_root("e").unwrap(), live).unwrap();
-        journal.record("e", RestoreState::Installed);
+        journal.record("e", RestoreState::Installed).unwrap();
         undo
     }
 
@@ -5651,4 +5974,328 @@ mod symlink_refusal_tests {
         recovery_refuses_file_link_at_unconsented_backup_dir,
         |kind| recovery_refuses(kind, false)
     );
+}
+
+#[cfg(test)]
+mod regression_capture_restore {
+    use super::tests::{tempdir, MemJournal, MemSource};
+    use super::*;
+
+    fn run<'a>(work: &Path, source: &'a MemSource) -> RestoreRun<'a> {
+        RestoreRun {
+            work_dir: work.to_path_buf(),
+            scratch_dirs: Default::default(),
+            targets: BTreeMap::from([
+                ("e".into(), work.join("live")),
+                ("z".into(), work.join("live-z")),
+            ]),
+            source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        }
+    }
+
+    #[test]
+    fn journal_failure_before_install_leaves_live_untouched() {
+        struct FailJournal;
+        impl RestoreJournal for FailJournal {
+            fn record(&mut self, _: &str, state: RestoreState) -> Result<(), RestoreError> {
+                if state == RestoreState::Installing {
+                    return Err(RestoreError::JournalWrite(std::io::Error::other(
+                        "journal unavailable",
+                    )));
+                }
+                Ok(())
+            }
+            fn states(&self) -> BTreeMap<String, RestoreState> {
+                BTreeMap::new()
+            }
+        }
+        let work = tempdir("journal-failure");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("live")).unwrap();
+        fs::write(work.join("live/old"), b"original").unwrap();
+        fs::create_dir_all(work.join("tmp/e")).unwrap();
+        fs::write(work.join("tmp/e/new"), b"restored").unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert!(run
+            .install_entry("e", &plan, &mut FailJournal, &|_| Ok(()))
+            .is_err());
+        assert_eq!(fs::read(work.join("live/old")).unwrap(), b"original");
+        assert!(!work.join("undo/e").exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn selected_digest_mismatch_removes_partial_file() {
+        let root = tempdir("selected-bad-digest");
+        let (mut item, object) = super::tests::item_for("f", b"content", [9; 16]);
+        item.digest = [99; 32];
+        let source = MemSource(std::collections::HashMap::from([object]));
+        assert!(materialize_selected(
+            &[super::tests::entry("e", vec![item])],
+            None,
+            &source,
+            &root
+        )
+        .is_err());
+        assert!(!root.join("f").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verification_refuses_conflicting_references_for_one_object_id() {
+        let (first, object) = super::tests::item_for("a", b"content", [9; 16]);
+        let mut second = first.clone();
+        second.path = "b".into();
+        let DataRef::Whole { obj } = &mut second.data[0] else {
+            unreachable!()
+        };
+        obj.digest = [99; 32];
+        let entry = super::tests::entry("e", vec![first, second]);
+        let source = MemSource(std::collections::HashMap::from([object]));
+        let plan = plan_entry_verification(&entry, &source);
+        assert_eq!(plan.failures.len(), 1);
+    }
+
+    #[test]
+    fn prefix_conflicting_items_are_rejected() {
+        assert!(validate_restore_item_paths("e", ["a/b", "a"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_reclaim_refuses_symlinked_tmp() {
+        let work = tempdir("reclaim-link");
+        let outside = tempdir("reclaim-outside");
+        fs::create_dir(outside.join("e")).unwrap();
+        fs::write(outside.join("e/only-copy"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("tmp")).unwrap();
+        assert!(reclaim_prepared_temp_root(&work, "e").is_err());
+        assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"secret");
+        fs::remove_dir_all(work).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_recovery_refuses_symlinked_undo_parent() {
+        let work = tempdir("recover-undo-link");
+        let outside = tempdir("recover-undo-victim");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(outside.join("e")).unwrap();
+        fs::write(outside.join("e/only-copy"), b"external").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("undo")).unwrap();
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Installed)]));
+        assert!(matches!(
+            run.recover(&[], &mut journal),
+            Err(RestoreError::SymlinkInPath { .. })
+        ));
+        assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"external");
+        assert!(!work.join("live").exists());
+        fs::remove_dir_all(work).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn committed_recovery_clears_marker_after_undo_retirement_crash() {
+        let work = tempdir("retired-absence");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("absence")).unwrap();
+        fs::write(work.join("absence/e"), b"1").unwrap();
+        // Crash after removing undo but before clearing the separately durable marker.
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Committed)]));
+        run.recover(&[], &mut journal).unwrap();
+        assert!(!work.join("absence/e").exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(feature = "capture-db")]
+    #[test]
+    fn page_map_fetch_preserves_key_unavailable() {
+        struct MissingKey;
+        impl ChunkSource for MissingKey {
+            fn fetch(&self, _: &ObjRef, _: ObjectType) -> Result<Vec<u8>, RestoreError> {
+                Err(RestoreError::KeyUnavailable(7))
+            }
+        }
+        let (item, _) = super::tests::item_for("db", b"x", [1; 16]);
+        let (tip, _, _, _) = data_ref_parts(&item.data[0]);
+        assert!(matches!(
+            fetch_page_map(&MissingKey, tip),
+            Err(RestoreError::KeyUnavailable(7))
+        ));
+    }
+
+    #[test]
+    fn recovery_discards_torn_marker_before_undo_publication() {
+        let work = tempdir("torn-marker");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("absence")).unwrap();
+        fs::write(work.join("absence/e"), b"").unwrap();
+        // Crash after create/truncate of the marker, before writing its byte
+        // or publishing undo. Nothing has replaced the original live path.
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Installing)]));
+        run.recover(&[], &mut journal).unwrap();
+        assert!(!work.join("absence/e").exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn crash_after_absence_marker_create_exposes_no_torn_marker_and_can_retry() {
+        let work = tempdir("marker-create-crash");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("undo")).unwrap();
+        fs::create_dir_all(work.join("tmp/e")).unwrap();
+        fs::write(work.join("tmp/e/new"), b"restored").unwrap();
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Installing)]));
+        let error = run.publish_absent_undo("e", |staged| {
+            // Process loss after create/truncate, before the marker byte is written.
+            assert_eq!(fs::metadata(staged.join("marker")).unwrap().len(), 0);
+            assert!(!work.join("absence/e").exists());
+            Err(std::io::Error::other("crash after marker create"))
+        });
+        assert!(error.is_err());
+        assert!(!work.join("undo/e").exists());
+        run.recover(&[], &mut journal).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        run.install_entry("e", &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(work.join("live/new")).unwrap(), b"restored");
+        assert!(!work.join("absence/e").exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn recovery_attempts_later_entries_after_io_failure() {
+        let work = tempdir("recover-all");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("absence/e")).unwrap();
+        fs::create_dir_all(work.join("undo/e")).unwrap();
+        fs::create_dir_all(work.join("undo/z")).unwrap();
+        fs::write(work.join("undo/z/original"), b"old").unwrap();
+        let mut journal = MemJournal(BTreeMap::from([
+            ("e".into(), RestoreState::Installed),
+            ("z".into(), RestoreState::Installed),
+        ]));
+        assert!(run.recover(&[], &mut journal).is_err());
+        assert_eq!(fs::read(work.join("live-z/original")).unwrap(), b"old");
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plans_include_sockets_and_empty_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = PathBuf::from(format!("/private/tmp/eg-s-{}", std::process::id()));
+        fs::create_dir_all(&work).unwrap();
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("live/empty")).unwrap();
+        fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(work.join("live/socket")).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert!(plan
+            .iter()
+            .any(|c| c.path == "socket" && c.action == PlannedAction::Delete));
+        assert!(plan
+            .iter()
+            .any(|c| c.path == "empty" && c.action == PlannedAction::Delete));
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_mode_changes_are_destructive_plan_nodes() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempdir("directory-mode");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("live/empty")).unwrap();
+        fs::create_dir_all(work.join("tmp/e/empty")).unwrap();
+        fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(work.join("tmp/e/empty"), fs::Permissions::from_mode(0o700)).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert!(plan
+            .iter()
+            .any(|c| c.path == "empty" && c.action == PlannedAction::Replace));
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_live_names_are_refused_without_lossy_collisions() {
+        use std::os::unix::ffi::OsStringExt;
+        let work = tempdir("native-name");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("live")).unwrap();
+        let invalid = work
+            .join("live")
+            .join(std::ffi::OsString::from_vec(vec![0xff]));
+        assert!(matches!(
+            fingerprint_key(&work.join("live"), &invalid),
+            Err(RestoreError::HostilePath(_))
+        ));
+        match fs::write(&invalid, b"original") {
+            Ok(()) => {
+                assert!(matches!(
+                    run.plan_entry("e"),
+                    Err(RestoreError::HostilePath(_))
+                ));
+                assert_eq!(fs::read(invalid).unwrap(), b"original");
+            }
+            // APFS rejects invalid UTF-8 filenames at creation. The native-path
+            // conversion above still exercises the refusal needed on other Unix filesystems.
+            Err(error) => assert_eq!(error.raw_os_error(), Some(92), "{error}"),
+        }
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn committed_recovery_never_replaces_an_existing_kept_backup() {
+        let work = tempdir("existing-kept");
+        let source = MemSource(Default::default());
+        let mut run = run(&work, &source);
+        run.retain_backup_dir = Some(work.join("kept"));
+        fs::create_dir_all(work.join("kept/e")).unwrap();
+        fs::write(work.join("kept/e/first"), b"first original").unwrap();
+        fs::create_dir_all(work.join("undo/e")).unwrap();
+        fs::write(work.join("undo/e/second"), b"second original").unwrap();
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Committed)]));
+        let outcome = run.recover(&[], &mut journal).unwrap();
+        assert_eq!(
+            outcome.retained_unconsented_data[0].path,
+            work.join("undo/e")
+        );
+        assert_eq!(
+            fs::read(work.join("kept/e/first")).unwrap(),
+            b"first original"
+        );
+        assert_eq!(
+            fs::read(work.join("undo/e/second")).unwrap(),
+            b"second original"
+        );
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_placement_stat_failure_keeps_work_local_even_without_override() {
+        let work = tempdir("backup-stat");
+        let source = MemSource(Default::default());
+        let mut run = run(&work.join("unreadable-or-removed"), &source);
+        run.retain_backup_dir = Some(work.join("configured"));
+        assert_eq!(
+            run.backup_dir("e", false),
+            Some(run.work_dir.join("restore-backups"))
+        );
+        fs::remove_dir_all(work).unwrap();
+    }
 }

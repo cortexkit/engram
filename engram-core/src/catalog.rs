@@ -41,7 +41,7 @@ pub enum CaptureMechanism {
 impl CaptureMechanism {
     /// Whether a capture path for this mechanism EXISTS.
     ///
-    /// Two of the four declared mechanisms have no implementation
+    /// Two of the five declared mechanisms have no implementation
     /// anywhere in the workspace — not behind a feature flag, not in
     /// another crate. A descriptor may declare them, `plan` validates
     /// and includes them, and `capture_filetrees` then records a skip.
@@ -223,7 +223,17 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     let mut include = Vec::new();
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
+    let mut entry_ids = BTreeMap::new();
     for e in d.entries {
+        if entry_ids
+            .insert(e.entry_id.clone(), e.class)
+            .is_some_and(|prior| prior != Class::Portable || e.class != Class::Portable)
+        {
+            return Err(CatalogError::Malformed(format!(
+                "duplicate entry id: {}",
+                e.entry_id
+            )));
+        }
         if e.class == Class::Portable
             && e.mechanism == CaptureMechanism::PageDb
             && e.writer_interaction != WriterInteraction::ReadTransactionLive
@@ -335,7 +345,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
 /// §9/F21 path rules, applied at declaration time too: root-relative,
 /// no absolute paths, no `..`, no empty components.
 fn validate_rel_path(p: &str) -> Option<PathBuf> {
-    if p.is_empty() {
+    if !crate::restore::validate_restore_path(p) {
         return None;
     }
     let path = Path::new(p);
@@ -624,16 +634,15 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_excluded_entry_ids_keep_existing_last_declaration_behavior() {
+    fn duplicate_excluded_entry_ids_are_rejected_by_name() {
         let json = base(
             r#"{"entry_id":"scratch","class":"device-local","mechanism":"filetree","path":"cache-a"},
                {"entry_id":"scratch","class":"rebuild","mechanism":"filetree","path":"cache-b"}"#,
         );
-        let plan = plan(&json).expect("excluded declarations remain non-capture metadata");
-        assert!(plan.include.is_empty());
-        assert_eq!(plan.excluded.len(), 1);
-        assert_eq!(plan.excluded["scratch"].class, Class::Rebuild);
-        assert_eq!(plan.excluded_filetrees.len(), 2);
+        assert_eq!(
+            plan(&json).unwrap_err(),
+            CatalogError::Malformed("duplicate entry id: scratch".into())
+        );
     }
 
     #[test]
@@ -717,5 +726,16 @@ mod tests {
             plan(&json),
             Err(CatalogError::MissingExportContract(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod regression_paths {
+    use super::*;
+    #[test]
+    fn declaration_paths_are_canonical_on_every_host() {
+        for path in ["a//b", "a\\b", "C:drive", "a/./b"] {
+            assert!(validate_rel_path(path).is_none(), "{path}");
+        }
     }
 }
