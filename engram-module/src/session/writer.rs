@@ -255,6 +255,7 @@ pub struct WriterLoop<W, U> {
     pending_tail: Option<PendingTailClaim>,
     term_initialized: bool,
     tail_count: usize,
+    tail_byte_budget: usize,
 }
 
 impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
@@ -294,9 +295,11 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                 tail_bytes: 0,
                 last_fold_unix_ms: 0,
             },
+            TAIL_BYTE_BUDGET,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_fold_state(
         session_ref: [u8; 16],
         wal: W,
@@ -305,6 +308,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         last_claim_seq: u64,
         uploaded_through: u64,
         fold_state: PersistedFoldState,
+        tail_byte_budget: usize,
     ) -> Self {
         let elapsed =
             Duration::from_millis(unix_now_ms().saturating_sub(fold_state.last_fold_unix_ms));
@@ -329,6 +333,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             pending_tail: None,
             term_initialized: false,
             tail_count: 0,
+            tail_byte_budget,
         }
     }
 
@@ -649,7 +654,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                         .wal
                         .read_sealed(through + 1, through + 1)
                         .map_err(|error| WriterError::Wal(error.to_string()))?;
-                    if increment.bytes.len() + next.bytes.len() > TAIL_BYTE_BUDGET {
+                    if increment.bytes.len() + next.bytes.len() > self.tail_byte_budget {
                         break;
                     }
                     increment.bytes.extend_from_slice(&next.bytes);
@@ -1242,6 +1247,38 @@ mod tests {
         }
         fn wire_metadata(&self, upload: &TailUpload) -> Result<(u64, [u8; 32]), UploadError> {
             Ok((upload.bytes.len() as u64 + 43, [self.1 as u8; 32]))
+        }
+    }
+
+    #[test]
+    fn production_writer_constructors_keep_three_mib_tail_budget() {
+        let now = Instant::now();
+        for writer in [
+            WriterLoop::new([3; 16], Wal { watermark: 0 }, EpochUpload(1, 0), now),
+            WriterLoop::new_with_claim_seq(
+                [3; 16],
+                Wal { watermark: 0 },
+                EpochUpload(1, 0),
+                now,
+                0,
+            ),
+            WriterLoop::new_with_state([3; 16], Wal { watermark: 0 }, EpochUpload(1, 0), now, 0, 0),
+            WriterLoop::new_with_fold_state(
+                [3; 16],
+                Wal { watermark: 0 },
+                EpochUpload(1, 0),
+                now,
+                0,
+                0,
+                PersistedFoldState {
+                    barrier_count: 0,
+                    tail_bytes: 0,
+                    last_fold_unix_ms: 0,
+                },
+                crate::session::state::FoldLimits::production().tail_byte_budget,
+            ),
+        ] {
+            assert_eq!(writer.tail_byte_budget, 3 * 1024 * 1024);
         }
     }
 

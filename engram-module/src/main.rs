@@ -6815,6 +6815,7 @@ impl EngramState {
             last_claim_seq,
             uploaded_through,
             fold_state,
+            session::state::FoldLimits::production().tail_byte_budget,
         );
         let base = read_current_session_token(target, ks, session_ref)
             .map_err(|error| ("writer_token_failed".into(), error))?;
@@ -6951,6 +6952,7 @@ impl EngramState {
                 &mut writer,
                 store,
                 &archive_refs,
+                session::state::FoldLimits::production(),
             )
             .map_err(session_fold_error)?;
             body.folded_commit = Some(incremental.commit_ref.clone());
@@ -28859,6 +28861,1830 @@ mod tests {
             );
         }
         panic!("settlement did not reach token {seq}");
+    }
+
+    // These fixtures use the real account and session Durable Objects. Only the
+    // planner's layout limits are reduced; sealing, membership, persistence,
+    // publication, reconciliation and replay use the production implementations.
+    mod fold_scale_worker {
+        use super::*;
+        use engram_core::commit::{SessionIndexChildKind as Kind, SessionIndexLevel as Level};
+        use engram_worker_harness::proxy::{ProxiedRequest, RecordingProxy};
+        use session::state::{FoldLimits, IncrementalFoldPlan};
+        use session::writer::{StoreWalSource, TailUpload, TailUploader, UploadError, WriterLoop};
+        use std::collections::BTreeSet;
+
+        struct NoTail;
+        impl TailUploader for NoTail {
+            fn put_tail(&mut self, _: TailUpload) -> Result<(), UploadError> {
+                panic!("scaled planner fixture does not upload tails")
+            }
+        }
+
+        fn sealed_size(ks: &keystore::Keystore, size: usize) -> u64 {
+            let (epoch, key) = ks.write_key().unwrap();
+            engram_core::envelope::seal(
+                &key,
+                &engram_core::envelope::ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    object_id: [0; 16],
+                    object_type: engram_core::envelope::ObjectType::Slab,
+                    key_epoch: epoch,
+                    encoding: engram_core::envelope::Encoding::Raw,
+                },
+                &[0; 24],
+                &vec![0; size],
+            )
+            .unwrap()
+            .len() as u64
+        }
+
+        fn transfer(
+            requests: &[ProxiedRequest],
+            ks: &keystore::Keystore,
+            plan: &IncrementalFoldPlan,
+            slab_ids: &BTreeSet<String>,
+            budget: usize,
+            allowed_downloads: &BTreeSet<String>,
+        ) {
+            let new_slabs: Vec<_> = plan
+                .indexes
+                .iter()
+                .flat_map(|(_, i)| &i.entries)
+                .filter(|e| e.kind == Kind::Slab)
+                .map(|e| &e.obj)
+                .chain(plan.state.open_slab.iter())
+                .filter(|r| plan.uploads.iter().any(|u| u.object_id == r.object_id))
+                .collect();
+            let allowance: u64 = new_slabs
+                .iter()
+                .filter(|r| plan.state.open_slab.as_ref() != Some(*r))
+                .map(|r| sealed_size(ks, r.raw_len as usize))
+                .sum::<u64>()
+                + sealed_size(ks, budget);
+            let rows = plan
+                .indexes
+                .iter()
+                .map(|(_, i)| i.entries.len() as u64 * 17)
+                .sum::<u64>();
+            let mut slab_put = 0;
+            let mut metadata = rows;
+            let mut control = 0;
+            let mut chunks = 0;
+            let mut claims = 0;
+            let mut metadata_get = 0;
+            let mut downloaded = BTreeSet::new();
+            let written: BTreeSet<_> = requests
+                .iter()
+                .filter(|r| r.method == "PUT")
+                .map(|r| r.path.clone())
+                .collect();
+            for r in requests {
+                if r.json_body
+                    .as_ref()
+                    .is_some_and(|body| body["operation"] == "lease_renew")
+                {
+                    continue;
+                }
+                assert!(
+                    !r.refused && r.fault.is_none(),
+                    "unexpected recovery traffic: {r:?}"
+                );
+                assert!(
+                    r.response_body_bytes.is_some(),
+                    "incomplete response: {r:?}"
+                );
+                if r.method == "PUT" {
+                    if slab_ids.contains(r.path.trim_start_matches("/o/")) {
+                        slab_put += r.request_body_bytes;
+                    } else {
+                        metadata += r.request_body_bytes;
+                    }
+                } else if r.method == "GET" && r.path.starts_with("/o/") {
+                    let id = r.path.trim_start_matches("/o/");
+                    if slab_ids.contains(id) {
+                        assert!(
+                            allowed_downloads.contains(id),
+                            "slab payload downloaded: {r:?}"
+                        );
+                        downloaded.insert(id.to_owned());
+                    } else {
+                        metadata_get += r.response_body_bytes.unwrap();
+                    }
+                    assert!(!written.contains(&r.path), "post-PUT readback: {r:?}");
+                } else if r.path.ends_with("/chunk") {
+                    chunks += r.request_body_bytes;
+                } else if !r
+                    .json_body
+                    .as_ref()
+                    .is_some_and(|b| b["operation"] == "lease_renew")
+                {
+                    control += r.request_body_bytes;
+                    if r.json_body
+                        .as_ref()
+                        .is_some_and(|b| b["operation"] == "session_claim_batch")
+                    {
+                        claims += 1;
+                        if new_slabs.len() == 257 && plan.indexes.len() == 2 {
+                            assert!(
+                                r.json_body.as_ref().unwrap()["claims"]
+                                    .as_array()
+                                    .unwrap()
+                                    .len()
+                                    >= 262
+                            );
+                        }
+                    }
+                    if r.path.ends_with("/declare") {
+                        assert!(r.request_body_bytes <= 256);
+                    }
+                }
+            }
+            assert_eq!(
+                &downloaded, allowed_downloads,
+                "fallback fetches exactly the open slab and current tails"
+            );
+            assert_eq!(
+                chunks, rows,
+                "registration uses exactly 17 bytes per member"
+            );
+            assert_eq!(
+                claims, 1,
+                "one batched claim for the first successful execution"
+            );
+            assert!(slab_put <= allowance, "slab PUT {slab_put} > {allowance}");
+            assert!(metadata <= 196_608, "metadata {metadata}");
+            assert!(
+                control <= 65_536 + 512 * new_slabs.len() as u64,
+                "control {control}"
+            );
+            assert!(
+                metadata_get <= 196_608,
+                "commit and open-index download {metadata_get}"
+            );
+            assert!(plan.indexes.len() <= 2);
+            eprintln!("fold transfer: {} slabs, {slab_put} slab bytes, {metadata} metadata, {control} control", new_slabs.len());
+        }
+
+        fn settle_now(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            seq: u64,
+        ) {
+            // Wait for real asynchronous delivery with a time bound, rather
+            // than racing a fixed count of reads against hundreds of R2 HEADs.
+            // Use the module's authenticated session client: it refreshes its
+            // device token during long runs without relying on an account JWT.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut renewed = std::time::Instant::now();
+            loop {
+                if renewed.elapsed() >= std::time::Duration::from_secs(10) {
+                    renew(state, target, ks, id);
+                    renewed = std::time::Instant::now();
+                }
+                let status = target.session_status(ks.account_id, id).unwrap();
+                if status["lastSettledTokenSeq"]
+                    .as_u64()
+                    .is_some_and(|n| n >= seq)
+                {
+                    break;
+                }
+                assert!(
+                    status["outboxRefused"]
+                        .as_array()
+                        .is_none_or(|v| v.is_empty()),
+                    "{status}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "settlement did not reach {seq}: {status}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        fn renew(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+        ) {
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref: id,
+                device_seed: ks.device_seed,
+                holder: ks.device_pseudonym,
+                control_head: ks.control_head,
+                account_generation: ks.account_generation,
+            };
+            session::lease_driver::LeaseDriver::load(state.store.as_ref().unwrap(), id, transport)
+                .unwrap()
+                .renew(session_wall_now_ms())
+                .unwrap();
+        }
+
+        fn append(
+            state: &EngramState,
+            id: [u8; 16],
+            stream: &str,
+            payload: Vec<u8>,
+        ) -> session::records::Record {
+            let store = state.store.as_ref().unwrap();
+            let mut record = session::records::Record {
+                stream: stream.into(),
+                offset: 0,
+                bytes: payload,
+            };
+            let appended = store
+                .append_session_record(id, stream, None, record.bytes.len() as u64, |offset| {
+                    let mut framed = record.clone();
+                    framed.offset = offset;
+                    session::records::encode(&framed)
+                })
+                .unwrap();
+            let engram_store::SessionRecordAppend::Appended { offset, .. } = appended else {
+                panic!("unexpected offset mismatch");
+            };
+            record.offset = offset;
+            record
+        }
+
+        // Persist and execute a small-cap plan exactly as the normal publisher
+        // does. The WAL's durable suffix replaces tails only in this planner
+        // fixture; the fixed-cap integration fixture covers the tail uploader.
+        fn fold(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            limits: FoldLimits,
+            proxy: &RecordingProxy,
+            protected_slabs: &mut BTreeSet<String>,
+        ) -> IncrementalFoldPlan {
+            fold_with_downloads(
+                state,
+                target,
+                ks,
+                id,
+                limits,
+                proxy,
+                protected_slabs,
+                &BTreeSet::new(),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn fold_with_downloads(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            limits: FoldLimits,
+            proxy: &RecordingProxy,
+            protected_slabs: &mut BTreeSet<String>,
+            allowed_downloads: &BTreeSet<String>,
+        ) -> IncrementalFoldPlan {
+            let store = state.store.as_ref().unwrap();
+            renew(state, target, ks, id);
+            let status = target.session_status(ks.account_id, id).unwrap();
+            let (old_blob, old) = read_current_session_token(target, ks, id).unwrap().unwrap();
+            let mut body = old.body;
+            protected_slabs.extend(body.tails.iter().map(|r| hex16(&r.object_id)));
+            body.predecessor_token_hash = body.plaintext_hash().unwrap();
+            body.token_seq += 1;
+            if body.tails.is_empty() {
+                body.last_seq = body.last_seq.max(store.session_wal_watermark(id).unwrap());
+            }
+            body.term = status["term"].as_u64().unwrap();
+            body.holder = ks.device_pseudonym;
+            body.control_head = ks.control_head;
+            body.account_generation = ks.account_generation;
+            let header_hash = hex_to_32(status["currentHeaderHash"].as_str().unwrap()).unwrap();
+            let account_claim = target
+                .session_request(
+                    ks.account_id,
+                    &json!({"operation": "session_claim_watermark",
+                "session_ref": id, "account_generation": ks.account_generation}),
+                )
+                .unwrap()["claim_seq"]
+                .as_u64()
+                .unwrap();
+            store
+                .put_writer_claim_seq(
+                    id,
+                    account_claim.max(store.writer_claim_seq(id).unwrap().unwrap_or(0)),
+                )
+                .unwrap();
+            let mut writer = WriterLoop::new_with_claim_seq(
+                id,
+                StoreWalSource::new(store, id),
+                NoTail,
+                std::time::Instant::now(),
+                store.writer_claim_seq(id).unwrap().unwrap_or(0),
+            );
+            let (epoch, bmk) = ks.write_key().unwrap();
+            let interval = read_session_header_interval(target, ks.account_id, id).unwrap();
+            assert!(!interval.is_empty());
+            proxy.take_requests();
+            let (archive, archive_ref) = prepare_header_archive_upload(
+                ks.account_id,
+                ks.keyset_id,
+                epoch,
+                bmk,
+                id,
+                writer.consume_claim_seq(),
+                &engram_core::cloud::token::encode_header_archive(&interval),
+            )
+            .unwrap();
+            let plan = session::state::plan_incremental_fold(
+                target,
+                ks,
+                &body,
+                &mut writer,
+                store,
+                std::slice::from_ref(&archive_ref),
+                limits,
+            )
+            .unwrap();
+            let commit_plaintext = engram_core::commit::SignedSessionCommit::build(
+                plan.state.clone(),
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            )
+            .unwrap()
+            .to_plaintext()
+            .unwrap();
+            assert!(
+                commit_plaintext.len() < 16_352,
+                "stream cardinality must not expand the commit"
+            );
+            body.folded_commit = Some(plan.commit_ref.clone());
+            body.tails.clear();
+            let marker = engram_core::cloud::token::FoldMarker::new(
+                archive_ref.clone(),
+                vec![archive_ref.clone()],
+            )
+            .unwrap();
+            let token = session::writer::build_checkpoint_token(
+                &session::writer::TokenBuildContext {
+                    account_id: ks.account_id,
+                    session_ref: id,
+                    keyset_id: ks.keyset_id,
+                    key_epoch: epoch,
+                    bmk,
+                    holder: ks.device_pseudonym,
+                    predecessor_header_hash: header_hash,
+                },
+                body,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                Some(&marker),
+            )
+            .unwrap();
+            let mut union =
+                engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+                    &token.body,
+                    Some(&marker),
+                )
+                .unwrap();
+            union.extend(
+                session::state::commit_roots(&plan.state)
+                    .iter()
+                    .map(|r| r.object_id),
+            );
+            union.push(token.blob.object_id);
+            union.sort_unstable();
+            union.dedup();
+            assert!(union.len() <= 451);
+            assert!(marker.cumulative_index.len() <= 62);
+            let request = session::writer::token_cas_request(
+                status["term"].as_u64().unwrap(),
+                old_blob.wire_b3(),
+                token,
+                Some(marker),
+                union,
+            );
+            let token_claim = writer.consume_claim_seq();
+            writer.persist_claim_seq(store).unwrap();
+            let (saved, fallback) =
+                persistable_writer_fold(ks, &plan, Some(&archive), &request, token_claim).unwrap();
+            let mut indexes: Vec<_> = plan
+                .state
+                .closed_super_indexes
+                .iter()
+                .chain(plan.state.open_super_index.iter())
+                .chain(plan.state.open_leaf.iter())
+                .map(|r| r.object_id)
+                .collect();
+            indexes.sort_unstable();
+            let mut payload = request.encode_with_index_ids(&indexes).unwrap();
+            payload.extend_from_slice(
+                &store
+                    .get_lease_state(id)
+                    .unwrap()
+                    .unwrap()
+                    .ack_through_seq
+                    .to_le_bytes(),
+            );
+            let mut journal = read_fold_journal(store, id).unwrap();
+            journal.publications.push(FoldPublication {
+                plan: saved.clone(),
+                cas_payload: payload,
+            });
+            write_fold_journal(store, id, &journal).unwrap();
+            store.put_writer_fold_plan(id, &saved, &fallback).unwrap();
+            resume_writer_fold(store, target, ks, id, &saved).unwrap();
+            for (_, index) in &plan.indexes {
+                for entry in &index.entries {
+                    if entry.kind == Kind::Slab {
+                        protected_slabs.insert(hex16(&entry.obj.object_id));
+                    }
+                }
+            }
+            if let Some(r) = &plan.state.open_slab {
+                protected_slabs.insert(hex16(&r.object_id));
+            }
+            transfer(
+                &proxy.take_requests(),
+                ks,
+                &plan,
+                protected_slabs,
+                limits.tail_byte_budget,
+                allowed_downloads,
+            );
+            settle_now(state, target, ks, id, saved.token_seq);
+            target
+                .session_request(
+                    ks.account_id,
+                    &json!({"operation": "session_roots_attest", "session_ref": id,
+                "device": ks.device_pseudonym, "roots": request.protected_union}),
+                )
+                .unwrap();
+            store
+                .put_session_root(&engram_store::SessionRootRow {
+                    session_ref: id,
+                    token_seq: saved.token_seq,
+                    last_verified_token_hash: read_current_session_token(target, ks, id)
+                        .unwrap()
+                        .unwrap()
+                        .1
+                        .body
+                        .plaintext_hash()
+                        .unwrap(),
+                })
+                .unwrap();
+            refresh_writer_claims(store, target, ks, id, session_wall_now_ms()).unwrap();
+            let status = target.session_status(ks.account_id, id).unwrap();
+            assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() <= 62);
+            // Reopen the published archive after the attempt's confirmation.
+            // Exact preservation of the previous interval, plus verification of
+            // each signed link, proves ancestry inductively after every fold
+            // without repeatedly downloading the entire growing archive graph.
+            // The final takeover independently walks that graph end to end.
+            let archive_bytes = session::state::read_reference(
+                target,
+                ks,
+                &archive_ref,
+                engram_core::envelope::ObjectType::TokenHeaderArchive,
+            )
+            .unwrap();
+            let archived =
+                engram_core::cloud::token::decode_header_archive(&archive_bytes).unwrap();
+            assert_eq!(
+                archived, interval,
+                "the published archive must retain every previous signed header"
+            );
+            for encoded in archived {
+                let header = engram_core::cloud::token::AncestryHeader::decode(&encoded).unwrap();
+                assert!(ks
+                    .roster_devices
+                    .iter()
+                    .any(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key)
+                        .is_ok_and(|key| header.verify(&key))));
+            }
+            assert_eq!(
+                verified_session_headers(target, ks, id, &status, Some(saved.token_header_hash))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            plan
+        }
+
+        fn second_device(
+            worker: &engram_worker_harness::WorkerHarness,
+            state: &EngramState,
+        ) -> keystore::Keystore {
+            use engram_worker_harness::V2Credential;
+            let ks = state.enrollment().unwrap();
+            let first = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            let second = ed25519_dalek::SigningKey::from_bytes(&[0xB7; 32]);
+            let holder =
+                engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
+            let mut client = worker.client_for_account(ks.account_id).unwrap();
+            client
+                .mint_worker_token(
+                    ks.account_id,
+                    &first,
+                    ks.control_head,
+                    ks.account_generation,
+                )
+                .unwrap();
+            let record = engram_core::control::sign_record(
+                ks.control_head,
+                ks.control_seq + 1,
+                &first,
+                engram_core::control::RecordBody::RosterAdd {
+                    new_pubkey: second.verifying_key().to_bytes(),
+                    device_pseudonym: holder,
+                    ts: session_wall_now_ms(),
+                },
+            );
+            let head = engram_core::control::record_hash(&record);
+            let reply = client.post_v2(ks.account_id, "roster", &json!({"operation": "control_head_cas", "expected_head": ks.control_head,
+                "new_head": head, "seq": ks.control_seq + 1, "record": engram_core::control::record_to_bytes(&record),
+                "devices": [ks.device_pseudonym, holder]}), V2Credential::WorkerToken).unwrap();
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            let roster = vec![
+                (first.verifying_key().to_bytes(), ks.device_pseudonym),
+                (second.verifying_key().to_bytes(), holder),
+            ];
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .advance_control_root_with_roster(head, ks.control_seq + 1, roster.clone())
+                .unwrap();
+            let mut other = ks;
+            other.device_seed = second.to_bytes();
+            other.device_pseudonym = holder;
+            other.control_head = head;
+            other.control_seq += 1;
+            other.roster_devices = roster;
+            other
+        }
+
+        fn assert_memberships(
+            worker: &engram_worker_harness::WorkerHarness,
+            ks: &keystore::Keystore,
+            plan: &IncrementalFoldPlan,
+            children: &mut BTreeSet<[u8; 16]>,
+        ) {
+            let (db, _) =
+                engram_worker_harness::open_account_do(worker.persist_dir(), ks.account_id)
+                    .unwrap();
+            for (reference, index) in &plan.indexes {
+                let (finalized, rows): (i64, i64) = db.query_row(
+                    "SELECT finalized,(SELECT COUNT(*) FROM v2_index_members WHERE index_id=?1) FROM v2_index_registrations WHERE index_id=?1",
+                    rusqlite::params![reference.object_id.as_slice()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                assert_eq!(finalized, 1);
+                assert_eq!(rows as usize, index.entries.len());
+                if index.level == Level::Leaf {
+                    children.extend(index.entries.iter().map(|e| e.obj.object_id));
+                }
+            }
+            // Read the actual rooted, finalized depth-two relation, not the
+            // planner's proposed union. Old open slabs are intentionally absent:
+            // only immutable indexed slabs and archives must stay protected.
+            let mut statement = db.prepare("SELECT p.object_id FROM (SELECT object_id FROM v2_session_roots UNION SELECT m.child_id FROM v2_index_members m JOIN v2_index_registrations i ON i.index_id=m.index_id AND i.finalized=1 JOIN v2_session_roots r ON r.object_id=m.index_id UNION SELECT c.child_id FROM v2_index_members c JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0 JOIN v2_index_members s ON s.child_id=c.index_id JOIN v2_index_registrations t ON t.index_id=s.index_id AND t.finalized=1 AND t.level=1 JOIN v2_session_roots r ON r.object_id=s.index_id) p JOIN v2_objects o ON o.object_id=p.object_id AND o.state=1").unwrap();
+            let protected: BTreeSet<Vec<u8>> = statement
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for id in children.iter() {
+                assert!(
+                    protected.contains(id.as_slice()),
+                    "lost indexed child protection: {}",
+                    hex16(id)
+                );
+            }
+        }
+
+        fn replay(
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+        ) -> Vec<session::records::Record> {
+            let (_, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
+            session::records::decode(&session::state::read_bytes(target, ks, &token.body).unwrap())
+                .unwrap()
+        }
+
+        fn seed_object(
+            state: &EngramState,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            raw: &[u8],
+        ) -> (TailUpload, engram_core::commit::ObjRef) {
+            let store = state.store.as_ref().unwrap();
+            let seq = store.writer_claim_seq(id).unwrap().unwrap_or(0) + 1;
+            store.put_writer_claim_seq(id, seq).unwrap();
+            let object_id = blake3::hash(&[id.as_slice(), &seq.to_le_bytes(), b"fixture"].concat())
+                .as_bytes()[..16]
+                .try_into()
+                .unwrap();
+            let (epoch, bmk) = ks.write_key().unwrap();
+            let wire = engram_core::envelope::seal(
+                &bmk,
+                &engram_core::envelope::ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    object_id,
+                    object_type: engram_core::envelope::ObjectType::Slab,
+                    key_epoch: epoch,
+                    encoding: engram_core::envelope::Encoding::Raw,
+                },
+                &[0; 24],
+                raw,
+            )
+            .unwrap();
+            let reference = engram_core::commit::ObjRef {
+                object_id,
+                digest: *blake3::hash(raw).as_bytes(),
+                encoding_id: 0,
+                key_epoch: epoch,
+                raw_len: raw.len() as u64,
+                wire_len: wire.len() as u64,
+                wire_b3: *blake3::hash(&wire).as_bytes(),
+            };
+            (
+                TailUpload {
+                    object_id,
+                    session_ref: id,
+                    claim_seq: seq,
+                    first_seq: 0,
+                    last_seq: 0,
+                    bytes: wire,
+                },
+                reference,
+            )
+        }
+
+        fn checkpoint(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            commit: engram_core::commit::CommitRef,
+            tails: Vec<engram_core::commit::ObjRef>,
+            last_seq: u64,
+        ) {
+            renew(state, target, ks, id);
+            let status = target.session_status(ks.account_id, id).unwrap();
+            let (blob, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
+            let mut body = token.body;
+            body.predecessor_token_hash = body.plaintext_hash().unwrap();
+            body.token_seq += 1;
+            body.folded_commit = Some(commit.clone());
+            body.tails = tails;
+            body.last_seq = last_seq;
+            let (epoch, bmk) = ks.write_key().unwrap();
+            let built = session::writer::build_checkpoint_token(
+                &session::writer::TokenBuildContext {
+                    account_id: ks.account_id,
+                    session_ref: id,
+                    keyset_id: ks.keyset_id,
+                    key_epoch: epoch,
+                    bmk,
+                    holder: ks.device_pseudonym,
+                    predecessor_header_hash: hex_to_32(
+                        status["currentHeaderHash"].as_str().unwrap(),
+                    )
+                    .unwrap(),
+                },
+                body,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                None,
+            )
+            .unwrap();
+            let commit_state = session::state::read_commit(target, ks, &commit).unwrap();
+            let mut union =
+                engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+                    &built.body,
+                    None,
+                )
+                .unwrap();
+            union.extend(
+                session::state::commit_roots(&commit_state)
+                    .iter()
+                    .map(|r| r.object_id),
+            );
+            union.push(built.blob.object_id);
+            union.sort_unstable();
+            union.dedup();
+            let request = session::writer::token_cas_request(
+                status["term"].as_u64().unwrap(),
+                blob.wire_b3(),
+                built,
+                None,
+                union,
+            );
+            let store = state.store.as_ref().unwrap();
+            let seq = store.writer_claim_seq(id).unwrap().unwrap() + 1;
+            store.put_writer_claim_seq(id, seq).unwrap();
+            target
+                .put_session_fold_batch(
+                    ks.account_id,
+                    ks.account_generation,
+                    &[TailUpload {
+                        object_id: request.new_blob.object_id,
+                        session_ref: id,
+                        claim_seq: seq,
+                        first_seq: 0,
+                        last_seq: 0,
+                        bytes: request.new_blob.wire.clone(),
+                    }],
+                )
+                .unwrap();
+            let mut index_ids: Vec<_> = commit_state
+                .closed_super_indexes
+                .iter()
+                .chain(commit_state.open_super_index.iter())
+                .chain(commit_state.open_leaf.iter())
+                .map(|r| r.object_id)
+                .collect();
+            index_ids.sort_unstable();
+            let mut payload = request.encode_with_index_ids(&index_ids).unwrap();
+            payload.extend_from_slice(&0u64.to_le_bytes());
+            let token_seq = request.ancestry_header.body.token_seq;
+            target.session_request(ks.account_id, &json!({"operation": "token_head_cas", "session_ref": id,
+                "object_id": request.new_blob.object_id, "holder": ks.device_pseudonym, "term": body_term(&status),
+                "expected_seq": token_seq - 1, "seq": token_seq, "blob_b3": request.new_blob.wire_b3(),
+                "header_hash": request.ancestry_header.hash().unwrap(), "outbox_payload": payload })).unwrap();
+            settle_now(state, target, ks, id, token_seq);
+            target
+                .session_request(
+                    ks.account_id,
+                    &json!({"operation": "session_roots_attest", "session_ref": id,
+                "device": ks.device_pseudonym, "roots": request.protected_union}),
+                )
+                .unwrap();
+        }
+        fn body_term(status: &serde_json::Value) -> u64 {
+            status["term"].as_u64().unwrap()
+        }
+
+        fn seed_layout(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            leaf_children: usize,
+            super_leaves: usize,
+            open: Option<&session::records::Record>,
+        ) -> engram_core::commit::CommitRef {
+            use engram_core::commit::{
+                CommitRef, SessionCommit, SessionIndex, SessionIndexEntry, SignedSessionCommit,
+            };
+            let mut uploads = Vec::new();
+            let mut indexes = Vec::new();
+            let mut entries = Vec::new();
+            for _ in 0..leaf_children {
+                // Empty record streams make a large valid metadata layout
+                // inexpensive. Each immutable child has a real, distinct claim.
+                let (upload, obj) = seed_object(state, ks, id, &[]);
+                uploads.push(upload);
+                entries.push(SessionIndexEntry {
+                    kind: Kind::Slab,
+                    obj,
+                });
+            }
+            let leaf = SessionIndex {
+                level: Level::Leaf,
+                entries,
+            };
+            let (upload, leaf_ref) = seed_object(state, ks, id, &leaf.encode().unwrap());
+            uploads.push(upload);
+            indexes.push((leaf_ref.clone(), leaf));
+            let mut leaves = Vec::new();
+            for _ in 0..super_leaves {
+                let leaf = SessionIndex {
+                    level: Level::Leaf,
+                    entries: vec![],
+                };
+                let (upload, obj) = seed_object(state, ks, id, &leaf.encode().unwrap());
+                uploads.push(upload);
+                indexes.push((obj.clone(), leaf));
+                leaves.push(SessionIndexEntry {
+                    kind: Kind::LeafIndex,
+                    obj,
+                });
+            }
+            let super_index = SessionIndex {
+                level: Level::Super,
+                entries: leaves,
+            };
+            let super_ref = if super_leaves == 0 {
+                None
+            } else {
+                let (upload, obj) = seed_object(state, ks, id, &super_index.encode().unwrap());
+                uploads.push(upload);
+                indexes.push((obj.clone(), super_index));
+                Some(obj)
+            };
+            let open_slab = open.map(|r| {
+                let (mut upload, obj) =
+                    seed_object(state, ks, id, &session::records::encode(r).unwrap());
+                upload.first_seq = 1;
+                upload.last_seq = 1;
+                uploads.push(upload);
+                obj
+            });
+            let signed = SignedSessionCommit::build(
+                SessionCommit {
+                    folded_seq: u64::from(open.is_some()),
+                    retention_floor: 1,
+                    closed_super_indexes: vec![],
+                    open_super_index: super_ref,
+                    open_leaf: Some(leaf_ref),
+                    open_slab,
+                },
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+            )
+            .unwrap();
+            let (upload, obj) = seed_object(state, ks, id, &signed.to_plaintext().unwrap());
+            uploads.push(upload);
+            for (at, (r, i)) in indexes.iter().enumerate() {
+                if at % 30 == 0 {
+                    renew(state, target, ks, id);
+                }
+                target
+                    .declare_session_index(ks, id, r.object_id, i)
+                    .unwrap();
+            }
+            for chunk in uploads.chunks(100) {
+                renew(state, target, ks, id);
+                target
+                    .put_session_fold_batch(ks.account_id, ks.account_generation, chunk)
+                    .unwrap();
+            }
+            for (at, (r, i)) in indexes.iter().enumerate() {
+                if at % 30 == 0 {
+                    renew(state, target, ks, id);
+                }
+                target
+                    .finalize_session_index(ks, id, r.object_id, i)
+                    .unwrap();
+            }
+            let reference = CommitRef {
+                object_id: obj.object_id,
+                commit_hash: signed.commit_hash().unwrap(),
+                key_epoch: obj.key_epoch,
+                encoding_id: obj.encoding_id,
+            };
+            checkpoint(
+                state,
+                target,
+                ks,
+                id,
+                reference.clone(),
+                vec![],
+                u64::from(open.is_some()),
+            );
+            reference
+        }
+
+        #[test]
+        fn scaled_449_slab_backlog_stops_at_256_tails_drains_successive_folds_and_handoff_real_worker(
+        ) {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-backlog449!";
+            let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            state
+                .drive_session_writer_once(&target, &ks, id, true)
+                .unwrap();
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let mut expected = Vec::new();
+            let overhead = session::records::encode(&session::records::Record {
+                stream: "host".into(),
+                offset: 0,
+                bytes: vec![],
+            })
+            .unwrap()
+            .len();
+            for at in 0..449 {
+                expected.push(append(&state, id, "host", vec![at as u8; 512 - overhead]));
+            }
+            let store = state.store.as_ref().unwrap();
+            assert_eq!(store.session_wal_watermark(id).unwrap(), 449);
+            let (epoch, bmk) = ks.write_key().unwrap();
+            let mut rounds = 0;
+            let mut slabs = BTreeSet::new();
+            let mut children = BTreeSet::new();
+            for expected_count in [256, 193] {
+                renew(&state, &target, &ks, id);
+                let (_, token) = read_current_session_token(&target, &ks, id)
+                    .unwrap()
+                    .unwrap();
+                let mut writer = WriterLoop::new_with_fold_state(
+                    id,
+                    StoreWalSource::new(store, id),
+                    session::lease_driver::CloudTailUploader {
+                        target: target.clone(),
+                        account_id: ks.account_id,
+                        account_generation: ks.account_generation,
+                        keyset_id: ks.keyset_id,
+                        key_epoch: epoch,
+                        bmk,
+                    },
+                    std::time::Instant::now(),
+                    store.writer_claim_seq(id).unwrap().unwrap(),
+                    token.body.last_seq,
+                    session::writer::PersistedFoldState {
+                        barrier_count: 0,
+                        tail_bytes: 0,
+                        last_fold_unix_ms: session_wall_now_ms(),
+                    },
+                    512,
+                );
+                writer
+                    .begin_lease_term(store, token.body.last_seq, token.body.tails.len())
+                    .unwrap();
+                writer.barrier().unwrap();
+                proxy.take_requests();
+                assert_eq!(
+                    writer
+                        .upload_after_barrier(store, std::time::Instant::now())
+                        .unwrap(),
+                    expected_count
+                );
+                assert_eq!(writer.durable_watermark(), 449);
+                let completed = writer.take_completed_uploads();
+                assert_eq!(completed.len(), expected_count);
+                let through = completed.last().unwrap().last_seq;
+                let mut body = token.body.clone();
+                writer.extend_checkpoint(&mut body, &completed, epoch);
+                assert!(body.tails.len() <= 256);
+                let claims = proxy.take_requests();
+                assert_eq!(
+                    claims
+                        .iter()
+                        .filter_map(|r| r.json_body.as_ref())
+                        .filter(|b| b["operation"] == "session_claim_batch")
+                        .flat_map(|b| b["claims"].as_array().unwrap())
+                        .filter(|c| c["session_provenance"]["first_seq"].as_u64().unwrap() > 0)
+                        .count(),
+                    expected_count
+                );
+                checkpoint(
+                    &state,
+                    &target,
+                    &ks,
+                    id,
+                    token.body.folded_commit.unwrap(),
+                    body.tails,
+                    through,
+                );
+                let plan = fold(
+                    &state,
+                    &target,
+                    &ks,
+                    id,
+                    FoldLimits {
+                        tail_byte_budget: 512,
+                        ..FoldLimits::production()
+                    },
+                    &proxy,
+                    &mut slabs,
+                );
+                assert_eq!(plan.state.folded_seq, through);
+                assert!(
+                    plan.indexes
+                        .iter()
+                        .flat_map(|(_, i)| &i.entries)
+                        .filter(|e| e.kind == Kind::Slab
+                            && plan.uploads.iter().any(|u| u.object_id == e.obj.object_id))
+                        .count()
+                        <= 257
+                );
+                assert_memberships(&worker, &ks, &plan, &mut children);
+                rounds += 1;
+            }
+            assert_eq!(rounds, 2);
+            assert_eq!(
+                store
+                    .writer_fold_watermarks(id)
+                    .unwrap()
+                    .unwrap()
+                    .covered_through,
+                449
+            );
+            assert_eq!(
+                state.session_handoff(&params).unwrap()["leaseState"],
+                "inactive"
+            );
+            assert_eq!(replay(&target, &ks, id), expected);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn empty_wal_second_device_fallback_fetches_only_open_slab_and_tails_real_worker() {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-fallback!!!";
+            let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            state
+                .drive_session_writer_once(&target, &ks, id, true)
+                .unwrap();
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let limits = FoldLimits {
+                tail_byte_budget: 512,
+                ..FoldLimits::production()
+            };
+            let mut expected = Vec::new();
+            let mut slabs = BTreeSet::new();
+            for _ in 0..4 {
+                expected.push(append(&state, id, "host", vec![0xA5; 300]));
+            }
+            let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
+            for _ in 0..2 {
+                expected.push(append(&state, id, "host", vec![0xB7; 20]));
+                state
+                    .drive_session_writer_once(&target, &ks, id, false)
+                    .unwrap();
+            }
+            let (_, token) = read_current_session_token(&target, &ks, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(token.body.tails.len(), 2);
+            let allowed: BTreeSet<_> = token
+                .body
+                .tails
+                .iter()
+                .chain(plan.state.open_slab.iter())
+                .map(|r| hex16(&r.object_id))
+                .collect();
+            slabs.extend(allowed.iter().cloned());
+            let other_ks = second_device(&worker, &state);
+            let (other_path, other) = ceremony_test_state();
+            other
+                .keystore
+                .as_ref()
+                .unwrap()
+                .store_recovered(&other_ks)
+                .unwrap();
+            other.session_register(&params).unwrap();
+            let other_target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            other_target.ensure_worker_token(&other_ks).unwrap();
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: other_target.clone(),
+                account_id: other_ks.account_id,
+                session_ref: id,
+                device_seed: other_ks.device_seed,
+                holder: other_ks.device_pseudonym,
+                control_head: other_ks.control_head,
+                account_generation: other_ks.account_generation,
+            };
+            session::lease_driver::LeaseDriver::load(other.store.as_ref().unwrap(), id, transport)
+                .unwrap()
+                .acquire(true)
+                .unwrap();
+            other
+                .complete_takeover_verify(&other_target, &other_ks, id)
+                .unwrap();
+            session_fix_pub(&other, id, engram_store::LeasePubOk::Ok);
+            // A device may have verified the cloud head without retaining any
+            // payload cache. Remove only this fixture's local WAL; keep the
+            // verified coverage and imported producer offsets.
+            let db = rusqlite::Connection::open(other_path.join("store.db")).unwrap();
+            db.execute(
+                "DELETE FROM session_wal_records WHERE session_ref=?1",
+                rusqlite::params![id.as_slice()],
+            )
+            .unwrap();
+            assert!(other
+                .store
+                .as_ref()
+                .unwrap()
+                .read_session_wal(id, 1, 6)
+                .is_err());
+            fold_with_downloads(
+                &other,
+                &other_target,
+                &other_ks,
+                id,
+                limits,
+                &proxy,
+                &mut slabs,
+                &allowed,
+            );
+            assert_eq!(replay(&other_target, &other_ks, id), expected);
+            drop(other);
+            drop(state);
+            std::fs::remove_dir_all(other_path).unwrap();
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn full_open_leaf_and_maximum_input_metadata_and_control_worst_cases_real_worker() {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-worst-cases";
+            let Some((worker, path, state, target, _params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            state
+                .drive_session_writer_once(&target, &ks, id, true)
+                .unwrap();
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let full_leaf_commit = seed_layout(&state, &target, &ks, id, 447, 0, None);
+            let interval_count = read_session_header_interval(&target, ks.account_id, id)
+                .unwrap()
+                .len();
+            for _ in interval_count..64 {
+                checkpoint(
+                    &state,
+                    &target,
+                    &ks,
+                    id,
+                    full_leaf_commit.clone(),
+                    vec![],
+                    0,
+                );
+            }
+            assert_eq!(
+                read_session_header_interval(&target, ks.account_id, id)
+                    .unwrap()
+                    .len(),
+                64
+            );
+            let mut slabs = BTreeSet::new();
+            let full = fold(
+                &state,
+                &target,
+                &ks,
+                id,
+                FoldLimits::production(),
+                &proxy,
+                &mut slabs,
+            );
+            assert_eq!(full.indexes.len(), 1);
+            assert_eq!(full.indexes[0].1.entries.len(), 448);
+            let overhead = session::records::encode(&session::records::Record {
+                stream: "host".into(),
+                offset: 0,
+                bytes: vec![],
+            })
+            .unwrap()
+            .len();
+            let open = append(&state, id, "host", vec![0; 512 - overhead]);
+            let commit = seed_layout(&state, &target, &ks, id, 448, 447, Some(&open));
+            // Fill the preceding interval before adding the maximum tail input.
+            // One final checkpoint then supplies the 64th header and 256 tails;
+            // repeatedly attesting those same tails is not part of this fixture.
+            let interval_count = read_session_header_interval(&target, ks.account_id, id)
+                .unwrap()
+                .len();
+            for _ in interval_count..63 {
+                checkpoint(&state, &target, &ks, id, commit.clone(), vec![], 1);
+            }
+            let mut uploads = Vec::new();
+            let mut tails = Vec::new();
+            let mut expected = vec![open];
+            for at in 0..256 {
+                let record = append(&state, id, "host", vec![at as u8; 512 - overhead]);
+                let (mut upload, reference) =
+                    seed_object(&state, &ks, id, &session::records::encode(&record).unwrap());
+                upload.first_seq = at + 2;
+                upload.last_seq = at + 2;
+                uploads.push(upload);
+                tails.push(reference);
+                expected.push(record);
+            }
+            for chunk in uploads.chunks(64) {
+                renew(&state, &target, &ks, id);
+                target
+                    .put_session_fold_batch(ks.account_id, ks.account_generation, chunk)
+                    .unwrap();
+            }
+            // Exactly 64 signed headers in the archive, including a token with
+            // the maximum 256 tails. These checkpoints create no new slab.
+            checkpoint(&state, &target, &ks, id, commit.clone(), tails, 257);
+            assert_eq!(
+                read_session_header_interval(&target, ks.account_id, id)
+                    .unwrap()
+                    .len(),
+                64
+            );
+            let plan = fold(
+                &state,
+                &target,
+                &ks,
+                id,
+                FoldLimits {
+                    tail_byte_budget: 512,
+                    ..FoldLimits::production()
+                },
+                &proxy,
+                &mut slabs,
+            );
+            assert_eq!(plan.indexes.len(), 2);
+            assert!(plan
+                .indexes
+                .iter()
+                .any(|(_, i)| i.level == Level::Leaf && i.entries.len() == 257));
+            assert!(plan
+                .indexes
+                .iter()
+                .any(|(_, i)| i.level == Level::Super && i.entries.len() == 448));
+            let saved = read_fold_journal(state.store.as_ref().unwrap(), id).unwrap();
+            assert!(
+                saved.publications.is_empty(),
+                "settled plan journal is retired"
+            );
+            assert_eq!(replay(&target, &ks, id), expected);
+            let mut children = BTreeSet::new();
+            assert_memberships(&worker, &ks, &plan, &mut children);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        fn prime_fold_timer(state: &EngramState, id: [u8; 16]) {
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .put_writer_fold_state(&engram_store::WriterFoldState {
+                    session_ref: id,
+                    barrier_count: 0,
+                    tail_bytes: 0,
+                    last_fold_unix_ms: session_wall_now_ms(),
+                })
+                .unwrap();
+        }
+
+        fn measured_production_fold(
+            state: &EngramState,
+            target: &cloud::CloudTarget,
+            ks: &keystore::Keystore,
+            id: [u8; 16],
+            proxy: &RecordingProxy,
+        ) -> IncrementalFoldPlan {
+            renew(state, target, ks, id);
+            // Publish tails outside the fold-attempt window. Their retained WAL
+            // records, not tail readback, must provide the subsequent fold input.
+            let store = state.store.as_ref().unwrap();
+            let durable = store.session_wal_watermark(id).unwrap();
+            for _ in 0..3 {
+                state
+                    .drive_session_writer_once(target, ks, id, false)
+                    .unwrap();
+                if let Some((_, token)) = read_current_session_token(target, ks, id).unwrap() {
+                    wait_for_session_settlement(target, ks, id, token.body.token_seq);
+                    refresh_writer_claims(store, target, ks, id, session_wall_now_ms()).unwrap();
+                    if token.body.last_seq == durable {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                read_current_session_token(target, ks, id)
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .body
+                    .last_seq,
+                durable
+            );
+            let old = read_current_session_token(target, ks, id)
+                .unwrap()
+                .and_then(|(_, t)| t.body.folded_commit)
+                .map(|r| session::state::read_commit(target, ks, &r).unwrap());
+            proxy.take_requests();
+            state
+                .drive_session_writer_once(target, ks, id, true)
+                .unwrap();
+            let requests = proxy.take_requests();
+            let saved = read_fold_journal(state.store.as_ref().unwrap(), id)
+                .unwrap()
+                .publications
+                .last()
+                .unwrap()
+                .plan
+                .clone();
+            let (_, token) = read_current_session_token(target, ks, id).unwrap().unwrap();
+            let commit_ref = token.body.folded_commit.unwrap();
+            let plan = IncrementalFoldPlan {
+                previous_folded_seq: saved.covered_through,
+                state: session::state::read_commit(target, ks, &commit_ref).unwrap(),
+                commit_ref,
+                uploads: saved
+                    .objects
+                    .iter()
+                    .map(|o| TailUpload {
+                        object_id: o.object_id,
+                        session_ref: id,
+                        claim_seq: o.claim_seq,
+                        first_seq: o.first_seq,
+                        last_seq: o.last_seq,
+                        bytes: vec![],
+                    })
+                    .collect(),
+                indexes: fold_plan_indexes(ks, &saved)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, index)| {
+                        let obj = saved.objects.iter().find(|o| o.object_id == id).unwrap();
+                        (
+                            engram_core::commit::ObjRef {
+                                object_id: id,
+                                digest: obj.raw_b3,
+                                encoding_id: 0,
+                                key_epoch: obj.key_epoch as u32,
+                                raw_len: obj.raw_len,
+                                wire_len: obj.wire_len,
+                                wire_b3: obj.wire_b3,
+                            },
+                            index,
+                        )
+                    })
+                    .collect(),
+                input_first_seq: saved.retention_floor,
+                input_records: vec![],
+            };
+            let mut slabs: BTreeSet<_> = plan
+                .indexes
+                .iter()
+                .flat_map(|(_, i)| &i.entries)
+                .filter(|e| e.kind == Kind::Slab)
+                .map(|e| hex16(&e.obj.object_id))
+                .collect();
+            slabs.extend(plan.state.open_slab.iter().map(|r| hex16(&r.object_id)));
+            slabs.extend(
+                old.iter()
+                    .flat_map(|s| &s.open_slab)
+                    .map(|r| hex16(&r.object_id)),
+            );
+            transfer(
+                &requests,
+                ks,
+                &plan,
+                &slabs,
+                session::writer::TAIL_BYTE_BUDGET,
+                &BTreeSet::new(),
+            );
+            plan
+        }
+
+        #[test]
+        fn near_limit_open_slab_uses_real_sealed_wire_allowance_real_worker() {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-open-limit!";
+            let Some((_worker, path, state, target, _params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            prime_fold_timer(&state, id);
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let overhead = session::records::encode(&session::records::Record {
+                stream: "host".into(),
+                offset: 0,
+                bytes: vec![],
+            })
+            .unwrap()
+            .len();
+            let expected = append(
+                &state,
+                id,
+                "host",
+                vec![0xA5; session::writer::TAIL_BYTE_BUDGET - overhead],
+            );
+            let plan = measured_production_fold(&state, &target, &ks, id, &proxy);
+            assert_eq!(
+                plan.state.open_slab.as_ref().unwrap().raw_len as usize,
+                session::writer::TAIL_BYTE_BUDGET
+            );
+            assert_eq!(replay(&target, &ks, id), vec![expected]);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn retention_after_cas_crash_keeps_open_records_and_next_fold_downloads_no_slab_real_worker(
+        ) {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-retention!!";
+            let Some((_worker, path, mut state, target, _params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            prime_fold_timer(&state, id);
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let mut expected = Vec::new();
+            for at in 0..5 {
+                expected.push(append(&state, id, "host", vec![at; 100]));
+            }
+            state
+                .drive_session_writer_once(&target, &ks, id, false)
+                .unwrap();
+            assert!(
+                state
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .read_session_wal(id, 1, 5)
+                    .is_ok(),
+                "tail upload must retain the WAL"
+            );
+            WRITER_FOLD_CRASH.with(|p| p.set(Some("after_cas")));
+            let error = state
+                .drive_session_writer_once(&target, &ks, id, true)
+                .err()
+                .expect("injected crash must be reached");
+            WRITER_FOLD_CRASH.with(|p| p.set(None));
+            assert!(error.1.contains("after_cas"), "{error:?}");
+            let pending = state
+                .store
+                .as_ref()
+                .unwrap()
+                .pending_writer_fold_plan(id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending.last_seq, 5);
+            assert!(pending.retention_floor < pending.last_seq);
+            state.store.take();
+            state.store = Some(
+                engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap(),
+            );
+            reconcile_pending_fold(state.store.as_ref().unwrap(), &target, &ks, id).unwrap();
+            let store = state.store.as_ref().unwrap();
+            let marks = store.writer_fold_watermarks(id).unwrap().unwrap();
+            assert_eq!(marks.covered_through, 5);
+            assert_eq!(marks.retention_floor, pending.retention_floor);
+            let retained = session::records::decode(
+                &store
+                    .read_session_wal(id, marks.retention_floor, marks.covered_through)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(retained, expected[(marks.retention_floor - 1) as usize..]);
+            expected.push(append(&state, id, "host", vec![9; 100]));
+            measured_production_fold(&state, &target, &ks, id, &proxy);
+            assert_eq!(replay(&target, &ks, id), expected);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn upload_cursor_restart_uploads_only_new_suffix_with_retained_wal_real_worker() {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-upload-curs";
+            let Some((_worker, path, mut state, target, _params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            prime_fold_timer(&state, id);
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let mut expected = Vec::new();
+            for at in 0..4 {
+                expected.push(append(&state, id, "host", vec![at; 100]));
+                state
+                    .drive_session_writer_once(&target, &ks, id, false)
+                    .unwrap();
+            }
+            let (_, token) = read_current_session_token(&target, &ks, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(token.body.tails.len(), 4);
+            assert!(token.body.folded_commit.is_none());
+            assert!(state
+                .store
+                .as_ref()
+                .unwrap()
+                .read_session_wal(id, 1, 4)
+                .is_ok());
+            state.store.take();
+            state.store = Some(
+                engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap(),
+            );
+            expected.push(append(&state, id, "host", vec![9; 100]));
+            proxy.take_requests();
+            state
+                .drive_session_writer_once(&target, &ks, id, false)
+                .unwrap();
+            let requests = proxy.take_requests();
+            let claims: Vec<_> = requests
+                .iter()
+                .filter_map(|r| r.json_body.as_ref())
+                .filter(|b| b["operation"] == "session_claim_batch")
+                .flat_map(|b| b["claims"].as_array().unwrap())
+                .collect();
+            // One tail claim and one token claim. The tail must cover only seq 5,
+            // even though sequences 1..4 are still available in the local WAL.
+            let put_ids: BTreeSet<_> = requests
+                .iter()
+                .filter(|r| r.method == "PUT")
+                .map(|r| r.path.trim_start_matches("/o/").to_owned())
+                .collect();
+            for old in &token.body.tails {
+                assert!(
+                    !put_ids.contains(&hex16(&old.object_id)),
+                    "retained tails must not upload again"
+                );
+            }
+            let tail: Vec<_> = claims
+                .iter()
+                .filter(|c| {
+                    c["session_provenance"]["first_seq"].as_u64().unwrap() > 0
+                        && put_ids.contains(c["object_id"].as_str().unwrap())
+                })
+                .collect();
+            assert_eq!(
+                tail.iter()
+                    .map(|c| c["object_id"].as_str().unwrap())
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                1
+            );
+            for claim in &tail {
+                assert_eq!(claim["session_provenance"]["first_seq"], 5);
+                assert_eq!(claim["session_provenance"]["last_seq"], 5);
+            }
+            let suffix_id = tail[0]["object_id"].as_str().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method == "PUT" && r.path == format!("/o/{suffix_id}"))
+                    .count(),
+                1,
+                "the tail's finalization re-claim must not upload its payload twice"
+            );
+            measured_production_fold(&state, &target, &ks, id, &proxy);
+            assert_eq!(replay(&target, &ks, id), expected);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn scaled_513_slabs_200_folds_and_512_labels_replay_across_handoff_and_takeover_real_worker(
+        ) {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-scale-0513!";
+            let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            state
+                .drive_session_writer_once(&target, &ks, id, true)
+                .unwrap();
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let limits = FoldLimits {
+                tail_byte_budget: 512,
+                fanout: 8,
+                slots: 128,
+            };
+            let mut slabs = BTreeSet::new();
+            let mut children = BTreeSet::new();
+            let mut expected = Vec::new();
+            let mut rollover = false;
+            for _ in 0..18 {
+                let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
+                assert!(plan.state.open_slab.is_none());
+                assert_memberships(&worker, &ks, &plan, &mut children);
+            }
+            let archive_only_state = read_current_session_token(&target, &ks, id)
+                .unwrap()
+                .unwrap()
+                .1
+                .body
+                .folded_commit
+                .unwrap();
+            let archive_only_commit =
+                session::state::read_commit(&target, &ks, &archive_only_state).unwrap();
+            assert_eq!(
+                session::state::read_index(
+                    &target,
+                    &ks,
+                    archive_only_commit.open_super_index.as_ref().unwrap(),
+                    Level::Super
+                )
+                .unwrap()
+                .entries
+                .len(),
+                2,
+                "scaled archive-only folds close leaves through the real planner"
+            );
+            for turn in 0..210u64 {
+                for lane in 0..3u64 {
+                    let label =
+                        hex32(blake3::hash(&((turn * 3 + lane) % 512).to_le_bytes()).as_bytes());
+                    expected.push(append(
+                        &state,
+                        id,
+                        &label,
+                        [turn.to_le_bytes().to_vec(), vec![lane as u8; 292]].concat(),
+                    ));
+                }
+                let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
+                assert_memberships(&worker, &ks, &plan, &mut children);
+                rollover |= !plan.state.closed_super_indexes.is_empty();
+            }
+            assert!(
+                children
+                    .iter()
+                    .filter(|id| slabs.contains(&hex16(id)))
+                    .count()
+                    > 512,
+                "indexed full slab ids, not record or replaced-open-slab count"
+            );
+            assert!(rollover, "super slot rollover must execute");
+            assert!(
+                expected
+                    .iter()
+                    .map(|r| &r.stream)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    >= 512
+            );
+            assert_eq!(replay(&target, &ks, id), expected);
+            assert_eq!(
+                state.session_handoff(&params).unwrap()["leaseState"],
+                "inactive"
+            );
+            let status = target.session_status(ks.account_id, id).unwrap();
+            assert!(
+                verified_session_headers(&target, &ks, id, &status, None)
+                    .unwrap()
+                    .len()
+                    >= 211
+            );
+            // A fresh WAL exercises takeover decoding and imports every exact
+            // per-stream offset, rather than relying on the original store.
+            let other_ks = second_device(&worker, &state);
+            let (other_path, other) = ceremony_test_state();
+            other
+                .keystore
+                .as_ref()
+                .unwrap()
+                .store_recovered(&other_ks)
+                .unwrap();
+            let other_target =
+                cloud::CloudTarget::new(target.base_url.clone(), target.jwt.clone(), None);
+            other.session_register(&params).unwrap();
+            session_fix_acquire(&other, &other_target, id);
+            assert_ne!(ks.device_pseudonym, other_ks.device_pseudonym);
+            assert_eq!(replay(&other_target, &other_ks, id), expected);
+            let mut offsets = std::collections::BTreeMap::new();
+            for record in &expected {
+                let offset = offsets.entry(record.stream.clone()).or_insert(0u64);
+                assert_eq!(
+                    record.offset, *offset,
+                    "producer offset advances exactly across folds"
+                );
+                *offset += record.bytes.len() as u64;
+            }
+            assert_eq!(
+                other
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .session_stream_offsets(id)
+                    .unwrap(),
+                offsets
+            );
+            drop(other);
+            drop(state);
+            std::fs::remove_dir_all(other_path).unwrap();
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn archive_only_1025_folds_close_two_full_fanout_leaves_then_mixed_rollover_real_worker() {
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *b"fold-archive1025";
+            let Some((worker, path, state, target, params)) = session_fix_worker(id) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, id);
+            session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+            let ks = state.enrollment().unwrap();
+            state
+                .drive_session_writer_once(&target, &ks, id, true)
+                .unwrap();
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            target.ensure_worker_token(&ks).unwrap();
+            let mut slabs = BTreeSet::new();
+            let mut children = BTreeSet::new();
+            let mut closed = 0;
+            for _ in 0..1025 {
+                let plan = fold(
+                    &state,
+                    &target,
+                    &ks,
+                    id,
+                    FoldLimits::production(),
+                    &proxy,
+                    &mut slabs,
+                );
+                assert_memberships(&worker, &ks, &plan, &mut children);
+                assert!(plan.state.open_slab.is_none());
+                assert!(plan
+                    .indexes
+                    .iter()
+                    .all(|(_, i)| i.entries.iter().all(|e| e.kind != Kind::Slab)));
+                if plan.indexes.len() == 2 {
+                    closed += 1;
+                }
+            }
+            assert_eq!(closed, 2);
+            // Continue with a small slab budget but the real 448-child fanout:
+            // archives and slabs jointly close the next leaf.
+            let limits = FoldLimits {
+                tail_byte_budget: 128,
+                ..FoldLimits::production()
+            };
+            let mut expected = Vec::new();
+            let mut mixed_closed = false;
+            for _ in 0..110 {
+                for _ in 0..3 {
+                    expected.push(append(&state, id, "host", vec![0xA5; 80]));
+                }
+                let plan = fold(&state, &target, &ks, id, limits, &proxy, &mut slabs);
+                assert_memberships(&worker, &ks, &plan, &mut children);
+                mixed_closed |= plan.indexes.len() == 2;
+            }
+            assert!(mixed_closed);
+            assert_eq!(replay(&target, &ks, id), expected);
+            assert_eq!(
+                state.session_handoff(&params).unwrap()["leaseState"],
+                "inactive"
+            );
+            let status = target.session_status(ks.account_id, id).unwrap();
+            assert!(
+                verified_session_headers(&target, &ks, id, &status, None)
+                    .unwrap()
+                    .len()
+                    >= 1136
+            );
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn production_fold_limits_are_the_fixed_protocol_constants() {
+        assert_eq!(
+            session::state::FoldLimits::production(),
+            session::state::FoldLimits {
+                tail_byte_budget: 3 * 1024 * 1024,
+                fanout: 448,
+                slots: 128,
+            }
+        );
     }
 
     #[test]

@@ -47,11 +47,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return None;
     }
     let challenge = req.method() == Method::Get && path.ends_with("/sync-challenge");
-    match rows.registers() {
-        Ok(registers) if registers.purging => return Some(typed_error(409, "purge_in_progress")),
-        Err(error) => return Some(crate::internal_error("sync", &error)),
-        _ => {}
-    }
+    // Sync stays open while a purge is in progress: it only reads, and the
+    // device that requested the purge must learn the control head its own
+    // request appended before it can resume the sweep. Once the wipe removes
+    // the roster, sync refuses through enrollment like any other caller.
     if challenge {
         return Some(challenge_reply(req, rows, account_do));
     }

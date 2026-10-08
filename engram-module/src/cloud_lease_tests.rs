@@ -33,6 +33,8 @@ fn fixture() -> Option<Fixture> {
             account_id: account,
             keyset_id: [0x83; 16],
             device_pseudonym: holder,
+            // New-key admission refuses a recovery key that is not a valid
+            // Ed25519 point, so the fixture uses a real key's public half.
             recovery_authority_pubkey: SigningKey::from_bytes(&[0x84; 32])
                 .verifying_key()
                 .to_bytes(),
