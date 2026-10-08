@@ -30422,13 +30422,14 @@ mod tests {
         // only the signer is a key no roster ever authorized.
         let forger = ed25519_dalek::SigningKey::from_bytes(&[0x6f; 32]);
         let forged =
-            engram_core::commit::SignedCommit::build(commit.header.clone(), &entries, &forger);
+            engram_core::commit::SignedCommit::build(commit.header.clone(), &entries, &forger)
+                .unwrap();
         assert_eq!(forged.commit_hash(), generation.commit_hash);
         let forged_wire = engram_core::envelope::seal(
             &bmk,
             &context,
             &[0x6e; 24],
-            &forged.to_manifest_plaintext(&entries),
+            &forged.to_manifest_plaintext(&entries).unwrap(),
         )
         .unwrap();
         std::fs::write(&manifest_path, forged_wire).unwrap();
