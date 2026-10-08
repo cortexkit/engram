@@ -1,9 +1,11 @@
 mod cap_escalation;
 mod ckcred_contract;
+mod cloud_row_invariants;
 mod cloud_rows_regressions;
 mod device_lifecycle_e2e;
 mod filetree_packing;
 mod golden_vectors;
+mod index_metadata;
 mod local_loop_e2e;
 mod mem_rows;
 mod pagemap;
