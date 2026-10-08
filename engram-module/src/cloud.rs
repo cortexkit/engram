@@ -6409,6 +6409,9 @@ fn accept_test_connection(listener: &std::net::TcpListener) -> std::net::TcpStre
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Accepted sockets inherit O_NONBLOCK on macOS. I/O deadlines
+                // only bound a blocking read; clear the inherited flag first.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -6474,6 +6477,7 @@ mod paging_and_pin_tests {
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
                             .unwrap();

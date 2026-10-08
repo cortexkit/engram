@@ -97,7 +97,7 @@ jobs:
 
       # Deliberately unconditional: train and master execute identical gates.
       - name: Install pinned mutation runner
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 0097d269a4c409db13306a11fc2c504057629791 cortexkit-mutate
 
       - name: Replay touched mutation controls
         env:

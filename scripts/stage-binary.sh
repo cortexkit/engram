@@ -31,7 +31,7 @@ fi
 # clean fixture before returning, so no mutant can reach the release below.
 # The runner is pinned in CI; refuse another local version rather than silently
 # running a different proof protocol before a release.
-if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.8.0" ]; then
+if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.9.1" ]; then
   echo "stage-binary: refusing: install the pinned ckdev-mutate from MUTATIONS.md" >&2
   exit 1
 fi

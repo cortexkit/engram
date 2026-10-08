@@ -3,7 +3,7 @@
 Install the reviewed fleet runner, not a floating branch:
 
 ```sh
-cargo install --locked --git https://github.com/cortexkit/commons --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
+cargo install --locked --git https://github.com/cortexkit/commons --rev 0097d269a4c409db13306a11fc2c504057629791 cortexkit-mutate
 npm ci --prefix engram-worker --ignore-scripts
 mkdir -p target/mutations
 ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate check
@@ -25,24 +25,18 @@ nonzero Cargo exit. The original seven IDs and their original expected tests and
 messages are retained. `scripts/stage-binary.sh` explicitly replays only those
 seven before building and signing a release, in a separate target directory.
 
-Core, store and Worker unit targets use Cargo rows and retain the runner's baseline,
-name resolution, and package-wide nightly breadth observation. The consolidated
-module bin's serial whole-target baseline exceeded the 600-second default on this
-Mac; its inline guards therefore use command rows too, rather than inventing a
-budget. A clean-runner measurement may allow returning them to Cargo rows later.
-The consolidated integration targets intentionally stay consolidated to avoid
-extra test binaries and build load. Command rows run exactly the named guard through
-`scripts/mutation-test.py`. The bridge checks the exact test's own libtest
-verdict against the final summary's passed/failed/ignored counts, then prints
-`mutation-test: executed 1 test(s)`. A renamed, ignored, unexecuted, crashed or
-uncompiled test prints zero; the runner refuses zero on both baseline and mutant.
-`running 1 test` alone is not proof: Cargo includes ignored tests in that count.
-Eight independent parser tests cover these cases, and the catalogue independently
-breaks the named-verdict requirement.
+All rows use the pinned 0.9.1 Cargo runner, including its strict named-test and
+executed-count accounting. Core, store and Worker unit targets retain whole-target
+baselines and nightly package breadth observation. A whole-target serial baseline
+of the engram-module bin (--test-threads=1, about 437 tests) exceeded the default
+deadline on this Mac. Its inline guards and the heavy consolidated integration
+targets therefore use `select = "expected"`: only the exact `expect_red` names run
+on both the baseline and the mutant. No test binaries were split, no deadlines
+were increased, and the earlier command bridge is no longer needed.
 
-Command rows cannot observe collateral outside their exact test invocation,
+Expected-only rows cannot observe collateral outside their exact test selection,
 even under `--broad`. They are not claimed as HUB or as breadth-audited proofs.
-All unit Cargo rows remain subject to the nightly package audit; any cross-target
+Whole-target unit rows remain subject to the nightly package audit; any cross-target
 catch must be narrowed or explicitly documented as HUB with its shared property.
 `only = true` means no other tests may fail, not that only expected tests run.
 No row claims equivalence, unreachability or a desktop-only exemption.
@@ -74,8 +68,6 @@ the train-precondition self-test still checks the identical train/master gates.
 - **Agent-sync dispatch authorization:** a direct caller's append and move are
   exercised through `serve`, not just the `admit` helper, and must return
   `caller_forbidden` before enrollment or network work.
-- **Command execution protocol:** missing/renamed, ignored and crashed tests are
-  distinguished from a genuine named test's green/red execution.
 
 Existing tests guard the remaining rows. Reserved peer principals and scoped
 agent binds use the existing daemon binding representations; no new principal
