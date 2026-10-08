@@ -261,11 +261,11 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                 entry_id: entry_id.to_string(),
                 state: state_str.to_string(),
                 detail_blob: Some(serde_json::to_vec(&self.detail).map_err(|error| {
-                    engram_core::restore::RestoreError::Io(std::io::Error::other(error))
+                    engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
                 })?),
             })
             .map_err(|error| {
-                engram_core::restore::RestoreError::Io(std::io::Error::other(error))
+                engram_core::restore::RestoreError::JournalWrite(std::io::Error::other(error))
             })?;
         Ok(())
     }
@@ -1462,11 +1462,8 @@ fn saturation_history_status(
     if status["sampleCount"].as_u64().unwrap_or(0) > 0 {
         if let Some(history) = history {
             status["sampleCount"] = json!(history.sample_count);
-            if !history.intervals_valid {
-                status["state"] = json!("unknown");
-                status["intervalSeconds"] = serde_json::Value::Null;
-                status["intervalTrend"] = json!("unknown");
-            }
+            // Core validates the two recent intervals. A history-wide duplicate
+            // flag cannot invalidate a later, well-formed trend.
         }
     }
     status
@@ -14213,6 +14210,12 @@ impl EngramState {
 
         let report = match run.prepare(&entries, &mut journal) {
             Ok(report) => report,
+            Err(engram_core::restore::RestoreError::JournalWrite(error)) => {
+                return Err((
+                    "restore_journal_failed".to_string(),
+                    format!("prepare: {error}"),
+                ));
+            }
             Err(error) => {
                 return Err(("restore_failed".to_string(), format!("prepare target-local sibling scratch (target parent must be writable): {error:?}")));
             }
@@ -14336,6 +14339,10 @@ impl EngramState {
                     &|_| Ok(()),
                 )
                 .map_err(|e| match e {
+                    engram_core::restore::RestoreError::JournalWrite(error) => (
+                        "restore_journal_failed".to_string(),
+                        format!("install {}: {error}", entry.entry_id),
+                    ),
                     engram_core::restore::RestoreError::PlanChanged {
                         entry_id,
                         consequences,
@@ -16748,19 +16755,31 @@ mod tests {
         rows.insert(0, old);
         let ks = state.enrollment().unwrap();
         let kf = state.keystore.as_ref().unwrap();
-        for valid in [true, false] {
-            if !valid {
-                rows[0].created_at = rows[1].created_at;
+        for (old_duplicate, recent_duplicate) in [(false, false), (true, false), (false, true)] {
+            let mut samples = rows.clone();
+            if old_duplicate {
+                samples[0].created_at = samples[1].created_at;
+            }
+            if recent_duplicate {
+                samples[3].created_at = samples[2].created_at;
             }
             let history = engram_store::PublishedHistory {
-                recent: rows[1..].to_vec(),
-                sample_count: rows.len(),
-                intervals_valid: valid,
+                recent: samples[1..].to_vec(),
+                sample_count: samples.len(),
+                intervals_valid: !old_duplicate && !recent_duplicate,
             };
-            let full = saturation_status(&rows, false, Some(kf), Some(&ks));
+            let full = saturation_status(&samples, false, Some(kf), Some(&ks));
             assert_eq!(
                 full["sampleCount"], 4,
                 "the latest manifest must be exercised"
+            );
+            assert_eq!(
+                full["state"],
+                if recent_duplicate {
+                    "unknown"
+                } else {
+                    "healthy"
+                }
             );
             assert_eq!(
                 saturation_history_status(Some(&history), false, Some(kf), Some(&ks)),
@@ -21053,7 +21072,11 @@ mod tests {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         let original = b"the only pre-restore copy";
         std::fs::write(live_entry.join("data.bin"), original).unwrap();
-        std::fs::write(path.join("restore-backups"), b"blocks backup retirement").unwrap();
+        let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_post_install_record BEFORE INSERT ON restore_journal
+             WHEN NEW.state = 'validated_offline' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+        ).unwrap();
 
         let error = state
             .restore_run(&json!({
@@ -21064,7 +21087,7 @@ mod tests {
             }))
             .unwrap_err();
 
-        assert_eq!(error.0, "restore_failed");
+        assert_eq!(error.0, "restore_journal_failed");
         assert!(error.1.contains("install configs/tree"), "{}", error.1);
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
@@ -21088,8 +21111,64 @@ mod tests {
             "an install-phase failure must preserve the parked original for recovery"
         );
 
+        drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
+        for failed_state in [
+            "prepared",
+            "installing",
+            "installed",
+            "validated_offline",
+            "committed",
+        ] {
+            let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+            std::fs::write(live_entry.join("data.bin"), b"original").unwrap();
+            let conn = rusqlite::Connection::open(path.join("store.db")).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_restore_record BEFORE INSERT ON restore_journal
+                 WHEN NEW.state = '{failed_state}' BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;"
+            )).unwrap();
+            let error = state
+                .restore_run(&json!({
+                    "generation": generation, "targetRoot": target_root,
+                    "overwrite": true, "keepBackup": false, "captureOnly": true,
+                }))
+                .unwrap_err();
+            assert_eq!(
+                error.0, "restore_journal_failed",
+                "{failed_state}: {error:?}"
+            );
+            // Failures after the swap leave the installed tree and the only
+            // original in undo for boot recovery if validation was entered.
+            if matches!(failed_state, "validated_offline" | "committed") {
+                let scratch = std::fs::read_dir(&target_root)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .contains(".engram-restore-")
+                    })
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(scratch.join("undo/configs_tree/data.bin")).unwrap(),
+                    b"original"
+                );
+            } else {
+                assert_eq!(
+                    std::fs::read(live_entry.join("data.bin")).unwrap(),
+                    b"original"
+                );
+            }
+            drop(conn);
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]

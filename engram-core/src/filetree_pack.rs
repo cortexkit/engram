@@ -262,6 +262,14 @@ mod tests {
     const T: u64 = PACK_TARGET;
 
     #[test]
+    fn repack_byte_totals_do_not_overflow() {
+        let head = [pack(1, u64::MAX, u64::MAX), pack(2, 1, 1)];
+        let selection = select_repack(&head, [1, 1], None).unwrap();
+        assert_eq!(selection.bound, pack_bound([u64::MAX, u64::MAX]));
+        assert!(selection.selected.is_empty());
+    }
+
+    #[test]
     fn unreachable_target_does_not_rewrite_full_packs() {
         let head = vec![pack(1, T, 0), pack(2, T, 0)];
         let selected = select_repack(

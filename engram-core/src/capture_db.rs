@@ -429,6 +429,8 @@ fn split_page_map(
     mut seal: impl FnMut(&[u8]) -> Result<ObjRef, DbCaptureError>,
 ) -> Result<PageMap, DbCaptureError> {
     let budget = PAGE_MAP_CHUNK_PLAINTEXT_BUDGET;
+    // This preflight encode is bounded to a leaf, not the whole database. It
+    // validates an inline root before any child objects can be staged.
     if map.rows.len() <= PAGE_MAP_LEAF_ROWS && map.encode()?.len() <= budget {
         return Ok(map);
     }
@@ -1900,6 +1902,116 @@ impl PageMapCache<'_> {
     }
 }
 
+/// Hash a pager-consistent view without copying each page out of SQLite's row.
+fn sweep_page_digests(
+    transaction: &rusqlite::Transaction<'_>,
+    page_count: usize,
+    page_size: usize,
+    head_map: Option<&MaterializedPageMap>,
+) -> Result<(Vec<[u8; 32]>, BTreeSet<u32>), DbCaptureError> {
+    let mut digests = Vec::with_capacity(page_count);
+    let mut dirty = BTreeSet::new();
+    let mut statement = transaction
+        .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
+        .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage sweep: {e}")))?;
+    let mut rows = statement
+        .query([])
+        .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage sweep: {e}")))?;
+    let mut expected_page = 1u64;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| DbCaptureError::PageSweep(format!("read dbpage row: {e}")))?
+    {
+        let number: u64 = row
+            .get(0)
+            .map_err(|e| DbCaptureError::PageSweep(format!("read page number: {e}")))?;
+        let page = row
+            .get_ref(1)
+            .and_then(|v| v.as_blob().map_err(Into::into))
+            .map_err(|e| DbCaptureError::PageSweep(format!("read page bytes: {e}")))?;
+        if number != expected_page || page.len() != page_size {
+            return Err(DbCaptureError::PageSweep(format!(
+                "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {number} of {} bytes", page.len()
+            )));
+        }
+        let index = (number - 1) as u32;
+        let digest = *blake3::hash(page).as_bytes();
+        digests.push(digest);
+        if head_map
+            .filter(|h| index < h.header.page_count)
+            .and_then(|h| h.rows.get(&index))
+            .map(|r| r.page_digest)
+            != Some(digest)
+        {
+            dirty.insert(index);
+        }
+        expected_page += 1;
+    }
+    if digests.len() != page_count {
+        return Err(DbCaptureError::PageSweep(format!(
+            "dbpage count mismatch: PRAGMA reported {page_count}, sweep returned {}",
+            digests.len()
+        )));
+    }
+    Ok((digests, dirty))
+}
+
+/// Copy only selected ranges while the same read transaction is held. Sparse
+/// logical offsets let sealing read by page index without a second offset map.
+fn spool_page_ranges(
+    transaction: &rusqlite::Transaction<'_>,
+    path: &Path,
+    selected: &BTreeSet<u32>,
+    page_size: usize,
+) -> Result<std::io::BufReader<fs::File>, DbCaptureError> {
+    let file = crate::private_fs::open_options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
+    let mut next_offset = 0;
+    let mut statement = transaction
+        .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
+        .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
+    let mut indices = selected.iter().copied().peekable();
+    while let Some(start) = indices.next() {
+        let mut end = start;
+        while indices
+            .peek()
+            .is_some_and(|next| Some(*next) == end.checked_add(1))
+        {
+            end = indices.next().unwrap();
+        }
+        let mut rows = statement
+            .query([u64::from(start) + 1, u64::from(end) + 1])
+            .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage copy: {e}")))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| DbCaptureError::PageSweep(format!("read copy row: {e}")))?
+        {
+            let number: u64 = row
+                .get(0)
+                .map_err(|e| DbCaptureError::PageSweep(format!("read copy pgno: {e}")))?;
+            let page = row
+                .get_ref(1)
+                .and_then(|v| v.as_blob().map_err(Into::into))
+                .map_err(|e| DbCaptureError::PageSweep(format!("read copy page bytes: {e}")))?;
+            let offset = (number - 1) * page_size as u64;
+            if offset != next_offset {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            file.write_all(page)?;
+            next_offset = offset + page_size as u64;
+        }
+    }
+    file.flush()?;
+    Ok(std::io::BufReader::with_capacity(
+        1024 * 1024,
+        file.into_inner().map_err(|e| e.into_error())?,
+    ))
+}
+
 // Publication fences belong to the authenticated Expected-Head CAS, not a
 // local page-map cache. A local prev comparison cannot fence another publisher.
 impl Staging<'_> {
@@ -2017,62 +2129,8 @@ impl Staging<'_> {
                 fs::set_permissions(&snapshot_dir, fs::Permissions::from_mode(0o700))?;
             }
 
-            let mut page_digests = Vec::with_capacity(page_count);
-            let mut dirty_indices = BTreeSet::new();
-            {
-                let mut statement = transaction
-                    .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
-                    .map_err(|error| {
-                        DbCaptureError::PageSweep(format!("prepare dbpage sweep: {error}"))
-                    })?;
-                let mut rows = statement.query([]).map_err(|error| {
-                    DbCaptureError::PageSweep(format!("query dbpage sweep: {error}"))
-                })?;
-                let mut expected_page = 1u64;
-                while let Some(row) = rows.next().map_err(|error| {
-                    DbCaptureError::PageSweep(format!("read dbpage row: {error}"))
-                })? {
-                    let page_number: u64 = row.get(0).map_err(|error| {
-                        DbCaptureError::PageSweep(format!("read page number: {error}"))
-                    })?;
-                    let page = row
-                        .get_ref(1)
-                        .and_then(|value| value.as_blob().map_err(Into::into))
-                        .map_err(|error| {
-                            DbCaptureError::PageSweep(format!("read page bytes: {error}"))
-                        })?;
-                    if page_number != expected_page || page.len() != page_size {
-                        return Err(DbCaptureError::PageSweep(format!(
-                            "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {page_number} of {} bytes",
-                            page.len()
-                        )));
-                    }
-                    let page_idx = (page_number - 1) as u32;
-                    let digest = *blake3::hash(page).as_bytes();
-                    page_digests.push(digest);
-
-                    let is_dirty = match head_map {
-                        None => true,
-                        Some(head) => {
-                            if page_idx >= head.header.page_count {
-                                true
-                            } else {
-                                head.rows.get(&page_idx).map(|r| r.page_digest) != Some(digest)
-                            }
-                        }
-                    };
-                    if is_dirty {
-                        dirty_indices.insert(page_idx);
-                    }
-                    expected_page += 1;
-                }
-            }
-            if page_digests.len() != page_count {
-                return Err(DbCaptureError::PageSweep(format!(
-                    "dbpage count mismatch: PRAGMA reported {page_count}, sweep returned {}",
-                    page_digests.len()
-                )));
-            }
+            let (page_digests, dirty_indices) =
+                sweep_page_digests(&transaction, page_count, page_size, head_map)?;
 
             let repack = match head_map {
                 Some(head) => plan_repack_selection(
@@ -2136,61 +2194,12 @@ impl Staging<'_> {
 
             // Spool the selected pages to private disk storage so sealing happens
             // after COMMIT without retaining a database-sized plaintext heap.
-            let copied_pages = crate::private_fs::open_options()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(snapshot_dir.join("pages"))?;
-            let mut copied_pages = std::io::BufWriter::with_capacity(1024 * 1024, copied_pages);
-            let mut next_write_offset = 0;
-            if !pages_to_copy.is_empty() {
-                let mut statement = transaction
-                    .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
-                    .map_err(|error| {
-                        DbCaptureError::PageSweep(format!("prepare dbpage copy: {error}"))
-                    })?;
-                let mut selected = pages_to_copy.iter().copied().peekable();
-                while let Some(start) = selected.next() {
-                    let mut end = start;
-                    while selected.peek() == Some(&(end + 1)) {
-                        end = selected.next().unwrap();
-                    }
-                    let mut rows = statement
-                        .query([u64::from(start) + 1, u64::from(end) + 1])
-                        .map_err(|error| {
-                            DbCaptureError::PageSweep(format!("query dbpage copy: {error}"))
-                        })?;
-                    while let Some(row) = rows.next().map_err(|error| {
-                        DbCaptureError::PageSweep(format!("read copy row: {error}"))
-                    })? {
-                        let pgno: u64 = row.get(0).map_err(|error| {
-                            DbCaptureError::PageSweep(format!("read copy pgno: {error}"))
-                        })?;
-                        let page_idx = (pgno - 1) as u32;
-                        if pages_to_copy.contains(&page_idx) {
-                            let page_bytes = row
-                                .get_ref(1)
-                                .and_then(|value| value.as_blob().map_err(Into::into))
-                                .map_err(|error| {
-                                    DbCaptureError::PageSweep(format!(
-                                        "read copy page bytes: {error}"
-                                    ))
-                                })?;
-                            let offset = page_idx as u64 * page_size as u64;
-                            if offset != next_write_offset {
-                                copied_pages.seek(SeekFrom::Start(offset))?;
-                            }
-                            copied_pages.write_all(page_bytes)?;
-                            next_write_offset = offset + page_size as u64;
-                        }
-                    }
-                }
-            }
-            copied_pages.flush()?;
-            let mut copied_pages = std::io::BufReader::with_capacity(
-                1024 * 1024,
-                copied_pages.into_inner().map_err(|e| e.into_error())?,
-            );
+            let mut copied_pages = spool_page_ranges(
+                &transaction,
+                &snapshot_dir.join("pages"),
+                &pages_to_copy,
+                page_size,
+            )?;
 
             transaction.commit().map_err(|error| {
                 DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
@@ -3379,6 +3388,24 @@ mod tests {
             capture.capture_cost.local_bytes_written,
             capture.items[0].raw_len + sealed_bytes
         );
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn inconsistent_head_reuse_is_a_typed_invariant_error_not_a_panic() {
+        let tmp = tempdir("reuse-invariant");
+        let db = tmp.join("live.db");
+        let _conn = make_page_db(&db, 50);
+        let st = staging(&[42; 32], &tmp.join("stage"));
+        let mut mint = seq_ids();
+        let base = st.capture_page_db("db", &db, &mut mint, None).unwrap();
+        let mut head = st.materialize_head_map(&base.map_tip).unwrap();
+        let second_offset = head.rows[&1].offset;
+        head.rows.get_mut(&0).unwrap().offset = second_offset;
+        assert!(matches!(
+            st.capture_page_db("db", &db, &mut mint, Some(&head)),
+            Err(DbCaptureError::InvariantViolation(_))
+        ));
         fs::remove_dir_all(tmp).unwrap();
     }
 

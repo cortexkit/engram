@@ -171,7 +171,7 @@ pub fn classify(samples: &[GenerationMeasurement], capture_gated: bool) -> Satur
         _ => return SaturationReport::default(),
     };
 
-    let mut intervals = Vec::with_capacity(samples.len().saturating_sub(1));
+    let mut intervals = Vec::with_capacity(2);
     // Only the two intervals being compared can invalidate the current trend.
     // A historical duplicate timestamp must not poison later measurements.
     for pair in samples[samples.len().saturating_sub(3)..].windows(2) {

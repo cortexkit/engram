@@ -283,12 +283,11 @@ fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
         ..Default::default()
     };
     st.write_journal(&journal, &mut seq_ids(), &[]).unwrap();
-    let wire = fs::read(st.dir.join("journal.bin")).unwrap();
+    let framed = fs::read(st.dir.join("journal.bin")).unwrap();
+    assert_eq!(&framed[..4], b"EJ02");
+    let object_id: [u8; 16] = framed[4..20].try_into().unwrap();
+    let wire = &framed[20..];
     assert!(wire.len() > 5 * 1024 * 1024 + 43);
-    let object_id: [u8; 16] = fs::read(st.dir.join("journal.id"))
-        .unwrap()
-        .try_into()
-        .unwrap();
     let ctx = ObjectContext {
         account_id: st.account_id,
         keyset_id: st.keyset_id,
@@ -298,7 +297,7 @@ fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
         encoding: Encoding::Zstd,
     };
     assert_eq!(
-        open(&bmk, &ctx, &wire).unwrap(),
+        open(&bmk, &ctx, wire).unwrap(),
         serde_json::to_vec(&journal).unwrap()
     );
     assert_eq!(st.resume().unwrap(), journal);

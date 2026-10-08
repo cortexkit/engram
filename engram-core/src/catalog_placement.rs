@@ -265,12 +265,6 @@ pub struct Preflight {
     pub directories: Vec<DirectoryFinding>,
 }
 
-/// Read every descriptor under `root` and settle every misplaced one.
-///
-/// Read-only: opens no databases, makes no network calls, writes nothing. The
-/// errors it returns are about `root` itself; a failure inside one directory is
-/// a [`Finding`], not an aborted scan, because a pre-flight that stops at the
-/// first problem hides the others.
 /// Module-directory rule shared by daemon discovery and pre-flight. Directory
 /// symlinks are supported, but unreadable entries or targets invalidate the walk:
 /// treating an unknown directory as absent would silently omit a module.
@@ -297,6 +291,9 @@ pub fn module_directories(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(dirs)
 }
 
+/// Read every descriptor and settle misplaced ones without opening databases.
+/// Directory-walk errors abort discovery; descriptor failures are findings so
+/// the scan can report all of them. Coverage is supplied, never inferred.
 pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
     let dirs = module_directories(root)?;
 

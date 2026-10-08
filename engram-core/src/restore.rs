@@ -35,7 +35,8 @@ const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
 
 /// Durable journal sink (engram-store's restore_journal table in the
 /// module; in-memory in tests). Writes must be durable when they
-/// return.
+/// return; persistence errors use `RestoreError::JournalWrite` so callers can
+/// distinguish a failed transition from a failed filesystem operation.
 pub trait RestoreJournal {
     fn record(&mut self, entry_id: &str, state: RestoreState) -> Result<(), RestoreError>;
     fn states(&self) -> BTreeMap<String, RestoreState>;
@@ -70,6 +71,9 @@ pub trait ChunkSource {
 #[derive(Debug)]
 pub enum RestoreError {
     Io(std::io::Error),
+    /// The durable transition failed; callers must not report a generic swap
+    /// failure or assume the next state was recorded.
+    JournalWrite(std::io::Error),
     /// The current filesystem target could not be read, so restore cannot
     /// determine which action to perform for that path.
     TargetRead {
@@ -1560,6 +1564,19 @@ fn set_item_mode(path: &Path, mode: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+fn fingerprint_key(root: &Path, path: &Path) -> Result<String, RestoreError> {
+    path.strip_prefix(root)
+        .expect("walk stays below root")
+        .to_str()
+        .ok_or_else(|| {
+            RestoreError::HostilePath(format!(
+                "unrepresentable filesystem path: {}",
+                path.display()
+            ))
+        })
+        .map(str::to_owned)
+}
+
 fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -1596,19 +1613,7 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
                     source,
                 })?
             {
-                nodes.insert(
-                    path.strip_prefix(root)
-                        .expect("walk stays below root")
-                        .to_str()
-                        .ok_or_else(|| {
-                            RestoreError::HostilePath(format!(
-                                "unrepresentable filesystem path: {}",
-                                path.display()
-                            ))
-                        })?
-                        .to_owned(),
-                    fingerprint,
-                );
+                nodes.insert(fingerprint_key(root, &path)?, fingerprint);
             }
         }
     }
@@ -1867,7 +1872,9 @@ impl RestoreRun<'_> {
         // consequences and disappeared Replace/Delete targets are both drift:
         // the current and consented destructive sets must agree on every target
         // that existed when the caller consented.
-        // This scan catches plan drift before durable journal intent or parking.
+        // This scan catches plan drift before durable journal intent or parking;
+        // late_write_before_revalidation_refuses_and_preserves_original_target
+        // exercises a writer changing live after consent.
         let current_plan = self.plan_entry(entry_id)?;
         let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
         if !consequences.is_empty() {
@@ -1919,7 +1926,8 @@ impl RestoreRun<'_> {
                     changed.flush()?;
                     changed.0.clear();
                     // A writer may change live during the handoff; hashing the
-                    // parked preimage catches that before replacement begins.
+                    // parked preimage catches that before replacement begins
+                    // (parked_preimage_refuses_nodes_outside_the_consented_plan).
                     let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
                     if !consequences.is_empty() {
                         match fs::metadata(&live) {
@@ -2043,7 +2051,7 @@ impl RestoreRun<'_> {
     fn publish_absent_undo(
         &self,
         entry_id: &str,
-        after_staging_created: impl FnOnce(&Path) -> std::io::Result<()>,
+        after_marker_created: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<(), RestoreError> {
         let undo = self.undo_root(entry_id)?;
         let incomplete = self.incomplete_absent_undo_root(entry_id)?;
@@ -2053,7 +2061,6 @@ impl RestoreRun<'_> {
             fs::remove_dir_all(&incomplete)?;
         }
         crate::private_fs::create_dir(&incomplete)?;
-        after_staging_created(&incomplete)?;
         let marker = self.absence_marker(entry_id)?;
         let marker_root = marker.parent().expect("absence marker has a parent");
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &marker)?;
@@ -2061,6 +2068,7 @@ impl RestoreRun<'_> {
         marker_directories.create_dir_all(marker_root)?;
         let staged_marker = incomplete.join("marker");
         let mut marker_file = crate::private_fs::create_file(&staged_marker)?;
+        after_marker_created(&incomplete)?;
         use std::io::Write as _;
         marker_file.write_all(b"1")?;
         marker_file.sync_all()?;
@@ -2098,6 +2106,9 @@ impl RestoreRun<'_> {
         original_was_absent: Option<bool>,
     ) -> Result<Option<RetainedUnconsentedData>, RestoreError> {
         let undo = self.undo_root(entry_id)?;
+        // Boot recovery has not passed the install guard. Check the parked
+        // tree's whole path before reading, retiring, or renaming anything.
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
         let mut changed = ChangedDirectories::default();
         if !undo.exists() {
             // A crash can retire undo before removing its separate absence
@@ -2182,7 +2193,8 @@ impl RestoreRun<'_> {
         }
         let undo = self.undo_root(entry_id)?;
         // Offline validation is another mutation boundary. Re-scan before
-        // retiring undo so newly unconsented content receives safety retention.
+        // retiring undo so newly unconsented content receives safety retention
+        // (late_write_after_preimage_binding_is_retained_when_backups_disabled).
         let mismatches = preimage_mismatches(entry_id, &undo, consented_plan.unwrap_or_default())?;
         Ok(mismatches.into_iter().map(|change| change.path).collect())
     }
@@ -2197,6 +2209,8 @@ impl RestoreRun<'_> {
         refuse_symlinks_beneath(live, live)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
         let target_nodes = fingerprint_tree(live)?;
+        // Prepared plaintext can change after prepare returns, so planning
+        // compares current disk bytes rather than trusting an old digest.
         let prepared_nodes = fingerprint_tree(&tmp)?;
         let mut plan = Vec::new();
         for (path, staged) in &prepared_nodes {
@@ -2237,10 +2251,12 @@ impl RestoreRun<'_> {
         journal: &mut dyn RestoreJournal,
     ) -> Result<(), RestoreError> {
         let undo = self.undo_root(entry_id)?;
+        refuse_symlinks_beneath(self.scratch_dir(entry_id), &undo)?;
         let live = self
             .targets
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
+        refuse_symlinks_beneath(live, live)?;
         // If nothing was parked, the live tree is still the pre-swap state. A
         // crash after Installing but before the first rename must touch nothing.
         match fs::metadata(&undo) {
@@ -2467,20 +2483,18 @@ impl RestoreRun<'_> {
             &self.retain_backup_dir
         };
         configured.as_ref().map(|dir| {
-            self.scratch_dirs
-                .get(entry_id)
-                // An unreadable device is not evidence of same-device safety.
-                .filter(|scratch| ensure_same_filesystem(scratch, dir).is_err())
-                .map_or_else(
-                    || dir.clone(),
-                    |scratch| {
-                        scratch.join(if safety {
-                            "restore-unconsented"
-                        } else {
-                            "restore-backups"
-                        })
-                    },
-                )
+            let scratch = self.scratch_dir(entry_id);
+            // An unreadable device is not evidence of same-device safety. The
+            // default work directory needs this check just as an override does.
+            if ensure_same_filesystem(scratch, dir).is_err() {
+                scratch.join(if safety {
+                    "restore-unconsented"
+                } else {
+                    "restore-backups"
+                })
+            } else {
+                dir.clone()
+            }
         })
     }
 
@@ -3459,21 +3473,188 @@ mod tests {
     #[cfg(unix)]
     struct SecondFilesystem {
         root: PathBuf,
-        mounted_image: bool,
+        image_tool: Option<PathBuf>,
+        command_timeout: std::time::Duration,
+    }
+
+    #[cfg(unix)]
+    fn bounded_image_command(
+        command: &mut std::process::Command,
+        step: &str,
+        timeout: std::time::Duration,
+    ) -> Result<std::process::ExitStatus, String> {
+        use std::os::unix::process::CommandExt;
+        let mut child = command
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("{step}: {error}"))?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => {
+                    // SAFETY: this child was spawned into its own process group;
+                    // the negative PID addresses only that group, not the tests.
+                    let killed = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    let kill_error = (killed != 0).then(std::io::Error::last_os_error);
+                    let reaped = child.wait();
+                    return Err(match result {
+                        Err(error) => format!("{step}: wait failed: {error}; kill={kill_error:?}; reap={reaped:?}"),
+                        _ => format!("{step} timed out after {timeout:?}; process group killed; kill={kill_error:?}; reap={reaped:?}"),
+                    });
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
     impl Drop for SecondFilesystem {
         fn drop(&mut self) {
-            if self.mounted_image {
-                let _ = std::process::Command::new("hdiutil")
-                    .args(["detach", "-force"])
-                    .arg(&self.root)
-                    .output();
+            if let Some(tool) = &self.image_tool {
+                let detached = bounded_image_command(
+                    std::process::Command::new(tool)
+                        .args(["detach", "-force"])
+                        .arg(&self.root),
+                    "hdiutil detach",
+                    self.command_timeout,
+                );
+                let failure = match detached {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some(format!("hdiutil detach failed: {status}")),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = failure {
+                    if std::thread::panicking() {
+                        eprintln!("{error}");
+                    } else {
+                        panic!("{error}");
+                    }
+                }
             } else {
                 let _ = fs::remove_dir_all(&self.root);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn second_filesystem_using(
+        work: &Path,
+        tool: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<SecondFilesystem, String> {
+        let image = work.join("second.dmg");
+        let root = work.join("volume");
+        fs::create_dir(&root).unwrap();
+        let mut volume = SecondFilesystem {
+            root,
+            image_tool: None,
+            command_timeout: timeout,
+        };
+        for args in [
+            vec![
+                "create",
+                "-size",
+                "32m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                "EngramRestoreTest",
+                "-ov",
+            ],
+            vec!["attach", "-nobrowse", "-mountpoint"],
+        ] {
+            let mut command = std::process::Command::new(tool);
+            command.args(&args);
+            if args[0] == "attach" {
+                // Attach can mount the image before its command returns. Arm
+                // cleanup before spawning so a failed or timed-out attach detaches too.
+                volume.image_tool = Some(tool.to_path_buf());
+                command.arg(&volume.root);
+            }
+            let step = format!("hdiutil {}", args[0]);
+            let status = bounded_image_command(command.arg(&image), &step, timeout)?;
+            if !status.success() {
+                return Err(format!("{step} failed: {status}"));
+            }
+        }
+        Ok(volume)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hdiutil_command_deadline_kills_and_reaps_the_child() {
+        let work = tempdir("image-deadline");
+        let pid_file = work.join("child-pid");
+        let started = std::time::Instant::now();
+        let error = bounded_image_command(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg("echo $$ > \"$1\"; exec sleep 3")
+                .arg("sh")
+                .arg(&pid_file),
+            "hdiutil create",
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(error.contains("hdiutil create timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let pid = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        // SAFETY: signal zero only probes the child PID recorded by this fixture.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hdiutil_attach_timeout_runs_detach_guard_and_names_the_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempdir("image-attach-deadline");
+        let tool = work.join("fake-hdiutil");
+        let log = work.join("steps");
+        fs::write(&tool, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = attach ]; then exec sleep 3; fi\nexit 0\n", log.display()
+        )).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = match second_filesystem_using(&work, &tool, std::time::Duration::from_secs(1)) {
+            Err(error) => error,
+            Ok(_) => panic!("hdiutil attach did not respect its deadline"),
+        };
+        assert!(error.contains("hdiutil attach timed out"), "{error}");
+        assert_eq!(fs::read_to_string(log).unwrap(), "create\nattach\ndetach\n");
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hdiutil_detach_timeout_fails_with_a_named_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempdir("image-detach-deadline");
+        let tool = work.join("fake-hdiutil");
+        fs::write(&tool, "#!/bin/sh\nexec sleep 3\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let volume = SecondFilesystem {
+            root: work.join("volume"),
+            image_tool: Some(tool),
+            command_timeout: std::time::Duration::from_secs(1),
+        };
+        let panic = std::panic::catch_unwind(|| drop(volume)).unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("hdiutil detach timed out"), "{message}");
+        fs::remove_dir_all(work).unwrap();
     }
 
     #[cfg(unix)]
@@ -3481,44 +3662,17 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         #[cfg(target_os = "macos")]
         {
-            let image = work.join("second.dmg");
-            let root = work.join("volume");
-            fs::create_dir(&root).unwrap();
-            for args in [
-                vec![
-                    "create",
-                    "-size",
-                    "32m",
-                    "-fs",
-                    "HFS+",
-                    "-volname",
-                    "EngramRestoreTest",
-                    "-ov",
-                ],
-                vec!["attach", "-nobrowse", "-mountpoint"],
-            ] {
-                let mut command = std::process::Command::new("hdiutil");
-                command.args(&args);
-                if args[0] == "attach" {
-                    command.arg(&root);
-                }
-                let output = command.arg(&image).output();
-                match output {
-                    Ok(output) if output.status.success() => {}
-                    other => {
-                        eprintln!("SKIP second-filesystem restore: hdiutil unavailable: {other:?}");
-                        return None;
-                    }
-                }
-            }
+            let volume = second_filesystem_using(
+                work,
+                Path::new("hdiutil"),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap_or_else(|error| panic!("second-filesystem restore: {error}"));
             assert_ne!(
                 fs::metadata(work).unwrap().dev(),
-                fs::metadata(&root).unwrap().dev()
+                fs::metadata(&volume.root).unwrap().dev()
             );
-            Some(SecondFilesystem {
-                root,
-                mounted_image: true,
-            })
+            Some(volume)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3529,7 +3683,8 @@ mod tests {
             {
                 Some(SecondFilesystem {
                     root,
-                    mounted_image: false,
+                    image_tool: None,
+                    command_timeout: std::time::Duration::from_secs(60),
                 })
             } else {
                 eprintln!("SKIP second-filesystem restore: writable tmpfs unavailable");
@@ -5846,7 +6001,9 @@ mod regression_capture_restore {
         impl RestoreJournal for FailJournal {
             fn record(&mut self, _: &str, state: RestoreState) -> Result<(), RestoreError> {
                 if state == RestoreState::Installing {
-                    return Err(std::io::Error::other("journal unavailable").into());
+                    return Err(RestoreError::JournalWrite(std::io::Error::other(
+                        "journal unavailable",
+                    )));
                 }
                 Ok(())
             }
@@ -5921,6 +6078,27 @@ mod regression_capture_restore {
         fs::remove_dir_all(outside).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rollback_recovery_refuses_symlinked_undo_parent() {
+        let work = tempdir("recover-undo-link");
+        let outside = tempdir("recover-undo-victim");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(outside.join("e")).unwrap();
+        fs::write(outside.join("e/only-copy"), b"external").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("undo")).unwrap();
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Installed)]));
+        assert!(matches!(
+            run.recover(&[], &mut journal),
+            Err(RestoreError::SymlinkInPath { .. })
+        ));
+        assert_eq!(fs::read(outside.join("e/only-copy")).unwrap(), b"external");
+        assert!(!work.join("live").exists());
+        fs::remove_dir_all(work).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
     #[test]
     fn committed_recovery_clears_marker_after_undo_retirement_crash() {
         let work = tempdir("retired-absence");
@@ -5968,6 +6146,32 @@ mod regression_capture_restore {
     }
 
     #[test]
+    fn crash_after_absence_marker_create_exposes_no_torn_marker_and_can_retry() {
+        let work = tempdir("marker-create-crash");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("undo")).unwrap();
+        fs::create_dir_all(work.join("tmp/e")).unwrap();
+        fs::write(work.join("tmp/e/new"), b"restored").unwrap();
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Installing)]));
+        let error = run.publish_absent_undo("e", |staged| {
+            // Process loss after create/truncate, before the marker byte is written.
+            assert_eq!(fs::metadata(staged.join("marker")).unwrap().len(), 0);
+            assert!(!work.join("absence/e").exists());
+            Err(std::io::Error::other("crash after marker create"))
+        });
+        assert!(error.is_err());
+        assert!(!work.join("undo/e").exists());
+        run.recover(&[], &mut journal).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        run.install_entry("e", &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(work.join("live/new")).unwrap(), b"restored");
+        assert!(!work.join("absence/e").exists());
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
     fn recovery_attempts_later_entries_after_io_failure() {
         let work = tempdir("recover-all");
         let source = MemSource(Default::default());
@@ -6003,6 +6207,95 @@ mod regression_capture_restore {
         assert!(plan
             .iter()
             .any(|c| c.path == "empty" && c.action == PlannedAction::Delete));
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_mode_changes_are_destructive_plan_nodes() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempdir("directory-mode");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("live/empty")).unwrap();
+        fs::create_dir_all(work.join("tmp/e/empty")).unwrap();
+        fs::set_permissions(work.join("live/empty"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(work.join("tmp/e/empty"), fs::Permissions::from_mode(0o700)).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert!(plan
+            .iter()
+            .any(|c| c.path == "empty" && c.action == PlannedAction::Replace));
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_live_names_are_refused_without_lossy_collisions() {
+        use std::os::unix::ffi::OsStringExt;
+        let work = tempdir("native-name");
+        let source = MemSource(Default::default());
+        let run = run(&work, &source);
+        fs::create_dir_all(work.join("live")).unwrap();
+        let invalid = work
+            .join("live")
+            .join(std::ffi::OsString::from_vec(vec![0xff]));
+        assert!(matches!(
+            fingerprint_key(&work.join("live"), &invalid),
+            Err(RestoreError::HostilePath(_))
+        ));
+        match fs::write(&invalid, b"original") {
+            Ok(()) => {
+                assert!(matches!(
+                    run.plan_entry("e"),
+                    Err(RestoreError::HostilePath(_))
+                ));
+                assert_eq!(fs::read(invalid).unwrap(), b"original");
+            }
+            // APFS rejects invalid UTF-8 filenames at creation. The native-path
+            // conversion above still exercises the refusal needed on other Unix filesystems.
+            Err(error) => assert_eq!(error.raw_os_error(), Some(92), "{error}"),
+        }
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn committed_recovery_never_replaces_an_existing_kept_backup() {
+        let work = tempdir("existing-kept");
+        let source = MemSource(Default::default());
+        let mut run = run(&work, &source);
+        run.retain_backup_dir = Some(work.join("kept"));
+        fs::create_dir_all(work.join("kept/e")).unwrap();
+        fs::write(work.join("kept/e/first"), b"first original").unwrap();
+        fs::create_dir_all(work.join("undo/e")).unwrap();
+        fs::write(work.join("undo/e/second"), b"second original").unwrap();
+        let mut journal = MemJournal(BTreeMap::from([("e".into(), RestoreState::Committed)]));
+        let outcome = run.recover(&[], &mut journal).unwrap();
+        assert_eq!(
+            outcome.retained_unconsented_data[0].path,
+            work.join("undo/e")
+        );
+        assert_eq!(
+            fs::read(work.join("kept/e/first")).unwrap(),
+            b"first original"
+        );
+        assert_eq!(
+            fs::read(work.join("undo/e/second")).unwrap(),
+            b"second original"
+        );
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_placement_stat_failure_keeps_work_local_even_without_override() {
+        let work = tempdir("backup-stat");
+        let source = MemSource(Default::default());
+        let mut run = run(&work.join("unreadable-or-removed"), &source);
+        run.retain_backup_dir = Some(work.join("configured"));
+        assert_eq!(
+            run.backup_dir("e", false),
+            Some(run.work_dir.join("restore-backups"))
+        );
         fs::remove_dir_all(work).unwrap();
     }
 }

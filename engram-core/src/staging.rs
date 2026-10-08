@@ -1377,6 +1377,9 @@ impl Staging<'_> {
         let mut status = FiletreeStatus::default();
         let mut items = Vec::with_capacity(candidates.len());
         let mut modes = BTreeMap::new();
+        // Identical chunks in different files of this entry share one staged
+        // object even when there is no published dedup cache yet.
+        let mut local_chunks = std::collections::HashMap::new();
 
         // Pass 1: stat and hash.
         let mut reused: Vec<ReusedMember> = Vec::new();
@@ -1453,6 +1456,7 @@ impl Staging<'_> {
                         mint_object_id,
                         gear,
                         dedup,
+                        &mut local_chunks,
                     )?);
                     status.large_files += 1;
                 }
@@ -1569,6 +1573,7 @@ impl Staging<'_> {
                                 mint_object_id,
                                 gear,
                                 dedup,
+                                &mut local_chunks,
                             )?);
                             status.large_files += 1;
                             continue;
@@ -1631,6 +1636,7 @@ impl Staging<'_> {
 
     /// Chunk one file too large to pack, continuing the read that found it
     /// large, so its digest and chunks come from one read.
+    #[allow(clippy::too_many_arguments)]
     fn stage_large_file(
         &self,
         prefix: Vec<u8>,
@@ -1639,12 +1645,14 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
         dedup: Option<&DedupMap>,
+        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
     ) -> Result<StagedItem, StageError> {
         use std::io::Read as _;
         let mut reader = std::io::Cursor::new(prefix).chain(file);
         // Use content-defined boundaries so an insertion changes only nearby
         // filetree chunks instead of shifting every later chunk boundary.
-        let mut item = self.stage_stream(&mut reader, mint_object_id, gear, dedup)?;
+        let mut item =
+            self.stage_stream_with_local(&mut reader, mint_object_id, gear, dedup, local)?;
         item.path = item_path;
         Ok(item)
     }
@@ -1785,10 +1793,7 @@ impl Staging<'_> {
             .collect();
         object_ids.extend(additional_object_ids.iter().copied());
         for object_id in object_ids {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(self.dir.join(hex(&object_id)))?
-                .sync_all()?;
+            open_staged_object_for_sync(&self.dir.join(hex(&object_id)))?.sync_all()?;
         }
         Ok(())
     }
@@ -1809,10 +1814,20 @@ impl Staging<'_> {
         gear: &Gear,
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
+        self.stage_stream_with_local(reader, mint_object_id, gear, dedup, &mut Default::default())
+    }
+
+    fn stage_stream_with_local(
+        &self,
+        reader: &mut dyn std::io::Read,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        gear: &Gear,
+        dedup: Option<&DedupMap>,
+        local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
+    ) -> Result<StagedItem, StageError> {
         let mut stream = gear.stream();
         let mut hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
-        let mut local = std::collections::HashMap::new();
         let mut raw_len = 0u64;
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
@@ -1823,11 +1838,11 @@ impl Staging<'_> {
             raw_len += n as u64;
             hasher.update(&buf[..n]);
             for piece in stream.feed(&buf[..n]) {
-                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, &mut local)?);
+                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
             }
         }
         for piece in stream.finish() {
-            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, &mut local)?);
+            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup, local)?);
         }
         Ok(StagedItem {
             path: String::new(),
@@ -1850,6 +1865,9 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
+        // WholeDb capture is also callable without a filetree pass. Deriving
+        // the small table here keeps that standalone path tied to epoch zero
+        // rather than depending on mutable capture-wide key state.
         let gear = Gear::derive(self.chunker_bmk_epoch0);
         let mut fh = fs::File::open(file)?;
         // Content-defined chunking, like every other mechanism.
@@ -1901,7 +1919,7 @@ impl Staging<'_> {
             }
             // Incomplete staging: discard ONLY on definite evidence —
             // journal files absent (CAPTURING crashed before the
-            // two-file commit) or a journal that decrypts to
+            // atomic journal publication) or a journal that decrypts to
             // complete=false. A PRESENT journal that fails to decrypt
             // is NOT deleted (e.g. sealed under an older key epoch:
             // deleting would destroy a possibly-unpublished backup);
@@ -2047,6 +2065,8 @@ impl Staging<'_> {
     /// Read one locally staged item's bytes back: each reference's object,
     /// narrowed to its slice when it names one, checked against the item's
     /// length and digest.
+    /// This fixture-only oracle is not a production materialization API;
+    /// production restores go through the typed, bounded ChunkSource path.
     #[cfg(test)]
     fn read_item(&self, item: &StagedItem) -> Result<Vec<u8>, StageError> {
         let mut bytes = Vec::new();
@@ -2220,6 +2240,12 @@ mod resume_tests {
         );
         let _ = fs::remove_dir_all(root);
     }
+}
+
+fn open_staged_object_for_sync(path: &Path) -> std::io::Result<fs::File> {
+    // FlushFileBuffers requires a writable handle on Windows, even when the
+    // caller only needs to make bytes written by a previous handle durable.
+    fs::OpenOptions::new().write(true).open(path)
 }
 
 fn fresh_nonce() -> [u8; 24] {
@@ -4725,6 +4751,21 @@ mod regression_tests {
         crate::catalog::plan(r#"{"schema_version":1,"module_id":"m","entries":[{"entry_id":"files","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap()
     }
 
+    #[test]
+    fn large_file_chunks_are_deduplicated_across_one_entry() {
+        let root = directory("intra-entry-dedup");
+        fs::create_dir(root.join("tree")).unwrap();
+        let bytes = vec![0x55; crate::filetree_pack::PACK_MEMBER_MAX as usize + 1];
+        fs::write(root.join("tree/a"), &bytes).unwrap();
+        fs::write(root.join("tree/b"), &bytes).unwrap();
+        let journal = capture(&root, &[3; 32], &[3; 32], 0, None);
+        let items = &journal.entries["files"];
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].chunks, items[1].chunks);
+        assert_eq!(journal.filetree["files"].closure_objects, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn capture(
         root: &Path,
         bmk: &[u8; 32],
@@ -5109,6 +5150,20 @@ mod regression_walk {
         assert!(journal.skip_reports["e"]
             .iter()
             .any(|(cause, _)| *cause == CaptureSkipCause::UnrepresentableItemPath));
+    }
+
+    #[test]
+    fn object_sync_opens_a_writable_handle_without_truncating() {
+        let root = tempdir("sync-access");
+        let path = root.join("object");
+        fs::write(&path, b"sealed").unwrap();
+        let file = open_staged_object_for_sync(&path).unwrap();
+        // Keeping the same length tests write access on Unix too, without
+        // changing the sealed bytes or depending on Windows to run this test.
+        file.set_len(6).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"sealed");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn directory_deleted_mid_walk_keeps_remaining_files() {

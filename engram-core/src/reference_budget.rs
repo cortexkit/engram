@@ -29,11 +29,6 @@ use std::collections::BTreeMap;
 /// week still moves the horizon.
 pub const RATE_WINDOW_SAMPLES: usize = 8;
 
-/// How many per-entry consumers the report names. Aggregate occupancy answers
-/// "how close is the cap"; only a named list answers "who is consuming it",
-/// which is the question that previously took a manual manifest decode.
-pub const TOP_CONSUMER_COUNT: usize = 5;
-
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Whether the budget horizon is a countdown, a measured non-event, or
@@ -457,6 +452,19 @@ mod tests {
     use super::*;
 
     const DAY: u64 = 86_400;
+
+    #[test]
+    fn consumer_projection_uses_the_supplied_limit() {
+        let sample = GenerationClosureSample {
+            captured_at: 1,
+            closure_objects: Some(20),
+            entry_objects: Some(BTreeMap::from([("a".into(), 20)])),
+        };
+        let report = classify_generation_closure(&[sample], 10);
+        assert_eq!(report.limit, 10);
+        assert_eq!(report.spare, Some(0));
+        assert_eq!(report.top_consumers[0].objects, 20);
+    }
 
     #[test]
     fn budget_overflow_is_refused() {

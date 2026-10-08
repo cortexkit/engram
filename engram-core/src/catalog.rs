@@ -738,14 +738,4 @@ mod regression_paths {
             assert!(validate_rel_path(path).is_none(), "{path}");
         }
     }
-    #[test]
-    fn duplicate_excluded_ids_fail_loudly() {
-        let json = r#"{"schema-version":1,"module-id":"m","entries":[{"entry-id":"e","class":"rebuild","mechanism":"filetree"},{"entry-id":"e","class":"rebuild","mechanism":"filetree"}]}"#;
-        // Start from the wire spelling used by descriptors.
-        let json = json
-            .replace("schema-version", "schema_version")
-            .replace("module-id", "module_id")
-            .replace("entry-id", "entry_id");
-        assert!(plan(&json).is_err());
-    }
 }

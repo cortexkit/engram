@@ -23,7 +23,7 @@ pub struct SchedulerInputs {
     pub metered_upload_optin: bool,
     /// Last COMPLETED full-catalog capture (0 = never).
     pub last_full_capture_ms: u64,
-    /// Last COMPLETED increment capture of any kind (0 = never).
+    /// Last COMPLETED capture of any kind (0 = never).
     pub last_any_capture_ms: u64,
     /// A debounced filesystem/event trigger is pending (§8.6).
     pub event_trigger_pending: bool,
@@ -51,8 +51,8 @@ pub const HOURLY_MS: u64 = 60 * 60 * 1000;
 pub const FULL_CAPTURE_CADENCE_MS: u64 = 24 * HOURLY_MS;
 /// Two missed daily opportunities warrant a warning.
 pub const CAPTURE_BEHIND_MS: u64 = 2 * FULL_CAPTURE_CADENCE_MS;
-/// Allow battery deferral beyond the daily cadence, but force catch-up after
-/// three days. This leaves a full day between the warning and loud failure.
+/// Force catch-up after three days, independent of power state. This leaves
+/// a full day between the warning and loud failure if daily attempts fail.
 pub const HARD_BOUND_MS: u64 = 3 * FULL_CAPTURE_CADENCE_MS;
 
 /// The §14 decision function. Deterministic in its inputs.
