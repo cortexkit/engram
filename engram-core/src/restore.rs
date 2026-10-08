@@ -6193,7 +6193,15 @@ mod regression_capture_restore {
     #[test]
     fn plans_include_sockets_and_empty_directory_modes() {
         use std::os::unix::fs::PermissionsExt;
-        let work = PathBuf::from(format!("/private/tmp/eg-s-{}", std::process::id()));
+        // A short absolute root keeps the socket path under the platform's
+        // socket-name limit. On macOS `/tmp` is a symlink to `/private/tmp`,
+        // so name the real directory there; Linux has no `/private`.
+        let tmp_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        let work = PathBuf::from(format!("{tmp_root}/eg-s-{}", std::process::id()));
         fs::create_dir_all(&work).unwrap();
         let source = MemSource(Default::default());
         let run = run(&work, &source);
