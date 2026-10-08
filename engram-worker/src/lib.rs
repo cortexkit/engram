@@ -1091,6 +1091,66 @@ fn is_unauthenticated_sync_route(method: &Method, route: &str) -> bool {
         || (route == "sync" && *method == Method::Post)
 }
 
+const UNVERIFIED_SYNC_PER_SOURCE: u32 = 256;
+const MAX_SYNC_SOURCES: usize = 1024;
+
+#[derive(Default)]
+struct SyncSourceLimits(std::collections::BTreeMap<std::net::IpAddr, (u64, u32)>);
+
+impl SyncSourceLimits {
+    fn allows(&self, source: std::net::IpAddr, now: u64) -> bool {
+        self.0.get(&source).is_none_or(|(start, failures)| {
+            now.saturating_sub(*start) >= 60_000 || *failures < UNVERIFIED_SYNC_PER_SOURCE
+        })
+    }
+
+    fn rejected(&mut self, source: std::net::IpAddr, now: u64) {
+        self.0
+            .retain(|_, (start, _)| now.saturating_sub(*start) < 60_000);
+        if !self.0.contains_key(&source) && self.0.len() >= MAX_SYNC_SOURCES {
+            // Source rotation must not turn a bounded cache into a global
+            // admission refusal for unrelated clients.
+            if let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(source, _)| *source)
+            {
+                self.0.remove(&oldest);
+            }
+        }
+        let (_, failures) = self.0.entry(source).or_insert((now, 0));
+        *failures = failures.saturating_add(1);
+    }
+}
+
+thread_local! {
+    static SYNC_SOURCES: std::cell::RefCell<SyncSourceLimits> = std::cell::RefCell::new(SyncSourceLimits::default());
+}
+
+// Cloudflare supplies this header at public ingress. Missing internal/dev
+// headers are not grouped into a shared bucket that could strand every client.
+fn sync_source(req: &Request) -> Result<Option<std::net::IpAddr>> {
+    Ok(req
+        .headers()
+        .get("cf-connecting-ip")?
+        .and_then(|ip| ip.parse().ok()))
+}
+
+fn record_sync_rejection(source: Option<std::net::IpAddr>, status: u16) {
+    // Account-budget 429s already proved membership or a valid signature;
+    // those requests must not consume the unverified-source allowance.
+    if (400..500).contains(&status) && status != 429 {
+        if let Some(source) = source {
+            SYNC_SOURCES.with(|limits| {
+                limits
+                    .borrow_mut()
+                    .rejected(source, Date::now().as_millis())
+            });
+        }
+    }
+}
+
 fn account_do_url(
     account_id: &str,
     route: &str,
@@ -1117,6 +1177,15 @@ async fn forward_to_account_do(
 ) -> Result<Response> {
     let unauthenticated_sync = is_unauthenticated_sync_route(&req.method(), route);
     if unauthenticated_sync {
+        // This isolate-local abuse bound is separate from account admission:
+        // after repeated unverified refusals, stop this source before DO/SQL
+        // work without consuming any enrolled device's per-account capacity.
+        let source = sync_source(&req)?;
+        if source.is_some_and(|source| {
+            !SYNC_SOURCES.with(|limits| limits.borrow().allows(source, Date::now().as_millis()))
+        }) {
+            return typed_error(429, "sync_source_rate_limited");
+        }
         let query = req
             .url()?
             .query()
@@ -1126,9 +1195,11 @@ async fn forward_to_account_do(
         let method = req.method();
         let body = if method == Method::Post {
             if let Some(response) = precheck_content_length(&req, 64 * 1024) {
+                record_sync_rejection(source, 413);
                 return response;
             }
             let Some(bytes) = read_limited_body(&mut req, 64 * 1024).await? else {
+                record_sync_rejection(source, 413);
                 return Response::error("sync request exceeds maximum size", 413);
             };
             Some(bytes)
@@ -1151,7 +1222,9 @@ async fn forward_to_account_do(
                 .headers()
                 .set("x-engram-device-key", &device_key)?;
         }
-        return stub.fetch_with_request(forwarded).await;
+        let response = stub.fetch_with_request(forwarded).await?;
+        record_sync_rejection(source, response.status_code());
+        return Ok(response);
     }
 
     let claims = match auth::verify_request_jwt(&req, env).await {
@@ -1430,6 +1503,27 @@ pub(crate) fn internal_unavailable(route: &str, error: &dyn std::fmt::Display) -
 
 #[cfg(test)]
 mod internal_failure_tests {
+    #[test]
+    fn sync_source_limits_expire_without_a_global_admission_cap() {
+        let source = std::net::IpAddr::from([192, 0, 2, 1]);
+        let other = std::net::IpAddr::from([192, 0, 2, 2]);
+        let mut limits = super::SyncSourceLimits::default();
+        for _ in 0..super::UNVERIFIED_SYNC_PER_SOURCE {
+            assert!(limits.allows(source, 1));
+            limits.rejected(source, 1);
+        }
+        assert!(!limits.allows(source, 1));
+        assert!(limits.allows(other, 1));
+        assert!(limits.allows(source, 60_001));
+        limits.rejected(source, 60_001);
+        assert_eq!(limits.0[&source], (60_001, 1));
+        for index in 0..=super::MAX_SYNC_SOURCES {
+            let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(index as u128 + 1));
+            assert!(limits.allows(ip, 60_002));
+            limits.rejected(ip, 60_002);
+        }
+        assert_eq!(limits.0.len(), super::MAX_SYNC_SOURCES);
+    }
     #[test]
     fn coalesced_reads_preserve_exact_egress_and_account_boundaries() {
         let mut pending = super::PendingReadMeters::default();

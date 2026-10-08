@@ -24,6 +24,16 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "edge_sync_junk_does_not_strand_enrolled_devices",
+        edge_sync_junk_does_not_strand_enrolled_devices,
+        &["sync"],
+    ),
+    (
+        "edge_sync_unverified_source_is_limited",
+        edge_sync_unverified_source_is_limited,
+        &["sync"],
+    ),
+    (
         "edge_reclamation_storage_failure_is_retryable",
         edge_reclamation_storage_failure_is_retryable,
         &["reclamation"],
@@ -7901,7 +7911,7 @@ fn edge_unauthenticated_sync_is_unbilled(
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
-    for ip in 0..26 {
+    for ip in 0..30 {
         let response = send_http(
             http.get(format!(
                 "{}/a/{}/sync-challenge",
@@ -8746,4 +8756,177 @@ fn quiet_integrity_usage_totals(account: &V2Account) -> Result<[u64; 4], String>
             .ok_or_else(|| format!("missing billable count {field}"))?;
     }
     Ok(totals)
+}
+
+fn edge_sync_junk_does_not_strand_enrolled_devices(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::cloud::sync::{
+        open_sync_response, sign_request, SealedSyncResponse, SyncChallenge,
+    };
+    use engram_core::control::{
+        record_hash, record_to_bytes, sign_record, LifecycleAct, RecordBody,
+    };
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x14, 1000)?;
+    let http = engram_worker_harness::local_http_client()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let source = "192.0.2.14";
+    let challenge_url = format!(
+        "{}/a/{}/sync-challenge",
+        harness.base_url(),
+        hex(&account.id)
+    );
+    let sync_url = format!("{}/a/{}/sync", harness.base_url(), hex(&account.id));
+    let enrolled_challenge = || {
+        send_http(
+            http.get(&challenge_url)
+                .header("cf-connecting-ip", source)
+                .header(
+                    "x-engram-device-key",
+                    hex(&account.device.verifying_key().to_bytes()),
+                ),
+        )
+    };
+    let initial = enrolled_challenge()?;
+    assert_response(&initial, 200, "initial enrolled challenge")?;
+    let challenge: SyncChallenge =
+        serde_json::from_slice(&initial.body).map_err(|e| e.to_string())?;
+    let secret = [0x71; 32];
+    let ephemeral =
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
+    let mut bad = sign_request(&account.device, challenge, now_ms(), ephemeral);
+    bad.signature[0] ^= 1;
+    let bad = serde_json::to_value(bad).map_err(|e| e.to_string())?;
+
+    // Keep the device's local head stale: a working sync must still reveal
+    // the server's new head after rejected traffic has filled both old limits.
+    let record = sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        RecordBody::Lifecycle(LifecycleAct::RetentionPolicySet {
+            keep_generations: 1,
+            keep_days: None,
+        }),
+    );
+    assert_response(
+        &send_signed_act(&account.client, account.id, &record_to_bytes(&record), None)?,
+        200,
+        "advance the server head",
+    )?;
+    for _ in 0..65 {
+        let response = send_http(
+            http.get(&challenge_url)
+                .header("cf-connecting-ip", source)
+                .header("x-engram-device-key", hex(&[7; 32])),
+        )?;
+        if !matches!(response.status, 403 | 429) {
+            return Err(format!(
+                "unknown-key flood was not refused: {} {}",
+                response.status,
+                response.text()
+            ));
+        }
+    }
+    for _ in 0..65 {
+        let response = send_http(
+            http.post(&sync_url)
+                .header("cf-connecting-ip", source)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&bad).map_err(|e| e.to_string())?),
+        )?;
+        if !matches!(response.status, 403 | 429) {
+            return Err(format!(
+                "bad-signature flood was not refused: {} {}",
+                response.status,
+                response.text()
+            ));
+        }
+    }
+    let response = enrolled_challenge()?;
+    assert_response(
+        &response,
+        200,
+        "junk cannot consume an enrolled device's challenge budget",
+    )?;
+    let challenge: SyncChallenge =
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    let valid = sign_request(&account.device, challenge, now_ms(), ephemeral);
+    let response = send_http(
+        http.post(&sync_url)
+            .header("cf-connecting-ip", source)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&valid).map_err(|e| e.to_string())?),
+    )?;
+    assert_response(
+        &response,
+        200,
+        "junk cannot consume a verified sync's POST budget",
+    )?;
+    let sealed: SealedSyncResponse =
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    let view = open_sync_response(&account.id, secret, &sealed)
+        .map_err(|e| format!("open sync: {e:?}"))?;
+    assert_equal(
+        view.current_head,
+        record_hash(&record),
+        "a stale device learns the current head after junk traffic",
+    )
+}
+
+fn edge_sync_unverified_source_is_limited(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x15, 1000)?;
+    let http = engram_worker_harness::local_http_client()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!(
+        "{}/a/{}/sync-challenge",
+        harness.base_url(),
+        hex(&account.id)
+    );
+    for _ in 0..256 {
+        assert_refusal(
+            &send_http(
+                http.get(&url)
+                    .header("cf-connecting-ip", "192.0.2.15")
+                    .header("x-engram-device-key", hex(&[7; 32])),
+            )?,
+            403,
+            "device_not_enrolled",
+            "unverified source allowance",
+        )?;
+    }
+    let limited = send_http(
+        http.get(&url)
+            .header("cf-connecting-ip", "192.0.2.15")
+            .header("x-engram-device-key", hex(&[7; 32])),
+    )?;
+    assert_refusal(
+        &limited,
+        429,
+        "sync_source_rate_limited",
+        "junk is stopped at the edge",
+    )?;
+    if limited.headers.contains_key("x-engram-rows-read") {
+        return Err("source-limited traffic unexpectedly reached account SQL".into());
+    }
+    assert_response(
+        &send_http(
+            http.get(&url)
+                .header("cf-connecting-ip", "192.0.2.16")
+                .header(
+                    "x-engram-device-key",
+                    hex(&account.device.verifying_key().to_bytes()),
+                ),
+        )?,
+        200,
+        "a different source retains the account budget",
+    )
 }

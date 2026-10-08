@@ -10,17 +10,8 @@ const DEVICE_KEY_HEADER: &str = "x-engram-device-key";
 const CHALLENGE_LIMIT_PER_MINUTE: u32 = 30;
 const POST_LIMIT_PER_MINUTE: u32 = 60;
 
-pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
-    req: &mut Request,
-    rows: &rows_sql::SqlRows<B>,
-    account_do: &EngramAccountDo,
-) -> Option<Result<Response>> {
-    let path = req.path();
-    if !path.ends_with("/sync-challenge") && !path.ends_with("/sync") {
-        return None;
-    }
-    let now = Date::now().as_millis();
-    let (start, mut challenges, mut posts) = account_do.sync_window.get();
+fn take_budget(window: &std::cell::Cell<(u64, u32, u32)>, now: u64, challenge: bool) -> bool {
+    let (start, mut challenges, mut posts) = window.get();
     let start = if now.saturating_sub(start) >= 60_000 {
         challenges = 0;
         posts = 0;
@@ -28,7 +19,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     } else {
         start
     };
-    let challenge = req.method() == Method::Get && path.ends_with("/sync-challenge");
     let count = if challenge {
         &mut challenges
     } else {
@@ -40,10 +30,23 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         POST_LIMIT_PER_MINUTE
     };
     if *count >= limit {
-        return Some(typed_error(429, "sync_rate_limited"));
+        return false;
     }
     *count += 1;
-    account_do.sync_window.set((start, challenges, posts));
+    window.set((start, challenges, posts));
+    true
+}
+
+pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Option<Result<Response>> {
+    let path = req.path();
+    if !path.ends_with("/sync-challenge") && !path.ends_with("/sync") {
+        return None;
+    }
+    let challenge = req.method() == Method::Get && path.ends_with("/sync-challenge");
     match rows.registers() {
         Ok(registers) if registers.purging => return Some(typed_error(409, "purge_in_progress")),
         Err(error) => return Some(crate::internal_error("sync", &error)),
@@ -74,6 +77,11 @@ fn challenge_reply<B: rows_sql::SqlBackend>(
         Ok(Some(_)) => {}
         Ok(None) => return typed_error(403, "device_not_enrolled"),
         Err(error) => return crate::internal_error("sync", &error),
+    }
+    // A public account id alone must not consume enrolled devices' capacity
+    // to discover the current head. Only an enrolled key enters this budget.
+    if !take_budget(&account_do.sync_window, Date::now().as_millis(), true) {
+        return typed_error(429, "sync_rate_limited");
     }
     let account = account_from_path(&req.path())?;
     let now = Date::now().as_millis();
@@ -154,6 +162,11 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
         Ok(sealed) => sealed,
         Err(_) => return typed_error(403, "sync_verification_failed"),
     };
+    // Invalid signatures never take a slot from the account's real devices.
+    // Verification includes current roster membership and challenge binding.
+    if !take_budget(&account_do.sync_window, Date::now().as_millis(), false) {
+        return typed_error(429, "sync_rate_limited");
+    }
     if let Err(error) = apply_effects(
         rows,
         account_do,
@@ -184,6 +197,22 @@ fn account_from_path(path: &str) -> Result<[u8; 16]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verified_sync_budgets_are_separate_and_reset_together() {
+        let window = std::cell::Cell::new((60_000, 0, 0));
+        for _ in 0..30 {
+            assert!(super::take_budget(&window, 60_001, true));
+        }
+        assert!(!super::take_budget(&window, 60_001, true));
+        for _ in 0..60 {
+            assert!(super::take_budget(&window, 60_001, false));
+        }
+        assert!(!super::take_budget(&window, 60_001, false));
+        assert_eq!(window.get(), (60_000, 30, 60));
+        assert!(super::take_budget(&window, 120_000, false));
+        assert_eq!(window.get(), (120_000, 0, 1));
+        assert!(super::take_budget(&window, 120_000, true));
+    }
     #[test]
     fn non_ascii_device_key_is_refused_without_a_panic() {
         let value = format!("a{}a", "é".repeat(31));
