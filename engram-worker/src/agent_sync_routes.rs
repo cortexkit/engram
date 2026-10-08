@@ -5,19 +5,7 @@ use engram_core::agent_sync::{self, ClaimKind, Header, MutationRequest};
 use rows_sql::*;
 use serde_json::{json, Value};
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
+use crate::decode_hex as unhex;
 fn response(status: u16, body: Value) -> Result<Response> {
     Ok(Response::from_json(&body)?.with_status(status))
 }
@@ -137,12 +125,23 @@ pub(super) fn verified_mutate(
         return mutate(rows, request, None);
     }
     let common = request.envelope.header.common();
+    let integer = match &request.envelope.header {
+        Header::Log { position, .. } => *position,
+        Header::Claim { epoch, .. } => *epoch,
+    };
+    if crate::bounded_sql_integer(integer).is_err()
+        || crate::bounded_sql_integer(common.control_seq).is_err()
+    {
+        return Ok((400, json!({"error":"sql_integer_precision_overflow"})));
+    }
     if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {
         return Ok((422, json!({"error":"verify_failed"})));
     }
-    let chain = stored_control_chain(rows)?;
+    let tip = rows.chain_page(common.control_seq, None)?;
     if common.control_head != rows.control_head()?
-        || common.control_seq.checked_add(1) != Some(chain.len() as u64)
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
     {
         return Ok((409, json!({"error":"control_head_stale"})));
     }
@@ -164,7 +163,13 @@ pub(super) fn log_page(rows: &impl AccountRows, after: u64, limit: usize) -> R<V
 }
 
 pub(super) fn transaction_reply(result: R<(u16, Value)>) -> (u16, Value) {
-    result.unwrap_or_else(|_| (503, json!({"error":"unavailable"})))
+    result.unwrap_or_else(|error| {
+        #[cfg(target_arch = "wasm32")]
+        worker::console_error!("agent sync transaction unavailable: {error}");
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("agent sync transaction unavailable: {error}");
+        (503, json!({"error":"unavailable"}))
+    })
 }
 
 pub(super) fn authorized_signer<B: SqlBackend>(
@@ -190,7 +195,8 @@ pub async fn dispatch<B: SqlBackend + 'static>(
     }
     Some(
         async {
-            if rows.prepare_agent_sync_schema().is_err() {
+            if let Err(detail) = rows.prepare_agent_sync_schema() {
+                worker::console_error!("agent sync schema unavailable: {detail}");
                 return error(503, "unavailable");
             }
             let token_device = req
@@ -252,7 +258,7 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                         _ => {}
                     }
                 }
-                if !(1..=128).contains(&limit) || after == u64::MAX {
+                if !(1..=128).contains(&limit) || crate::bounded_sql_integer(after).is_err() {
                     return Ok((422, json!({"error":"invalid_request"})));
                 }
                 let entries = log_page(rows, after, limit)?;
@@ -267,6 +273,9 @@ pub async fn dispatch<B: SqlBackend + 'static>(
             }
         }
         .await
-        .or_else(|_| error(503, "unavailable")),
+        .or_else(|detail| {
+            worker::console_error!("agent sync unavailable: {detail}");
+            error(503, "unavailable")
+        }),
     )
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use rows_sql::{AccountRows, ObjectRow, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, RequestInit, Response, Result};
@@ -270,9 +271,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 });
             }
             let now = rows.request_time();
+            let expires_at = expires_at.min(now.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
             return Some(
                 match account_do
-                    .in_row_transaction(rows, move |page| apply_claim_batch(page, claims, now))
+                    .in_row_transaction(rows, move |page| {
+                        require_enrolled(&*page, &authenticated_device)?;
+                        page.refuse_receipt_while_purging()?;
+                        apply_claim_batch(page, claims, now)?;
+                        page.record_receipt_deadline(expires_at)
+                    })
                     .await
                 {
                     Ok(()) => {
@@ -290,19 +297,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             Ok(key) => key,
                             Err(error) => return Some(Err(error)),
                         };
-                        let expires_at = expires_at.min(
-                            rows.request_time()
-                                .saturating_add(crate::MAX_EDGE_UPLOAD_MS),
-                        );
-                        if let Err(error) = rows.refuse_receipt_while_purging() {
-                            return Some(match error {
-                                RowsError::Conflict(code) => typed_error(409, &code),
-                                error => crate::internal_error("session", &error),
-                            });
-                        }
-                        if let Err(error) = rows.record_receipt_deadline(expires_at) {
-                            return Some(Response::error(error.to_string(), 500));
-                        }
                         let receipt = engram_core::client_ops::ClaimReceipt::sign(
                             &receipt_key,
                             engram_core::client_ops::ReceiptDomain::Session,
@@ -352,11 +346,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
             let mut checks = Vec::with_capacity(roots.len());
-            for object_id in &roots {
-                let object = match rows.object(object_id) {
-                    Ok(Some(object)) => object,
-                    Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
-                    Err(error) => return Some(crate::internal_error("session", &error)),
+            let mut objects = Vec::with_capacity(roots.len());
+            for chunk in roots.chunks(rows_sql::PUBLISH_BATCH_CAP) {
+                let ids = match rows_sql::IdSet::<256>::new(chunk.to_vec()) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(index_error(error)),
+                };
+                match rows.objects(&ids) {
+                    Ok(batch) => objects.extend(batch),
+                    Err(error) => return Some(index_error(error)),
+                }
+            }
+            for (object_id, object) in roots.iter().zip(objects) {
+                let Some(object) = object else {
+                    return Some(typed_error(409, "session_root_object_missing"));
                 };
                 if object
                     .session_provenance
@@ -383,8 +386,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Ok(needed) => needed,
                 Err(error) => return Some(index_error(error)),
             };
+            let mut checked: std::collections::BTreeSet<_> =
+                checks.iter().map(|(id, _)| *id).collect();
             for binding in needed {
-                if !checks.iter().any(|(id, _)| *id == binding.object_id) {
+                if checked.insert(binding.object_id) {
                     match rows.object(&binding.object_id) {
                         Ok(Some(object)) => checks.push((binding.object_id, object)),
                         Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
@@ -459,6 +464,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let attest_indexes = index_ids.clone();
             match account_do
                 .in_row_transaction(rows, move |page| {
+                    require_enrolled(&*page, &authenticated_device)?;
                     require_recorded_indexes(&*page, &attest_indexes)?;
                     let effects =
                         attest_effects(&*page, &session_ref, &device, &attest_roots, &heads)?;
@@ -486,16 +492,17 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let path = req.path();
     let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
     if let Err(error) = rows.refuse_receipt_while_purging() {
-        return Some(Response::error(error.to_string(), 409));
+        return Some(index_error(error));
     }
     if let Err(error) = rows.record_session_object(&session_ref) {
         return Some(crate::internal_error("session registry", &error));
     }
-    Some(forward_session(account_do, account, session_ref, &request).await)
+    Some(forward_session(account_do, rows, account, session_ref, &request).await)
 }
 
-async fn forward_session(
+async fn forward_session<B: rows_sql::SqlBackend>(
     account_do: &EngramAccountDo,
+    rows: &rows_sql::SqlRows<B>,
     account: &str,
     session_ref: [u8; 16],
     request: &crate::session_sql_state::SessionRequest,
@@ -512,6 +519,10 @@ async fn forward_session(
         .fetch_with_request(Request::new_with_init(&url, &init)?)
         .await?;
     let status = response.status_code();
+    if let Some(usage) = response.headers().get(crate::SESSION_USAGE_HEADER)? {
+        let delta = serde_json::from_str::<crate::metering::MeterDelta>(&usage)?;
+        rows.counting().counters().add_usage(delta);
+    }
     Response::from_bytes(response.bytes().await?).map(|response| response.with_status(status))
 }
 
@@ -639,14 +650,6 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
         Err(RowsError::Conflict(code)) => typed_error(503, &code),
         Err(error) => Response::error(error.to_string(), 503),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
 
 fn apply_claim_batch<S: AccountRows>(
@@ -779,6 +782,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
     // push fails. Never acknowledge it until the session object acknowledges.
     forward_session(
         account_do,
+        rows,
         account,
         session_ref,
         &crate::session_sql_state::SessionRequest::IndexMembership {

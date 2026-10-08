@@ -1144,6 +1144,10 @@ pub trait AccountRows {
     fn earliest_session_claim_expiry(&self) -> R<Option<u64>>;
     fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>>;
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
+    /// Number of unexpired pins at this request's server-clock time.
+    fn pin_count(&self) -> R<u64> {
+        Err(RowsError::Unimplemented("pin_count"))
+    }
     fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
     fn nonce_seen(&self, nonce: &Nonce) -> R<bool>;
     fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>>;
@@ -1158,6 +1162,10 @@ pub trait AccountRows {
     fn reseed_pending(&self) -> R<Vec<Pseudonym>>;
     fn wrapper(&self, _locator: &[u8; 32]) -> R<Option<WrapperRow>> {
         Err(RowsError::Unimplemented("wrapper"))
+    }
+    /// Bounded wrapper admission uses the account's count and charged wire bytes.
+    fn wrapper_totals(&self) -> R<(u64, u64)> {
+        Err(RowsError::Unimplemented("wrapper_totals"))
     }
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
     fn session_roots(
@@ -1645,6 +1653,19 @@ impl AccountRows for MemRows {
 
     fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
         Ok(self.wrappers.get(locator).cloned())
+    }
+    fn wrapper_totals(&self) -> R<(u64, u64)> {
+        Ok((
+            self.wrappers.len() as u64,
+            self.wrappers.values().map(|row| row.wire_len).sum(),
+        ))
+    }
+    fn pin_count(&self) -> R<u64> {
+        Ok(self
+            .pins
+            .values()
+            .filter(|pin| pin.expires_at > self.request_time())
+            .count() as u64)
     }
 
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {

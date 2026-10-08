@@ -133,9 +133,11 @@ pub(crate) async fn r2_object_matches_binding(
     // Only TEST_ROW_COUNTERS enables this delay; without it, this code does
     // not sleep. Keep the counter local to this request so concurrent requests
     // cannot change the maximum reported for this page.
-    let _test_in_flight = if env.var("TEST_ROW_COUNTERS").is_ok() {
+    let _test_in_flight = if env
+        .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
+        .is_ok()
+    {
         let tracker = test_concurrency.start();
-        worker::Delay::from(std::time::Duration::from_millis(100)).await;
         Some(tracker)
     } else {
         None
@@ -242,6 +244,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return typed_upload_error(403, "claim_receipt_invalid");
     }
     let now = crate::request_now(&req, env)?;
+    let clock_override = req.headers().get(crate::TEST_CLOCK_HEADER)?.is_some();
     if receipt_deadline_elapsed(receipt.expires_at, now) {
         return typed_upload_error(409, "claim_receipt_expired");
     }
@@ -291,7 +294,14 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             return typed_upload_error(400, "content_length_mismatch");
         }
         body.extend_from_slice(&chunk);
-        if receipt_deadline_elapsed(receipt.expires_at, crate::request_now(&req, env)?) {
+        if receipt_deadline_elapsed(
+            receipt.expires_at,
+            if clock_override {
+                now
+            } else {
+                Date::now().as_millis()
+            },
+        ) {
             return typed_upload_error(409, "claim_receipt_expired");
         }
     }
@@ -335,7 +345,14 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         None => {
             // A write may start only before the signed deadline. Deletion waits
             // an additional upload window for an already-started R2 PUT to land.
-            if receipt_deadline_elapsed(receipt.expires_at, crate::request_now(&req, env)?) {
+            if receipt_deadline_elapsed(
+                receipt.expires_at,
+                if clock_override {
+                    now
+                } else {
+                    Date::now().as_millis()
+                },
+            ) {
                 return typed_upload_error(409, "claim_receipt_expired");
             }
             let written = objects
@@ -469,25 +486,13 @@ fn decode_publish_header<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use crate::hex;
 
 fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
     if value.len() != N * 2 {
         return Err(Error::RustError("hex value has the wrong length".into()));
     }
-    let mut out = [0u8; N];
-    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let high = (pair[0] as char)
-            .to_digit(16)
-            .ok_or_else(|| Error::RustError("hex value is malformed".into()))?;
-        let low = (pair[1] as char)
-            .to_digit(16)
-            .ok_or_else(|| Error::RustError("hex value is malformed".into()))?;
-        out[index] = ((high << 4) | low) as u8;
-    }
-    Ok(out)
+    crate::decode_hex(value).ok_or_else(|| Error::RustError("hex value is malformed".into()))
 }
 
 #[cfg(test)]

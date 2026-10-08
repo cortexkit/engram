@@ -17,6 +17,7 @@
 //! the head.
 
 use super::*;
+use crate::typed_error;
 use engram_core::control::{ChainError, LifecycleAct, RecordBody, RosterState};
 use rows_sql::{AccountRows, Effect, ObjectState, RowsError};
 use serde::Deserialize;
@@ -119,9 +120,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let LifecycleRequest::SignedAct { record } = request {
         // Verify, derive, apply and append inside one transaction, so the
         // head the record was checked against is the head it moves.
+        let cache = std::rc::Rc::clone(&account_do.verified_fold);
         let applied = account_do
             .in_row_transaction(rows, move |write_rows| {
-                let (effects, new_head) = signed_act_effects(&*write_rows, &record)?;
+                let (effects, new_head) =
+                    signed_act_effects_cached(&*write_rows, &record, Some(&cache))?;
                 write_rows.apply(&effects)?;
                 Ok(new_head)
             })
@@ -204,6 +207,8 @@ fn lifecycle_effects(
             control_record,
             device,
         } => {
+            crate::bounded_sql_integer(quota_bytes)
+                .map_err(|code| RowsError::InvalidInput(code.into()))?;
             u32::try_from(account_generation)
                 .map_err(|_| RowsError::InvalidInput("account_generation_overflow".into()))?;
             if rows.control_head()? != [0; 32] || !rows.roster()?.devices.is_empty() {
@@ -222,6 +227,10 @@ fn lifecycle_effects(
             }
             registers.account_generation = account_generation;
             registers.quota_bytes = quota_bytes;
+            registers.used_bytes = rows.wrapper_totals()?.1;
+            if registers.used_bytes > quota_bytes {
+                return Err(RowsError::Conflict("quota_exceeded".into()));
+            }
             Ok(vec![
                 Effect::UpdateRegisters(registers),
                 Effect::SetControlHead(control_head),
@@ -235,6 +244,8 @@ fn lifecycle_effects(
             ])
         }
         LifecycleRequest::QuotaSet { quota_bytes } => {
+            crate::bounded_sql_integer(quota_bytes)
+                .map_err(|code| RowsError::InvalidInput(code.into()))?;
             // Lowering the quota to `used_bytes` stops every publish, so it
             // needs a device signature (`QuotaLower`). Raising does not.
             if quota_bytes < registers.quota_bytes {
@@ -257,9 +268,18 @@ fn lifecycle_effects(
 /// including a replay of a record that already landed),
 /// `control_sequence_conflict`, `lifecycle_signer_unauthorized`,
 /// `control_record_invalid`, and the per-act refusals in `act_effects`.
+#[cfg(test)]
 fn signed_act_effects(
     rows: &impl AccountRows,
     wire: &[u8],
+) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
+    signed_act_effects_cached(rows, wire, None)
+}
+
+fn signed_act_effects_cached(
+    rows: &impl AccountRows,
+    wire: &[u8],
+    cache: Option<&VerifiedFoldCache>,
 ) -> std::result::Result<(Vec<Effect>, [u8; 32]), RowsError> {
     let record = engram_core::control::record_from_bytes(wire)
         .ok_or_else(|| RowsError::InvalidInput("control_record_malformed".into()))?;
@@ -273,14 +293,9 @@ fn signed_act_effects(
     if record.parent != head {
         return Err(RowsError::Conflict("control_head_mismatch".into()));
     }
-    let chain = rows_sql::stored_control_chain(rows)?;
-    if record.seq != chain.len() as u64 {
+    let mut fold = verified_fold(rows, cache)?;
+    if record.seq != fold.state().head_seq + 1 {
         return Err(RowsError::Conflict("control_sequence_conflict".into()));
-    }
-    let mut fold = engram_core::control::RosterFold::default();
-    for stored in &chain {
-        fold.push(stored)
-            .map_err(|_| RowsError::InvalidInput("stored_control_chain_invalid".into()))?;
     }
     let roster = fold.state().clone();
     // The fold is the signer check: roster device for every act, the current
@@ -294,6 +309,9 @@ fn signed_act_effects(
         _ => RowsError::InvalidInput("control_record_invalid".into()),
     })?;
     let new_head = fold.state().head;
+    if let Some(cache) = cache {
+        cache.remember(rows.registers()?.account_generation, fold);
+    }
     let mut effects = act_effects(rows, act, &roster, &record.signer_pubkey)?;
     effects.push(Effect::SetControlHead(new_head));
     effects.push(Effect::InsertChain(rows_sql::ChainRow {
@@ -315,6 +333,19 @@ fn act_effects(
     let mut registers = rows.registers()?;
     let current_generation = registers.account_generation;
     let refuse = |code: &str| Err(RowsError::Conflict(code.into()));
+    let integers: Vec<u64> = match act {
+        LifecycleAct::QuotaLower { quota_bytes } => vec![*quota_bytes],
+        LifecycleAct::RetentionPolicySet {
+            keep_generations, ..
+        } => vec![*keep_generations],
+        LifecycleAct::ReleaseEntryFloors { floors } => {
+            floors.iter().map(|floor| floor.rank).collect()
+        }
+        _ => Vec::new(),
+    };
+    for value in integers {
+        crate::bounded_sql_integer(value).map_err(|code| RowsError::InvalidInput(code.into()))?;
+    }
     match act {
         LifecycleAct::PurgeRequest => {
             registers.purging = true;
@@ -443,10 +474,6 @@ fn act_effects(
             Ok(vec![Effect::UpdateRegisters(registers)])
         }
     }
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
 
 #[cfg(test)]

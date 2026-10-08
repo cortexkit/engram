@@ -14,6 +14,7 @@
 //! JWT never reaches this object.
 
 use super::*;
+use crate::typed_error;
 use engram_core::control::{ChainError, RecordBody};
 use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
@@ -61,11 +62,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_recovery_request")),
     };
-    let (effects, bindings) = match recovery_effects(rows, request.record) {
-        Ok(result) => result,
-        Err(Ok(refusal)) => return Some(typed_error(refusal.status, refusal.code)),
-        Err(Err(error)) => return Some(crate::internal_error("recovery", &error)),
-    };
+    let (effects, bindings) =
+        match recovery_effects_cached(rows, request.record, Some(&account_do.verified_fold)) {
+            Ok(result) => result,
+            Err(Ok(refusal)) => return Some(typed_error(refusal.status, refusal.code)),
+            Err(Err(error)) => return Some(crate::internal_error("recovery", &error)),
+        };
     Some(
         match apply_control_append(rows, account_do, effects, bindings).await {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
@@ -80,9 +82,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ///
 /// The outer error is a typed refusal; the inner is a storage failure.
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 fn recovery_effects(
     rows: &impl AccountRows,
     record: Vec<u8>,
+) -> std::result::Result<
+    (Vec<Effect>, Vec<rows_sql::RosterKeyBinding>),
+    std::result::Result<Refusal, RowsError>,
+> {
+    recovery_effects_cached(rows, record, None)
+}
+
+#[allow(clippy::type_complexity)]
+fn recovery_effects_cached(
+    rows: &impl AccountRows,
+    record: Vec<u8>,
+    cache: Option<&VerifiedFoldCache>,
 ) -> std::result::Result<
     (Vec<Effect>, Vec<rows_sql::RosterKeyBinding>),
     std::result::Result<Refusal, RowsError>,
@@ -97,15 +112,14 @@ fn recovery_effects(
     if rows.control_head().map_err(Err)? != candidate.parent {
         return Err(Ok(Refusal::new(409, "control_head_mismatch")));
     }
-    let mut chain = rows_sql::stored_control_chain(rows).map_err(Err)?;
-    if chain.is_empty() || candidate.seq != chain.len() as u64 {
+    let mut fold = verified_fold(rows, cache).map_err(Err)?;
+    if candidate.seq != fold.state().head_seq + 1 {
         return Err(Ok(Refusal::new(409, "control_sequence_conflict")));
     }
     let new_head = engram_core::control::record_hash(&candidate);
-    chain.push(candidate);
     // The fold is the signer check: a RECOVERY_RESET verifies only when the
     // account's current recovery authority signed it.
-    let projection = engram_core::control::verify_chain(&chain).map_err(|error| {
+    fold.push(&candidate).map_err(|error| {
         Ok(match error {
             ChainError::UnauthorizedSigner { .. } | ChainError::BadSignature { .. } => {
                 Refusal::new(403, "recovery_reset_unauthorized")
@@ -113,6 +127,10 @@ fn recovery_effects(
             _ => Refusal::new(409, "control_record_invalid"),
         })
     })?;
+    let projection = fold.state().clone();
+    if let Some(cache) = cache {
+        cache.remember(rows.registers().map_err(Err)?.account_generation, fold);
+    }
     let mut devices: Vec<[u8; 16]> = projection.devices.values().copied().collect();
     devices.sort_unstable();
     Ok((
@@ -126,10 +144,6 @@ fn recovery_effects(
         ],
         rows_sql::chain_bindings(&projection),
     ))
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
 
 #[cfg(test)]

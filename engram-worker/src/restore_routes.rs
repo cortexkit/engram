@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use rows_sql::{AccountRows, Effect, GenerationState, PinRow, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
@@ -17,6 +18,20 @@ enum RestoreRequest {
     Renew { pin_id: [u8; 16], expires_at: u64 },
     #[serde(rename = "pin_release")]
     Release { pin_id: [u8; 16] },
+}
+
+pub(super) const MAX_PIN_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+pub(super) const MAX_ACCOUNT_PINS: u64 = 64;
+
+pub(super) fn pin_deadline(now: u64, expires_at: u64) -> std::result::Result<(), RowsError> {
+    crate::bounded_sql_integer(expires_at).map_err(|code| RowsError::InvalidInput(code.into()))?;
+    if expires_at <= now {
+        return Err(RowsError::InvalidInput("pin_expired".into()));
+    }
+    if expires_at - now > MAX_PIN_LIFETIME_MS {
+        return Err(RowsError::InvalidInput("pin_deadline_too_far".into()));
+    }
+    Ok(())
 }
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
@@ -54,6 +69,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     let admitted = account_do
         .in_row_transaction(rows, move |page| {
+            require_enrolled(&*page, &caller.expect("caller checked"))?;
             match &request {
                 RestoreRequest::Set { device, rank, .. } => {
                     rows_sql::reclamation_tasks::pin_set_admission(page, device, *rank)?
@@ -77,7 +93,8 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         .await;
     Some(match admitted {
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => typed_error(409, &code),
+        Err(RowsError::Conflict(code)) => typed_error(409, &code),
+        Err(RowsError::InvalidInput(code)) => typed_error(400, &code),
         Err(RowsError::NotFound(code)) => typed_error(404, &code),
         Err(error) => crate::internal_error("restore", &error),
     })
@@ -94,8 +111,16 @@ fn restore_effects(
             rank,
             expires_at,
         } => {
-            if expires_at <= rows.request_time() {
-                return Err(RowsError::InvalidInput("pin_expired".into()));
+            pin_deadline(rows.request_time(), expires_at)?;
+            crate::bounded_sql_integer(rank)
+                .map_err(|code| RowsError::InvalidInput(code.into()))?;
+            let existing = rows.pin(&pin_id)?;
+            if existing
+                .as_ref()
+                .is_none_or(|pin| pin.expires_at <= rows.request_time())
+                && rows.pin_count()? >= MAX_ACCOUNT_PINS
+            {
+                return Err(RowsError::Conflict("pin_count_limit".into()));
             }
             let generation = rows
                 .generation(&device, rank)?
@@ -103,7 +128,7 @@ fn restore_effects(
             if matches!(generation.state, GenerationState::Deleting(_)) {
                 return Err(RowsError::Conflict("generation_deleting".into()));
             }
-            if let Some(existing) = rows.pin(&pin_id)? {
+            if let Some(existing) = existing {
                 if existing.device != device || existing.rank != rank {
                     return Err(RowsError::Conflict("pin_bound_differently".into()));
                 }
@@ -117,9 +142,7 @@ fn restore_effects(
             })])
         }
         RestoreRequest::Renew { pin_id, expires_at } => {
-            if expires_at <= rows.request_time() {
-                return Err(RowsError::InvalidInput("pin_expired".into()));
-            }
+            pin_deadline(rows.request_time(), expires_at)?;
             let mut pin = rows
                 .pin(&pin_id)?
                 .ok_or_else(|| RowsError::NotFound("pin".into()))?;
@@ -140,10 +163,6 @@ fn restore_effects(
             rows_sql::reclamation_tasks::pin_removal_effects(rows, &[pin_id], rows.request_time())
         }
     }
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
 
 #[cfg(test)]

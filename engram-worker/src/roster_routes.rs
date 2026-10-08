@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use rows_sql::{AccountRows, Effect, RowsError};
 use serde::Deserialize;
 use worker::{Method, Request, Response, Result};
@@ -43,25 +44,38 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_roster_request")),
     };
-    let (effects, bindings) = match roster_effects(rows, request) {
-        Ok(result) => result,
-        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
-            return Some(typed_error(409, &code));
-        }
-        Err(error) => return Some(crate::internal_error("roster", &error)),
-    };
+    let cache = std::rc::Rc::clone(&account_do.verified_fold);
     Some(
-        match apply_control_append(rows, account_do, effects, bindings).await {
+        match account_do
+            .in_row_transaction(rows, move |page| {
+                require_enrolled(&*page, &caller)?;
+                let (effects, bindings) = roster_effects_cached(&*page, request, Some(&cache))?;
+                page.apply(&effects)?;
+                page.replace_roster_bindings(&bindings)
+            })
+            .await
+        {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
+                typed_error(409, &code)
+            }
             Err(error) => crate::internal_error("roster", &error),
         },
     )
 }
 
 /// The effects of a roster CAS, and the key bindings of the chain it produces.
+#[cfg(test)]
 fn roster_effects(
     rows: &impl AccountRows,
     request: RosterRequest,
+) -> std::result::Result<(Vec<Effect>, Vec<rows_sql::RosterKeyBinding>), RowsError> {
+    roster_effects_cached(rows, request, None)
+}
+fn roster_effects_cached(
+    rows: &impl AccountRows,
+    request: RosterRequest,
+    cache: Option<&VerifiedFoldCache>,
 ) -> std::result::Result<(Vec<Effect>, Vec<rows_sql::RosterKeyBinding>), RowsError> {
     match request {
         RosterRequest::ControlHeadCas {
@@ -97,13 +111,16 @@ fn roster_effects(
                     "control_record_hash_mismatch".into(),
                 ));
             }
-            let mut chain = rows_sql::stored_control_chain(rows)?;
-            if seq == 0 || seq != chain.len() as u64 {
+            let mut fold = verified_fold(rows, cache)?;
+            if seq == 0 || seq != fold.state().head_seq + 1 {
                 return Err(RowsError::Conflict("control_sequence_conflict".into()));
             }
-            chain.push(candidate);
-            let projection = engram_core::control::verify_chain(&chain)
+            fold.push(&candidate)
                 .map_err(|_| RowsError::InvalidInput("control_record_invalid".into()))?;
+            let projection = fold.state().clone();
+            if let Some(cache) = cache {
+                cache.remember(rows.registers()?.account_generation, fold);
+            }
             devices.sort_unstable();
             devices.dedup();
             let mut projected: Vec<[u8; 16]> = projection.devices.values().copied().collect();
@@ -121,10 +138,6 @@ fn roster_effects(
             ))
         }
     }
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
 }
 
 #[cfg(test)]

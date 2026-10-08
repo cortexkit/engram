@@ -1,4 +1,5 @@
 use super::*;
+use crate::typed_error;
 use engram_core::cloud::reclamation::{claim_delete, delete_generation, demote_entry};
 use engram_core::cloud::reconstruction::{
     admit_reconstructed_payload, begin_reconstruction, reattest_with_restored_pin,
@@ -82,20 +83,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     {
         return Some(typed_error(403, "device_token_required"));
     }
-    if let Err(error) = rows.prepare_publish_schema() {
-        return Some(Response::error(
-            format!("reclamation storage unavailable: {error}"),
-            500,
-        ));
-    }
     let request = match req.json::<ReclamationRequest>().await {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_reclamation_request")),
     };
-    // Device tokens must not replace the roster, attest on behalf of other
-    // devices, or invoke scheduler-owned deletions. These operations are
-    // rejected unless TEST_ROW_COUNTERS is present; the runtime suite supplies
-    // that binding to drive the server's internal operations directly.
+    // Scheduler controls exist for runtime tests only and require the test binding.
     if scheduler_owned(&request)
         && account_do
             .env
@@ -270,7 +262,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let effects = match effects {
         Ok(effects) => effects,
         Err(rows_sql::RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
-        Err(error) => return Some(typed_error(409, &error.to_string())),
+        Err(rows_sql::RowsError::InvalidInput(code)) => return Some(typed_error(400, &code)),
+        Err(rows_sql::RowsError::NotFound(code)) => return Some(typed_error(404, &code)),
+        Err(error) => return Some(crate::internal_error("reclamation", &error)),
     };
     let delete_token = effects.iter().find_map(|effect| match effect {
         rows_sql::Effect::InsertDelete(row) => Some(row.token.clone()),
@@ -291,10 +285,6 @@ fn prepare_delete_execute(
     now_ms: u64,
 ) -> rows_sql::R<Vec<rows_sql::Effect>> {
     engram_core::cloud::reclamation::confirm_delete(rows, token, now_ms)
-}
-
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code":code}))?.with_status(status))
 }
 
 fn reconstruction_rows_error(error: ReconstructionError) -> rows_sql::RowsError {

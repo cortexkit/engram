@@ -1,13 +1,50 @@
 use super::*;
-use rows_sql::{AccountRows, Effect, WrapperRow};
-use serde::Deserialize;
+use crate::typed_error;
+use rows_sql::{AccountRows, Effect, RowsError, WrapperRow};
 use worker::{Method, Request, Response, Result};
 
-#[derive(Debug, Deserialize)]
-struct WrapperBindRequest {
-    locator: [u8; 32],
-    wire_b3: [u8; 32],
-    wire_len: u64,
+// Two bootstrap slots bound accounts that never complete enrollment; enrolled
+// accounts retain a bounded rotation history, charged against their quota.
+const BOOTSTRAP_WRAPPERS: u64 = 2;
+const ENROLLED_WRAPPERS: u64 = 64;
+
+fn wrapper_effects(rows: &impl AccountRows, row: &WrapperRow) -> rows_sql::R<Vec<Effect>> {
+    let mut registers = rows.registers()?;
+    if registers.purging {
+        return Err(RowsError::Conflict("purge_in_progress".into()));
+    }
+    if let Some(existing) = rows.wrapper(&row.locator)? {
+        return if existing == *row {
+            Ok(Vec::new())
+        } else {
+            Err(RowsError::Conflict(
+                "wrapper_locator_bound_differently".into(),
+            ))
+        };
+    }
+    let enrolled = rows.control_head()? != [0; 32];
+    let (count, _) = rows.wrapper_totals()?;
+    if count
+        >= if enrolled {
+            ENROLLED_WRAPPERS
+        } else {
+            BOOTSTRAP_WRAPPERS
+        }
+    {
+        return Err(RowsError::Conflict("wrapper_count_limit".into()));
+    }
+    let mut effects = vec![Effect::UpsertWrapper(row.clone())];
+    if enrolled {
+        registers.used_bytes = registers
+            .used_bytes
+            .checked_add(row.wire_len)
+            .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
+        if registers.used_bytes > registers.quota_bytes {
+            return Err(RowsError::Conflict("quota_exceeded".into()));
+        }
+        effects.push(Effect::UpdateRegisters(registers));
+    }
+    Ok(effects)
 }
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
@@ -18,31 +55,99 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Post || !req.path().ends_with("/wrapper-bind") {
         return None;
     }
-    let request = match req.json::<WrapperBindRequest>().await {
-        Ok(request) => request,
-        Err(_) => return Some(typed_error(400, "malformed_wrapper_binding")),
-    };
-    match rows.wrapper(&request.locator) {
-        Ok(Some(row)) if row.wire_b3 == request.wire_b3 && row.wire_len == request.wire_len => {
-            return Some(Response::from_json(&serde_json::json!({"ok":"exists"})));
-        }
-        Ok(Some(_)) => return Some(typed_error(409, "wrapper_locator_bound_differently")),
-        Ok(None) => {}
-        Err(error) => return Some(crate::internal_error("wrapper_row", &error)),
-    }
-    let row = WrapperRow {
-        locator: request.locator,
-        wire_b3: request.wire_b3,
-        wire_len: request.wire_len,
-    };
-    Some(
-        match apply_effects(rows, account_do, vec![Effect::UpsertWrapper(row)]).await {
-            Ok(()) => Response::from_json(&serde_json::json!({"ok":"bound"})),
-            Err(error) => crate::internal_error("wrapper_row", &error),
-        },
-    )
+    Some(store(req, rows, account_do).await)
 }
 
-fn typed_error(status: u16, code: &str) -> Result<Response> {
-    Ok(Response::from_json(&serde_json::json!({"code":code}))?.with_status(status))
+async fn store<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Result<Response> {
+    let Some(locator) = req
+        .headers()
+        .get("x-engram-wrapper-locator")?
+        .and_then(|value| crate::decode_hex::<32>(&value))
+    else {
+        return typed_error(400, "malformed_wrapper_binding");
+    };
+    let Some(body) =
+        crate::read_limited_body(req, crate::wrapper_routes::MAX_WRAPPER_BYTES).await?
+    else {
+        return typed_error(413, "wrapper_body_too_large");
+    };
+    if body.len() < 78 || body[..4] != *b"ENGW" {
+        return typed_error(400, "malformed_wrapper_binding");
+    }
+    let row = WrapperRow {
+        locator,
+        wire_b3: *blake3::hash(&body).as_bytes(),
+        wire_len: body.len() as u64,
+    };
+    // Hold only wrapper writers across the R2 await. Different locators share
+    // an account cap; identical locators must never race different ciphertext.
+    let _writer = account_do.wrapper_writer.lock().await;
+    if let Err(error) = wrapper_effects(rows, &row) {
+        return wrapper_error(error);
+    }
+    let path = req.path();
+    let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+    let key = format!("{account}/wrapper/{}", hex(&locator));
+    let bucket = account_do.env.bucket("ENGRAM_OBJECTS")?;
+    rows.counting()
+        .counters()
+        .add_usage(crate::metering::MeterDelta {
+            r2_class_b_ops: 1,
+            ..Default::default()
+        });
+    let existing = bucket.head(&key).await?;
+    if existing.as_ref().is_some_and(|object| {
+        object.size() != row.wire_len
+            || object
+                .custom_metadata()
+                .ok()
+                .and_then(|m| m.get("ct_b3").cloned())
+                .as_deref()
+                != Some(hex(&row.wire_b3).as_str())
+    }) {
+        return typed_error(409, "wrapper_locator_bound_differently");
+    }
+    let stored = existing.is_none();
+    if stored {
+        rows.counting()
+            .counters()
+            .add_usage(crate::metering::MeterDelta {
+                r2_class_a_ops: 1,
+                ..Default::default()
+            });
+        bucket
+            .put(&key, body)
+            .custom_metadata([("ct_b3".into(), hex(&row.wire_b3))])
+            .execute()
+            .await?;
+    }
+    // No ownership row or quota debit exists until R2 accepts the bytes.
+    // Recheck after the await: purge or genesis may have changed admission.
+    let committed = account_do
+        .in_row_transaction(rows, move |page| {
+            let effects = wrapper_effects(&*page, &row)?;
+            page.apply(&effects)
+        })
+        .await;
+    if let Err(error) = committed {
+        if stored {
+            if let Err(cleanup) = bucket.delete(&key).await {
+                worker::console_error!("wrapper rollback cleanup failed: {cleanup}");
+            }
+        }
+        return wrapper_error(error);
+    }
+    Response::ok(if stored { "stored" } else { "exists" })
+}
+
+fn wrapper_error(error: RowsError) -> Result<Response> {
+    match error {
+        RowsError::Conflict(code) => typed_error(409, &code),
+        RowsError::InvalidInput(code) => typed_error(400, &code),
+        error => crate::internal_error("wrapper", &error),
+    }
 }

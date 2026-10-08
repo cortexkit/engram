@@ -637,7 +637,7 @@ pub enum ChainError {
 /// Callers that only need the current roster can feed one record at a time and
 /// retain the current roster and historical pseudonyms instead of materializing
 /// the whole chain; revoked pseudonyms cannot be rebound to new devices.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RosterFold {
     state: RosterState,
     next_seq: u64,

@@ -24,6 +24,61 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "edge_session_storage_failure_is_retryable",
+        edge_session_storage_failure_is_retryable,
+        &["session"],
+    ),
+    (
+        "edge_receipt_failure_rolls_back_claims",
+        edge_receipt_failure_rolls_back_claims,
+        &["session", "publish"],
+    ),
+    (
+        "edge_chunked_wrapper_is_bounded",
+        edge_chunked_wrapper_is_bounded,
+        &["wrapper"],
+    ),
+    (
+        "edge_wrapper_quota_and_bootstrap_cap",
+        edge_wrapper_quota_and_bootstrap_cap,
+        &["wrapper", "lifecycle"],
+    ),
+    (
+        "edge_restore_deadline_and_count_bounds",
+        edge_restore_deadline_and_count_bounds,
+        &["restore"],
+    ),
+    (
+        "edge_integer_precision_bounds",
+        edge_integer_precision_bounds,
+        &["lifecycle", "session", "publish"],
+    ),
+    (
+        "edge_revoked_device_mutations_are_refused",
+        edge_revoked_device_mutations_are_refused,
+        &["roster", "restore", "session", "reclamation", "publish"],
+    ),
+    (
+        "edge_unauthenticated_sync_is_unbilled",
+        edge_unauthenticated_sync_is_unbilled,
+        &["sync"],
+    ),
+    (
+        "edge_sync_missing_seed_fails_closed",
+        edge_sync_missing_seed_fails_closed,
+        &["sync"],
+    ),
+    (
+        "edge_test_controls_require_binding",
+        edge_test_controls_require_binding,
+        &["reclamation"],
+    ),
+    (
+        "edge_device_auth_length_is_checked",
+        edge_device_auth_length_is_checked,
+        &["auth"],
+    ),
+    (
         "session_claim_refresh_batch_cap_is_bounded",
         session_claim_refresh_batch_cap_is_bounded,
         &["session"],
@@ -427,6 +482,10 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "nonexistent_accounts_leave_no_rows_or_alarm"
+        | "edge_unauthenticated_sync_is_unbilled"
+        | "edge_device_auth_length_is_checked"
+        | "edge_session_storage_failure_is_retryable"
+        | "edge_receipt_failure_rolls_back_claims"
         | "worker_500_response_keeps_route_and_body"
         | "scenario_error_keeps_logs_and_reasons"
         | "negative_trial_forced_restart_fails_with_nonce_mismatch"
@@ -7466,4 +7525,520 @@ fn session_claim_request(mut request: serde_json::Value) -> serde_json::Value {
         .unwrap()])
         .unwrap();
     request
+}
+
+fn edge_chunked_wrapper_is_bounded(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let client = harness.client_for_account([0xF0; 16])?;
+    let http = engram_worker_harness::local_http_client()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = send_http(
+        http.put(format!("{}/wrapper/{}", harness.base_url(), hex(&[1; 32])))
+            .bearer_auth(client.account_jwt())
+            .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+                vec![0; 1024 * 1024 + 1],
+            ))),
+    )?;
+    assert_response(&response, 413, "chunked wrapper cap")
+}
+
+fn edge_wrapper_quota_and_bootstrap_cap(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut wire = vec![7; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    let account = V2Account::create(&harness, 0xF1, 100)?;
+    assert_response(
+        &account
+            .client
+            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        200,
+        "wrapper fits quota",
+    )?;
+    assert_equal(
+        account.client.state(account.id)?.json()?["used_bytes"].as_u64(),
+        Some(96),
+        "wrapper quota debit",
+    )?;
+    assert_response(
+        &account
+            .client
+            .put_wrapper(&[1; 32], &wire, V2Credential::AccountJwt)?,
+        200,
+        "wrapper replay",
+    )?;
+    assert_refusal(
+        &account
+            .client
+            .put_wrapper(&[2; 32], &wire, V2Credential::AccountJwt)?,
+        409,
+        "quota_exceeded",
+        "wrapper quota bound",
+    )?;
+    assert_response(
+        &account
+            .client
+            .get_wrapper(&[2; 32], V2Credential::AccountJwt)?,
+        404,
+        "refused wrapper leaves no R2 bytes",
+    )?;
+    let client = harness.client_for_account([0xF2; 16])?;
+    for locator in [3, 4] {
+        assert_response(
+            &client.put_wrapper(&[locator; 32], &wire, V2Credential::AccountJwt)?,
+            200,
+            "bounded bootstrap wrapper",
+        )?;
+    }
+    assert_refusal(
+        &client.put_wrapper(&[5; 32], &wire, V2Credential::AccountJwt)?,
+        409,
+        "wrapper_count_limit",
+        "bootstrap count bound",
+    )?;
+    assert_response(
+        &client.get_wrapper(&[5; 32], V2Credential::AccountJwt)?,
+        404,
+        "over-cap wrapper absent",
+    )
+}
+
+fn edge_restore_deadline_and_count_bounds(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xF3, 1_000_000)?;
+    account.publish_skipped_generation(1, None)?;
+    let set = |id: u8, expiry| serde_json::json!({"operation":"pin_set","pin_id":([id;16]),"device":account.pseudonym,"rank":1,"expires_at":expiry});
+    assert_refusal(
+        &account.client.post_v2(
+            account.id,
+            "restore",
+            &set(1, now_ms() + 86_410_000),
+            V2Credential::WorkerToken,
+        )?,
+        400,
+        "pin_deadline_too_far",
+        "pin lifetime bound",
+    )?;
+    assert_refusal(
+        &account.client.post_v2(
+            account.id,
+            "restore",
+            &set(1, u64::MAX),
+            V2Credential::WorkerToken,
+        )?,
+        400,
+        "sql_integer_precision_overflow",
+        "pin integer bound",
+    )?;
+    for id in 1..=64 {
+        assert_response(
+            &account.client.post_v2(
+                account.id,
+                "restore",
+                &set(id, now_ms() + 600_000),
+                V2Credential::WorkerToken,
+            )?,
+            200,
+            "pin within count cap",
+        )?;
+    }
+    assert_refusal(
+        &account.client.post_v2(
+            account.id,
+            "restore",
+            &set(65, now_ms() + 600_000),
+            V2Credential::WorkerToken,
+        )?,
+        409,
+        "pin_count_limit",
+        "account pin cap",
+    )?;
+    for offset in [900_000, 1_200_000] {
+        assert_response(&account.client.post_v2(account.id,"restore",&serde_json::json!({"operation":"pin_renew","pin_id":([1;16]),"expires_at":now_ms()+offset}),V2Credential::WorkerToken)?,200,"long restore renews at full cap")?;
+    }
+    Ok(())
+}
+
+fn edge_integer_precision_bounds(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xF4, 1000)?;
+    let response = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation":"quota_set","quota_bytes":9_007_199_254_740_992_u64}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_refusal(
+        &response,
+        400,
+        "sql_integer_precision_overflow",
+        "quota integer bound",
+    )?;
+    assert_refusal(
+        &account.publish(&PublishRequest::Reserve {
+            pub_id: [1; 16],
+            bytes: 1,
+            expires_at: u64::MAX,
+        })?,
+        400,
+        "sql_integer_precision_overflow",
+        "reservation deadline bound",
+    )?;
+    assert_refusal(&account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"lease_renew","session_ref":([1;16]),"holder":account.pseudonym,"term":u64::MAX,"expires_at":now_ms()+1000}),V2Credential::WorkerToken)?,400,"sql_integer_precision_overflow","session term bound")
+}
+
+fn edge_revoked_device_mutations_are_refused(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::control::{record_hash, sign_record, RecordBody};
+    let (mut account, other) = two_device_account(harness, 0xF5)?;
+    let other_key = SigningKey::from_bytes(&[0xC1; 32]);
+    let revoke = sign_record(
+        account.control_head,
+        2,
+        &other_key,
+        RecordBody::RosterRevoke {
+            revoked_pubkey: account.device.verifying_key().to_bytes(),
+            reason_class: 0,
+            ts: 3,
+        },
+    );
+    assert_response(
+        &roster_append(&account, &revoke, &[other])?,
+        200,
+        "revoke old token's device",
+    )?;
+    account.control_head = record_hash(&revoke);
+    for (route, body) in [
+        (
+            "restore",
+            serde_json::json!({"operation":"pin_release","pin_id":([1;16])}),
+        ),
+        (
+            "session",
+            serde_json::json!({"operation":"lease_acquire","session_ref":([1;16]),"acquire_id":([2;16]),"holder":account.pseudonym,"expires_at":now_ms()+1000,"force":false}),
+        ),
+        (
+            "reclamation",
+            serde_json::json!({"operation":"reconstruction_unfreeze"}),
+        ),
+    ] {
+        assert_refusal(
+            &account
+                .client
+                .post_v2(account.id, route, &body, V2Credential::WorkerToken)?,
+            403,
+            "device_not_enrolled",
+            "revoked token mutation",
+        )?;
+    }
+    assert_refusal(
+        &account.publish(&PublishRequest::Reserve {
+            pub_id: [3; 16],
+            bytes: 1,
+            expires_at: now_ms() + 1000,
+        })?,
+        403,
+        "device_not_enrolled",
+        "revoked publish",
+    )
+}
+
+fn edge_unauthenticated_sync_is_unbilled(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xF6, 1000)?;
+    let before = account.client.state(account.id)?.json()?["usage"]["pending"].clone();
+    for _ in 0..4 {
+        let response = account.client.get_v2_with_header(
+            account.id,
+            "sync-challenge",
+            V2Credential::None,
+            "x-engram-device-key",
+            &hex(&[7; 32]),
+        )?;
+        assert_response(
+            &response,
+            403,
+            "unenrolled challenge refused before SQL writes",
+        )?;
+        let counters = require_counters(&response, "unbilled sync")?;
+        assert_equal(
+            counters.rows_written,
+            0,
+            "anonymous sync writes no SQL rows",
+        )?;
+    }
+    let _ = before;
+    Ok(())
+}
+
+fn optional_binding_runtime(
+    bindings: real_worker::HarnessBindings,
+) -> Result<WorkerHarness, String> {
+    let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
+        return Err("required runtime unavailable".into());
+    };
+    WorkerHarness::start_with_bindings(wrangler, &[], bindings)
+}
+
+fn edge_sync_missing_seed_fails_closed(_: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = optional_binding_runtime(real_worker::HarnessBindings {
+        worker_token_seed: false,
+        ..Default::default()
+    })?;
+    // Genesis can use the account trust root without minting a worker token.
+    let id = [0xF7; 16];
+    let key = SigningKey::from_bytes(&[8; 32]);
+    let device = engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
+    let record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &key,
+        engram_core::control::RecordBody::Genesis {
+            account_id: id,
+            keyset_id: [1; 16],
+            device_pseudonym: device,
+            recovery_authority_pubkey: [2; 32],
+            bmk_commitment: [3; 32],
+            wrapper_locator: [4; 32],
+            ts: 1,
+        },
+    );
+    let client = harness.client_for_account(id)?;
+    assert_response(&client.post_v2(id,"lifecycle",&serde_json::json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000,"device":device,"control_head":engram_core::control::record_hash(&record),"control_record":engram_core::control::record_to_bytes(&record)}),V2Credential::AccountJwt)?,200,"genesis without worker signing secret")?;
+    let response = client.get_v2_with_header(
+        id,
+        "sync-challenge",
+        V2Credential::None,
+        "x-engram-device-key",
+        &hex(&key.verifying_key().to_bytes()),
+    )?;
+    assert_refusal(
+        &response,
+        503,
+        "sync_key_unavailable",
+        "missing sync secret",
+    )
+}
+
+fn edge_test_controls_require_binding(_: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = optional_binding_runtime(real_worker::HarnessBindings {
+        test_row_counters: false,
+        ..Default::default()
+    })?;
+    let account = V2Account::create(&harness, 0xF8, 1000)?;
+    for operation in ["test-usage", "test-retain-row"] {
+        assert_response(
+            &account.client.post_v2(
+                account.id,
+                operation,
+                &serde_json::json!({"op":"refuse_meter","on":true}),
+                V2Credential::WorkerToken,
+            )?,
+            404,
+            "test route absent without binding",
+        )?;
+    }
+    for body in [
+        serde_json::json!({"operation":"demote","device":account.pseudonym,"rank":1,"entry":([1;16])}),
+        serde_json::json!({"operation":"delete_claim","object_id":([1;16])}),
+        serde_json::json!({"operation":"delete_execute","token":{"object_id":([1;16]),"wire_b3":([2;32]),"account_generation":1,"episode_seq":1}}),
+        serde_json::json!({"operation":"generation_delete","device":account.pseudonym,"rank":1}),
+        serde_json::json!({"operation":"reconstruction_begin","account_generation":1,"episode_seq":1,"payload":{"object_id":([1;16]),"object_type":1,"wire_len":100,"wire_b3":([2;32])}}),
+        serde_json::json!({"operation":"reconstruction_reattest","device":account.pseudonym,"rank":1,"entry":([1;16]),"object_id":([1;16]),"pin_id":([1;16]),"expires_at":now_ms()+1000}),
+    ] {
+        assert_refusal(
+            &account
+                .client
+                .post_v2(account.id, "reclamation", &body, V2Credential::WorkerToken)?,
+            403,
+            "reclamation_owned_by_scheduler",
+            "test control disabled",
+        )?;
+    }
+    Ok(())
+}
+
+fn edge_device_auth_length_is_checked(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let http = engram_worker_harness::local_http_client()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = send_http(
+        http.post(format!(
+            "{}/a/{}/auth",
+            harness.base_url(),
+            hex(&[0xF9; 16])
+        ))
+        .body(u32::MAX.to_le_bytes().to_vec()),
+    )?;
+    assert_response(&response, 400, "oversized device-auth length")
+}
+
+fn sqlite_files(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            files.extend(sqlite_files(&path)?);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "sqlite")
+        {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn edge_session_storage_failure_is_retryable(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xFA, 1000)?;
+    let session = [0xFA; 16];
+    assert_response(
+        &account.client.post_v2(
+            account.id,
+            "session",
+            &serde_json::json!({"operation":"lease_read","session_ref":session}),
+            V2Credential::WorkerToken,
+        )?,
+        200,
+        "initialize session schema",
+    )?;
+    harness.stop_worker();
+    let mut injected = 0;
+    for file in sqlite_files(harness.persist_dir())? {
+        let db = rusqlite::Connection::open(file).map_err(|e| e.to_string())?;
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='v2_session_facts')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let name: Option<String> = db
+            .query_row("SELECT name FROM __miniflare_do_name WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .ok();
+        if exists
+            && name.as_deref() == Some(format!("{}:{}", hex(&account.id), hex(&session)).as_str())
+        {
+            db.execute_batch("CREATE TRIGGER edge_storage_failure BEFORE INSERT ON v2_session_facts BEGIN SELECT RAISE(ABORT,'private session SQL failure'); END").map_err(|e|e.to_string())?;
+            injected += 1;
+        }
+    }
+    if injected == 0 {
+        return Err("session failure injection missed its table".into());
+    }
+    harness.restart()?;
+    let response=account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"lease_acquire","session_ref":session,"acquire_id":([1;16]),"holder":account.pseudonym,"expires_at":now_ms()+1000,"force":false}),V2Credential::WorkerToken)?;
+    assert_refusal(
+        &response,
+        500,
+        "internal_error",
+        "SQL failures are retryable",
+    )?;
+    if response.text().contains("private session SQL") {
+        return Err("storage detail leaked".into());
+    }
+    Ok(())
+}
+
+fn edge_receipt_failure_rolls_back_claims(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0xFB, 1000)?;
+    assert_response(
+        &account.publish(&PublishRequest::Reserve {
+            pub_id: [0xFB; 16],
+            bytes: 100,
+            expires_at: now_ms() + 600_000,
+        })?,
+        200,
+        "reserve before deadline failure",
+    )?;
+    let before = account.client.state(account.id)?.json()?["used_bytes"].clone();
+    harness.stop_worker();
+    let mut injected = 0;
+    for file in sqlite_files(harness.persist_dir())? {
+        let db = rusqlite::Connection::open(file).map_err(|e| e.to_string())?;
+        let head: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT control_head FROM v2_control_meta WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if head.as_deref() == Some(account.control_head.as_slice()) {
+            db.execute_batch("CREATE TABLE IF NOT EXISTS v2_receipt_deadline(id INTEGER PRIMARY KEY,expires_at INTEGER NOT NULL); CREATE TRIGGER edge_deadline_failure BEFORE INSERT ON v2_receipt_deadline BEGIN SELECT RAISE(ABORT,'private receipt failure'); END").map_err(|e|e.to_string())?;
+            injected += 1;
+        }
+    }
+    assert_equal(injected, 1, "receipt trigger targets exactly one account")?;
+    harness.restart()?;
+    let claims = vec![PublishClaim {
+        object_id: [0xFB; 16],
+        object_type: ObjectType::Chunk as u8,
+        wire_len: 100,
+        wire_b3: [1; 32],
+    }];
+    assert_response(
+        &account.publish(&PublishRequest::ClaimBatch {
+            pub_id: [0xFB; 16],
+            batch_seq: 0,
+            claims: claims.clone(),
+        })?,
+        500,
+        "publish receipt write fails",
+    )?;
+    let session_claim = engram_core::cloud::rows::SessionClaimWire {
+        object_id: [0xFC; 16],
+        object_type: ObjectType::Slab as u8,
+        wire_len: 100,
+        wire_b3: [1; 32],
+        claim_expiry: now_ms() + 600_000,
+        session_provenance: engram_core::cloud::rows::SessionClaimProvenanceWire {
+            session_ref: [0xFB; 16],
+            claim_seq: 1,
+            first_seq: 1,
+            last_seq: 1,
+            account_generation: 1,
+            key_epoch: 0,
+        },
+    };
+    assert_response(
+        &account.client.post_v2(
+            account.id,
+            "session",
+            &serde_json::json!({"operation":"session_claim_batch","claims":[session_claim]}),
+            V2Credential::WorkerToken,
+        )?,
+        500,
+        "session receipt write fails",
+    )?;
+    assert_equal(
+        account.client.state(account.id)?.json()?["used_bytes"].clone(),
+        before,
+        "receipt failure rolls back quota and claims",
+    )?;
+    let watermark=account.client.post_v2(account.id,"session",&serde_json::json!({"operation":"session_claim_watermark","session_ref":([0xFB;16]),"account_generation":1}),V2Credential::WorkerToken)?;
+    assert_equal(
+        watermark.json()?["claim_seq"].as_u64(),
+        Some(0),
+        "receipt failure rolls back watermark",
+    )
 }
