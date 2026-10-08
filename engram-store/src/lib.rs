@@ -5291,6 +5291,35 @@ mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend};
 
+    #[test]
+    fn sqlite_default_memstatus_is_disabled() {
+        // Query the linked SQLite library, not the configured compiler flags:
+        // enabling memory accounting would restore a cross-connection mutex.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let enabled: i32 = conn
+            .query_row(
+                "SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+    }
+
+    #[test]
+    fn sqlite_dbpage_remains_enabled() {
+        // PageDb capture needs the pager's WAL-consistent view of each page.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let enabled: i32 = conn
+            .query_row(
+                "SELECT sqlite_compileoption_used('ENABLE_DBPAGE_VTAB')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+    }
+
     fn store_dir() -> std::path::PathBuf {
         // Unique per call WITHIN the process: SystemTime alone is
         // microsecond-grained on macOS, so two parallel test threads
