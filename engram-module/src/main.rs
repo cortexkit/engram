@@ -28134,9 +28134,11 @@ mod tests {
             );
             body.folded_commit = Some(plan.commit_ref.clone());
             body.tails.clear();
-            let marker =
-                engram_core::cloud::token::FoldMarker::new(archive_ref.clone(), vec![archive_ref])
-                    .unwrap();
+            let marker = engram_core::cloud::token::FoldMarker::new(
+                archive_ref.clone(),
+                vec![archive_ref.clone()],
+            )
+            .unwrap();
             let token = session::writer::build_checkpoint_token(
                 &session::writer::TokenBuildContext {
                     account_id: ks.account_id,
@@ -28247,8 +28249,32 @@ mod tests {
             refresh_writer_claims(store, target, ks, id, session_wall_now_ms()).unwrap();
             let status = target.session_status(ks.account_id, id).unwrap();
             assert!(status["cumulativeArchiveIndex"].as_array().unwrap().len() <= 62);
-            // Verify each new link against its signed predecessor. A full-chain
-            // takeover below verifies the accumulated induction independently.
+            // Reopen the published archive after the attempt's confirmation.
+            // Exact preservation of the previous interval, plus verification of
+            // each signed link, proves ancestry inductively after every fold
+            // without repeatedly downloading the entire growing archive graph.
+            // The final takeover independently walks that graph end to end.
+            let archive_bytes = session::state::read_reference(
+                target,
+                ks,
+                &archive_ref,
+                engram_core::envelope::ObjectType::TokenHeaderArchive,
+            )
+            .unwrap();
+            let archived =
+                engram_core::cloud::token::decode_header_archive(&archive_bytes).unwrap();
+            assert_eq!(
+                archived, interval,
+                "the published archive must retain every previous signed header"
+            );
+            for encoded in archived {
+                let header = engram_core::cloud::token::AncestryHeader::decode(&encoded).unwrap();
+                assert!(ks
+                    .roster_devices
+                    .iter()
+                    .any(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key)
+                        .is_ok_and(|key| header.verify(&key))));
+            }
             assert_eq!(
                 verified_session_headers(target, ks, id, &status, Some(saved.token_header_hash))
                     .unwrap()
@@ -28941,6 +28967,15 @@ mod tests {
             .len();
             let open = append(&state, id, "host", vec![0; 512 - overhead]);
             let commit = seed_layout(&state, &target, &ks, id, 448, 447, Some(&open));
+            // Fill the preceding interval before adding the maximum tail input.
+            // One final checkpoint then supplies the 64th header and 256 tails;
+            // repeatedly attesting those same tails is not part of this fixture.
+            let interval_count = read_session_header_interval(&target, ks.account_id, id)
+                .unwrap()
+                .len();
+            for _ in interval_count..63 {
+                checkpoint(&state, &target, &ks, id, commit.clone(), vec![], 1);
+            }
             let mut uploads = Vec::new();
             let mut tails = Vec::new();
             let mut expected = vec![open];
@@ -28954,17 +28989,15 @@ mod tests {
                 tails.push(reference);
                 expected.push(record);
             }
-            target
-                .put_session_fold_batch(ks.account_id, ks.account_generation, &uploads)
-                .unwrap();
+            for chunk in uploads.chunks(64) {
+                renew(&state, &target, &ks, id);
+                target
+                    .put_session_fold_batch(ks.account_id, ks.account_generation, chunk)
+                    .unwrap();
+            }
             // Exactly 64 signed headers in the archive, including a token with
             // the maximum 256 tails. These checkpoints create no new slab.
-            let interval_count = read_session_header_interval(&target, ks.account_id, id)
-                .unwrap()
-                .len();
-            for _ in interval_count..64 {
-                checkpoint(&state, &target, &ks, id, commit.clone(), tails.clone(), 257);
-            }
+            checkpoint(&state, &target, &ks, id, commit.clone(), tails, 257);
             assert_eq!(
                 read_session_header_interval(&target, ks.account_id, id)
                     .unwrap()
