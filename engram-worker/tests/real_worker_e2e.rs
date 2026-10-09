@@ -249,6 +249,21 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge", "publish", "object"],
     ),
     (
+        "purge_followup_refuses_reenrollment_until_sweep_finishes",
+        purge_followup_refuses_reenrollment_until_sweep_finishes,
+        &["purge", "wrapper"],
+    ),
+    (
+        "purge_followup_preserves_pre_genesis_ownership",
+        purge_followup_preserves_pre_genesis_ownership,
+        &["purge", "wrapper"],
+    ),
+    (
+        "purge_followup_refuses_inflight_wrapper_commit",
+        purge_followup_refuses_inflight_wrapper_commit,
+        &["purge", "wrapper"],
+    ),
+    (
         "get_does_not_wait_for_a_failing_meter",
         get_does_not_wait_for_a_failing_meter,
         &["object", "wrapper"],
@@ -610,6 +625,9 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "state_capture_for_the_module_gc_status_matches_its_fixture"
         | "purge_drains_partial_hour_and_keeps_refused_facts"
         | "late_upload_sweep_preserves_new_account_objects"
+        | "purge_followup_refuses_reenrollment_until_sweep_finishes"
+        | "purge_followup_preserves_pre_genesis_ownership"
+        | "purge_followup_refuses_inflight_wrapper_commit"
         | "get_does_not_wait_for_a_failing_meter"
         | "session_and_reconstruction_usage_is_billed"
         | "purge_wipe_resumes_after_restart_with_bounded_slices"
@@ -3425,6 +3443,7 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
             return Err("residue reader found no v2 tables to count, so it proved nothing".into());
         }
     }
+    finish_followup(&account, receipt.expires_at)?;
     let reenrolled = V2Account::create(&harness, 0x6e, 4_000_000)?;
     let state = reenrolled.client.state(reenrolled.id)?;
     assert_response(&state, 200, "state read after re-enrolment")?;
@@ -6548,25 +6567,6 @@ fn late_upload_sweep_preserves_new_account_objects(
             "purge clears session alarms",
         )?;
         let new_id = [marker.wrapping_add(2); 16];
-        if reenroll {
-            let mut new = V2Account::create(&harness, marker, 1_000_000)?;
-            let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
-            let new_claims = vec![claim_for(new_id, ObjectType::Chunk, &new_wire)];
-            let receipt = new.reserve_and_claim(
-                [marker.wrapping_add(3); 16],
-                expiry + 600_000,
-                new_claims.clone(),
-            )?;
-            assert_response(
-                &new.client.put_object(
-                    &real_worker::hex(&new_id),
-                    &new_wire,
-                    Some((&receipt, &new_claims)),
-                )?,
-                200,
-                "new account's claimed upload",
-            )?;
-        }
         // Model a receipted PUT whose R2 write completes after the last purge
         // listing. The upload was admitted earlier; only its landing is delayed.
         let late_key = format!(
@@ -6606,11 +6606,268 @@ fn late_upload_sweep_preserves_new_account_objects(
         if old.r2_object(&object_id)?.is_some() {
             return Err("late pre-purge upload survived the final sweep".into());
         }
+        // Re-enrollment waits for the durable follow-up fence to clear.
+        if reenroll {
+            let mut new = V2Account::create(&harness, marker, 1_000_000)?;
+            let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
+            let new_claims = vec![claim_for(new_id, ObjectType::Chunk, &new_wire)];
+            let receipt = new.reserve_and_claim(
+                [marker.wrapping_add(3); 16],
+                expiry + 600_000,
+                new_claims.clone(),
+            )?;
+            assert_response(
+                &new.client.put_object(
+                    &real_worker::hex(&new_id),
+                    &new_wire,
+                    Some((&receipt, &new_claims)),
+                )?,
+                200,
+                "new account's claimed upload after follow-up",
+            )?;
+        }
         if reenroll && old.r2_object(&new_id)?.is_none() {
             return Err("follow-up deleted the new account's owned upload".into());
         }
     }
     Ok(())
+}
+
+fn purge_with_followup(account: &mut V2Account) -> Result<u64, String> {
+    let expiry = now_ms() + 600_000;
+    let object = [0x72; 16];
+    let wire = object_wire(account.id, object, 0x72, ObjectType::Chunk);
+    account.reserve_and_claim(
+        [0x73; 16],
+        expiry,
+        vec![claim_for(object, ObjectType::Chunk, &wire)],
+    )?;
+    assert_response(
+        &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
+        200,
+        "request follow-up purge",
+    )?;
+    let wiped = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_response(&wiped, 200, "wipe account")?;
+    assert_equal(
+        wiped.json()?["complete"].as_bool(),
+        Some(true),
+        "wipe is ready",
+    )?;
+    Ok(expiry)
+}
+
+fn finish_followup(account: &V2Account, expiry: u64) -> Result<(), String> {
+    let swept = account.client.post_v2_with_header(
+        account.id,
+        "test-usage?quiet=1",
+        &serde_json::json!({"op":"followup"}),
+        V2Credential::AccountJwt,
+        "x-engram-test-now-ms",
+        &(expiry + 180_001).to_string(),
+    )?;
+    assert_response(&swept, 200, "final purge sweep")?;
+    assert_equal(swept.json()?["ran"].as_bool(), Some(true), "sweep ran")?;
+    let cleared = test_usage(account, serde_json::json!({"op":"followup"}))?;
+    assert_equal(
+        cleared["pending"].as_bool(),
+        Some(false),
+        "follow-up checkpoint cleared",
+    )
+}
+
+fn purge_followup_refuses_reenrollment_until_sweep_finishes(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x33, 1_000_000)?;
+    let object = [0xa2; 16];
+    let object_bytes = object_wire(account.id, object, 0xa2, ObjectType::Chunk);
+    let claims = vec![claim_for(object, ObjectType::Chunk, &object_bytes)];
+    let receipt = account.reserve_and_claim([0xa1; 16], now_ms() + 600_000, claims.clone())?;
+    let expiry = purge_with_followup(&mut account)?;
+    // Restart proves that the fence is the stored checkpoint, not a live Cell.
+    harness.restart()?;
+    let locator = [0xa4; 32];
+    let mut wire = vec![0xa5; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    let attempted = account
+        .client
+        .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?;
+    if attempted.status == 200 {
+        finish_followup(&account, expiry)?;
+        let after = account
+            .client
+            .get_wrapper(&locator, V2Credential::AccountJwt)?;
+        return Err(format!("pre-genesis wrapper is fenced: expected HTTP 409 purge_followup_pending, got 200; swept wrapper HTTP {}", after.status));
+    }
+    assert_refusal(
+        &attempted,
+        409,
+        "purge_followup_pending",
+        "pre-genesis wrapper is fenced",
+    )?;
+    assert_refusal(
+        &account.client.put_object(
+            &real_worker::hex(&object),
+            &object_bytes,
+            Some((&receipt, &claims)),
+        )?,
+        409,
+        "purge_followup_pending",
+        "receipted PUT is fenced",
+    )?;
+    assert_response(
+        &account
+            .client
+            .get_wrapper(&locator, V2Credential::AccountJwt)?,
+        404,
+        "refused wrapper created no bytes",
+    )?;
+    for route in [
+        "lifecycle",
+        "publish",
+        "session",
+        "session-index/01010101010101010101010101010101/02020202020202020202020202020202/declare",
+    ] {
+        assert_refusal(
+            &account.client.post_v2(
+                account.id,
+                route,
+                &serde_json::json!({}),
+                if route == "lifecycle" {
+                    V2Credential::AccountJwt
+                } else {
+                    V2Credential::WorkerToken
+                },
+            )?,
+            409,
+            "purge_followup_pending",
+            route,
+        )?;
+    }
+    finish_followup(&account, expiry)?;
+    assert_response(
+        &account
+            .client
+            .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?,
+        200,
+        "wrapper bind after sweep",
+    )?;
+    V2Account::create(&harness, 0x33, 1_000_000)?;
+    let read = account
+        .client
+        .get_wrapper(&locator, V2Credential::AccountJwt)?;
+    assert_response(&read, 200, "re-enrolled wrapper survives")?;
+    assert_equal(read.body, wire, "re-enrolled wrapper bytes")
+}
+
+fn purge_followup_preserves_pre_genesis_ownership(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x34, 1_000_000)?;
+    let expiry = purge_with_followup(&mut account)?;
+    let locator = [0xa7; 32];
+    let mut wire = vec![0xa8; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    // Insert the wrapper's v2_wrappers row without creating an account, then
+    // place its bytes in R2. The final purge sweep must preserve keys with an
+    // owner even before genesis. Normal wrapper-bind requests are now refused
+    // until this sweep finishes, so this test seeds the row directly to test
+    // ownership lookup separately from that refusal. The real pre-genesis
+    // writer path is covered by edge_bootstrap_wrappers_are_charged_at_genesis.
+    test_usage(
+        &account,
+        serde_json::json!({"op":"seed_followup_wrapper", "row":{
+            "locator":locator, "wire_b3":blake3::hash(&wire).as_bytes(), "wire_len":wire.len()
+        }}),
+    )?;
+    harness.put_r2_fixture(
+        &format!(
+            "{}/wrapper/{}",
+            real_worker::hex(&account.id),
+            real_worker::hex(&locator)
+        ),
+        &wire,
+    )?;
+    assert_response(
+        &account.client.state(account.id)?,
+        404,
+        "ownership exists before genesis",
+    )?;
+    finish_followup(&account, expiry)?;
+    let read = account
+        .client
+        .get_wrapper(&locator, V2Credential::AccountJwt)?;
+    assert_response(&read, 200, "pre-genesis ownership must preserve wrapper")?;
+    assert_equal(read.body, wire, "owned pre-genesis wrapper bytes")
+}
+
+fn purge_pause(account: &V2Account, stage: &str, armed: Option<bool>) -> Result<bool, String> {
+    let response = test_usage(
+        account,
+        serde_json::json!({"op":"purge_pause", "stage":stage, "armed":armed}),
+    )?;
+    Ok(response["entered"].as_bool() == Some(true))
+}
+
+fn purge_followup_refuses_inflight_wrapper_commit(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x35, 1_000_000)?;
+    let locator = [0xaa; 32];
+    let mut wire = vec![0xab; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    purge_pause(&account, "wrapper_put", Some(true))?;
+    purge_pause(&account, "wrapper_commit", Some(true))?;
+    let writer_client = harness.client_for_account(account.id)?;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let writer =
+            scope.spawn(|| writer_client.put_wrapper(&locator, &wire, V2Credential::AccountJwt));
+        wait_for(&account, "writer passed entry", |a| {
+            purge_pause(a, "wrapper_put", None)
+        })?;
+        let expiry = purge_with_followup(&mut account)?;
+        purge_pause(&account, "wrapper_put", Some(false))?;
+        wait_for(&account, "late PUT landed", |a| {
+            purge_pause(a, "wrapper_commit", None)
+        })?;
+        purge_pause(&account, "followup_delete", Some(true))?;
+        let sweep_account = &account;
+        let sweep = scope.spawn(move || finish_followup(sweep_account, expiry));
+        wait_for(&account, "sweep selected delete set", |a| {
+            purge_pause(a, "followup_delete", None)
+        })?;
+        purge_pause(&account, "wrapper_commit", Some(false))?;
+        let result = writer.join().map_err(|_| "writer panicked")??;
+        // Always release the sweep before reporting an assertion failure.
+        purge_pause(&account, "followup_delete", Some(false))?;
+        sweep.join().map_err(|_| "sweep panicked")??;
+        assert_refusal(
+            &result,
+            409,
+            "purge_followup_pending",
+            "in-flight writer cannot commit ownership",
+        )?;
+        assert_response(
+            &account
+                .client
+                .get_wrapper(&locator, V2Credential::AccountJwt)?,
+            404,
+            "refused in-flight upload was removed",
+        )?;
+        Ok(())
+    })?;
+    let rows = harness.account_rows(account.id, "SELECT count(*) FROM v2_wrappers")?;
+    assert_equal(
+        rows,
+        vec![vec![Some("0".into())]],
+        "refused writer leaves no ownership",
+    )
 }
 
 fn get_does_not_wait_for_a_failing_meter(

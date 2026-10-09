@@ -163,6 +163,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     Some(match applied {
         Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+        Err(RowsError::Conflict(code)) => typed_error(409, &code),
         Err(error) => crate::internal_error("lifecycle", &error),
     })
 }

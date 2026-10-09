@@ -137,7 +137,7 @@ async fn apply_effects_and_bindings<B: rows_sql::SqlBackend + 'static>(
     bindings: Option<Vec<rows_sql::RosterKeyBinding>>,
 ) -> std::result::Result<(), rows_sql::RowsError> {
     account_do
-        .in_row_transaction(rows, move |write_rows| {
+        .in_ownership_transaction(rows, move |write_rows| {
             write_rows.apply(&effects)?;
             match &bindings {
                 Some(bindings) => write_rows.replace_roster_bindings(bindings),
@@ -342,6 +342,32 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     }
     if req.method() == Method::Post && path.ends_with("/meter") {
         return Some(record_edge_meter(req, rows, account_do).await);
+    }
+    if req.method() == Method::Post && path.ends_with("/put-admission") {
+        let id = req
+            .headers()
+            .get("x-engram-object-id")
+            .ok()
+            .flatten()
+            .and_then(|value| hex_to_array::<16>(&value));
+        let Some(id) = id else {
+            return Some(crate::typed_error(400, "malformed_object_id"));
+        };
+        return Some(
+            match account_do
+                .in_ownership_transaction(rows, move |page| {
+                    if page.object(&id)?.is_none() {
+                        return Err(rows_sql::RowsError::Conflict("object_claim_missing".into()));
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                Ok(()) => Response::ok("admitted"),
+                Err(rows_sql::RowsError::Conflict(code)) => crate::typed_error(409, &code),
+                Err(error) => crate::internal_error("PUT admission", &error),
+            },
+        );
     }
     if req.method() == Method::Post && path.ends_with("/session-meter") {
         let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
@@ -634,7 +660,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let apply_before = phases.apply_ms.load(Ordering::SeqCst);
         let transaction_started = rows_sql::wall_clock_ms();
         let result = account_do
-            .in_row_transaction(rows, move |publish_rows| {
+            .in_ownership_transaction(rows, move |publish_rows| {
                 require_enrolled(&*publish_rows, &authenticated_device)?;
                 if publish_rows.registers()?.purging {
                     return Err(rows_sql::RowsError::Conflict("purge_in_progress".into()));

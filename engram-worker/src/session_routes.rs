@@ -274,7 +274,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let expires_at = expires_at.min(now.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
             return Some(
                 match account_do
-                    .in_row_transaction(rows, move |page| {
+                    .in_ownership_transaction(rows, move |page| {
                         require_enrolled(&*page, &authenticated_device)?;
                         page.refuse_receipt_while_purging()?;
                         apply_claim_batch(page, claims, now)?;
@@ -477,7 +477,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let attest_roots = roots.clone();
             let attest_indexes = index_ids.clone();
             match account_do
-                .in_row_transaction(rows, move |page| {
+                .in_ownership_transaction(rows, move |page| {
                     require_enrolled(&*page, &authenticated_device)?;
                     require_recorded_indexes(&*page, &attest_indexes)?;
                     let effects =
@@ -508,8 +508,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let Err(error) = rows.refuse_receipt_while_purging() {
         return Some(index_error(error));
     }
-    if let Err(error) = rows.record_session_object(&session_ref) {
-        return Some(crate::internal_error("session registry", &error));
+    if let Err(error) = account_do
+        .in_ownership_transaction(rows, move |page| page.record_session_object(&session_ref))
+        .await
+    {
+        return Some(index_error(error));
     }
     Some(forward_session(account_do, rows, account, session_ref, &request).await)
 }
@@ -650,7 +653,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     // every row inside the transaction and refuses (transiently) a claim
     // whose binding no longer matches what was headed.
     let result = account_do
-        .in_row_transaction(rows, move |write_rows| {
+        .in_ownership_transaction(rows, move |write_rows| {
             require_recorded_indexes(&*write_rows, &delivery.index_ids)?;
             let (effects, report) = rows_sql::session_settle(
                 &*write_rows,
@@ -757,7 +760,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                 return typed_error(403, code);
             }
             account_do
-                .in_row_transaction(rows, move |page| {
+                .in_ownership_transaction(rows, move |page| {
                     require_enrolled(&*page, &device)?;
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
@@ -774,7 +777,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                 Err(error) => return index_error(error),
             };
             account_do
-                .in_row_transaction(rows, move |page| {
+                .in_ownership_transaction(rows, move |page| {
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }
@@ -793,7 +796,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
                 return index_error(error);
             }
             account_do
-                .in_row_transaction(rows, move |page| {
+                .in_ownership_transaction(rows, move |page| {
                     if page.registers()?.purging {
                         return Err(RowsError::Conflict("purge_in_progress".into()));
                     }

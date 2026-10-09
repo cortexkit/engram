@@ -165,6 +165,32 @@ fn exceeds_edge_buffer_limit(bytes: u64) -> bool {
     bytes > MAX_BUFFERED_OBJECT_WIRE_BYTES
 }
 
+/// Receipts can outlive the account's row wipe. Consult its durable fence
+/// before creating bytes and after R2 returns, rather than acknowledging an
+/// upload that the pending final sweep is allowed to remove.
+async fn put_admission(env: &Env, account: &str, object: &[u8; 16]) -> Result<Option<Response>> {
+    let stub = env
+        .durable_object("ENGRAM_ACCOUNT")?
+        .id_from_name(account)?
+        .get_stub()?;
+    let forwarded = Request::new(
+        &format!("https://do/a/{account}/put-admission"),
+        Method::Post,
+    )?;
+    forwarded
+        .headers()
+        .set("x-engram-object-id", &hex(object))?;
+    let mut response = stub.fetch_with_request(forwarded).await?;
+    if response.status_code() == 200 {
+        Ok(None)
+    } else {
+        let status = response.status_code();
+        Ok(Some(
+            Response::from_bytes(response.bytes().await?)?.with_status(status),
+        ))
+    }
+}
+
 pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<Response> {
     use engram_core::client_ops::{
         publish_claims_digest, ClaimReceipt, PublishClaim, ReceiptDomain,
@@ -286,6 +312,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return typed_upload_error(413, "object_exceeds_type_cap");
     }
 
+    if let Some(refusal) = put_admission(env, &account_hex, &object_path.object_id).await? {
+        return Ok(refusal);
+    }
     let body_capacity = usize::try_from(claim.wire_len)
         .map_err(|_| Error::RustError("object length does not fit this runtime".into()))?;
     let mut body = Vec::with_capacity(body_capacity);
@@ -357,6 +386,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             ) {
                 return typed_upload_error(409, "claim_receipt_expired");
             }
+            if let Some(refusal) = put_admission(env, &account_hex, &object_path.object_id).await? {
+                return Ok(refusal);
+            }
             let written = objects
                 .put(&key, body)
                 .only_if(Conditional {
@@ -382,6 +414,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         }
     };
 
+    if let Some(refusal) = put_admission(env, &account_hex, &object_path.object_id).await? {
+        return Ok(refusal);
+    }
     let mut response = Response::ok("stored")?;
     if env
         .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
