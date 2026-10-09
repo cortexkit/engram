@@ -1175,8 +1175,14 @@ fn attest_effects<S: AccountRows>(
         roots,
         token_seq,
     )?;
-    let (mut effects, report) =
-        rows_sql::session_settle(rows, session_ref, device, roots, heads, rows.request_time())?;
+    let (mut effects, report) = rows_sql::session_settle_for_attestation(
+        rows,
+        session_ref,
+        device,
+        roots,
+        heads,
+        rows.request_time(),
+    )?;
     if let Some(refusal) = report.refused.first() {
         return Err(RowsError::Conflict(refusal.code.clone()));
     }
@@ -1652,6 +1658,55 @@ mod tests {
             panic!("wrong claim request variant");
         };
         assert_eq!(batch.claims, vec![binding]);
+    }
+
+    #[test]
+    fn attestation_replaces_a_full_root_set_with_a_disjoint_union() {
+        let mut rows = MemRows::new();
+        rows.apply(&[Effect::UpdateRegisters(rows_sql::Registers {
+            account_generation: 1,
+            ..Default::default()
+        })])
+        .unwrap();
+        for n in 0..1024u32 {
+            let mut id = [0x72; 16];
+            id[12..].copy_from_slice(&n.to_be_bytes());
+            let mut object = claim(0x72, n as u64 + 1, 1000);
+            object.object_id = id;
+            object.state = ObjectState::Live;
+            rows.apply(&[
+                Effect::InsertObject(object),
+                Effect::InsertSessionRoot {
+                    session_ref: [2; 16],
+                    device: [9; 16],
+                    object_id: id,
+                },
+            ])
+            .unwrap();
+        }
+        for marker in [0x73, 0x74] {
+            let object = claim(marker, 2000 + marker as u64, 1000);
+            let head = rows_sql::SessionSettleHead {
+                binding: rows_sql::SessionSettleBinding {
+                    object_id: object.object_id,
+                    object_type: object.object_type,
+                    wire_len: object.wire_len,
+                    wire_b3: object.wire_b3,
+                },
+                matched: true,
+            };
+            rows.apply(&[Effect::InsertObject(object)]).unwrap();
+            let effects = attest_effects(&rows, &[2; 16], &[9; 16], &[[marker; 16]], &[head], 0)
+                .expect("attestation must replace full roots even with a disjoint union");
+            rows.apply(&effects).unwrap();
+            assert_eq!(
+                rows.session_roots(&[2; 16], &[9; 16])
+                    .unwrap()
+                    .unwrap()
+                    .roots,
+                vec![[marker; 16]]
+            );
+        }
     }
 
     #[test]

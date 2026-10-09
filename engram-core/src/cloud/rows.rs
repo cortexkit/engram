@@ -3248,8 +3248,9 @@ fn settle_decision<S: AccountRows>(
     })
 }
 
-// Visit the token's protected ids, then leaf children or super-index leaves
-// and their children. Read 30 rows at a time without materializing an index.
+// Visit the token's protected ids and at most two index membership hops.
+// Child pages and registration batches have separate bounds; the SQL adapter
+// splits a logical registration batch to respect its per-statement bind cap.
 fn visit_settlement_ids<S: AccountRows>(
     rows: &S,
     ids: &[ObjectId],
@@ -3435,6 +3436,32 @@ pub fn session_settle<S: AccountRows>(
     heads: &[SessionSettleHead],
     now_ms: u64,
 ) -> R<(Vec<Effect>, SessionSettleReport)> {
+    session_settle_inner(rows, session_ref, holder, ids, heads, now_ms, false)
+}
+
+/// Attestation replaces rather than accumulates a holder's roots. Validate and
+/// settle its new union without charging the old roots against replacement
+/// capacity; the caller applies the validated root replacement atomically.
+pub fn session_settle_for_attestation<S: AccountRows>(
+    rows: &S,
+    session_ref: &SessionRef,
+    holder: &Pseudonym,
+    ids: &[ObjectId],
+    heads: &[SessionSettleHead],
+    now_ms: u64,
+) -> R<(Vec<Effect>, SessionSettleReport)> {
+    session_settle_inner(rows, session_ref, holder, ids, heads, now_ms, true)
+}
+
+fn session_settle_inner<S: AccountRows>(
+    rows: &S,
+    session_ref: &SessionRef,
+    holder: &Pseudonym,
+    ids: &[ObjectId],
+    heads: &[SessionSettleHead],
+    now_ms: u64,
+    replacing_roots: bool,
+) -> R<(Vec<Effect>, SessionSettleReport)> {
     let (admitted_roots, refused_roots) = settlement_admitted_roots(rows, ids)?;
     let generation = rows.registers()?.account_generation;
     let union_ids: BTreeSet<_> = ids.iter().copied().collect();
@@ -3516,11 +3543,14 @@ pub fn session_settle<S: AccountRows>(
     // delivery arriving after a newer attestation dropped some of these ids
     // protects them again until the following attestation; that errs toward
     // keeping data.
-    let existing = rows
-        .session_roots(session_ref, holder)?
-        .map_or_else(Vec::new, |row| row.roots)
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let existing = if replacing_roots {
+        BTreeSet::new()
+    } else {
+        rows.session_roots(session_ref, holder)?
+            .map_or_else(Vec::new, |row| row.roots)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
     let admitted: BTreeSet<_> = report
         .settled
         .iter()

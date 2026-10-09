@@ -50,11 +50,17 @@ The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectI
 
 ## Settlement refusals
 
-`SessionRootDeletePending` is a definite token-CAS refusal: a member of its
-union is already DeletePending or Deleted, so the head and settlement outbox
-are not committed. The writer verifies the confirmed head, removes only
-provably uncommitted upload/fold bindings, and rebuilds once with fresh claims
-from durable WAL/fallback bytes. It keeps claim watermarks and all local bytes.
+`SessionRootDeletePending` is the single deletion-family refusal on token CAS
+and roots attestation. A root or index descendant is delete-claimed,
+DeletePending, Deleted, or missing. The account returns
+`409 {"code":"session_root_delete_pending","detail":<original cause>}` so the
+writer rebuilds rather than retrying condemned bindings. A refused token CAS
+does not commit its head or settlement outbox. The writer verifies the confirmed
+head, removes only provably uncommitted upload/fold bindings, and rebuilds once
+with fresh claims from durable WAL/fallback bytes. It keeps claim watermarks
+and all local bytes. The local protected union is cleared only when its token
+object id and sequence match the exact refused pending fold; a different union
+is refused as `root_rebuild_union_binding_mismatch` and left intact.
 The fold-recovery journal records `root_rebuild_pending` in the same store
 transaction that drops the refused attempt's uncommitted upload and fold
 bindings: a restart resumes the fresh publication rather than the refused plan,
@@ -81,15 +87,36 @@ release the committed head's data.
 
 Holds have no time limit, just like session roots. Each session/holder keeps one
 committed set of at most 512 union ids and at most one provisional forward of
-the same size (1,024 ids during an uncertain forward). An identical retry does
-not create a new hold. Before admitting a different candidate, the account reads
-the session head to resolve the provisional forward. An identical token match
-promotes it; an occupied or later sequence proves an old provisional cannot
-commit, and a later head supersedes the old holder's committed set. A lower
-sequence or different session cannot release either set. A definite 409/429
-forward refusal clears only its matching provisional set because the session
-transaction rolled back. Failed or unresolved head reads retain protection and
-return `session_hold_head_unresolved`.
+the same size (1,024 ids during an uncertain forward). These are union-root
+bounds; finalized index membership also protects descendants. A holder that
+never returns retains its hold indefinitely, including its quota charge. Lease
+expiry is not abandonment proof and cannot release an accepted head's data.
+Account purge wipes both hold tables along with the account's other row families.
+
+An identical retry does not create another hold. The session recognizes an
+exact committed-head replay before lease or pacing checks, even after the lease
+expires. A refusal carries its current head: a matching `(seq, blob_b3)` promotes
+the provisional; an occupied or later sequence with a different blob proves it
+cannot commit and releases only that provisional. A lower or absent head, or a
+refusal status alone, cannot prove that an earlier forward will not arrive.
+
+Before admitting a different candidate while a provisional remains unresolved,
+the account asks the session to `cancel_candidate` for that exact sequence and
+blob. The session transaction reports `committed`, `superseded`, or durably
+records a tombstone and reports `cancelled`. A cancelled candidate cannot commit
+on late delivery; tombstones are pruned once the head passes their sequence.
+The account promotes a committed candidate or releases a superseded/cancelled
+provisional before preparing the new one. Failed or malformed cancellation
+replies retain both sets and return retryable `session_hold_head_unresolved`.
+
+Claim-expiry scans examine at most 90 candidates per page in `(claim_expiry,
+object_id)` order. Held candidates consume that budget and advance the persisted
+cursor. A completed held pass schedules a 15-minute recheck, rather than spinning
+on the same expired prefix; released claims are reconsidered in later passes.
+Purge persists its ownership fence before awaiting session purges, drains
+session references until a fresh query is empty, and only then wipes account
+rows. Genesis and other ownership writes return `purge_followup_pending` until
+the final late-upload sweep completes.
 
 After a token CAS, the session object's alarm delivers the CAS to the account object, which settles the session's claimed tails (`Claimed` to `Live`). No writer request returns the outcome, so these codes are NOT members of the `UploadError` set above. The session object records them on the refused outbox entry, and every `lease_read` returns them under `outboxRefused` (`[{seq, refusals: [{objectId, code}]}]`, oldest first). A refused entry is never delivered again. This set is closed:
 
@@ -118,6 +145,18 @@ with its root set. A session union can also name objects owned by a backup
 publication rather than by this session, such as a folded publish commit;
 attestation ignores those, because their protection comes from the backup's
 own generation rows. All valid ids with this session's provenance are retained.
+Settlement may accumulate at most 1,024 roots per holder between attestations.
+Attestation replaces that accumulated set with its at-most-512-id union; its new
+union is validated without adding the old set against replacement capacity, so
+even a disjoint attestation can shrink a full set. Repeated attestations do not
+accumulate roots.
+
+Finalized index registrations are immutable and survive unfinished-index TTL
+cleanup; only purge wipes them, after fencing settlement and purging session
+stores. `index_membership_unrecorded` during settlement therefore remains a
+retryable storage/admission inconsistency, not a normal terminal data refusal.
+Logical registration batches use the 256-row page cap; SqlRows splits them into
+at most 90 bound ids per statement. Child reads use separate 30-row pages.
 
 `SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
 

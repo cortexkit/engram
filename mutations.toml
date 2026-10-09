@@ -638,9 +638,9 @@ expect_message = "already Live union index must be rooted after outbox acknowled
 [[control]]
 id = "session-accepted-head-expiry-hold"
 guards = "An unsettled accepted head keeps its union and index children from expiring"
-file = "engram-worker/src/rows_sql.rs"
-old = "claim_expiry<=? AND NOT ({}) ORDER BY claim_expiry, object_id"
-new = "claim_expiry<=? AND (NOT ({}) OR 1=1) /* NON-VACUITY BREAK */ ORDER BY claim_expiry, object_id"
+file = "engram-core/src/cloud/rows.rs"
+old = "if rows.session_hold_protected(id)? {"
+new = "if false /* NON-VACUITY BREAK */ && rows.session_hold_protected(id)? {"
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
@@ -759,10 +759,10 @@ expect_message = "held-object lookup must be keyed"
 
 [[control]]
 id = "session-held-earliest-expiry-work"
-guards = "Earliest claim expiry probes holds per candidate rather than building a held set"
+guards = "The next claim expiry wake cannot materialize the held closure"
 file = "engram-worker/src/rows_sql.rs"
-old = '''ORDER BY claim_expiry LIMIT 1", self.session_hold_match_sql("o.object_id")?)'''
-new = '''ORDER BY claim_expiry LIMIT 1", "o.object_id IN (SELECT object_id FROM v2_session_hold_roots UNION SELECT m.child_id FROM v2_session_hold_roots h JOIN v2_index_members m ON m.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 UNION SELECT c.child_id FROM v2_session_hold_roots h JOIN v2_index_members s ON s.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 JOIN v2_index_members c ON c.index_id=s.child_id JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0)" /* NON-VACUITY BREAK */)'''
+old = "session_claim_next_wake(self)"
+new = '''{ /* NON-VACUITY BREAK */ let held = self.session_hold_match_sql("o.object_id")?; let _ = self.counting.query_typed::<V2ObjectIdSqlRow>(&format!("SELECT object_id FROM v2_objects o WHERE {held}"), &[]).map_err(RowsError::Storage)?; session_claim_next_wake(self) }'''
 test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
@@ -774,8 +774,8 @@ expect_message = "expiry checks must not enumerate the held closure"
 id = "session-held-expiry-page-work"
 guards = "A claim expiry page cannot enumerate every held descendant"
 file = "engram-worker/src/rows_sql.rs"
-old = '''ORDER BY claim_expiry, object_id", self.session_hold_match_sql("o.object_id")?)'''
-new = '''ORDER BY claim_expiry, object_id", "o.object_id IN (SELECT object_id FROM v2_session_hold_roots UNION SELECT m.child_id FROM v2_session_hold_roots h JOIN v2_index_members m ON m.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 UNION SELECT c.child_id FROM v2_session_hold_roots h JOIN v2_index_members s ON s.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 JOIN v2_index_members c ON c.index_id=s.child_id JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0)" /* NON-VACUITY BREAK */)'''
+old = "session_claim_due_page(self, now)"
+new = '''{ /* NON-VACUITY BREAK */ let held = self.session_hold_match_sql("o.object_id")?; let _ = self.counting.query_typed::<V2ObjectIdSqlRow>(&format!("SELECT object_id FROM v2_objects o WHERE {held}"), &[]).map_err(RowsError::Storage)?; session_claim_due_page(self, now) }'''
 test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
@@ -1132,3 +1132,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_claim"]
 expect_message = "a completed held pass must not spin the alarm"
+
+[[control]]
+id = "session-attestation-replaces-full-roots"
+guards = "A disjoint attestation can shrink a holder's full accumulated root set"
+file = "engram-worker/src/session_routes.rs"
+old = "rows_sql::session_settle_for_attestation("
+new = "/* NON-VACUITY BREAK */ rows_sql::session_settle("
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::attestation_replaces_a_full_root_set_with_a_disjoint_union"]
+expect_message = "attestation must replace full roots even with a disjoint union"
