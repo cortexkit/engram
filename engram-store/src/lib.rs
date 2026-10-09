@@ -4632,11 +4632,26 @@ impl EngramStore {
                 return Err(store_conflict("confirmed session head regressed"));
             }
             let pending: Option<Vec<u8>> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?.flatten();
-            let actual = pending.map(|bytes| {
-                serde_json::from_slice::<StoredWriterFold>(&bytes).map(|StoredWriterFold::Plan(plan)| plan.token_header_hash)
+            let plan = pending.map(|bytes| {
+                serde_json::from_slice::<StoredWriterFold>(&bytes).map(|StoredWriterFold::Plan(plan)| plan)
                     .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))
             }).transpose()?;
-            if actual != pending_header { return Err(store_conflict("pending fold changed during root recovery")); }
+            if plan.as_ref().map(|plan| plan.token_header_hash) != pending_header { return Err(store_conflict("pending fold changed during root recovery")); }
+            if let Some(plan) = &plan {
+                let union: Option<(Vec<u8>, u64)> = conn.query_row("SELECT token_object_id,token_seq FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+                if let Some(stored) = union {
+                    // The envelope wire tag for Token is 4; the store has no
+                    // dependency on the envelope implementation.
+                    let token = plan.objects.iter().find(|object| object.object_type == 4).ok_or_else(|| store_conflict("root_rebuild_pending_token_missing"))?;
+                    if stored != (token.object_id.to_vec(), plan.token_seq) { return Err(store_conflict("root_rebuild_union_binding_mismatch")); }
+                    // The refused pending fold saved this token's protected
+                    // union before asking the cloud to commit its head. The
+                    // caller verified that the token never committed. Removing
+                    // only its matching union lets a fresh token reuse the next
+                    // sequence without relaxing other callers' binding checks.
+                    conn.execute("DELETE FROM session_protected_unions WHERE session_ref=?1", params![session_ref])?;
+                }
+            }
             let tails = {
                 let mut statement = conn.prepare("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1")?;
                 let tails = statement.query_map(params![session_ref], |row| {
@@ -7535,6 +7550,49 @@ mod tests {
         assert_eq!(restored.wire_len, tail.wire_len);
         assert_eq!(restored.wire_b3, tail.wire_b3);
         assert_eq!(restored, tail);
+    }
+
+    #[test]
+    fn root_rebuild_refuses_a_different_union_without_clearing_it() {
+        let (_dir, store) = store();
+        let session = [0x45; 16];
+        let mut plan = sample_fold_plan();
+        plan.objects[0].object_type = 4;
+        store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        for (id, seq) in [
+            ([0x99; 16], plan.token_seq),
+            (plan.objects[0].object_id, plan.token_seq + 1),
+        ] {
+            store
+                .put_session_protected_union(session, id, seq, &[[0x98; 16]])
+                .unwrap();
+            let before = store.session_protected_union(session).unwrap();
+            let error = store
+                .prepare_writer_root_rebuild(session, 0, Some(plan.token_header_hash), b"retry")
+                .expect_err("root rebuild must refuse a different union, not clear it");
+            assert!(error
+                .to_string()
+                .contains("root_rebuild_union_binding_mismatch"));
+            assert_eq!(store.session_protected_union(session).unwrap(), before);
+            assert_eq!(
+                store.pending_writer_fold_plan(session).unwrap(),
+                Some(plan.clone())
+            );
+        }
+        let (_dir, store) = self::store();
+        store.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        store
+            .put_session_protected_union(
+                session,
+                plan.objects[0].object_id,
+                plan.token_seq,
+                &[[0x98; 16]],
+            )
+            .unwrap();
+        store
+            .prepare_writer_root_rebuild(session, 0, Some(plan.token_header_hash), b"retry")
+            .unwrap();
+        assert!(store.session_protected_union(session).unwrap().is_none());
     }
 
     #[test]

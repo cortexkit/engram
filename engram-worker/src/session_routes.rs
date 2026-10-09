@@ -365,7 +365,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
             for (object_id, object) in roots.iter().zip(objects) {
                 let Some(object) = object else {
-                    return Some(typed_error(409, "session_root_object_missing"));
+                    return Some(root_admission_error(RowsError::Conflict(
+                        "session_root_object_missing".into(),
+                    )));
                 };
                 if object
                     .session_provenance
@@ -391,7 +393,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 rows.request_time(),
             ) {
                 Ok(needed) => needed,
-                Err(error) => return Some(index_error(error)),
+                Err(error) => return Some(root_admission_error(error)),
             };
             let mut checked: std::collections::BTreeSet<_> =
                 checks.iter().map(|(id, _)| *id).collect();
@@ -414,7 +416,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 };
                 for (id, object) in chunk.iter().zip(objects) {
                     let Some(object) = object else {
-                        return Some(typed_error(409, "session_root_object_missing"));
+                        return Some(root_admission_error(RowsError::Conflict(
+                            "session_root_object_missing".into(),
+                        )));
                     };
                     checks.push((*id, object));
                 }
@@ -501,8 +505,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .await
             {
                 Ok(()) => {}
-                Err(RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
-                Err(error) => return Some(crate::internal_error("session", &error)),
+                Err(error) => return Some(root_admission_error(error)),
             }
             SessionRouteRequest::SessionRootsAttest {
                 session_ref,
@@ -650,7 +653,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             })
             .await
         {
-            return Some(index_error(error));
+            return Some(root_admission_error(error));
         }
         // A refusal alone cannot release a hold: a delayed forward may still
         // commit. Only a committed head or a durable cancellation resolves it.
@@ -1084,6 +1087,29 @@ fn index_error(error: RowsError) -> Result<Response> {
         RowsError::NotFound(code) => typed_error(404, &code),
         error => crate::internal_error("index registration", &error),
     }
+}
+
+fn root_admission_error(error: RowsError) -> Result<Response> {
+    if let RowsError::Conflict(detail) = &error {
+        if matches!(
+            detail.as_str(),
+            "session_root_delete_pending"
+                | "session_root_delete_claimed"
+                | "session_index_child_deleted"
+                | "session_index_child_missing"
+                | "session_claim_missing"
+                | "session_root_object_missing"
+        ) {
+            // A token naming a deleted or missing root or index child cannot
+            // be retried unchanged. The client uses this single refusal code to
+            // rebuild its uncommitted WAL with fresh object identities.
+            return Response::from_json(
+                &serde_json::json!({"code":"session_root_delete_pending","detail":detail}),
+            )
+            .map(|response| response.with_status(409));
+        }
+    }
+    index_error(error)
 }
 
 fn authorize_index_mutation(

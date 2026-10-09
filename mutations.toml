@@ -1037,3 +1037,33 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["session_unforwarded_candidate_cancel_converges"]
 expect_message = "different candidate must cancel the unforwarded provisional and converge"
+
+[[control]]
+id = "session-deletion-family-rebuild-code"
+guards = "Expired index descendants trigger one fresh writer rebuild instead of an endless retry"
+file = "engram-worker/src/session_routes.rs"
+old = '''if matches!(
+            detail.as_str(),'''
+new = '''if false /* NON-VACUITY BREAK */ && matches!(
+            detail.as_str(),'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::session_expired_fresh_index_before_cas_rebuilds_once_real_worker"]
+expect_message = "expired fresh index must rebuild once and converge"
+
+[[control]]
+id = "session-root-rebuild-union-binding-fence"
+guards = "Fresh root recovery cannot clear a union from another pending or committed token"
+file = "engram-store/src/lib.rs"
+old = "if stored != (token.object_id.to_vec(), plan.token_seq) {"
+new = "if false /* NON-VACUITY BREAK */ && stored != (token.object_id.to_vec(), plan.token_seq) {"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::root_rebuild_refuses_a_different_union_without_clearing_it"]
+expect_message = "root rebuild must refuse a different union, not clear it"

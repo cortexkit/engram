@@ -29493,6 +29493,65 @@ mod tests {
     }
 
     #[test]
+    fn session_expired_fresh_index_before_cas_rebuilds_once_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"session-indexfix";
+        let Some((worker, path, state, target, mut params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        params["walBytes"] = "deadbeef".into();
+        state.session_admit(&params).unwrap();
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let worker = std::rc::Rc::new(std::cell::RefCell::new(worker));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let old_ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        expire_session_claims_at_cas(
+            std::rc::Rc::clone(&worker),
+            ks.account_id,
+            1,
+            std::rc::Rc::clone(&calls),
+            std::rc::Rc::clone(&old_ids),
+            (ks.device_seed, ks.control_head, ks.account_generation),
+        );
+        state
+            .drive_session_writer(&target, &ks, id, true)
+            .expect("expired fresh index must rebuild once and converge");
+        let (_, token) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(
+            old_ids.borrow().len() >= 3,
+            "the expired fold must include index, slab and input tail"
+        );
+        let folded = token
+            .body
+            .folded_commit
+            .as_ref()
+            .expect("writer must commit a rebuilt fold");
+        assert!(
+            !old_ids.borrow().contains(&hex16(&folded.object_id)),
+            "rebuilt fold cannot reuse an expired commit"
+        );
+        let store = state.store.as_ref().unwrap();
+        assert!(!read_fold_journal(store, id).unwrap().root_rebuild_pending);
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"][0]["walBytes"],
+            "deadbeef"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn session_history_unrepairable_stops_after_bounded_rebuild_and_scheduler_tick_real_worker() {
         let _serial = SESSION_FIX_TESTS
             .lock()
