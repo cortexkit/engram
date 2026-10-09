@@ -1093,3 +1093,42 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["session_purge_fences_genesis_and_rechecks_new_cohorts"]
 expect_message = "purge must requery and erase the late session cohort"
+
+[[control]]
+id = "session-expiry-examined-budget"
+guards = "Held expired claims cannot force an unbounded candidate scan"
+file = "engram-worker/src/rows_sql.rs"
+old = ".query_page::<SessionClaimIdSqlRow>(sql, &params, SESSION_CLAIM_EXAMINE_CAP)"
+new = ".query_page::<SessionClaimIdSqlRow>(sql, &params, PAGE_CAP) /* NON-VACUITY BREAK */"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_claim"]
+expect_message = "expiry candidate page must respect examine budget"
+
+[[control]]
+id = "session-expiry-held-cursor-advances"
+guards = "A persisted cursor reaches eligible claims beyond a held expired prefix"
+file = "engram-core/src/cloud/rows.rs"
+old = "sweep.after = Some((*expiry, *id));"
+new = "/* NON-VACUITY BREAK: do not advance past held candidates */"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_claim"]
+expect_message = "cursor must eventually reach the unheld claim behind the held prefix"
+
+[[control]]
+id = "session-expiry-held-pass-backoff"
+guards = "An all-held completed pass cannot spin the account alarm"
+file = "engram-core/src/cloud/rows.rs"
+old = "pub const SESSION_HELD_CLAIM_RECHECK_MS: u64 = 15 * 60 * 1000;"
+new = "pub const SESSION_HELD_CLAIM_RECHECK_MS: u64 = 0; // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_claim"]
+expect_message = "a completed held pass must not spin the alarm"

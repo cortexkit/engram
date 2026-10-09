@@ -1071,7 +1071,11 @@ fn unsettled_head_hold_survives_expiry_and_protects_index_descendants() {
     rows.apply(&effects).unwrap();
     let now = T0 + PAST_GRACE;
     assert!(
-        sweep_expired_session_claims(&rows, now).unwrap().is_none(),
+        sweep_expired_session_claims(&rows, now)
+            .unwrap()
+            .unwrap_or_default()
+            .iter()
+            .all(|effect| !matches!(effect, Effect::UpdateObjectState { .. })),
         "a head hold must prevent claim expiry"
     );
     for id in [index, child] {
@@ -1172,10 +1176,19 @@ fn session_hold_adapters_protect_both_index_hops_until_atomic_settlement() {
         assert!(sql.session_hold_protected(&id).unwrap());
         assert!(mem.session_hold_protected(&id).unwrap());
     }
-    assert_eq!(sql.earliest_session_claim_expiry().unwrap(), None);
-    assert_eq!(mem.earliest_session_claim_expiry().unwrap(), None);
-    assert_eq!(sweep_expired_session_claims(&sql, now).unwrap(), None);
-    assert_eq!(sweep_expired_session_claims(&mem, now).unwrap(), None);
+    assert_eq!(sql.earliest_session_claim_expiry().unwrap(), Some(T0 + 1));
+    assert_eq!(mem.earliest_session_claim_expiry().unwrap(), Some(T0 + 1));
+    let effects = sweep_expired_session_claims(&sql, now).unwrap().unwrap();
+    assert_eq!(
+        sweep_expired_session_claims(&mem, now).unwrap(),
+        Some(effects.clone())
+    );
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::UpdateObjectState { .. })),
+        "a bounded held page advances only expiry progress"
+    );
     let heads = session_settle_heads_needed(&sql, &session, &[super_id], now)
         .unwrap()
         .into_iter()
@@ -2186,5 +2199,143 @@ fn demotion_defers_an_entry_that_would_exceed_remaining_support_budget() {
             .unwrap()
             .entry_state,
         EntryState::Retained
+    );
+}
+
+#[test]
+fn expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_claim() {
+    let mut sql = account_rows();
+    let mut mem = MemRows::new();
+    let session = [0x6e; 16];
+    let id = |n: u32| {
+        let mut id = [0x6e; 16];
+        id[12..].copy_from_slice(&n.to_be_bytes());
+        id
+    };
+    let object = |n: u32| ObjectRow {
+        object_id: id(n),
+        object_type: 1,
+        state: ObjectState::Claimed,
+        wire_len: 1,
+        wire_b3: [1; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: None,
+        claim_expiry: Some(T0),
+        session_provenance: Some(SessionProvenance {
+            session_ref: session,
+            claim_seq: n as u64 + 1,
+            first_seq: 1,
+            last_seq: 1,
+            account_generation: 1,
+            key_epoch: 0,
+        }),
+    };
+    for batch in 0..8u32 {
+        let mut effects = (batch * 512..(batch + 1) * 512)
+            .map(|n| Effect::InsertObject(object(n)))
+            .collect::<Vec<_>>();
+        let mut holder = [0x6f; 16];
+        holder[0] = batch as u8;
+        effects.push(Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: session,
+            holder,
+            committed: Some(SessionHoldToken {
+                seq: 1,
+                blob_b3: [1; 32],
+                roots: (batch * 512..(batch + 1) * 512).map(id).collect(),
+            }),
+            provisional: None,
+        }));
+        sql.apply(&effects).unwrap();
+        mem.apply(&effects).unwrap();
+    }
+    let eligible = id(4096);
+    let effects = [
+        Effect::InsertObject(object(4096)),
+        Effect::SetSessionClaimExpirySweep(SessionClaimExpirySweep {
+            after: None,
+            held_seen: false,
+            wake_at: Some(T0),
+        }),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::ReservationSweep,
+            cursor: None,
+            deadline: T0,
+        }),
+    ];
+    sql.apply(&effects).unwrap();
+    mem.apply(&effects).unwrap();
+    let mut pages = 0;
+    for _ in 0..64 {
+        let after = sql.session_claim_expiry_sweep().unwrap().unwrap().after;
+        let reads = sql.counting().counters().snapshot().rows_read;
+        let page = sql.session_claim_expiry_candidates(after).unwrap();
+        let candidate_reads = sql.counting().counters().snapshot().rows_read - reads;
+        assert!(
+            candidate_reads <= 90 && page.rows.len() <= 90,
+            "expiry candidate page must respect examine budget: {candidate_reads}"
+        );
+        assert_eq!(page, mem.session_claim_expiry_candidates(after).unwrap());
+        let reads = sql.counting().counters().snapshot().rows_read;
+        assert_eq!(
+            sweep_reservations_page(&mut sql, T0).unwrap(),
+            sweep_reservations_page(&mut mem, T0).unwrap()
+        );
+        let reads = sql.counting().counters().snapshot().rows_read - reads;
+        assert!(
+            reads <= 256,
+            "a sweep page must not read the held prefix: {reads}"
+        );
+        assert_eq!(
+            sql.session_claim_expiry_sweep().unwrap(),
+            mem.session_claim_expiry_sweep().unwrap()
+        );
+        pages += 1;
+        if sql.object(&eligible).unwrap().unwrap().state == ObjectState::DeletePending {
+            break;
+        }
+    }
+    assert_eq!(
+        sql.object(&eligible).unwrap().unwrap().state,
+        ObjectState::DeletePending,
+        "cursor must eventually reach the unheld claim behind the held prefix"
+    );
+    assert!(pages > 1 && pages <= 46);
+    for n in 0..4096 {
+        assert_eq!(
+            sql.object(&id(n)).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+    }
+    let wake = sql
+        .task(TaskKind::ReservationSweep)
+        .unwrap()
+        .unwrap()
+        .deadline;
+    assert!(wake > T0, "a completed held pass must not spin the alarm");
+    assert!(!sweep_reservations_page(&mut sql, T0).unwrap());
+    eprintln!(
+        "held expiry: examined at most 90 candidate rows per page, {pages} pages, next wake {wake}"
+    );
+    let hold = Effect::SetSessionSettleHold(SessionSettleHold {
+        session_ref: session,
+        holder: [
+            0, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f, 0x6f,
+            0x6f,
+        ],
+        committed: None,
+        provisional: None,
+    });
+    sql.apply(&[hold.clone()]).unwrap();
+    mem.apply(&[hold]).unwrap();
+    assert_eq!(
+        sweep_reservations_page(&mut sql, wake).unwrap(),
+        sweep_reservations_page(&mut mem, wake).unwrap()
+    );
+    assert_eq!(
+        sql.object(&id(0)).unwrap().unwrap().state,
+        ObjectState::DeletePending,
+        "released held claims must be reconsidered"
     );
 }

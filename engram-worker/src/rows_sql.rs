@@ -1809,12 +1809,8 @@ struct ReservationExpirySqlRow {
 }
 
 #[derive(Debug, Deserialize)]
-struct SessionClaimExpirySqlRow {
-    claim_expiry: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
 struct SessionClaimIdSqlRow {
+    claim_expiry: i64,
     #[serde(with = "serde_bytes")]
     object_id: Vec<u8>,
 }
@@ -2599,10 +2595,10 @@ impl<B: SqlBackend> SqlRows<B> {
         // must still be met: arm the task if absent, and bring an existing
         // deadline forward to the earliest claim expiry.
         self.counting.exec_direct(
-            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1", &[]
+            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT EXISTS(SELECT 1 FROM v2_session_claim_expiry_sweep WHERE id=1) ORDER BY claim_expiry LIMIT 1", &[]
         ).map_err(RowsError::Storage)?;
         self.counting.exec_direct(
-            "UPDATE v2_tasks SET deadline=(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1) WHERE kind=14 AND task_key='' AND deadline>(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL ORDER BY claim_expiry LIMIT 1)", &[]
+            "UPDATE v2_tasks SET deadline=(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT EXISTS(SELECT 1 FROM v2_session_claim_expiry_sweep WHERE id=1) ORDER BY claim_expiry LIMIT 1) WHERE kind=14 AND task_key='' AND deadline>(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT EXISTS(SELECT 1 FROM v2_session_claim_expiry_sweep WHERE id=1) ORDER BY claim_expiry LIMIT 1)", &[]
         ).map_err(RowsError::Storage)?;
         Ok(())
         })
@@ -2942,6 +2938,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_object_totals (state INTEGER PRIMARY KEY, objects INTEGER NOT NULL, bytes INTEGER NOT NULL)",
             // Uploads whose bytes were refunded when their publication expired;
             // their delete-confirm must not subtract the bytes again.
+            "CREATE TABLE IF NOT EXISTS v2_session_claim_expiry_sweep (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_refunded_objects (object_id BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_reclamation_meta (id INTEGER PRIMARY KEY CHECK(id = 1), counters_backfilled_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_pending_revokes (intent_key TEXT PRIMARY KEY, queued_at INTEGER NOT NULL)",
@@ -3476,6 +3473,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(sql_i64(row.watermark)?)]),
             Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
+            Effect::SetSessionClaimExpirySweep(sweep) => ("INSERT OR REPLACE INTO v2_session_claim_expiry_sweep(id,value) VALUES(1,?)", vec![SqlParam::Text(serde_json::to_string(sweep).map_err(|e| RowsError::Storage(e.to_string()))?)]),
             Effect::SetSessionSettleHold(_) => unreachable!("handled above"),
             Effect::SetSessionAttestedSeq { .. } => unreachable!("handled above"),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.scheduled_at)?), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
@@ -4892,32 +4890,57 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map(|row| row.expires_at as u64))
     }
 
-    fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
-        Ok(self
-            .counting
-            .query_typed::<SessionClaimExpirySqlRow>(
-                &format!("SELECT claim_expiry FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT ({}) ORDER BY claim_expiry LIMIT 1", self.session_hold_match_sql("o.object_id")?),
+    fn session_claim_expiry_sweep(&self) -> R<Option<SessionClaimExpirySweep>> {
+        self.counting
+            .query_typed::<SessionHoldSqlRow>(
+                "SELECT value FROM v2_session_claim_expiry_sweep WHERE id=1",
                 &[],
             )
             .map_err(RowsError::Storage)?
             .first()
-            .and_then(|row| row.claim_expiry)
-            .map(|expiry| expiry as u64))
+            .map(|row| {
+                serde_json::from_str(&row.value.value)
+                    .map_err(|e| RowsError::Storage(e.to_string()))
+            })
+            .transpose()
+    }
+
+    fn session_claim_expiry_candidates(
+        &self,
+        after: Option<(u64, ObjectId)>,
+    ) -> R<Page<(u64, ObjectId)>> {
+        let (sql,params) = match after {
+            Some((time,id)) => ("SELECT object_id,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND (claim_expiry,object_id)>(?,?) ORDER BY claim_expiry,object_id",vec![SqlParam::Integer(sql_i64(time)?),SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL ORDER BY claim_expiry,object_id",vec![]),
+        };
+        // Cap examined claims before any hold lookup. Skipped held candidates
+        // still supply the continuation key, so work never scans a held prefix.
+        let candidates = self
+            .counting
+            .query_page::<SessionClaimIdSqlRow>(sql, &params, SESSION_CLAIM_EXAMINE_CAP)
+            .map_err(RowsError::Storage)?;
+        let decoded = candidates
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.claim_expiry as u64,
+                    fixed(row.object_id.clone(), "object_id")?,
+                ))
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == SESSION_CLAIM_EXAMINE_CAP).then(|| {
+            let (expiry, id) = decoded.last().unwrap();
+            format!("{expiry}|{}", hex_cursor(id))
+        });
+        Page::new(decoded, next)
+    }
+
+    fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
+        session_claim_next_wake(self)
     }
 
     fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
-        let ids = self
-            .counting
-            .query_page::<SessionClaimIdSqlRow>(
-                &format!("SELECT object_id FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry<=? AND NOT ({}) ORDER BY claim_expiry, object_id", self.session_hold_match_sql("o.object_id")?),
-                &[SqlParam::Integer(sql_i64(now)?)], PAGE_CAP,
-            )
-            .map_err(RowsError::Storage)?;
-        let rows = ids
-            .iter()
-            .map(|row| fixed(row.object_id.clone(), "object_id"))
-            .collect::<R<Vec<_>>>()?;
-        Page::new(rows, None)
+        session_claim_due_page(self, now)
     }
 
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -5108,34 +5131,37 @@ pub fn sweep_reservations_page<S: AccountRows>(rows: &mut S, now: u64) -> R<bool
     }
     // Session claims that were never settled leave through the same task:
     // one page per alarm, like a reservation above.
-    if let Some(effects) = engram_core::cloud::rows::sweep_expired_session_claims(&*rows, now)? {
+    let swept = if let Some(effects) =
+        engram_core::cloud::rows::sweep_expired_session_claims(&*rows, now)?
+    {
         rows.apply(&effects)?;
-        return Ok(true);
-    }
-    let earliest = [
-        rows.earliest_open_reservation_expiry()?,
-        rows.earliest_session_claim_expiry()?,
-    ]
-    .into_iter()
-    .flatten()
-    .min();
+        true
+    } else {
+        false
+    };
+    let reservation = rows.earliest_open_reservation_expiry()?.map(|deadline| {
+        if deadline <= now {
+            now.saturating_add(RESERVATION_SWEEP_STAGED_RETRY_MS)
+        } else {
+            deadline
+        }
+    });
+    let earliest = reservation
+        .into_iter()
+        .chain(rows.earliest_session_claim_expiry()?)
+        .min();
     let effect = match earliest {
-        // A deadline still in the past here belongs to a reservation the
-        // loop skipped because a staged head commit owns it; every expired
-        // session claim was swept above.
+        // The session deadline is the persisted page continuation or recheck;
+        // only skipped staged reservations are delayed above.
         Some(deadline) => Effect::SetTask(TaskRow {
             kind: TaskKind::ReservationSweep,
             cursor: None,
-            deadline: if deadline <= now {
-                now.saturating_add(RESERVATION_SWEEP_STAGED_RETRY_MS)
-            } else {
-                deadline
-            },
+            deadline,
         }),
         None => Effect::ClearTask(TaskKind::ReservationSweep),
     };
     rows.apply(&[effect])?;
-    Ok(false)
+    Ok(swept)
 }
 
 /// Materialize at most one page for the publication claim. The page is derived

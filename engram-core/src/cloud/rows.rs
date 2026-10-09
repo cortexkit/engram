@@ -838,6 +838,18 @@ pub struct TaskRow {
     pub deadline: u64,
 }
 
+/// Progress through expired claims, including claims retained by session holds.
+/// A completed held pass waits before revisiting its prefix; it cannot spin an alarm.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionClaimExpirySweep {
+    pub after: Option<(u64, ObjectId)>,
+    pub held_seen: bool,
+    pub wake_at: Option<u64>,
+}
+
+pub const SESSION_CLAIM_EXAMINE_CAP: usize = 90;
+pub const SESSION_HELD_CLAIM_RECHECK_MS: u64 = 15 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteToken {
     pub object_id: ObjectId,
@@ -985,6 +997,7 @@ pub enum Effect {
     UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
     SetSessionSettleHold(SessionSettleHold),
+    SetSessionClaimExpirySweep(SessionClaimExpirySweep),
     SetSessionAttestedSeq {
         session_ref: SessionRef,
         device: Pseudonym,
@@ -1445,6 +1458,11 @@ fn read_index_children<S: AccountRows>(
 
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn session_claim_expiry_sweep(&self) -> R<Option<SessionClaimExpirySweep>>;
+    fn session_claim_expiry_candidates(
+        &self,
+        after: Option<(u64, ObjectId)>,
+    ) -> R<Page<(u64, ObjectId)>>;
     fn unfinished_indexes(&self, _older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
         Err(RowsError::Unimplemented("unfinished_indexes"))
     }
@@ -1641,6 +1659,7 @@ pub trait AccountRows {
 /// In-memory implementation of AccountRows using BTreeMaps.
 #[derive(Debug, Clone, Default)]
 pub struct MemRows {
+    pub session_claim_expiry_sweep: Option<SessionClaimExpirySweep>,
     /// Test/storage-adapter fault hook: reject the next batch before any effects.
     pub fail_next_batch: bool,
     pub identity_head: u64,
@@ -1729,6 +1748,30 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn session_claim_expiry_sweep(&self) -> R<Option<SessionClaimExpirySweep>> {
+        Ok(self.session_claim_expiry_sweep.clone())
+    }
+    fn session_claim_expiry_candidates(
+        &self,
+        after: Option<(u64, ObjectId)>,
+    ) -> R<Page<(u64, ObjectId)>> {
+        let mut candidates = self
+            .objects
+            .values()
+            .filter(|object| {
+                object.state == ObjectState::Claimed && object.session_provenance.is_some()
+            })
+            .filter_map(|object| object.claim_expiry.map(|expiry| (expiry, object.object_id)))
+            .filter(|key| after.is_none_or(|after| *key > after))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable();
+        candidates.truncate(SESSION_CLAIM_EXAMINE_CAP);
+        let next = (candidates.len() == SESSION_CLAIM_EXAMINE_CAP).then(|| {
+            let (expiry, id) = candidates.last().unwrap();
+            format!("{expiry}|{}", object_cursor(id))
+        });
+        Page::new(candidates, next)
+    }
     fn unfinished_indexes(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
         let after = after.as_deref().map(decode_object_cursor).transpose()?;
         let ids: Vec<_> = self
@@ -2219,36 +2262,11 @@ impl AccountRows for MemRows {
     }
 
     fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
-        let mut expiries = Vec::new();
-        for object in self.objects.values() {
-            if object.state == ObjectState::Claimed
-                && object.session_provenance.is_some()
-                && !self.session_hold_protected(&object.object_id)?
-            {
-                expiries.extend(object.claim_expiry);
-            }
-        }
-        Ok(expiries.into_iter().min())
+        session_claim_next_wake(self)
     }
 
     fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
-        let mut candidates = Vec::new();
-        for object in self.objects.values() {
-            if object.state == ObjectState::Claimed
-                && object.session_provenance.is_some()
-                && object.claim_expiry.is_some_and(|expiry| expiry <= now)
-                && !self.session_hold_protected(&object.object_id)?
-            {
-                candidates.push(object);
-            }
-        }
-        candidates.sort_by_key(|object| (object.claim_expiry, object.object_id));
-        let rows = candidates
-            .into_iter()
-            .take(PAGE_CAP)
-            .map(|object| object.object_id)
-            .collect();
-        Page::new(rows, None)
+        session_claim_due_page(self, now)
     }
 
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -2826,6 +2844,9 @@ impl MemRows {
                     self.session_settle_holds
                         .insert((hold.session_ref, hold.holder), hold.clone());
                 }
+                Effect::SetSessionClaimExpirySweep(sweep) => {
+                    self.session_claim_expiry_sweep = Some(sweep.clone())
+                }
                 Effect::SetSessionAttestedSeq {
                     session_ref,
                     device,
@@ -2963,7 +2984,7 @@ pub fn session_claim<S: AccountRows>(
         let mut effects = Vec::with_capacity(2);
         if claim.state == ObjectState::Claimed {
             // A re-adopted claim carries a fresh expiry the sweep must meet.
-            effects.push(arm_session_claim_sweep(rows, claim.claim_expiry)?);
+            effects.extend(arm_session_claim_sweep(rows, claim.claim_expiry)?);
         }
         effects.insert(0, Effect::InsertObject(claim));
         return Ok(effects);
@@ -2990,51 +3011,116 @@ pub fn session_claim<S: AccountRows>(
     claim.refcount = 0;
     claim.unreferenced_since = None;
     let arm = arm_session_claim_sweep(rows, claim.claim_expiry)?;
-    Ok(vec![
+    let mut effects = vec![
         Effect::InsertObject(claim),
         Effect::UpdateRegisters(registers),
         Effect::UpsertSessionWatermark(watermark),
-        arm,
-    ])
+    ];
+    effects.extend(arm);
+    Ok(effects)
 }
 
 /// Bring the reservation sweep's deadline forward to `expiry` when it is
 /// earlier. Session claims that are never settled are retired by the same
 /// sweep that retires expired publication reservations, on the same alarm,
 /// so a claim arms that task exactly as `Reserve` does.
-fn arm_session_claim_sweep<S: AccountRows>(rows: &S, expiry: Option<u64>) -> R<Effect> {
+fn arm_session_claim_sweep<S: AccountRows>(rows: &S, expiry: Option<u64>) -> R<Vec<Effect>> {
     let expiry = expiry.ok_or_else(|| RowsError::InvalidInput("claim_expiry_missing".into()))?;
+    let mut sweep = rows.session_claim_expiry_sweep()?.unwrap_or_default();
+    if sweep.after.is_some_and(|(after, _)| expiry <= after) {
+        sweep.after = None;
+        sweep.held_seen = false;
+    }
+    sweep.wake_at = Some(sweep.wake_at.map_or(expiry, |wake| wake.min(expiry)));
     let deadline = rows
         .task(TaskKind::ReservationSweep)?
         .map_or(expiry, |task| task.deadline.min(expiry));
-    Ok(Effect::SetTask(TaskRow {
-        kind: TaskKind::ReservationSweep,
-        cursor: None,
-        deadline,
-    }))
+    Ok(vec![
+        Effect::SetSessionClaimExpirySweep(sweep),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::ReservationSweep,
+            cursor: None,
+            deadline,
+        }),
+    ])
 }
 
-/// One page of the sweep of expired, never-settled session claims: every
-/// session object still `Claimed` whose claim expiry has passed takes the
-/// session-expiry transition. That covers a claim whose outbox entry was never
-/// delivered, and one refused `upload_unverified` that no later delivery
-/// settled. Returns the effects, or `None` when nothing is due. The caller
-/// runs this from the reservation sweep's alarm slot and re-arms that task
-/// from [`AccountRows::earliest_session_claim_expiry`].
+/// Read the persisted wake without repeating a scan of retained claims.
+pub fn session_claim_next_wake<S: AccountRows>(rows: &S) -> R<Option<u64>> {
+    if let Some(sweep) = rows.session_claim_expiry_sweep()? {
+        return Ok(sweep.wake_at);
+    }
+    Ok(rows
+        .session_claim_expiry_candidates(None)?
+        .rows
+        .first()
+        .map(|(expiry, _)| *expiry))
+}
+
+/// Return due, unheld ids from one bounded candidate page. Checking session
+/// holds after selecting the page makes held claims consume the examine budget.
+pub fn session_claim_due_page<S: AccountRows>(rows: &S, now: u64) -> R<Page<ObjectId>> {
+    let after = rows
+        .session_claim_expiry_sweep()?
+        .and_then(|sweep| sweep.after);
+    let page = rows.session_claim_expiry_candidates(after)?;
+    let mut ids = Vec::new();
+    for (expiry, id) in &page.rows {
+        if *expiry > now {
+            break;
+        }
+        if !rows.session_hold_protected(id)? {
+            ids.push(*id);
+        }
+    }
+    Page::new(ids, page.next)
+}
+
+/// Examine one bounded page of claims in expiry/id order, advancing past held
+/// claims as well as expired ones. A full page continues from its durable cursor;
+/// a completed pass retaining claims waits before starting another pass.
 pub fn sweep_expired_session_claims<S: AccountRows>(
     rows: &S,
     now_ms: u64,
 ) -> R<Option<Vec<Effect>>> {
-    let page = rows.expired_session_claims(now_ms)?;
-    if page.rows.is_empty() {
+    let prior = rows.session_claim_expiry_sweep()?;
+    if prior
+        .as_ref()
+        .is_some_and(|sweep| sweep.wake_at.is_none_or(|wake| wake > now_ms))
+    {
         return Ok(None);
     }
-    Ok(Some(
-        page.rows
-            .iter()
-            .flat_map(|object_id| session_claim_expiry_effects(*object_id, now_ms))
-            .collect(),
-    ))
+    let mut sweep = prior.unwrap_or_default();
+    let page = rows.session_claim_expiry_candidates(sweep.after)?;
+    if page.rows.is_empty() && sweep.after.is_none() && sweep.wake_at.is_none() {
+        return Ok(None);
+    }
+    let mut effects = Vec::new();
+    let mut future = None;
+    for (expiry, id) in &page.rows {
+        if *expiry > now_ms {
+            future = Some(*expiry);
+            break;
+        }
+        if rows.session_hold_protected(id)? {
+            sweep.held_seen = true;
+        } else {
+            effects.extend(session_claim_expiry_effects(*id, now_ms));
+        }
+        sweep.after = Some((*expiry, *id));
+    }
+    if future.is_none() && page.next.is_some() {
+        sweep.wake_at = Some(now_ms);
+    } else {
+        let recheck = sweep
+            .held_seen
+            .then(|| now_ms.saturating_add(SESSION_HELD_CLAIM_RECHECK_MS));
+        sweep.wake_at = future.into_iter().chain(recheck).min();
+        sweep.after = None;
+        sweep.held_seen = false;
+    }
+    effects.push(Effect::SetSessionClaimExpirySweep(sweep));
+    Ok(Some(effects))
 }
 
 /// The session-expiry transition (§5.8): a session claim that will never be
@@ -3710,7 +3796,9 @@ mod session_settle_tests {
         assert!(
             sweep_expired_session_claims(&rows, EXPIRY + 180_001)
                 .unwrap()
-                .is_none(),
+                .unwrap_or_default()
+                .iter()
+                .all(|effect| !matches!(effect, Effect::UpdateObjectState { .. })),
             "unresolved forwards must keep both heads protected"
         );
         for id in [old, new] {
