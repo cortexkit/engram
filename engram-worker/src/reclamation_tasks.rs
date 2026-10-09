@@ -1476,8 +1476,8 @@ pub async fn execute_delete_page<B: SqlBackend, Io: DeleteExecutorIo<B>>(
 /// coexisting. The client retries after the delete settles.
 pub fn pin_set_admission<B: SqlBackend>(rows: &SqlRows<B>, device: &Pseudonym, rank: u64) -> R<()> {
     if rows.exists(
-        "SELECT 1 AS value FROM v2_support s JOIN v2_deletes d ON d.object_id=s.object_id WHERE s.device=? AND s.rank=? LIMIT 1",
-        &[blob(device), int(rank)],
+        "SELECT 1 AS value FROM v2_deletes d WHERE d.object_id IN (SELECT object_id FROM v2_support WHERE device=? AND rank=? UNION SELECT manifest_id FROM v2_generations WHERE device=? AND rank=?) LIMIT 1",
+        &[blob(device), int(rank), blob(device), int(rank)],
     )? {
         return Err(RowsError::Conflict("generation_delete_in_progress".into()));
     }
@@ -1515,6 +1515,7 @@ pub fn session_roots_attest_effects<S: AccountRows>(
     device: &Pseudonym,
     roots: &[ObjectId],
 ) -> R<Vec<Effect>> {
+    engram_core::cloud::rows::session_index_admission(rows, roots)?;
     let mut effects = Vec::with_capacity(roots.len().saturating_mul(2));
     for object_id in roots {
         let object = rows

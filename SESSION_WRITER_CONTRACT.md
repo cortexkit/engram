@@ -48,13 +48,29 @@ The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectI
 
 ## Settlement refusals
 
+The cloud keeps whatever a committed session head names until a later head
+replaces it or the account is purged. Before forwarding a token CAS, the account
+records a settlement hold on its claimed union and its finalized index children
+and grandchildren. Claim expiry and delete confirmation honor that hold; quota
+stays charged. Settlement replaces the hold with roots in the same transaction.
+A terminal refusal retains the hold, and ending the writer's lease does not
+release the committed head's data.
+
+Holds have no time limit, just like session roots. Each session/holder keeps one
+committed set of at most 1,024 union ids and at most one provisional forward of
+the same size (2,048 ids during an uncertain forward). An identical retry does
+not create a new hold. Before admitting a different candidate, the account reads
+the session head to resolve the provisional forward. A failed or unrecognized
+head read retains both sets and returns `session_hold_head_unresolved`; a refused
+forward can therefore over-protect, but cannot release the earlier head.
+
 After a token CAS, the session object's alarm delivers the CAS to the account object, which settles the session's claimed tails (`Claimed` to `Live`). No writer request returns the outcome, so these codes are NOT members of the `UploadError` set above. The session object records them on the refused outbox entry, and every `lease_read` returns them under `outboxRefused` (`[{seq, refusals: [{objectId, code}]}]`, oldest first). A refused entry is never delivered again. This set is closed:
 
 | code | meaning | row effect |
 |---|---|---|
-| `claim_expired` | the claim's expiry passed before settlement, or the row already left `Claimed` (`DeletePending`/`Deleted`) | a still-`Claimed` row moves to `DeletePending`; no refund, and delete-confirm charges its bytes off once |
+| `claim_expired` | an unheld claim's expiry passed before settlement, or the row already left `Claimed` (`DeletePending`/`Deleted`) | an unheld still-`Claimed` row moves to `DeletePending`; no refund, and delete-confirm charges its bytes off once |
 | `claim_generation_superseded` | the claim was admitted under an earlier account generation; a reseed revoked it | as `claim_expired` |
-| `upload_unverified` | R2 holds no object with the claim's exact size and `b3` | none at once; the row is never made `Live` and stays `Claimed` until its expiry, when the account alarm's sweep moves it to `DeletePending` as for `claim_expired` |
+| `upload_unverified` | R2 holds no object with the claim's exact size and `b3` | no root is added through that object; the row stays `Claimed`, and any accepted-head hold remains in force |
 | `session_claim_missing` | the token protects an id with no account row | none |
 | `outbox_payload_malformed` | the stored CAS body does not decode (`objectId` is null) | none |
 | `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
@@ -64,6 +80,11 @@ A claim that no delivery ever settles (for example, the writer stopped before it
 `SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
 
 The shipped writer does not read `outboxRefused` yet. What it should do about a refused tail is not yet part of this contract.
+
+`lastSettledTokenSeq` is the greatest successfully acknowledged outbox sequence,
+not a contiguous prefix: a later successful entry can pass an earlier parked
+refusal. Consumers needing proof that every entry settled must also inspect the
+pending and refused entries rather than relying on this scalar alone.
 
 ## Durable pending claim
 

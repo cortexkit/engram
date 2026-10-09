@@ -1332,6 +1332,20 @@ async fn forward_to_account_do(
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     forward_authz_headers(&req, &mut forwarded, env)?;
+    if route == "session"
+        && env
+            .var(account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+    {
+        for name in [
+            "x-engram-test-session-crash-before-arm",
+            "x-engram-test-session-head-unavailable",
+        ] {
+            if let Some(value) = req.headers().get(name)? {
+                forwarded.headers_mut()?.set(name, &value)?;
+            }
+        }
+    }
     if let Some(worker) = claims.worker.as_ref() {
         let pseudonym = worker
             .device_pseudonym

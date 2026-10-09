@@ -5,6 +5,9 @@ use engram_worker_harness as real_worker;
 #[allow(dead_code, unused_imports)]
 mod metering;
 
+#[path = "support/session_deletion_safety.rs"]
+mod session_deletion_safety;
+
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::{
     ClaimReceipt, PublicationDeclaration, PublicationDisposition, PublicationEntry,
@@ -23,6 +26,26 @@ use std::sync::Arc;
 type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
+    (
+        "session_reused_live_index_becomes_a_root",
+        session_deletion_safety::reused_live_index,
+        &["session"],
+    ),
+    (
+        "session_crash_before_arm_replay_repairs_delivery",
+        session_deletion_safety::crash_replay,
+        &["session"],
+    ),
+    (
+        "session_unsettled_head_survives_claim_expiry",
+        session_deletion_safety::delayed_settlement,
+        &["session", "reclamation"],
+    ),
+    (
+        "session_lost_forward_keeps_both_heads_until_resolved",
+        session_deletion_safety::lost_forward,
+        &["session"],
+    ),
     (
         "product_meters_runtime_counts_pins_uploads_and_coverage",
         product_meters_runtime_counts_pins_uploads_and_coverage,
@@ -582,6 +605,10 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
+        | "session_reused_live_index_becomes_a_root"
+        | "session_crash_before_arm_replay_repairs_delivery"
+        | "session_unsettled_head_survives_claim_expiry"
+        | "session_lost_forward_keeps_both_heads_until_resolved"
         | "nonexistent_accounts_leave_no_rows_or_alarm"
         | "abandoned_index_alarm_removes_old_pages_and_preserves_finalized"
         | "edge_unauthenticated_sync_is_unbilled"

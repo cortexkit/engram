@@ -511,7 +511,149 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let Err(error) = rows.record_session_object(&session_ref) {
         return Some(crate::internal_error("session registry", &error));
     }
-    Some(forward_session(account_do, rows, account, session_ref, &request).await)
+    if let crate::session_sql_state::SessionRequest::TokenHeadCas {
+        seq,
+        blob_b3,
+        holder,
+        outbox_payload,
+        ..
+    } = &request
+    {
+        // Serialize forwards through their replies: a concurrent head read
+        // must not discard protection for a forward still in flight.
+        let _writer = account_do.session_forward_writer.lock().await;
+        let candidate = (*seq, *blob_b3);
+        let payload =
+            match engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
+                outbox_payload,
+            ) {
+                Ok(payload) => payload,
+                Err(_) => return Some(typed_error(400, "outbox_payload_malformed")),
+            };
+        let current = match rows.session_settle_hold(&session_ref, holder) {
+            Ok(current) => current,
+            Err(error) => return Some(index_error(error)),
+        };
+        if current
+            .as_ref()
+            .and_then(|h| h.provisional.as_ref())
+            .is_some_and(|t| (t.seq, t.blob_b3) != candidate)
+        {
+            if account_do
+                .env
+                .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+                .is_ok()
+                && req
+                    .headers()
+                    .get("x-engram-test-session-head-unavailable")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("yes")
+            {
+                return Some(typed_error(503, "session_hold_head_unresolved"));
+            }
+            let read = forward_session(
+                account_do,
+                rows,
+                account,
+                session_ref,
+                &crate::session_sql_state::SessionRequest::LeaseRead { device: None },
+                false,
+            )
+            .await;
+            let mut response = match read {
+                Ok(response) if response.status_code() == 200 => response,
+                _ => return Some(typed_error(503, "session_hold_head_unresolved")),
+            };
+            let status: serde_json::Value = match response.json().await {
+                Ok(status) => status,
+                Err(_) => return Some(typed_error(503, "session_hold_head_unresolved")),
+            };
+            let head = match status["tokenSeq"].as_u64() {
+                Some(0) => None,
+                Some(seq) => match status["currentBlobB3"]
+                    .as_str()
+                    .and_then(hex_to_array::<32>)
+                {
+                    Some(hash) => Some((seq, hash)),
+                    None => return Some(typed_error(503, "session_hold_head_unresolved")),
+                },
+                None => return Some(typed_error(503, "session_hold_head_unresolved")),
+            };
+            let holder = *holder;
+            if let Err(error) = account_do
+                .in_row_transaction(rows, move |page| {
+                    let mut hold = page
+                        .session_settle_hold(&session_ref, &holder)?
+                        .ok_or_else(|| {
+                            RowsError::Conflict("session_hold_head_unresolved".into())
+                        })?;
+                    if Some(&hold) != current.as_ref() {
+                        return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+                    }
+                    hold.resolve(head)?;
+                    page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])
+                })
+                .await
+            {
+                return Some(match error {
+                    RowsError::Conflict(_) => typed_error(503, "session_hold_head_unresolved"),
+                    error => index_error(error),
+                });
+            }
+        }
+        let holder = *holder;
+        if let Err(error) = account_do
+            .in_row_transaction(rows, move |page| {
+                require_enrolled(&*page, &authenticated_device)?;
+                page.refuse_receipt_while_purging()?;
+                let effects = rows_sql::prepare_session_settle_hold(
+                    &*page,
+                    session_ref,
+                    holder,
+                    candidate.0,
+                    candidate.1,
+                    &payload.protected_union,
+                )?;
+                page.apply(&effects)
+            })
+            .await
+        {
+            return Some(index_error(error));
+        }
+        // A refused or uncertain forward retains both sets. Only a successful
+        // reply or a later authoritative head read releases the old set.
+        let crash = account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+            && req
+                .headers()
+                .get("x-engram-test-session-crash-before-arm")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("yes");
+        let response =
+            forward_session(account_do, rows, account, session_ref, &request, crash).await;
+        if response.as_ref().is_ok_and(|r| r.status_code() == 200) {
+            if let Err(error) = account_do
+                .in_row_transaction(rows, move |page| {
+                    if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {
+                        hold.resolve(Some(candidate))?;
+                        page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                return Some(index_error(error));
+            }
+        }
+        return Some(response);
+    }
+    Some(forward_session(account_do, rows, account, session_ref, &request, false).await)
 }
 
 async fn forward_session<B: rows_sql::SqlBackend>(
@@ -520,6 +662,7 @@ async fn forward_session<B: rows_sql::SqlBackend>(
     account: &str,
     session_ref: [u8; 16],
     request: &crate::session_sql_state::SessionRequest,
+    crash_before_arm: bool,
 ) -> Result<Response> {
     let namespace = account_do.env.durable_object("ENGRAM_SESSION")?;
     let stub = namespace
@@ -527,6 +670,11 @@ async fn forward_session<B: rows_sql::SqlBackend>(
         .get_stub()?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
+    if crash_before_arm {
+        let headers = worker::Headers::new();
+        headers.set("x-engram-test-session-crash-before-arm", "yes")?;
+        init.with_headers(headers);
+    }
     init.with_body(Some(serde_json::to_string(request)?.into()));
     let url = format!("https://do/session/{account}/{}/rows-op", hex(&session_ref));
     let mut response = stub
@@ -652,7 +800,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     let result = account_do
         .in_row_transaction(rows, move |write_rows| {
             require_recorded_indexes(&*write_rows, &delivery.index_ids)?;
-            let (effects, report) = rows_sql::session_settle(
+            let (mut effects, report) = rows_sql::session_settle(
                 &*write_rows,
                 &delivery.session_ref,
                 &delivery.holder,
@@ -660,6 +808,14 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
                 &heads,
                 now,
             )?;
+            if report.refused.is_empty() {
+                effects.extend(rows_sql::clear_settled_session_hold(
+                    &*write_rows,
+                    &delivery.session_ref,
+                    &delivery.holder,
+                    delivery.seq,
+                )?);
+            }
             write_rows.apply(&effects)?;
             Ok(report)
         })
@@ -830,6 +986,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
             index_id,
             finalized: *operation == "finalize",
         },
+        false,
     )
     .await
 }

@@ -186,13 +186,33 @@ impl EngramSessionDo {
         let result = self
             .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
             .await;
+        if result == Ok(true)
+            && self
+                .env
+                .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
+                .is_ok()
+            && req
+                .headers()
+                .get("x-engram-test-session-crash-before-arm")?
+                .as_deref()
+                == Some("yes")
+        {
+            return crate::typed_error(503, "session_crash_before_arm");
+        }
+        // A crash can commit the outbox before its alarm is armed. Repair that
+        // missing wake on every contact, including replays and lease renewals,
+        // without shortening a delivery retry that already has an alarm.
+        if !SqlSessionRows::new(Arc::clone(&backend))
+            .and_then(|rows| rows.pending_outbox(1))
+            .map_err(rows_error)?
+            .is_empty()
+        {
+            self.arm_delivery().await?;
+        }
         let result = match result {
-            Ok(outbox_written) => {
+            Ok(_) => {
                 if membership_update {
                     return Response::from_json(&serde_json::json!({"applied": true}));
-                }
-                if outbox_written {
-                    self.arm_delivery().await?;
                 }
                 SqlSessionRows::new(Arc::clone(&backend))
                     .and_then(|rows| lease_status(&rows, now, roots_device, include_pending_outbox))

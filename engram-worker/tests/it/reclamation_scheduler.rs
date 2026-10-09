@@ -802,6 +802,36 @@ fn a_pin_set_at_any_executor_await_never_coexists_with_the_delete() {
 }
 
 #[test]
+fn a_pin_refuses_an_in_flight_manifest_delete() {
+    let mut rows = account_rows();
+    let manifest = publish(&mut rows, 1, None, vec![], T0);
+    rows.apply(&[Effect::InsertDelete(DeleteRow {
+        object_id: manifest.object_id,
+        scheduled_at: T0,
+        token: DeleteToken {
+            object_id: manifest.object_id,
+            wire_b3: manifest.wire_b3,
+            account_generation: 1,
+            episode_seq: 1,
+        },
+    })])
+    .unwrap();
+    assert!(
+        tasks::pin_set_admission(&rows, &DEVICE, 1).is_err(),
+        "pins must fence manifest deletes as well as support objects"
+    );
+    rows.apply(&[Effect::InsertPin(PinRow {
+        pin_id: [1; 16],
+        device: DEVICE,
+        rank: 1,
+        created_at: T0,
+        expires_at: T0 + PAST_GRACE,
+    })])
+    .unwrap();
+    assert!(tasks::pin_renew_admission(&rows, &[1; 16], T0 + 1).is_err());
+}
+
+#[test]
 fn a_session_root_attestation_at_any_executor_await_never_coexists_with_the_delete() {
     let session_ref = [0x5e; 16];
     let object_id = [0x77; 16];
@@ -884,6 +914,183 @@ fn a_session_root_attestation_at_any_executor_await_never_coexists_with_the_dele
             "attestation of a claimed or deleted root was admitted at await {inject_at}"
         );
     }
+}
+
+#[test]
+fn an_index_child_attestation_at_any_executor_await_never_coexists_with_the_delete() {
+    let session_ref = [0x5e; 16];
+    let index_id = [0x78; 16];
+    let setup = || {
+        let (mut rows, victim, now) = claimed_retired_object();
+        rows.apply(&[
+            Effect::InsertObject(ObjectRow {
+                object_id: index_id,
+                object_type: engram_core::envelope::ObjectType::Slab as u8,
+                state: ObjectState::Live,
+                wire_len: 40,
+                wire_b3: [0x78; 32],
+                upload_seq: 1,
+                refcount: 0,
+                unreferenced_since: None,
+                claim_expiry: None,
+                session_provenance: Some(SessionProvenance {
+                    session_ref,
+                    claim_seq: 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    account_generation: 1,
+                    key_epoch: 0,
+                }),
+            }),
+            Effect::UpsertIndexRegistration(IndexRegistration {
+                index_id,
+                declared_by: DEVICE,
+                declared_at: T0,
+                level: IndexLevel::Leaf,
+                child_count: 1,
+                set_digest: *blake3::hash(&victim.object_id).as_bytes(),
+                finalized: true,
+            }),
+            Effect::InsertIndexChild {
+                index_id,
+                child: IndexChild {
+                    child_id: victim.object_id,
+                    kind: IndexChildKind::Slab,
+                },
+            },
+        ])
+        .unwrap();
+        (rows, victim, now)
+    };
+    for inject_at in 1..=awaits_in_one_page() {
+        let (rows, victim, now) = setup();
+        let attest_rows = RefCell::new(rows.fork());
+        let guard_rows = rows.fork();
+        let refused = std::rc::Rc::new(Cell::new(false));
+        let hook_refused = std::rc::Rc::clone(&refused);
+        let key = payload_key(&victim);
+        let guarded_key = key.clone();
+        let child = victim.object_id;
+        let io = FakeR2::new(
+            inject_at,
+            Box::new(move |_| {
+                let mut page = attest_rows.borrow_mut();
+                let result = engram_core::cloud::rows::session_settle(
+                    &*page,
+                    &session_ref,
+                    &DEVICE,
+                    &[index_id],
+                    &[],
+                    now,
+                )
+                .and_then(|(mut effects, _)| {
+                    effects.extend(tasks::session_roots_attest_effects(
+                        &*page,
+                        &session_ref,
+                        &DEVICE,
+                        &[index_id],
+                    )?);
+                    page.apply(&effects)
+                });
+                hook_refused.set(result.is_err());
+            }),
+            Box::new(move |deleted| {
+                (deleted == guarded_key && guard_rows.session_root_protected(&child).unwrap())
+                    .then(|| "payload deleted while reachable through a rooted index".into())
+            }),
+        );
+        io.objects.borrow_mut().insert(key, 40);
+        execute_with(&rows, &io, now);
+        assert!(
+            refused.get(),
+            "index-child attestation admitted at await {inject_at}"
+        );
+        assert!(
+            io.violations.borrow().is_empty(),
+            "index child deleted while reachable at await {inject_at}"
+        );
+    }
+}
+
+#[test]
+fn unsettled_head_hold_survives_expiry_and_protects_index_descendants() {
+    let mut rows = account_rows();
+    let session = [0x59; 16];
+    let index = [0x5a; 16];
+    let child = [0x5b; 16];
+    for (seq, id) in [index, child].into_iter().enumerate() {
+        let effects = session_claim(
+            &rows,
+            ObjectRow {
+                object_id: id,
+                object_type: engram_core::envelope::ObjectType::Slab as u8,
+                state: ObjectState::Claimed,
+                wire_len: 40,
+                wire_b3: [id[0]; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: None,
+                claim_expiry: Some(T0 + 1),
+                session_provenance: Some(SessionProvenance {
+                    session_ref: session,
+                    claim_seq: seq as u64 + 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    account_generation: 1,
+                    key_epoch: 0,
+                }),
+            },
+            T0,
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+    }
+    rows.apply(&[
+        Effect::UpsertIndexRegistration(IndexRegistration {
+            index_id: index,
+            declared_by: DEVICE,
+            declared_at: T0,
+            level: IndexLevel::Leaf,
+            child_count: 1,
+            set_digest: *blake3::hash(&child).as_bytes(),
+            finalized: true,
+        }),
+        Effect::InsertIndexChild {
+            index_id: index,
+            child: IndexChild {
+                child_id: child,
+                kind: IndexChildKind::Slab,
+            },
+        },
+    ])
+    .unwrap();
+    let effects =
+        prepare_session_settle_hold(&rows, session, DEVICE, 1, [1; 32], &[index]).unwrap();
+    rows.apply(&effects).unwrap();
+    let now = T0 + PAST_GRACE;
+    assert!(
+        sweep_expired_session_claims(&rows, now).unwrap().is_none(),
+        "a head hold must prevent claim expiry"
+    );
+    for id in [index, child] {
+        assert!(rows.session_hold_protected(&id).unwrap());
+        assert!(engram_core::cloud::reclamation::claim_delete(&rows, id, now).is_err());
+    }
+    let heads = session_settle_heads_needed(&rows, &session, &[index], now)
+        .unwrap()
+        .into_iter()
+        .map(|binding| SessionSettleHead {
+            binding,
+            matched: true,
+        })
+        .collect::<Vec<_>>();
+    let (mut effects, report) =
+        session_settle(&rows, &session, &DEVICE, &[index], &heads, now).unwrap();
+    assert!(report.refused.is_empty());
+    effects.extend(clear_settled_session_hold(&rows, &session, &DEVICE, 1).unwrap());
+    rows.apply(&effects).unwrap();
+    assert!(rows.session_root_protected(&child).unwrap());
+    assert!(!rows.session_hold_protected(&child).unwrap());
 }
 
 /// The routes' admission checks refuse a pin or a session-root attestation

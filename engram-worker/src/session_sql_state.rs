@@ -377,6 +377,12 @@ fn token_header_effects(
     use engram_core::cloud::session_gateway::TokenCasRequest;
     let (request, index_ids) = TokenCasRequest::decode_with_indexes_and_optional_ack(payload)
         .map_err(|_| SessionRowsError::Conflict("invalid_token_header"))?;
+    if index_ids
+        .iter()
+        .any(|id| !request.protected_union.contains(id))
+    {
+        return Err(SessionRowsError::Conflict("index_not_in_protected_union"));
+    }
     let mut membership_ids = request.protected_union.clone();
     membership_ids.extend(index_ids.iter());
     membership_ids.sort_unstable();
@@ -1875,7 +1881,7 @@ mod sql_fact_row_tests {
     }
 
     #[test]
-    fn cas_explicit_index_list_requires_finalization_even_outside_union() {
+    fn cas_explicit_index_list_must_be_in_the_protected_union() {
         use engram_core::cloud::session_gateway::TokenCasRequest;
         let (_, mut rows) = sql_rows();
         let holder = [5; 16];
@@ -1897,7 +1903,7 @@ mod sql_fact_row_tests {
         }
         assert_eq!(
             step(&mut rows, cas.clone(), 2),
-            Err(SessionRowsError::Conflict("index_membership_unknown"))
+            Err(SessionRowsError::Conflict("index_not_in_protected_union"))
         );
         step(
             &mut rows,
@@ -1908,7 +1914,17 @@ mod sql_fact_row_tests {
             2,
         )
         .unwrap();
-        step(&mut rows, cas, 3).unwrap();
+        assert_eq!(
+            step(&mut rows, cas.clone(), 3),
+            Err(SessionRowsError::Conflict("index_not_in_protected_union"))
+        );
+        assert!(rows.token_head().unwrap().is_none());
+        if let SessionRequest::TokenHeadCas { outbox_payload, .. } = &mut cas {
+            let mut payload = TokenCasRequest::decode_with_optional_ack(outbox_payload).unwrap();
+            payload.protected_union.push([93; 16]);
+            *outbox_payload = payload.encode_with_index_ids(&[[93; 16]]).unwrap();
+        }
+        step(&mut rows, cas, 4).unwrap();
         let plan = super::outbox_plan(
             &rows,
             &super::SessionIdentity {
