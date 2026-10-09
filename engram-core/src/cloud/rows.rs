@@ -2921,10 +2921,25 @@ pub const MAX_SESSION_CLAIM_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// The caller must read and apply these changes in one account transaction:
 /// checking quota separately in each session's Durable Object could let two
 /// writers spend the same remaining account capacity.
-pub fn session_claim<S: AccountRows>(
+pub fn session_claim<S: AccountRows>(rows: &S, claim: ObjectRow, now_ms: u64) -> R<Vec<Effect>> {
+    session_claim_inner(rows, claim, now_ms, true)
+}
+
+/// Admit one member inside a claim batch. The batch caller arms its shared
+/// expiry obligation once after applying all members in the same transaction.
+pub fn session_claim_batch_member<S: AccountRows>(
+    rows: &S,
+    claim: ObjectRow,
+    now_ms: u64,
+) -> R<Vec<Effect>> {
+    session_claim_inner(rows, claim, now_ms, false)
+}
+
+fn session_claim_inner<S: AccountRows>(
     rows: &S,
     mut claim: ObjectRow,
     now_ms: u64,
+    arm_sweep: bool,
 ) -> R<Vec<Effect>> {
     let provenance = claim
         .session_provenance
@@ -2982,7 +2997,7 @@ pub fn session_claim<S: AccountRows>(
             None
         };
         let mut effects = Vec::with_capacity(2);
-        if claim.state == ObjectState::Claimed {
+        if arm_sweep && claim.state == ObjectState::Claimed {
             // A re-adopted claim carries a fresh expiry the sweep must meet.
             effects.extend(arm_session_claim_sweep(rows, claim.claim_expiry)?);
         }
@@ -3010,7 +3025,11 @@ pub fn session_claim<S: AccountRows>(
     claim.upload_seq = provenance.claim_seq;
     claim.refcount = 0;
     claim.unreferenced_since = None;
-    let arm = arm_session_claim_sweep(rows, claim.claim_expiry)?;
+    let arm = if arm_sweep {
+        arm_session_claim_sweep(rows, claim.claim_expiry)?
+    } else {
+        vec![]
+    };
     let mut effects = vec![
         Effect::InsertObject(claim),
         Effect::UpdateRegisters(registers),
@@ -3024,7 +3043,7 @@ pub fn session_claim<S: AccountRows>(
 /// earlier. Session claims that are never settled are retired by the same
 /// sweep that retires expired publication reservations, on the same alarm,
 /// so a claim arms that task exactly as `Reserve` does.
-fn arm_session_claim_sweep<S: AccountRows>(rows: &S, expiry: Option<u64>) -> R<Vec<Effect>> {
+pub fn arm_session_claim_sweep<S: AccountRows>(rows: &S, expiry: Option<u64>) -> R<Vec<Effect>> {
     let expiry = expiry.ok_or_else(|| RowsError::InvalidInput("claim_expiry_missing".into()))?;
     let mut sweep = rows.session_claim_expiry_sweep()?.unwrap_or_default();
     if sweep.after.is_some_and(|(after, _)| expiry <= after) {

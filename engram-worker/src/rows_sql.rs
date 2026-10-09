@@ -2591,15 +2591,19 @@ impl<B: SqlBackend> SqlRows<B> {
         self.counting.exec_direct(
             "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,expires_at FROM v2_reservations WHERE state=0 ORDER BY expires_at LIMIT 1", &[]
         ).map_err(RowsError::Storage)?;
-        // Session claims share the task. A claim made before claims armed it
-        // must still be met: arm the task if absent, and bring an existing
-        // deadline forward to the earliest claim expiry.
+        if self.session_claim_expiry_sweep()?.is_none() {
+        // Session claim expiry uses the ReservationSweep alarm slot. Its
+        // persisted cursor records which claims were examined and its wake
+        // records when to continue or revisit held claims. Backfill only an
+        // account without that state; a raw expired minimum would override
+        // the bounded scan's backoff and make the alarm spin.
         self.counting.exec_direct(
-            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT EXISTS(SELECT 1 FROM v2_session_claim_expiry_sweep WHERE id=1) ORDER BY claim_expiry LIMIT 1", &[]
+            "INSERT OR IGNORE INTO v2_tasks(kind,task_key,cursor,deadline) SELECT 14,'',NULL,claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL ORDER BY claim_expiry LIMIT 1", &[]
         ).map_err(RowsError::Storage)?;
         self.counting.exec_direct(
-            "UPDATE v2_tasks SET deadline=(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT EXISTS(SELECT 1 FROM v2_session_claim_expiry_sweep WHERE id=1) ORDER BY claim_expiry LIMIT 1) WHERE kind=14 AND task_key='' AND deadline>(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT EXISTS(SELECT 1 FROM v2_session_claim_expiry_sweep WHERE id=1) ORDER BY claim_expiry LIMIT 1)", &[]
+            "UPDATE v2_tasks SET deadline=(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL ORDER BY claim_expiry LIMIT 1) WHERE kind=14 AND task_key='' AND deadline>(SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL ORDER BY claim_expiry LIMIT 1)", &[]
         ).map_err(RowsError::Storage)?;
+        }
         Ok(())
         })
     }
@@ -2938,7 +2942,6 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_object_totals (state INTEGER PRIMARY KEY, objects INTEGER NOT NULL, bytes INTEGER NOT NULL)",
             // Uploads whose bytes were refunded when their publication expired;
             // their delete-confirm must not subtract the bytes again.
-            "CREATE TABLE IF NOT EXISTS v2_session_claim_expiry_sweep (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_refunded_objects (object_id BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_reclamation_meta (id INTEGER PRIMARY KEY CHECK(id = 1), counters_backfilled_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_pending_revokes (intent_key TEXT PRIMARY KEY, queued_at INTEGER NOT NULL)",
@@ -3262,6 +3265,11 @@ impl<B: SqlBackend> SqlRows<B> {
                 )
                 .map_err(RowsError::Storage)?;
             return Ok(());
+        }
+        if matches!(effect, Effect::SetSessionClaimExpirySweep(_)) {
+            // Accounts that never claim session objects need no expiry cursor
+            // table; creating it here also rolls back with the first claim.
+            self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_session_claim_expiry_sweep (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)", &[]).map_err(RowsError::Storage)?;
         }
         if let Effect::SetSessionSettleHold(hold) = effect {
             self.ensure_session_hold_schema()?;
@@ -4891,18 +4899,22 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn session_claim_expiry_sweep(&self) -> R<Option<SessionClaimExpirySweep>> {
-        self.counting
-            .query_typed::<SessionHoldSqlRow>(
-                "SELECT value FROM v2_session_claim_expiry_sweep WHERE id=1",
-                &[],
-            )
-            .map_err(RowsError::Storage)?
-            .first()
-            .map(|row| {
-                serde_json::from_str(&row.value.value)
-                    .map_err(|e| RowsError::Storage(e.to_string()))
-            })
-            .transpose()
+        match self.counting.query_typed::<SessionHoldSqlRow>(
+            "SELECT value FROM v2_session_claim_expiry_sweep WHERE id=1",
+            &[],
+        ) {
+            Ok(rows) => rows
+                .first()
+                .map(|row| {
+                    serde_json::from_str(&row.value.value)
+                        .map_err(|e| RowsError::Storage(e.to_string()))
+                })
+                .transpose(),
+            Err(error) if error.contains("no such table: v2_session_claim_expiry_sweep") => {
+                Ok(None)
+            }
+            Err(error) => Err(RowsError::Storage(error)),
+        }
     }
 
     fn session_claim_expiry_candidates(

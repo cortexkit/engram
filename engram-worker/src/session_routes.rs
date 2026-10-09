@@ -934,8 +934,16 @@ fn apply_claim_batch<S: AccountRows>(
         return Err(RowsError::Conflict("purge_in_progress".into()));
     }
     let mut watermark: Option<rows_sql::SessionWatermark> = None;
+    let mut expiry: Option<u64> = None;
     for claim in claims {
-        let mut effects = rows_sql::session_claim(&*page, claim, now)?;
+        let mut effects = rows_sql::session_claim_batch_member(&*page, claim, now)?;
+        for effect in &effects {
+            if let rows_sql::Effect::InsertObject(row) = effect {
+                if row.state == rows_sql::ObjectState::Claimed {
+                    expiry = expiry.into_iter().chain(row.claim_expiry).min();
+                }
+            }
+        }
         // Admit every binding against the batch's starting watermark, then
         // publish the greatest new sequence after the whole batch succeeds.
         effects.retain(|effect| {
@@ -955,6 +963,9 @@ fn apply_claim_batch<S: AccountRows>(
     }
     if let Some(watermark) = watermark {
         page.apply(&[rows_sql::Effect::UpsertSessionWatermark(watermark)])?;
+    }
+    if expiry.is_some() {
+        page.apply(&rows_sql::arm_session_claim_sweep(&*page, expiry)?)?;
     }
     Ok(())
 }

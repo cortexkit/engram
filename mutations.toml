@@ -1160,3 +1160,30 @@ target = "--lib"
 select = "expected"
 expect_red = ["clock_tests::clock_shift_ages_claim_expiry_progress_and_preserves_nulls"]
 expect_message = "expiry progress wake must age with claims"
+
+[[control]]
+id = "session-expiry-arm-once-per-batch"
+guards = "A maximum session claim batch does not reread and rewrite shared expiry progress for every member"
+file = "engram-worker/src/session_routes.rs"
+old = "rows_sql::session_claim_batch_member(&*page, claim, now)?"
+new = "/* NON-VACUITY BREAK */ rows_sql::session_claim(&*page, claim, now)?"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_claim_refresh_batch_cap_is_bounded"]
+expect_message = "maximum refresh claims: rows exceeded bound"
+
+[[control]]
+id = "session-expiry-schema-is-lazy"
+guards = "Genesis does not pay schema-write cost for an unused session expiry cursor"
+file = "engram-worker/src/rows_sql.rs"
+old = '''"CREATE TABLE IF NOT EXISTS v2_refunded_objects (object_id BLOB PRIMARY KEY)",'''
+new = '''"CREATE TABLE IF NOT EXISTS v2_session_claim_expiry_sweep (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)", // NON-VACUITY BREAK
+            "CREATE TABLE IF NOT EXISTS v2_refunded_objects (object_id BLOB PRIMARY KEY)",'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["lifecycle_write_is_observed_by_state_and_has_bidirectional_fences"]
+expect_message = "lifecycle genesis: rows exceeded bound"
