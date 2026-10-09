@@ -27,6 +27,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "session_unforwarded_candidate_cancel_converges",
+        session_deletion_safety::cancel_unforwarded,
+        &["session"],
+    ),
+    (
         "session_batch_floor_fresh_same_seq_converges",
         session_deletion_safety::batch_floor_fresh,
         &["session"],
@@ -640,6 +645,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
+        | "session_unforwarded_candidate_cancel_converges"
         | "session_batch_floor_fresh_same_seq_converges"
         | "session_returning_holder_resolves_superseded_hold"
         | "session_hold_commits_recheck_purge_checkpoint"

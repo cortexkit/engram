@@ -865,10 +865,10 @@ expect_message = "session_attestation_stale"
 
 [[control]]
 id = "session-definite-refusal-clears-provisional"
-guards = "A definite CAS refusal permits a fresh token at the same sequence"
+guards = "A refused candidate remains uncertain until cancellation permits a fresh token"
 file = "engram-worker/src/session_routes.rs"
-old = ".is_ok_and(|response| matches!(response.status_code(), 409 | 429))"
-new = ".is_ok_and(|response| false /* NON-VACUITY BREAK */ && matches!(response.status_code(), 409 | 429))"
+old = ".is_some_and(|t| (t.seq, t.blob_b3) != candidate)"
+new = ".is_some_and(|t| false /* NON-VACUITY BREAK */ && (t.seq, t.blob_b3) != candidate)"
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
@@ -982,3 +982,58 @@ target = "--lib"
 select = "expected"
 expect_red = ["cloud::rows::session_settle_tests::older_settlement_cannot_regress_a_newer_committed_hold"]
 expect_message = "left: 2"
+
+[[control]]
+id = "session-replay-before-lease"
+guards = "A committed replay survives expired writer authority"
+file = "engram-worker/src/session_sql_state.rs"
+old = "if head.as_ref().is_some_and(|head| {"
+new = "if rows.lease()?.is_some_and(|lease| lease.expires_at > now) /* NON-VACUITY BREAK */ && head.as_ref().is_some_and(|head| {"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::cancellation_tests::committed_replay_succeeds_after_lease_expiry_in_both_adapters"]
+expect_message = "committed replay must precede lease refusal"
+
+[[control]]
+id = "session-refusal-head-proof"
+guards = "A refusal with a lower head cannot release a possibly delivered candidate"
+file = "engram-core/src/cloud/rows.rs"
+old = "} else if head.is_some_and(|head| head.0 >= candidate.0) {"
+new = "} else if true /* NON-VACUITY BREAK */ || head.is_some_and(|head| head.0 >= candidate.0) {"
+test_file = "engram-core/src/cloud/rows.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::rows::refusal_requires_an_occupied_head_before_releasing_provisional"]
+expect_message = "a lower or missing head must retain the provisional"
+
+[[control]]
+id = "session-cancel-fences-late-cas"
+guards = "A cancelled candidate cannot commit on delayed delivery"
+file = "engram-worker/src/session_sql_state.rs"
+old = "if rows.candidate_cancelled(seq, &blob_b3)? {"
+new = "if false /* NON-VACUITY BREAK */ && rows.candidate_cancelled(seq, &blob_b3)? {"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::cancellation_tests::cancelled_candidate_cannot_arrive_late_and_tombstones_prune_after_head_passes"]
+expect_message = "cancelled candidate must refuse late delivery"
+
+[[control]]
+id = "session-cancel-unforwarded-converges"
+guards = "A different candidate linearizably cancels a provisional that never forwarded"
+file = "engram-worker/src/session_routes.rs"
+old = "hold.provisional = None;"
+new = "/* NON-VACUITY BREAK: retain unresolved candidate */"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_unforwarded_candidate_cancel_converges"]
+expect_message = "different candidate must cancel the unforwarded provisional and converge"

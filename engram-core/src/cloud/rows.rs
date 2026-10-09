@@ -711,6 +711,7 @@ pub fn clear_refused_session_hold<S: AccountRows>(
     session: &SessionRef,
     holder: &Pseudonym,
     candidate: (u64, [u8; 32]),
+    head: Option<(u64, [u8; 32])>,
 ) -> R<Vec<Effect>> {
     let Some(mut hold) = rows.session_settle_hold(session, holder)? else {
         return Ok(vec![]);
@@ -720,7 +721,15 @@ pub fn clear_refused_session_hold<S: AccountRows>(
         .as_ref()
         .is_some_and(|token| (token.seq, token.blob_b3) == candidate)
     {
-        hold.provisional = None;
+        if head == Some(candidate) {
+            hold.resolve(session, head)?;
+        } else if head.is_some_and(|head| head.0 >= candidate.0) {
+            // An occupied sequence cannot accept this candidate. A lower head
+            // proves nothing: an earlier forward might still be delivered.
+            hold.provisional = None;
+        } else {
+            return Ok(vec![]);
+        }
         return Ok(vec![Effect::SetSessionSettleHold(hold)]);
     }
     Ok(vec![])
@@ -4576,4 +4585,60 @@ fn publication_task_key(kind: TaskKind, cursor: Option<&str>) -> R<String> {
     .ok_or_else(|| RowsError::InvalidInput("publication task cursor is invalid".into()))?;
     decode_object_cursor(key)?;
     Ok(key.to_ascii_lowercase())
+}
+#[test]
+fn refusal_requires_an_occupied_head_before_releasing_provisional() {
+    let mut rows = MemRows::new();
+    let session = [1; 16];
+    let holder = [2; 16];
+    let candidate = (1, [3; 32]);
+    rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+        session_ref: session,
+        holder,
+        committed: None,
+        provisional: Some(SessionHoldToken {
+            seq: 1,
+            blob_b3: [3; 32],
+            roots: vec![[4; 16]],
+        }),
+    })])
+    .unwrap();
+    for head in [None, Some((0, [0; 32]))] {
+        assert!(
+            clear_refused_session_hold(&rows, &session, &holder, candidate, head)
+                .unwrap()
+                .is_empty(),
+            "a lower or missing head must retain the provisional"
+        );
+    }
+    let effects =
+        clear_refused_session_hold(&rows, &session, &holder, candidate, Some(candidate)).unwrap();
+    rows.apply(&effects).unwrap();
+    let hold = rows
+        .session_settle_hold(&session, &holder)
+        .unwrap()
+        .unwrap();
+    assert!(hold.provisional.is_none());
+    assert_eq!(hold.committed.unwrap().blob_b3, candidate.1);
+    rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+        session_ref: session,
+        holder,
+        committed: None,
+        provisional: Some(SessionHoldToken {
+            seq: 1,
+            blob_b3: [3; 32],
+            roots: vec![[4; 16]],
+        }),
+    })])
+    .unwrap();
+    let effects =
+        clear_refused_session_hold(&rows, &session, &holder, candidate, Some((1, [5; 32])))
+            .unwrap();
+    rows.apply(&effects).unwrap();
+    assert!(rows
+        .session_settle_hold(&session, &holder)
+        .unwrap()
+        .unwrap()
+        .provisional
+        .is_none());
 }

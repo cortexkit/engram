@@ -161,6 +161,7 @@ impl EngramSessionDo {
             Err(_) => return Response::error("malformed_session_request", 400),
         };
         let membership_update = matches!(&request, SessionRequest::IndexMembership { .. });
+        let token_cas = matches!(&request, SessionRequest::TokenHeadCas { .. });
         let (roots_device, include_pending_outbox) = match &request {
             SessionRequest::LeaseRead { device } => (*device, false),
             SessionRequest::OutboxRead => (None, true),
@@ -186,7 +187,7 @@ impl EngramSessionDo {
         let result = self
             .apply_request(std::sync::Arc::clone(&backend), request, now, identity)
             .await;
-        if result == Ok(true)
+        if result == Ok((true, None))
             && self
                 .env
                 .var(crate::account_do::rows_sql::TEST_ROW_COUNTERS_BINDING)
@@ -210,7 +211,10 @@ impl EngramSessionDo {
             self.arm_delivery().await?;
         }
         let result = match result {
-            Ok(_) => {
+            Ok((_, cancelled)) => {
+                if let Some(outcome) = cancelled {
+                    return Response::from_json(&serde_json::json!({"outcome": outcome}));
+                }
                 if membership_update {
                     return Response::from_json(&serde_json::json!({"applied": true}));
                 }
@@ -235,13 +239,41 @@ impl EngramSessionDo {
                     code,
                     SqlSessionRows::new(Arc::clone(&backend)).and_then(|rows| rows.lease())
                 );
-                Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(409))
+                let mut body = serde_json::json!({"code": code});
+                if token_cas {
+                    body["head"] = serde_json::to_value(
+                        SqlSessionRows::new(Arc::clone(&backend))
+                            .and_then(|rows| rows.token_head())
+                            .map_err(rows_error)?,
+                    )?;
+                }
+                Ok(Response::from_json(&body)?.with_status(409))
             }
-            Err(SessionRowsError::NotFound(code)) => crate::typed_error(404, code),
-            Err(SessionRowsError::BatchFloor { retry_after_do_ms }) => Ok(Response::from_json(
-                &serde_json::json!({"code":"batch_floor", "retryAfterDoMs":retry_after_do_ms}),
-            )?
-            .with_status(429)),
+            Err(SessionRowsError::NotFound(code)) => {
+                let head = SqlSessionRows::new(Arc::clone(&backend))
+                    .and_then(|rows| rows.token_head())
+                    .map_err(rows_error)?;
+                Ok(
+                    Response::from_json(&serde_json::json!({"code":code,"head":head}))?
+                        .with_status(404),
+                )
+            }
+            Err(SessionRowsError::BatchFloor { retry_after_do_ms }) => {
+                let head = SqlSessionRows::new(Arc::clone(&backend))
+                    .and_then(|rows| rows.token_head())
+                    .map_err(rows_error)?;
+                Ok(Response::from_json(&serde_json::json!({"code":"batch_floor", "retryAfterDoMs":retry_after_do_ms,"head":head}))?.with_status(429))
+            }
+            Err(error) if token_cas => {
+                let head = SqlSessionRows::new(Arc::clone(&backend))
+                    .and_then(|rows| rows.token_head())
+                    .map_err(rows_error)?;
+                console_log!("session CAS failed: {}", error);
+                Ok(
+                    Response::from_json(&serde_json::json!({"code":"internal_error","head":head}))?
+                        .with_status(500),
+                )
+            }
             Err(error) => crate::internal_error("session rows-op", &error),
         }
     }
@@ -393,8 +425,16 @@ impl EngramSessionDo {
         request: SessionRequest,
         now: u64,
         identity: Option<SessionIdentity>,
-    ) -> std::result::Result<bool, SessionRowsError> {
+    ) -> std::result::Result<(bool, Option<&'static str>), SessionRowsError> {
         self.in_transaction(backend, move |rows| {
+            // Return the cancellation decision from the same transaction that
+            // fences late delivery, not from a later read of a moving head.
+            let cancelled = match &request {
+                SessionRequest::CancelCandidate { seq, blob_b3 } => Some(
+                    crate::session_sql_state::cancel_outcome(&*rows, *seq, *blob_b3)?,
+                ),
+                _ => None,
+            };
             let mut effects = process_session_request(&*rows, request, now)?;
             let outbox_written = effects
                 .iter()
@@ -410,7 +450,7 @@ impl EngramSessionDo {
                 }
             }
             rows.apply(&effects)?;
-            Ok(outbox_written)
+            Ok((outbox_written, cancelled))
         })
         .await
     }

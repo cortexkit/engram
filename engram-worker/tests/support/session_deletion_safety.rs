@@ -244,6 +244,73 @@ fn wait_settled(account: &V2Account, session: [u8; 16], seq: u64) -> Result<(), 
     })
 }
 
+pub(super) fn cancel_unforwarded(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x3b, 1_000_000)?;
+    let session = [0x3b; 16];
+    let x = [0x68; 16];
+    let y = [0x69; 16];
+    claim_upload(&account, session, x, 1)?;
+    claim_upload(&account, session, y, 2)?;
+    alarm(&account, session, true, false)?;
+    let term = acquire(&account, session)?;
+    let lost = cas_marker(&account, session, term, 1, vec![x], 1);
+    let response = account.client.post_v2_with_header(
+        account.id,
+        "session",
+        &lost,
+        V2Credential::WorkerToken,
+        "x-engram-test-session-crash-before-forward",
+        "yes",
+    )?;
+    assert_refusal(
+        &response,
+        503,
+        "session_crash_before_forward",
+        "crash after provisional before forward",
+    )?;
+    harness.restart()?;
+    assert_equal(
+        harness.account_rows(account.id, "SELECT count(*) FROM v2_session_hold_roots")?[0][0]
+            .as_deref(),
+        Some("1"),
+        "unforwarded candidate stays protected across restart",
+    )?;
+    let fresh = cas_marker(&account, session, term, 1, vec![x, y], 2);
+    let response = account.client.post_v2_with_header(
+        account.id,
+        "session",
+        &fresh,
+        V2Credential::WorkerToken,
+        "x-engram-test-session-head-unavailable",
+        "yes",
+    )?;
+    assert_refusal(
+        &response,
+        503,
+        "session_hold_head_unresolved",
+        "failed cancellation retains provisional",
+    )?;
+    assert_response(
+        &send_cas(&account, &fresh, false)?,
+        200,
+        "different candidate must cancel the unforwarded provisional and converge",
+    )?;
+    assert_refusal(
+        &send_cas(&account, &lost, false)?,
+        409,
+        "token_candidate_cancelled",
+        "late delivery of cancelled candidate",
+    )?;
+    harness.age_account_clock(account.id, 24 * 60 * 60 * 1000)?;
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    for id in [x, y] {
+        assert!(account.r2_object(&id)?.is_some());
+    }
+    alarm(&account, session, false, true)?;
+    wait_settled(&account, session, 1)
+}
+
 pub(super) fn crash_replay(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let mut harness = harness.lock()?;
     let account = V2Account::create(&harness, 0xe5, 1_000_000)?;

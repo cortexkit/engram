@@ -571,12 +571,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             {
                 return Some(typed_error(503, "session_hold_head_unresolved"));
             }
+            let provisional = current
+                .as_ref()
+                .and_then(|hold| hold.provisional.as_ref())
+                .unwrap();
+            let cancelled_candidate = (provisional.seq, provisional.blob_b3);
             let read = forward_session(
                 account_do,
                 rows,
                 account,
                 session_ref,
-                &crate::session_sql_state::SessionRequest::LeaseRead { device: None },
+                &crate::session_sql_state::SessionRequest::CancelCandidate {
+                    seq: provisional.seq,
+                    blob_b3: provisional.blob_b3,
+                },
                 false,
             )
             .await;
@@ -588,16 +596,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 Ok(status) => status,
                 Err(_) => return Some(typed_error(503, "session_hold_head_unresolved")),
             };
-            let head = match status["tokenSeq"].as_u64() {
-                Some(0) => None,
-                Some(seq) => match status["currentBlobB3"]
-                    .as_str()
-                    .and_then(hex_to_array::<32>)
-                {
-                    Some(hash) => Some((seq, hash)),
-                    None => return Some(typed_error(503, "session_hold_head_unresolved")),
-                },
-                None => return Some(typed_error(503, "session_hold_head_unresolved")),
+            let outcome = match status["outcome"].as_str() {
+                Some("committed") => "committed",
+                Some("superseded") => "superseded",
+                Some("cancelled") => "cancelled",
+                _ => return Some(typed_error(503, "session_hold_head_unresolved")),
             };
             let holder = *holder;
             if let Err(error) = account_do
@@ -610,7 +613,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     if Some(&hold) != current.as_ref() {
                         return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
                     }
-                    hold.resolve(&session_ref, head)?;
+                    if outcome == "committed" {
+                        hold.resolve(&session_ref, Some(cancelled_candidate))?;
+                    } else {
+                        // The session transaction either occupied the sequence
+                        // or fenced this exact candidate against late delivery.
+                        hold.provisional = None;
+                    }
                     page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])
                 })
                 .await
@@ -643,8 +652,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         {
             return Some(index_error(error));
         }
-        // A refused or uncertain forward retains both sets. Only a successful
-        // reply or a later authoritative head read releases the old set.
+        // A refusal alone cannot release a hold: a delayed forward may still
+        // commit. Only a committed head or a durable cancellation resolves it.
+        if account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+            && req
+                .headers()
+                .get("x-engram-test-session-crash-before-forward")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("yes")
+        {
+            return Some(typed_error(503, "session_crash_before_forward"));
+        }
         let crash = account_do
             .env
             .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
@@ -656,7 +679,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .flatten()
                 .as_deref()
                 == Some("yes");
-        let response =
+        let mut response =
             forward_session(account_do, rows, account, session_ref, &request, crash).await;
         if response.as_ref().is_ok_and(|r| r.status_code() == 200) {
             if let Err(error) = account_do.session_hold_test_pause(true).await {
@@ -677,8 +700,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         if response
             .as_ref()
-            .is_ok_and(|response| matches!(response.status_code(), 409 | 429))
+            .is_ok_and(|response| matches!(response.status_code(), 404 | 409 | 429))
         {
+            let response_body = match response.as_mut().unwrap().json::<serde_json::Value>().await {
+                Ok(body) => body,
+                Err(_) => return Some(response),
+            };
+            let head = serde_json::from_value::<crate::session_sql_state::SessionTokenHeadRow>(
+                response_body["head"].clone(),
+            )
+            .ok()
+            .map(|head| (head.seq, head.blob_b3));
+            let status_code = response.as_ref().unwrap().status_code();
+            response = Response::from_json(&response_body).map(|r| r.with_status(status_code));
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
                     let effects = rows_sql::clear_refused_session_hold(
@@ -686,6 +720,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         &session_ref,
                         &holder,
                         candidate,
+                        head,
                     )?;
                     page.apply(&effects)
                 })

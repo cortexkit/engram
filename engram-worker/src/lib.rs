@@ -1339,6 +1339,7 @@ async fn forward_to_account_do(
     {
         for name in [
             "x-engram-test-session-crash-before-arm",
+            "x-engram-test-session-crash-before-forward",
             "x-engram-test-session-head-unavailable",
         ] {
             if let Some(value) = req.headers().get(name)? {
