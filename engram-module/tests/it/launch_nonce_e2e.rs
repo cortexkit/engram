@@ -51,7 +51,9 @@ use support::*;
 const REGISTRATION_WAIT: Duration = Duration::from_secs(20);
 
 fn engram() -> String {
-    ckdev_engram().display().to_string()
+    cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram"))
+        .display()
+        .to_string()
 }
 
 /// Run the binary once before anything is timed. On macOS the first run of a

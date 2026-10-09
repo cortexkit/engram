@@ -406,6 +406,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-test-support"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e3a846ab7450b227ccbe0de1e9aefde1ec50fd299818a00c01246a7746e76f0"
+dependencies = [
+ "rustix",
+ "sha2",
+ "subc-os",
+ "tokio",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -550,6 +562,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cortexkit-store-types",
+ "cortexkit-test-support",
  "ed25519-dalek",
  "engram-core",
  "engram-store",
@@ -627,7 +640,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1415,7 +1428,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1643,7 +1656,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1966,9 +1979,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.5"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c0ef4799271438331fb4a0b94eca21c8fc9ed09adf870f5dd57f6eac941140a"
+checksum = "deaa591b1073aed5dcc9af687eb2bf45839bd3296a04b598b29cc2bee1bfe8d9"
 dependencies = [
  "libc",
  "rustix",
@@ -2066,10 +2079,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

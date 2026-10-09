@@ -1464,7 +1464,12 @@ fn agent_spawn_reserved(
 ) -> subc_daemon::SupervisedModule {
     use subc_daemon::{ModuleSpec, RestartPolicy, Supervisor};
     // Keep the nonce from the supervisor's descriptor, then let the real binary HELLO with it.
-    let script = format!("n=$(cat <&3) && exec 3<&- && printf %s \"$n\" > '{}' && export SUBC_LAUNCH_NONCE=\"$n\" && unset SUBC_LAUNCH_NONCE_FD && exec '{}' \"$@\"",daemon.temp_dir.join(format!("{id}.nonce")).display(),crate::support::ckdev_engram().display());
+    let module_binary = cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram"));
+    let script = format!(
+        "n=$(cat <&3) && exec 3<&- && printf %s \"$n\" > '{}' && export SUBC_LAUNCH_NONCE=\"$n\" && unset SUBC_LAUNCH_NONCE_FD && exec '{}' \"$@\"",
+        daemon.temp_dir.join(format!("{id}.nonce")).display(),
+        module_binary.display()
+    );
     Supervisor::new(
         daemon.registry.clone(),
         RestartPolicy::new(0, Duration::from_millis(50)),
