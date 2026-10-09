@@ -742,13 +742,25 @@ fn run_worker_build(manifest_dir: &Path) -> Result<(), String> {
             ],
         )?;
     }
-    run_build_step(manifest_dir, "worker-build", &["--release"])
+    let mut command = Command::new("worker-build");
+    command.arg("--release");
+    configure_worker_build_binaries(&mut command, manifest_dir);
+    run_build_command(manifest_dir, "worker-build --release", command)
 }
 
 fn run_build_step(manifest_dir: &Path, program: &str, args: &[&str]) -> Result<(), String> {
     let spelled = format!("{program} {}", args.join(" "));
-    let output = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    run_build_command(manifest_dir, &spelled, command)
+}
+
+fn run_build_command(
+    manifest_dir: &Path,
+    spelled: &str,
+    mut command: Command,
+) -> Result<(), String> {
+    let output = command
         .current_dir(manifest_dir)
         .output()
         .map_err(|error| format!("run `{spelled}`: {error}"))?;
@@ -762,6 +774,64 @@ fn run_build_step(manifest_dir: &Path, program: &str, args: &[&str]) -> Result<(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     ))
+}
+
+/// Reuse local Worker build tools without changing worker-build's normal
+/// downloads or cache behavior, and never override a caller's explicit paths.
+fn configure_worker_build_binaries(command: &mut Command, manifest_dir: &Path) {
+    if std::env::var_os("WASM_BINDGEN_BIN").is_none() {
+        let lock_path = manifest_dir
+            .parent()
+            .map(|workspace| workspace.join("Cargo.lock"));
+        if let Some(version) = lock_path
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|lockfile| locked_package_version(&lockfile, "wasm-bindgen"))
+        {
+            if wasm_bindgen_version_matches(&version) {
+                command.env("WASM_BINDGEN_BIN", "wasm-bindgen");
+            }
+        }
+    }
+
+    if std::env::var_os("WASM_OPT_BIN").is_none()
+        && Command::new("wasm-opt").arg("--version").output().is_ok()
+    {
+        command.env("WASM_OPT_BIN", "wasm-opt");
+    }
+
+    if std::env::var_os("ESBUILD_BIN").is_none() {
+        let esbuild = manifest_dir.join("node_modules/.bin/esbuild");
+        if esbuild.is_file() {
+            command.env("ESBUILD_BIN", esbuild);
+        }
+    }
+}
+
+fn locked_package_version(lockfile: &str, package_name: &str) -> Option<String> {
+    let name_line = format!("name = \"{package_name}\"");
+    lockfile
+        .split("[[package]]")
+        .find(|package| package.lines().any(|line| line.trim() == name_line))?
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("version = \"")
+                .and_then(|version| version.strip_suffix('"'))
+                .map(str::to_owned)
+        })
+}
+
+fn wasm_bindgen_version_matches(expected: &str) -> bool {
+    Command::new("wasm-bindgen")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| {
+            wasm_bindgen_version_output_matches(output.status.success(), &output.stdout, expected)
+        })
+}
+
+fn wasm_bindgen_version_output_matches(success: bool, stdout: &[u8], expected: &str) -> bool {
+    success && String::from_utf8_lossy(stdout).trim() == format!("wasm-bindgen {expected}")
 }
 
 /// Remove the Worker build output before building, so every file present after
@@ -4230,6 +4300,48 @@ fn health_is_ready(status: u16, body: &str, pgid: i32, port: u16) -> bool {
 #[cfg(test)]
 mod worker_build_tests {
     use super::*;
+
+    #[test]
+    fn locked_package_version_comes_from_the_exact_lockfile_entry() {
+        let lockfile = r#"
+[[package]]
+name = "wasm-bindgen-shared"
+version = "0.2.126"
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.126"
+"#;
+        assert_eq!(
+            locked_package_version(lockfile, "wasm-bindgen").as_deref(),
+            Some("0.2.126")
+        );
+        assert_eq!(locked_package_version(lockfile, "missing"), None);
+    }
+
+    #[test]
+    fn wasm_bindgen_binary_must_report_the_exact_locked_version() {
+        assert!(wasm_bindgen_version_output_matches(
+            true,
+            b"wasm-bindgen 0.2.126\n",
+            "0.2.126"
+        ));
+        assert!(!wasm_bindgen_version_output_matches(
+            true,
+            b"wasm-bindgen 0.2.127\n",
+            "0.2.126"
+        ));
+        assert!(!wasm_bindgen_version_output_matches(
+            true,
+            b"wasm-bindgen 0.2.126 (modified)\n",
+            "0.2.126"
+        ));
+        assert!(!wasm_bindgen_version_output_matches(
+            false,
+            b"wasm-bindgen 0.2.126\n",
+            "0.2.126"
+        ));
+    }
 
     #[test]
     fn derived_config_drops_the_build_table_and_rebases_main() {
