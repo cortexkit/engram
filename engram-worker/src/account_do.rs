@@ -144,6 +144,9 @@ pub struct EngramAccountDo {
     test_wrapper_commit_pause: TestPause,
     test_wrapper_put_pause: TestPause,
     test_followup_delete_pause: TestPause,
+    test_followup_drain_pause: TestPause,
+    test_wrapper_rollback_failure: Cell<bool>,
+    test_wrapper_rollback_failures: Cell<u64>,
     alarm_tasks_ready: Cell<bool>,
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
@@ -309,6 +312,9 @@ impl DurableObject for EngramAccountDo {
             test_wrapper_commit_pause: TestPause::default(),
             test_wrapper_put_pause: TestPause::default(),
             test_followup_delete_pause: TestPause::default(),
+            test_followup_drain_pause: TestPause::default(),
+            test_wrapper_rollback_failure: Cell::new(false),
+            test_wrapper_rollback_failures: Cell::new(0),
             alarm_tasks_ready: Cell::new(false),
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
@@ -636,6 +642,7 @@ impl EngramAccountDo {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,
                     Some("wrapper_put") => &self.test_wrapper_put_pause,
                     Some("followup_delete") => &self.test_followup_delete_pause,
+                    Some("followup_drain") => &self.test_followup_drain_pause,
                     _ => return Response::error("unknown purge pause", 400),
                 };
                 if let Some(armed) = body["armed"].as_bool() {
@@ -646,6 +653,14 @@ impl EngramAccountDo {
                 }
                 Response::from_json(
                     &serde_json::json!({"entered":pause.entered.get(),"armed":pause.armed.get()}),
+                )
+            }
+            Some("wrapper_rollback_failure") => {
+                if let Some(on) = body["on"].as_bool() {
+                    self.test_wrapper_rollback_failure.set(on);
+                }
+                Response::from_json(
+                    &serde_json::json!({"failures":self.test_wrapper_rollback_failures.get()}),
                 )
             }
             Some("seed_followup_wrapper") => {

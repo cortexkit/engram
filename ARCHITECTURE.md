@@ -190,9 +190,9 @@ materialization and reservation sweeps (which also retire expired session claims
   ownership creation from the row wipe through the final R2 sweep, with a
   second check inside ownership transactions. Each sweep page is persisted
   before re-reading object and wrapper ownership, including ownership that
-  precedes genesis. The final page waits for admitted wrapper writers before
-  clearing the checkpoint, so a writer cannot acknowledge swept bytes after
-  its transactional refusal has been lifted.
+  precedes genesis. After draining admitted wrapper writers, a paged wrapper-only
+  pass removes unowned bytes left by failed rollback deletes before clearing the
+  checkpoint; the durable phase and cursor preserve that obligation across retries.
 - **Second device.** A second device enrolls through the three-blob
   REQUEST/CHALLENGE/APPROVE ceremony (`enrollment.rs`, SAS-confirmed). An
   enrolled device then adds it with `ControlHeadCas` on `/roster`, fenced on
