@@ -1493,6 +1493,9 @@ pub trait AccountRows {
         holder: &Pseudonym,
     ) -> R<Option<SessionSettleHold>>;
     fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool>;
+    /// True if a current delete claim covers this generation's manifest or
+    /// any supported object, including inactive support retained for pins.
+    fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool>;
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>>;
     fn entry_support(
         &self,
@@ -1537,6 +1540,12 @@ pub trait AccountRows {
     /// generation in {Staged, Retained} that lists it in `entry_support`, or a
     /// generation in {Staged, Retained} whose manifest it is. The delete claim
     /// and the delete executor both refuse such an object (§7.3).
+    ///
+    /// A generation closure must list every piece its restore needs. Session
+    /// indexes also use the encrypted Slab type, so the server cannot enforce
+    /// their exclusion by type and does not implicitly follow their children
+    /// for generation protection. Normal capture builds complete closures
+    /// separately from session folds; omitting pieces violates that contract.
     fn protective_reference(&self, _id: &ObjectId) -> R<bool> {
         Err(RowsError::Unimplemented("protective_reference"))
     }
@@ -2020,6 +2029,16 @@ impl AccountRows for MemRows {
                     .any(|token| token.roots.contains(id))
             })
         })
+    }
+
+    fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
+        Ok(self
+            .generations
+            .get(&(*dev, rank))
+            .is_some_and(|g| self.deletes.contains_key(&g.manifest_id))
+            || self.support_rows.values().any(|s| {
+                s.device == *dev && s.rank == rank && self.deletes.contains_key(&s.object_id)
+            }))
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {

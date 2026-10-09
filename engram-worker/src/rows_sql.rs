@@ -2335,15 +2335,19 @@ impl<B: SqlBackend> SqlRows<B> {
         Ok(())
     }
 
-    fn held_objects_sql(&self) -> R<String> {
+    // Follow reverse membership edges for one object, not every child of
+    // every held index. The same predicate is correlated to each expiry
+    // candidate so an unrelated large hold cannot inflate a sweep page.
+    // Explicit reverse probes avoid relying on UNION predicate push-down in Cloudflare's SQLite build.
+    fn session_hold_match_sql(&self, object_id: &str) -> R<String> {
         if !self.session_hold_schema_exists()? {
-            return Ok("SELECT object_id FROM v2_objects WHERE 0".into());
+            return Ok("0".into());
         }
-        let direct = "SELECT object_id FROM v2_session_hold_roots";
+        let direct = format!("SELECT 1 FROM v2_session_hold_roots h WHERE h.object_id={object_id}");
         if !self.index_membership_schema_exists()? {
-            return Ok(direct.into());
+            return Ok(format!("EXISTS ({direct})"));
         }
-        Ok(format!("{direct} UNION SELECT m.child_id FROM v2_session_hold_roots h JOIN v2_index_members m ON m.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 UNION SELECT c.child_id FROM v2_session_hold_roots h JOIN v2_index_members s ON s.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 JOIN v2_index_members c ON c.index_id=s.child_id JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0"))
+        Ok(format!("EXISTS ({direct} OR h.object_id IN (SELECT m.index_id FROM v2_index_members m JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 WHERE m.child_id={object_id}) OR h.object_id IN (SELECT s.index_id FROM v2_index_members c JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0 JOIN v2_index_members s ON s.child_id=c.index_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 WHERE c.child_id={object_id}))"))
     }
     pub fn new(counting: CountingSql<B>) -> Self {
         let agent_sync_schema_ready = counting.backend.schema_state(SqlSchemaFamily::AgentSync);
@@ -4629,17 +4633,25 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         if !self.session_hold_schema_exists()? {
             return Ok(false);
         }
+        let held = self.session_hold_match_sql("?1")?;
         Ok(!self
             .counting
             .query_typed::<V2BoolSqlRow>(
-                &format!(
-                    "SELECT 1 AS value FROM ({}) WHERE object_id=? LIMIT 1",
-                    self.held_objects_sql()?
-                ),
+                &format!("SELECT 1 AS value WHERE {held}"),
                 &[SqlParam::Blob(object_id.to_vec())],
             )
             .map_err(RowsError::Storage)?
             .is_empty())
+    }
+
+    fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
+        // Start with the outstanding deletes, then probe keyed support rows.
+        // A generation with a large closure and no delete claims costs no
+        // support scan. CROSS JOIN keeps that probe order explicit in SQLite.
+        Ok(!self.counting.query_typed::<V2BoolSqlRow>(
+            "SELECT 1 AS value WHERE EXISTS (SELECT 1 FROM v2_deletes d CROSS JOIN v2_support s WHERE s.device=?1 AND s.rank=?2 AND s.object_id=d.object_id LIMIT 1) OR EXISTS (SELECT 1 FROM v2_generations g JOIN v2_deletes d ON d.object_id=g.manifest_id WHERE g.device=?1 AND g.rank=?2 LIMIT 1)",
+            &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(sql_i64(rank)?)],
+        ).map_err(RowsError::Storage)?.is_empty())
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
@@ -4843,7 +4855,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(self
             .counting
             .query_typed::<SessionClaimExpirySqlRow>(
-                &format!("SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND object_id NOT IN ({}) ORDER BY claim_expiry LIMIT 1", self.held_objects_sql()?),
+                &format!("SELECT claim_expiry FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT ({}) ORDER BY claim_expiry LIMIT 1", self.session_hold_match_sql("o.object_id")?),
                 &[],
             )
             .map_err(RowsError::Storage)?
@@ -4856,7 +4868,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let ids = self
             .counting
             .query_page::<SessionClaimIdSqlRow>(
-                &format!("SELECT object_id FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry<=? AND object_id NOT IN ({}) ORDER BY claim_expiry, object_id", self.held_objects_sql()?),
+                &format!("SELECT object_id FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry<=? AND NOT ({}) ORDER BY claim_expiry, object_id", self.session_hold_match_sql("o.object_id")?),
                 &[SqlParam::Integer(sql_i64(now)?)], PAGE_CAP,
             )
             .map_err(RowsError::Storage)?;

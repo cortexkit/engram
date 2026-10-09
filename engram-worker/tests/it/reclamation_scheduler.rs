@@ -1200,6 +1200,234 @@ fn session_hold_adapters_protect_both_index_hops_until_atomic_settlement() {
     }
 }
 
+fn held_closure_fixture(
+    leaves: usize,
+) -> (SqlRows<Sqlite>, Arc<Sqlite>, ObjectId, ObjectId, ObjectId) {
+    let backend = Arc::new(Sqlite::new());
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::clone(&backend),
+        RequestCounters::new(Arc::new(InstanceGauge::new("held-closure-work".into()))),
+    ))
+    .with_request_time(T0);
+    rows.prepare_publish_schema().unwrap();
+    let root = [0x7e; 16];
+    let session = [0x7f; 16];
+    let id = |prefix: u8, n: usize| {
+        let mut id = [prefix; 16];
+        id[8..].copy_from_slice(&(n as u64).to_be_bytes());
+        id
+    };
+    let mut root_hash = blake3::Hasher::new();
+    let mut effects = Vec::new();
+    for n in 0..leaves {
+        let leaf = id(0x6e, n);
+        root_hash.update(&leaf);
+        let mut hash = blake3::Hasher::new();
+        for c in 0..256 {
+            let child = id(0x5e, n * 256 + c);
+            hash.update(&child);
+            effects.push(Effect::InsertIndexChild {
+                index_id: leaf,
+                child: IndexChild {
+                    child_id: child,
+                    kind: IndexChildKind::Slab,
+                },
+            });
+        }
+        effects.push(Effect::UpsertIndexRegistration(IndexRegistration {
+            index_id: leaf,
+            declared_by: DEVICE,
+            declared_at: T0,
+            level: IndexLevel::Leaf,
+            child_count: 256,
+            set_digest: *hash.finalize().as_bytes(),
+            finalized: true,
+        }));
+        effects.push(Effect::InsertIndexChild {
+            index_id: root,
+            child: IndexChild {
+                child_id: leaf,
+                kind: IndexChildKind::LeafIndex,
+            },
+        });
+    }
+    // Create membership schema before the child inserts; all registrations
+    // and member rows represent valid, bounded leaf/super fanout.
+    rows.apply(&[Effect::UpsertIndexRegistration(IndexRegistration {
+        index_id: root,
+        declared_by: DEVICE,
+        declared_at: T0,
+        level: IndexLevel::Super,
+        child_count: leaves as u64,
+        set_digest: *root_hash.finalize().as_bytes(),
+        finalized: true,
+    })])
+    .unwrap();
+    rows.apply(&effects).unwrap();
+    rows.counting().exec_direct("INSERT INTO v2_objects(object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry) SELECT child_id,1,1,1,zeroblob(32),0,0,NULL,NULL,NULL FROM v2_index_members", &[]).unwrap();
+    let held = id(0x5e, 0);
+    let unheld = [0x4e; 16];
+    let mut object = ObjectRow {
+        object_id: root,
+        object_type: engram_core::envelope::ObjectType::Slab as u8,
+        state: ObjectState::Claimed,
+        wire_len: 1,
+        wire_b3: [0; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: None,
+        session_provenance: Some(SessionProvenance {
+            session_ref: session,
+            claim_seq: 1,
+            first_seq: 1,
+            last_seq: 1,
+            account_generation: 1,
+            key_epoch: 0,
+        }),
+        claim_expiry: Some(T0 + 1),
+    };
+    rows.apply(&[Effect::InsertObject(object.clone())]).unwrap();
+    object.object_id = unheld;
+    object.claim_expiry = Some(T0);
+    rows.apply(&[
+        Effect::InsertObject(object),
+        Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: session,
+            holder: DEVICE,
+            committed: Some(SessionHoldToken {
+                seq: 1,
+                blob_b3: [1; 32],
+                roots: vec![root],
+            }),
+            provisional: None,
+        }),
+    ])
+    .unwrap();
+    (rows, backend, root, held, unheld)
+}
+
+#[test]
+fn session_hold_lookup_work_is_bounded_by_candidate_not_held_closure() {
+    use std::sync::atomic::Ordering;
+    for leaves in [1, 256] {
+        let (rows, backend, root, held, unheld) = held_closure_fixture(leaves);
+        for (id, expected) in [(root, true), (held, true), (unheld, false)] {
+            let before = backend.query_vm_steps.load(Ordering::Relaxed);
+            let scans = backend.query_fullscan_steps.load(Ordering::Relaxed);
+            let reads = rows.counting().counters().snapshot().rows_read;
+            assert_eq!(rows.session_hold_protected(&id).unwrap(), expected);
+            let work = backend.query_vm_steps.load(Ordering::Relaxed) - before;
+            let scans = backend.query_fullscan_steps.load(Ordering::Relaxed) - scans;
+            let reads = rows.counting().counters().snapshot().rows_read - reads;
+            eprintln!("held lookup: leaves={leaves}, held={expected}, vm_steps={work}, fullscan_steps={scans}, returned_rows={reads}");
+            assert!(work > 0 && work < 500, "held-object lookup must be keyed: leaves={leaves}, vm_steps={work}, fullscan_steps={scans}, returned_rows={reads}");
+            assert!(scans < 10 && reads <= 1, "held-object lookup scanned unrelated held rows: leaves={leaves}, fullscan_steps={scans}, returned_rows={reads}");
+        }
+        let before = backend.query_vm_steps.load(Ordering::Relaxed);
+        assert_eq!(rows.earliest_session_claim_expiry().unwrap(), Some(T0));
+        assert_eq!(rows.expired_session_claims(T0).unwrap().rows, vec![unheld]);
+        let work = backend.query_vm_steps.load(Ordering::Relaxed) - before;
+        eprintln!("held expiry probes: leaves={leaves}, vm_steps={work}");
+        assert!(
+            work > 0 && work < 1000,
+            "expiry checks must not enumerate the held closure: leaves={leaves}, vm_steps={work}"
+        );
+    }
+}
+
+#[test]
+fn generation_delete_claim_admission_is_joined_and_matches_memory() {
+    use std::sync::atomic::Ordering;
+    let backend = Arc::new(Sqlite::new());
+    let mut sql = SqlRows::new(CountingSql::new(
+        Arc::clone(&backend),
+        RequestCounters::new(Arc::new(InstanceGauge::new(
+            "generation-delete-probe".into(),
+        ))),
+    ));
+    sql.prepare_publish_schema().unwrap();
+    let mut mem = MemRows::new();
+    let manifest = [0x6a; 16];
+    let generation = Effect::InsertGeneration(GenerationRow {
+        device: DEVICE,
+        rank: 1,
+        manifest_id: manifest,
+        commit_hash: [0; 32],
+        parent_manifest_id: None,
+        published_at: T0,
+        key_epoch: 0,
+        state: GenerationState::Retained,
+        retire_after: None,
+    });
+    sql.apply(std::slice::from_ref(&generation)).unwrap();
+    mem.apply(&[generation]).unwrap();
+    let mut last = [0; 16];
+    let mut effects = Vec::new();
+    for n in 0..65_536u64 {
+        last[8..].copy_from_slice(&n.to_be_bytes());
+        effects.push(Effect::InsertSupport(SupportRow {
+            device: DEVICE,
+            rank: 1,
+            object_id: last,
+            active_entries: 0,
+        }));
+    }
+    sql.apply(&effects).unwrap();
+    mem.apply(&effects).unwrap();
+    let unrelated = Effect::InsertDelete(DeleteRow {
+        object_id: [0x6b; 16],
+        scheduled_at: T0,
+        token: DeleteToken {
+            object_id: [0x6b; 16],
+            wire_b3: [0; 32],
+            account_generation: 1,
+            episode_seq: 1,
+        },
+    });
+    sql.apply(std::slice::from_ref(&unrelated)).unwrap();
+    mem.apply(&[unrelated]).unwrap();
+    let before = backend.query_vm_steps.load(Ordering::Relaxed);
+    assert!(!sql.generation_has_delete_claim(&DEVICE, 1).unwrap());
+    assert_eq!(
+        sql.generation_has_delete_claim(&DEVICE, 1).unwrap(),
+        mem.generation_has_delete_claim(&DEVICE, 1).unwrap()
+    );
+    let work = backend.query_vm_steps.load(Ordering::Relaxed) - before;
+    eprintln!(
+        "generation admission: supported_objects=65536, unrelated_deletes=1, vm_steps={work}"
+    );
+    assert!(
+        work > 0 && work < 200,
+        "generation admission must not read each supported object: vm_steps={work}"
+    );
+    for id in [last, manifest, [0x6b; 16]] {
+        let effect = Effect::InsertDelete(DeleteRow {
+            object_id: id,
+            scheduled_at: T0,
+            token: DeleteToken {
+                object_id: id,
+                wire_b3: [0; 32],
+                account_generation: 1,
+                episode_seq: 1,
+            },
+        });
+        sql.apply(std::slice::from_ref(&effect)).unwrap();
+        mem.apply(&[effect]).unwrap();
+        let expected = id != [0x6b; 16];
+        assert_eq!(
+            sql.generation_has_delete_claim(&DEVICE, 1).unwrap(),
+            expected,
+            "joined generation probe must match supported-object and manifest delete claims"
+        );
+        assert_eq!(
+            mem.generation_has_delete_claim(&DEVICE, 1).unwrap(),
+            expected
+        );
+        sql.apply(&[Effect::RemoveDelete(id)]).unwrap();
+        mem.apply(&[Effect::RemoveDelete(id)]).unwrap();
+    }
+}
+
 /// The routes' admission checks refuse a pin or a session-root attestation
 /// on an object that carries a delete claim, so the injections above are
 /// stopped before the executor's own re-validation ever matters. That

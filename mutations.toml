@@ -583,8 +583,8 @@ expect_message = "already Live union index must be rooted after outbox acknowled
 id = "session-accepted-head-expiry-hold"
 guards = "An unsettled accepted head keeps its union and index children from expiring"
 file = "engram-worker/src/rows_sql.rs"
-old = "claim_expiry<=? AND object_id NOT IN ({}) ORDER BY claim_expiry, object_id"
-new = "claim_expiry<=? AND (object_id NOT IN ({}) OR 1=1) /* NON-VACUITY BREAK */ ORDER BY claim_expiry, object_id"
+old = "claim_expiry<=? AND NOT ({}) ORDER BY claim_expiry, object_id"
+new = "claim_expiry<=? AND (NOT ({}) OR 1=1) /* NON-VACUITY BREAK */ ORDER BY claim_expiry, object_id"
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
@@ -649,9 +649,9 @@ expect_message = "finalization must not extend a root over an executing delete"
 [[control]]
 id = "restore-pin-manifest-delete-fence"
 guards = "Restore pin set and renew fence manifest deletes as well as support objects"
-file = "engram-worker/src/reclamation_tasks.rs"
-old = "UNION SELECT manifest_id FROM v2_generations WHERE device=? AND rank=?) LIMIT 1"
-new = "UNION SELECT manifest_id FROM v2_generations WHERE device=? AND rank=? AND 0 /* NON-VACUITY BREAK */) LIMIT 1"
+file = "engram-worker/src/rows_sql.rs"
+old = "WHERE g.device=?1 AND g.rank=?2 LIMIT 1)"
+new = "WHERE g.device=?1 AND g.rank=?2 AND 0 /* NON-VACUITY BREAK */ LIMIT 1)"
 test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
@@ -687,3 +687,81 @@ target = "--lib"
 select = "expected"
 expect_red = ["cloud::rows::session_settle_tests::delete_confirmation_rechecks_pending_session_holds"]
 expect_message = "confirmation must recheck accepted-head holds"
+
+[[control]]
+id = "session-held-object-lookup-work"
+guards = "A held-object lookup cannot materialize the whole held closure"
+file = "engram-worker/src/rows_sql.rs"
+old = '''let held = self.session_hold_match_sql("?1")?;'''
+new = '''let held = "?1 IN (SELECT object_id FROM v2_session_hold_roots UNION SELECT m.child_id FROM v2_session_hold_roots h JOIN v2_index_members m ON m.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 UNION SELECT c.child_id FROM v2_session_hold_roots h JOIN v2_index_members s ON s.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 JOIN v2_index_members c ON c.index_id=s.child_id JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0)"; // NON-VACUITY BREAK'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::session_hold_lookup_work_is_bounded_by_candidate_not_held_closure"]
+expect_message = "held-object lookup must be keyed"
+
+[[control]]
+id = "session-held-earliest-expiry-work"
+guards = "Earliest claim expiry probes holds per candidate rather than building a held set"
+file = "engram-worker/src/rows_sql.rs"
+old = '''ORDER BY claim_expiry LIMIT 1", self.session_hold_match_sql("o.object_id")?)'''
+new = '''ORDER BY claim_expiry LIMIT 1", "o.object_id IN (SELECT object_id FROM v2_session_hold_roots UNION SELECT m.child_id FROM v2_session_hold_roots h JOIN v2_index_members m ON m.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 UNION SELECT c.child_id FROM v2_session_hold_roots h JOIN v2_index_members s ON s.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 JOIN v2_index_members c ON c.index_id=s.child_id JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0)" /* NON-VACUITY BREAK */)'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::session_hold_lookup_work_is_bounded_by_candidate_not_held_closure"]
+expect_message = "expiry checks must not enumerate the held closure"
+
+[[control]]
+id = "session-held-expiry-page-work"
+guards = "A claim expiry page cannot enumerate every held descendant"
+file = "engram-worker/src/rows_sql.rs"
+old = '''ORDER BY claim_expiry, object_id", self.session_hold_match_sql("o.object_id")?)'''
+new = '''ORDER BY claim_expiry, object_id", "o.object_id IN (SELECT object_id FROM v2_session_hold_roots UNION SELECT m.child_id FROM v2_session_hold_roots h JOIN v2_index_members m ON m.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 UNION SELECT c.child_id FROM v2_session_hold_roots h JOIN v2_index_members s ON s.index_id=h.object_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 JOIN v2_index_members c ON c.index_id=s.child_id JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0)" /* NON-VACUITY BREAK */)'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::session_hold_lookup_work_is_bounded_by_candidate_not_held_closure"]
+expect_message = "expiry checks must not enumerate the held closure"
+
+[[control]]
+id = "reconstruction-generation-delete-admission"
+guards = "Reconstruction uses the generation-wide joined delete-claim fence"
+file = "engram-core/src/cloud/reconstruction.rs"
+old = "if rows.generation_has_delete_claim(&device, rank)? {"
+new = "if false /* NON-VACUITY BREAK */ && rows.generation_has_delete_claim(&device, rank)? {"
+test_file = "engram-core/tests/it/cloud_rows_regressions.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-core", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_rows_regressions::reattest_refuses_in_flight_deletes_before_adding_support_or_a_pin"]
+expect_message = "reattest must refuse an in-flight object, manifest or supported-object delete"
+
+[[control]]
+id = "generation-supported-delete-join"
+guards = "The shared generation delete-claim query includes supported objects"
+file = "engram-worker/src/rows_sql.rs"
+old = "s.object_id=d.object_id LIMIT 1) OR EXISTS"
+new = "s.object_id=d.object_id AND 0 /* NON-VACUITY BREAK */ LIMIT 1) OR EXISTS"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::generation_delete_claim_admission_is_joined_and_matches_memory"]
+expect_message = "joined generation probe must match supported-object and manifest delete claims"
+
+[[control]]
+id = "generation-delete-query-work"
+guards = "Generation admission probes delete claims without materializing its closure"
+file = "engram-worker/src/rows_sql.rs"
+old = "SELECT 1 AS value WHERE EXISTS (SELECT 1 FROM v2_deletes d CROSS JOIN v2_support s WHERE s.device=?1 AND s.rank=?2 AND s.object_id=d.object_id LIMIT 1) OR EXISTS (SELECT 1 FROM v2_generations g JOIN v2_deletes d ON d.object_id=g.manifest_id WHERE g.device=?1 AND g.rank=?2 LIMIT 1)"
+new = "SELECT 1 AS value FROM v2_deletes d WHERE d.object_id IN (SELECT object_id FROM v2_support WHERE device=?1 AND rank=?2 UNION SELECT manifest_id FROM v2_generations WHERE device=?1 AND rank=?2) LIMIT 1 /* NON-VACUITY BREAK */"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::generation_delete_claim_admission_is_joined_and_matches_memory"]
+expect_message = "generation admission must not read each supported object"

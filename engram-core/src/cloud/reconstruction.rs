@@ -270,21 +270,8 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
     if generation.state != GenerationState::Retained {
         return Err(RowsError::Conflict("reconstruction_generation_not_retained".into()).into());
     }
-    if rows.delete_claim(&generation.manifest_id)?.is_some() {
+    if rows.generation_has_delete_claim(&device, rank)? {
         return Err(RowsError::Conflict("generation_delete_in_progress".into()).into());
-    }
-    let mut after = None;
-    loop {
-        let page = rows.closure_page(&device, rank, after)?;
-        for id in page.rows {
-            if rows.delete_claim(&id)?.is_some() {
-                return Err(RowsError::Conflict("generation_delete_in_progress".into()).into());
-            }
-        }
-        match page.next {
-            Some(next) => after = Some(next),
-            None => break,
-        }
     }
     let entry_row = rows.generation_entry(&device, rank, &entry)?;
     if entry_row
