@@ -571,16 +571,43 @@ pub struct SessionSettleHold {
 }
 
 impl SessionSettleHold {
-    pub fn resolve(&mut self, head: Option<(u64, [u8; 32])>) -> R<()> {
+    pub fn resolve(&mut self, session: &SessionRef, head: Option<(u64, [u8; 32])>) -> R<()> {
+        if *session != self.session_ref {
+            return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+        }
+        let Some((seq, _)) = head else {
+            return if self.committed.is_none() && self.provisional.is_none() {
+                Ok(())
+            } else {
+                Err(RowsError::Conflict("session_hold_head_unresolved".into()))
+            };
+        };
+        if self
+            .committed
+            .iter()
+            .chain(&self.provisional)
+            .any(|token| seq < token.seq)
+        {
+            return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+        }
         let matches = |token: &SessionHoldToken| head == Some((token.seq, token.blob_b3));
         if self.provisional.as_ref().is_some_and(matches) {
             self.committed = self.provisional.take();
-        } else if self.committed.as_ref().is_some_and(matches)
-            || (head.is_none() && self.committed.is_none())
-        {
+        } else if self.committed.as_ref().is_some_and(matches) {
             self.provisional = None;
         } else {
-            return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+            if self
+                .committed
+                .as_ref()
+                .is_some_and(|token| seq == token.seq)
+            {
+                return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+            }
+            // A later head may belong to another holder. Its own protection
+            // replaces these older sets; an occupied provisional sequence
+            // cannot subsequently commit a different token.
+            self.provisional = None;
+            self.committed = None;
         }
         Ok(())
     }
@@ -660,7 +687,37 @@ pub fn clear_settled_session_hold<S: AccountRows>(
             token.roots.clear();
         }
     }
+    if hold
+        .provisional
+        .as_ref()
+        .is_some_and(|token| token.seq == seq)
+        && hold.committed.as_ref().is_none_or(|token| token.seq < seq)
+    {
+        // Delivery proves this provisional token was accepted even when the
+        // forwarding reply has not arrived. Preserve its seq for attestation.
+        hold.committed = hold.provisional.take();
+    }
     Ok(vec![Effect::SetSessionSettleHold(hold)])
+}
+
+pub fn clear_refused_session_hold<S: AccountRows>(
+    rows: &S,
+    session: &SessionRef,
+    holder: &Pseudonym,
+    candidate: (u64, [u8; 32]),
+) -> R<Vec<Effect>> {
+    let Some(mut hold) = rows.session_settle_hold(session, holder)? else {
+        return Ok(vec![]);
+    };
+    if hold
+        .provisional
+        .as_ref()
+        .is_some_and(|token| (token.seq, token.blob_b3) == candidate)
+    {
+        hold.provisional = None;
+        return Ok(vec![Effect::SetSessionSettleHold(hold)]);
+    }
+    Ok(vec![])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -913,6 +970,11 @@ pub enum Effect {
     UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
     SetSessionSettleHold(SessionSettleHold),
+    SetSessionAttestedSeq {
+        session_ref: SessionRef,
+        device: Pseudonym,
+        seq: u64,
+    },
     RemoveSessionRoot {
         session_ref: SessionRef,
         device: Pseudonym,
@@ -1493,6 +1555,7 @@ pub trait AccountRows {
         holder: &Pseudonym,
     ) -> R<Option<SessionSettleHold>>;
     fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool>;
+    fn session_attested_seq(&self, session: &SessionRef, device: &Pseudonym) -> R<Option<u64>>;
     /// True if a current delete claim covers this generation's manifest or
     /// any supported object, including inactive support retained for pins.
     fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool>;
@@ -1601,6 +1664,7 @@ pub struct MemRows {
     pub index_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
     pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
     pub session_settle_holds: BTreeMap<(SessionRef, Pseudonym), SessionSettleHold>,
+    pub session_attested_seqs: BTreeMap<(SessionRef, Pseudonym), u64>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
     /// Digest of each installed page of a staged publication.
@@ -2018,6 +2082,12 @@ impl AccountRows for MemRows {
         holder: &Pseudonym,
     ) -> R<Option<SessionSettleHold>> {
         Ok(self.session_settle_holds.get(&(*session, *holder)).cloned())
+    }
+    fn session_attested_seq(&self, session: &SessionRef, device: &Pseudonym) -> R<Option<u64>> {
+        Ok(self
+            .session_attested_seqs
+            .get(&(*session, *device))
+            .copied())
     }
 
     fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool> {
@@ -2741,6 +2811,18 @@ impl MemRows {
                     self.session_settle_holds
                         .insert((hold.session_ref, hold.holder), hold.clone());
                 }
+                Effect::SetSessionAttestedSeq {
+                    session_ref,
+                    device,
+                    seq,
+                } => {
+                    require_sql_integer("token_seq", *seq)?;
+                    let previous = self
+                        .session_attested_seqs
+                        .entry((*session_ref, *device))
+                        .or_insert(*seq);
+                    *previous = (*previous).max(*seq);
+                }
                 Effect::InsertDelete(del) => {
                     self.deletes.insert(del.object_id, del.clone());
                 }
@@ -3175,7 +3257,8 @@ pub fn session_settle_heads_needed<S: AccountRows>(
 ) -> R<Vec<SessionSettleBinding>> {
     let generation = rows.registers()?.account_generation;
     let mut needed = Vec::new();
-    visit_settlement_ids(rows, ids, |object_id| {
+    let admitted = settlement_admitted_roots(rows, ids)?.0;
+    visit_settlement_ids(rows, &admitted, |object_id| {
         if let SettleDecision::NeedsHead(binding) =
             settle_decision(rows, session_ref, object_id, generation, now_ms)?
         {
@@ -3184,6 +3267,37 @@ pub fn session_settle_heads_needed<S: AccountRows>(
         Ok(())
     })?;
     Ok(needed)
+}
+
+fn settlement_admitted_roots<S: AccountRows>(
+    rows: &S,
+    ids: &[ObjectId],
+) -> R<(Vec<ObjectId>, Vec<SessionSettleRefusal>)> {
+    if ids.len() > crate::cloud::token::MAX_PROTECTED_UNION {
+        return Err(RowsError::InvalidInput("session_union_over_cap".into()));
+    }
+    let mut admitted = Vec::new();
+    let mut refused = Vec::new();
+    for id in ids {
+        match session_index_admission(rows, &[*id]) {
+            Ok(()) => admitted.push(*id),
+            Err(RowsError::Conflict(code))
+                if matches!(
+                    code.as_str(),
+                    "session_root_delete_claimed"
+                        | "session_index_child_missing"
+                        | "session_index_child_deleted"
+                ) =>
+            {
+                refused.push(SessionSettleRefusal {
+                    object_id: *id,
+                    code: "claim_expired".into(),
+                })
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((admitted, refused))
 }
 
 /// Between attestations, roots may contain the previous attested union plus
@@ -3220,7 +3334,7 @@ pub fn session_settle<S: AccountRows>(
     heads: &[SessionSettleHead],
     now_ms: u64,
 ) -> R<(Vec<Effect>, SessionSettleReport)> {
-    session_index_admission(rows, ids)?;
+    let (admitted_roots, refused_roots) = settlement_admitted_roots(rows, ids)?;
     let generation = rows.registers()?.account_generation;
     let union_ids: BTreeSet<_> = ids.iter().copied().collect();
     let mut effects = Vec::new();
@@ -3228,9 +3342,16 @@ pub fn session_settle<S: AccountRows>(
     for head in heads {
         head_by_binding.entry(head.binding.clone()).or_insert(head);
     }
-    let mut report = SessionSettleReport::default();
+    let mut blocked_roots: BTreeSet<_> = refused_roots
+        .iter()
+        .map(|refusal| refusal.object_id)
+        .collect();
+    let mut report = SessionSettleReport {
+        refused: refused_roots,
+        ..Default::default()
+    };
     let mut seen = BTreeSet::new();
-    visit_settlement_ids(rows, ids, |object_id| {
+    visit_settlement_ids(rows, &admitted_roots, |object_id| {
         if !union_ids.contains(object_id)
             && rows.object(object_id)?.is_none_or(|o| {
                 o.state != ObjectState::Claimed
@@ -3274,8 +3395,7 @@ pub fn session_settle<S: AccountRows>(
         }
         Ok(())
     })?;
-    let mut blocked_roots = BTreeSet::new();
-    for root in ids {
+    for root in &admitted_roots {
         visit_settlement_ids(rows, &[*root], |id| {
             if id != root
                 && report
@@ -3513,8 +3633,14 @@ mod session_settle_tests {
                     }],
                 );
                 let observed = heads(&rows, &[index], 2, true);
-                assert!(
-                    session_settle(&rows, &SESSION, &HOLDER, &[index], &observed, 2).is_err(),
+                let (_, report) =
+                    session_settle(&rows, &SESSION, &HOLDER, &[index], &observed, 2).unwrap();
+                assert_eq!(
+                    report.refused,
+                    vec![SessionSettleRefusal {
+                        object_id: index,
+                        code: "claim_expired".into()
+                    }],
                     "unsafe descendant admitted: {level:?} {state:?}"
                 );
                 assert!(!rows.session_root_protected(&child).unwrap());
@@ -3563,7 +3689,7 @@ mod session_settle_tests {
                 roots: vec![new],
             }),
         };
-        assert!(hold.resolve(Some((3, [3; 32]))).is_err());
+        assert!(hold.resolve(&SESSION, Some((0, [3; 32]))).is_err());
         rows.apply(&[Effect::SetSessionSettleHold(hold.clone())])
             .unwrap();
         assert!(
@@ -3575,10 +3701,64 @@ mod session_settle_tests {
         for id in [old, new] {
             assert!(rows.session_hold_protected(&id).unwrap());
         }
-        hold.resolve(Some((2, [2; 32]))).unwrap();
+        hold.resolve(&SESSION, Some((2, [2; 32]))).unwrap();
         rows.apply(&[Effect::SetSessionSettleHold(hold)]).unwrap();
         assert!(!rows.session_hold_protected(&old).unwrap());
         assert!(rows.session_hold_protected(&new).unwrap());
+    }
+
+    #[test]
+    fn monotone_head_resolution_keeps_lower_and_foreign_heads_but_drops_superseded_sets() {
+        let original = SessionSettleHold {
+            session_ref: SESSION,
+            holder: HOLDER,
+            committed: Some(SessionHoldToken {
+                seq: 1,
+                blob_b3: [1; 32],
+                roots: vec![[1; 16]],
+            }),
+            provisional: Some(SessionHoldToken {
+                seq: 2,
+                blob_b3: [2; 32],
+                roots: vec![[2; 16]],
+            }),
+        };
+        let mut lower = original.clone();
+        assert!(lower.resolve(&SESSION, Some((1, [1; 32]))).is_err());
+        assert_eq!(lower, original);
+        let mut foreign = original.clone();
+        assert!(foreign.resolve(&[0; 16], Some((3, [3; 32]))).is_err());
+        assert_eq!(foreign, original);
+        let mut later = original;
+        later.resolve(&SESSION, Some((3, [3; 32]))).unwrap();
+        assert!(later.committed.is_none() && later.provisional.is_none());
+    }
+
+    #[test]
+    fn older_settlement_cannot_regress_a_newer_committed_hold() {
+        let mut rows = account();
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: SESSION,
+            holder: HOLDER,
+            committed: Some(SessionHoldToken {
+                seq: 3,
+                blob_b3: [3; 32],
+                roots: vec![[3; 16]],
+            }),
+            provisional: Some(SessionHoldToken {
+                seq: 2,
+                blob_b3: [2; 32],
+                roots: vec![[2; 16]],
+            }),
+        })])
+        .unwrap();
+        rows.apply(&clear_settled_session_hold(&rows, &SESSION, &HOLDER, 2).unwrap())
+            .unwrap();
+        let hold = rows
+            .session_settle_hold(&SESSION, &HOLDER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hold.committed.unwrap().seq, 3);
     }
 
     #[test]

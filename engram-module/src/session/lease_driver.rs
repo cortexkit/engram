@@ -1066,7 +1066,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 self.account_id,
                 &serde_json::json!({
                     "operation": "session_roots_attest", "session_ref": self.session_ref,
-                    "device": request.ancestry_header.body.holder, "roots": request.protected_union,
+                    "device": request.ancestry_header.body.holder, "roots": request.protected_union, "token_seq": seq,
                 }),
             )
             .map_err(upload_cloud_error)?;

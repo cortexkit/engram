@@ -118,6 +118,17 @@ fn cas(
     seq: u64,
     union: Vec<[u8; 16]>,
 ) -> serde_json::Value {
+    cas_marker(account, session, term, seq, union, session[0])
+}
+
+fn cas_marker(
+    account: &V2Account,
+    session: [u8; 16],
+    term: u64,
+    seq: u64,
+    union: Vec<[u8; 16]>,
+    marker: u8,
+) -> serde_json::Value {
     let body = TokenBody {
         fmt: TOKEN_FMT,
         account_id: account.id,
@@ -140,6 +151,7 @@ fn cas(
         },
     };
     let mut id = session;
+    id[0] = marker;
     id[8..].copy_from_slice(&seq.to_le_bytes());
     let blob = TokenBlob::seal(
         id,
@@ -267,7 +279,7 @@ fn attest(account: &V2Account, session: [u8; 16], roots: Vec<[u8; 16]>) -> Resul
     assert_response(
         &session_post(
             account,
-            serde_json::json!({"operation":"session_roots_attest","session_ref":session,"device":account.pseudonym,"roots":roots}),
+            serde_json::json!({"operation":"session_roots_attest", "token_seq":0,"session_ref":session,"device":account.pseudonym,"roots":roots}),
         )?,
         200,
         "replace session roots",
@@ -437,5 +449,238 @@ pub(super) fn lost_forward(harness: &ScenarioMutex<WorkerHarness>) -> Result<(),
     )?;
     alarm(&account, session, false, true)?;
     wait_settled(&account, session, 3)?;
+    Ok(())
+}
+
+pub(super) fn batch_floor_fresh(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x36, 1_000_000)?;
+    let session = [0x36; 16];
+    let root = [0x66; 16];
+    claim_upload(&account, session, root, 1)?;
+    alarm(&account, session, true, false)?;
+    let term = acquire(&account, session)?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 1, vec![root]),
+            false,
+        )?,
+        200,
+        "first head",
+    )?;
+    let rejected = cas_marker(&account, session, term, 2, vec![root], 1);
+    let response =
+        account
+            .client
+            .post_v2(account.id, "session", &rejected, V2Credential::WorkerToken)?;
+    assert_refusal(
+        &response,
+        429,
+        "batch_floor",
+        "second checkpoint inside spacing floor",
+    )?;
+    let fresh = cas_marker(&account, session, term, 2, vec![root], 2);
+    assert_response(
+        &send_cas(&account, &fresh, false)?,
+        200,
+        "fresh same-sequence token must converge after definite refusal",
+    )?;
+    let holds = harness.account_rows(account.id, "SELECT count(*) FROM v2_session_hold_roots")?;
+    assert_equal(
+        holds[0][0].as_deref(),
+        Some("1"),
+        "current head remains protected",
+    )?;
+    assert!(account.r2_object(&root)?.is_some());
+    alarm(&account, session, false, true)?;
+    wait_settled(&account, session, 2)
+}
+
+pub(super) fn returning_holder(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let (mut account, other_id) = two_device_account(harness, 0x37)?;
+    let mut harness = harness.lock()?;
+    let session = [0x37; 16];
+    let root = [0x67; 16];
+    claim_upload(&account, session, root, 1)?;
+    alarm(&account, session, true, false)?;
+    let first_device = account.device.clone();
+    let first_holder = account.pseudonym;
+    let term = acquire(&account, session)?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 1, vec![root]),
+            false,
+        )?,
+        200,
+        "holder A first head",
+    )?;
+    assert_refusal(
+        &send_cas(&account, &cas(&account, session, term, 2, vec![root]), true)?,
+        503,
+        "session_crash_before_arm",
+        "holder A committed uncertain second head",
+    )?;
+    assert_response(
+        &session_post(
+            &account,
+            serde_json::json!({"operation":"lease_release","session_ref":session,"holder":first_holder,"term":term}),
+        )?,
+        200,
+        "release A lease only",
+    )?;
+    account.device = SigningKey::from_bytes(&[0xC1; 32]);
+    account.pseudonym = other_id;
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    let response = session_post(
+        &account,
+        serde_json::json!({"operation":"lease_acquire","session_ref":session,"acquire_id":([11;16]),"holder":other_id,"expires_at":now_ms()+60_000,"force":false}),
+    )?;
+    assert_response(&response, 200, "holder B takeover")?;
+    let term = response.json()?["term"].as_u64().ok_or("B term missing")?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 3, vec![root]),
+            false,
+        )?,
+        200,
+        "holder B superseding head",
+    )?;
+    assert!(account.r2_object(&root)?.is_some());
+    assert_response(
+        &session_post(
+            &account,
+            serde_json::json!({"operation":"lease_release","session_ref":session,"holder":other_id,"term":term}),
+        )?,
+        200,
+        "release B lease",
+    )?;
+    account.device = first_device;
+    account.pseudonym = first_holder;
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    let response = session_post(
+        &account,
+        serde_json::json!({"operation":"lease_acquire","session_ref":session,"acquire_id":([12;16]),"holder":first_holder,"expires_at":now_ms()+60_000,"force":false}),
+    )?;
+    assert_response(&response, 200, "returning holder A")?;
+    let term = response.json()?["term"].as_u64().ok_or("A term missing")?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 4, vec![root]),
+            false,
+        )?,
+        200,
+        "returning holder must resolve another holder's later sequence",
+    )?;
+    let rows = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT count(*) FROM v2_session_hold_roots WHERE holder=x'{}'",
+            hex(&first_holder)
+        ),
+    )?;
+    assert_equal(
+        rows[0][0].as_deref(),
+        Some("1"),
+        "returning holder protects the current head",
+    )?;
+    assert!(account.r2_object(&root)?.is_some());
+    alarm(&account, session, false, true)?;
+    wait_settled(&account, session, 4)
+}
+
+pub(super) fn hold_purge_fence(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    for (marker, stage) in [
+        (0x38, "session_hold_prepare"),
+        (0x39, "session_hold_promote"),
+    ] {
+        let account = V2Account::create(&harness, marker, 1_000_000)?;
+        let session = [marker; 16];
+        let root = [marker + 1; 16];
+        claim_upload(&account, session, root, 1)?;
+        alarm(&account, session, true, false)?;
+        let term = acquire(&account, session)?;
+        test_usage(
+            &account,
+            serde_json::json!({"op":"purge_pause","stage":stage,"armed":true}),
+        )?;
+        let mut client = harness.client_for_account(account.id)?;
+        client.mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+        let id = account.id;
+        let body = cas(&account, session, term, 1, vec![root]);
+        let request = std::thread::spawn(move || {
+            client.post_v2(id, "session", &body, V2Credential::WorkerToken)
+        });
+        wait_for(&account, "session ownership pause", |account| {
+            Ok(test_usage(
+                account,
+                serde_json::json!({"op":"purge_pause","stage":stage}),
+            )?["entered"]
+                == true)
+        })?;
+        test_usage(
+            &account,
+            serde_json::json!({"op":"session_hold_fence","enabled":true}),
+        )?;
+        test_usage(
+            &account,
+            serde_json::json!({"op":"purge_pause","stage":stage,"armed":false}),
+        )?;
+        let response = request
+            .join()
+            .map_err(|_| "session CAS thread panicked")??;
+        assert_refusal(
+            &response,
+            409,
+            "purge_followup_pending",
+            "hold ownership commit must recheck persisted purge fence",
+        )?;
+        test_usage(
+            &account,
+            serde_json::json!({"op":"session_hold_fence","enabled":false}),
+        )?;
+        if stage == "session_hold_prepare" {
+            let tables = harness.account_rows(account.id,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='v2_session_hold_sets'")?;
+            assert_equal(
+                tables[0][0].as_deref(),
+                Some("0"),
+                "purge fence must prevent hold preparation, not merely reject promotion",
+            )?;
+            let status = session_post(
+                &account,
+                serde_json::json!({"operation":"lease_read","session_ref":session}),
+            )?
+            .json()?;
+            assert!(
+                status["currentObjectId"].is_null(),
+                "a fenced prepare must not forward CAS"
+            );
+        }
+        if stage == "session_hold_promote" {
+            let rows =
+                harness.account_rows(account.id, "SELECT value FROM v2_session_hold_sets")?;
+            let value: serde_json::Value =
+                serde_json::from_str(rows[0][0].as_deref().ok_or("hold missing")?)
+                    .map_err(|e| e.to_string())?;
+            assert!(
+                value["committed"].is_null(),
+                "purge fence must prevent promotion"
+            );
+            assert!(
+                !value["provisional"].is_null(),
+                "accepted head retains provisional protection"
+            );
+            alarm(&account, session, false, true)?;
+            wait_settled(&account, session, 1)?;
+        }
+    }
     Ok(())
 }

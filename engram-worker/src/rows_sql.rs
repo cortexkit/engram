@@ -2305,6 +2305,16 @@ pub struct SqlRows<B: SqlBackend> {
 }
 
 impl<B: SqlBackend> SqlRows<B> {
+    fn session_attest_schema_exists(&self) -> R<bool> {
+        match self.counting.query_typed::<serde_json::Value>(
+            "SELECT seq FROM v2_session_attested_seq LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => Ok(true),
+            Err(error) if error.contains("no such table: v2_session_attested_seq") => Ok(false),
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
     // Settlement holds protect the objects a session head the account has
     // accepted but not yet settled names, so reclamation can't delete them
     // while settlement is pending. Only session routes create these tables,
@@ -3301,6 +3311,16 @@ impl<B: SqlBackend> SqlRows<B> {
             )?;
             return Ok(());
         }
+        if let Effect::SetSessionAttestedSeq {
+            session_ref,
+            device,
+            seq,
+        } = effect
+        {
+            self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_session_attested_seq(session_ref BLOB NOT NULL,device BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(session_ref,device))", &[]).map_err(RowsError::Storage)?;
+            self.counting.exec_direct("INSERT INTO v2_session_attested_seq(session_ref,device,seq) VALUES(?,?,?) ON CONFLICT(session_ref,device) DO UPDATE SET seq=MAX(seq,excluded.seq)", &[SqlParam::Blob(session_ref.to_vec()),SqlParam::Blob(device.to_vec()),SqlParam::Integer(sql_i64(*seq)?)]).map_err(RowsError::Storage)?;
+            return Ok(());
+        }
         if let Effect::RecordRate { timestamp, .. } = effect {
             self.counting.exec_direct(&format!("DELETE FROM v2_rates WHERE rowid IN (SELECT rowid FROM v2_rates WHERE timestamp<? ORDER BY timestamp LIMIT {PAGE_CAP})"), &[SqlParam::Integer(sql_i64(timestamp.saturating_sub(engram_core::cloud::sync::SYNC_FRESHNESS_MS))?)]).map_err(RowsError::Storage)?;
             self.counting.exec_direct(&format!("DELETE FROM v2_nonces WHERE rowid IN (SELECT rowid FROM v2_nonces WHERE seen_at<? ORDER BY seen_at LIMIT {PAGE_CAP})"), &[SqlParam::Integer(sql_i64(timestamp.saturating_sub(engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS))?)]).map_err(RowsError::Storage)?;
@@ -3457,6 +3477,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::SetSessionSettleHold(_) => unreachable!("handled above"),
+            Effect::SetSessionAttestedSeq { .. } => unreachable!("handled above"),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.scheduled_at)?), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.retired_at)?)]),
@@ -4645,6 +4666,23 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             )
             .map_err(RowsError::Storage)?
             .is_empty())
+    }
+    fn session_attested_seq(&self, session: &SessionRef, device: &Pseudonym) -> R<Option<u64>> {
+        if !self.session_attest_schema_exists()? {
+            return Ok(None);
+        }
+        Ok(self
+            .counting
+            .query_typed::<V2BoolSqlRow>(
+                "SELECT seq AS value FROM v2_session_attested_seq WHERE session_ref=? AND device=?",
+                &[
+                    SqlParam::Blob(session.to_vec()),
+                    SqlParam::Blob(device.to_vec()),
+                ],
+            )
+            .map_err(RowsError::Storage)?
+            .first()
+            .map(|row| row.value.value as u64))
     }
 
     fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool> {

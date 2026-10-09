@@ -168,7 +168,7 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
             account,
             "session",
             &serde_json::json!({
-                "operation": "session_roots_attest",
+                "operation": "session_roots_attest", "token_seq":0,
                 "session_ref": session_ref,
                 "device": device_pseudonym,
                 "roots": [object_id],
@@ -259,7 +259,7 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
             account,
             "session",
             &serde_json::json!({
-                "operation": "session_roots_attest",
+                "operation": "session_roots_attest", "token_seq":0,
                 "session_ref": session_ref,
                 "device": device_pseudonym,
                 "roots": [replacement_id],
@@ -575,7 +575,7 @@ fn an_attestation_over_the_root_cap_is_refused_before_any_root_is_looked_up() {
             account,
             "session",
             &serde_json::json!({
-                "operation": "session_roots_attest",
+                "operation": "session_roots_attest", "token_seq":0,
                 "session_ref": session_ref,
                 "device": pseudonym,
                 "roots": roots,
@@ -1145,7 +1145,7 @@ fn a_root_whose_r2_bytes_lack_the_claimed_binding_is_refused_and_stays_claimed()
                 account,
                 "session",
                 &serde_json::json!({
-                    "operation": "session_roots_attest",
+                    "operation": "session_roots_attest", "token_seq":0,
                     "session_ref": session_ref,
                     "device": device_pseudonym,
                     "roots": roots,

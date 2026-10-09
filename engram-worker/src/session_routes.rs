@@ -56,6 +56,7 @@ enum SessionRouteRequest {
         session_ref: [u8; 16],
         device: [u8; 16],
         roots: Vec<[u8; 16]>,
+        token_seq: u64,
         #[serde(default)]
         index_ids: Vec<[u8; 16]>,
     },
@@ -133,10 +134,15 @@ impl SessionRouteRequest {
                 session_ref,
                 device,
                 roots,
+                token_seq,
                 ..
             } => Some((
                 session_ref,
-                SessionRequest::SessionRootsAttest { device, roots },
+                SessionRequest::SessionRootsAttest {
+                    device,
+                    roots,
+                    token_seq,
+                },
             )),
             Self::OutboxRead { session_ref } => Some((session_ref, SessionRequest::OutboxRead)),
         }
@@ -327,6 +333,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             device,
             mut roots,
             index_ids,
+            token_seq,
         } => {
             roots.sort_unstable();
             roots.dedup();
@@ -365,7 +372,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     .as_ref()
                     .is_none_or(|provenance| provenance.session_ref != session_ref)
                 {
-                    return Some(typed_error(409, "session_root_provenance_mismatch"));
+                    continue;
                 }
                 // Attesting a root makes it `Live` and protects it, so R2 must
                 // hold exactly the claimed bytes: the same size and `b3`
@@ -376,6 +383,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 // previous root set stays in force.
                 checks.push((*object_id, object));
             }
+            roots = checks.iter().map(|(id, _)| *id).collect();
             let needed = match rows_sql::session_settle_heads_needed(
                 rows,
                 &session_ref,
@@ -480,8 +488,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .in_ownership_transaction(rows, move |page| {
                     require_enrolled(&*page, &authenticated_device)?;
                     require_recorded_indexes(&*page, &attest_indexes)?;
-                    let effects =
-                        attest_effects(&*page, &session_ref, &device, &attest_roots, &heads)?;
+                    let effects = attest_effects(
+                        &*page,
+                        &session_ref,
+                        &device,
+                        &attest_roots,
+                        &heads,
+                        token_seq,
+                    )?;
                     page.apply(&effects)
                 })
                 .await
@@ -495,6 +509,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 device,
                 roots,
                 index_ids,
+                token_seq,
             }
         }
         request => request,
@@ -586,7 +601,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             };
             let holder = *holder;
             if let Err(error) = account_do
-                .in_row_transaction(rows, move |page| {
+                .in_ownership_transaction(rows, move |page| {
                     let mut hold = page
                         .session_settle_hold(&session_ref, &holder)?
                         .ok_or_else(|| {
@@ -595,7 +610,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     if Some(&hold) != current.as_ref() {
                         return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
                     }
-                    hold.resolve(head)?;
+                    hold.resolve(&session_ref, head)?;
                     page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])
                 })
                 .await
@@ -607,8 +622,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
         }
         let holder = *holder;
+        if let Err(error) = account_do.session_hold_test_pause(false).await {
+            return Some(Err(error));
+        }
         if let Err(error) = account_do
-            .in_row_transaction(rows, move |page| {
+            .in_ownership_transaction(rows, move |page| {
                 require_enrolled(&*page, &authenticated_device)?;
                 page.refuse_receipt_while_purging()?;
                 let effects = rows_sql::prepare_session_settle_hold(
@@ -641,13 +659,35 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let response =
             forward_session(account_do, rows, account, session_ref, &request, crash).await;
         if response.as_ref().is_ok_and(|r| r.status_code() == 200) {
+            if let Err(error) = account_do.session_hold_test_pause(true).await {
+                return Some(Err(error));
+            }
             if let Err(error) = account_do
-                .in_row_transaction(rows, move |page| {
+                .in_ownership_transaction(rows, move |page| {
                     if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {
-                        hold.resolve(Some(candidate))?;
+                        hold.resolve(&session_ref, Some(candidate))?;
                         page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
                     }
                     Ok(())
+                })
+                .await
+            {
+                return Some(index_error(error));
+            }
+        }
+        if response
+            .as_ref()
+            .is_ok_and(|response| matches!(response.status_code(), 409 | 429))
+        {
+            if let Err(error) = account_do
+                .in_ownership_transaction(rows, move |page| {
+                    let effects = rows_sql::clear_refused_session_hold(
+                        &*page,
+                        &session_ref,
+                        &holder,
+                        candidate,
+                    )?;
+                    page.apply(&effects)
                 })
                 .await
             {
@@ -1055,18 +1095,21 @@ fn attest_effects<S: AccountRows>(
     device: &[u8; 16],
     roots: &[[u8; 16]],
     heads: &[rows_sql::SessionSettleHead],
+    token_seq: u64,
 ) -> std::result::Result<Vec<rows_sql::Effect>, RowsError> {
+    let root_effects = rows_sql::reclamation_tasks::session_roots_attest_effects(
+        rows,
+        session_ref,
+        device,
+        roots,
+        token_seq,
+    )?;
     let (mut effects, report) =
         rows_sql::session_settle(rows, session_ref, device, roots, heads, rows.request_time())?;
     if let Some(refusal) = report.refused.first() {
         return Err(RowsError::Conflict(refusal.code.clone()));
     }
-    effects.extend(rows_sql::reclamation_tasks::session_roots_attest_effects(
-        rows,
-        session_ref,
-        device,
-        roots,
-    )?);
+    effects.extend(root_effects);
     Ok(effects)
 }
 
@@ -1605,7 +1648,7 @@ mod tests {
             matched: true,
         }];
         assert!(
-            matches!(attest_effects(&rows, &[2; 16], &[9; 16], &roots, &partial_heads), Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded")
+            matches!(attest_effects(&rows, &[2; 16], &[9; 16], &roots, &partial_heads, 0), Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded")
         );
         assert!(rows_sql::finalize_index(&rows, [10; 16]).is_err());
         rows.apply(&rows_sql::declare_index(&rows, declaration, [1; 16]).unwrap())
@@ -1634,14 +1677,14 @@ mod tests {
             .unwrap()
             .matched = false;
         assert!(
-            matches!(attest_effects(&rows, &[2; 16], &[9; 16], &roots, &heads), Err(RowsError::Conflict(code)) if code == "upload_unverified")
+            matches!(attest_effects(&rows, &[2; 16], &[9; 16], &roots, &heads, 0), Err(RowsError::Conflict(code)) if code == "upload_unverified")
         );
         assert_eq!(
             rows.object(&[11; 16]).unwrap().unwrap().state,
             ObjectState::Claimed
         );
         heads.iter_mut().for_each(|h| h.matched = true);
-        rows.apply(&attest_effects(&rows, &[2; 16], &[9; 16], &roots, &heads).unwrap())
+        rows.apply(&attest_effects(&rows, &[2; 16], &[9; 16], &roots, &heads, 0).unwrap())
             .unwrap();
         for id in [10, 11, 12] {
             assert_eq!(

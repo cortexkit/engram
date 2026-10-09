@@ -6839,7 +6839,7 @@ impl EngramState {
                     if intent.token_object_id == blob.object_id
                         && intent.token_seq == token.body.token_seq
                     {
-                        target.session_request(ks.account_id, &json!({"operation": "session_roots_attest", "session_ref": session_ref, "device": ks.device_pseudonym, "roots": intent.roots}))
+                        target.session_request(ks.account_id, &json!({"operation": "session_roots_attest", "session_ref": session_ref, "device": ks.device_pseudonym, "roots": intent.roots, "token_seq": token.body.token_seq}))
                             .map_err(|error| ("writer_cloud_failed".into(), format!("root reconciliation: {error:?}")))?;
                         store
                             .put_session_root(&engram_store::SessionRootRow {
@@ -8348,6 +8348,7 @@ impl EngramState {
                 row.session_ref,
                 ks.device_pseudonym,
                 persisted.roots.clone(),
+                persisted.token_seq,
             );
             let readback = target.session_request(
                 ks.account_id,
@@ -30271,7 +30272,7 @@ mod tests {
                 .session_request(
                     ks.account_id,
                     &json!({"operation": "session_roots_attest", "session_ref": id,
-                "device": ks.device_pseudonym, "roots": request.protected_union}),
+                "device": ks.device_pseudonym, "roots": request.protected_union, "token_seq": saved.token_seq}),
                 )
                 .unwrap();
             store
@@ -30582,7 +30583,7 @@ mod tests {
                 .session_request(
                     ks.account_id,
                     &json!({"operation": "session_roots_attest", "session_ref": id,
-                "device": ks.device_pseudonym, "roots": request.protected_union}),
+                "device": ks.device_pseudonym, "roots": request.protected_union, "token_seq": token_seq}),
                 )
                 .unwrap();
         }

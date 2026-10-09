@@ -144,6 +144,8 @@ pub struct EngramAccountDo {
     test_wrapper_commit_pause: TestPause,
     test_wrapper_put_pause: TestPause,
     test_followup_delete_pause: TestPause,
+    test_session_hold_prepare_pause: TestPause,
+    test_session_hold_promote_pause: TestPause,
     alarm_tasks_ready: Cell<bool>,
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
@@ -178,6 +180,16 @@ impl TestPause {
 }
 
 impl EngramAccountDo {
+    pub(super) async fn session_hold_test_pause(&self, promote: bool) -> Result<()> {
+        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+            if promote {
+                self.test_session_hold_promote_pause.wait().await?;
+            } else {
+                self.test_session_hold_prepare_pause.wait().await?;
+            }
+        }
+        Ok(())
+    }
     /// Stage the operator's `metered_since` override (and fold re-seat, if
     /// opted into) for this account. Does nothing when the vars are unset.
     /// A malformed value is logged and not staged, never guessed at.
@@ -309,6 +321,8 @@ impl DurableObject for EngramAccountDo {
             test_wrapper_commit_pause: TestPause::default(),
             test_wrapper_put_pause: TestPause::default(),
             test_followup_delete_pause: TestPause::default(),
+            test_session_hold_prepare_pause: TestPause::default(),
+            test_session_hold_promote_pause: TestPause::default(),
             alarm_tasks_ready: Cell::new(false),
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
@@ -636,6 +650,8 @@ impl EngramAccountDo {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,
                     Some("wrapper_put") => &self.test_wrapper_put_pause,
                     Some("followup_delete") => &self.test_followup_delete_pause,
+                    Some("session_hold_prepare") => &self.test_session_hold_prepare_pause,
+                    Some("session_hold_promote") => &self.test_session_hold_promote_pause,
                     _ => return Response::error("unknown purge pause", 400),
                 };
                 if let Some(armed) = body["armed"].as_bool() {
@@ -664,6 +680,31 @@ impl EngramAccountDo {
                 .await
                 .map_err(|e| Error::RustError(e.to_string()))?;
                 Response::from_json(&serde_json::json!({"seeded":true}))
+            }
+            Some("session_hold_fence") => {
+                if body["enabled"].as_bool() == Some(true) {
+                    let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
+                    self.state
+                        .storage()
+                        .put(
+                            "purge_followup",
+                            purge_lifecycle::Followup {
+                                account,
+                                deadline: Date::now().as_millis() + 600_000,
+                                cursor: None,
+                                ready: true,
+                                wipe: None,
+                                candidates: Vec::new(),
+                            },
+                        )
+                        .await?;
+                } else {
+                    self.state.storage().delete("purge_followup").await?;
+                }
+                self.purge_cache_epoch
+                    .set(self.purge_cache_epoch.get().saturating_add(1));
+                self.purge_state_cache.borrow_mut().take();
+                Response::from_json(&serde_json::json!({"fenced":body["enabled"]}))
             }
             Some("counts") => {
                 // Runtime tests wait for asynchronous edge meters before

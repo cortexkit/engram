@@ -1486,6 +1486,23 @@ mod tests {
     }
 
     #[test]
+    fn documented_settlement_hold_caps_match_the_token_union_limit() {
+        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
+        let cap = engram_core::cloud::token::MAX_PROTECTED_UNION;
+        assert_eq!(cap, 512);
+        assert!(
+            contract.contains(&format!("committed set of at most {cap} union ids")),
+            "documented hold set cap must match MAX_PROTECTED_UNION"
+        );
+        let transition = 2 * cap;
+        assert_eq!(transition, 1024);
+        assert!(
+            contract.contains("1,024 ids during an uncertain forward"),
+            "documented transition cap must be twice the 512-id union"
+        );
+    }
+
+    #[test]
     fn never_folded_and_rebooted_sessions_are_idle_due() {
         let now = Instant::now();
         let mut writer = WriterLoop::new(

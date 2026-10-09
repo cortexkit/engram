@@ -892,6 +892,7 @@ fn a_session_root_attestation_at_any_executor_await_never_coexists_with_the_dele
                     &session_ref,
                     &DEVICE,
                     &[object_id],
+                    0,
                 ) {
                     attest_rows.apply(&effects).unwrap();
                     attested_in_hook.set(true);
@@ -989,6 +990,7 @@ fn an_index_child_attestation_at_any_executor_await_never_coexists_with_the_dele
                         &session_ref,
                         &DEVICE,
                         &[index_id],
+                        0,
                     )?);
                     page.apply(&effects)
                 });
@@ -1428,6 +1430,149 @@ fn generation_delete_claim_admission_is_joined_and_matches_memory() {
         sql.apply(&[Effect::RemoveDelete(id)]).unwrap();
         mem.apply(&[Effect::RemoveDelete(id)]).unwrap();
     }
+}
+
+fn session_live_object(id: ObjectId, session: SessionRef) -> ObjectRow {
+    ObjectRow {
+        object_id: id,
+        object_type: engram_core::envelope::ObjectType::Slab as u8,
+        state: ObjectState::Live,
+        wire_len: 40,
+        wire_b3: [id[0]; 32],
+        upload_seq: 1,
+        refcount: 0,
+        unreferenced_since: Some(T0),
+        claim_expiry: Some(T0),
+        session_provenance: Some(SessionProvenance {
+            session_ref: session,
+            claim_seq: 1,
+            first_seq: 1,
+            last_seq: 1,
+            account_generation: 1,
+            key_epoch: 0,
+        }),
+    }
+}
+
+#[test]
+fn stale_attestation_cannot_release_a_later_committed_head() {
+    let mut rows = account_rows();
+    let session = [0x71; 16];
+    let old = [0x72; 16];
+    let current = [0x73; 16];
+    rows.apply(&[
+        Effect::InsertObject(session_live_object(old, session)),
+        Effect::InsertObject(session_live_object(current, session)),
+    ])
+    .unwrap();
+    rows.apply(&tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[old], 1).unwrap())
+        .unwrap();
+    rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+        session_ref: session,
+        holder: DEVICE,
+        committed: Some(SessionHoldToken {
+            seq: 2,
+            blob_b3: [2; 32],
+            roots: vec![current],
+        }),
+        provisional: None,
+    })])
+    .unwrap();
+    let (mut effects, report) =
+        session_settle(&rows, &session, &DEVICE, &[current], &[], T0).unwrap();
+    assert!(report.refused.is_empty());
+    effects.extend(clear_settled_session_hold(&rows, &session, &DEVICE, 2).unwrap());
+    rows.apply(&effects).unwrap();
+    assert!(
+        matches!(tasks::session_roots_attest_effects(&rows,&session,&DEVICE,&[old],1), Err(RowsError::Conflict(code)) if code == "session_attestation_stale"),
+        "committed head sequence must fence stale attestation before a new attestation arrives"
+    );
+    rows.apply(
+        &tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[current], 2).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(tasks::session_roots_attest_effects(&rows,&session,&DEVICE,&[old],1), Err(RowsError::Conflict(code)) if code == "session_attestation_stale"),
+        "stale attestation must not replace newer roots"
+    );
+    assert!(rows.session_root_protected(&current).unwrap());
+    assert!(!rows.session_root_protected(&old).unwrap());
+}
+
+#[test]
+fn mixed_provenance_attestation_replaces_all_valid_session_roots() {
+    let mut rows = account_rows();
+    let session = [0x74; 16];
+    let old = [0x75; 16];
+    let current = [0x76; 16];
+    let foreign = [0x77; 16];
+    let mut publication = session_live_object(foreign, session);
+    publication.session_provenance = None;
+    rows.apply(&[
+        Effect::InsertObject(session_live_object(old, session)),
+        Effect::InsertObject(session_live_object(current, session)),
+        Effect::InsertObject(publication),
+    ])
+    .unwrap();
+    rows.apply(&tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[old], 1).unwrap())
+        .unwrap();
+    let effects =
+        tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[current, foreign], 2)
+            .expect("publish-owned union ids must not refuse valid session roots");
+    rows.apply(&effects).unwrap();
+    assert_eq!(
+        rows.session_roots(&session, &DEVICE)
+            .unwrap()
+            .unwrap()
+            .roots,
+        vec![current]
+    );
+    assert!(!rows.session_root_protected(&foreign).unwrap());
+}
+
+#[test]
+fn superseded_index_delivery_with_deleted_child_is_terminal_not_retried() {
+    let mut rows = account_rows();
+    let session = [0x78; 16];
+    let index = [0x79; 16];
+    let child = [0x7a; 16];
+    let mut dead = session_live_object(child, session);
+    dead.state = ObjectState::Deleted;
+    rows.apply(&[
+        Effect::InsertObject(session_live_object(index, session)),
+        Effect::InsertObject(dead),
+        Effect::UpsertIndexRegistration(IndexRegistration {
+            index_id: index,
+            declared_by: DEVICE,
+            declared_at: T0,
+            level: IndexLevel::Leaf,
+            child_count: 1,
+            set_digest: *blake3::hash(&child).as_bytes(),
+            finalized: true,
+        }),
+        Effect::InsertIndexChild {
+            index_id: index,
+            child: IndexChild {
+                child_id: child,
+                kind: IndexChildKind::Slab,
+            },
+        },
+    ])
+    .unwrap();
+    assert!(session_settle_heads_needed(&rows, &session, &[index], T0)
+        .unwrap()
+        .is_empty());
+    let (effects, report) = session_settle(&rows, &session, &DEVICE, &[index], &[], T0)
+        .expect("superseded deletion must be a terminal report, not a transient delivery error");
+    assert_eq!(
+        report.refused,
+        vec![SessionSettleRefusal {
+            object_id: index,
+            code: "claim_expired".into()
+        }]
+    );
+    rows.apply(&effects).unwrap();
+    assert!(!rows.session_root_protected(&index).unwrap());
 }
 
 /// The routes' admission checks refuse a pin or a session-root attestation

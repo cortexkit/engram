@@ -1518,9 +1518,19 @@ pub fn session_roots_attest_effects<S: AccountRows>(
     session_ref: &SessionRef,
     device: &Pseudonym,
     roots: &[ObjectId],
+    token_seq: u64,
 ) -> R<Vec<Effect>> {
-    engram_core::cloud::rows::session_index_admission(rows, roots)?;
+    engram_core::cloud::rows::require_sql_integer("token_seq", token_seq)?;
+    let last = rows.session_attested_seq(session_ref, device)?.unwrap_or(0);
+    let committed = rows
+        .session_settle_hold(session_ref, device)?
+        .and_then(|hold| hold.committed)
+        .map_or(0, |token| token.seq);
+    if token_seq < last.max(committed) {
+        return Err(RowsError::Conflict("session_attestation_stale".into()));
+    }
     let mut effects = Vec::with_capacity(roots.len().saturating_mul(2));
+    let mut owned = Vec::new();
     for object_id in roots {
         let object = rows
             .object(object_id)?
@@ -1530,10 +1540,9 @@ pub fn session_roots_attest_effects<S: AccountRows>(
             .as_ref()
             .is_none_or(|provenance| provenance.session_ref != *session_ref)
         {
-            return Err(RowsError::Conflict(
-                "session_root_provenance_mismatch".into(),
-            ));
+            continue;
         }
+        owned.push(*object_id);
         if matches!(
             object.state,
             ObjectState::DeletePending | ObjectState::Deleted
@@ -1550,23 +1559,29 @@ pub fn session_roots_attest_effects<S: AccountRows>(
             at: Some(rows.request_time()),
         });
     }
+    engram_core::cloud::rows::session_index_admission(rows, &owned)?;
     let previous = rows
         .session_roots(session_ref, device)?
         .map_or_else(Vec::new, |row| row.roots);
-    for object_id in roots.iter().filter(|root| !previous.contains(root)) {
+    for object_id in owned.iter().filter(|root| !previous.contains(root)) {
         effects.push(Effect::InsertSessionRoot {
             session_ref: *session_ref,
             device: *device,
             object_id: *object_id,
         });
     }
-    for object_id in previous.iter().filter(|root| !roots.contains(root)) {
+    for object_id in previous.iter().filter(|root| !owned.contains(root)) {
         effects.push(Effect::RemoveSessionRoot {
             session_ref: *session_ref,
             device: *device,
             object_id: *object_id,
         });
     }
+    effects.push(Effect::SetSessionAttestedSeq {
+        session_ref: *session_ref,
+        device: *device,
+        seq: token_seq,
+    });
     Ok(effects)
 }
 

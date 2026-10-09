@@ -820,3 +820,136 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::session_history_unrepairable_stops_after_bounded_rebuild_and_scheduler_tick_real_worker"]
 expect_message = "a second root refusal must stop instead of scheduling another rebuild"
+
+[[control]]
+id = "session-attestation-account-order"
+guards = "An old attestation cannot release the later committed head's roots"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = "if token_seq < last.max(committed) {"
+new = "if false /* NON-VACUITY BREAK */ && token_seq < last.max(committed) {"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::stale_attestation_cannot_release_a_later_committed_head"]
+expect_message = "committed head sequence must fence stale attestation"
+
+[[control]]
+id = "session-attestation-do-order"
+guards = "The session object cannot regress a device's attestation sequence"
+file = "engram-worker/src/session_sql_state.rs"
+old = "if token_seq < rows.attested_seq(&device)?.unwrap_or(0) {"
+new = "if false /* NON-VACUITY BREAK */ && token_seq < rows.attested_seq(&device)?.unwrap_or(0) {"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::v2_row_tests::device_attestation_sequence_refuses_an_older_root_set"]
+expect_message = "session_attestation_stale"
+
+[[control]]
+id = "session-definite-refusal-clears-provisional"
+guards = "A definite CAS refusal permits a fresh token at the same sequence"
+file = "engram-worker/src/session_routes.rs"
+old = ".is_ok_and(|response| matches!(response.status_code(), 409 | 429))"
+new = ".is_ok_and(|response| false /* NON-VACUITY BREAK */ && matches!(response.status_code(), 409 | 429))"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_batch_floor_fresh_same_seq_converges"]
+expect_message = "fresh same-sequence token must converge after definite refusal"
+
+[[control]]
+id = "session-monotone-cross-holder-resolution"
+guards = "A returning holder resolves another holder's later committed head"
+file = "engram-core/src/cloud/rows.rs"
+old = ".is_some_and(|token| seq == token.seq)"
+new = ".is_some_and(|token| seq == token.seq) || true /* NON-VACUITY BREAK */"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_returning_holder_resolves_superseded_hold"]
+expect_message = "returning holder must resolve another holder's later sequence"
+
+[[control]]
+id = "session-hold-prepare-ownership-fence"
+guards = "Hold preparation rechecks the purge checkpoint after request admission"
+file = "engram-worker/src/session_routes.rs"
+old = '''.in_ownership_transaction(rows, move |page| {
+                require_enrolled(&*page, &authenticated_device)?;
+                page.refuse_receipt_while_purging()?;
+                let effects = rows_sql::prepare_session_settle_hold('''
+new = '''.in_row_transaction(/* NON-VACUITY BREAK */ rows, move |page| {
+                require_enrolled(&*page, &authenticated_device)?;
+                page.refuse_receipt_while_purging()?;
+                let effects = rows_sql::prepare_session_settle_hold('''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_hold_commits_recheck_purge_checkpoint"]
+expect_message = "purge fence must prevent hold preparation, not merely reject promotion"
+
+[[control]]
+id = "session-hold-promotion-ownership-fence"
+guards = "Accepted-head promotion cannot bypass a newly persisted purge checkpoint"
+file = "engram-worker/src/session_routes.rs"
+old = '''.in_ownership_transaction(rows, move |page| {
+                    if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {'''
+new = '''.in_row_transaction(/* NON-VACUITY BREAK */ rows, move |page| {
+                    if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_hold_commits_recheck_purge_checkpoint"]
+expect_message = "hold ownership commit must recheck persisted purge fence"
+
+[[control]]
+id = "session-attestation-mixed-provenance"
+guards = "Publish-owned union ids do not refuse valid session roots"
+file = "engram-worker/src/reclamation_tasks.rs"
+old = '''.is_none_or(|provenance| provenance.session_ref != *session_ref)
+        {
+            continue;
+        }'''
+new = '''.is_none_or(|provenance| provenance.session_ref != *session_ref)
+        {
+            return Err(RowsError::Conflict("session_root_provenance_mismatch".into())); // NON-VACUITY BREAK
+        }'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::mixed_provenance_attestation_replaces_all_valid_session_roots"]
+expect_message = "publish-owned union ids must not refuse valid session roots"
+
+[[control]]
+id = "session-superseded-index-terminal-refusal"
+guards = "Deleted descendants of superseded roots produce terminal settlement reports"
+file = "engram-core/src/cloud/rows.rs"
+old = "Err(RowsError::Conflict(code))\n                if matches!("
+new = "Err(RowsError::Conflict(code))\n                if false /* NON-VACUITY BREAK */ && matches!("
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::superseded_index_delivery_with_deleted_child_is_terminal_not_retried"]
+expect_message = "session_index_child_deleted"
+
+[[control]]
+id = "session-contract-hold-cap"
+guards = "The documented hold cap matches the token's actual union limit"
+file = "SESSION_WRITER_CONTRACT.md"
+old = "committed set of at most 512 union ids"
+new = "committed set of at most 1,024 union ids <!-- NON-VACUITY BREAK -->"
+test_file = "engram-module/src/session/writer.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::writer::tests::documented_settlement_hold_caps_match_the_token_union_limit"]
+expect_message = "documented hold set cap must match MAX_PROTECTED_UNION"

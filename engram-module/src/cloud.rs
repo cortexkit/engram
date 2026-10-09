@@ -1637,6 +1637,7 @@ impl CloudTarget {
         session_ref: [u8; 16],
         device: [u8; 16],
         roots: Vec<[u8; 16]>,
+        token_seq: u64,
     ) -> Result<serde_json::Value, CloudError> {
         if roots.is_empty() {
             return Err(CloudError::Http(
@@ -1650,6 +1651,7 @@ impl CloudTarget {
                 "session_ref": session_ref,
                 "device": device,
                 "roots": roots,
+                "token_seq": token_seq,
             }),
         )
     }

@@ -95,6 +95,10 @@ pub enum SessionEffect {
         archive_ids: Vec<[u8; 16]>,
     },
     SetRoots(SessionRootsRow),
+    SetAttestedSeq {
+        device: [u8; 16],
+        seq: u64,
+    },
     SetOutbox(SessionOutboxRow),
     RemoveOutbox(u64),
     SetIdentity(SessionIdentity),
@@ -143,6 +147,8 @@ pub trait SessionRows {
     }
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError>;
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError>;
+    fn attested_seq(&self, device: &[u8; 16])
+        -> std::result::Result<Option<u64>, SessionRowsError>;
     fn header_interval(&self) -> std::result::Result<Vec<Vec<u8>>, SessionRowsError>;
     fn fold_registers(&self) -> std::result::Result<(bool, Vec<[u8; 16]>), SessionRowsError>;
     fn roots(
@@ -182,6 +188,7 @@ pub struct MemSessionRows {
     pub last_cas_was_fold: bool,
     pub archive_ids: Vec<[u8; 16]>,
     pub roots: std::collections::BTreeMap<[u8; 16], SessionRootsRow>,
+    pub attested_seqs: std::collections::BTreeMap<[u8; 16], u64>,
     pub outbox: std::collections::BTreeMap<u64, SessionOutboxRow>,
     pub outbox_refusals: std::collections::BTreeMap<u64, SessionOutboxRefusalRow>,
     pub identity: Option<SessionIdentity>,
@@ -190,6 +197,12 @@ pub struct MemSessionRows {
 }
 
 impl SessionRows for MemSessionRows {
+    fn attested_seq(
+        &self,
+        device: &[u8; 16],
+    ) -> std::result::Result<Option<u64>, SessionRowsError> {
+        Ok(self.attested_seqs.get(device).copied())
+    }
     fn last_cas_time(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
         Ok(self.last_cas_time)
     }
@@ -298,6 +311,9 @@ impl SessionRows for MemSessionRows {
                 SessionEffect::SetRoots(roots) => {
                     self.roots.insert(roots.device, roots.clone());
                 }
+                SessionEffect::SetAttestedSeq { device, seq } => {
+                    self.attested_seqs.insert(*device, *seq);
+                }
                 SessionEffect::SetOutbox(row) => {
                     self.outbox.insert(row.seq, row.clone());
                 }
@@ -358,6 +374,7 @@ pub enum SessionRequest {
     SessionRootsAttest {
         device: [u8; 16],
         roots: Vec<[u8; 16]>,
+        token_seq: u64,
     },
     /// Read the lease status together with the settlement outbox's oldest
     /// undelivered entries. A plain lease read does not include them, so its
@@ -609,7 +626,14 @@ pub fn process_session_request(
             ]);
             Ok(effects)
         }
-        SessionRequest::SessionRootsAttest { device, mut roots } => {
+        SessionRequest::SessionRootsAttest {
+            device,
+            mut roots,
+            token_seq,
+        } => {
+            if token_seq > engram_core::cloud::rows::MAX_SQL_INTEGER {
+                return Err(SessionRowsError::Conflict("token_sequence_out_of_range"));
+            }
             roots.sort_unstable();
             roots.dedup();
 
@@ -621,6 +645,9 @@ pub fn process_session_request(
                 return Err(SessionRowsError::Conflict(
                     "session_attest_roots_cap_exceeded",
                 ));
+            }
+            if token_seq < rows.attested_seq(&device)?.unwrap_or(0) {
+                return Err(SessionRowsError::Conflict("session_attestation_stale"));
             }
             for membership in rows.index_memberships(&roots)? {
                 if membership == Some(false) {
@@ -636,10 +663,13 @@ pub fn process_session_request(
                     "session_attest_device_cap_exceeded",
                 ));
             }
-            Ok(vec![SessionEffect::SetRoots(SessionRootsRow {
-                device,
-                roots,
-            })])
+            Ok(vec![
+                SessionEffect::SetAttestedSeq {
+                    device,
+                    seq: token_seq,
+                },
+                SessionEffect::SetRoots(SessionRootsRow { device, roots }),
+            ])
         }
     }
 }
@@ -1034,6 +1064,19 @@ impl<B: SqlBackend> SqlSessionRows<B> {
 }
 
 impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
+    fn attested_seq(
+        &self,
+        device: &[u8; 16],
+    ) -> std::result::Result<Option<u64>, SessionRowsError> {
+        self.read_value("attested_seq", device)?
+            .map(|bytes| {
+                let value: [u8; 8] = bytes.try_into().map_err(|_| {
+                    SessionRowsError::Storage("invalid attestation sequence".into())
+                })?;
+                Ok(u64::from_le_bytes(value))
+            })
+            .transpose()
+    }
     fn last_cas_time(&self) -> std::result::Result<Option<u64>, SessionRowsError> {
         self.read_json("last_cas_time")
     }
@@ -1250,6 +1293,7 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 SessionEffect::SetRoots(row) => {
                     self.write_value(KIND_ROOTS, &row.device, row.roots.concat())?
                 }
+                SessionEffect::SetAttestedSeq { device, seq } => self.write_value("attested_seq", device, seq.to_le_bytes().to_vec())?,
                 SessionEffect::SetOutbox(row) => {
                     self.write_value(KIND_OUTBOX, &row.seq.to_be_bytes(), row.payload.clone())?
                 }
@@ -1369,6 +1413,37 @@ mod v2_row_tests {
     };
 
     #[test]
+    fn device_attestation_sequence_refuses_an_older_root_set() {
+        let mut rows = MemSessionRows::default();
+        for (seq, root) in [(1, [1; 16]), (2, [2; 16])] {
+            let effects = process_session_request(
+                &rows,
+                SessionRequest::SessionRootsAttest {
+                    device: [3; 16],
+                    roots: vec![root],
+                    token_seq: seq,
+                },
+                1,
+            )
+            .unwrap();
+            rows.apply(&effects).unwrap();
+        }
+        assert_eq!(
+            process_session_request(
+                &rows,
+                SessionRequest::SessionRootsAttest {
+                    device: [3; 16],
+                    roots: vec![[1; 16]],
+                    token_seq: 1
+                },
+                1
+            ),
+            Err(SessionRowsError::Conflict("session_attestation_stale"))
+        );
+        assert_eq!(rows.roots(&[3; 16]).unwrap().unwrap().roots, vec![[2; 16]]);
+    }
+
+    #[test]
     fn released_lease_keeps_fencing_term_for_readback_and_successor() {
         let mut rows = MemSessionRows::default();
         for request in [
@@ -1449,6 +1524,7 @@ mod v2_row_tests {
         let effects = process_session_request(
             &rows,
             SessionRequest::SessionRootsAttest {
+                token_seq: 0,
                 device: [5; 16],
                 roots: vec![[7; 16], [6; 16], [7; 16]],
             },
@@ -1690,6 +1766,7 @@ mod sql_fact_row_tests {
 
     fn attest(device: [u8; 16], roots: usize) -> SessionRequest {
         SessionRequest::SessionRootsAttest {
+            token_seq: 0,
             device,
             roots: (0..roots).map(root).collect(),
         }
@@ -1776,6 +1853,7 @@ mod sql_fact_row_tests {
                 )
             }
             5 => SessionRequest::SessionRootsAttest {
+                token_seq: 0,
                 device: [rng.below(4) as u8; 16],
                 roots: (0..rng.below(5))
                     .map(|_| [rng.below(6) as u8; 16])
@@ -2101,6 +2179,7 @@ mod sql_fact_row_tests {
         step(
             rows,
             SessionRequest::SessionRootsAttest {
+                token_seq: 0,
                 device: device(2),
                 roots,
             },

@@ -77,12 +77,16 @@ A terminal refusal retains the hold, and ending the writer's lease does not
 release the committed head's data.
 
 Holds have no time limit, just like session roots. Each session/holder keeps one
-committed set of at most 1,024 union ids and at most one provisional forward of
-the same size (2,048 ids during an uncertain forward). An identical retry does
+committed set of at most 512 union ids and at most one provisional forward of
+the same size (1,024 ids during an uncertain forward). An identical retry does
 not create a new hold. Before admitting a different candidate, the account reads
-the session head to resolve the provisional forward. A failed or unrecognized
-head read retains both sets and returns `session_hold_head_unresolved`; a refused
-forward can therefore over-protect, but cannot release the earlier head.
+the session head to resolve the provisional forward. An identical token match
+promotes it; an occupied or later sequence proves an old provisional cannot
+commit, and a later head supersedes the old holder's committed set. A lower
+sequence or different session cannot release either set. A definite 409/429
+forward refusal clears only its matching provisional set because the session
+transaction rolled back. Failed or unresolved head reads retain protection and
+return `session_hold_head_unresolved`.
 
 After a token CAS, the session object's alarm delivers the CAS to the account object, which settles the session's claimed tails (`Claimed` to `Live`). No writer request returns the outcome, so these codes are NOT members of the `UploadError` set above. The session object records them on the refused outbox entry, and every `lease_read` returns them under `outboxRefused` (`[{seq, refusals: [{objectId, code}]}]`, oldest first). A refused entry is never delivered again. This set is closed:
 
@@ -102,6 +106,13 @@ is intact. Settlement still reports that terminal code for unheld legacy
 deliveries or rows already DeletePending/Deleted; core row tests retain that
 defensive path. The pre-CAS expired-claim scenario now expects the named early
 CAS refusal, remains charged while DeletePending, and refunds only at deletion.
+
+`SessionRootsAttest` carries the confirmed `token_seq`. The account checks the
+holder's committed hold sequence and its per-device attestation watermark in
+the same transaction that replaces roots; an older request is refused with
+`session_attestation_stale`. The session DO also stores the per-device sequence
+with its root set. Publish-owned ids in the union are ignored by attestation;
+all valid ids with this session's provenance are retained.
 
 `SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
 

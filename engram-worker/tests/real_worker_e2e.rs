@@ -27,6 +27,21 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "session_batch_floor_fresh_same_seq_converges",
+        session_deletion_safety::batch_floor_fresh,
+        &["session"],
+    ),
+    (
+        "session_returning_holder_resolves_superseded_hold",
+        session_deletion_safety::returning_holder,
+        &["session"],
+    ),
+    (
+        "session_hold_commits_recheck_purge_checkpoint",
+        session_deletion_safety::hold_purge_fence,
+        &["session", "purge"],
+    ),
+    (
         "session_reused_live_index_becomes_a_root",
         session_deletion_safety::reused_live_index,
         &["session"],
@@ -620,6 +635,9 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     use engram_worker_harness::RuntimeAccess::{Exclusive, Shared};
     match name {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
+        | "session_batch_floor_fresh_same_seq_converges"
+        | "session_returning_holder_resolves_superseded_hold"
+        | "session_hold_commits_recheck_purge_checkpoint"
         | "session_reused_live_index_becomes_a_root"
         | "session_crash_before_arm_replay_repairs_delivery"
         | "session_unsettled_head_survives_claim_expiry"
@@ -6059,7 +6077,7 @@ fn device_tokens_cannot_mutate_sessions_as_another_device(
         serde_json::json!({"operation":"lease_acquire", "session_ref":([7;16]), "acquire_id":([8;16]), "holder":other_id, "expires_at":now_ms()+60_000, "force":true}),
         serde_json::json!({"operation":"lease_renew", "session_ref":([7;16]), "holder":other_id, "term":1, "expires_at":now_ms()+60_000}),
         serde_json::json!({"operation":"lease_release", "session_ref":([7;16]), "holder":other_id, "term":1}),
-        serde_json::json!({"operation":"session_roots_attest", "session_ref":([7;16]), "device":other_id, "roots":([[8;16]])}),
+        serde_json::json!({"operation":"session_roots_attest", "token_seq":0, "session_ref":([7;16]), "device":other_id, "roots":([[8;16]])}),
         serde_json::json!({"operation":"token_head_cas", "session_ref":([7;16]), "holder":other_id, "term":1, "object_id":([8;16]), "expected_seq":null, "seq":1, "blob_b3":([0;32]), "header_hash":([0;32]), "outbox_payload":[]}),
     ] {
         assert_refusal(
@@ -7022,7 +7040,7 @@ fn session_and_reconstruction_usage_is_billed(
         "billing session PUT",
     )?;
     let before = quiet_integrity_usage_totals(&account)?;
-    let response = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_roots_attest", "session_ref":session, "device":account.pseudonym, "roots":[object_id]}), V2Credential::WorkerToken)?;
+    let response = account.client.post_v2(account.id, "session", &serde_json::json!({"operation":"session_roots_attest", "token_seq":0, "session_ref":session, "device":account.pseudonym, "roots":[object_id]}), V2Credential::WorkerToken)?;
     assert_response(&response, 200, "billing roots HEAD and session-object work")?;
     let after = quiet_integrity_usage_totals(&account)?;
     assert_equal(
@@ -10095,7 +10113,7 @@ fn product_meters_runtime_counts_pins_uploads_and_coverage(
             "product tail PUT",
         )?;
         for _ in 0..2 {
-            assert_response(&uploads.client.post_v2(uploads.id,"session",&serde_json::json!({"operation":"session_roots_attest","session_ref":session,"device":uploads.pseudonym,"roots":[tail]}),V2Credential::WorkerToken)?,200,"tail settlement retry")?;
+            assert_response(&uploads.client.post_v2(uploads.id,"session",&serde_json::json!({"operation":"session_roots_attest", "token_seq":0,"session_ref":session,"device":uploads.pseudonym,"roots":[tail]}),V2Credential::WorkerToken)?,200,"tail settlement retry")?;
         }
         assert_equal(
             usage_state(&uploads)?["product"]["uploaded_bytes"]["quantity"].as_str(),
