@@ -173,7 +173,22 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
         .await;
     if let Err(error) = committed {
         if stored {
-            if let Err(cleanup) = bucket.delete(&key).await {
+            let cleanup = if account_do
+                .env
+                .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+                .is_ok()
+                && account_do.test_wrapper_rollback_failure.get()
+            {
+                account_do
+                    .test_wrapper_rollback_failures
+                    .set(account_do.test_wrapper_rollback_failures.get() + 1);
+                Err(worker::Error::RustError(
+                    "injected wrapper rollback DELETE failure".into(),
+                ))
+            } else {
+                bucket.delete(&key).await
+            };
+            if let Err(cleanup) = cleanup {
                 worker::console_error!("wrapper rollback cleanup failed: {cleanup}");
             }
         }
