@@ -415,7 +415,10 @@ impl EngramAccountDo {
             }
         }
         let mut owned = BTreeSet::new();
-        // Ownership can precede genesis. The wipe removes rows, not tables.
+        // Check ownership even when the account doesn't exist yet: a same-id
+        // re-enrollment records its recovery wrapper's ownership row before
+        // genesis creates the account. The wipe deleted rows, not tables, so
+        // these queries still work after a purge.
         for ids in object_ids.chunks(90) {
             let marks = vec!["?"; ids.len()].join(",");
             let params = ids

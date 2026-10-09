@@ -6693,7 +6693,8 @@ fn late_upload_sweep_preserves_new_account_objects(
         if old.r2_object(&object_id)?.is_some() {
             return Err("late pre-purge upload survived the final sweep".into());
         }
-        // Re-enrollment waits for the durable follow-up fence to clear.
+        // The new account is created only after the final sweep has cleared
+        // the purge follow-up checkpoint; before that, ownership is refused.
         if reenroll {
             let mut new = V2Account::create(&harness, marker, 1_000_000)?;
             let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
@@ -6771,7 +6772,9 @@ fn purge_followup_refuses_reenrollment_until_sweep_finishes(
     let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x33, 1_000_000)?;
     let expiry = purge_with_followup(&mut account)?;
-    // Restart proves that the fence is the stored checkpoint, not a live Cell.
+    // Restart the runtime first: the refusal below must come from the purge
+    // follow-up checkpoint in durable storage, not from in-memory state that
+    // a restart would lose.
     harness.restart()?;
     let locator = [0xa4; 32];
     let mut wire = vec![0xa5; 96];
