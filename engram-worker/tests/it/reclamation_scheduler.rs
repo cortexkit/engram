@@ -1093,6 +1093,113 @@ fn unsettled_head_hold_survives_expiry_and_protects_index_descendants() {
     assert!(!rows.session_hold_protected(&child).unwrap());
 }
 
+#[test]
+fn session_hold_adapters_protect_both_index_hops_until_atomic_settlement() {
+    let mut sql = account_rows();
+    let mut mem = MemRows::new();
+    mem.set_request_time(T0);
+    mem.apply(&[Effect::UpdateRegisters(sql.registers().unwrap())])
+        .unwrap();
+    let session = [0x6a; 16];
+    let super_id = [0x6b; 16];
+    let leaf = [0x6c; 16];
+    let child = [0x6d; 16];
+    for (seq, id) in [super_id, leaf, child].into_iter().enumerate() {
+        let effects = session_claim(
+            &sql,
+            ObjectRow {
+                object_id: id,
+                object_type: engram_core::envelope::ObjectType::Slab as u8,
+                state: ObjectState::Claimed,
+                wire_len: 40,
+                wire_b3: [id[0]; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: None,
+                claim_expiry: Some(T0 + 1),
+                session_provenance: Some(SessionProvenance {
+                    session_ref: session,
+                    claim_seq: seq as u64 + 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    account_generation: 1,
+                    key_epoch: 0,
+                }),
+            },
+            T0,
+        )
+        .unwrap();
+        sql.apply(&effects).unwrap();
+        mem.apply(&effects).unwrap();
+    }
+    for (index, level, member, kind) in [
+        (leaf, IndexLevel::Leaf, child, IndexChildKind::Slab),
+        (super_id, IndexLevel::Super, leaf, IndexChildKind::LeafIndex),
+    ] {
+        let effects = [
+            Effect::UpsertIndexRegistration(IndexRegistration {
+                index_id: index,
+                declared_by: DEVICE,
+                declared_at: T0,
+                level,
+                child_count: 1,
+                set_digest: *blake3::hash(&member).as_bytes(),
+                finalized: true,
+            }),
+            Effect::InsertIndexChild {
+                index_id: index,
+                child: IndexChild {
+                    child_id: member,
+                    kind,
+                },
+            },
+        ];
+        sql.apply(&effects).unwrap();
+        mem.apply(&effects).unwrap();
+    }
+    let effects =
+        prepare_session_settle_hold(&sql, session, DEVICE, 1, [1; 32], &[super_id]).unwrap();
+    assert_eq!(
+        effects,
+        prepare_session_settle_hold(&mem, session, DEVICE, 1, [1; 32], &[super_id]).unwrap()
+    );
+    sql.apply(&effects).unwrap();
+    mem.apply(&effects).unwrap();
+    let now = T0 + PAST_GRACE;
+    for id in [super_id, leaf, child] {
+        assert!(sql.session_hold_protected(&id).unwrap());
+        assert!(mem.session_hold_protected(&id).unwrap());
+    }
+    assert_eq!(sql.earliest_session_claim_expiry().unwrap(), None);
+    assert_eq!(mem.earliest_session_claim_expiry().unwrap(), None);
+    assert_eq!(sweep_expired_session_claims(&sql, now).unwrap(), None);
+    assert_eq!(sweep_expired_session_claims(&mem, now).unwrap(), None);
+    let heads = session_settle_heads_needed(&sql, &session, &[super_id], now)
+        .unwrap()
+        .into_iter()
+        .map(|binding| SessionSettleHead {
+            binding,
+            matched: true,
+        })
+        .collect::<Vec<_>>();
+    let (mut effects, report) =
+        session_settle(&sql, &session, &DEVICE, &[super_id], &heads, now).unwrap();
+    assert_eq!(
+        (effects.clone(), report.clone()),
+        session_settle(&mem, &session, &DEVICE, &[super_id], &heads, now).unwrap()
+    );
+    assert!(report.refused.is_empty());
+    effects.extend(clear_settled_session_hold(&sql, &session, &DEVICE, 1).unwrap());
+    sql.apply(&effects).unwrap();
+    mem.apply(&effects).unwrap();
+    for id in [super_id, leaf, child] {
+        assert!(!sql.session_hold_protected(&id).unwrap());
+        assert!(!mem.session_hold_protected(&id).unwrap());
+        assert!(sql.session_root_protected(&id).unwrap());
+        assert!(mem.session_root_protected(&id).unwrap());
+    }
+}
+
 /// The routes' admission checks refuse a pin or a session-root attestation
 /// on an object that carries a delete claim, so the injections above are
 /// stopped before the executor's own re-validation ever matters. That
