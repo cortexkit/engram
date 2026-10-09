@@ -117,6 +117,23 @@ impl EngramAccountDo {
         r2_lists: u64,
     ) -> Result<bool> {
         use rows_sql::usage_rows as usage;
+        // A queued alarm or client retry may have observed the pre-wipe phase
+        // before another invocation finished it. Serialize the whole phase and
+        // re-read its checkpoint before preparing or recreating account rows.
+        let _finish = self.purge_finish_writer.lock().await;
+        if let Some(followup) = self
+            .state
+            .storage()
+            .get::<Followup>("purge_followup")
+            .await?
+        {
+            if followup.ready {
+                return Ok(true);
+            }
+            if followup.wipe.is_some() {
+                return self.delete_all_state(rows).await;
+            }
+        }
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
         rows.prepare_purge_schema().map_err(failed)?;
         // Fence account ownership before awaiting independent session stores.
@@ -395,7 +412,18 @@ impl EngramAccountDo {
         &self,
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<Response> {
-        let complete = self.delete_all_state(rows).await?;
+        let _finish = self.purge_finish_writer.lock().await;
+        let ready = self
+            .state
+            .storage()
+            .get::<Followup>("purge_followup")
+            .await?
+            .is_some_and(|followup| followup.ready);
+        let complete = if ready {
+            true
+        } else {
+            self.delete_all_state(rows).await?
+        };
         Response::from_json(
             &serde_json::json!({"objects_deleted":0,"complete":complete,"cursor":null}),
         )
@@ -423,7 +451,7 @@ impl EngramAccountDo {
                 self.finish_purge(&rows, &followup.account, 0).await?;
                 return Response::ok("purge session and usage phase complete");
             }
-            self.delete_all_state(&rows).await?;
+            self.resume_purge_wipe(&rows).await?;
             return Response::ok("purge wipe page complete");
         }
         self.purge_followup_page(&mut followup, now).await

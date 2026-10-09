@@ -29506,6 +29506,15 @@ mod tests {
         state.session_admit(&params).unwrap();
         session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
         let ks = state.enrollment().unwrap();
+        state
+            .drive_session_writer(&target, &ks, id, true)
+            .expect("warm-up fold must commit before expiry injection");
+        assert!(
+            !read_session_header_interval(&target, ks.account_id, id)
+                .unwrap()
+                .is_empty(),
+            "the next fold must archive a real committed header"
+        );
         let worker = std::rc::Rc::new(std::cell::RefCell::new(worker));
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let old_ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -29517,6 +29526,18 @@ mod tests {
             std::rc::Rc::clone(&old_ids),
             (ks.device_seed, ks.control_head, ks.account_generation),
         );
+        let membership_worker = std::rc::Rc::clone(&worker);
+        let account = ks.account_id;
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+            let expire = hook.borrow_mut().take().unwrap();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let members = membership_worker.borrow_mut().account_rows(account,"SELECT count(*) FROM v2_index_members m JOIN v2_objects o ON o.object_id=m.child_id WHERE o.state=0 AND o.session_provenance IS NOT NULL").unwrap();
+                assert!(members[0][0].as_deref().unwrap().parse::<u64>().unwrap() > 0,"fresh index must have a claimed child before expiry");
+                expire();
+                let expired = membership_worker.borrow_mut().account_rows(account,"SELECT count(*) FROM v2_index_members m JOIN v2_objects o ON o.object_id=m.child_id WHERE o.state=2 AND o.session_provenance IS NOT NULL").unwrap();
+                assert!(expired[0][0].as_deref().unwrap().parse::<u64>().unwrap() > 0,"fresh index child must actually become DeletePending before CAS");
+            }));
+        });
         state
             .drive_session_writer(&target, &ks, id, true)
             .expect("expired fresh index must rebuild once and converge");

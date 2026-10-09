@@ -684,6 +684,20 @@ pub(super) fn purge_session_cohort(harness: &ScenarioMutex<WorkerHarness>) -> Re
         Some("1"),
         "purge fixture must contain a hold",
     )?;
+    let empty = test_usage(
+        &account,
+        serde_json::json!({"op":"seed_purge_session","session":late,"read":true}),
+    )?;
+    assert_equal(
+        empty["term"].clone(),
+        serde_json::Value::Null,
+        "late session starts without a lease",
+    )?;
+    let before = harness.session_row_residue(account.id, late)?;
+    assert!(
+        before.iter().any(|(name, _)| name == "v2_session_facts"),
+        "late session facts table must be remembered before purge"
+    );
     assert_response(
         &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
         200,
@@ -753,15 +767,11 @@ pub(super) fn purge_session_cohort(harness: &ScenarioMutex<WorkerHarness>) -> Re
         complete = response.json()?["complete"] == true;
     }
     assert!(complete, "purge must finish its bounded wipe");
-    let status = test_usage(
-        &account,
-        serde_json::json!({"op":"seed_purge_session","session":late,"read":true}),
-    )?;
-    assert_equal(
-        status["term"].as_u64(),
-        None,
-        "purge must requery and erase the late session cohort",
-    )?;
+    let session_residue = harness.session_row_residue(account.id, late)?;
+    assert!(
+        session_residue.iter().all(|(_, count)| *count == 0),
+        "purge must requery and erase the late session cohort: {session_residue:?}"
+    );
     let residue = harness
         .v2_row_residue(account.id)?
         .ok_or("purge residue reader must retain the account database")?;
