@@ -737,7 +737,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     Some(forward_session(account_do, rows, account, session_ref, &request, false).await)
 }
 
-async fn forward_session<B: rows_sql::SqlBackend>(
+async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
     rows: &rows_sql::SqlRows<B>,
     account: &str,
@@ -745,6 +745,18 @@ async fn forward_session<B: rows_sql::SqlBackend>(
     request: &crate::session_sql_state::SessionRequest,
     crash_before_arm: bool,
 ) -> Result<Response> {
+    // Purge waits for forwards already dispatched, and later forwards recheck
+    // the durable fence before touching a session store that purge has erased.
+    let _session_writer = account_do.session_purge_writer.lock().await;
+    if let Err(error) = account_do
+        .in_ownership_transaction(rows, move |page| {
+            page.refuse_receipt_while_purging()?;
+            page.record_session_object(&session_ref)
+        })
+        .await
+    {
+        return index_error(error);
+    }
     let namespace = account_do.env.durable_object("ENGRAM_SESSION")?;
     let stub = namespace
         .id_from_name(&format!("{account}:{}", hex(&session_ref)))?
@@ -1054,8 +1066,6 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
     if *operation == "chunk" {
         return Response::from_json(&serde_json::json!({"applied": true}));
     }
-    rows.record_session_object(&session_ref)
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
     // A committed registration is retryable if the authoritative session
     // push fails. Never acknowledge it until the session object acknowledges.
     forward_session(

@@ -1067,3 +1067,29 @@ target = "--lib"
 select = "expected"
 expect_red = ["tests::root_rebuild_refuses_a_different_union_without_clearing_it"]
 expect_message = "root rebuild must refuse a different union, not clear it"
+
+[[control]]
+id = "session-purge-fence-before-await"
+guards = "Genesis cannot re-enroll while session purges are awaiting acknowledgements"
+file = "engram-worker/src/purge_lifecycle.rs"
+old = "self.arm_session_purge_fence(account).await?;"
+new = "/* NON-VACUITY BREAK: no early ownership fence */"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_purge_fences_genesis_and_rechecks_new_cohorts"]
+expect_message = "genesis during session purge must see the followup fence"
+
+[[control]]
+id = "session-purge-requeries-cohorts"
+guards = "A short session snapshot does not omit references recorded during purge awaits"
+file = "engram-worker/src/purge_lifecycle.rs"
+old = "remaining -= sessions.len();"
+new = "if sessions.len() < 90 { break; } /* NON-VACUITY BREAK */ remaining -= sessions.len();"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_purge_fences_genesis_and_rechecks_new_cohorts"]
+expect_message = "purge must requery and erase the late session cohort"

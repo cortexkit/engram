@@ -146,6 +146,7 @@ pub struct EngramAccountDo {
     test_followup_delete_pause: TestPause,
     test_session_hold_prepare_pause: TestPause,
     test_session_hold_promote_pause: TestPause,
+    test_purge_sessions_pause: TestPause,
     test_followup_drain_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
@@ -154,6 +155,7 @@ pub struct EngramAccountDo {
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
     pub(super) session_forward_writer: futures_util::lock::Mutex<()>,
+    pub(super) session_purge_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
 }
@@ -326,6 +328,7 @@ impl DurableObject for EngramAccountDo {
             test_followup_delete_pause: TestPause::default(),
             test_session_hold_prepare_pause: TestPause::default(),
             test_session_hold_promote_pause: TestPause::default(),
+            test_purge_sessions_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
@@ -334,6 +337,7 @@ impl DurableObject for EngramAccountDo {
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
             session_forward_writer: futures_util::lock::Mutex::new(()),
+            session_purge_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
         }
@@ -658,6 +662,7 @@ impl EngramAccountDo {
                     Some("followup_delete") => &self.test_followup_delete_pause,
                     Some("session_hold_prepare") => &self.test_session_hold_prepare_pause,
                     Some("session_hold_promote") => &self.test_session_hold_promote_pause,
+                    Some("purge_sessions") => &self.test_purge_sessions_pause,
                     Some("followup_drain") => &self.test_followup_drain_pause,
                     _ => return Response::error("unknown purge pause", 400),
                 };
@@ -695,6 +700,45 @@ impl EngramAccountDo {
                 .await
                 .map_err(|e| Error::RustError(e.to_string()))?;
                 Response::from_json(&serde_json::json!({"seeded":true}))
+            }
+            Some("seed_purge_session") => {
+                let session: [u8; 16] = serde_json::from_value(body["session"].clone())?;
+                if body["read"].as_bool() != Some(true) {
+                    rows.record_session_object(&session)
+                        .map_err(|e| Error::RustError(e.to_string()))?;
+                }
+                let account = req.path().split('/').nth(2).unwrap_or_default().to_owned();
+                let stub = self
+                    .env
+                    .durable_object("ENGRAM_SESSION")?
+                    .id_from_name(&format!("{account}:{}", hex(&session)))?
+                    .get_stub()?;
+                let headers = Headers::new();
+                headers.set("content-type", "application/json")?;
+                let request = if body["read"].as_bool() == Some(true) {
+                    crate::session_sql_state::SessionRequest::LeaseRead { device: None }
+                } else {
+                    crate::session_sql_state::SessionRequest::LeaseAcquire {
+                        acquire_id: session,
+                        holder: session,
+                        expires_at: Date::now().as_millis() + 60_000,
+                        force: false,
+                    }
+                };
+                let mut response = stub
+                    .fetch_with_request(Request::new_with_init(
+                        &format!("https://do/session/{account}/{}/rows-op", hex(&session)),
+                        &RequestInit {
+                            method: Method::Post,
+                            headers,
+                            body: Some(serde_json::to_string(&request)?.into()),
+                            ..Default::default()
+                        },
+                    )?)
+                    .await?;
+                let status = response.status_code();
+                Response::from_bytes(response.bytes().await?)
+                    .map(|response| response.with_status(status))
             }
             Some("session_hold_fence") => {
                 if body["enabled"].as_bool() == Some(true) {

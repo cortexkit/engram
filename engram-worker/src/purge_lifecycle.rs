@@ -48,6 +48,36 @@ pub(super) fn refuse_ownership(pending: bool) -> rows_sql::R<()> {
 }
 
 impl EngramAccountDo {
+    async fn arm_session_purge_fence(&self, account: &str) -> Result<()> {
+        let account = account.to_owned();
+        self.state
+            .storage()
+            .transaction(move |txn| async move {
+                if !txn
+                    .list_with_options(ListOptions::new().prefix("purge_followup").limit(1))
+                    .await?
+                    .has(&"purge_followup".into())
+                {
+                    txn.put(
+                        "purge_followup",
+                        Followup {
+                            account,
+                            deadline: Date::now().as_millis() + 1,
+                            cursor: None,
+                            ready: false,
+                            wipe: None,
+                            candidates: Vec::new(),
+                            wrappers_only: false,
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.invalidate_purge_runtime_state();
+        self.state.storage().set_alarm(1i64).await
+    }
     pub(super) async fn purge_runtime_state(&self) -> Result<(Option<Followup>, bool)> {
         loop {
             if let Some(state) = self.purge_state_cache.borrow().clone() {
@@ -89,78 +119,95 @@ impl EngramAccountDo {
         use rows_sql::usage_rows as usage;
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
         rows.prepare_purge_schema().map_err(failed)?;
+        // Fence account ownership before awaiting independent session stores.
+        // An alarm resumes this pre-wipe phase after a disconnect or reset.
+        self.arm_session_purge_fence(account).await?;
+        let session_writer = self.session_purge_writer.lock().await;
         // Each session name is recorded before its first forwarded request.
         // Clear these independent stores before sealing usage, so their final
         // invocations and earlier meter reports belong to the terminal snapshot.
-        let sessions = rows
-            .counting()
-            .query_typed::<Session>(
-                "SELECT session_ref FROM v2_session_objects ORDER BY session_ref LIMIT 90",
-                &[],
-            )
-            .map_err(Error::RustError)?;
-        for batch in sessions.chunks(8) {
-            // Independent session stores can acknowledge concurrently without
-            // allowing an unbounded number of in-flight purges.
-            let completed = futures_util::future::join_all(batch.iter().map(|session| async {
-                let name = format!("{account}:{}", hex(&session.session_ref));
-                let stub = self
-                    .env
-                    .durable_object("ENGRAM_SESSION")?
-                    .id_from_name(&name)?
-                    .get_stub()?;
-                let request = Request::new(
-                    &format!(
-                        "https://do/session/{account}/{}/purge",
-                        hex(&session.session_ref)
-                    ),
-                    Method::Delete,
-                )?;
-                let mut response = stub.fetch_with_request(request).await?;
-                if response.status_code() != 200 {
-                    return Err(Error::RustError(format!(
-                        "session purge was not acknowledged: {} {}",
-                        response.status_code(),
-                        response.text().await?
-                    )));
-                }
-                Ok::<(), Error>(())
-            }))
-            .await;
-            for result in completed {
-                result?;
-            }
-            let params = batch
-                .iter()
-                .map(|session| rows_sql::SqlParam::Blob(session.session_ref.clone()))
-                .collect::<Vec<_>>();
-            let sql = format!(
-                "DELETE FROM v2_session_objects WHERE session_ref IN ({})",
-                vec!["?"; params.len()].join(",")
-            );
-            rows.counting()
-                .exec_direct(&sql, &params)
+        let mut remaining = 90;
+        loop {
+            let sessions = rows
+                .counting()
+                .query_typed::<Session>(
+                    "SELECT session_ref FROM v2_session_objects ORDER BY session_ref LIMIT ?",
+                    &[rows_sql::SqlParam::Integer(remaining as i64)],
+                )
                 .map_err(Error::RustError)?;
+            if sessions.is_empty() {
+                break;
+            }
+            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                self.test_purge_sessions_pause.wait().await?;
+            }
+            for batch in sessions.chunks(8) {
+                // Independent session stores can acknowledge concurrently without
+                // allowing an unbounded number of in-flight purges.
+                let completed = futures_util::future::join_all(batch.iter().map(|session| async {
+                    let name = format!("{account}:{}", hex(&session.session_ref));
+                    let stub = self
+                        .env
+                        .durable_object("ENGRAM_SESSION")?
+                        .id_from_name(&name)?
+                        .get_stub()?;
+                    let request = Request::new(
+                        &format!(
+                            "https://do/session/{account}/{}/purge",
+                            hex(&session.session_ref)
+                        ),
+                        Method::Delete,
+                    )?;
+                    let mut response = stub.fetch_with_request(request).await?;
+                    if response.status_code() != 200 {
+                        return Err(Error::RustError(format!(
+                            "session purge was not acknowledged: {} {}",
+                            response.status_code(),
+                            response.text().await?
+                        )));
+                    }
+                    Ok::<(), Error>(())
+                }))
+                .await;
+                for result in completed {
+                    result?;
+                }
+                let params = batch
+                    .iter()
+                    .map(|session| rows_sql::SqlParam::Blob(session.session_ref.clone()))
+                    .collect::<Vec<_>>();
+                let sql = format!(
+                    "DELETE FROM v2_session_objects WHERE session_ref IN ({})",
+                    vec!["?"; params.len()].join(",")
+                );
+                rows.counting()
+                    .exec_direct(&sql, &params)
+                    .map_err(Error::RustError)?;
+            }
+            remaining -= sessions.len();
+            if remaining == 0 {
+                rows.counting()
+                    .counters()
+                    .add_usage(rows_sql::metering::MeterDelta {
+                        r2_class_a_ops: r2_lists,
+                        ..Default::default()
+                    });
+                usage::flush_request(
+                    rows,
+                    rows_sql::metering::MeterDelta {
+                        do_requests: 1,
+                        worker_requests: 1,
+                        ..Default::default()
+                    },
+                    rows.request_time(),
+                )
+                .map_err(failed)?;
+                return Ok(false);
+            }
+            // A fresh query also catches references recorded by requests admitted
+            // before the fence. A short snapshot is not evidence of an empty set.
         }
-        if sessions.len() == 90 {
-            rows.counting()
-                .counters()
-                .add_usage(rows_sql::metering::MeterDelta {
-                    r2_class_a_ops: r2_lists,
-                    ..Default::default()
-                });
-            usage::flush_request(
-                rows,
-                rows_sql::metering::MeterDelta {
-                    do_requests: 1,
-                    worker_requests: 1,
-                    ..Default::default()
-                },
-                rows.request_time(),
-            )
-            .map_err(failed)?;
-            return Ok(false);
-        }
+        drop(session_writer);
         let frozen_at = match self
             .state
             .storage()
@@ -368,6 +415,14 @@ impl EngramAccountDo {
                 backend,
                 rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
             ));
+            if followup.wipe.is_none() {
+                let rows = rows
+                    .with_request_time(now)
+                    .with_product_meters(self.product_meters, false)
+                    .with_schema_state(Arc::clone(&self.publish_schema_ready));
+                self.finish_purge(&rows, &followup.account, 0).await?;
+                return Response::ok("purge session and usage phase complete");
+            }
             self.delete_all_state(&rows).await?;
             return Response::ok("purge wipe page complete");
         }
