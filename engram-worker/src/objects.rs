@@ -357,6 +357,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             ) {
                 return typed_upload_error(409, "claim_receipt_expired");
             }
+            // Object PUTs stay edge-only during purge: the row wipe removes
+            // their claims and reservations, so late bytes cannot be committed
+            // into a live account. The deferred sweep reclaims those bytes.
             let written = objects
                 .put(&key, body)
                 .only_if(Conditional {

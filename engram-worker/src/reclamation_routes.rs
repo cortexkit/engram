@@ -287,7 +287,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     });
     Some(
         match account_do
-            .in_row_transaction(rows, move |page| {
+            .in_ownership_transaction(rows, move |page| {
                 require_enrolled(&*page, &caller)?;
                 page.apply(&effects)
             })
