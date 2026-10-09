@@ -1280,10 +1280,14 @@ fn required_runtime_mode_missing_exits_nonzero(
     Ok(())
 }
 
-/// The reaper must kill a runtime whose owning test process is gone and must
-/// leave a runtime whose owner is alive untouched. Both arms use Python
-/// processes in their own process groups standing in for workerd, and the
-/// dead owner is a real pid that has exited, not a made-up number.
+/// The real-Worker harness reaps leftover workerd runtimes before it starts a
+/// new one: each
+/// runtime it launches leaves a record naming the test process that owns it,
+/// and a later harness kills any recorded runtime whose owner has exited. This
+/// checks both halves: a runtime whose owner is gone is killed, and one whose
+/// owner is still alive is left running. Python processes in their own process
+/// groups stand in for workerd, and the dead owner is a real pid that has
+/// exited, not a made-up number.
 #[cfg(unix)]
 fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
     _harness: &ScenarioMutex<WorkerHarness>,
@@ -1325,8 +1329,11 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
     }
     fn write_record(fixture: &StandIn, owner: u32) -> Result<(), String> {
         let pid = fixture.child.id();
-        // Match the harness's platform birth-time record. The command includes
-        // this fixture's private state path, so PID reuse cannot prove ownership.
+        // Write the same identity the harness records for a runtime it starts:
+        // the process start time plus its full command line. The reaper only
+        // signals a pid whose current start time and command still match, and
+        // the command includes this fixture's private state path, so an
+        // unrelated process that later reuses the pid never matches.
         #[cfg(target_os = "macos")]
         let identity = {
             let output = Command::new("ps")

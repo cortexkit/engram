@@ -1,8 +1,10 @@
 # Replay with ckdev-mutate 0.9.5 from cortexkit/commons at
 # 73c7e66145e131eadffdd874c82d93548868b668. See MUTATIONS.md for setup and evidence.
-# Each replacement is an independent NON-VACUITY BREAK, not a production edit.
-# Keep runner defaults: budgets are set only from clean CI runners, never a desk Mac.
-# Real-Worker tests fail closed if their runtime is absent.
+# Each row's replacement deliberately breaks one safety guard in a scratch copy, to
+# prove the named test fails without it; none of them is a change to ship.
+# Keep runner defaults: time budgets are set only from measurements on clean CI
+# runners, never on a loaded desk Mac.
+# Real-Worker tests fail rather than skip if their runtime is absent.
 # A whole-target serial baseline of the engram-module bin (--test-threads=1,
 # about 437 tests) exceeded the default deadline on this Mac. Module rows run exact guards
 # without changing budgets or splitting the intentionally consolidated binaries.

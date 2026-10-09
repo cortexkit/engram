@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Behavioral regressions for operator tooling, without building or placing a binary."""
+"""Behaviour tests for the repository's release and CI tooling: scripts/stage-binary.sh,
+the .githooks pre-commit hook, scripts/check-train-preconditions.sh, the pinned
+worker-build installs, CI step order and cache keys, and RETENTION_TRACEABILITY.md's
+test references. They run the scripts against scratch copies and never build or
+place a daemon binary."""
 import json
 import os
 from pathlib import Path
