@@ -1146,3 +1146,17 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::routes_v2::session_routes::tests::attestation_replaces_a_full_root_set_with_a_disjoint_union"]
 expect_message = "attestation must replace full roots even with a disjoint union"
+
+[[control]]
+id = "session-expiry-fixture-ages-progress"
+guards = "Runtime expiry fixtures move the actual persisted cursor and wake, not only object rows"
+file = "engram-worker-harness/src/lib.rs"
+old = "if has_progress {"
+new = "if false /* NON-VACUITY BREAK */ && has_progress {"
+test_file = "engram-worker-harness/src/lib.rs"
+runner = "cargo"
+package = "engram-worker-harness"
+target = "--lib"
+select = "expected"
+expect_red = ["clock_tests::clock_shift_ages_claim_expiry_progress_and_preserves_nulls"]
+expect_message = "expiry progress wake must age with claims"

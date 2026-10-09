@@ -3310,6 +3310,12 @@ fn age_clock(connection: &Connection, by_ms: u64) -> Result<(), String> {
             .execute(statement, params![by])
             .map_err(|error| format!("age account clock: {statement}: {error}"))?;
     }
+    let has_progress = connection.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_session_claim_expiry_sweep'",[], |_| Ok(true)).optional().map_err(|error| error.to_string())?.unwrap_or(false);
+    if has_progress {
+        // The sweep compares its persisted wake and expiry cursor with the
+        // same clock as object claims. Age both so fixtures actually expire.
+        connection.execute("UPDATE v2_session_claim_expiry_sweep SET value=json_set(value,'$.wake_at',MAX(0,json_extract(value,'$.wake_at')-?1),'$.after[0]',MAX(0,json_extract(value,'$.after[0]')-?1))",params![by]).map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -4946,3 +4952,65 @@ mod response_diagnostic_tests {
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn clock_shift_ages_claim_expiry_progress_and_preserves_nulls() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE v2_objects(unreferenced_since INTEGER,claim_expiry INTEGER);
+            CREATE TABLE v2_generation_entries(state_at INTEGER);
+            CREATE TABLE v2_generations(published_at INTEGER);
+            CREATE TABLE v2_tasks(deadline INTEGER);
+            CREATE TABLE v2_reservations(created_at INTEGER,expires_at INTEGER);
+            CREATE TABLE v2_pins(created_at INTEGER,expires_at INTEGER);
+            CREATE TABLE v2_deletes(scheduled_at INTEGER);
+            CREATE TABLE v2_session_claim_expiry_sweep(id INTEGER PRIMARY KEY,value TEXT);
+            INSERT INTO v2_objects VALUES(NULL,1000);",
+            )
+            .unwrap();
+        let value = serde_json::json!({"after":(900,[7u8;16]),"held_seen":true,"wake_at":1000});
+        connection
+            .execute(
+                "INSERT INTO v2_session_claim_expiry_sweep VALUES(1,?1)",
+                [value.to_string()],
+            )
+            .unwrap();
+        age_clock(&connection, 250).unwrap();
+        let value: String = connection
+            .query_row(
+                "SELECT value FROM v2_session_claim_expiry_sweep",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let value: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(
+            value["wake_at"], 750,
+            "expiry progress wake must age with claims"
+        );
+        assert_eq!(value["after"][0], 650);
+        assert_eq!(value["after"][1], serde_json::json!(([7u8; 16])));
+        assert_eq!(value["held_seen"], true);
+        let nulls = serde_json::json!({"after":null,"held_seen":false,"wake_at":null});
+        connection
+            .execute(
+                "UPDATE v2_session_claim_expiry_sweep SET value=?1",
+                [nulls.to_string()],
+            )
+            .unwrap();
+        age_clock(&connection, 250).unwrap();
+        let value: String = connection
+            .query_row(
+                "SELECT value FROM v2_session_claim_expiry_sweep",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&value).unwrap(), nulls);
+    }
+}

@@ -2327,7 +2327,7 @@ fn expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_cla
         committed: None,
         provisional: None,
     });
-    sql.apply(&[hold.clone()]).unwrap();
+    sql.apply(std::slice::from_ref(&hold)).unwrap();
     mem.apply(&[hold]).unwrap();
     assert_eq!(
         sweep_reservations_page(&mut sql, wake).unwrap(),
