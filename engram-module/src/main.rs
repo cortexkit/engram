@@ -9781,10 +9781,13 @@ fn retry_session_root_rejection<T>(
             Err((code, message))
         };
     }
-    // A definite token-CAS rejection permits one publication rebuilt from
-    // retained WAL with fresh object ids/claim sequences, not a resend of its
-    // condemned object references. root_rebuild_pending records that attempt
-    // durably so another refusal after a restart stops the writer.
+    // The cloud refused the token update outright: it names a piece that is
+    // already being deleted, so nothing was committed. Allow exactly one
+    // retry, built from the WAL this machine still holds, with freshly
+    // uploaded pieces under new object ids, never a resend of the refused
+    // references. The recovery journal's root_rebuild_pending marker is
+    // written before the retry, so a second refusal, even after a restart,
+    // stops the writer instead of retrying again.
     let retried = attempt();
     if retried
         .as_ref()

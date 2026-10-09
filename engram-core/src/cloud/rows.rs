@@ -603,9 +603,12 @@ impl SessionSettleHold {
             {
                 return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
             }
-            // A later head may belong to another holder. Its own protection
-            // replaces these older sets; an occupied provisional sequence
-            // cannot subsequently commit a different token.
+            // The session head has moved past this holder's tokens, possibly
+            // through another holder. Whoever committed that later head holds
+            // its own settlement hold or roots for everything it names, so
+            // this holder's older sets protect nothing the head still needs.
+            // A provisional token whose sequence is now occupied can never
+            // commit, because a token CAS only accepts head seq + 1.
             self.provisional = None;
             self.committed = None;
         }
@@ -693,8 +696,11 @@ pub fn clear_settled_session_hold<S: AccountRows>(
         .is_some_and(|token| token.seq == seq)
         && hold.committed.as_ref().is_none_or(|token| token.seq < seq)
     {
-        // Delivery proves this provisional token was accepted even when the
-        // forwarding reply has not arrived. Preserve its seq for attestation.
+        // A settlement delivery for this sequence comes from the session
+        // object's outbox, which it writes only after committing the token.
+        // So the provisional token did commit, even if the account never saw
+        // the forward's reply. Promote it, so a later roots attestation can
+        // be checked against its sequence.
         hold.committed = hold.provisional.take();
     }
     Ok(vec![Effect::SetSessionSettleHold(hold)])

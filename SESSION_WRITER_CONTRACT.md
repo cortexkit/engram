@@ -55,18 +55,21 @@ union is already DeletePending or Deleted, so the head and settlement outbox
 are not committed. The writer verifies the confirmed head, removes only
 provably uncommitted upload/fold bindings, and rebuilds once with fresh claims
 from durable WAL/fallback bytes. It keeps claim watermarks and all local bytes.
-The fold-recovery journal persists `root_rebuild_pending` with invalidation:
-a restart resumes fresh publication rather than the refused plan, and another
-root refusal stops instead of granting a second rebuild.
+The fold-recovery journal records `root_rebuild_pending` in the same store
+transaction that drops the refused attempt's uncommitted upload and fold
+bindings: a restart resumes the fresh publication rather than the refused plan,
+and another root refusal stops instead of granting a second rebuild.
 
 A second refusal on the rebuilt publication stops that session's writer with
 `session_history_unrepairable`. Status and `ck health engram` name the session
 and report degraded health. Renewal and automatic writer/takeover ticks stop;
 the lease is not released and is left to lapse for operator intervention.
 The settlement hold protects every union object and finalized index descendant
-named by an accepted head until settlement transfers that protection to roots.
-A committed ancestor should therefore never become DeletePending: This stop therefore diagnoses a
-bug or pre-hold data, not a successful handoff. All local data is retained.
+named by an accepted head until settlement transfers that protection to roots,
+and claim expiry and delete claims both honour it. An object a committed head
+names therefore cannot become DeletePending while that head stands. Reaching
+this stop means a bug, or data written before holds existed, not a normal
+handoff. All local data is retained.
 
 The cloud keeps whatever a committed session head names until a later head
 replaces it or the account is purged. Before forwarding a token CAS, the account
@@ -111,8 +114,10 @@ CAS refusal, remains charged while DeletePending, and refunds only at deletion.
 holder's committed hold sequence and its per-device attestation watermark in
 the same transaction that replaces roots; an older request is refused with
 `session_attestation_stale`. The session DO also stores the per-device sequence
-with its root set. Publish-owned ids in the union are ignored by attestation;
-all valid ids with this session's provenance are retained.
+with its root set. A session union can also name objects owned by a backup
+publication rather than by this session, such as a folded publish commit;
+attestation ignores those, because their protection comes from the backup's
+own generation rows. All valid ids with this session's provenance are retained.
 
 `SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
 

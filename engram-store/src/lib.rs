@@ -4612,10 +4612,13 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Prepare a fresh publication after a definite token-CAS refusal. The
-    /// caller has verified the confirmed head and proved the pending plan is
-    /// absent from its signed ancestry. Only uncommitted bindings are removed;
-    /// WAL, fallback bytes and both durable sequence watermarks are retained.
+    /// Prepare a fresh session publication after the cloud refused a token
+    /// update outright (nothing committed). The caller has already checked
+    /// the cloud's confirmed head and that the refused fold plan is not in
+    /// that head's signed history. This drops only what the refused attempt
+    /// had bound but never committed: completed tail uploads and pending
+    /// claims beyond the confirmed sequence, and the pending fold plan. The
+    /// WAL, fallback bytes and both durable sequence watermarks stay.
     pub fn prepare_writer_root_rebuild(
         &self,
         session_ref: [u8; 16],
@@ -4648,9 +4651,10 @@ impl EngramStore {
                 }
             }
             conn.execute("DELETE FROM pending_tail_claims WHERE session_ref=?1 AND last_seq>?2", params![session_ref, sql_u64(confirmed_through)?])?;
-            // engram-module's fold-recovery journal records root_rebuild_pending.
-            // Commit that one-rebuild marker with binding invalidation so a
-            // restart cannot resume the refused plan or reset its retry limit.
+            // `journal` is engram-module's fold-recovery journal with its
+            // root_rebuild_pending marker set. Write it in the same transaction
+            // that drops the refused plan, so a restart can neither resume that
+            // plan nor forget that its one rebuild was already used.
             conn.execute("INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET pending_fold=NULL,fold_recovery_journal=excluded.fold_recovery_journal", params![session_ref, journal])?;
             Ok(())
         })?;
