@@ -710,6 +710,7 @@ impl EngramAccountDo {
                                 ready: true,
                                 wipe: None,
                                 candidates: Vec::new(),
+                                wrappers_only: false,
                             },
                         )
                         .await?;

@@ -454,8 +454,8 @@ pub(super) fn lost_forward(harness: &ScenarioMutex<WorkerHarness>) -> Result<(),
 
 pub(super) fn batch_floor_fresh(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let mut harness = harness.lock()?;
-    let account = V2Account::create(&harness, 0x36, 1_000_000)?;
-    let session = [0x36; 16];
+    let account = V2Account::create(&harness, 0x3a, 1_000_000)?;
+    let session = [0x3a; 16];
     let root = [0x66; 16];
     claim_upload(&account, session, root, 1)?;
     alarm(&account, session, true, false)?;
