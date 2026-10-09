@@ -412,8 +412,7 @@ impl EngramAccountDo {
                 || req.path().ends_with("/session-settle")
                 || req.path().ends_with("/reclamation")
                 || req.path().ends_with("/restore")
-                || req.path().contains("/session-index/")
-                || req.path().ends_with("/put-admission"));
+                || req.path().contains("/session-index/"));
         if ownership_request {
             let pending = self
                 .state

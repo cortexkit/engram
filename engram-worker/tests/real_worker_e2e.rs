@@ -6683,10 +6683,6 @@ fn purge_followup_refuses_reenrollment_until_sweep_finishes(
 ) -> Result<(), String> {
     let mut harness = harness.lock()?;
     let mut account = V2Account::create(&harness, 0x33, 1_000_000)?;
-    let object = [0xa2; 16];
-    let object_bytes = object_wire(account.id, object, 0xa2, ObjectType::Chunk);
-    let claims = vec![claim_for(object, ObjectType::Chunk, &object_bytes)];
-    let receipt = account.reserve_and_claim([0xa1; 16], now_ms() + 600_000, claims.clone())?;
     let expiry = purge_with_followup(&mut account)?;
     // Restart proves that the fence is the stored checkpoint, not a live Cell.
     harness.restart()?;
@@ -6708,16 +6704,6 @@ fn purge_followup_refuses_reenrollment_until_sweep_finishes(
         409,
         "purge_followup_pending",
         "pre-genesis wrapper is fenced",
-    )?;
-    assert_refusal(
-        &account.client.put_object(
-            &real_worker::hex(&object),
-            &object_bytes,
-            Some((&receipt, &claims)),
-        )?,
-        409,
-        "purge_followup_pending",
-        "receipted PUT is fenced",
     )?;
     assert_response(
         &account
