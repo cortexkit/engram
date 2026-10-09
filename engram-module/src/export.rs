@@ -474,6 +474,7 @@ mod transport_tests {
             agent_claims: Default::default(),
             agent_routes: Default::default(),
         };
+        let _kdf_slot = crate::test_support::kdf();
         state
             .enroll(&serde_json::json!({"localOnly": true}))
             .unwrap();

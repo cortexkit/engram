@@ -137,7 +137,7 @@ async fn apply_effects_and_bindings<B: rows_sql::SqlBackend + 'static>(
     bindings: Option<Vec<rows_sql::RosterKeyBinding>>,
 ) -> std::result::Result<(), rows_sql::RowsError> {
     account_do
-        .in_row_transaction(rows, move |write_rows| {
+        .in_ownership_transaction(rows, move |write_rows| {
             write_rows.apply(&effects)?;
             match &bindings {
                 Some(bindings) => write_rows.replace_roster_bindings(bindings),
@@ -634,7 +634,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let apply_before = phases.apply_ms.load(Ordering::SeqCst);
         let transaction_started = rows_sql::wall_clock_ms();
         let result = account_do
-            .in_row_transaction(rows, move |publish_rows| {
+            .in_ownership_transaction(rows, move |publish_rows| {
                 require_enrolled(&*publish_rows, &authenticated_device)?;
                 if publish_rows.registers()?.purging {
                     return Err(rows_sql::RowsError::Conflict("purge_in_progress".into()));

@@ -88,6 +88,15 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     // Hold only wrapper writers across the R2 await. Different locators share
     // an account cap; identical locators must never race different ciphertext.
     let _writer = account_do.wrapper_writer.lock().await;
+    let pending = account_do
+        .state
+        .storage()
+        .get::<super::super::purge_lifecycle::Followup>("purge_followup")
+        .await?
+        .is_some();
+    if let Err(error) = super::super::purge_lifecycle::refuse_ownership(pending) {
+        return wrapper_error(error);
+    }
     if let Err(error) = wrapper_effects(rows, &row) {
         return wrapper_error(error);
     }
@@ -134,6 +143,13 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
                 r2_class_a_ops: 1,
                 ..Default::default()
             });
+        if account_do
+            .env
+            .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+            .is_ok()
+        {
+            account_do.test_wrapper_put_pause.wait().await?;
+        }
         bucket
             .put(&key, body)
             .custom_metadata([("ct_b3".into(), hex(&row.wire_b3))])
@@ -142,8 +158,15 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     }
     // No ownership row or quota debit exists until R2 accepts the bytes.
     // Recheck after the await: purge or genesis may have changed admission.
+    if account_do
+        .env
+        .var(rows_sql::TEST_ROW_COUNTERS_BINDING)
+        .is_ok()
+    {
+        account_do.test_wrapper_commit_pause.wait().await?;
+    }
     let committed = account_do
-        .in_row_transaction(rows, move |page| {
+        .in_ownership_transaction(rows, move |page| {
             let effects = wrapper_effects(&*page, &row)?;
             page.apply(&effects)
         })

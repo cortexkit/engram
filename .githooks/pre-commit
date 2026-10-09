@@ -3,7 +3,13 @@
 # The workspace was fully normalized at the slice-A merge; this hook keeps
 # feature diffs free of formatting churn. Bypass (emergencies only):
 #   git commit --no-verify
-set -e
+set -eu
+# Export the index instead of hiding unstaged work with stash: an unstaged
+# formatting fix must not allow an unformatted staged blob into history.
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT HUP INT TERM
+git checkout-index --all --prefix="$snapshot/"
+cd "$snapshot"
 if ! cargo fmt --all -- --check >/dev/null 2>&1; then
     echo "pre-commit: rustfmt check failed. Run 'cargo fmt --all' and re-stage." >&2
     cargo fmt --all -- --check 2>&1 | head -20 >&2

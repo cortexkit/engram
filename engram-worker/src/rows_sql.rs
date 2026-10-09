@@ -2305,8 +2305,11 @@ pub struct SqlRows<B: SqlBackend> {
 }
 
 impl<B: SqlBackend> SqlRows<B> {
-    // Settlement holds are a session-only family. Unrelated routes must not
-    // create its tables, and a rolled-back first write must leave reads empty.
+    // Settlement holds protect the objects a session head the account has
+    // accepted but not yet settled names, so reclamation can't delete them
+    // while settlement is pending. Only session routes create these tables,
+    // so an account that never used sessions keeps none; and if the first
+    // write that would create them rolls back, reads must still see no holds.
     fn session_hold_schema_exists(&self) -> R<bool> {
         match self.counting.query_typed::<serde_json::Value>(
             "SELECT h.object_id FROM v2_session_hold_roots h,v2_session_hold_sets LIMIT 0",

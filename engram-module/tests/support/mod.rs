@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+#[path = "../../../engram-core/src/test_support.rs"]
+mod kdf_support;
+pub(crate) use kdf_support::kdf;
+
 use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
 
 use serde_json::Value;
@@ -18,42 +22,6 @@ use tokio::{
 pub(crate) const MODULE_ID: &str = "engram";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The executable tests run in place of cargo's `ck-engram` build.
-///
-/// On this machine a `ck-*` process name means a placed production binary, so
-/// a test module must never show up as `ck-engram` beside the live one. Tests
-/// run a `ckdev-engram` hard link to the same build instead; a hard link keeps
-/// the inode, so macOS does not scan it again. The link is refreshed whenever
-/// cargo has rebuilt the binary, and is published by rename so concurrent test
-/// processes never see a half-written file.
-pub(crate) fn ckdev_engram() -> &'static Path {
-    static LINK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    LINK.get_or_init(|| {
-        let built = Path::new(env!("CARGO_BIN_EXE_ck-engram"));
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ckdev");
-        std::fs::create_dir_all(&dir).expect("create the ckdev directory");
-        let link = dir.join("ckdev-engram");
-        if !same_file(built, &link) {
-            let staged = dir.join(format!("ckdev-engram.{}.tmp", process::id()));
-            let _ = std::fs::remove_file(&staged);
-            if std::fs::hard_link(built, &staged).is_err() {
-                // A different volume cannot hold a hard link.
-                std::fs::copy(built, &staged).expect("copy ck-engram to ckdev-engram");
-            }
-            std::fs::rename(&staged, &link).expect("publish ckdev-engram");
-        }
-        link
-    })
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
-}
 
 pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -211,7 +179,9 @@ fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
 }
 
 fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>) -> ModuleProcess {
-    let mut command = Command::new(ckdev_engram());
+    let mut command = Command::new(cortexkit_test_support::ckdev_binary(env!(
+        "CARGO_BIN_EXE_ck-engram"
+    )));
     command
         .arg("--subc")
         .arg(subc_connection_file)

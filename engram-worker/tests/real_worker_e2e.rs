@@ -272,6 +272,21 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge", "publish", "object"],
     ),
     (
+        "purge_followup_refuses_reenrollment_until_sweep_finishes",
+        purge_followup_refuses_reenrollment_until_sweep_finishes,
+        &["purge", "wrapper"],
+    ),
+    (
+        "purge_followup_preserves_pre_genesis_ownership",
+        purge_followup_preserves_pre_genesis_ownership,
+        &["purge", "wrapper"],
+    ),
+    (
+        "purge_followup_refuses_inflight_wrapper_commit",
+        purge_followup_refuses_inflight_wrapper_commit,
+        &["purge", "wrapper"],
+    ),
+    (
         "get_does_not_wait_for_a_failing_meter",
         get_does_not_wait_for_a_failing_meter,
         &["object", "wrapper"],
@@ -637,6 +652,9 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "state_capture_for_the_module_gc_status_matches_its_fixture"
         | "purge_drains_partial_hour_and_keeps_refused_facts"
         | "late_upload_sweep_preserves_new_account_objects"
+        | "purge_followup_refuses_reenrollment_until_sweep_finishes"
+        | "purge_followup_preserves_pre_genesis_ownership"
+        | "purge_followup_refuses_inflight_wrapper_commit"
         | "get_does_not_wait_for_a_failing_meter"
         | "session_and_reconstruction_usage_is_billed"
         | "purge_wipe_resumes_after_restart_with_bounded_slices"
@@ -1307,23 +1325,98 @@ fn required_runtime_mode_missing_exits_nonzero(
     Ok(())
 }
 
-/// The reaper must kill a runtime whose owning test process is gone and must
-/// leave a runtime whose owner is alive untouched. Both arms use `sleep`
-/// processes in their own process groups standing in for workerd, and the
-/// dead owner is a real pid that has exited, not a made-up number.
+/// The real-Worker harness reaps leftover workerd runtimes before it starts a
+/// new one: each
+/// runtime it launches leaves a record naming the test process that owns it,
+/// and a later harness kills any recorded runtime whose owner has exited. This
+/// checks both halves: a runtime whose owner is gone is killed, and one whose
+/// owner is still alive is left running. Python processes in their own process
+/// groups stand in for workerd, and the dead owner is a real pid that has
+/// exited, not a made-up number.
 #[cfg(unix)]
 fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
     _harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
-    fn spawn_group() -> Result<std::process::Child, String> {
-        let mut command = Command::new("sleep");
-        command.arg("300").process_group(0);
+    struct StandIn {
+        child: std::process::Child,
+        root: std::path::PathBuf,
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    fn spawn_group(root: std::path::PathBuf) -> Result<StandIn, String> {
+        let mut command = Command::new("python3");
         command
+            .args(["-u", "-c", "import time; print('ready'); time.sleep(300)"])
+            .arg(root.join("state"))
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let child = command
             .spawn()
-            .map_err(|error| format!("spawn sleep: {error}"))
+            .map_err(|error| format!("spawn stand-in runtime: {error}"))?;
+        let mut fixture = StandIn { child, root };
+        let mut ready = String::new();
+        BufReader::new(fixture.child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .map_err(|error| format!("wait for stand-in runtime: {error}"))?;
+        if ready.trim() != "ready" {
+            return Err("stand-in runtime did not start".into());
+        }
+        Ok(fixture)
+    }
+    fn write_record(fixture: &StandIn, owner: u32) -> Result<(), String> {
+        let pid = fixture.child.id();
+        // Write the same identity the harness records for a runtime it starts:
+        // the process start time plus its full command line. The reaper only
+        // signals a pid whose current start time and command still match, and
+        // the command includes this fixture's private state path, so an
+        // unrelated process that later reuses the pid never matches.
+        #[cfg(target_os = "macos")]
+        let identity = {
+            let output = Command::new("ps")
+                .env("LC_ALL", "C")
+                .args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "args="])
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err("cannot read fixture identity".into());
+            }
+            String::from_utf8(output.stdout)
+                .map_err(|error| error.to_string())?
+                .trim()
+                .to_owned()
+        };
+        #[cfg(target_os = "linux")]
+        let identity = {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_err(|error| error.to_string())?;
+            let start = stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                .ok_or("cannot read fixture birth time")?;
+            let args = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .map_err(|error| error.to_string())?
+                .replace('\0', " ");
+            format!("{start} {args}")
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let identity = String::new();
+        std::fs::write(
+            fixture.root.join("owner.json"),
+            serde_json::json!({
+                "owner_pid": owner, "worker_pgid": pid, "identity": identity
+            })
+            .to_string(),
+        )
+        .map_err(|error| format!("write fixture ownership record: {error}"))
     }
     fn alive(pid: u32) -> bool {
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
@@ -1339,6 +1432,9 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         ));
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("make fixture directory private: {error}"))?;
         Ok(dir)
     }
 
@@ -1351,43 +1447,26 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         .wait()
         .map_err(|error| format!("wait true: {error}"))?;
 
-    let mut orphan = spawn_group()?;
     let orphan_dir = harness_dir("orphan")?;
-    std::fs::write(
-        orphan_dir.join("owner.json"),
-        format!(
-            r#"{{"owner_pid":{dead_owner},"worker_pgid":{}}}"#,
-            orphan.id()
-        ),
-    )
-    .map_err(|error| format!("write orphan record: {error}"))?;
+    let mut orphan = spawn_group(orphan_dir.clone())?;
+    write_record(&orphan, dead_owner)?;
 
-    let mut live = spawn_group()?;
     let live_dir = harness_dir("live")?;
-    std::fs::write(
-        live_dir.join("owner.json"),
-        format!(
-            r#"{{"owner_pid":{},"worker_pgid":{}}}"#,
-            std::process::id(),
-            live.id()
-        ),
-    )
-    .map_err(|error| format!("write live record: {error}"))?;
+    let live = spawn_group(live_dir)?;
+    write_record(&live, std::process::id())?;
 
-    if !alive(orphan.id()) || !alive(live.id()) {
+    if !alive(orphan.child.id()) || !alive(live.child.id()) {
         return Err("precondition: both stand-in runtimes must be alive before reaping".into());
     }
 
     let reaped = real_worker::reap_orphaned_harnesses();
 
     let orphan_gone = orphan
+        .child
         .try_wait()
         .map_err(|error| format!("poll orphan: {error}"))?
         .is_some();
-    let live_alive = alive(live.id());
-    let _ = live.kill();
-    let _ = live.wait();
-    let _ = std::fs::remove_dir_all(&live_dir);
+    let live_alive = alive(live.child.id());
 
     if reaped < 1 {
         return Err(format!(
@@ -1395,7 +1474,6 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         ));
     }
     if !orphan_gone {
-        let _ = orphan.kill();
         return Err("runtime with a dead owner survived the reaper".into());
     }
     if orphan_dir.exists() {
@@ -3452,6 +3530,7 @@ fn purge_clears_every_v2_row_family_and_leaves_the_account_enrollable(
             return Err("residue reader found no v2 tables to count, so it proved nothing".into());
         }
     }
+    finish_followup(&account, receipt.expires_at)?;
     let reenrolled = V2Account::create(&harness, 0x6e, 4_000_000)?;
     let state = reenrolled.client.state(reenrolled.id)?;
     assert_response(&state, 200, "state read after re-enrolment")?;
@@ -6575,25 +6654,6 @@ fn late_upload_sweep_preserves_new_account_objects(
             "purge clears session alarms",
         )?;
         let new_id = [marker.wrapping_add(2); 16];
-        if reenroll {
-            let mut new = V2Account::create(&harness, marker, 1_000_000)?;
-            let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
-            let new_claims = vec![claim_for(new_id, ObjectType::Chunk, &new_wire)];
-            let receipt = new.reserve_and_claim(
-                [marker.wrapping_add(3); 16],
-                expiry + 600_000,
-                new_claims.clone(),
-            )?;
-            assert_response(
-                &new.client.put_object(
-                    &real_worker::hex(&new_id),
-                    &new_wire,
-                    Some((&receipt, &new_claims)),
-                )?,
-                200,
-                "new account's claimed upload",
-            )?;
-        }
         // Model a receipted PUT whose R2 write completes after the last purge
         // listing. The upload was admitted earlier; only its landing is delayed.
         let late_key = format!(
@@ -6633,11 +6693,257 @@ fn late_upload_sweep_preserves_new_account_objects(
         if old.r2_object(&object_id)?.is_some() {
             return Err("late pre-purge upload survived the final sweep".into());
         }
+        // The new account is created only after the final sweep has cleared
+        // the purge follow-up checkpoint; before that, ownership is refused.
+        if reenroll {
+            let mut new = V2Account::create(&harness, marker, 1_000_000)?;
+            let new_wire = object_wire(new.id, new_id, marker, ObjectType::Chunk);
+            let new_claims = vec![claim_for(new_id, ObjectType::Chunk, &new_wire)];
+            let receipt = new.reserve_and_claim(
+                [marker.wrapping_add(3); 16],
+                expiry + 600_000,
+                new_claims.clone(),
+            )?;
+            assert_response(
+                &new.client.put_object(
+                    &real_worker::hex(&new_id),
+                    &new_wire,
+                    Some((&receipt, &new_claims)),
+                )?,
+                200,
+                "new account's claimed upload after follow-up",
+            )?;
+        }
         if reenroll && old.r2_object(&new_id)?.is_none() {
             return Err("follow-up deleted the new account's owned upload".into());
         }
     }
     Ok(())
+}
+
+fn purge_with_followup(account: &mut V2Account) -> Result<u64, String> {
+    let expiry = now_ms() + 600_000;
+    let object = [0x72; 16];
+    let wire = object_wire(account.id, object, 0x72, ObjectType::Chunk);
+    account.reserve_and_claim(
+        [0x73; 16],
+        expiry,
+        vec![claim_for(object, ObjectType::Chunk, &wire)],
+    )?;
+    assert_response(
+        &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
+        200,
+        "request follow-up purge",
+    )?;
+    let wiped = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_response(&wiped, 200, "wipe account")?;
+    assert_equal(
+        wiped.json()?["complete"].as_bool(),
+        Some(true),
+        "wipe is ready",
+    )?;
+    Ok(expiry)
+}
+
+fn finish_followup(account: &V2Account, expiry: u64) -> Result<(), String> {
+    let swept = account.client.post_v2_with_header(
+        account.id,
+        "test-usage?quiet=1",
+        &serde_json::json!({"op":"followup"}),
+        V2Credential::AccountJwt,
+        "x-engram-test-now-ms",
+        &(expiry + 180_001).to_string(),
+    )?;
+    assert_response(&swept, 200, "final purge sweep")?;
+    assert_equal(swept.json()?["ran"].as_bool(), Some(true), "sweep ran")?;
+    let cleared = test_usage(account, serde_json::json!({"op":"followup"}))?;
+    assert_equal(
+        cleared["pending"].as_bool(),
+        Some(false),
+        "follow-up checkpoint cleared",
+    )
+}
+
+fn purge_followup_refuses_reenrollment_until_sweep_finishes(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x33, 1_000_000)?;
+    let expiry = purge_with_followup(&mut account)?;
+    // Restart the runtime first: the refusal below must come from the purge
+    // follow-up checkpoint in durable storage, not from in-memory state that
+    // a restart would lose.
+    harness.restart()?;
+    let locator = [0xa4; 32];
+    let mut wire = vec![0xa5; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    let attempted = account
+        .client
+        .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?;
+    if attempted.status == 200 {
+        finish_followup(&account, expiry)?;
+        let after = account
+            .client
+            .get_wrapper(&locator, V2Credential::AccountJwt)?;
+        return Err(format!("pre-genesis wrapper is fenced: expected HTTP 409 purge_followup_pending, got 200; swept wrapper HTTP {}", after.status));
+    }
+    assert_refusal(
+        &attempted,
+        409,
+        "purge_followup_pending",
+        "pre-genesis wrapper is fenced",
+    )?;
+    assert_response(
+        &account
+            .client
+            .get_wrapper(&locator, V2Credential::AccountJwt)?,
+        404,
+        "refused wrapper created no bytes",
+    )?;
+    for route in [
+        "lifecycle",
+        "publish",
+        "session",
+        "session-index/01010101010101010101010101010101/02020202020202020202020202020202/declare",
+    ] {
+        assert_refusal(
+            &account.client.post_v2(
+                account.id,
+                route,
+                &serde_json::json!({}),
+                if route == "lifecycle" {
+                    V2Credential::AccountJwt
+                } else {
+                    V2Credential::WorkerToken
+                },
+            )?,
+            409,
+            "purge_followup_pending",
+            route,
+        )?;
+    }
+    finish_followup(&account, expiry)?;
+    assert_response(
+        &account
+            .client
+            .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?,
+        200,
+        "wrapper bind after sweep",
+    )?;
+    V2Account::create(&harness, 0x33, 1_000_000)?;
+    let read = account
+        .client
+        .get_wrapper(&locator, V2Credential::AccountJwt)?;
+    assert_response(&read, 200, "re-enrolled wrapper survives")?;
+    assert_equal(read.body, wire, "re-enrolled wrapper bytes")
+}
+
+fn purge_followup_preserves_pre_genesis_ownership(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x34, 1_000_000)?;
+    let expiry = purge_with_followup(&mut account)?;
+    let locator = [0xa7; 32];
+    let mut wire = vec![0xa8; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    // Insert the wrapper's v2_wrappers row without creating an account, then
+    // place its bytes in R2. The final purge sweep must preserve keys with an
+    // owner even before genesis. Normal wrapper-bind requests are now refused
+    // until this sweep finishes, so this test seeds the row directly to test
+    // ownership lookup separately from that refusal. The real pre-genesis
+    // writer path is covered by edge_bootstrap_wrappers_are_charged_at_genesis.
+    test_usage(
+        &account,
+        serde_json::json!({"op":"seed_followup_wrapper", "row":{
+            "locator":locator, "wire_b3":blake3::hash(&wire).as_bytes(), "wire_len":wire.len()
+        }}),
+    )?;
+    harness.put_r2_fixture(
+        &format!(
+            "{}/wrapper/{}",
+            real_worker::hex(&account.id),
+            real_worker::hex(&locator)
+        ),
+        &wire,
+    )?;
+    assert_response(
+        &account.client.state(account.id)?,
+        404,
+        "ownership exists before genesis",
+    )?;
+    finish_followup(&account, expiry)?;
+    let read = account
+        .client
+        .get_wrapper(&locator, V2Credential::AccountJwt)?;
+    assert_response(&read, 200, "pre-genesis ownership must preserve wrapper")?;
+    assert_equal(read.body, wire, "owned pre-genesis wrapper bytes")
+}
+
+fn purge_pause(account: &V2Account, stage: &str, armed: Option<bool>) -> Result<bool, String> {
+    let response = test_usage(
+        account,
+        serde_json::json!({"op":"purge_pause", "stage":stage, "armed":armed}),
+    )?;
+    Ok(response["entered"].as_bool() == Some(true))
+}
+
+fn purge_followup_refuses_inflight_wrapper_commit(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x35, 1_000_000)?;
+    let locator = [0xaa; 32];
+    let mut wire = vec![0xab; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    purge_pause(&account, "wrapper_put", Some(true))?;
+    purge_pause(&account, "wrapper_commit", Some(true))?;
+    let writer_client = harness.client_for_account(account.id)?;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let writer =
+            scope.spawn(|| writer_client.put_wrapper(&locator, &wire, V2Credential::AccountJwt));
+        wait_for(&account, "writer passed entry", |a| {
+            purge_pause(a, "wrapper_put", None)
+        })?;
+        let expiry = purge_with_followup(&mut account)?;
+        purge_pause(&account, "wrapper_put", Some(false))?;
+        wait_for(&account, "late PUT landed", |a| {
+            purge_pause(a, "wrapper_commit", None)
+        })?;
+        purge_pause(&account, "followup_delete", Some(true))?;
+        let sweep_account = &account;
+        let sweep = scope.spawn(move || finish_followup(sweep_account, expiry));
+        wait_for(&account, "sweep selected delete set", |a| {
+            purge_pause(a, "followup_delete", None)
+        })?;
+        purge_pause(&account, "wrapper_commit", Some(false))?;
+        let result = writer.join().map_err(|_| "writer panicked")??;
+        // Always release the sweep before reporting an assertion failure.
+        purge_pause(&account, "followup_delete", Some(false))?;
+        sweep.join().map_err(|_| "sweep panicked")??;
+        assert_refusal(
+            &result,
+            409,
+            "purge_followup_pending",
+            "in-flight writer cannot commit ownership",
+        )?;
+        assert_response(
+            &account
+                .client
+                .get_wrapper(&locator, V2Credential::AccountJwt)?,
+            404,
+            "refused in-flight upload was removed",
+        )?;
+        Ok(())
+    })?;
+    let rows = harness.account_rows(account.id, "SELECT count(*) FROM v2_wrappers")?;
+    assert_equal(
+        rows,
+        vec![vec![Some("0".into())]],
+        "refused writer leaves no ownership",
+    )
 }
 
 fn get_does_not_wait_for_a_failing_meter(

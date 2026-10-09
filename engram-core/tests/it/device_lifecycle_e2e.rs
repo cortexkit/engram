@@ -10,6 +10,7 @@ use engram_core::signed_req::{self, sign_req, Operation, ReqError};
 use engram_core::wrapper::ArgonParams;
 
 fn genesis() -> (engram_core::account::GenesisOutput, SigningKey) {
+    let _kdf_slot = crate::test_support::kdf();
     let entropy = GenesisEntropy {
         bmk: [0x42; 32],
         device_seed: [0x11; 32],

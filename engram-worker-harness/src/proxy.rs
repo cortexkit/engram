@@ -78,9 +78,6 @@ impl RecordingProxy {
     pub fn start(upstream: String) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|error| format!("bind recording proxy: {error}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("configure recording proxy: {error}"))?;
         let address = listener
             .local_addr()
             .map_err(|error| format!("read recording proxy address: {error}"))?;
@@ -101,30 +98,18 @@ impl RecordingProxy {
             thread::Builder::new()
                 .name("engram-e2e-proxy".into())
                 .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                let client = client.clone();
-                                let upstream = upstream.clone();
-                                let log = Arc::clone(&log);
-                                let rule = Arc::clone(&rule);
-                                let fault_rule = Arc::clone(&fault_rule);
-                                thread::spawn(move || {
-                                    let _ = serve_one(
-                                        stream,
-                                        &client,
-                                        &upstream,
-                                        &log,
-                                        &rule,
-                                        &fault_rule,
-                                    );
-                                });
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(_) => break,
+                    while let Ok((stream, _)) = listener.accept() {
+                        if stop.load(Ordering::Acquire) {
+                            break;
                         }
+                        let client = client.clone();
+                        let upstream = upstream.clone();
+                        let log = Arc::clone(&log);
+                        let rule = Arc::clone(&rule);
+                        let fault_rule = Arc::clone(&fault_rule);
+                        thread::spawn(move || {
+                            let _ = serve_one(stream, &client, &upstream, &log, &rule, &fault_rule);
+                        });
                     }
                 })
                 .map_err(|error| format!("start recording proxy thread: {error}"))?
@@ -167,6 +152,8 @@ impl RecordingProxy {
 impl Drop for RecordingProxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Publish shutdown before waking the blocking accept.
+        let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take() {
             let _ = crate::join_test_thread(thread);
         }

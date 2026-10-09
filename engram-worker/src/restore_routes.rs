@@ -68,7 +68,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         RestoreRequest::Release { .. } => None,
     };
     let admitted = account_do
-        .in_row_transaction(rows, move |page| {
+        .in_ownership_transaction(rows, move |page| {
             require_enrolled(&*page, &caller.expect("caller checked"))?;
             match &request {
                 RestoreRequest::Set { device, rank, .. } => {

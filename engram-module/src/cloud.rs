@@ -4433,6 +4433,21 @@ mod tests {
         )
     }
 
+    #[test]
+    fn wrapper_put_preserves_purge_followup_pending_conflict() {
+        let (target, server) = upload_server(vec![UploadReply::Http(
+            409,
+            r#"{"code":"purge_followup_pending"}"#,
+        )]);
+        let error = target.put_wrapper(&[0xab; 32], b"wrapper").unwrap_err();
+        assert!(
+            matches!(&error, CloudError::Rejected(409, body)
+            if body.contains("purge_followup_pending")),
+            "{error:?}"
+        );
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
+    }
+
     fn put_test_object(target: &CloudTarget) -> Result<u32, CloudError> {
         target.put_publish_object(
             &[0xA1; 16],

@@ -17538,6 +17538,9 @@ fn install_health_refresh(
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -17548,12 +17551,14 @@ mod tests {
 
     #[test]
     fn the_persisted_root_is_accepted_at_its_own_sequence_number() {
+        let _kdf_slot = crate::test_support::kdf();
         assert!(check_persisted_root(&chain_hashes(5), 3, [3; 32]).is_ok());
         assert!(check_persisted_root(&chain_hashes(5), 4, [4; 32]).is_ok());
     }
 
     #[test]
     fn a_head_saved_ahead_of_its_sequence_number_is_repaired_not_refused() {
+        let _kdf_slot = crate::test_support::kdf();
         // A sync stored the head of record 4, then failed before storing that
         // record's sequence number, so the stored sequence number is still 2.
         assert!(check_persisted_root(&chain_hashes(5), 2, [4; 32]).is_ok());
@@ -17562,6 +17567,7 @@ mod tests {
 
     #[test]
     fn a_served_chain_that_rolled_back_past_the_persisted_root_is_refused() {
+        let _kdf_slot = crate::test_support::kdf();
         let refused = |chain: &[[u8; 32]], seq, head| {
             check_persisted_root(chain, seq, head)
                 .expect_err("rollback evidence must be refused")
@@ -17596,6 +17602,7 @@ mod tests {
 
     #[test]
     fn retention_policy_params_accept_worker_range_and_reject_zero_by_field() {
+        let _kdf_slot = crate::test_support::kdf();
         assert_eq!(
             retention_policy_params(&json!({"keepGenerations": 30, "keepDays": 30})).unwrap(),
             (30, Some(30))
@@ -17624,6 +17631,7 @@ mod tests {
     /// deadline bounds a hang, rather than asserting teardown speed.
     #[test]
     fn the_module_exits_promptly_while_blocking_work_is_still_running() {
+        let _kdf_slot = crate::test_support::kdf();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -17657,6 +17665,7 @@ mod tests {
     /// constructor that reported some other number would be caught.
     #[test]
     fn manifest_provenance_declares_wire_version_schema_head_and_the_built_commit() {
+        let _kdf_slot = crate::test_support::kdf();
         let wire = serde_json::to_value(manifest("engram")).unwrap();
         let provenance = &wire["provenance"];
         assert!(
@@ -17708,6 +17717,7 @@ mod tests {
     /// exact `clean` stamp attests the commit.
     #[test]
     fn build_stamps_map_to_attested_declined_or_absent_commit() {
+        let _kdf_slot = crate::test_support::kdf();
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let declared = |revision, tree| {
             serde_json::to_value(
@@ -17736,6 +17746,7 @@ mod tests {
     /// about one rather than guessing.
     #[test]
     fn hello_presents_the_startup_nonce_and_declares_its_source() {
+        let _kdf_slot = crate::test_support::kdf();
         use subc_protocol::manifest::LaunchNonceSource;
         let config = |launch_nonce| ModuleConfig {
             connection_file_path: PathBuf::from("unused"),
@@ -17800,6 +17811,7 @@ mod tests {
 
     #[test]
     fn an_unanswered_version_preflight_is_re_asked_and_a_refusal_is_not() {
+        let _kdf_slot = crate::test_support::kdf();
         // Arm 1: two transport-level failures then a good answer. The publish
         // behind this must proceed -- a dropped connection says nothing about
         // the worker's version, so treating it as a refusal loses a whole
@@ -17881,6 +17893,7 @@ mod tests {
 
     #[test]
     fn bounded_saturation_history_preserves_status_output() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = three_published_generations();
         let mut rows = state
             .store
@@ -17936,6 +17949,7 @@ mod tests {
 
     #[test]
     fn fresh_capture_phase_renders_running_then_completed_outcome() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, _source, _descriptor) = backup_test_fixture();
         let store = state.store.as_ref().unwrap();
         store.record_capture_phase("staging").unwrap();
@@ -17960,6 +17974,7 @@ mod tests {
 
     #[test]
     fn saturation_status_renders_insufficient_data_as_unknown_not_zero() {
+        let _kdf_slot = crate::test_support::kdf();
         let rows = [engram_store::GenerationRow {
             device_seq: 1,
             pub_id: [1; 16],
@@ -17999,6 +18014,7 @@ mod tests {
 
     #[test]
     fn saturation_classification_reports_saturated_and_gated_states() {
+        let _kdf_slot = crate::test_support::kdf();
         let samples = [
             engram_core::saturation::GenerationMeasurement {
                 captured_at: 0,
@@ -18031,6 +18047,7 @@ mod tests {
 
     #[test]
     fn saturation_status_does_not_fallback_when_latest_manifest_is_swept() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = three_published_generations();
         let mut rows = state
             .store
@@ -18057,6 +18074,7 @@ mod tests {
 
     #[test]
     fn saturation_status_uses_swept_history_when_latest_manifest_is_readable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = three_published_generations();
         let mut rows = state
             .store
@@ -18121,6 +18139,7 @@ mod tests {
 
     #[test]
     fn generation_closure_status_calls_generation_closure_over_cap_without_a_second_count() {
+        let _kdf_slot = crate::test_support::kdf();
         let entries = std::collections::BTreeMap::from([
             ("alpha".to_string(), 30_000),
             ("beta".to_string(), 20_000),
@@ -18157,6 +18176,7 @@ mod tests {
     /// the status never shows headroom the gate will not grant.
     #[test]
     fn generation_closure_gate_and_status_use_the_declaration_object_cap() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::client_ops::{PUBLICATION_EFFECTIVE_OBJECT_LIMIT, PUBLICATION_OBJECT_CAP};
         const {
             assert!(
@@ -18220,6 +18240,7 @@ mod tests {
 
     #[test]
     fn generation_closure_status_includes_the_unpublished_latest_row() {
+        let _kdf_slot = crate::test_support::kdf();
         let published = budget_row(
             1,
             0,
@@ -18245,6 +18266,7 @@ mod tests {
 
     #[test]
     fn generation_closure_status_does_not_duplicate_the_published_latest_row() {
+        let _kdf_slot = crate::test_support::kdf();
         let first_entries = std::collections::BTreeMap::from([("growing".to_string(), 100)]);
         let second_entries = std::collections::BTreeMap::from([("growing".to_string(), 200)]);
         let rows = [
@@ -18260,6 +18282,7 @@ mod tests {
 
     #[test]
     fn generation_closure_horizon_unknown_preserves_no_false_zero_rules() {
+        let _kdf_slot = crate::test_support::kdf();
         let legacy = budget_row(1, 0, None, None);
         let rendered = generation_closure_status(&[legacy], None);
         assert_eq!(rendered["used"], serde_json::Value::Null);
@@ -18279,6 +18302,7 @@ mod tests {
 
     #[test]
     fn generation_closure_horizon_not_growing_is_exact() {
+        let _kdf_slot = crate::test_support::kdf();
         let entries = std::collections::BTreeMap::from([("flat".to_string(), 500)]);
         let rows = [
             budget_row(1, 0, Some(500), Some(entries.clone())),
@@ -18291,6 +18315,7 @@ mod tests {
 
     #[test]
     fn generation_closure_horizon_counting_down_contains_days() {
+        let _kdf_slot = crate::test_support::kdf();
         let rows = [
             budget_row(
                 1,
@@ -18324,6 +18349,7 @@ mod tests {
     /// fixture (hex) encodings, and garbage fails closed.
     #[test]
     fn account_identity_is_adopted_from_jwt_sub() {
+        let _kdf_slot = crate::test_support::kdf();
         let payload = |sub: &str| {
             let body = serde_json::json!({ "sub": sub }).to_string();
             format!("h.{}.s", engram_core::jwt::b64url_encode(body.as_bytes()))
@@ -18346,6 +18372,7 @@ mod tests {
     /// metrics rather than a hardcoded startup string.
     #[tokio::test]
     async fn an_undecodable_control_request_is_refused_and_the_loop_keeps_serving() {
+        let _kdf_slot = crate::test_support::kdf();
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
         let control = |corr: u64, body: Vec<u8>| {
             Frame::build_with_version(
@@ -18429,6 +18456,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_scoped_bind_is_refused() {
+        let _kdf_slot = crate::test_support::kdf();
         let frame = management_bind_frame(
             json!({"kind": "direct"}),
             json!({
@@ -18445,6 +18473,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_reserved_bind_is_refused() {
+        let _kdf_slot = crate::test_support::kdf();
         for module_id in ["alfonso", "quota", "engram"] {
             let frame = management_bind_frame(
                 json!({"kind": "reserved", "module_id": module_id}),
@@ -18460,6 +18489,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_direct_unscoped_bind_is_acked_and_serves_status() {
+        let _kdf_slot = crate::test_support::kdf();
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
         let state = Arc::new(EngramState::default());
         let bind = management_bind_frame(json!({"kind": "direct"}), serde_json::Value::Null);
@@ -18498,6 +18528,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_returns_store_backed_state() {
+        let _kdf_slot = crate::test_support::kdf();
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
         let request = ModuleControlRequest::HealthCheck {};
         let frame = Frame::build_with_version(
@@ -18546,6 +18577,7 @@ mod tests {
 
     #[test]
     fn health_settles_an_unevaluated_gate_from_the_failure_streak() {
+        let _kdf_slot = crate::test_support::kdf();
         // The scheduler measures the gate only on a tick where a capture is
         // due, so under a daily cadence the gate sits unevaluated for most of
         // the day. Below the ceiling it cannot hold, and health must say ok.
@@ -18596,6 +18628,7 @@ mod tests {
 
     #[test]
     fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.record_capture_failure_gate_evaluation(false);
         let store = state.store.as_ref().expect("fixture store");
@@ -18766,6 +18799,7 @@ mod tests {
     /// mechanism.
     #[test]
     fn health_line_leads_with_publish_staleness_when_captures_keep_running() {
+        let _kdf_slot = crate::test_support::kdf();
         let five_days = 5 * 24 * 60 * 60;
         let (path, state) = publish_staleness_fixture(Some(five_days), BACKPRESSURE_CAPTURE_LIMIT);
         state.refresh_health_cache();
@@ -18843,6 +18877,7 @@ mod tests {
     /// never reached the cloud).
     #[test]
     fn publish_staleness_never_published_reads_as_absence_not_age() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = publish_staleness_fixture(None, 1);
         state.refresh_health_cache();
 
@@ -18883,6 +18918,7 @@ mod tests {
     /// current, so the surface must raise nothing.
     #[test]
     fn publish_and_capture_fresh_raise_no_publish_alarm() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = publish_staleness_fixture(Some(0), 0);
         state.refresh_health_cache();
 
@@ -18907,6 +18943,7 @@ mod tests {
 
     #[test]
     fn daily_capture_and_publish_remain_healthy_at_23_hours() {
+        let _kdf_slot = crate::test_support::kdf();
         let age_secs = 23 * 60 * 60;
         let (path, state) = publish_staleness_fixture(Some(age_secs), 0);
         let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
@@ -18935,6 +18972,7 @@ mod tests {
     /// existing surface already reports.
     #[test]
     fn fresh_publish_does_not_mask_stalled_captures() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = publish_staleness_fixture(Some(0), 0);
         // Backdate the only generation's CAPTURE to five days ago; its
         // publish time stays now.
@@ -18976,6 +19014,7 @@ mod tests {
     /// hard-coded or the refresh stops restamping.
     #[test]
     fn health_snapshot_age_tracks_staleness_and_resets_on_refresh() {
+        let _kdf_slot = crate::test_support::kdf();
         let state = EngramState::default();
         state.refresh_health_cache();
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -19002,6 +19041,7 @@ mod tests {
     /// snapshot and the age assertion fails by name.
     #[test]
     fn health_refresh_keeps_the_previous_snapshot_when_the_store_is_unreadable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.refresh_health_cache();
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -19103,6 +19143,7 @@ mod tests {
     /// denominator must render as `?` rather than a fabricated number.
     #[test]
     fn health_line_reports_an_interrupted_publish_from_the_durable_rows() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
@@ -19190,6 +19231,7 @@ mod tests {
     /// gen=1 assertions fail by name.
     #[test]
     fn in_flight_follows_the_live_reservation_not_the_newest_staged_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
@@ -19250,6 +19292,7 @@ mod tests {
     /// assertion by name.
     #[test]
     fn publish_idle_is_stated_explicitly_after_a_publish_completes() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         let expires_at = test_now_unix_ms() + 12 * 60 * 60 * 1000;
@@ -19303,6 +19346,7 @@ mod tests {
     /// refresh.
     #[test]
     fn a_lapsed_reservation_does_not_read_as_an_in_flight_publish() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         interrupted_publish_fixture(&state, 1, 2, 1);
@@ -19526,6 +19570,7 @@ mod tests {
     /// marker leaves the snapshot at 0 and the uploaded assertions fail.
     #[test]
     fn an_in_flight_publish_reports_loop_progress_matching_the_store() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         let store = state.store.as_ref().unwrap();
@@ -19701,6 +19746,7 @@ mod tests {
     /// typed not_enrolled error (never a fake success).
     #[tokio::test]
     async fn status_honest_and_mutates_refuse() {
+        let _kdf_slot = crate::test_support::kdf();
         let state = Arc::new(EngramState::default());
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
 
@@ -19745,6 +19791,7 @@ mod tests {
 
     #[test]
     fn status_derives_rechunk_marker_until_fixed_policy_publishes() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let store = state.store.as_ref().unwrap();
@@ -19850,6 +19897,7 @@ mod tests {
     /// therefore cannot replace the state of the capture that owns the guard.
     #[test]
     fn busy_refusal_preserves_running_capture_latch() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let store = state.store.as_ref().expect("fixture store");
@@ -19931,6 +19979,7 @@ mod tests {
     /// in a single chunk and the test would prove nothing about chunking.
     #[test]
     fn a_pagedb_scale_dedup_map_persists_and_reloads() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::envelope::{wire_cap, ObjectContext, ObjectType};
 
         let (path, state) = ceremony_test_state();
@@ -20002,6 +20051,7 @@ mod tests {
 
     #[test]
     fn failed_dedup_map_store_write_keeps_prior_map_and_capture_proceeds() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::envelope::{ObjectContext, ObjectType};
 
         let (path, state) = ceremony_test_state();
@@ -20052,6 +20102,7 @@ mod tests {
 
     #[test]
     fn capture_attempts_latch_and_classify_by_outcome() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let store = state.store.as_ref().expect("fixture store");
@@ -20127,6 +20178,7 @@ mod tests {
 
     #[test]
     fn standing_capture_cost_preserves_absence_zero_and_between_attempt_rate() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let store = state.store.as_ref().unwrap();
@@ -20248,6 +20300,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_failure_ceiling_stops_capture_until_environment_recovers() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, valid_descriptor) = backup_test_fixture();
         let missing_descriptor = path.join("temporarily-missing-catalog.json");
         let valid_descriptor_bytes = std::fs::read(&valid_descriptor).unwrap();
@@ -20393,6 +20446,7 @@ mod tests {
     /// was built for ran 122 times and cost ~504 GB read and ~1.54 TB written.
     #[test]
     fn a_hand_driven_capture_failure_keeps_the_ceiling_armed() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, _descriptor) = backup_test_fixture();
         // The standing fault: a descriptor that is not on the box. It refuses
         // every capture at the same point and it is already in place when the
@@ -20458,6 +20512,7 @@ mod tests {
     /// hand-driven attempt.
     #[test]
     fn editing_the_capture_contract_clears_the_armed_ceiling() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, fixture_descriptor) = backup_test_fixture();
         let deployed_descriptor = std::fs::read(&fixture_descriptor).unwrap();
         let descriptor = path.join("undeployed-capture-catalog.json");
@@ -20523,6 +20578,7 @@ mod tests {
     /// it is never locked out, and a success clears it like any other.
     #[test]
     fn a_hand_driven_streak_arms_the_ceiling_only_for_the_unattended_lane() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, fixture_descriptor) = backup_test_fixture();
         let deployed_descriptor = std::fs::read(&fixture_descriptor).unwrap();
         let descriptor = path.join("undeployed-capture-catalog.json");
@@ -20596,6 +20652,7 @@ mod tests {
     /// asserts is gone.
     #[test]
     fn no_capture_environment_parameter_survives_in_the_crate() {
+        let _kdf_slot = crate::test_support::kdf();
         let needle = format!("__{}{}", "schedulerCapture", "Environment");
         let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         let mut offenders: Vec<String> = Vec::new();
@@ -20637,6 +20694,7 @@ mod tests {
     /// bytes, so only a count can tell one walk from two.
     #[tokio::test]
     async fn a_scheduler_tick_derives_the_capture_environment_once() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, _descriptor) = backup_test_fixture();
         // A failing capture, because the witness is written for failures -- the
         // streak is what it qualifies -- and because a failure is the case the
@@ -20692,6 +20750,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_persists_skips_after_discarding_the_capture_reply() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         std::fs::write(
             &descriptor,
@@ -20771,6 +20830,7 @@ mod tests {
     /// surface could separate the two. The phase is what separates them.
     #[test]
     fn a_running_capture_is_distinguishable_from_a_stalled_one() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let store = state.store.as_ref().expect("fixture store");
@@ -20867,6 +20927,7 @@ mod tests {
 
     #[test]
     fn capture_failure_after_guard_acquisition_is_latched() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, _) = backup_test_fixture();
         let store = state.store.as_ref().expect("fixture store");
         store
@@ -20911,6 +20972,7 @@ mod tests {
 
     #[test]
     fn successful_capture_clears_phase_and_resets_failure_streak() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let store = state.store.as_ref().expect("fixture store");
         store
@@ -20956,6 +21018,7 @@ mod tests {
     /// operator staring at a streak has nothing but this row either.
     #[tokio::test]
     async fn scheduler_and_management_captures_are_attributed_to_different_callers() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let state = Arc::new(state);
 
@@ -21057,6 +21120,7 @@ mod tests {
 
     #[test]
     fn iso_utc_from_ms_matches_the_workers_iso_strings() {
+        let _kdf_slot = crate::test_support::kdf();
         assert_eq!(iso_utc_from_ms(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc_from_ms(951_782_400_000), "2000-02-29T00:00:00Z");
         assert_eq!(iso_utc_from_ms(1_700_000_000_999), "2023-11-14T22:13:20Z");
@@ -21076,6 +21140,7 @@ mod tests {
 
     #[test]
     fn gc_status_renders_every_reclamation_field_of_a_captured_state() {
+        let _kdf_slot = crate::test_support::kdf();
         let state = captured_state("populated");
         let gc = gc_status_from_state("acct".into(), &state);
         assert_eq!(keys(&gc), GC_KEYS.into_iter().collect());
@@ -21184,6 +21249,7 @@ mod tests {
 
     #[test]
     fn product_status_preserves_current_totals_coverage_and_unknowns() {
+        let _kdf_slot = crate::test_support::kdf();
         let mut state = captured_state("populated");
         state["usage"]["product"]["uploaded_bytes"] = json!({
             "current_hour": "2026-01-01T01:00:00Z", "quantity": "123",
@@ -21205,6 +21271,7 @@ mod tests {
 
     #[test]
     fn gc_status_exposes_held_ledger_refusal() {
+        let _kdf_slot = crate::test_support::kdf();
         let mut state = captured_state("populated");
         assert_eq!(
             gc_status_from_state("acct".into(), &state)["metering"]["ledgerRefused"],
@@ -21220,6 +21287,7 @@ mod tests {
 
     #[test]
     fn gc_status_shows_an_unset_retention_policy_as_absent_not_zero() {
+        let _kdf_slot = crate::test_support::kdf();
         let state = captured_state("unset_policy");
         // How the Worker spells "no policy": 0 generations and a null age.
         assert_eq!(state["retention_keep_generations"], json!(0));
@@ -21245,6 +21313,7 @@ mod tests {
 
     #[test]
     fn gc_status_reports_no_numbers_when_the_state_read_fails() {
+        let _kdf_slot = crate::test_support::kdf();
         // Every key the populated rendering carries must be present and null
         // in the failure rendering, so a field added to one and not the other
         // fails here.
@@ -21313,6 +21382,7 @@ mod tests {
 
     #[test]
     fn backup_status_reports_the_caller_beside_the_failure_streak() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, _) = backup_test_fixture();
         let store = state.store.as_ref().expect("fixture store");
         store
@@ -21605,6 +21675,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_colliding_normalized_keys_before_work_or_journal() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let generation = stage_historical_colliding_manifest(&state);
         let data_dir = state.keystore.as_ref().unwrap().data_dir();
@@ -21647,6 +21718,7 @@ mod tests {
 
     #[test]
     fn status_reports_new_objects_and_bytes_for_filetree_packed_and_pagedb_entries() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let module_dir = data_home.join("demo");
         std::fs::create_dir_all(&module_dir).unwrap();
@@ -21854,6 +21926,7 @@ mod tests {
 
     #[test]
     fn status_renders_null_not_zero_for_pre_migration_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let generation = stage_historical_colliding_manifest(&state);
         let store = state.store.as_ref().unwrap();
@@ -21913,6 +21986,7 @@ mod tests {
     /// captureOnly run and only fires later, at publish, against the cloud.
     #[test]
     fn a_device_with_no_published_head_captures_against_an_empty_reusable_set() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::envelope::{ObjectContext, ObjectType};
 
         let (data_home, state) = fleet_backup_test_fixture();
@@ -22010,6 +22084,7 @@ mod tests {
 
     #[test]
     fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let entries = [
             ("broca-wals", "broca/session-wals", 0x11),
@@ -22066,6 +22141,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_existing_target_refuses_restore_and_preserves_original_bytes() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         let target = live_entry.join("data.bin");
         let original = b"the user's only original";
@@ -22097,6 +22173,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_existing_target_makes_dry_run_fail_with_path_and_reason() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         let target = live_entry.join("data.bin");
         let original = b"the user's dry-run original";
@@ -22124,6 +22201,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_live_tree_refuses_restore_and_preserves_live_only_bytes() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = empty_restore_safety_fixture();
         let live_only = live_entry.join("extra");
         let mut unreadable = UnreadablePathGuard::new(&target_root);
@@ -22153,6 +22231,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_live_tree_makes_dry_run_fail_with_path_and_reason() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = empty_restore_safety_fixture();
         let live_only = live_entry.join("extra");
         let mut unreadable = UnreadablePathGuard::new(&target_root);
@@ -22177,6 +22256,7 @@ mod tests {
 
     #[test]
     fn absent_live_tree_restores_without_overwrite_or_delete_plan() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         std::fs::remove_dir_all(&target_root).unwrap();
 
@@ -22210,6 +22290,7 @@ mod tests {
 
     #[test]
     fn preinstall_overwrite_refusal_preserves_conflicts_and_removes_work_tree() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
         std::fs::write(live_entry.join("data.bin"), b"newer backed-up path").unwrap();
 
@@ -22249,6 +22330,7 @@ mod tests {
 
     #[test]
     fn preinstall_dry_run_preserves_report_and_removes_work_tree() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
 
         let result = state
@@ -22287,6 +22369,7 @@ mod tests {
 
     #[test]
     fn explicit_overwrite_without_backup_permanently_deletes_live_only_file() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
 
         let result = state
@@ -22314,6 +22397,7 @@ mod tests {
 
     #[test]
     fn real_restore_error_after_install_preserves_work_directory_and_undo_tree() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
         let original = b"the only pre-restore copy";
         std::fs::write(live_entry.join("data.bin"), original).unwrap();
@@ -22363,6 +22447,7 @@ mod tests {
 
     #[test]
     fn restore_journal_write_failures_have_their_own_code_and_preserve_originals() {
+        let _kdf_slot = crate::test_support::kdf();
         for failed_state in [
             "prepared",
             "installing",
@@ -22418,6 +22503,7 @@ mod tests {
 
     #[test]
     fn real_restore_preserves_work_directory_and_pre_restore_backup() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
 
         let result = state
@@ -22531,6 +22617,7 @@ mod tests {
 
     #[test]
     fn target_sibling_journal_recovers_every_crash_state_and_expires_backups() {
+        let _kdf_slot = crate::test_support::kdf();
         for (index, phase) in [
             "prepared",
             "installing",
@@ -22642,6 +22729,7 @@ mod tests {
 
     #[test]
     fn target_sibling_retained_copy_expires_only_after_seven_days() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xD9; 16];
         let (path, descriptor, live) =
             startup_restore_fixture(restore_id, "committed", false, true);
@@ -22702,6 +22790,7 @@ mod tests {
 
     #[test]
     fn unjournaled_restore_work_with_parked_data_is_not_reclaimed() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xBE; 16];
         let (path, descriptor, _) = startup_restore_fixture(restore_id, "installing", true, true);
         let state = startup_restore_state(&path, &descriptor);
@@ -22721,6 +22810,7 @@ mod tests {
 
     #[test]
     fn store_journal_read_failure_is_not_an_empty_success() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::restore::RestoreJournal;
         let restore_id = [0xBF; 16];
         let (path, descriptor, _) = startup_restore_fixture(restore_id, "prepared", false, true);
@@ -22746,6 +22836,7 @@ mod tests {
 
     #[test]
     fn mixed_committed_and_prepared_run_resolves_after_temp_reclaim() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xC1; 16];
         let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
         add_startup_restore_row(&descriptor, restore_id, "other/tree", "prepared");
@@ -22825,16 +22916,19 @@ mod tests {
 
     #[test]
     fn legacy_unconsented_restore_copy_is_never_swept() {
+        let _kdf_slot = crate::test_support::kdf();
         assert_legacy_safety_copy_never_expires(false);
     }
 
     #[test]
     fn legacy_restore_copy_with_unreadable_consent_is_never_swept() {
+        let _kdf_slot = crate::test_support::kdf();
         assert_legacy_safety_copy_never_expires(true);
     }
 
     #[test]
     fn recorded_keep_backup_copy_expires_after_retention() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xC4; 16];
         let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
         let state = startup_restore_state(&path, &descriptor);
@@ -22853,6 +22947,7 @@ mod tests {
 
     #[test]
     fn unconsented_restore_copies_are_visible_with_size_creation_and_no_expiry() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xC5; 16];
         let (path, descriptor, _) = startup_restore_fixture(restore_id, "committed", false, true);
         let state = startup_restore_state(&path, &descriptor);
@@ -22922,6 +23017,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn production_startup_tightens_existing_data_containers() {
+        let _kdf_slot = crate::test_support::kdf();
         use std::os::unix::fs::PermissionsExt;
         let (path, descriptor, _) = startup_restore_fixture([0x83; 16], "committed", false, true);
         let directories = [
@@ -22965,6 +23061,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_removes_prepared_but_preserves_unjournaled_restore_work_trees() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA0; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "prepared", false, true);
@@ -22997,6 +23094,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_reclaims_prepared_sibling_and_retains_ambiguous_installing_trees() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA5; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installing", true, true);
@@ -23037,6 +23135,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_reclaims_prepared_sibling_when_committed_entry_skips_recovery() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA6; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "committed", false, true);
@@ -23079,6 +23178,7 @@ mod tests {
 
     #[test]
     fn prepared_entry_reclaim_preserves_mid_install_work_and_undo() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA7; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installing", true, true);
@@ -23110,6 +23210,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_skips_committed_legacy_invalid_run_with_no_undo_root() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAA; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "rolled_back", false, false);
@@ -23137,6 +23238,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_still_halts_for_active_run_with_legacy_invalid_entry_id() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAB; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "rolled_back", false, true);
@@ -23160,6 +23262,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_still_halts_for_committed_invalid_run_with_nonempty_undo_root() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAC; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "rolled_back", false, true);
@@ -23185,6 +23288,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refuses_committed_run_when_undo_root_cannot_be_enumerated() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAD; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "committed", false, true);
@@ -23208,6 +23312,7 @@ mod tests {
 
     #[test]
     fn startup_refuses_hostile_journal_rows_before_reclaim_or_recovery() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA8; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installing", true, true);
@@ -23240,6 +23345,7 @@ mod tests {
 
     #[test]
     fn startup_refuses_aliasing_journal_rows_before_reclaim_or_recovery() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA9; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installing", true, true);
@@ -23275,6 +23381,7 @@ mod tests {
 
     #[test]
     fn startup_refuses_case_folded_journal_rows_before_reclaim_or_recovery() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xAA; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installing", true, true);
@@ -23317,6 +23424,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_rolls_back_installed_restore_to_pre_restore_bytes() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA1; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installed", true, true);
@@ -23333,6 +23441,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_keeps_committed_restore_bytes_live() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA2; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "committed", true, true);
@@ -23384,6 +23493,7 @@ mod tests {
 
     #[test]
     fn pre_restore_copy_survives_until_expiry_and_is_removed_after_it() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xB0; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "committed", false, true);
@@ -23422,6 +23532,7 @@ mod tests {
 
     #[test]
     fn pre_restore_copy_of_uncommitted_run_is_never_removed() {
+        let _kdf_slot = crate::test_support::kdf();
         let far_future = unix_now_secs() + 100 * PRE_RESTORE_COPY_RETENTION_SECS;
         for (byte, states) in [
             (0xB1, &["rolled_back"][..]),
@@ -23456,6 +23567,7 @@ mod tests {
 
     #[test]
     fn journal_pruning_keeps_recent_and_unresolved_runs() {
+        let _kdf_slot = crate::test_support::kdf();
         let old_committed = [0xC0; 16];
         let (path, descriptor, _live_entry) =
             startup_restore_fixture(old_committed, "committed", false, true);
@@ -23509,6 +23621,7 @@ mod tests {
 
     #[test]
     fn finished_run_with_unexpected_work_content_is_left_with_its_rows() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xC5; 16];
         let (path, descriptor, _live_entry) =
             startup_restore_fixture(restore_id, "committed", true, true);
@@ -23533,6 +23646,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_resolves_prepared_run_with_nothing_on_disk() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xC6; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "prepared", false, true);
@@ -23565,6 +23679,7 @@ mod tests {
 
     #[test]
     fn prepared_run_with_work_directory_is_not_resolved() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xC7; 16];
         let (path, descriptor, _live_entry) =
             startup_restore_fixture(restore_id, "prepared", false, true);
@@ -23592,6 +23707,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_without_pending_restore_runs_leaves_completed_data_untouched() {
+        let _kdf_slot = crate::test_support::kdf();
         let restore_id = [0xA3; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "committed", false, false);
@@ -23741,6 +23857,7 @@ mod tests {
 
     #[tokio::test]
     async fn backup_status_wire_pins_agent_registry_activation_fields() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let module_dir = data_home.join("prefrontal-core");
         std::fs::create_dir_all(&module_dir).unwrap();
@@ -23981,6 +24098,7 @@ mod tests {
 
     #[test]
     fn backup_status_rolls_up_broca_log_stream_as_uncapturable_and_keeps_plan_detail() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_descriptor(
             &data_home,
@@ -24022,6 +24140,7 @@ mod tests {
 
     #[test]
     fn backup_status_surfaces_page_map_status_and_generation_closure() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let source = data_home.join("page-source");
         std::fs::create_dir_all(&source).unwrap();
@@ -24246,6 +24365,7 @@ mod tests {
     /// its newest local generation, so an unchanged tree is pinned in full.
     #[test]
     fn a_local_only_second_capture_reuses_every_unchanged_member() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let params = pack_fixture(&data_home);
         let mut capture_cost = None;
@@ -24266,6 +24386,7 @@ mod tests {
     /// afresh.
     #[test]
     fn a_local_only_device_does_not_reuse_a_pack_missing_from_local_staging() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let params = pack_fixture(&data_home);
         let mut capture_cost = None;
@@ -24294,6 +24415,7 @@ mod tests {
     /// is known to exist in the cloud and nothing is reused from them.
     #[test]
     fn a_cloud_device_without_a_published_head_does_not_warm_members_from_local_staging() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let params = pack_fixture(&data_home);
         // Recording the quota is what a cloud enrollment durably does; see
@@ -24321,6 +24443,7 @@ mod tests {
     /// into a new pack instead of pinning the refused one again.
     #[test]
     fn a_refused_pack_is_purged_from_the_member_rows_and_its_files_packed_afresh() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let params = pack_fixture(&data_home);
         let (first, _head) = capture_and_mark_published(&state, &params);
@@ -24369,6 +24492,7 @@ mod tests {
 
     #[test]
     fn a_pagedb_capture_patches_the_published_head_and_caches_only_its_map() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let (connection, params) = page_db_fixture(&data_home);
         let (first, head) = capture_and_mark_published(&state, &params);
@@ -24432,6 +24556,7 @@ mod tests {
     /// `backup_run_inner`, and the `capEscalation` block `backup.status` renders.
     #[test]
     fn backup_run_escalates_a_fragmented_page_db_to_fit_a_lowered_closure_limit() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let source = data_home.join("squeeze-source");
         std::fs::create_dir_all(&source).unwrap();
@@ -24544,6 +24669,7 @@ mod tests {
 
     #[test]
     fn backup_status_reports_the_last_page_map_cache_write_per_entry() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let (connection, params) = page_db_fixture(&data_home);
         capture_and_mark_published(&state, &params);
@@ -24599,6 +24725,7 @@ mod tests {
 
     #[test]
     fn a_pagedb_capture_refuses_when_the_head_map_cannot_be_materialised() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let (connection, params) = page_db_fixture(&data_home);
         let (_, head) = capture_and_mark_published(&state, &params);
@@ -24636,6 +24763,7 @@ mod tests {
 
     #[test]
     fn backup_status_rolls_up_rejected_descriptor_module_id_mismatches() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_descriptor(
             &data_home,
@@ -24668,6 +24796,7 @@ mod tests {
     /// always listed something would pass the second half.
     #[test]
     fn backup_status_names_the_skipped_descriptor_copy_and_why_it_was_safe() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "claustrum", "claustrum/state", 0x11);
 
@@ -24759,6 +24888,7 @@ mod tests {
 
     #[test]
     fn clean_capture_reports_measured_zero_skips() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         state
             .backup_run_management(&json!({
@@ -24786,6 +24916,7 @@ mod tests {
 
     #[test]
     fn pre_change_generation_reports_skip_measurement_unknown() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
         connection
@@ -24820,6 +24951,7 @@ mod tests {
 
     #[test]
     fn backup_status_reports_zero_problem_counts_for_a_healthy_fleet() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
 
@@ -24842,6 +24974,7 @@ mod tests {
 
     #[test]
     fn a_successful_healthy_fleet_keeps_the_capture_refusal_field_present_and_null() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
 
@@ -24864,6 +24997,7 @@ mod tests {
 
     #[test]
     fn stage_stays_cloud_backed_while_a_fresh_capture_is_unpublished() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
 
@@ -24923,6 +25057,7 @@ mod tests {
 
     #[test]
     fn an_unresolved_capture_refusal_survives_a_store_reopen_with_its_diagnosis() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_descriptor(&data_home, "beta", "{");
@@ -24973,6 +25108,7 @@ mod tests {
 
     #[test]
     fn a_successful_generation_resolves_but_does_not_clear_the_capture_refusal_latch() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         let before = state
@@ -25019,6 +25155,7 @@ mod tests {
 
     #[test]
     fn backup_status_marks_fleet_counts_unmeasured_without_a_discovery_root() {
+        let _kdf_slot = crate::test_support::kdf();
         let status = EngramState::default().status(&json!({}));
         let status_object = status.as_object().unwrap();
         assert_eq!(
@@ -25033,6 +25170,7 @@ mod tests {
 
     #[test]
     fn duplicate_portable_entry_id_fails_before_staging() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         std::fs::create_dir_all(source.join("other-tree")).unwrap();
         std::fs::write(source.join("other-tree/data.bin"), vec![0x6b; 96_000]).unwrap();
@@ -25074,6 +25212,7 @@ mod tests {
 
     #[test]
     fn malformed_descriptor_in_two_module_fleet_refuses_before_staging_or_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_descriptor(&data_home, "beta", "{");
@@ -25107,6 +25246,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_descriptor_metadata_is_invalid_and_refuses_fleet_capture() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
@@ -25154,6 +25294,7 @@ mod tests {
 
     #[test]
     fn module_without_descriptor_is_skipped_without_refusing_healthy_fleet() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         std::fs::create_dir_all(data_home.join("bare")).unwrap();
@@ -25187,6 +25328,7 @@ mod tests {
     /// (including the one it names) is still captured.
     #[test]
     fn fleet_capture_proceeds_past_a_copy_of_an_enrolled_module() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module_entries(
             &data_home,
@@ -25281,6 +25423,7 @@ mod tests {
     /// refuses, exactly as before.
     #[test]
     fn descriptor_naming_an_unenrolled_module_still_refuses_fleet_capture() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_directory_copy(
@@ -25328,6 +25471,7 @@ mod tests {
     /// says which one is the module, so capture refuses rather than guessing.
     #[test]
     fn two_copies_of_an_unenrolled_module_refuse_fleet_capture() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_directory_copy(
@@ -25367,6 +25511,7 @@ mod tests {
     /// module.
     #[test]
     fn unparseable_descriptor_beside_its_module_still_refuses_fleet_capture() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "claustrum", "claustrum/state", 0x11);
         write_fleet_descriptor(&data_home, "claustrum-premigration-20260919-185240", "{");
@@ -25395,6 +25540,7 @@ mod tests {
 
     #[test]
     fn missing_second_fleet_source_refuses_in_preflight_without_staging() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
@@ -25431,6 +25577,7 @@ mod tests {
 
     #[test]
     fn fleet_entry_id_collision_names_both_modules_and_fails_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "shared/state", 0x11);
         write_fleet_module(&data_home, "beta", "shared/state", 0x22);
@@ -25459,6 +25606,7 @@ mod tests {
 
     #[test]
     fn fleet_refuses_restore_derived_entry_key_collision_before_staging_or_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "probe/a/b", 0x11);
         write_fleet_module(&data_home, "beta", "probe/a_b", 0x22);
@@ -25495,6 +25643,7 @@ mod tests {
 
     #[test]
     fn fleet_refuses_case_folded_entry_id_collision_before_recording_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "Case/Entry", 0x11);
         write_fleet_module(&data_home, "beta", "case/entry", 0x22);
@@ -25525,6 +25674,7 @@ mod tests {
 
     #[test]
     fn fleet_refuses_canonically_equivalent_entry_id_collision() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "caf\u{e9}/entry", 0x11);
         write_fleet_module(&data_home, "beta", "cafe\u{301}/entry", 0x22);
@@ -25553,6 +25703,7 @@ mod tests {
 
     #[test]
     fn distinct_fleet_entry_ids_capture_every_module() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
@@ -25606,6 +25757,7 @@ mod tests {
 
     #[test]
     fn declared_live_fleet_entry_ids_capture_every_module() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module_entries(
             &data_home,
@@ -25647,6 +25799,7 @@ mod tests {
 
     #[test]
     fn boot_reclaim_removes_only_unindexed_generation_directories() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let ks = state.enrollment().unwrap();
@@ -25740,6 +25893,7 @@ mod tests {
 
     #[test]
     fn manifest_barrier_precedes_generation_record_callback() {
+        let _kdf_slot = crate::test_support::kdf();
         let path = ceremony_test_dir();
         let staging = engram_core::staging::Staging {
             bmk: &[0x31; 32],
@@ -25804,6 +25958,7 @@ mod tests {
 
     #[test]
     fn subc_arg_parsing() {
+        let _kdf_slot = crate::test_support::kdf();
         let ok = parse_subc_arg(vec![
             OsString::from("--subc"),
             OsString::from("/tmp/c.json"),
@@ -25817,6 +25972,7 @@ mod tests {
 
     #[test]
     fn backup_verify_with_references_and_zero_sample_is_inconclusive_not_successful() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, total_chunks) = backup_verification_fixture();
 
         let zero_sample = state
@@ -25856,6 +26012,7 @@ mod tests {
 
     #[test]
     fn backup_verify_positive_sample_stays_successful() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, total_chunks) = backup_verification_fixture();
 
         let sampled = state
@@ -26099,6 +26256,7 @@ mod tests {
 
     #[test]
     fn backup_verify_checks_page_db_whole_db_and_filetree_entries_and_names_a_corrupt_slab() {
+        let _kdf_slot = crate::test_support::kdf();
         let fixture = MixedGeneration::new();
 
         // All three mechanisms verify. The page-db entry's single whole
@@ -26153,6 +26311,7 @@ mod tests {
 
     #[test]
     fn backup_verify_from_the_cloud_opens_a_patch_mixing_raw_and_zstd_slabs() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::envelope::{Encoding, ObjectType};
         let (data_home, state) = fleet_backup_test_fixture();
         let (connection, params) = page_db_fixture(&data_home);
@@ -26232,6 +26391,7 @@ mod tests {
 
     #[test]
     fn backup_verify_cloud_source_reads_the_cloud_even_with_staging_moved_aside() {
+        let _kdf_slot = crate::test_support::kdf();
         let fixture = MixedGeneration::new();
         let staging = staging_dir_of(&fixture.state, &fixture.row);
         let aside = fixture.data_home.join("staging-aside");
@@ -26255,6 +26415,7 @@ mod tests {
 
     #[test]
     fn backup_verify_sample_one_fetches_one_data_object_per_entry() {
+        let _kdf_slot = crate::test_support::kdf();
         let fixture = MixedGeneration::new();
         let tree_objects = fixture.planned_objects("mixed/tree").len();
         assert!(
@@ -26289,6 +26450,7 @@ mod tests {
 
     #[test]
     fn engram_core_spread_sample_is_evenly_spaced_and_distinct() {
+        let _kdf_slot = crate::test_support::kdf();
         assert_eq!(engram_core::restore::spread_sample(10, 1), vec![5]);
         assert_eq!(engram_core::restore::spread_sample(10, 2), vec![2, 7]);
         assert_eq!(engram_core::restore::spread_sample(3, 8), vec![0, 1, 2]);
@@ -26301,6 +26463,7 @@ mod tests {
 
     #[test]
     fn scheduled_cloud_verify_runs_once_per_interval_and_reports_a_failure_on_health() {
+        let _kdf_slot = crate::test_support::kdf();
         let fixture = MixedGeneration::new();
         let state = &fixture.state;
         let now = 1_900_000_000u64;
@@ -26393,6 +26556,7 @@ mod tests {
 
     #[test]
     fn a_scheduled_verify_that_cannot_run_is_recorded_as_skipped_never_ok() {
+        let _kdf_slot = crate::test_support::kdf();
         let fixture = MixedGeneration::new();
         let state = &fixture.state;
         let now = 1_900_000_000u64;
@@ -26447,6 +26611,7 @@ mod tests {
 
     #[test]
     fn a_scheduled_verify_with_no_cloud_is_skipped_with_a_reason() {
+        let _kdf_slot = crate::test_support::kdf();
         let fixture = MixedGeneration::new();
         *fixture.state.verify_cloud_override.lock().unwrap() = None;
         let skipped = fixture
@@ -26469,6 +26634,7 @@ mod tests {
 
     #[test]
     fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::restore::ChunkSource;
 
         let path = ceremony_test_dir();
@@ -26563,6 +26729,7 @@ mod tests {
 
     #[test]
     fn restore_paths_fail_closed_for_unmatched_and_empty_requests() {
+        let _kdf_slot = crate::test_support::kdf();
         let entries = vec![restore_test_entry("wal/one.wal", [1; 16])];
         let unmatched = vec!["wal/missing.wal".to_string()];
         let error = select_restore_entries(entries.clone(), Some(&unmatched), None).unwrap_err();
@@ -26577,6 +26744,7 @@ mod tests {
 
     #[test]
     fn restore_paths_are_echoed_only_when_requested() {
+        let _kdf_slot = crate::test_support::kdf();
         let requested = vec!["wal/one.wal".to_string()];
         let result = echo_restore_paths(json!({ "restored": ["wal/one.wal"] }), Some(&requested));
         assert_eq!(result["paths"], json!(requested));
@@ -26607,6 +26775,7 @@ mod tests {
 
     #[test]
     fn ceremony_test_dirs_are_unique_under_parallel_allocation() {
+        let _kdf_slot = crate::test_support::kdf();
         use std::collections::BTreeSet;
         use std::sync::{Arc, Barrier};
 
@@ -26696,6 +26865,7 @@ mod tests {
 
     #[test]
     fn fold_staging_archives_prior_interval() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_core::cloud::token::{
             AncestryHeader, FoldMarker, TokenBody, TokenHints, TOKEN_FMT,
         };
@@ -27122,6 +27292,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_before_plan_and_after_completed_tail_keep_exact_records() {
+            let _kdf_slot = crate::test_support::kdf();
             for point in ["before_plan", "after_tail"] {
                 let mut f = Fixture::new();
                 f.append(b"one");
@@ -27160,6 +27331,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_session_archive_writer_and_indexed_reader_share_envelope_type() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             for _ in 0..3 {
@@ -27172,6 +27344,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_newer_epoch_reuses_ids_metadata_and_all_wire_bindings() {
+            let _kdf_slot = crate::test_support::kdf();
             let mut f = Fixture::new();
             f.append(b"one");
             f.server.remote.lock().unwrap().fail_put_after = Some(2);
@@ -27222,6 +27395,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_pending_plan_blocks_checkpoint_and_lost_cas_reply_recovers() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.crash("after_plan");
@@ -27257,6 +27431,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_fallback_mid_upload_saves_input_and_retry_downloads_nothing() {
+            let _kdf_slot = crate::test_support::kdf();
             let first = Fixture::new();
             first.append(b"first");
             first.drive(true).unwrap();
@@ -27307,6 +27482,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_retention_prunes_only_after_confirmation_and_keeps_open_prefix() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             for byte in 0..5 {
                 f.append(&vec![byte; 800_000]);
@@ -27341,6 +27517,7 @@ mod tests {
 
         #[test]
         fn fold_completion_and_delayed_settlement_remove_closed_wal_rows_end_to_end() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             for byte in 0..5 {
                 f.append(&vec![byte; 800_000]);
@@ -27395,6 +27572,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_uploaded_but_unpublished_plan_is_absent_after_another_fold() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"covered");
             f.drive(false).unwrap();
@@ -27439,6 +27617,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_verifies_every_slab_before_any_put() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.crash("after_plan");
@@ -27457,6 +27636,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_delayed_reconciliation_finds_archived_header_not_head_commit() {
+            let _kdf_slot = crate::test_support::kdf();
             let mut f = Fixture::new();
             f.append(b"first");
             f.crash("after_cas");
@@ -27529,6 +27709,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_unpublished_lost_term_discards_but_completed_tail_survives() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.crash("after_plan");
@@ -27564,6 +27745,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_claim_expiry_refreshes_three_periods_without_put_or_get() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.crash("after_plan");
@@ -27623,6 +27805,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_delayed_settlement_refreshes_after_confirmation_until_settled() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.server.remote.lock().unwrap().auto_settle = false;
@@ -27684,6 +27867,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_failed_refresh_stops_renewal_until_unpublishable_discard() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.crash("after_plan");
@@ -27732,6 +27916,7 @@ mod tests {
 
         #[test]
         fn maximum_input_pending_fold_refreshes_one_batch_and_keeps_all_completed_tails() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
             f.crash("after_plan");
@@ -27805,6 +27990,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_migration_46_discards_legacy_intent_and_folds_retained_wal() {
+            let _kdf_slot = crate::test_support::kdf();
             let mut f = Fixture::new();
             f.append(b"one");
             f.append(b"two");
@@ -27855,6 +28041,7 @@ mod tests {
 
         #[test]
         fn fold_recovery_backlog_drains_successive_bounded_folds_without_duplicate_records() {
+            let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             for _ in 0..260 {
                 f.append(b"x");
@@ -27948,6 +28135,7 @@ mod tests {
 
     #[test]
     fn unknown_capture_gate_is_reported_and_preserves_due_capture_priority() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let params = json!({
             "descriptorPath": descriptor,
@@ -28010,6 +28198,7 @@ mod tests {
 
     #[test]
     fn startup_retires_stale_generation_before_serving() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, ks, generation) = staged_successor_after_published_head();
         let descriptor = ceremony_test_storage_descriptor(&path);
         let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
@@ -28037,6 +28226,7 @@ mod tests {
 
     #[test]
     fn startup_preserves_valid_generation_and_it_remains_publishable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, ks, generation) = staged_successor_after_published_head();
         let descriptor = ceremony_test_storage_descriptor(&path);
         drop(state);
@@ -28078,6 +28268,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn startup_io_uncertainty_preserves_generation_and_does_not_block_module() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, ks, generation) = staged_successor_after_published_head();
         let descriptor = ceremony_test_storage_descriptor(&path);
         let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
@@ -28124,6 +28315,7 @@ mod tests {
 
     #[test]
     fn startup_sweeps_nothing_for_never_published_account() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, catalog_descriptor) = backup_test_fixture();
         state
             .backup_run_management(&json!({
@@ -28204,6 +28396,7 @@ mod tests {
 
     #[test]
     fn unenroll_wrong_phrase_names_the_required_confirmation() {
+        let _kdf_slot = crate::test_support::kdf();
         let error = EngramState::default()
             .unenroll(&json!({ "confirmPhrase": "no" }))
             .unwrap_err();
@@ -28213,6 +28406,7 @@ mod tests {
 
     #[test]
     fn live_enrollment_refuses_unenroll_and_keeps_the_keystore_readable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
         state
@@ -28242,6 +28436,7 @@ mod tests {
 
     #[test]
     fn purge_incomplete_slices_back_off_to_a_bounded_delay() {
+        let _kdf_slot = crate::test_support::kdf();
         let delays: Vec<_> = (0..8).map(purge_slice_backoff).collect();
         assert_eq!(
             delays.iter().map(|d| d.as_millis()).collect::<Vec<_>>(),
@@ -28255,6 +28450,7 @@ mod tests {
 
     #[test]
     fn purge_wrong_phrase_names_the_required_confirmation() {
+        let _kdf_slot = crate::test_support::kdf();
         let error = EngramState::default()
             .purge(&json!({ "confirmPhrase": "no" }))
             .unwrap_err();
@@ -28264,6 +28460,7 @@ mod tests {
 
     #[test]
     fn restore_paths_select_exact_entries_and_pin_refs() {
+        let _kdf_slot = crate::test_support::kdf();
         let entries = vec![
             restore_test_entry("wal/one.wal", [1; 16]),
             restore_test_entry("wal/two.wal", [2; 16]),
@@ -28295,6 +28492,7 @@ mod tests {
 
     #[test]
     fn outage_captures_sign_consecutive_sequences_without_unpublished_parents() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let capture = json!({
             "descriptorPath": descriptor,
@@ -28446,6 +28644,7 @@ mod tests {
 
     #[test]
     fn lost_genesis_response_retries_with_identical_recovery_code() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let params = json!({ "localOnly": true });
 
@@ -28493,6 +28692,7 @@ mod tests {
 
     #[test]
     fn enrollment_challenge_expiry_and_concurrent_cap_are_enforced() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         let now = (now_micros() / 1_000_000) as i64;
@@ -28575,6 +28775,7 @@ mod tests {
 
     #[test]
     fn status_omits_retired_region_addressing_measurement() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         publish_status_generation(
             &state,
@@ -28600,6 +28801,7 @@ mod tests {
 
     #[test]
     fn status_lists_published_manifest_entries_with_counts_and_bytes() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module_entries(
             &data_home,
@@ -28658,6 +28860,7 @@ mod tests {
 
     #[test]
     fn status_published_entries_exclude_planned_capture_skips() {
+        let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let module_dir = data_home.join("configs");
         std::fs::create_dir_all(module_dir.join("tree")).unwrap();
@@ -28705,6 +28908,7 @@ mod tests {
 
     #[test]
     fn status_reports_null_entries_when_published_manifest_is_unreadable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let generation = publish_status_generation(
             &state,
@@ -28748,6 +28952,7 @@ mod tests {
 
     #[test]
     fn status_flags_an_enrolled_but_empty_store() {
+        let _kdf_slot = crate::test_support::kdf();
         let (home, state) = fleet_backup_test_fixture();
         let module = home.join("emptymod");
         std::fs::create_dir_all(module.join("tree")).unwrap();
@@ -28805,6 +29010,7 @@ mod tests {
 
     #[test]
     fn session_scheduler_tick_with_no_renewable_leases_skips_guard_config_and_cloud() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         assert!(state
             .store
@@ -28832,6 +29038,7 @@ mod tests {
 
     #[test]
     fn session_claim_cursor_retries_once_and_persists_server_watermark() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         let session = [0x7D; 16];
@@ -28864,6 +29071,7 @@ mod tests {
 
     #[test]
     fn fork_registration_retry_preserves_advanced_lease() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let params = json!({"sessionRef": hex16(&[7;16]), "baseTokenHash": hex32(&[8;32])});
         let first = state.session_fork_publish(&params).unwrap();
@@ -28881,6 +29089,7 @@ mod tests {
 
     #[test]
     fn poisoned_session_lane_recovers_without_disabling_registration() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = state.session_lane.lock().unwrap();
@@ -28898,6 +29107,7 @@ mod tests {
 
     #[test]
     fn session_read_does_not_wait_for_the_mutation_lane() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let state = Arc::new(state);
         let guard = state.session_lane.lock().unwrap();
@@ -29009,6 +29219,7 @@ mod tests {
 
     #[test]
     fn session_writer_deferrals_surface_through_admit_and_status_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -29034,6 +29245,7 @@ mod tests {
 
     #[test]
     fn session_real_worker_batch_floor_survives_writer_restart_and_retry() {
+        let _kdf_slot = crate::test_support::kdf();
         use session::writer::{TokenCasPublisher, UploadError, WriterLoop};
         struct DirectCas<'a> {
             target: &'a cloud::CloudTarget,
@@ -29361,6 +29573,7 @@ mod tests {
 
     #[test]
     fn session_expired_backlog_recovers_on_writer_tick_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -29415,6 +29628,7 @@ mod tests {
 
     #[test]
     fn session_foreign_holder_loss_stops_recovery_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_worker_harness::V2Credential;
         let _serial = SESSION_FIX_TESTS
             .lock()
@@ -29498,6 +29712,7 @@ mod tests {
 
     #[test]
     fn session_handoff_covers_records_after_previous_fold_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -30498,6 +30713,7 @@ mod tests {
         #[test]
         fn scaled_449_slab_backlog_stops_at_256_tails_drains_successive_folds_and_handoff_real_worker(
         ) {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -30638,6 +30854,7 @@ mod tests {
 
         #[test]
         fn empty_wal_second_device_fallback_fetches_only_open_slab_and_tails_real_worker() {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -30737,6 +30954,7 @@ mod tests {
 
         #[test]
         fn full_open_leaf_and_maximum_input_metadata_and_control_worst_cases_real_worker() {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -30988,6 +31206,7 @@ mod tests {
 
         #[test]
         fn near_limit_open_slab_uses_real_sealed_wire_allowance_real_worker() {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31028,6 +31247,7 @@ mod tests {
         #[test]
         fn retention_after_cas_crash_keeps_open_records_and_next_fold_downloads_no_slab_real_worker(
         ) {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31097,6 +31317,7 @@ mod tests {
 
         #[test]
         fn upload_cursor_restart_uploads_only_new_suffix_with_retained_wal_real_worker() {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31190,6 +31411,7 @@ mod tests {
         #[test]
         fn scaled_513_slabs_200_folds_and_512_labels_replay_across_handoff_and_takeover_real_worker(
         ) {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31326,6 +31548,7 @@ mod tests {
 
         #[test]
         fn archive_only_1025_folds_close_two_full_fanout_leaves_then_mixed_rollover_real_worker() {
+            let _kdf_slot = crate::test_support::kdf();
             let _serial = SESSION_FIX_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31400,6 +31623,7 @@ mod tests {
 
     #[test]
     fn production_fold_limits_are_the_fixed_protocol_constants() {
+        let _kdf_slot = crate::test_support::kdf();
         assert_eq!(
             session::state::FoldLimits::production(),
             session::state::FoldLimits {
@@ -31412,6 +31636,7 @@ mod tests {
 
     #[test]
     fn archive_only_takeover_seeds_account_watermark_when_session_is_unaware_real_worker() {
+        let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31497,6 +31722,7 @@ mod tests {
 
     #[test]
     fn delayed_settlement_refreshes_claims_until_real_worker_alarm_completes() {
+        let _kdf_slot = crate::test_support::kdf();
         use engram_worker_harness::V2Credential;
         let _serial = SESSION_FIX_TESTS
             .lock()
@@ -31560,6 +31786,7 @@ mod tests {
 
     #[test]
     fn session_renewal_survives_long_capture_and_publish_without_chain_sync() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let ks = state.enrollment().unwrap();
@@ -31781,6 +32008,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_renewal_retries_a_failed_token_mint_within_the_margin() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let server = RenewalSetupServer::start(&state, false);
@@ -31832,6 +32060,7 @@ mod tests {
 
     #[test]
     fn session_renewal_never_retries_a_definite_mint_refusal() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let server = RenewalSetupServer::start(&state, true);
@@ -31857,6 +32086,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_renewal_retries_a_failed_store_read_before_minting() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let server = RenewalSetupServer::start(&state, false);
@@ -31910,6 +32140,7 @@ mod tests {
 
     #[test]
     fn session_scheduler_narrow_404_falls_back_and_attests_empty_root_set() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         assert!(local_token_roots(state.store.as_ref().unwrap())
             .unwrap()
@@ -31924,6 +32155,7 @@ mod tests {
 
     #[test]
     fn publish_sweeps_stale_sibling_generation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, keystore, generation) = staged_successor_after_published_head();
         make_staged_generation_stale(&path, &state, &keystore, &generation);
         state.sweep_stale_generations(
@@ -31943,6 +32175,7 @@ mod tests {
 
     #[test]
     fn incomplete_staging_with_absent_journal_bin_is_still_swept() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, keystore, generation) = staged_successor_after_published_head();
         make_staged_generation_stale(&path, &state, &keystore, &generation);
         let journal = path
@@ -31968,6 +32201,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_staging_defers_sweep_and_resumes_same_journal_after_permissions_return() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, keystore, generation) = staged_successor_after_published_head();
         make_staged_generation_stale(&path, &state, &keystore, &generation);
         let staging = path.join("staging").join(hex16(&generation.pub_id));
@@ -32001,6 +32235,7 @@ mod tests {
 
     #[test]
     fn recapture_after_sweep_signs_fresh_reserved_sequence_and_surviving_parent() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let capture = json!({
             "descriptorPath": descriptor,
@@ -32039,6 +32274,7 @@ mod tests {
 
     #[test]
     fn boot_sweep_retires_stale_only_when_published_head_exists() {
+        let _kdf_slot = crate::test_support::kdf();
         startup_retires_stale_generation_before_serving();
         let (path, state, source, descriptor) = backup_test_fixture();
         state
@@ -32069,6 +32305,7 @@ mod tests {
 
     #[test]
     fn upload_not_yet_live_replans_the_refused_id_and_is_named_in_status() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let refused = [0x45u8; 16];
@@ -32109,6 +32346,7 @@ mod tests {
 
     #[test]
     fn publish_refusal_recovery_is_bounded_and_terminal_by_default() {
+        let _kdf_slot = crate::test_support::kdf();
         let refusal = |kind, code: &str, ids: Vec<[u8; 16]>| {
             cloud::CloudError::PublishRefusal(cloud::PublishRefusal {
                 kind,
@@ -32224,6 +32462,7 @@ mod tests {
     /// the lapsed reservation has to be recovered by re-capture instead.
     #[test]
     fn a_publication_id_already_announced_to_the_worker_never_rotates() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         let pub_id = [0xB8; 16];
@@ -32257,6 +32496,7 @@ mod tests {
     /// cheap way out of an expiry that beat the first claim.
     #[test]
     fn a_publication_with_no_cloud_trace_still_rotates() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         let pub_id = [0x5A; 16];
@@ -32289,6 +32529,7 @@ mod tests {
     /// and backup.run's consecutive-self-heal ceiling still stops the sequence.
     #[test]
     fn upload_not_yet_live_recovery_stays_under_the_self_heal_ceiling() {
+        let _kdf_slot = crate::test_support::kdf();
         let error = cloud::CloudError::PublishRefusal(cloud::PublishRefusal {
             kind: cloud::PublishRefusalKind::UploadNotYetLive,
             status: 409,
@@ -32312,6 +32553,7 @@ mod tests {
 
     #[test]
     fn matching_capture_environment_halts_reporters_and_releases_the_gc_walk() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let params = json!({
             "descriptorPath": descriptor,
@@ -32354,6 +32596,7 @@ mod tests {
 
     #[test]
     fn scheduler_publish_grant_is_scoped_to_the_scheduler_caller() {
+        let _kdf_slot = crate::test_support::kdf();
         let state = EngramState::default();
         let guard = RunGuard::acquire(&state, RunKind::Backup).unwrap();
         let refusal = match RunGuard::acquire(&state, RunKind::Restore) {
@@ -32392,6 +32635,7 @@ mod tests {
 
     #[test]
     fn enroll_approve_resumes_after_append_without_double_roster_add() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         let intent = enrollment_intent_fixture([0x40; 32]);
@@ -32421,6 +32665,7 @@ mod tests {
 
     #[test]
     fn enroll_approve_does_not_resume_from_roster_membership_alone() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let store = state.store.as_ref().unwrap();
         assert!(store.enrollment_intent([0x41; 32]).unwrap().is_none());
@@ -32430,6 +32675,7 @@ mod tests {
 
     #[test]
     fn rotation_resume_after_append_reproduces_identical_bmk_and_code() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, _) = enrolled_local_state();
         let keystore = state.enrollment().unwrap();
         let chain = decode_verified_chain(std::slice::from_ref(&keystore.genesis_wire)).unwrap();
@@ -32446,6 +32692,7 @@ mod tests {
 
     #[test]
     fn lost_recovery_reset_response_retries_with_all_identity_material_and_wire_equal() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let enrollment = state.enroll(&json!({ "localOnly": true })).unwrap();
         let code = enrollment["recoveryCode"].as_str().unwrap();
@@ -32478,6 +32725,7 @@ mod tests {
 
     #[test]
     fn interrupted_recovery_rekey_reuses_exact_random_key_and_confirmation_clears_witnesses() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, _) = enrolled_local_state();
         let keystore_file = state.keystore.as_ref().unwrap();
         let store = state.store.as_ref().unwrap();
@@ -32520,6 +32768,7 @@ mod tests {
 
     #[test]
     fn recovery_confirm_is_resumable_until_typed_reentry_matches() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let code = engram_core::wrapper::generate_code(&[0xA5; 16]);
         let normalized = engram_core::wrapper::normalize_code(&code).unwrap();
@@ -32556,6 +32805,7 @@ mod tests {
 
     #[test]
     fn purge_response_lost_before_commit_keeps_markers_clear_and_retryable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, account_id) = enrolled_local_state();
         let store = state.store.as_ref().unwrap();
         store
@@ -32573,6 +32823,7 @@ mod tests {
 
     #[test]
     fn purge_response_lost_after_commit_finalizes_both_local_markers_and_status() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, account_id) = enrolled_local_state();
         let store = state.store.as_ref().unwrap();
         store
@@ -32595,11 +32846,13 @@ mod tests {
 
     #[test]
     fn clean_purge_still_marks_both_local_markers() {
+        let _kdf_slot = crate::test_support::kdf();
         purge_response_lost_after_commit_finalizes_both_local_markers_and_status();
     }
 
     #[test]
     fn absent_account_without_dispatched_purge_is_not_marked_purged() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, _) = enrolled_local_state();
         let store = state.store.as_ref().unwrap();
         assert!(store.pending_purge().unwrap().is_none());
@@ -32611,6 +32864,7 @@ mod tests {
 
     #[test]
     fn stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish() {
+        let _kdf_slot = crate::test_support::kdf();
         let counter = std::sync::atomic::AtomicU32::new(0);
         assert!(stale_dedup_retry_available(&json!({})));
         assert!(!stale_dedup_retry_available(
@@ -32629,6 +32883,7 @@ mod tests {
 
     #[test]
     fn stale_publish_replan_mints_a_fresh_id_for_the_same_bytes() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         // Too large to pack, so the file is chunked and the durable map holds
         // whole rows for this test to evict.
@@ -32661,6 +32916,7 @@ mod tests {
 
     #[test]
     fn terminal_reservation_deletes_staged_generation_and_fresh_capture_replans_once() {
+        let _kdf_slot = crate::test_support::kdf();
         stale_publish_replan_mints_a_fresh_id_for_the_same_bytes();
         stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish();
     }
@@ -32700,6 +32956,7 @@ mod tests {
 
     #[test]
     fn delete_pending_refusal_for_staged_local_id_drops_generation_and_returns_stale_plan() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = stale_publish_recovery_fixture();
         let store = state.store.as_ref().unwrap();
         let keystore = state.enrollment().unwrap();
@@ -32751,6 +33008,7 @@ mod tests {
 
     #[test]
     fn delete_pending_refusal_for_dedup_id_evicts_and_reports_count() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = stale_publish_recovery_fixture();
         let store = state.store.as_ref().unwrap();
         let keystore = state.enrollment().unwrap();
@@ -32799,6 +33057,7 @@ mod tests {
     /// generation so `backup.run` recaptures it under a fresh id.
     #[test]
     fn a_reuse_the_worker_charges_for_replans_like_a_stale_dedup_id() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = stale_publish_recovery_fixture();
         let store = state.store.as_ref().unwrap();
         let keystore = state.enrollment().unwrap();
@@ -32947,6 +33206,7 @@ mod tests {
 
     #[test]
     fn export_reaches_a_generation_signed_by_a_since_revoked_device() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let (chain, successor_keystore) = chain_with_signer_revoked(&state);
         let result = export::export_generation(
@@ -32965,6 +33225,7 @@ mod tests {
 
     #[test]
     fn export_refuses_a_manifest_with_a_forged_signer() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let ks = state.enrollment().unwrap();
         let manifest_path = path
@@ -33045,6 +33306,7 @@ mod tests {
 
     #[test]
     fn export_generation_complete_closure_has_private_keys_and_openable_objects() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let output = path.join("complete-export");
         let result = export::export_generation(
@@ -33065,6 +33327,7 @@ mod tests {
 
     #[test]
     fn export_generation_reports_an_unfetchable_closure_object_in_missing() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let object_id = staged_payload_id(&path, &state, &generation);
         std::fs::remove_file(
@@ -33089,6 +33352,7 @@ mod tests {
 
     #[test]
     fn export_generation_refuses_a_non_file_staged_payload() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let object_id = staged_payload_id(&path, &state, &generation);
         let object_path = path
@@ -33113,6 +33377,7 @@ mod tests {
 
     #[test]
     fn export_generation_refuses_a_non_file_staged_manifest() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let manifest_path = path
             .join("staging")
@@ -33136,6 +33401,7 @@ mod tests {
 
     #[test]
     fn historical_restore_uses_generation_epoch_after_key_rotation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation) = staged_local_publication();
         let mut keystore = state.enrollment().unwrap();
         let historical_key = keystore.bmk_for_epoch(0).unwrap();
@@ -33154,6 +33420,7 @@ mod tests {
 
     #[test]
     fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, _) = staged_local_publication();
         let mut keystore = state.enrollment().unwrap();
         let epoch_zero = keystore.bmk_for_epoch(0).unwrap();
@@ -33235,6 +33502,7 @@ mod tests {
 
     #[test]
     fn backup_publish_reports_missing_staging_with_recapture_guidance() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         state
             .backup_run_management(&json!({
@@ -33261,6 +33529,7 @@ mod tests {
 
     #[test]
     fn enrollment_ops_require_challenge_reference_and_explicit_confirmation() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let requested = state
             .enroll_request(&json!({ "accountId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }))
@@ -33284,6 +33553,7 @@ mod tests {
 
     #[test]
     fn historical_null_capture_environment_reports_open_and_preserves_capture_priority() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let store = state.store.as_ref().unwrap();
         for attempt in 0..168 {
@@ -33352,6 +33622,7 @@ mod tests {
 
     #[test]
     fn legacy_genesis_without_a_pending_seed_reports_confirmation_pending() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         let params = json!({ "localOnly": true });
         let enrolled = state.enroll(&params).unwrap();
@@ -33457,6 +33728,7 @@ mod tests {
 
     #[test]
     fn published_head_read_failure_preserves_staged_row_and_directory() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, ks, generation) = staged_successor_after_published_head();
         let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
         let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
@@ -33521,6 +33793,7 @@ mod tests {
 
     #[test]
     fn declined_rotation_status_uses_persistent_exact_blocker_and_clears_after_rotate() {
+        let _kdf_slot = crate::test_support::kdf();
         let device = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
         let genesis = engram_core::control::sign_record(
             [0; 32],
@@ -33573,6 +33846,7 @@ mod tests {
 
     #[test]
     fn a_local_verify_of_a_staged_generation_runs_while_the_cloud_is_unreachable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, total_chunks) = backup_verification_fixture();
         let report = state
             .backup_verify(&json!({
@@ -33602,6 +33876,7 @@ mod tests {
 
     #[test]
     fn a_staged_generation_restores_offline_while_the_cloud_is_unreachable() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, _) = backup_verification_fixture();
         let target_root = path.join("offline-restore-target");
         let result = state
@@ -33626,6 +33901,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_waiting_for_replies_of_requests_still_in_flight() {
+        let _kdf_slot = crate::test_support::kdf();
         let (module_side, _subc_side) = tokio::io::duplex(1024);
         let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
         let writer = tokio::spawn(drain_writer(module_side, rx));
@@ -33649,6 +33925,7 @@ mod tests {
 
     #[test]
     fn lifecycle_ops_and_a_manual_verify_refuse_while_another_run_holds_the_guard() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, _) = enrolled_local_state();
         let publish = RunGuard::acquire(&state, RunKind::Publish).unwrap();
         let purge = state
@@ -33666,6 +33943,7 @@ mod tests {
 
     #[test]
     fn one_manifest_verifier_serves_a_whole_sweep() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, source, descriptor) = backup_test_fixture();
         let capture = json!({
             "descriptorPath": descriptor,
@@ -33794,6 +34072,7 @@ mod tests {
 
     #[test]
     fn a_weak_enrolling_key_is_refused_before_anything_is_persisted_or_sent() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({ "localOnly": true })).unwrap();
         let ks = state.enrollment().unwrap();
@@ -33869,6 +34148,7 @@ mod tests {
 
     #[test]
     fn only_a_typed_stale_head_refusal_is_retried_by_a_signed_op() {
+        let _kdf_slot = crate::test_support::kdf();
         assert!(is_stale_control_head_refusal(
             r#"{"code":"control_head_mismatch"}"#
         ));
@@ -33895,6 +34175,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_management_op_still_answers_its_caller() {
+        let _kdf_slot = crate::test_support::kdf();
         let (path, state, generation, _) = backup_verification_fixture();
         *state.verify_cloud_override.lock().unwrap() = Some(Arc::new(PanickingCloud));
         let state = Arc::new(state);
@@ -33942,6 +34223,7 @@ mod tests {
 
     #[test]
     fn every_served_management_op_is_declared_in_the_manifest() {
+        let _kdf_slot = crate::test_support::kdf();
         let declared: std::collections::BTreeSet<String> = manifest(DEFAULT_MODULE_ID)
             .provides
             .iter()
@@ -33963,6 +34245,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unreadable_keystore_is_named_on_health_and_status_not_read_as_unenrolled() {
+        let _kdf_slot = crate::test_support::kdf();
         use std::os::unix::fs::PermissionsExt;
         let (path, state, source, descriptor) = backup_test_fixture();
         // A keystore another user can read is refused by the loader, which is
@@ -34011,6 +34294,7 @@ mod manifest_upload_limit_tests {
 
     #[test]
     fn oversized_manifest_seal_maps_to_typed_capture_refusal() {
+        let _kdf_slot = crate::test_support::kdf();
         let ctx = ObjectContext {
             account_id: [1; 16],
             keyset_id: [2; 16],
@@ -34052,6 +34336,7 @@ mod manifest_closure_limit_tests {
 
     #[test]
     fn maximal_manifest_reports_typed_upload_limit_with_sealed_size() {
+        let _kdf_slot = crate::test_support::kdf();
         let mut entries: Vec<Entry> = (0..19)
             .map(|n| Entry {
                 entry_id: format!("fleet/entry-{n:02}"),
@@ -34138,6 +34423,7 @@ mod health_refresh_race_tests {
     use super::*;
     #[test]
     fn health_refresh_keeps_publish_event_arriving_during_read() {
+        let _kdf_slot = crate::test_support::kdf();
         let old = PublishHealth {
             in_flight: true,
             generation: Some(1),

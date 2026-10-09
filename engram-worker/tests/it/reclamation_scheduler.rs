@@ -1251,8 +1251,10 @@ fn held_closure_fixture(
             },
         });
     }
-    // Create membership schema before the child inserts; all registrations
-    // and member rows represent valid, bounded leaf/super fanout.
+    // Register the root index first, so the index membership tables exist
+    // before the child rows are inserted. Every registration and member row
+    // stays within the real limits: at most 448 children per index, two
+    // levels (a super index over leaf indexes).
     rows.apply(&[Effect::UpsertIndexRegistration(IndexRegistration {
         index_id: root,
         declared_by: DEVICE,

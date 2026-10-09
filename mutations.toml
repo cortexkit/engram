@@ -1,8 +1,10 @@
-# Replay with ckdev-mutate 0.9.1 from cortexkit/commons at
-# 0097d269a4c409db13306a11fc2c504057629791. See MUTATIONS.md for setup and evidence.
-# Each replacement is an independent NON-VACUITY BREAK, not a production edit.
-# Keep runner defaults: budgets are set only from clean CI runners, never a desk Mac.
-# Real-Worker tests fail closed if their runtime is absent.
+# Replay with ckdev-mutate 0.9.5 from cortexkit/commons at
+# 73c7e66145e131eadffdd874c82d93548868b668. See MUTATIONS.md for setup and evidence.
+# Each row's replacement deliberately breaks one safety guard in a scratch copy, to
+# prove the named test fails without it; none of them is a change to ship.
+# Keep runner defaults: time budgets are set only from measurements on clean CI
+# runners, never on a loaded desk Mac.
+# Real-Worker tests fail rather than skip if their runtime is absent.
 # A whole-target serial baseline of the engram-module bin (--test-threads=1,
 # about 437 tests) exceeded the default deadline on this Mac. Module rows run exact guards
 # without changing budgets or splitting the intentionally consolidated binaries.
@@ -15,6 +17,45 @@ prebuild = [
 ]
 
 # The original seven data-safety controls are the staging gate's explicit list.
+[[control]]
+id = "purge-followup-fence"
+guards = "The durable follow-up checkpoint refuses pre-genesis wrapper binding until the sweep ends"
+file = "engram-worker/src/purge_lifecycle.rs"
+old = "if pending {"
+new = "if false && pending { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["purge_followup_refuses_reenrollment_until_sweep_finishes"]
+expect_message = "pre-genesis wrapper is fenced: expected HTTP 409 purge_followup_pending, got 200"
+
+[[control]]
+id = "purge-followup-pre-genesis-ownership"
+guards = "The sweep consults wrapper ownership even before account genesis"
+file = "engram-worker/src/purge_lifecycle.rs"
+old = "for ids in wrapper_ids.chunks(90) {"
+new = "for ids in wrapper_ids.chunks(90).filter(|_| rows.account_exists().unwrap_or(false)) { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["purge_followup_preserves_pre_genesis_ownership"]
+expect_message = "pre-genesis ownership must preserve wrapper"
+
+[[control]]
+id = "purge-followup-inflight-commit"
+guards = "An already admitted writer rechecks the durable follow-up fence in its ownership transaction"
+file = "engram-worker/src/account_do.rs"
+old = "if ownership {"
+new = "if false && ownership { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["purge_followup_refuses_inflight_wrapper_commit"]
+expect_message = "in-flight writer cannot commit ownership: expected HTTP 409 purge_followup_pending, got 200"
+
 [[control]]
 id = "publish-readback"
 guards = "A lost head-commit reply is read back, never committed a second time"

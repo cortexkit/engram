@@ -22,7 +22,11 @@ cd "$(dirname "$0")/.."
 # This override exists for the self-test; normal runs keep checking ci.yml.
 workflow="${TRAIN_PRECONDITIONS_WORKFLOW:-.github/workflows/ci.yml}"
 python3 - "$workflow" <<'PY'
-import sys, yaml
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.exit("train preconditions: PyYAML is required; install it for python3 (python3 -m pip install PyYAML)")
 d = yaml.safe_load(open(sys.argv[1]))
 on = d.get(True, d.get("on", {}))
 failures = []

@@ -11,6 +11,8 @@ pub(super) struct Followup {
     pub ready: bool,
     #[serde(default)]
     pub wipe: Option<rows_sql::purge_rows::WipeProgress>,
+    #[serde(default)]
+    pub candidates: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +33,16 @@ struct OwnedObject {
 struct OwnedWrapper {
     #[serde(with = "serde_bytes")]
     locator: Vec<u8>,
+}
+
+pub(super) fn refuse_ownership(pending: bool) -> rows_sql::R<()> {
+    if pending {
+        Err(rows_sql::RowsError::Conflict(
+            "purge_followup_pending".into(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl EngramAccountDo {
@@ -229,6 +241,7 @@ impl EngramAccountDo {
                     cursor: None,
                     ready: false,
                     wipe: Some(rows_sql::purge_rows::WipeProgress::default()),
+                    candidates: Vec::new(),
                 },
             )
             .await?;
@@ -355,10 +368,7 @@ impl EngramAccountDo {
             self.delete_all_state(&rows).await?;
             return Response::ok("purge wipe page complete");
         }
-        self.followup_sweeping.set(true);
-        let result = self.purge_followup_page(&mut followup, now).await;
-        self.followup_sweeping.set(false);
-        result
+        self.purge_followup_page(&mut followup, now).await
     }
 
     async fn purge_followup_page(&self, followup: &mut Followup, now: u64) -> Result<Response> {
@@ -371,13 +381,8 @@ impl EngramAccountDo {
             rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge)),
         ))
         .with_request_time(now);
-        let enrolled = rows
-            .account_exists()
+        rows.prepare_unenrolled_schema()
             .map_err(|e| Error::RustError(e.to_string()))?;
-        if enrolled {
-            rows.prepare_publish_schema()
-                .map_err(|e| Error::RustError(e.to_string()))?;
-        }
         let page = self
             .list_purge_page(
                 &format!("{}/", followup.account),
@@ -385,6 +390,16 @@ impl EngramAccountDo {
                 PURGE_DELETE_BATCH_SIZE,
             )
             .await?;
+        // Record the page before reading ownership. Ownership transactions
+        // refuse while this checkpoint exists, including requests that passed
+        // entry before purge. Re-read owners after the durable write so no
+        // intervening commit can turn a selected orphan into an owned key.
+        followup.candidates = page.keys.clone();
+        self.state
+            .storage()
+            .put("purge_followup", &*followup)
+            .await?;
+        self.invalidate_purge_runtime_state();
         let prefix = format!("{}/", followup.account);
         let mut object_ids = Vec::new();
         let mut wrapper_ids = Vec::new();
@@ -400,9 +415,11 @@ impl EngramAccountDo {
             }
         }
         let mut owned = BTreeSet::new();
-        // Positive, keyed ownership protects a newly enrolled account, even
-        // when its upload has been claimed but its PUT is still in flight.
-        for ids in object_ids.chunks(90).filter(|_| enrolled) {
+        // Check ownership even when the account doesn't exist yet: a same-id
+        // re-enrollment records its recovery wrapper's ownership row before
+        // genesis creates the account. The wipe deleted rows, not tables, so
+        // these queries still work after a purge.
+        for ids in object_ids.chunks(90) {
             let marks = vec!["?"; ids.len()].join(",");
             let params = ids
                 .iter()
@@ -419,7 +436,7 @@ impl EngramAccountDo {
                 owned.insert(format!("{prefix}{}", hex(&row.object_id)));
             }
         }
-        for ids in wrapper_ids.chunks(90).filter(|_| enrolled) {
+        for ids in wrapper_ids.chunks(90) {
             let marks = vec!["?"; ids.len()].join(",");
             let params = ids
                 .iter()
@@ -442,9 +459,13 @@ impl EngramAccountDo {
             .filter(|key| !owned.contains(key))
             .collect::<Vec<_>>();
         if !deletes.is_empty() {
+            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                self.test_followup_delete_pause.wait().await?;
+            }
             self.delete_purge_keys(deletes).await?;
         }
         if page.truncated {
+            followup.candidates.clear();
             followup.cursor =
                 Some(page.cursor.ok_or_else(|| {
                     Error::RustError("truncated follow-up without cursor".into())
@@ -456,6 +477,11 @@ impl EngramAccountDo {
             self.invalidate_purge_runtime_state();
             self.state.storage().set_alarm(1i64).await?;
         } else {
+            // An already admitted wrapper writer holds this lock through its
+            // ownership transaction. Keep the durable refusal in place until
+            // it finishes; otherwise it could resume after the checkpoint was
+            // erased and acknowledge bytes this page just deleted.
+            let _writers = self.wrapper_writer.lock().await;
             self.state.storage().delete("purge_followup").await?;
             self.invalidate_purge_runtime_state();
             self.rearm_publish_alarm(&rows).await?;

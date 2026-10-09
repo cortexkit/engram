@@ -51,7 +51,9 @@ use support::*;
 const REGISTRATION_WAIT: Duration = Duration::from_secs(20);
 
 fn engram() -> String {
-    ckdev_engram().display().to_string()
+    cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram"))
+        .display()
+        .to_string()
 }
 
 /// Run the binary once before anything is timed. On macOS the first run of a
@@ -153,6 +155,7 @@ fn registered_nonce_source(daemon: &TestDaemon) -> Option<LaunchNonceSource> {
 /// its provenance says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reserved_module_registers_with_only_the_descriptor() {
+    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_supervisor(handle.clone()).await;
@@ -171,6 +174,7 @@ async fn a_reserved_module_registers_with_only_the_descriptor() {
 /// `fd` assertion above from passing on a constant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_the_descriptor_the_module_uses_the_environment_copy_and_says_so() {
+    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_supervisor(handle.clone()).await;
@@ -189,6 +193,7 @@ async fn without_the_descriptor_the_module_uses_the_environment_copy_and_says_so
 /// everything through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reserved_module_without_any_nonce_is_refused() {
+    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_supervisor(handle.clone()).await;
@@ -224,6 +229,7 @@ async fn a_reserved_module_without_any_nonce_is_refused() {
 /// register. The test checks that it exits instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_descriptor_naming_the_wrong_pipe_is_a_startup_error() {
+    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let daemon = start_daemon().await;
     let handoff = LaunchNonceHandoff::new("nonce-on-the-pipe").expect("make the nonce pipe");
@@ -521,6 +527,7 @@ fn write_quiesce_required_catalog(daemon: &TestDaemon) -> (std::path::PathBuf, s
 /// nonce on the owner route as well as on HELLO.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
+    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
@@ -612,6 +619,7 @@ async fn an_owner_call_is_attested_as_engram_with_only_the_descriptor() {
 /// place the daemon checks it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_any_nonce_engram_never_reaches_the_owner() {
+    let _kdf_slot = crate::support::kdf();
     warm_the_binary().await;
     let handle = SupervisorHandle::new();
     let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;

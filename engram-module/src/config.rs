@@ -235,8 +235,14 @@ fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, Conf
 /// dated. The platform guard is a parameter so both arms are testable
 /// from any host. Last re-derived against subc-core 2026-09-06, where
 /// two rungs were missing and empty variables were honoured as paths.
+#[cfg(not(test))]
 pub fn config_home() -> Option<PathBuf> {
     config_home_from(&|key| std::env::var_os(key), cfg!(windows))
+}
+
+#[cfg(test)]
+pub fn config_home() -> Option<PathBuf> {
+    crate::test_support::config_home()
 }
 
 /// The empty-means-unset rule lives HERE, not in the env accessor, so the

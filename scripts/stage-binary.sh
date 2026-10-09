@@ -31,7 +31,7 @@ fi
 # clean fixture before returning, so no mutant can reach the release below.
 # The runner is pinned in CI; refuse another local version rather than silently
 # running a different proof protocol before a release.
-if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.9.1" ]; then
+if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.9.5" ]; then
   echo "stage-binary: refusing: install the pinned ckdev-mutate from MUTATIONS.md" >&2
   exit 1
 fi
@@ -47,7 +47,8 @@ done
 
 staging_dir=${1:-"$HOME/.local/share/cortexkit/engram/staging-bin"}
 short=$(git rev-parse --short=8 HEAD)
-built=target/release/ck-engram
+target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+built="$target_dir/release/ck-engram"
 staged="$staging_dir/ck-engram-$short"
 
 cargo build --locked --release -p engram-module

@@ -3,7 +3,7 @@
 Install the reviewed fleet runner, not a floating branch:
 
 ```sh
-cargo install --locked --git https://github.com/cortexkit/commons --rev 0097d269a4c409db13306a11fc2c504057629791 cortexkit-mutate
+cargo install --locked --git https://github.com/cortexkit/commons --rev 73c7e66145e131eadffdd874c82d93548868b668 cortexkit-mutate
 npm ci --prefix engram-worker --ignore-scripts
 mkdir -p target/mutations
 ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate check
@@ -25,7 +25,7 @@ nonzero Cargo exit. The original seven IDs and their original expected tests and
 messages are retained. `scripts/stage-binary.sh` explicitly replays only those
 seven before building and signing a release, in a separate target directory.
 
-The pinned 0.9.1 Cargo runner provides strict named-test and executed-count
+The pinned 0.9.5 Cargo runner provides strict named-test and executed-count
 accounting. A whole-target serial baseline of the engram-module bin
 (--test-threads=1, about 437 tests) exceeded the default deadline on this Mac.
 Its inline guards use `select = "expected"`: only the exact `expect_red` names run

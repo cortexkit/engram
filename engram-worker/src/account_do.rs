@@ -141,14 +141,40 @@ pub struct EngramAccountDo {
     test_meter_refusals: Cell<u64>,
     test_session_do_requests: Cell<u64>,
     test_meter_delay_ms: Cell<u64>,
+    test_wrapper_commit_pause: TestPause,
+    test_wrapper_put_pause: TestPause,
+    test_followup_delete_pause: TestPause,
     alarm_tasks_ready: Cell<bool>,
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
-    followup_sweeping: Cell<bool>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
     pub(super) session_forward_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
+}
+
+#[derive(Default)]
+struct TestPause {
+    armed: Cell<bool>,
+    entered: Cell<bool>,
+}
+
+impl TestPause {
+    async fn wait(&self) -> Result<()> {
+        if !self.armed.get() {
+            return Ok(());
+        }
+        self.entered.set(true);
+        let deadline = Date::now().as_millis() + 30_000;
+        while self.armed.get() {
+            if Date::now().as_millis() >= deadline {
+                self.armed.set(false);
+                return Err(Error::RustError("test pause was not released".into()));
+            }
+            worker::Delay::from(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
 }
 
 impl EngramAccountDo {
@@ -280,10 +306,12 @@ impl DurableObject for EngramAccountDo {
             test_meter_refusals: Cell::new(0),
             test_session_do_requests: Cell::new(0),
             test_meter_delay_ms: Cell::new(0),
+            test_wrapper_commit_pause: TestPause::default(),
+            test_wrapper_put_pause: TestPause::default(),
+            test_followup_delete_pause: TestPause::default(),
             alarm_tasks_ready: Cell::new(false),
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
-            followup_sweeping: Cell::new(false),
             wrapper_writer: futures_util::lock::Mutex::new(()),
             session_forward_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
@@ -375,11 +403,30 @@ impl EngramAccountDo {
         {
             return Response::error("not found", 404);
         }
-        if self.followup_sweeping.get() {
-            if crate::is_agent_sync_path(&req.path()) {
-                return crate::agent_sync_unavailable();
+        // The checkpoint survives restarts and the row wipe. Admission must
+        // stay closed until the final R2 page has finished, not just while an
+        // alarm is running on this instance.
+        let ownership_request = req.method() == Method::Post
+            && (req.path().ends_with("/wrapper-bind")
+                || req.path().ends_with("/lifecycle")
+                || req.path().ends_with("/publish")
+                || req.path().ends_with("/session")
+                || req.path().ends_with("/session-settle")
+                || req.path().ends_with("/reclamation")
+                || req.path().ends_with("/restore")
+                || req.path().contains("/session-index/"));
+        if ownership_request {
+            let pending = self
+                .state
+                .storage()
+                .get::<purge_lifecycle::Followup>("purge_followup")
+                .await?
+                .is_some();
+            if let Err(rows_sql::RowsError::Conflict(code)) =
+                purge_lifecycle::refuse_ownership(pending)
+            {
+                return crate::typed_error(409, &code);
             }
-            return Response::error("purge follow-up in progress", 503);
         }
         let purge_request = req.method() == Method::Delete && req.path().ends_with("/purge");
         // A KV wipe page can erase the ordinary freeze key. The surviving
@@ -584,6 +631,40 @@ impl EngramAccountDo {
         }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("purge_pause") => {
+                let pause = match body["stage"].as_str() {
+                    Some("wrapper_commit") => &self.test_wrapper_commit_pause,
+                    Some("wrapper_put") => &self.test_wrapper_put_pause,
+                    Some("followup_delete") => &self.test_followup_delete_pause,
+                    _ => return Response::error("unknown purge pause", 400),
+                };
+                if let Some(armed) = body["armed"].as_bool() {
+                    pause.armed.set(armed);
+                    if armed {
+                        pause.entered.set(false);
+                    }
+                }
+                Response::from_json(
+                    &serde_json::json!({"entered":pause.entered.get(),"armed":pause.armed.get()}),
+                )
+            }
+            Some("seed_followup_wrapper") => {
+                rows.prepare_unenrolled_schema()
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                let row = rows_sql::WrapperRow {
+                    locator: serde_json::from_value(body["row"]["locator"].clone())?,
+                    wire_b3: serde_json::from_value(body["row"]["wire_b3"].clone())?,
+                    wire_len: body["row"]["wire_len"]
+                        .as_u64()
+                        .ok_or_else(|| Error::RustError("missing wrapper length".into()))?,
+                };
+                self.in_row_transaction(rows, move |page| {
+                    page.apply(&[rows_sql::Effect::UpsertWrapper(row)])
+                })
+                .await
+                .map_err(|e| Error::RustError(e.to_string()))?;
+                Response::from_json(&serde_json::json!({"seeded":true}))
+            }
             Some("counts") => {
                 // Runtime tests wait for asynchronous edge meters before
                 // advancing the drain clock, rather than guessing a delay.
@@ -1373,6 +1454,35 @@ impl EngramAccountDo {
         T: 'static,
         F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
     {
+        self.in_transaction(rows, false, work).await
+    }
+
+    /// Re-read the durable purge fence in the same transaction as ownership.
+    /// A request admitted before purge may resume from R2 after the wipe.
+    async fn in_ownership_transaction<B, T, F>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        work: F,
+    ) -> rows_sql::R<T>
+    where
+        B: rows_sql::SqlBackend + 'static,
+        T: 'static,
+        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
+    {
+        self.in_transaction(rows, true, work).await
+    }
+
+    async fn in_transaction<B, T, F>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        ownership: bool,
+        work: F,
+    ) -> rows_sql::R<T>
+    where
+        B: rows_sql::SqlBackend + 'static,
+        T: 'static,
+        F: FnOnce(&mut rows_sql::SqlRows<B>) -> rows_sql::R<T> + 'static,
+    {
         #[cfg(target_arch = "wasm32")]
         {
             let outcome = std::rc::Rc::new(RefCell::new(None));
@@ -1381,7 +1491,20 @@ impl EngramAccountDo {
             let transaction = self
                 .state
                 .storage()
-                .transaction(move |_txn| async move {
+                .transaction(move |txn| async move {
+                    if ownership {
+                        let entries = txn
+                            .list_with_options(ListOptions::new().prefix("purge_followup").limit(1))
+                            .await?;
+                        if let Err(error) =
+                            purge_lifecycle::refuse_ownership(entries.has(&"purge_followup".into()))
+                        {
+                            *captured.borrow_mut() = Some(Err(error));
+                            return Err(Error::RustError(
+                                "ownership refused during purge follow-up".into(),
+                            ));
+                        }
+                    }
                     let result = work(&mut write_rows);
                     let refused = result.is_err();
                     *captured.borrow_mut() = Some(result);
@@ -1400,6 +1523,7 @@ impl EngramAccountDo {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let _ = ownership;
             let mut write_rows = rows.fork();
             work(&mut write_rows)
         }
