@@ -173,3 +173,9 @@ A controlled execution of the actual staging script checked all seven replay
 calls before release compilation, refusal on a failed control, and refusal of an
 unpinned runner. Signing and placement were intentionally not exercised by that
 check; the seven mutation proofs themselves used the real pinned runner.
+
+The test-binary source scanner is implemented and self-tested by
+`cortexkit-test-support`. Engram's `test-spawns-use-shared-ckdev-helper` control
+instead defends its integration: bypassing `ckdev_binary` in the module spawn
+helper must fail `ckdev_names::every_test_spawn_runs_the_ckdev_name`. The old
+local-scanner implementation control no longer applies after that migration.

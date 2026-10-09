@@ -172,17 +172,19 @@ expect_red = ["cloud_v2::a_retention_change_leaves_the_device_at_the_workers_new
 expect_message = "a worker token must mint at the head the device persisted"
 
 [[control]]
-id = "scan-ckdev-names"
-guards = "The test-spawn scan detects every planted way to reach a production-named binary"
-file = "engram-module/tests/it/ckdev_names.rs"
-old = "if hit && !inside_helper {"
-new = "if false && hit && !inside_helper { // NON-VACUITY BREAK"
+id = "test-spawns-use-shared-ckdev-helper"
+guards = "Engram test module spawns go through the shared ckdev_binary helper"
+file = "engram-module/tests/support/mod.rs"
+old = '''Command::new(cortexkit_test_support::ckdev_binary(env!(
+        "CARGO_BIN_EXE_ck-engram"
+    )))'''
+new = '''Command::new(env!("CARGO_BIN_EXE_ck-engram")) /* NON-VACUITY BREAK */'''
 test_file = "engram-module/tests/it/ckdev_names.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
-expect_red = ["ckdev_names::the_scan_catches_planted_violations"]
-expect_message = "right: [1]"
+expect_red = ["ckdev_names::every_test_spawn_runs_the_ckdev_name"]
+expect_message = "tests/support/mod.rs"
 
 [[control]]
 id = "scan-launch-nonce"
