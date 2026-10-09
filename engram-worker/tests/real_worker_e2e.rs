@@ -264,6 +264,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge", "wrapper"],
     ),
     (
+        "purge_followup_reclaims_wrapper_after_failed_rollback",
+        purge_followup_reclaims_wrapper_after_failed_rollback,
+        &["purge", "wrapper"],
+    ),
+    (
         "get_does_not_wait_for_a_failing_meter",
         get_does_not_wait_for_a_failing_meter,
         &["object", "wrapper"],
@@ -628,6 +633,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "purge_followup_refuses_reenrollment_until_sweep_finishes"
         | "purge_followup_preserves_pre_genesis_ownership"
         | "purge_followup_refuses_inflight_wrapper_commit"
+        | "purge_followup_reclaims_wrapper_after_failed_rollback"
         | "get_does_not_wait_for_a_failing_meter"
         | "session_and_reconstruction_usage_is_billed"
         | "purge_wipe_resumes_after_restart_with_bounded_slices"
@@ -6603,6 +6609,7 @@ fn late_upload_sweep_preserves_new_account_objects(
             Some(true),
             "stored follow-up survives purge",
         )?;
+        finish_followup(&old, expiry)?;
         if old.r2_object(&object_id)?.is_some() {
             return Err("late pre-purge upload survived the final sweep".into());
         }
@@ -6660,22 +6667,21 @@ fn purge_with_followup(account: &mut V2Account) -> Result<u64, String> {
 }
 
 fn finish_followup(account: &V2Account, expiry: u64) -> Result<(), String> {
-    let swept = account.client.post_v2_with_header(
-        account.id,
-        "test-usage?quiet=1",
-        &serde_json::json!({"op":"followup"}),
-        V2Credential::AccountJwt,
-        "x-engram-test-now-ms",
-        &(expiry + 180_001).to_string(),
-    )?;
-    assert_response(&swept, 200, "final purge sweep")?;
-    assert_equal(swept.json()?["ran"].as_bool(), Some(true), "sweep ran")?;
-    let cleared = test_usage(account, serde_json::json!({"op":"followup"}))?;
-    assert_equal(
-        cleared["pending"].as_bool(),
-        Some(false),
-        "follow-up checkpoint cleared",
-    )
+    for _ in 0..32 {
+        let swept = account.client.post_v2_with_header(
+            account.id,
+            "test-usage?quiet=1",
+            &serde_json::json!({"op":"followup"}),
+            V2Credential::AccountJwt,
+            "x-engram-test-now-ms",
+            &(expiry + 180_001).to_string(),
+        )?;
+        assert_response(&swept, 200, "final purge sweep")?;
+        if swept.json()?["pending"].as_bool() == Some(false) {
+            return Ok(());
+        }
+    }
+    Err("follow-up checkpoint did not clear after bounded sweep pages".into())
 }
 
 fn purge_followup_refuses_reenrollment_until_sweep_finishes(
@@ -6853,6 +6859,82 @@ fn purge_followup_refuses_inflight_wrapper_commit(
         rows,
         vec![vec![Some("0".into())]],
         "refused writer leaves no ownership",
+    )
+}
+
+fn purge_followup_reclaims_wrapper_after_failed_rollback(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x36, 1_000_000)?;
+    let locator = [0xac; 32];
+    let mut wire = vec![0xad; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    purge_pause(&account, "wrapper_put", Some(true))?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"wrapper_rollback_failure", "on":true}),
+    )?;
+    let client = harness.client_for_account(account.id)?;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let writer = scope.spawn(|| client.put_wrapper(&locator, &wire, V2Credential::AccountJwt));
+        wait_for(&account, "admitted writer before PUT", |a| {
+            purge_pause(a, "wrapper_put", None)
+        })?;
+        let expiry = purge_with_followup(&mut account)?;
+        purge_pause(&account, "followup_drain", Some(true))?;
+        let sweep_account = &account;
+        let sweep = scope.spawn(move || finish_followup(sweep_account, expiry));
+        wait_for(&account, "terminal listing missed in-flight wrapper", |a| {
+            purge_pause(a, "followup_drain", None)
+        })?;
+        purge_pause(&account, "wrapper_put", Some(false))?;
+        let refused = writer.join().map_err(|_| "wrapper writer panicked")??;
+        let failures = test_usage(
+            &account,
+            serde_json::json!({"op":"wrapper_rollback_failure"}),
+        )?;
+        let orphan = account
+            .client
+            .get_wrapper(&locator, V2Credential::AccountJwt)?;
+        // Release the sweep before reporting assertions so its thread can finish.
+        purge_pause(&account, "followup_drain", Some(false))?;
+        sweep.join().map_err(|_| "wrapper sweep panicked")??;
+        assert_refusal(
+            &refused,
+            409,
+            "purge_followup_pending",
+            "late wrapper ownership refused",
+        )?;
+        assert_equal(
+            failures["failures"].as_u64(),
+            Some(1),
+            "rollback DELETE failure executed",
+        )?;
+        assert_response(
+            &orphan,
+            200,
+            "failed rollback leaves bytes for verification pass",
+        )?;
+        assert_equal(
+            test_usage(&account, serde_json::json!({"op":"followup"}))?["pending"].as_bool(),
+            Some(false),
+            "follow-up cleared after verification pass",
+        )?;
+        assert_response(
+            &account
+                .client
+                .get_wrapper(&locator, V2Credential::AccountJwt)?,
+            404,
+            "post-drain wrapper sweep must remove orphan",
+        )?;
+        Ok(())
+    })?;
+    let rows = harness.account_rows(account.id, "SELECT count(*) FROM v2_wrappers")?;
+    assert_equal(
+        rows,
+        vec![vec![Some("0".into())]],
+        "orphan had no ownership",
     )
 }
 

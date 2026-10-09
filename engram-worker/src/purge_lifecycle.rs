@@ -13,6 +13,8 @@ pub(super) struct Followup {
     pub wipe: Option<rows_sql::purge_rows::WipeProgress>,
     #[serde(default)]
     pub candidates: Vec<String>,
+    #[serde(default)]
+    pub wrappers_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +244,7 @@ impl EngramAccountDo {
                     ready: false,
                     wipe: Some(rows_sql::purge_rows::WipeProgress::default()),
                     candidates: Vec::new(),
+                    wrappers_only: false,
                 },
             )
             .await?;
@@ -383,9 +386,22 @@ impl EngramAccountDo {
         .with_request_time(now);
         rows.prepare_unenrolled_schema()
             .map_err(|e| Error::RustError(e.to_string()))?;
+        // The wrapper verification pass starts only after admitted writers
+        // have drained. Keep them excluded while listing and deleting so a
+        // failed rollback cannot leave bytes behind after the checkpoint clears.
+        let _writers = if followup.wrappers_only {
+            Some(self.wrapper_writer.lock().await)
+        } else {
+            None
+        };
+        let listing_prefix = if followup.wrappers_only {
+            format!("{}/wrapper/", followup.account)
+        } else {
+            format!("{}/", followup.account)
+        };
         let page = self
             .list_purge_page(
-                &format!("{}/", followup.account),
+                &listing_prefix,
                 followup.cursor.as_deref(),
                 PURGE_DELETE_BATCH_SIZE,
             )
@@ -473,12 +489,25 @@ impl EngramAccountDo {
                 .await?;
             self.invalidate_purge_runtime_state();
             self.state.storage().set_alarm(1i64).await?;
-        } else {
-            // An already admitted wrapper writer holds this lock through its
-            // ownership transaction. Keep the durable refusal in place until
-            // it finishes; otherwise it could resume after the checkpoint was
-            // erased and acknowledge bytes this page just deleted.
+        } else if !followup.wrappers_only {
+            if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                self.test_followup_drain_pause.wait().await?;
+            }
+            // A PUT may land after the account-prefix listing, and its refused
+            // writer's rollback DELETE may fail. Drain those writers before
+            // starting a fresh, paged wrapper listing; retain the checkpoint
+            // and cursor across retries until every unowned wrapper is removed.
             let _writers = self.wrapper_writer.lock().await;
+            followup.wrappers_only = true;
+            followup.cursor = None;
+            followup.candidates.clear();
+            self.state
+                .storage()
+                .put("purge_followup", &*followup)
+                .await?;
+            self.invalidate_purge_runtime_state();
+            self.state.storage().set_alarm(1i64).await?;
+        } else {
             self.state.storage().delete("purge_followup").await?;
             self.invalidate_purge_runtime_state();
             self.rearm_publish_alarm(&rows).await?;
