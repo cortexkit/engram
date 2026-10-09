@@ -1281,22 +1281,90 @@ fn required_runtime_mode_missing_exits_nonzero(
 }
 
 /// The reaper must kill a runtime whose owning test process is gone and must
-/// leave a runtime whose owner is alive untouched. Both arms use `sleep`
+/// leave a runtime whose owner is alive untouched. Both arms use Python
 /// processes in their own process groups standing in for workerd, and the
 /// dead owner is a real pid that has exited, not a made-up number.
 #[cfg(unix)]
 fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
     _harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
-    fn spawn_group() -> Result<std::process::Child, String> {
-        let mut command = Command::new("sleep");
-        command.arg("300").process_group(0);
+    struct StandIn {
+        child: std::process::Child,
+        root: std::path::PathBuf,
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    fn spawn_group(root: std::path::PathBuf) -> Result<StandIn, String> {
+        let mut command = Command::new("python3");
         command
+            .args(["-u", "-c", "import time; print('ready'); time.sleep(300)"])
+            .arg(root.join("state"))
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let child = command
             .spawn()
-            .map_err(|error| format!("spawn sleep: {error}"))
+            .map_err(|error| format!("spawn stand-in runtime: {error}"))?;
+        let mut fixture = StandIn { child, root };
+        let mut ready = String::new();
+        BufReader::new(fixture.child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .map_err(|error| format!("wait for stand-in runtime: {error}"))?;
+        if ready.trim() != "ready" {
+            return Err("stand-in runtime did not start".into());
+        }
+        Ok(fixture)
+    }
+    fn write_record(fixture: &StandIn, owner: u32) -> Result<(), String> {
+        let pid = fixture.child.id();
+        // Match the harness's platform birth-time record. The command includes
+        // this fixture's private state path, so PID reuse cannot prove ownership.
+        #[cfg(target_os = "macos")]
+        let identity = {
+            let output = Command::new("ps")
+                .env("LC_ALL", "C")
+                .args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "args="])
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err("cannot read fixture identity".into());
+            }
+            String::from_utf8(output.stdout)
+                .map_err(|error| error.to_string())?
+                .trim()
+                .to_owned()
+        };
+        #[cfg(target_os = "linux")]
+        let identity = {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_err(|error| error.to_string())?;
+            let start = stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                .ok_or("cannot read fixture birth time")?;
+            let args = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .map_err(|error| error.to_string())?
+                .replace('\0', " ");
+            format!("{start} {args}")
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let identity = String::new();
+        std::fs::write(
+            fixture.root.join("owner.json"),
+            serde_json::json!({
+                "owner_pid": owner, "worker_pgid": pid, "identity": identity
+            })
+            .to_string(),
+        )
+        .map_err(|error| format!("write fixture ownership record: {error}"))
     }
     fn alive(pid: u32) -> bool {
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
@@ -1312,6 +1380,9 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         ));
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("make fixture directory private: {error}"))?;
         Ok(dir)
     }
 
@@ -1324,43 +1395,26 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         .wait()
         .map_err(|error| format!("wait true: {error}"))?;
 
-    let mut orphan = spawn_group()?;
     let orphan_dir = harness_dir("orphan")?;
-    std::fs::write(
-        orphan_dir.join("owner.json"),
-        format!(
-            r#"{{"owner_pid":{dead_owner},"worker_pgid":{}}}"#,
-            orphan.id()
-        ),
-    )
-    .map_err(|error| format!("write orphan record: {error}"))?;
+    let mut orphan = spawn_group(orphan_dir.clone())?;
+    write_record(&orphan, dead_owner)?;
 
-    let mut live = spawn_group()?;
     let live_dir = harness_dir("live")?;
-    std::fs::write(
-        live_dir.join("owner.json"),
-        format!(
-            r#"{{"owner_pid":{},"worker_pgid":{}}}"#,
-            std::process::id(),
-            live.id()
-        ),
-    )
-    .map_err(|error| format!("write live record: {error}"))?;
+    let live = spawn_group(live_dir)?;
+    write_record(&live, std::process::id())?;
 
-    if !alive(orphan.id()) || !alive(live.id()) {
+    if !alive(orphan.child.id()) || !alive(live.child.id()) {
         return Err("precondition: both stand-in runtimes must be alive before reaping".into());
     }
 
     let reaped = real_worker::reap_orphaned_harnesses();
 
     let orphan_gone = orphan
+        .child
         .try_wait()
         .map_err(|error| format!("poll orphan: {error}"))?
         .is_some();
-    let live_alive = alive(live.id());
-    let _ = live.kill();
-    let _ = live.wait();
-    let _ = std::fs::remove_dir_all(&live_dir);
+    let live_alive = alive(live.child.id());
 
     if reaped < 1 {
         return Err(format!(
@@ -1368,7 +1422,6 @@ fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
         ));
     }
     if !orphan_gone {
-        let _ = orphan.kill();
         return Err("runtime with a dead owner survived the reaper".into());
     }
     if orphan_dir.exists() {

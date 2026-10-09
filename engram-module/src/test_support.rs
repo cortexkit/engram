@@ -40,15 +40,13 @@ fn hostile_home_config_is_not_read_by_module_unit_tests() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("engram.jsonc"), r#"{"unknownHostileKey":true}"#).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
         .args([
             "--exact",
             "test_support::hostile_home_config_is_not_read_by_module_unit_tests",
             "--nocapture",
         ])
         .env("HOME", &root)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("APPDATA")
-        .env_remove("USERPROFILE")
         .env("ENGRAM_TEST_HOSTILE_HOME_CHILD", "1")
         .output()
         .unwrap();
