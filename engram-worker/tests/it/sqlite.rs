@@ -1,5 +1,6 @@
 //! Shared real SQLite adapter for the SQL-layer suites.
 use super::rows_sql::{SqlBackend, SqlParam};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub struct Sqlite {
@@ -7,6 +8,8 @@ pub struct Sqlite {
     pub executed: Mutex<Vec<String>>,
     pub fail_matching: Mutex<Option<String>>,
     pub fail_refund_reads: bool,
+    pub query_vm_steps: AtomicU64,
+    pub query_fullscan_steps: AtomicU64,
 }
 impl Default for Sqlite {
     fn default() -> Self {
@@ -20,6 +23,8 @@ impl Sqlite {
             executed: Mutex::new(Vec::new()),
             fail_matching: Mutex::new(None),
             fail_refund_reads: false,
+            query_vm_steps: AtomicU64::new(0),
+            query_fullscan_steps: AtomicU64::new(0),
         }
     }
     pub fn fail_on(&self, needle: &str) {
@@ -90,8 +95,20 @@ impl SqlBackend for Sqlite {
                 },
             )
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+        let result = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string());
+        // Result-row counts alone miss SQLite work hidden inside EXISTS or
+        // compound queries. Include VM work and full-scan cursor advances.
+        self.query_vm_steps.fetch_add(
+            statement.get_status(rusqlite::StatementStatus::VmStep) as u64,
+            Ordering::Relaxed,
+        );
+        self.query_fullscan_steps.fetch_add(
+            statement.get_status(rusqlite::StatementStatus::FullscanStep) as u64,
+            Ordering::Relaxed,
+        );
+        result
     }
     fn query_typed<T: for<'de> serde::Deserialize<'de>>(
         &self,

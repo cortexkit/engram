@@ -1990,6 +1990,11 @@ struct V2SessionRootSqlRow {
     object_id: Vec<u8>,
 }
 
+#[derive(Deserialize)]
+struct SessionHoldSqlRow {
+    value: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct V2SupportSqlRow {
     #[serde(with = "serde_bytes")]
@@ -2300,6 +2305,50 @@ pub struct SqlRows<B: SqlBackend> {
 }
 
 impl<B: SqlBackend> SqlRows<B> {
+    // Settlement holds are a session-only family. Unrelated routes must not
+    // create its tables, and a rolled-back first write must leave reads empty.
+    fn session_hold_schema_exists(&self) -> R<bool> {
+        match self.counting.query_typed::<serde_json::Value>(
+            "SELECT h.object_id FROM v2_session_hold_roots h,v2_session_hold_sets LIMIT 0",
+            &[],
+        ) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error.contains("no such table: v2_session_hold_roots")
+                    || error.contains("no such table: v2_session_hold_sets") =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
+
+    fn ensure_session_hold_schema(&self) -> R<()> {
+        if self.session_hold_schema_exists()? {
+            return Ok(());
+        }
+        for statement in [
+            "CREATE TABLE IF NOT EXISTS v2_session_hold_sets (session_ref BLOB NOT NULL, holder BLOB NOT NULL, value TEXT NOT NULL, PRIMARY KEY(session_ref,holder))",
+            "CREATE TABLE IF NOT EXISTS v2_session_hold_roots (session_ref BLOB NOT NULL, holder BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,holder,object_id))",
+            "CREATE INDEX IF NOT EXISTS v2_session_hold_roots_object ON v2_session_hold_roots(object_id)",
+        ] { self.counting.exec_direct(statement, &[]).map_err(RowsError::Storage)?; }
+        Ok(())
+    }
+
+    // Follow reverse membership edges for one object, not every child of
+    // every held index. The same predicate is correlated to each expiry
+    // candidate so an unrelated large hold cannot inflate a sweep page.
+    // Explicit reverse probes avoid relying on UNION predicate push-down in Cloudflare's SQLite build.
+    fn session_hold_match_sql(&self, object_id: &str) -> R<String> {
+        if !self.session_hold_schema_exists()? {
+            return Ok("0".into());
+        }
+        let direct = format!("SELECT 1 FROM v2_session_hold_roots h WHERE h.object_id={object_id}");
+        if !self.index_membership_schema_exists()? {
+            return Ok(format!("EXISTS ({direct})"));
+        }
+        Ok(format!("EXISTS ({direct} OR h.object_id IN (SELECT m.index_id FROM v2_index_members m JOIN v2_index_registrations r ON r.index_id=m.index_id AND r.finalized=1 WHERE m.child_id={object_id}) OR h.object_id IN (SELECT s.index_id FROM v2_index_members c JOIN v2_index_registrations l ON l.index_id=c.index_id AND l.finalized=1 AND l.level=0 JOIN v2_index_members s ON s.child_id=c.index_id JOIN v2_index_registrations r ON r.index_id=s.index_id AND r.finalized=1 AND r.level=1 WHERE c.child_id={object_id}))"))
+    }
     pub fn new(counting: CountingSql<B>) -> Self {
         let agent_sync_schema_ready = counting.backend.schema_state(SqlSchemaFamily::AgentSync);
         let index_schema_ready = counting
@@ -3204,6 +3253,51 @@ impl<B: SqlBackend> SqlRows<B> {
                 .map_err(RowsError::Storage)?;
             return Ok(());
         }
+        if let Effect::SetSessionSettleHold(hold) = effect {
+            self.ensure_session_hold_schema()?;
+            if hold
+                .committed
+                .iter()
+                .chain(&hold.provisional)
+                .any(|token| token.roots.len() > engram_core::cloud::token::MAX_PROTECTED_UNION)
+            {
+                return Err(RowsError::InvalidInput("session_union_over_cap".into()));
+            }
+            self.counting.exec_direct("INSERT OR REPLACE INTO v2_session_hold_sets(session_ref,holder,value) VALUES(?,?,?)",
+                &[SqlParam::Blob(hold.session_ref.to_vec()), SqlParam::Blob(hold.holder.to_vec()), SqlParam::Text(serde_json::to_string(hold).map_err(|e| RowsError::Storage(e.to_string()))?)]).map_err(RowsError::Storage)?;
+            self.counting
+                .exec_direct(
+                    "DELETE FROM v2_session_hold_roots WHERE session_ref=? AND holder=?",
+                    &[
+                        SqlParam::Blob(hold.session_ref.to_vec()),
+                        SqlParam::Blob(hold.holder.to_vec()),
+                    ],
+                )
+                .map_err(RowsError::Storage)?;
+            let ids: std::collections::BTreeSet<_> = hold
+                .committed
+                .iter()
+                .chain(&hold.provisional)
+                .flat_map(|t| t.roots.iter().copied())
+                .collect();
+            let values: Vec<_> = ids
+                .into_iter()
+                .map(|id| {
+                    vec![
+                        SqlParam::Blob(hold.session_ref.to_vec()),
+                        SqlParam::Blob(hold.holder.to_vec()),
+                        SqlParam::Blob(id.to_vec()),
+                    ]
+                })
+                .collect();
+            self.write_values(
+                "INSERT OR IGNORE INTO v2_session_hold_roots(session_ref,holder,object_id) VALUES",
+                &values,
+                "",
+                false,
+            )?;
+            return Ok(());
+        }
         if let Effect::RecordRate { timestamp, .. } = effect {
             self.counting.exec_direct(&format!("DELETE FROM v2_rates WHERE rowid IN (SELECT rowid FROM v2_rates WHERE timestamp<? ORDER BY timestamp LIMIT {PAGE_CAP})"), &[SqlParam::Integer(sql_i64(timestamp.saturating_sub(engram_core::cloud::sync::SYNC_FRESHNESS_MS))?)]).map_err(RowsError::Storage)?;
             self.counting.exec_direct(&format!("DELETE FROM v2_nonces WHERE rowid IN (SELECT rowid FROM v2_nonces WHERE seen_at<? ORDER BY seen_at LIMIT {PAGE_CAP})"), &[SqlParam::Integer(sql_i64(timestamp.saturating_sub(engram_core::cloud::gateway::MAX_ENVELOPE_WINDOW_MS))?)]).map_err(RowsError::Storage)?;
@@ -3359,6 +3453,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(sql_i64(row.watermark)?)]),
             Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
+            Effect::SetSessionSettleHold(_) => unreachable!("handled above"),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.scheduled_at)?), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.retired_at)?)]),
@@ -3436,6 +3531,7 @@ impl<B: SqlBackend> SqlRows<B> {
                     Effect::UpdateEntryState {state:EntryState::Retired,..} => Some(TaskKind::GenerationGc),
                     Effect::InsertDelete(_) => Some(TaskKind::DeleteExecute),
                     Effect::QueueIntentRevoke(_) => Some(TaskKind::IntentRevoke),
+                    Effect::SetSessionSettleHold(_) => Some(TaskKind::ReservationSweep),
                     Effect::UpdateRegisters(row) if row.retention_keep_generations>0 => Some(TaskKind::Demotion),
                     _ => None,
                 };
@@ -4507,6 +4603,57 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(!rows.is_empty())
     }
 
+    fn session_settle_hold(
+        &self,
+        session: &SessionRef,
+        holder: &Pseudonym,
+    ) -> R<Option<SessionSettleHold>> {
+        if !self.session_hold_schema_exists()? {
+            return Ok(None);
+        }
+        self.counting
+            .query_typed::<SessionHoldSqlRow>(
+                "SELECT value FROM v2_session_hold_sets WHERE session_ref=? AND holder=?",
+                &[
+                    SqlParam::Blob(session.to_vec()),
+                    SqlParam::Blob(holder.to_vec()),
+                ],
+            )
+            .map_err(RowsError::Storage)?
+            .into_iter()
+            .next()
+            .map(|row| {
+                serde_json::from_str(&row.value.value)
+                    .map_err(|e| RowsError::Storage(e.to_string()))
+            })
+            .transpose()
+    }
+
+    fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool> {
+        if !self.session_hold_schema_exists()? {
+            return Ok(false);
+        }
+        let held = self.session_hold_match_sql("?1")?;
+        Ok(!self
+            .counting
+            .query_typed::<V2BoolSqlRow>(
+                &format!("SELECT 1 AS value WHERE {held}"),
+                &[SqlParam::Blob(object_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?
+            .is_empty())
+    }
+
+    fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
+        // Start with the outstanding deletes, then probe keyed support rows.
+        // A generation with a large closure and no delete claims costs no
+        // support scan. CROSS JOIN keeps that probe order explicit in SQLite.
+        Ok(!self.counting.query_typed::<V2BoolSqlRow>(
+            "SELECT 1 AS value WHERE EXISTS (SELECT 1 FROM v2_deletes d CROSS JOIN v2_support s WHERE s.device=?1 AND s.rank=?2 AND s.object_id=d.object_id LIMIT 1) OR EXISTS (SELECT 1 FROM v2_generations g JOIN v2_deletes d ON d.object_id=g.manifest_id WHERE g.device=?1 AND g.rank=?2 LIMIT 1)",
+            &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(sql_i64(rank)?)],
+        ).map_err(RowsError::Storage)?.is_empty())
+    }
+
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
         let keys = ids.iter().collect::<Vec<_>>();
         let mut found = std::collections::BTreeMap::new();
@@ -4708,7 +4855,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(self
             .counting
             .query_typed::<SessionClaimExpirySqlRow>(
-                "SELECT claim_expiry FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL ORDER BY claim_expiry LIMIT 1",
+                &format!("SELECT claim_expiry FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry IS NOT NULL AND NOT ({}) ORDER BY claim_expiry LIMIT 1", self.session_hold_match_sql("o.object_id")?),
                 &[],
             )
             .map_err(RowsError::Storage)?
@@ -4721,7 +4868,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let ids = self
             .counting
             .query_page::<SessionClaimIdSqlRow>(
-                "SELECT object_id FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry<=? ORDER BY claim_expiry, object_id",
+                &format!("SELECT object_id FROM v2_objects o WHERE state=0 AND session_provenance IS NOT NULL AND claim_expiry<=? AND NOT ({}) ORDER BY claim_expiry, object_id", self.session_hold_match_sql("o.object_id")?),
                 &[SqlParam::Integer(sql_i64(now)?)], PAGE_CAP,
             )
             .map_err(RowsError::Storage)?;
@@ -5602,6 +5749,21 @@ mod index_membership_tests {
         .unwrap();
         assert_eq!(rows.index_children(&leaf, None).unwrap().len(), 31);
         assert_eq!(rows.index_children(&leaf, Some([29; 16])).unwrap().len(), 1);
+        for child in &children {
+            rows.apply(&[Effect::InsertObject(ObjectRow {
+                object_id: child.child_id,
+                object_type: engram_core::envelope::ObjectType::Slab as u8,
+                state: ObjectState::Live,
+                wire_len: 1,
+                wire_b3: [1; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: None,
+                session_provenance: None,
+                claim_expiry: None,
+            })])
+            .unwrap();
+        }
         rows.apply(finalize_index(&rows, leaf).unwrap().effects())
             .unwrap();
         assert!(declare_index(&rows, declaration, [1; 16])

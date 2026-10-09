@@ -148,6 +148,7 @@ pub struct EngramAccountDo {
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
+    pub(super) session_forward_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
 }
@@ -312,6 +313,7 @@ impl DurableObject for EngramAccountDo {
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
+            session_forward_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
         }

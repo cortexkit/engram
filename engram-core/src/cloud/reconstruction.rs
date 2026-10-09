@@ -260,12 +260,18 @@ pub fn reattest_with_restored_pin<S: AccountRows>(
     }
     rows.object(&object_id)?
         .ok_or(ReconstructionError::UnknownObject)?;
+    if rows.delete_claim(&object_id)?.is_some() {
+        return Err(RowsError::Conflict("object_delete_in_progress".into()).into());
+    }
     let mut effects = Vec::new();
     let generation = rows
         .generation(&device, rank)?
         .ok_or_else(|| RowsError::NotFound("reconstruction_generation_missing".into()))?;
     if generation.state != GenerationState::Retained {
         return Err(RowsError::Conflict("reconstruction_generation_not_retained".into()).into());
+    }
+    if rows.generation_has_delete_claim(&device, rank)? {
+        return Err(RowsError::Conflict("generation_delete_in_progress".into()).into());
     }
     let entry_row = rows.generation_entry(&device, rank, &entry)?;
     if entry_row

@@ -1,0 +1,441 @@
+//! Real Durable Object regressions for protection of committed session heads.
+use super::*;
+use ed25519_dalek::Signer;
+use engram_core::cloud::rows::{
+    encode_index_chunk, encode_index_finalize, IndexChild, IndexChildKind, IndexLevel,
+    IndexRegistration, SignedIndexDeclaration,
+};
+use engram_core::cloud::session_gateway::TokenCasRequest;
+use engram_core::cloud::token::{AncestryHeader, TokenBlob, TokenBody, TokenHints, TOKEN_FMT};
+
+fn session_post(
+    account: &V2Account,
+    body: serde_json::Value,
+) -> Result<real_worker::HttpResponse, String> {
+    account
+        .client
+        .post_v2(account.id, "session", &body, V2Credential::WorkerToken)
+}
+
+fn claim_upload(
+    account: &V2Account,
+    session: [u8; 16],
+    id: [u8; 16],
+    seq: u64,
+) -> Result<(), String> {
+    let wire = object_wire(account.id, id, id[0], ObjectType::Slab);
+    let claim = claim_for(id, ObjectType::Slab, &wire);
+    let response = session_post(
+        account,
+        session_claim_request(
+            serde_json::json!({"operation":"session_claim_batch", "claim": {
+                "object_id":id, "object_type":claim.object_type, "state":"Claimed", "wire_len":claim.wire_len, "wire_b3":claim.wire_b3,
+                "upload_seq":0, "refcount":0, "unreferenced_since":null, "claim_expiry":now_ms()+600_000,
+                "session_provenance":{"session_ref":session,"claim_seq":seq,"first_seq":seq,"last_seq":seq,"account_generation":1,"key_epoch":0}
+            }}),
+        ),
+    )?;
+    assert_response(&response, 200, "claim session object")?;
+    let receipt: ClaimReceipt = serde_json::from_value(response.json()?["claim_receipt"].clone())
+        .map_err(|e| e.to_string())?;
+    assert_response(
+        &account.client.put_object_with_domain(
+            &hex(&id),
+            &wire,
+            Some((&receipt, &[claim])),
+            Some("session"),
+        )?,
+        200,
+        "upload session object",
+    )
+}
+
+fn register(
+    account: &V2Account,
+    session: [u8; 16],
+    index: [u8; 16],
+    child: [u8; 16],
+) -> Result<(), String> {
+    let mut declaration = SignedIndexDeclaration {
+        registration: IndexRegistration {
+            index_id: index,
+            declared_by: [0; 16],
+            declared_at: 0,
+            level: IndexLevel::Leaf,
+            child_count: 1,
+            set_digest: *blake3::hash(&child).as_bytes(),
+            finalized: false,
+        },
+        signer_pubkey: account.device.verifying_key().to_bytes(),
+        signature: [0; 64],
+    };
+    declaration.signature = account
+        .device
+        .sign(&declaration.signing_bytes(&account.id, &session))
+        .to_bytes();
+    let route = format!("session-index/{}/{}", hex(&session), hex(&index));
+    for (op, bytes) in [
+        ("declare", declaration.encode()),
+        (
+            "chunk",
+            encode_index_chunk(&[IndexChild {
+                child_id: child,
+                kind: IndexChildKind::Slab,
+            }])
+            .map_err(|e| e.to_string())?,
+        ),
+        ("finalize", encode_index_finalize()),
+    ] {
+        assert_response(
+            &account.client.post_v2_bytes(
+                account.id,
+                &format!("{route}/{op}"),
+                bytes,
+                V2Credential::WorkerToken,
+            )?,
+            200,
+            "register session index",
+        )?;
+    }
+    Ok(())
+}
+
+fn acquire(account: &V2Account, session: [u8; 16]) -> Result<u64, String> {
+    let response = session_post(
+        account,
+        serde_json::json!({"operation":"lease_acquire","session_ref":session,"acquire_id":session,"holder":account.pseudonym,"expires_at":now_ms()+60_000,"force":false}),
+    )?;
+    assert_response(&response, 200, "acquire session lease")?;
+    response.json()?["term"]
+        .as_u64()
+        .ok_or("lease term missing".into())
+}
+
+fn cas(
+    account: &V2Account,
+    session: [u8; 16],
+    term: u64,
+    seq: u64,
+    union: Vec<[u8; 16]>,
+) -> serde_json::Value {
+    let body = TokenBody {
+        fmt: TOKEN_FMT,
+        account_id: account.id,
+        session_ref: session,
+        term,
+        account_generation: 1,
+        holder: account.pseudonym,
+        token_seq: seq,
+        predecessor_token_hash: [0; 32],
+        control_head: account.control_head,
+        lineage_id: session,
+        last_seq: 0,
+        fence_epoch: term,
+        folded_commit: None,
+        tails: vec![],
+        hints: TokenHints {
+            segment_id: [0; 16],
+            end_offset: 0,
+            end_hash: [0; 32],
+        },
+    };
+    let mut id = session;
+    id[8..].copy_from_slice(&seq.to_le_bytes());
+    let blob = TokenBlob::seal(
+        id,
+        &[8; 32],
+        &ObjectContext {
+            account_id: account.id,
+            keyset_id: [3; 16],
+            object_id: id,
+            object_type: ObjectType::Token,
+            key_epoch: 0,
+            encoding: Encoding::Raw,
+        },
+        &[9; 24],
+        &body.sign(&account.device).unwrap(),
+    )
+    .unwrap();
+    let header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+        blob.wire_b3(),
+        None,
+        &account.device,
+    )
+    .unwrap();
+    let hash = blob.wire_b3();
+    let header_hash = header.hash().unwrap();
+    let payload = TokenCasRequest {
+        expected_term: term,
+        expected_blob_b3: [0; 32],
+        new_blob: blob,
+        ancestry_header: header,
+        fold_marker: None,
+        protected_union: union,
+    }
+    .encode()
+    .unwrap();
+    serde_json::json!({"operation":"token_head_cas","session_ref":session,"object_id":id,"holder":account.pseudonym,"term":term,
+        "expected_seq":if seq == 1 {None} else {Some(seq-1)},"seq":seq,"blob_b3":hash,"header_hash":header_hash,"outbox_payload":payload})
+}
+
+fn send_cas(
+    account: &V2Account,
+    body: &serde_json::Value,
+    crash: bool,
+) -> Result<real_worker::HttpResponse, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let response = if crash {
+            account.client.post_v2_with_header(
+                account.id,
+                "session",
+                body,
+                V2Credential::WorkerToken,
+                "x-engram-test-session-crash-before-arm",
+                "yes",
+            )?
+        } else {
+            account
+                .client
+                .post_v2(account.id, "session", body, V2Credential::WorkerToken)?
+        };
+        if response.status != 429 || std::time::Instant::now() >= deadline {
+            return Ok(response);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn alarm(
+    account: &V2Account,
+    session: [u8; 16],
+    arm: bool,
+    run: bool,
+) -> Result<serde_json::Value, String> {
+    test_usage(
+        account,
+        serde_json::json!({"op":"session_alarm","session":hex(&session),"arm":arm,"run":run}),
+    )
+}
+
+fn wait_settled(account: &V2Account, session: [u8; 16], seq: u64) -> Result<(), String> {
+    wait_for(account, "session outbox settlement", |account| {
+        let response = session_post(
+            account,
+            serde_json::json!({"operation":"lease_read","session_ref":session}),
+        )?;
+        assert_response(&response, 200, "read session settlement")?;
+        Ok(response.json()?["lastSettledTokenSeq"]
+            .as_u64()
+            .is_some_and(|n| n >= seq))
+    })
+}
+
+pub(super) fn crash_replay(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xe5, 1_000_000)?;
+    let session = [0xe5; 16];
+    let tail = [0x11; 16];
+    claim_upload(&account, session, tail, 1)?;
+    let term = acquire(&account, session)?;
+    let request = cas(&account, session, term, 1, vec![tail]);
+    assert_refusal(
+        &send_cas(&account, &request, true)?,
+        503,
+        "session_crash_before_arm",
+        "simulate commit before alarm crash",
+    )?;
+    assert_equal(
+        alarm(&account, session, false, false)?["alarm"].clone(),
+        serde_json::Value::Null,
+        "committed outbox has no wake after crash",
+    )?;
+    harness.restart()?;
+    assert_response(
+        &send_cas(&account, &request, false)?,
+        200,
+        "identical CAS replay",
+    )?;
+    wait_settled(&account, session, 1)
+        .map_err(|e| format!("identical replay must repair the missing delivery wake: {e}"))?;
+    assert!(account.r2_object(&tail)?.is_some());
+    Ok(())
+}
+
+fn attest(account: &V2Account, session: [u8; 16], roots: Vec<[u8; 16]>) -> Result<(), String> {
+    assert_response(
+        &session_post(
+            account,
+            serde_json::json!({"operation":"session_roots_attest","session_ref":session,"device":account.pseudonym,"roots":roots}),
+        )?,
+        200,
+        "replace session roots",
+    )
+}
+
+pub(super) fn reused_live_index(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xe9, 1_000_000)?;
+    let session = [0xe9; 16];
+    let index = [0x21; 16];
+    let child = [0x22; 16];
+    let other = [0x23; 16];
+    for (n, id) in [index, child, other].into_iter().enumerate() {
+        claim_upload(&account, session, id, n as u64 + 1)?;
+    }
+    register(&account, session, index, child)?;
+    attest(&account, session, vec![index])?;
+    attest(&account, session, vec![other])?;
+    let term = acquire(&account, session)?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 1, vec![index]),
+            false,
+        )?,
+        200,
+        "CAS reusing released Live index",
+    )?;
+    wait_settled(&account, session, 1)?;
+    let roots = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT count(*) FROM v2_session_roots WHERE object_id=x'{}'",
+            hex(&index)
+        ),
+    )?;
+    assert_equal(
+        roots[0][0].as_deref(),
+        Some("1"),
+        "already Live union index must be rooted after outbox acknowledgement",
+    )?;
+    assert!(account.r2_object(&child)?.is_some());
+    Ok(())
+}
+
+pub(super) fn delayed_settlement(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xea, 1_000_000)?;
+    let session = [0xea; 16];
+    let index = [0x31; 16];
+    let child = [0x32; 16];
+    claim_upload(&account, session, index, 1)?;
+    claim_upload(&account, session, child, 2)?;
+    register(&account, session, index, child)?;
+    alarm(&account, session, true, false)?;
+    let term = acquire(&account, session)?;
+    assert_response(
+        &send_cas(
+            &account,
+            &cas(&account, session, term, 1, vec![index]),
+            false,
+        )?,
+        200,
+        "head accepted before settlement",
+    )?;
+    // Move every account-side time beyond both claim expiry and the upload
+    // edge window while leaving the session's delivery alarm parked.
+    harness.age_account_clock(account.id, 24 * 60 * 60 * 1000)?;
+    test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;
+    let states = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT state FROM v2_objects WHERE object_id IN (x'{}',x'{}') ORDER BY object_id",
+            hex(&index),
+            hex(&child)
+        ),
+    )?;
+    assert_equal(
+        states,
+        vec![vec![Some("0".into())], vec![Some("0".into())]],
+        "head hold must preserve expired union claims and index children",
+    )?;
+    assert!(account.r2_object(&index)?.is_some());
+    assert!(account.r2_object(&child)?.is_some());
+    alarm(&account, session, false, true)?;
+    wait_settled(&account, session, 1)?;
+    let roots = harness.account_rows(account.id, "SELECT count(*) FROM v2_session_roots")?;
+    assert_equal(
+        roots[0][0].as_deref(),
+        Some("1"),
+        "late settlement establishes roots",
+    )?;
+    assert!(account.r2_object(&child)?.is_some());
+    Ok(())
+}
+
+pub(super) fn lost_forward(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0xeb, 1_000_000)?;
+    let session = [0xeb; 16];
+    let old = [0x41; 16];
+    let new = [0x42; 16];
+    let next = [0x43; 16];
+    for (n, id) in [old, new, next].into_iter().enumerate() {
+        claim_upload(&account, session, id, n as u64 + 1)?;
+    }
+    alarm(&account, session, true, false)?;
+    let term = acquire(&account, session)?;
+    assert_response(
+        &send_cas(&account, &cas(&account, session, term, 1, vec![old]), false)?,
+        200,
+        "first head",
+    )?;
+    assert_refusal(
+        &send_cas(&account, &cas(&account, session, term, 2, vec![new]), true)?,
+        503,
+        "session_crash_before_arm",
+        "lost reply after session commits second head",
+    )?;
+    let rows = harness.account_rows(account.id, "SELECT count(*) FROM v2_session_hold_roots")?;
+    assert_equal(
+        rows[0][0].as_deref(),
+        Some("2"),
+        "uncertain forward must keep both committed and provisional heads",
+    )?;
+    let third = cas(&account, session, term, 3, vec![next]);
+    let response = account.client.post_v2_with_header(
+        account.id,
+        "session",
+        &third,
+        V2Credential::WorkerToken,
+        "x-engram-test-session-head-unavailable",
+        "yes",
+    )?;
+    assert_refusal(
+        &response,
+        503,
+        "session_hold_head_unresolved",
+        "unavailable head read keeps both sets",
+    )?;
+    let rows = harness.account_rows(account.id, "SELECT count(*) FROM v2_session_hold_roots")?;
+    assert_equal(
+        rows[0][0].as_deref(),
+        Some("2"),
+        "failed head read must keep both hold sets",
+    )?;
+    for id in [old, new] {
+        assert!(account.r2_object(&id)?.is_some());
+    }
+    assert_response(
+        &send_cas(&account, &third, false)?,
+        200,
+        "different candidate resolves lost forward by reading committed head",
+    )?;
+    let rows = harness.account_rows(
+        account.id,
+        &format!(
+            "SELECT count(*) FROM v2_session_hold_roots WHERE object_id=x'{}'",
+            hex(&next)
+        ),
+    )?;
+    assert_equal(
+        rows[0][0].as_deref(),
+        Some("1"),
+        "successful supersession replaces the pending holds",
+    )?;
+    alarm(&account, session, false, true)?;
+    wait_settled(&account, session, 3)?;
+    Ok(())
+}

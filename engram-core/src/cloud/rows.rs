@@ -553,6 +553,116 @@ pub struct SessionRootsRow {
     pub roots: Vec<ObjectId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionHoldToken {
+    pub seq: u64,
+    pub blob_b3: [u8; 32],
+    pub roots: Vec<ObjectId>,
+}
+
+/// A committed head and at most one uncertain forward. Keeping both until a
+/// head read resolves the forward prevents a lost reply from releasing data.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSettleHold {
+    pub session_ref: SessionRef,
+    pub holder: Pseudonym,
+    pub committed: Option<SessionHoldToken>,
+    pub provisional: Option<SessionHoldToken>,
+}
+
+impl SessionSettleHold {
+    pub fn resolve(&mut self, head: Option<(u64, [u8; 32])>) -> R<()> {
+        let matches = |token: &SessionHoldToken| head == Some((token.seq, token.blob_b3));
+        if self.provisional.as_ref().is_some_and(matches) {
+            self.committed = self.provisional.take();
+        } else if self.committed.as_ref().is_some_and(matches)
+            || (head.is_none() && self.committed.is_none())
+        {
+            self.provisional = None;
+        } else {
+            return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+        }
+        Ok(())
+    }
+}
+
+pub fn prepare_session_settle_hold<S: AccountRows>(
+    rows: &S,
+    session: SessionRef,
+    holder: Pseudonym,
+    seq: u64,
+    blob_b3: [u8; 32],
+    ids: &[ObjectId],
+) -> R<Vec<Effect>> {
+    if ids.len() > crate::cloud::token::MAX_PROTECTED_UNION {
+        return Err(RowsError::Conflict("session_union_over_cap".into()));
+    }
+    let mut hold = rows
+        .session_settle_hold(&session, &holder)?
+        .unwrap_or(SessionSettleHold {
+            session_ref: session,
+            holder,
+            committed: None,
+            provisional: None,
+        });
+    if hold
+        .committed
+        .iter()
+        .chain(&hold.provisional)
+        .any(|token| token.seq == seq && token.blob_b3 == blob_b3)
+    {
+        return Ok(vec![]);
+    }
+    if hold.provisional.is_some() {
+        return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+    }
+    session_index_admission(rows, ids)?;
+    let mut roots = Vec::new();
+    for id in ids {
+        let object = rows
+            .object(id)?
+            .ok_or_else(|| RowsError::Conflict("session_claim_missing".into()))?;
+        if matches!(
+            object.state,
+            ObjectState::DeletePending | ObjectState::Deleted
+        ) {
+            return Err(RowsError::Conflict("session_root_delete_pending".into()));
+        }
+        if object
+            .session_provenance
+            .as_ref()
+            .is_some_and(|p| p.session_ref == session)
+        {
+            roots.push(*id);
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    hold.provisional = Some(SessionHoldToken {
+        seq,
+        blob_b3,
+        roots,
+    });
+    Ok(vec![Effect::SetSessionSettleHold(hold)])
+}
+
+pub fn clear_settled_session_hold<S: AccountRows>(
+    rows: &S,
+    session: &SessionRef,
+    holder: &Pseudonym,
+    seq: u64,
+) -> R<Vec<Effect>> {
+    let Some(mut hold) = rows.session_settle_hold(session, holder)? else {
+        return Ok(vec![]);
+    };
+    for token in hold.committed.iter_mut().chain(&mut hold.provisional) {
+        if token.seq == seq {
+            token.roots.clear();
+        }
+    }
+    Ok(vec![Effect::SetSessionSettleHold(hold)])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrapperRow {
     pub locator: [u8; 32],
@@ -802,6 +912,7 @@ pub enum Effect {
     SetReseedPending(Vec<Pseudonym>),
     UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
+    SetSessionSettleHold(SessionSettleHold),
     RemoveSessionRoot {
         session_ref: SessionRef,
         device: Pseudonym,
@@ -1199,6 +1310,23 @@ pub fn finalize_index<S: AccountRows>(rows: &S, index_id: ObjectId) -> R<IndexFi
             }
         }
     }
+    if rows.session_root_protected(&index_id)? || rows.session_hold_protected(&index_id)? {
+        // Finalization can extend an existing root without inserting a new
+        // root row. Apply the same in-flight deletion fence to that extension.
+        for child in &children {
+            let object = rows
+                .object(&child.child_id)?
+                .ok_or_else(|| RowsError::Conflict("session_index_child_missing".into()))?;
+            if matches!(
+                object.state,
+                ObjectState::DeletePending | ObjectState::Deleted
+            ) || rows.delete_claim(&child.child_id)?.is_some()
+            {
+                return Err(RowsError::Conflict("session_index_child_deleted".into()));
+            }
+            session_index_admission(rows, &[child.child_id])?;
+        }
+    }
     registration.finalized = true;
     Ok(IndexFinalizeOutcome::Finalized(vec![
         Effect::UpsertIndexRegistration(registration),
@@ -1359,6 +1487,15 @@ pub trait AccountRows {
     fn session_root_protected(&self, _object_id: &ObjectId) -> R<bool> {
         Err(RowsError::Unimplemented("session_root_protected"))
     }
+    fn session_settle_hold(
+        &self,
+        session: &SessionRef,
+        holder: &Pseudonym,
+    ) -> R<Option<SessionSettleHold>>;
+    fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool>;
+    /// True if a current delete claim covers this generation's manifest or
+    /// any supported object, including inactive support retained for pins.
+    fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool>;
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>>;
     fn entry_support(
         &self,
@@ -1403,6 +1540,12 @@ pub trait AccountRows {
     /// generation in {Staged, Retained} that lists it in `entry_support`, or a
     /// generation in {Staged, Retained} whose manifest it is. The delete claim
     /// and the delete executor both refuse such an object (§7.3).
+    ///
+    /// A generation closure must list every piece its restore needs. Session
+    /// indexes also use the encrypted Slab type, so the server cannot enforce
+    /// their exclusion by type and does not implicitly follow their children
+    /// for generation protection. Normal capture builds complete closures
+    /// separately from session folds; omitting pieces violates that contract.
     fn protective_reference(&self, _id: &ObjectId) -> R<bool> {
         Err(RowsError::Unimplemented("protective_reference"))
     }
@@ -1457,6 +1600,7 @@ pub struct MemRows {
     pub index_members: BTreeMap<(ObjectId, ObjectId), IndexChild>,
     pub index_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
     pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
+    pub session_settle_holds: BTreeMap<(SessionRef, Pseudonym), SessionSettleHold>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
     /// Digest of each installed page of a staged publication.
@@ -1473,6 +1617,33 @@ pub struct MemRows {
 }
 
 impl MemRows {
+    fn index_protected(&self, object_id: &ObjectId, rooted: impl Fn(&ObjectId) -> bool) -> R<bool> {
+        if rooted(object_id) {
+            return Ok(true);
+        }
+        for parent in self.index_parents.get(object_id).into_iter().flatten() {
+            let Some(reg) = self.index_registrations.get(parent).filter(|r| r.finalized) else {
+                continue;
+            };
+            if rooted(parent) {
+                return Ok(true);
+            }
+            if reg.level == IndexLevel::Leaf {
+                for super_id in self.index_parents.get(parent).into_iter().flatten() {
+                    if self
+                        .index_registrations
+                        .get(super_id)
+                        .is_some_and(|r| r.finalized && r.level == IndexLevel::Super)
+                        && rooted(super_id)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1834,35 +2005,40 @@ impl AccountRows for MemRows {
     }
 
     fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
-        let rooted = |id: &ObjectId| {
+        self.index_protected(object_id, |id| {
             self.session_roots_rows
                 .values()
                 .any(|row| row.roots.contains(id))
-        };
-        if rooted(object_id) {
-            return Ok(true);
-        }
-        for parent in self.index_parents.get(object_id).into_iter().flatten() {
-            let Some(reg) = self.index_registrations.get(parent).filter(|r| r.finalized) else {
-                continue;
-            };
-            if rooted(parent) {
-                return Ok(true);
-            }
-            if reg.level == IndexLevel::Leaf {
-                for super_id in self.index_parents.get(parent).into_iter().flatten() {
-                    if self
-                        .index_registrations
-                        .get(super_id)
-                        .is_some_and(|r| r.finalized && r.level == IndexLevel::Super)
-                        && rooted(super_id)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(false)
+        })
+    }
+
+    fn session_settle_hold(
+        &self,
+        session: &SessionRef,
+        holder: &Pseudonym,
+    ) -> R<Option<SessionSettleHold>> {
+        Ok(self.session_settle_holds.get(&(*session, *holder)).cloned())
+    }
+
+    fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool> {
+        self.index_protected(object_id, |id| {
+            self.session_settle_holds.values().any(|row| {
+                row.committed
+                    .iter()
+                    .chain(&row.provisional)
+                    .any(|token| token.roots.contains(id))
+            })
+        })
+    }
+
+    fn generation_has_delete_claim(&self, dev: &Pseudonym, rank: u64) -> R<bool> {
+        Ok(self
+            .generations
+            .get(&(*dev, rank))
+            .is_some_and(|g| self.deletes.contains_key(&g.manifest_id))
+            || self.support_rows.values().any(|s| {
+                s.device == *dev && s.rank == rank && self.deletes.contains_key(&s.object_id)
+            }))
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
@@ -1958,26 +2134,29 @@ impl AccountRows for MemRows {
     }
 
     fn earliest_session_claim_expiry(&self) -> R<Option<u64>> {
-        Ok(self
-            .objects
-            .values()
-            .filter(|object| {
-                object.state == ObjectState::Claimed && object.session_provenance.is_some()
-            })
-            .filter_map(|object| object.claim_expiry)
-            .min())
+        let mut expiries = Vec::new();
+        for object in self.objects.values() {
+            if object.state == ObjectState::Claimed
+                && object.session_provenance.is_some()
+                && !self.session_hold_protected(&object.object_id)?
+            {
+                expiries.extend(object.claim_expiry);
+            }
+        }
+        Ok(expiries.into_iter().min())
     }
 
     fn expired_session_claims(&self, now: u64) -> R<Page<ObjectId>> {
-        let mut candidates: Vec<_> = self
-            .objects
-            .values()
-            .filter(|object| {
-                object.state == ObjectState::Claimed
-                    && object.session_provenance.is_some()
-                    && object.claim_expiry.is_some_and(|expiry| expiry <= now)
-            })
-            .collect();
+        let mut candidates = Vec::new();
+        for object in self.objects.values() {
+            if object.state == ObjectState::Claimed
+                && object.session_provenance.is_some()
+                && object.claim_expiry.is_some_and(|expiry| expiry <= now)
+                && !self.session_hold_protected(&object.object_id)?
+            {
+                candidates.push(object);
+            }
+        }
         candidates.sort_by_key(|object| (object.claim_expiry, object.object_id));
         let rows = candidates
             .into_iter()
@@ -2550,6 +2729,18 @@ impl MemRows {
                         row.roots.sort_unstable();
                     }
                 }
+                Effect::SetSessionSettleHold(hold) => {
+                    if hold
+                        .committed
+                        .iter()
+                        .chain(&hold.provisional)
+                        .any(|token| token.roots.len() > crate::cloud::token::MAX_PROTECTED_UNION)
+                    {
+                        return Err(RowsError::InvalidInput("session_union_over_cap".into()));
+                    }
+                    self.session_settle_holds
+                        .insert((hold.session_ref, hold.holder), hold.clone());
+                }
                 Effect::InsertDelete(del) => {
                     self.deletes.insert(del.object_id, del.clone());
                 }
@@ -2856,7 +3047,10 @@ fn settle_decision<S: AccountRows>(
                 expire: true,
             }
         }
-        ObjectState::Claimed if object.claim_expiry.is_none_or(|expiry| expiry <= now_ms) => {
+        ObjectState::Claimed
+            if object.claim_expiry.is_none_or(|expiry| expiry <= now_ms)
+                && !rows.session_hold_protected(object_id)? =>
+        {
             SettleDecision::Refuse {
                 code: "claim_expired",
                 expire: true,
@@ -2944,6 +3138,32 @@ fn visit_settlement_ids<S: AccountRows>(
     Ok(())
 }
 
+/// Refuse transitive protection while a child is absent or being deleted.
+/// The delete executor can be awaiting R2 after its last protection check,
+/// so this fence must run in the transaction that adds the root.
+pub fn session_index_admission<S: AccountRows>(rows: &S, ids: &[ObjectId]) -> R<()> {
+    for root in ids {
+        visit_settlement_ids(rows, &[*root], |id| {
+            if rows.delete_claim(id)?.is_some() {
+                return Err(RowsError::Conflict("session_root_delete_claimed".into()));
+            }
+            if id != root {
+                let object = rows
+                    .object(id)?
+                    .ok_or_else(|| RowsError::Conflict("session_index_child_missing".into()))?;
+                if matches!(
+                    object.state,
+                    ObjectState::DeletePending | ObjectState::Deleted
+                ) {
+                    return Err(RowsError::Conflict("session_index_child_deleted".into()));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// R2 HEAD bindings for this session's unexpired, current-generation claims
 /// in the union and its finalized index children. Settlement rechecks each
 /// binding in the write transaction after these heads have been awaited.
@@ -2980,7 +3200,7 @@ pub const MAX_SETTLEMENT_ROOTS: usize = 2 * crate::cloud::token::MAX_PROTECTED_U
 /// Finalized indexes also settle this session's claimed children at both levels,
 /// with the same HEAD checks, but only union ids are inserted as roots. The
 /// result is idempotent: a replay finds the union rows `Live` and reports them as
-/// already settled, with no effects.
+/// already settled; any roots released since the earlier delivery are restored.
 ///
 /// Quota (§5.8): settlement never changes `used_bytes`. The bytes were
 /// charged once at `SessionClaimBatch`, and the only decrement is
@@ -3000,6 +3220,7 @@ pub fn session_settle<S: AccountRows>(
     heads: &[SessionSettleHead],
     now_ms: u64,
 ) -> R<(Vec<Effect>, SessionSettleReport)> {
+    session_index_admission(rows, ids)?;
     let generation = rows.registers()?.account_generation;
     let union_ids: BTreeSet<_> = ids.iter().copied().collect();
     let mut effects = Vec::new();
@@ -3053,8 +3274,19 @@ pub fn session_settle<S: AccountRows>(
         }
         Ok(())
     })?;
-    if report.settled.is_empty() {
-        return Ok((effects, report));
+    let mut blocked_roots = BTreeSet::new();
+    for root in ids {
+        visit_settlement_ids(rows, &[*root], |id| {
+            if id != root
+                && report
+                    .refused
+                    .iter()
+                    .any(|refusal| refusal.object_id == *id)
+            {
+                blocked_roots.insert(*root);
+            }
+            Ok(())
+        })?;
     }
     // Settled union objects become roots of the token holder's set in the same
     // transaction, so protection is continuous from the moment they are
@@ -3068,11 +3300,14 @@ pub fn session_settle<S: AccountRows>(
         .map_or_else(Vec::new, |row| row.roots)
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let added = report
+    let admitted: BTreeSet<_> = report
         .settled
         .iter()
-        .filter(|id| union_ids.contains(*id) && !existing.contains(*id))
-        .count();
+        .chain(&report.already_settled)
+        .copied()
+        .filter(|id| union_ids.contains(id) && !blocked_roots.contains(id))
+        .collect();
+    let added = admitted.iter().filter(|id| !existing.contains(*id)).count();
     if existing.len().saturating_add(added) > MAX_SETTLEMENT_ROOTS {
         // Transient, not terminal: the device's next attestation shrinks the
         // set, and the retried delivery then fits.
@@ -3089,7 +3324,9 @@ pub fn session_settle<S: AccountRows>(
             id: *object_id,
             at: Some(now_ms),
         });
-        if union_ids.contains(object_id) && !existing.contains(object_id) {
+    }
+    for object_id in &admitted {
+        if !existing.contains(object_id) {
             effects.push(Effect::InsertSessionRoot {
                 session_ref: *session_ref,
                 device: *holder,
@@ -3216,6 +3453,223 @@ mod session_settle_tests {
     }
 
     #[test]
+    fn settlement_refuses_missing_deleted_and_delete_claimed_index_descendants() {
+        for level in [IndexLevel::Leaf, IndexLevel::Super] {
+            for state in [
+                None,
+                Some(ObjectState::DeletePending),
+                Some(ObjectState::Deleted),
+                Some(ObjectState::Live),
+            ] {
+                let mut rows = account();
+                let index = [0x61; 16];
+                let leaf = [0x62; 16];
+                let child = [0x63; 16];
+                claim(&mut rows, index, 1);
+                if let Some(state) = state {
+                    claim(&mut rows, child, 2);
+                    rows.apply(&[Effect::UpdateObjectState { id: child, state }])
+                        .unwrap();
+                    if state == ObjectState::Live {
+                        rows.apply(&[Effect::InsertDelete(DeleteRow {
+                            object_id: child,
+                            token: DeleteToken {
+                                account_generation: 1,
+                                object_id: child,
+                                episode_seq: 1,
+                                wire_b3: [0x63; 32],
+                            },
+                            scheduled_at: 1,
+                        })])
+                        .unwrap();
+                    }
+                }
+                let parent = if level == IndexLevel::Super {
+                    claim(&mut rows, leaf, 3);
+                    register(
+                        &mut rows,
+                        leaf,
+                        IndexLevel::Leaf,
+                        vec![IndexChild {
+                            child_id: child,
+                            kind: IndexChildKind::Slab,
+                        }],
+                    );
+                    leaf
+                } else {
+                    child
+                };
+                register(
+                    &mut rows,
+                    index,
+                    level,
+                    vec![IndexChild {
+                        child_id: parent,
+                        kind: if level == IndexLevel::Super {
+                            IndexChildKind::LeafIndex
+                        } else {
+                            IndexChildKind::Slab
+                        },
+                    }],
+                );
+                let observed = heads(&rows, &[index], 2, true);
+                assert!(
+                    session_settle(&rows, &SESSION, &HOLDER, &[index], &observed, 2).is_err(),
+                    "unsafe descendant admitted: {level:?} {state:?}"
+                );
+                assert!(!rows.session_root_protected(&child).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn settlement_restores_released_already_live_union_roots() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        settle(&mut rows, &[TAIL], 2, true);
+        rows.apply(&[Effect::RemoveSessionRoot {
+            session_ref: SESSION,
+            device: HOLDER,
+            object_id: TAIL,
+        }])
+        .unwrap();
+        assert!(!rows.session_root_protected(&TAIL).unwrap());
+        let report = settle(&mut rows, &[TAIL], 3, true);
+        assert_eq!(report.already_settled, vec![TAIL]);
+        assert!(
+            rows.session_root_protected(&TAIL).unwrap(),
+            "already Live union members must become roots again"
+        );
+    }
+
+    #[test]
+    fn unresolved_forward_keeps_committed_and_provisional_heads_protected() {
+        let mut rows = account();
+        let old = [0x64; 16];
+        let new = [0x65; 16];
+        claim(&mut rows, old, 1);
+        claim(&mut rows, new, 2);
+        let mut hold = SessionSettleHold {
+            session_ref: SESSION,
+            holder: HOLDER,
+            committed: Some(SessionHoldToken {
+                seq: 1,
+                blob_b3: [1; 32],
+                roots: vec![old],
+            }),
+            provisional: Some(SessionHoldToken {
+                seq: 2,
+                blob_b3: [2; 32],
+                roots: vec![new],
+            }),
+        };
+        assert!(hold.resolve(Some((3, [3; 32]))).is_err());
+        rows.apply(&[Effect::SetSessionSettleHold(hold.clone())])
+            .unwrap();
+        assert!(
+            sweep_expired_session_claims(&rows, EXPIRY + 180_001)
+                .unwrap()
+                .is_none(),
+            "unresolved forwards must keep both heads protected"
+        );
+        for id in [old, new] {
+            assert!(rows.session_hold_protected(&id).unwrap());
+        }
+        hold.resolve(Some((2, [2; 32]))).unwrap();
+        rows.apply(&[Effect::SetSessionSettleHold(hold)]).unwrap();
+        assert!(!rows.session_hold_protected(&old).unwrap());
+        assert!(rows.session_hold_protected(&new).unwrap());
+    }
+
+    #[test]
+    fn finalizing_an_existing_root_refuses_a_delete_claimed_child() {
+        let mut rows = account();
+        let child = [0x66; 16];
+        claim(&mut rows, TAIL, 1);
+        claim(&mut rows, child, 2);
+        settle(&mut rows, &[TAIL], 2, true);
+        rows.apply(
+            &declare_index(
+                &rows,
+                IndexRegistration {
+                    index_id: TAIL,
+                    level: IndexLevel::Leaf,
+                    declared_at: 2,
+                    declared_by: HOLDER,
+                    child_count: 1,
+                    set_digest: *blake3::hash(&child).as_bytes(),
+                    finalized: false,
+                },
+                HOLDER,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        rows.apply(
+            register_index_chunk(
+                &rows,
+                TAIL,
+                &[IndexChild {
+                    child_id: child,
+                    kind: IndexChildKind::Slab,
+                }],
+            )
+            .unwrap()
+            .effects(),
+        )
+        .unwrap();
+        rows.apply(&[
+            Effect::UpdateObjectState {
+                id: child,
+                state: ObjectState::DeletePending,
+            },
+            Effect::InsertDelete(DeleteRow {
+                object_id: child,
+                scheduled_at: 2,
+                token: DeleteToken {
+                    object_id: child,
+                    wire_b3: [0x66; 32],
+                    account_generation: 1,
+                    episode_seq: 1,
+                },
+            }),
+        ])
+        .unwrap();
+        assert!(
+            finalize_index(&rows, TAIL).is_err(),
+            "finalization must not extend a root over an executing delete"
+        );
+        assert!(!rows.session_root_protected(&child).unwrap());
+    }
+
+    #[test]
+    fn delete_confirmation_rechecks_pending_session_holds() {
+        let mut rows = account();
+        claim(&mut rows, TAIL, 1);
+        let now = EXPIRY + 180_001;
+        rows.apply(&session_claim_expiry_effects(TAIL, now))
+            .unwrap();
+        rows.apply(&claim_delete(&rows, TAIL, now).unwrap())
+            .unwrap();
+        let token = rows.delete_claim(&TAIL).unwrap().unwrap().token;
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: SESSION,
+            holder: HOLDER,
+            committed: Some(SessionHoldToken {
+                seq: 1,
+                blob_b3: [1; 32],
+                roots: vec![TAIL],
+            }),
+            provisional: None,
+        })])
+        .unwrap();
+        assert!(
+            matches!(confirm_delete(&rows, &token, now), Err(RowsError::Conflict(code)) if code == "session_settle_held"),
+            "confirmation must recheck accepted-head holds"
+        );
+    }
+
+    #[test]
     fn interrupted_registration_is_not_membership_and_retry_is_identical() {
         let mut rows = account();
         let index = [90; 16];
@@ -3264,6 +3718,21 @@ mod session_settle_tests {
         for chunk in children.chunks(30) {
             rows.apply(register_index_chunk(&rows, index, chunk).unwrap().effects())
                 .unwrap();
+        }
+        for child in &children {
+            rows.apply(&[Effect::InsertObject(ObjectRow {
+                object_id: child.child_id,
+                object_type: crate::envelope::ObjectType::Slab as u8,
+                state: ObjectState::Live,
+                wire_len: 1,
+                wire_b3: [1; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: None,
+                session_provenance: None,
+                claim_expiry: None,
+            })])
+            .unwrap();
         }
         rows.apply(finalize_index(&rows, index).unwrap().effects())
             .unwrap();

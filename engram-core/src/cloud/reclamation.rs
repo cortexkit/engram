@@ -223,6 +223,9 @@ pub fn claim_delete<S: AccountRows>(
     if rows.delete_claim(&object_id)?.is_some() {
         return Err(RowsError::Conflict("delete_already_claimed".into()));
     }
+    if rows.session_hold_protected(&object_id)? {
+        return Err(RowsError::Conflict("session_settle_held".into()));
+    }
     if rows.session_root_protected(&object_id)? {
         return Err(RowsError::Conflict("session_root_protected".into()));
     }
@@ -330,6 +333,9 @@ pub fn confirm_delete<S: AccountRows>(
     // Recheck protection after the claim: session roots naming a finalized
     // leaf index protect its children; roots naming a finalized super index
     // protect its leaves and their children.
+    if rows.session_hold_protected(&object_id)? {
+        return Err(RowsError::Conflict("session_settle_held".into()));
+    }
     if rows.session_root_protected(&object_id)? {
         return Err(RowsError::Conflict("session_root_protected".into()));
     }

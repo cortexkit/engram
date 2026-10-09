@@ -208,6 +208,47 @@ fn reattest_refuses_unenrolled_device_and_unbounded_pin() {
 }
 
 #[test]
+fn reattest_refuses_in_flight_deletes_before_adding_support_or_a_pin() {
+    use engram_core::cloud::reconstruction::{begin_reconstruction, reattest_with_restored_pin};
+    for claimed in [[3; 16], generation().manifest_id, [5; 16]] {
+        let mut rows = MemRows::new();
+        rows.apply(&begin_reconstruction(&MemRows::new(), 1).unwrap())
+            .unwrap();
+        rows.apply(&[
+            Effect::InsertGeneration(generation()),
+            Effect::UpdateRoster(RosterState {
+                devices: vec![[1; 16]],
+            }),
+            Effect::InsertObject(object([3; 16])),
+            Effect::InsertSupport(SupportRow {
+                device: [1; 16],
+                rank: 1,
+                object_id: [5; 16],
+                active_entries: 0,
+            }),
+            Effect::InsertDelete(DeleteRow {
+                object_id: claimed,
+                scheduled_at: 1,
+                token: DeleteToken {
+                    object_id: claimed,
+                    wire_b3: [0; 32],
+                    account_generation: 1,
+                    episode_seq: 1,
+                },
+            }),
+        ])
+        .unwrap();
+        assert!(
+            reattest_with_restored_pin(
+                &rows, [1; 16], [1; 16], 1, [1; 16], [3; 16], [4; 16], 2, 100
+            )
+            .is_err(),
+            "reattest must refuse an in-flight object, manifest or supported-object delete"
+        );
+    }
+}
+
+#[test]
 fn shared_manifest_is_not_nominated_until_last_generation_deletes() {
     use engram_core::cloud::reclamation::delete_generation;
     let mut rows = MemRows::new();

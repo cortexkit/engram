@@ -1370,6 +1370,13 @@ async fn settle_decision<B: SqlBackend, Io: DeleteExecutorIo<B>>(
     })
 }
 
+// R2 deletion paths: payload deletes below reach DoDeleteIo and recheck
+// confirm_delete (including transitive session roots/holds) before each call.
+// The account's intent-revoke page deletes only queued retired/<gen>/<episode>
+// markers. Initial purge requires the purging register; deferred purge uses its
+// checkpoint/deadline and object/wrapper ownership filter, not root reachability.
+// Wrapper-store rollback deletes only that serialized writer's just-PUT key
+// after ownership commit fails. Other retention tasks change rows, not R2.
 /// Execute one delete token (§7.3, §7.5): write the delete intent, then
 /// re-validate the token against the rows as the LAST step before each R2
 /// delete, with no await between the check and the delete call, head R2
@@ -1475,10 +1482,7 @@ pub async fn execute_delete_page<B: SqlBackend, Io: DeleteExecutorIo<B>>(
 /// keeps a pin and an executing delete of an object it covers from ever
 /// coexisting. The client retries after the delete settles.
 pub fn pin_set_admission<B: SqlBackend>(rows: &SqlRows<B>, device: &Pseudonym, rank: u64) -> R<()> {
-    if rows.exists(
-        "SELECT 1 AS value FROM v2_support s JOIN v2_deletes d ON d.object_id=s.object_id WHERE s.device=? AND s.rank=? LIMIT 1",
-        &[blob(device), int(rank)],
-    )? {
+    if rows.generation_has_delete_claim(device, rank)? {
         return Err(RowsError::Conflict("generation_delete_in_progress".into()));
     }
     Ok(())
@@ -1515,6 +1519,7 @@ pub fn session_roots_attest_effects<S: AccountRows>(
     device: &Pseudonym,
     roots: &[ObjectId],
 ) -> R<Vec<Effect>> {
+    engram_core::cloud::rows::session_index_admission(rows, roots)?;
     let mut effects = Vec::with_capacity(roots.len().saturating_mul(2));
     for object_id in roots {
         let object = rows
