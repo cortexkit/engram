@@ -953,3 +953,17 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["session::writer::tests::documented_settlement_hold_caps_match_the_token_union_limit"]
 expect_message = "documented hold set cap must match MAX_PROTECTED_UNION"
+
+[[control]]
+id = "session-settlement-promotion-monotone"
+guards = "Old settlement cannot replace a newer committed head's hold metadata"
+file = "engram-core/src/cloud/rows.rs"
+old = "&& hold.committed.as_ref().is_none_or(|token| token.seq < seq)"
+new = "&& (true /* NON-VACUITY BREAK */ || hold.committed.as_ref().is_none_or(|token| token.seq < seq))"
+test_file = "engram-core/src/cloud/rows.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::rows::session_settle_tests::older_settlement_cannot_regress_a_newer_committed_hold"]
+expect_message = "left: 2"
