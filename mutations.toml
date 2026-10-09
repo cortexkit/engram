@@ -765,3 +765,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::generation_delete_claim_admission_is_joined_and_matches_memory"]
 expect_message = "generation admission must not read each supported object"
+
+[[control]]
+id = "session-root-rebuild-bounded"
+guards = "A second definite root refusal stops the writer durably instead of retrying"
+file = "engram-module/src/main.rs"
+old = "if retried\n        .as_ref()"
+new = "if false /* NON-VACUITY BREAK */ && retried\n        .as_ref()"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::session_history_unrepairable_stops_after_bounded_rebuild_and_scheduler_tick_real_worker"]
+expect_message = "a second root refusal must stop instead of scheduling another rebuild"

@@ -139,6 +139,7 @@ pub enum UploadError {
     RetiredId,
     ObjectIdBoundDifferently,
     ClaimSeqConflict { watermark: u64 },
+    SessionRootDeletePending,
     CloudPlaneVersionMismatch,
     Rejected(String),
 }
@@ -159,6 +160,7 @@ impl UploadError {
             (409, Some("delete_pending_reuse")) => Self::DeletePendingReuse,
             (409, Some("retired_id")) => Self::RetiredId,
             (409, Some("object_id_bound_differently")) => Self::ObjectIdBoundDifferently,
+            (409, Some("session_root_delete_pending")) => Self::SessionRootDeletePending,
             (409, Some("claim_seq_conflict")) => match value["watermark"].as_u64() {
                 Some(watermark) => Self::ClaimSeqConflict { watermark },
                 None => Self::Rejected(body.to_string()),
@@ -1450,6 +1452,11 @@ mod tests {
                 UploadError::ClaimSeqConflict { watermark: 400 },
             ),
             (
+                409,
+                serde_json::json!({"code":"session_root_delete_pending"}),
+                UploadError::SessionRootDeletePending,
+            ),
+            (
                 426,
                 serde_json::json!({"code": "cloud_plane_version_mismatch"}),
                 UploadError::CloudPlaneVersionMismatch,
@@ -1471,6 +1478,11 @@ mod tests {
                 UploadError::Rejected(_)
             ));
         }
+        assert!(matches!(
+            UploadError::from_status_body(503, r#"{"code":"session_root_delete_pending"}"#),
+            UploadError::Rejected(_)
+        ));
+        assert!(!UploadError::SessionRootDeletePending.consumes_pending_claim());
     }
 
     #[test]

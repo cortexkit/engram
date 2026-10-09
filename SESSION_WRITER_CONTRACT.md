@@ -13,6 +13,7 @@ pub enum UploadError {
     RetiredId,
     ObjectIdBoundDifferently,
     ClaimSeqConflict { watermark: u64 },
+    SessionRootDeletePending,
     CloudPlaneVersionMismatch,
     Rejected(String),
 }
@@ -33,6 +34,7 @@ An error body is JSON with a required string field named `code`. The writer deco
 | `409` | `{"code":"retired_id"}` | `RetiredId` |
 | `409` | `{"code":"object_id_bound_differently"}` | `ObjectIdBoundDifferently` |
 | `409` | `{"code":"claim_seq_conflict","watermark":N}` | `ClaimSeqConflict { watermark: N }` |
+| `409` | `{"code":"session_root_delete_pending"}` | `SessionRootDeletePending` |
 | `426` | `{"code":"cloud_plane_version_mismatch"}` | `CloudPlaneVersionMismatch` |
 | any other status/body pair, including a known code under the wrong status | arbitrary | `Rejected(String)` |
 
@@ -47,6 +49,24 @@ cross-object watermark read on every lease observation.
 The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectIdBoundDifferently`, and `ClaimSeqConflict`) consume `PendingTailClaim` and advance `claim_seq`, forcing the next attempt to derive a fresh object id. `CloudPlaneVersionMismatch` also stops the current attempt but does not advance `claim_seq`: the client must upgrade before retrying. `BatchFloor` and `Rejected` preserve the pending attempt for retry.
 
 ## Settlement refusals
+
+`SessionRootDeletePending` is a definite token-CAS refusal: a member of its
+union is already DeletePending or Deleted, so the head and settlement outbox
+are not committed. The writer verifies the confirmed head, removes only
+provably uncommitted upload/fold bindings, and rebuilds once with fresh claims
+from durable WAL/fallback bytes. It keeps claim watermarks and all local bytes.
+The fold-recovery journal persists `root_rebuild_pending` with invalidation:
+a restart resumes fresh publication rather than the refused plan, and another
+root refusal stops instead of granting a second rebuild.
+
+A second refusal on the rebuilt publication stops that session's writer with
+`session_history_unrepairable`. Status and `ck health engram` name the session
+and report degraded health. Renewal and automatic writer/takeover ticks stop;
+the lease is not released and is left to lapse for operator intervention.
+The settlement hold protects every union object and finalized index descendant
+named by an accepted head until settlement transfers that protection to roots.
+A committed ancestor should therefore never become DeletePending: This stop therefore diagnoses a
+bug or pre-hold data, not a successful handoff. All local data is retained.
 
 The cloud keeps whatever a committed session head names until a later head
 replaces it or the account is purged. Before forwarding a token CAS, the account
@@ -76,6 +96,12 @@ After a token CAS, the session object's alarm delivers the CAS to the account ob
 | `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
 
 A claim that no delivery ever settles (for example, the writer stopped before its token CAS) is retired the same way when its claim expiry passes.
+
+Expiry after an accepted CAS no longer produces `claim_expired` while its hold
+is intact. Settlement still reports that terminal code for unheld legacy
+deliveries or rows already DeletePending/Deleted; core row tests retain that
+defensive path. The pre-CAS expired-claim scenario now expects the named early
+CAS refusal, remains charged while DeletePending, and refunds only at deletion.
 
 `SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
 
@@ -124,6 +150,7 @@ The scenario is the owner of the named variant and must assert the status, `code
 | `DeletePendingReuse` | S5 | a token-bearing delete-pending id is terminal, advances `claim_seq`, and is not reused by the fold retry. |
 | `RetiredId` | S6 | a delete-confirmed id is terminal, advances `claim_seq`, and restart derives a fresh id. |
 | `CloudPlaneVersionMismatch` | S7 | `426` plus the typed code stops handoff without advancing `claim_seq` and requires an upgrade. |
+| `SessionRootDeletePending` | S8 | `409` rejects the token's condemned object references; replace only uncommitted references with fresh claims from the confirmed head once, or persist `session_history_unrepairable` and stop without releasing the lease. |
 
 The deterministic schedule test additionally pins abort/retry (S3), key rotation/retry (S4), and delete-claim/delete-confirm/retry (S5/S6). The writer reaches `Live` within two `claim_seq` values whenever it is not aborted again before the refreshed expiry.
 

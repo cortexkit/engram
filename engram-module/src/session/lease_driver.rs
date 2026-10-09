@@ -983,6 +983,8 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
         let outbox_payload = request
             .encode()
             .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
+        #[cfg(test)]
+        token_cas_test_hook();
         // The Worker checks the lease term while replacing the token head; this
         // route does not issue a separate authorization sequence to acknowledge.
         // Confirm the exact head, attest its protected objects and persist the
@@ -1069,6 +1071,19 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
             )
             .map_err(upload_cloud_error)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TOKEN_CAS_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn token_cas_test_hook() {
+    let hook = TOKEN_CAS_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

@@ -4612,6 +4612,51 @@ impl EngramStore {
         Ok(())
     }
 
+    /// Prepare a fresh publication after a definite token-CAS refusal. The
+    /// caller has verified the confirmed head and proved the pending plan is
+    /// absent from its signed ancestry. Only uncommitted bindings are removed;
+    /// WAL, fallback bytes and both durable sequence watermarks are retained.
+    pub fn prepare_writer_root_rebuild(
+        &self,
+        session_ref: [u8; 16],
+        confirmed_through: u64,
+        pending_header: Option<[u8; 32]>,
+        journal: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let uploaded: Option<i64> = conn.query_row("SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?;
+            if uploaded.is_some_and(|at| at as u64 > confirmed_through) {
+                return Err(store_conflict("confirmed session head regressed"));
+            }
+            let pending: Option<Vec<u8>> = conn.query_row("SELECT pending_fold FROM writer_fold_state WHERE session_ref=?1", params![session_ref], |row| row.get(0)).optional()?.flatten();
+            let actual = pending.map(|bytes| {
+                serde_json::from_slice::<StoredWriterFold>(&bytes).map(|StoredWriterFold::Plan(plan)| plan.token_header_hash)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))
+            }).transpose()?;
+            if actual != pending_header { return Err(store_conflict("pending fold changed during root recovery")); }
+            let tails = {
+                let mut statement = conn.prepare("SELECT binding FROM completed_tail_uploads WHERE session_ref=?1")?;
+                let tails = statement.query_map(params![session_ref], |row| {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    serde_json::from_slice::<CompletedTailUploadRow>(&bytes).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(e)))
+                })?.collect::<Result<Vec<_>, _>>()?;
+                tails
+            };
+            for tail in tails {
+                if tail.claim.last_seq > confirmed_through {
+                    conn.execute("DELETE FROM completed_tail_uploads WHERE session_ref=?1 AND object_id=?2", params![session_ref, tail.claim.object_id])?;
+                }
+            }
+            conn.execute("DELETE FROM pending_tail_claims WHERE session_ref=?1 AND last_seq>?2", params![session_ref, sql_u64(confirmed_through)?])?;
+            // engram-module's fold-recovery journal records root_rebuild_pending.
+            // Commit that one-rebuild marker with binding invalidation so a
+            // restart cannot resume the refused plan or reset its retry limit.
+            conn.execute("INSERT INTO writer_fold_state(session_ref,fold_recovery_journal) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET pending_fold=NULL,fold_recovery_journal=excluded.fold_recovery_journal", params![session_ref, journal])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn writer_fold_watermarks(
         &self,
         session_ref: [u8; 16],
@@ -7486,6 +7531,63 @@ mod tests {
         assert_eq!(restored.wire_len, tail.wire_len);
         assert_eq!(restored.wire_b3, tail.wire_b3);
         assert_eq!(restored, tail);
+    }
+
+    #[test]
+    fn root_rebuild_invalidates_only_uncommitted_bindings_and_keeps_all_wal_and_watermarks() {
+        let (_dir, store) = store();
+        let session = [0x43; 16];
+        let plan = sample_fold_plan();
+        let tail = sample_completed_tail(session);
+        store.put_pending_tail_claim(&tail.claim).unwrap();
+        store.complete_tail_upload(&tail).unwrap();
+        let mut confirmed = tail.clone();
+        confirmed.claim.object_id = [0x74; 16];
+        confirmed.claim.first_seq = 1;
+        confirmed.claim.last_seq = 1;
+        confirmed.claim.claim_seq = 8;
+        store.put_pending_tail_claim(&confirmed.claim).unwrap();
+        store.complete_tail_upload(&confirmed).unwrap();
+        let fallback = vec![(1, vec![1]), (2, vec![2]), (3, vec![3]), (4, vec![4])];
+        store
+            .put_writer_fold_plan(session, &plan, &fallback)
+            .unwrap();
+        store.put_writer_claim_seq(session, 20).unwrap();
+        store.put_writer_uploaded_through(session, 1).unwrap();
+        assert!(store
+            .prepare_writer_root_rebuild(session, 1, Some([0; 32]), b"retry")
+            .is_err());
+        assert_eq!(store.completed_tail_uploads(session).unwrap().len(), 2);
+        assert!(store.pending_writer_fold_plan(session).unwrap().is_some());
+        store
+            .prepare_writer_root_rebuild(session, 1, Some(plan.token_header_hash), b"retry")
+            .unwrap();
+        assert!(store.pending_writer_fold_plan(session).unwrap().is_none());
+        assert_eq!(
+            store.completed_tail_uploads(session).unwrap(),
+            vec![confirmed]
+        );
+        assert_eq!(store.writer_claim_seq(session).unwrap(), Some(20));
+        assert_eq!(store.writer_uploaded_through(session).unwrap(), Some(1));
+        assert_eq!(
+            store.writer_fold_recovery_journal(session).unwrap(),
+            Some(b"retry".to_vec())
+        );
+        for (seq, bytes) in fallback {
+            assert_eq!(
+                Some(
+                    store
+                        .inner
+                        .with_conn(|conn| conn.query_row(
+                            "SELECT bytes FROM session_wal_records WHERE session_ref=?1 AND seq=?2",
+                            params![session, seq],
+                            |row| row.get::<_, Vec<u8>>(0)
+                        ))
+                        .unwrap()
+                ),
+                Some(bytes)
+            );
+        }
     }
 
     #[test]

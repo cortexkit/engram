@@ -984,14 +984,42 @@ fn an_expired_session_claim_is_refused_at_settlement_and_refunded_only_at_delete
     harness.age_account_clock(account, 20 * 60 * 1000).unwrap();
 
     acquire_lease(&worker, account, session_ref, holder);
-    let status = cas_and_await_delivery(&worker, account, session_ref, holder, 0, vec![tail]);
+    let (payload, object_id, blob_b3, header_hash) =
+        token_cas_payload(account, session_ref, holder, 0, vec![tail]);
+    let refused = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation":"token_head_cas", "session_ref":session_ref, "object_id":object_id,
+                "holder":holder, "term":1, "expected_seq":null, "seq":0,
+                "blob_b3":blob_b3, "header_hash":header_hash, "outbox_payload":payload,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(refused.status, 409, "{}", refused.text());
     assert_eq!(
-        status["outboxRefused"],
-        serde_json::json!([{
-            "seq": 0,
-            "refusals": [{"objectId": hex16(tail), "code": "claim_expired"}],
-        }]),
-        "{status}"
+        refused.json().unwrap()["code"],
+        "session_root_delete_pending"
+    );
+    let status = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation":"outbox_read", "session_ref":session_ref,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(status["outboxRefused"], serde_json::json!([]), "{status}");
+    assert_eq!(status["outboxPending"], serde_json::json!([]));
+    assert!(
+        status["currentObjectId"].is_null(),
+        "a refused CAS must not install a head: {status}"
     );
     let state = worker.state(account).unwrap().json().unwrap();
     assert_eq!(state["used_bytes"], len, "no refund at the refusal");

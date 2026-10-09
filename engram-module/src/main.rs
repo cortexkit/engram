@@ -1158,6 +1158,7 @@ struct PublishHealth {
 /// after every run, and on scheduler ticks — all off the probe path.
 #[derive(Default, Clone)]
 struct HealthSnapshot {
+    session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
     /// refresh. `enrolled` is then false only because no enrollment could be
@@ -3168,6 +3169,7 @@ impl EngramState {
             && !publish_loud
             && !verify_degraded
             && !keystore_unreadable
+            && snap.session_history_errors.is_empty()
         {
             HealthStatus::Ok
         } else {
@@ -3207,8 +3209,20 @@ impl EngramState {
             (None, true) => "yes".to_string(),
             (None, false) => "no".to_string(),
         };
+        let session_detail = if snap.session_history_errors.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " sessionHistory=UNREPAIRABLE ({})",
+                snap.session_history_errors
+                    .keys()
+                    .map(hex16)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
         let detail = format!(
-            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}",
+            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3223,6 +3237,7 @@ impl EngramState {
             // this device is enrolled is then unknown.
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "keystoreError": snap.keystore_error,
+            "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":"session_history_unrepairable","message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
             "captureHalted": capture_halted,
@@ -3523,6 +3538,7 @@ impl EngramState {
             },
         };
         let snapshot = HealthSnapshot {
+            session_history_errors: self.session_history_errors(),
             enrolled,
             keystore_error,
             staged: stats.staged,
@@ -6668,7 +6684,22 @@ impl EngramState {
                 self.drive_session_writer_once(target, ks, session_ref, force_fold)
             })
         };
-        let result = attempt();
+        if let Some(message) = read_fold_journal(store, session_ref)
+            .map_err(|error| ("writer_fold_failed".into(), error))?
+            .history_unrepairable
+        {
+            return Err(("session_history_unrepairable".into(), message));
+        }
+        let recover = || {
+            retry_session_root_rejection(
+                store,
+                session_ref,
+                attempt,
+                || prepare_session_root_rebuild(store, target, ks, session_ref),
+                |message| self.stop_session_history(store, session_ref, message),
+            )
+        };
+        let result = recover();
         if result
             .as_ref()
             .is_err_and(|(code, _)| code == "batch_floor")
@@ -6686,10 +6717,57 @@ impl EngramState {
                         .saturating_add(1)
                         .min(30_001),
                 ));
-                return attempt();
+                return recover();
             }
         }
         result
+    }
+
+    fn stop_session_history(
+        &self,
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+        reason: String,
+    ) -> (String, String) {
+        let message = format!("session {} history cannot be repaired after a fresh-WAL rebuild: {reason}; a committed ancestor becoming DeletePending indicates a bug or pre-hold data. Local data is retained; renewal is stopped and the lease is not released", hex16(&session_ref));
+        let persisted = (|| {
+            let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+            let mut journal = read_fold_journal(store, session_ref)?;
+            journal.history_unrepairable = Some(message.clone());
+            write_fold_journal(store, session_ref, &journal)
+        })();
+        if let Ok(mut cache) = self.health_cache.write() {
+            cache
+                .session_history_errors
+                .insert(session_ref, message.clone());
+        }
+        match persisted {
+            Ok(()) => ("session_history_unrepairable".into(), message),
+            Err(error) => (
+                "session_history_unrepairable".into(),
+                format!("{message}; stop persistence failed: {error}"),
+            ),
+        }
+    }
+
+    fn session_history_errors(&self) -> std::collections::BTreeMap<[u8; 16], String> {
+        let mut errors = self
+            .health_cache
+            .read()
+            .map(|cache| cache.session_history_errors.clone())
+            .unwrap_or_default();
+        if let Some(store) = self.store.as_ref() {
+            if let Ok(rows) = store.lease_states() {
+                for row in rows {
+                    if let Ok(journal) = read_fold_journal(store, row.session_ref) {
+                        if let Some(message) = journal.history_unrepairable {
+                            errors.insert(row.session_ref, message);
+                        }
+                    }
+                }
+            }
+        }
+        errors
     }
 
     fn drive_session_writer_once(
@@ -7121,6 +7199,8 @@ impl EngramState {
         writer
             .cas_token(store, &mut publisher, request, std::time::Instant::now())
             .map_err(|error| session_writer_error(error, "writer_token_failed"))?;
+        clear_session_root_rebuild(store, session_ref)
+            .map_err(|error| ("writer_token_failed".into(), error))?;
         store
             .put_session_root(&engram_store::SessionRootRow {
                 session_ref,
@@ -7243,6 +7323,9 @@ impl EngramState {
             .into_iter()
             .filter(|row| requested.is_none_or(|value| value == row.session_ref))
         {
+            let history_error = read_fold_journal(store, row.session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?
+                .history_unrepairable;
             let root = store.session_root(row.session_ref).map_err(store_error)?;
             let watermark = store
                 .durable_watermark(row.session_ref)
@@ -7252,6 +7335,7 @@ impl EngramState {
                 "leaseState": row.state.as_str(),
                 "pubOk": row.pub_ok.as_str(),
                 "writerUpload": session::WriterDeferral::for_row(&row).map(|reason| reason.json()),
+                "writerError": history_error.as_ref().map(|message| json!({"code":"session_history_unrepairable","message":message})),
                 "leaseLossCause": store.lease_loss_cause(row.session_ref).map_err(store_error)?.map(|cause| cause.as_str()),
                 "term": row.classification_term.unwrap_or(0),
                 "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
@@ -8006,6 +8090,9 @@ impl EngramState {
                 engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
             )
         }) {
+            if self.session_history_errors().contains_key(&row.session_ref) {
+                continue;
+            }
             // A lease must not outlive claims protecting an unfinished fold.
             // Continue after confirmation until settlement is observed.
             if refresh_writer_claims(store, target, &ks, row.session_ref, session_wall_now_ms())
@@ -8111,6 +8198,9 @@ impl EngramState {
         let mut recoveries = 0;
         let now = session_wall_now_ms();
         for mut row in rows {
+            if self.session_history_errors().contains_key(&row.session_ref) {
+                continue;
+            }
             let lane = self.session_lane_for(row.session_ref);
             let _lane = match lane.try_lock() {
                 Ok(guard) => guard,
@@ -9592,6 +9682,10 @@ struct FoldRecoveryJournal {
     publications: Vec<FoldPublication>,
     expiries: Vec<([u8; 16], u64)>,
     refresh_failed: bool,
+    #[serde(default)]
+    root_rebuild_pending: bool,
+    #[serde(default)]
+    history_unrepairable: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -9644,6 +9738,139 @@ fn write_fold_journal(
             &serde_json::to_vec(journal).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())
+}
+
+fn clear_session_root_rebuild(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+) -> Result<(), String> {
+    let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+    let mut journal = read_fold_journal(store, session_ref)?;
+    if journal.root_rebuild_pending {
+        journal.root_rebuild_pending = false;
+        write_fold_journal(store, session_ref, &journal)?;
+    }
+    Ok(())
+}
+
+fn retry_session_root_rejection<T>(
+    store: &engram_store::EngramStore,
+    session_ref: [u8; 16],
+    mut attempt: impl FnMut() -> Result<T, (String, String)>,
+    mut rebuild: impl FnMut() -> Result<(), (String, String)>,
+    mut stop: impl FnMut(String) -> (String, String),
+) -> Result<T, (String, String)> {
+    let first = attempt();
+    let Err((code, message)) = &first else {
+        return first;
+    };
+    if code != "session_root_delete_pending" {
+        return first;
+    }
+    if read_fold_journal(store, session_ref)
+        .map_err(|e| ("writer_fold_failed".into(), e))?
+        .root_rebuild_pending
+    {
+        return Err(stop(message.clone()));
+    }
+    if let Err((code, message)) = rebuild() {
+        return if code == "session_history_unrepairable" {
+            Err(stop(message))
+        } else {
+            Err((code, message))
+        };
+    }
+    // A definite token-CAS rejection permits one publication rebuilt from
+    // retained WAL with fresh object ids/claim sequences, not a resend of its
+    // condemned object references. root_rebuild_pending records that attempt
+    // durably so another refusal after a restart stops the writer.
+    let retried = attempt();
+    if retried
+        .as_ref()
+        .is_err_and(|(code, _)| code == "session_root_delete_pending")
+    {
+        let Err((_, reason)) = &retried else {
+            unreachable!("the retry was a named refusal");
+        };
+        return Err(stop(reason.clone()));
+    }
+    retried
+}
+
+fn prepare_session_root_rebuild(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<(), (String, String)> {
+    let current = read_current_session_token(target, ks, session_ref)
+        .map_err(|e| ("writer_token_failed".into(), e))?;
+    let confirmed = current.as_ref().map_or(0, |(_, token)| token.body.last_seq);
+    let pending = store
+        .pending_writer_fold_plan(session_ref)
+        .map_err(store_error)?;
+    if let Some(plan) = &pending {
+        let status = target
+            .session_status(ks.account_id, session_ref)
+            .map_err(cloud_route_error)?;
+        let chain = verified_session_headers(
+            target,
+            ks,
+            session_ref,
+            &status,
+            Some(plan.token_header_hash),
+        )
+        .map_err(|e| ("writer_token_failed".into(), e))?;
+        if chain
+            .iter()
+            .any(|header| header.hash().ok() == Some(plan.token_header_hash))
+        {
+            return Err((
+                "session_history_unrepairable".into(),
+                "the refused publication is already committed; its bindings cannot be discarded"
+                    .into(),
+            ));
+        }
+    }
+    let source = session::writer::StoreWalSource::new(store, session_ref);
+    for tail in store
+        .completed_tail_uploads(session_ref)
+        .map_err(store_error)?
+    {
+        if tail.claim.last_seq > confirmed {
+            session::writer::WalSource::read_sealed(
+                &source,
+                tail.claim.first_seq.max(confirmed.saturating_add(1)),
+                tail.claim.last_seq,
+            )
+            .map_err(|e| {
+                (
+                    "session_history_unrepairable".into(),
+                    format!("uncommitted WAL input is missing: {e}"),
+                )
+            })?;
+        }
+    }
+    let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+    let mut journal =
+        read_fold_journal(store, session_ref).map_err(|e| ("writer_fold_failed".into(), e))?;
+    if let Some(plan) = &pending {
+        journal
+            .publications
+            .retain(|p| p.plan.token_header_hash != plan.token_header_hash);
+    }
+    journal.expiries.clear();
+    journal.refresh_failed = false;
+    journal.root_rebuild_pending = true;
+    store
+        .prepare_writer_root_rebuild(
+            session_ref,
+            confirmed,
+            pending.as_ref().map(|p| p.token_header_hash),
+            &serde_json::to_vec(&journal)
+                .map_err(|e| ("writer_fold_failed".into(), e.to_string()))?,
+        )
+        .map_err(|e| ("session_history_unrepairable".into(), e.to_string()))
 }
 
 type SequencedWalRecords = Vec<(u64, Vec<u8>)>;
@@ -9910,6 +10137,9 @@ fn refresh_writer_claims(
     use engram_core::cloud::rows::{SessionClaimProvenanceWire, SessionClaimWire};
     let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
     let mut journal = read_fold_journal(store, session_ref)?;
+    if journal.history_unrepairable.is_some() {
+        return Err("session_history_unrepairable; lease renewal is stopped".into());
+    }
     if journal.refresh_failed {
         return Err("claim refresh failed; lease renewal stopped".into());
     }
@@ -10097,6 +10327,8 @@ fn resume_writer_fold(
             "expected_seq": if request.expected_blob_b3 == [0; 32] { None } else { plan.token_seq.checked_sub(1) },
             "seq": plan.token_seq, "blob_b3": request.new_blob.wire_b3(), "header_hash": plan.token_header_hash,
             "outbox_payload": payload });
+        #[cfg(test)]
+        session::lease_driver::token_cas_test_hook();
         let mut mutation = target.session_request(ks.account_id, &cas);
         for attempt in 0..2 {
             let delay = match &mutation {
@@ -10133,6 +10365,13 @@ fn resume_writer_fold(
             std::thread::sleep(std::time::Duration::from_millis(delay.min(30_000) + 1));
             mutation = target.session_request(ks.account_id, &cas);
         }
+        if let Err(cloud::CloudError::Rejected(status, body)) = &mutation {
+            if session::writer::UploadError::from_status_body(*status, body)
+                == session::writer::UploadError::SessionRootDeletePending
+            {
+                return Err(format!("session_root_delete_pending: {body}"));
+            }
+        }
         writer_fold_crash_point("after_cas").map_err(|(_, message)| message)?;
         // A lost response is reconciled by signed ancestry, never by guessing
         // from the current commit or allocating a replacement publication.
@@ -10150,7 +10389,9 @@ fn resume_writer_fold(
         Ok(())
     };
     run().map_err(|error| {
-        let code = if error.starts_with("batch_floor:") {
+        let code = if error.starts_with("session_root_delete_pending:") {
+            "session_root_delete_pending"
+        } else if error.starts_with("batch_floor:") {
             "batch_floor"
         } else {
             "writer_fold_failed"
@@ -10354,6 +10595,7 @@ fn reconcile_pending_fold(
             last_fold_unix_ms: session_wall_now_ms(),
         })
         .map_err(|error| format!("fold reconciliation state write failed: {error:?}"))?;
+    clear_session_root_rebuild(store, session_ref)?;
     Ok(())
 }
 
@@ -16601,6 +16843,10 @@ fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> 
         session::writer::UploadError::ClaimSeqConflict { watermark } => {
             ("claim_seq_conflict".into(), watermark.to_string())
         }
+        session::writer::UploadError::SessionRootDeletePending => (
+            "session_root_delete_pending".into(),
+            "a token union member is already being deleted".into(),
+        ),
         other => (fallback.into(), format!("{other:?}")),
     }
 }
@@ -17284,6 +17530,9 @@ fn install_health_refresh(
         if guard.publish != prior_publish {
             snapshot.publish = guard.publish;
         }
+        snapshot
+            .session_history_errors
+            .extend(guard.session_history_errors.clone());
         *guard = snapshot;
     }
 }
@@ -28935,6 +29184,177 @@ mod tests {
         assert_eq!(store.writer_schedule(id).unwrap().unwrap().1, 250);
         drop(restarted);
         drop(publisher);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn expire_session_claims_at_cas(
+        worker: std::rc::Rc<std::cell::RefCell<engram_worker_harness::WorkerHarness>>,
+        account: [u8; 16],
+        remaining: usize,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        old_ids: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        identity: ([u8; 32], [u8; 32], u32),
+    ) {
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                calls.set(calls.get() + 1);
+                let rows = worker.borrow_mut().read_then_age_account_clock(account,
+                    "SELECT lower(hex(object_id)) FROM v2_objects WHERE state=0 AND session_provenance IS NOT NULL",
+                    20*60*1000).unwrap();
+                old_ids.borrow_mut().extend(rows.into_iter().filter_map(|row| row[0].clone()));
+                let mut client = worker.borrow().client_for_account(account).unwrap();
+                client.mint_worker_token(account, &ed25519_dalek::SigningKey::from_bytes(&identity.0), identity.1, identity.2).unwrap();
+                let sweep = client.post_v2(account, "test-usage?quiet=1", &json!({"op":"account_alarm"}), engram_worker_harness::V2Credential::WorkerToken).unwrap();
+                assert_eq!(sweep.status, 200, "{}", sweep.text());
+                if remaining > 1 { expire_session_claims_at_cas(worker, account, remaining-1, calls, old_ids, identity); }
+            }));
+        });
+    }
+
+    #[test]
+    fn session_expired_claim_before_cas_rebuilds_fresh_wal_once_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"session-rootfix1";
+        let Some((worker, path, state, target, mut params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        params["walBytes"] = "deadbeef".into();
+        state.session_admit(&params).unwrap();
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_writer_fold_state(&engram_store::WriterFoldState {
+                session_ref: id,
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: session_wall_now_ms(),
+            })
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let worker = std::rc::Rc::new(std::cell::RefCell::new(worker));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let old_ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        expire_session_claims_at_cas(
+            std::rc::Rc::clone(&worker),
+            ks.account_id,
+            1,
+            std::rc::Rc::clone(&calls),
+            std::rc::Rc::clone(&old_ids),
+            (ks.device_seed, ks.control_head, ks.account_generation),
+        );
+        state.drive_session_writer(&target, &ks, id, false).unwrap();
+        let (_, token) = read_current_session_token(&target, &ks, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(token.body.last_seq, 1);
+        assert_eq!(token.body.tails.len(), 1);
+        assert!(
+            !old_ids
+                .borrow()
+                .contains(&hex16(&token.body.tails[0].object_id)),
+            "rebuild must use a fresh tail claim, not the condemned binding"
+        );
+        let store = state.store.as_ref().unwrap();
+        assert!(store.writer_claim_seq(id).unwrap().unwrap() >= 4);
+        assert!(!read_fold_journal(store, id).unwrap().root_rebuild_pending);
+        assert_eq!(
+            state.session_read(&params).unwrap()["records"][0]["walBytes"],
+            "deadbeef"
+        );
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap().state,
+            engram_store::LeaseState::Active
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_history_unrepairable_stops_after_bounded_rebuild_and_scheduler_tick_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"session-rootfix2";
+        let Some((worker, path, state, target, mut params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        params["walBytes"] = "feedface".into();
+        state.session_admit(&params).unwrap();
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_writer_fold_state(&engram_store::WriterFoldState {
+                session_ref: id,
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: session_wall_now_ms(),
+            })
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let worker = std::rc::Rc::new(std::cell::RefCell::new(worker));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        expire_session_claims_at_cas(
+            std::rc::Rc::clone(&worker),
+            ks.account_id,
+            2,
+            std::rc::Rc::clone(&calls),
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            (ks.device_seed, ks.control_head, ks.account_generation),
+        );
+        let error = state
+            .drive_session_writer(&target, &ks, id, false)
+            .err()
+            .expect("the rebuilt publication must also be refused");
+        assert_eq!(
+            error.0, "session_history_unrepairable",
+            "a second root refusal must stop instead of scheduling another rebuild"
+        );
+        assert!(error.1.contains("bug or pre-hold data"));
+        let store = state.store.as_ref().unwrap();
+        let lease = store.get_lease_state(id).unwrap().unwrap();
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        state.session_scheduler_tick_with_target(|| Some(target.clone()));
+        assert_eq!(
+            calls.get(),
+            2,
+            "a stopped writer must not retry on a scheduler tick"
+        );
+        assert_eq!(
+            store
+                .get_lease_state(id)
+                .unwrap()
+                .unwrap()
+                .renewal_deadline_unix_ms,
+            lease.renewal_deadline_unix_ms,
+            "stop leaves the lease to lapse, not renew or release"
+        );
+        assert!(read_fold_journal(store, id)
+            .unwrap()
+            .history_unrepairable
+            .is_some());
+        assert_eq!(
+            state.session_status(&params).unwrap()["sessions"][0]["writerError"]["code"],
+            "session_history_unrepairable"
+        );
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(detail.contains(&hex16(&id)));
+        assert_eq!(
+            metrics["sessionHistoryErrors"][0]["code"],
+            "session_history_unrepairable"
+        );
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
