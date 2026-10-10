@@ -5414,13 +5414,12 @@ fn session_fixture_sealed_slab_size(size: usize) -> u64 {
 ///   outlast the current one (`put_session_fold_batch`);
 /// - the lease renewal timer's claim refresh (`refresh_writer_claims` in
 ///   engram-module/src/main.rs), which renews the claims of every journaled,
-///   unsettled fold publication. The fold journals its publication before it
-///   claims, and records the claims' expiry only after all of its uploads
-///   finish, so a renewal tick that lands while the fold is in flight sees those
-///   objects as due and claims them again, with a new expiry and in object-id
-///   order. The timer ticks again after a third of the lease's remaining
-///   lifetime, about every ten seconds in this test; under suite load the fold
-///   runs longer and a tick lands inside it more often.
+///   unsettled fold publication after uploads finish. The durable pending plan
+///   excludes its objects from ordinary refresh: the fold renews its upload
+///   permission in plan order during PUTs, and only recorded, accepted claims
+///   allow an ordered renewal while token publication is pending. After token
+///   confirmation, ordinary object-id ordering applies until the server
+///   transfers the claims to session roots.
 ///
 /// All of these change at most each claim's expiry and the order of the claims.
 /// A fold that split its objects across batches would instead show two
