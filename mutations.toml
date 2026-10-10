@@ -1001,8 +1001,8 @@ expect_message = "committed replay must precede lease refusal"
 id = "session-refusal-head-proof"
 guards = "A refusal with a lower head cannot release a possibly delivered candidate"
 file = "engram-core/src/cloud/rows.rs"
-old = "} else if head.is_some_and(|head| head.0 >= candidate.0) {"
-new = "} else if true /* NON-VACUITY BREAK */ || head.is_some_and(|head| head.0 >= candidate.0) {"
+old = "} else if cancelled || head.is_some_and(|head| head.0 >= candidate.0) {"
+new = "} else if true /* NON-VACUITY BREAK */ || cancelled || head.is_some_and(|head| head.0 >= candidate.0) {"
 test_file = "engram-core/src/cloud/rows.rs"
 runner = "cargo"
 package = "engram-core"
@@ -1214,3 +1214,16 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::session_candidate_generations_increase_across_holders_and_reconstruction"]
 expect_message = "candidate generations must increase across holders"
+
+[[control]]
+id = "session-cancelled-refusal-releases-provisional"
+guards = "A durable cancellation releases only its exact provisional despite a lower returned head"
+file = "engram-core/src/cloud/rows.rs"
+old = "} else if cancelled || head.is_some_and(|head| head.0 >= candidate.0) {"
+new = "} else if false /* NON-VACUITY BREAK */ && cancelled || head.is_some_and(|head| head.0 >= candidate.0) {"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::cancelled_refusal_releases_only_exact_provisional_even_with_lower_head"]
+expect_message = "cancelled refusal must release exact provisional with lower head"

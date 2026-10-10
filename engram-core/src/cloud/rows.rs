@@ -724,6 +724,7 @@ pub fn clear_refused_session_hold<S: AccountRows>(
     holder: &Pseudonym,
     candidate: (u64, [u8; 32]),
     head: Option<(u64, [u8; 32])>,
+    cancelled: bool,
 ) -> R<Vec<Effect>> {
     let Some(mut hold) = rows.session_settle_hold(session, holder)? else {
         return Ok(vec![]);
@@ -735,9 +736,10 @@ pub fn clear_refused_session_hold<S: AccountRows>(
     {
         if head == Some(candidate) {
             hold.resolve(session, head)?;
-        } else if head.is_some_and(|head| head.0 >= candidate.0) {
-            // An occupied sequence cannot accept this candidate. A lower head
-            // proves nothing: an earlier forward might still be delivered.
+        } else if cancelled || head.is_some_and(|head| head.0 >= candidate.0) {
+            // An occupied sequence or a durable cancellation cannot accept
+            // this candidate. A lower head alone proves nothing: an earlier
+            // forward might still be delivered.
             hold.provisional = None;
         } else {
             return Ok(vec![]);
@@ -4780,14 +4782,15 @@ fn refusal_requires_an_occupied_head_before_releasing_provisional() {
     .unwrap();
     for head in [None, Some((0, [0; 32]))] {
         assert!(
-            clear_refused_session_hold(&rows, &session, &holder, candidate, head)
+            clear_refused_session_hold(&rows, &session, &holder, candidate, head, false)
                 .unwrap()
                 .is_empty(),
             "a lower or missing head must retain the provisional"
         );
     }
     let effects =
-        clear_refused_session_hold(&rows, &session, &holder, candidate, Some(candidate)).unwrap();
+        clear_refused_session_hold(&rows, &session, &holder, candidate, Some(candidate), false)
+            .unwrap();
     rows.apply(&effects).unwrap();
     let hold = rows
         .session_settle_hold(&session, &holder)
@@ -4807,9 +4810,15 @@ fn refusal_requires_an_occupied_head_before_releasing_provisional() {
         }),
     })])
     .unwrap();
-    let effects =
-        clear_refused_session_hold(&rows, &session, &holder, candidate, Some((1, [5; 32])))
-            .unwrap();
+    let effects = clear_refused_session_hold(
+        &rows,
+        &session,
+        &holder,
+        candidate,
+        Some((1, [5; 32])),
+        false,
+    )
+    .unwrap();
     rows.apply(&effects).unwrap();
     assert!(rows
         .session_settle_hold(&session, &holder)

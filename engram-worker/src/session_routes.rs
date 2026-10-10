@@ -737,6 +737,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .ok()
             .map(|head| (head.seq, head.blob_b3));
             let status_code = response.as_ref().unwrap().status_code();
+            let cancelled = response_body["code"] == "token_candidate_cancelled";
             response = Response::from_json(&response_body).map(|r| r.with_status(status_code));
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
@@ -746,6 +747,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         &holder,
                         candidate,
                         head,
+                        cancelled,
                     )?;
                     page.apply(&effects)
                 })

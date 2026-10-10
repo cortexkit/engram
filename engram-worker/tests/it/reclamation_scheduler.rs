@@ -2395,3 +2395,60 @@ fn session_candidate_generations_increase_across_holders_and_reconstruction() {
         3
     );
 }
+
+#[test]
+fn cancelled_refusal_releases_only_exact_provisional_even_with_lower_head() {
+    fn check(rows: &mut impl AccountRows) {
+        let session = [0x94; 16];
+        let holder = [0x95; 16];
+        let committed = SessionHoldToken {
+            candidate_generation: 1,
+            seq: 1,
+            blob_b3: [1; 32],
+            roots: vec![[1; 16]],
+        };
+        rows.apply(&[Effect::SetSessionSettleHold(SessionSettleHold {
+            session_ref: session,
+            holder,
+            committed: Some(committed.clone()),
+            provisional: Some(SessionHoldToken {
+                candidate_generation: 2,
+                seq: 2,
+                blob_b3: [2; 32],
+                roots: vec![[2; 16]],
+            }),
+        })])
+        .unwrap();
+        assert!(clear_refused_session_hold(
+            rows,
+            &session,
+            &holder,
+            (2, [3; 32]),
+            Some((1, [1; 32])),
+            true
+        )
+        .unwrap()
+        .is_empty());
+        let effects = clear_refused_session_hold(
+            rows,
+            &session,
+            &holder,
+            (2, [2; 32]),
+            Some((1, [1; 32])),
+            true,
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        let hold = rows
+            .session_settle_hold(&session, &holder)
+            .unwrap()
+            .unwrap();
+        assert!(
+            hold.provisional.is_none(),
+            "cancelled refusal must release exact provisional with lower head"
+        );
+        assert_eq!(hold.committed, Some(committed));
+    }
+    check(&mut MemRows::new());
+    check(&mut account_rows());
+}
