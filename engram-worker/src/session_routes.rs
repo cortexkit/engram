@@ -350,6 +350,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             if let Err(error) = require_recorded_indexes(rows, &index_ids) {
                 return Some(index_error(error));
             }
+            if let Err(error) = rows_sql::reclamation_tasks::session_roots_attest_effects(
+                rows,
+                &session_ref,
+                &device,
+                &roots,
+                token_seq,
+            ) {
+                return Some(root_admission_error(error));
+            }
             let path = req.path();
             let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
             let mut checks = Vec::with_capacity(roots.len());
@@ -437,10 +446,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 })
                 .collect();
             use futures_util::StreamExt;
-            let mut results =
+            let results =
                 futures_util::stream::iter(checks.into_iter().map(|(object_id, object)| {
                     let env = &account_do.env;
                     async move {
+                        if env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+                            account_do.test_session_attest_head_pause.wait().await?;
+                        }
                         let result = crate::objects::r2_object_matches_binding(
                             env,
                             account,
@@ -450,12 +462,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                             crate::objects::TestHeadConcurrency::default(),
                         )
                         .await;
-                        (object_id, result)
+                        Ok::<_, Error>((object_id, result))
                     }
                 }))
                 .buffer_unordered(crate::objects::R2_HEAD_CONCURRENCY)
                 .collect::<Vec<_>>()
                 .await;
+            let mut results = match results.into_iter().collect::<Result<Vec<_>>>() {
+                Ok(results) => results,
+                Err(error) => return Some(Err(error)),
+            };
             rows.counting()
                 .counters()
                 .add_usage(rows_sql::metering::MeterDelta {
@@ -469,21 +485,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     return Some(Err(error));
                 }
             }
-            for (object_id, result) in results {
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Some(
-                            Response::from_json(&serde_json::json!({
-                                "code": "session_root_bytes_unverified",
-                                "object_id": hex(&object_id),
-                            }))
-                            .map(|response| response.with_status(409)),
-                        )
-                    }
-                    Err(error) => return Some(Err(error)),
-                }
-            }
+            let byte_refusal = results
+                .into_iter()
+                .find_map(|(id, result)| matches!(result, Ok(false)).then_some(id));
             // The heads above were awaits: the delete executor may have claimed
             // or deleted a root meanwhile. Re-read every root inside the write
             // transaction and refuse rather than resurrect it.
@@ -493,6 +497,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .in_ownership_transaction(rows, move |page| {
                     require_enrolled(&*page, &authenticated_device)?;
                     require_recorded_indexes(&*page, &attest_indexes)?;
+                    if byte_refusal.is_some() {
+                        // Missing bytes may mean deletion completed during HEAD.
+                        // Row admission takes precedence so the writer rebuilds
+                        // instead of retrying a permanently deleted identity.
+                        rows_sql::reclamation_tasks::session_roots_attest_effects(
+                            &*page,
+                            &session_ref,
+                            &device,
+                            &attest_roots,
+                            token_seq,
+                        )?;
+                        return Ok(byte_refusal);
+                    }
                     let effects = attest_effects(
                         &*page,
                         &session_ref,
@@ -501,11 +518,20 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         &heads,
                         token_seq,
                     )?;
-                    page.apply(&effects)
+                    page.apply(&effects)?;
+                    Ok(None)
                 })
                 .await
             {
-                Ok(()) => {}
+                Ok(None) => {}
+                Ok(Some(object_id)) => {
+                    return Some(
+                        Response::from_json(&serde_json::json!({
+                            "code":"session_root_bytes_unverified", "object_id":hex(&object_id),
+                        }))
+                        .map(|response| response.with_status(409)),
+                    )
+                }
                 Err(error) => return Some(root_admission_error(error)),
             }
             SessionRouteRequest::SessionRootsAttest {

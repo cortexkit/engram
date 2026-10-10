@@ -1227,3 +1227,22 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::cancelled_refusal_releases_only_exact_provisional_even_with_lower_head"]
 expect_message = "cancelled refusal must release exact provisional with lower head"
+
+[[control]]
+id = "session-attestation-byte-refusal-rechecks-deletion"
+guards = "Deletion during HEAD produces a rebuild refusal, not a retryable byte mismatch"
+file = "engram-worker/src/session_routes.rs"
+old = '''rows_sql::reclamation_tasks::session_roots_attest_effects(
+                            &*page,
+                            &session_ref,
+                            &device,
+                            &attest_roots,
+                            token_seq,
+                        )?;'''
+new = "/* NON-VACUITY BREAK: omit deletion admission after HEAD */"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_attestation_head_delete_race_normalizes_to_rebuild"]
+expect_message = "HEAD deletion race must trigger rebuild rather than byte retry"

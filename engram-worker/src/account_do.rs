@@ -146,6 +146,7 @@ pub struct EngramAccountDo {
     test_followup_delete_pause: TestPause,
     test_session_hold_prepare_pause: TestPause,
     test_session_hold_promote_pause: TestPause,
+    test_session_attest_head_pause: TestPause,
     test_purge_sessions_pause: TestPause,
     test_followup_drain_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
@@ -329,6 +330,7 @@ impl DurableObject for EngramAccountDo {
             test_followup_delete_pause: TestPause::default(),
             test_session_hold_prepare_pause: TestPause::default(),
             test_session_hold_promote_pause: TestPause::default(),
+            test_session_attest_head_pause: TestPause::default(),
             test_purge_sessions_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
@@ -664,6 +666,7 @@ impl EngramAccountDo {
                     Some("followup_delete") => &self.test_followup_delete_pause,
                     Some("session_hold_prepare") => &self.test_session_hold_prepare_pause,
                     Some("session_hold_promote") => &self.test_session_hold_promote_pause,
+                    Some("session_attest_head") => &self.test_session_attest_head_pause,
                     Some("purge_sessions") => &self.test_purge_sessions_pause,
                     Some("followup_drain") => &self.test_followup_drain_pause,
                     _ => return Response::error("unknown purge pause", 400),
@@ -779,6 +782,27 @@ impl EngramAccountDo {
                 counts["meter_refusals"] = self.test_meter_refusals.get().into();
                 counts["session_do_requests"] = self.test_session_do_requests.get().into();
                 Response::from_json(&counts)
+            }
+            Some("session_expire_and_delete") => {
+                // Advance only this reclamation invocation; the concurrent
+                // attestation keeps its own clock and must observe row deletion.
+                let now = rows.request_time().saturating_add(24 * 60 * 60 * 1000);
+                let mut page = rows.fork().with_request_time(now);
+                page.record_account_identity(req.path().split('/').nth(2).unwrap_or_default())
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                let effects = rows_sql::sweep_expired_session_claims(&page, now)
+                    .map_err(|e| Error::RustError(e.to_string()))?
+                    .unwrap_or_default();
+                page.apply(&effects)
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                let delete_now =
+                    now.saturating_add(rows_sql::reclamation_tasks::RECLAMATION_GRACE_MS + 1);
+                rows_sql::reclamation_tasks::delete_claim_page(&mut page, delete_now)
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                self.delete_execute_page(&mut page, delete_now)
+                    .await
+                    .map_err(|e| Error::RustError(e.to_string()))?;
+                Response::from_json(&serde_json::json!({"executed":true}))
             }
             Some("account_alarm") => {
                 self.alarm().await?;

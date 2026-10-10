@@ -27,6 +27,16 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "session_attestation_deleted_root_normalizes_to_rebuild",
+        session_deletion_safety::attest_deleted_root,
+        &["session", "reclamation"],
+    ),
+    (
+        "session_attestation_head_delete_race_normalizes_to_rebuild",
+        session_deletion_safety::attest_head_delete_race,
+        &["session", "reclamation"],
+    ),
+    (
         "session_purge_fences_genesis_and_rechecks_new_cohorts",
         session_deletion_safety::purge_session_cohort,
         &["session", "purge"],

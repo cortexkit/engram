@@ -870,3 +870,82 @@ pub(super) fn hold_purge_fence(harness: &ScenarioMutex<WorkerHarness>) -> Result
     }
     Ok(())
 }
+
+pub(super) fn attest_deleted_root(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x40, 1_000_000)?;
+    let session = [0x40; 16];
+    let root = [0x41; 16];
+    claim_upload(&account, session, root, 1)?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_expire_and_delete"}),
+    )?;
+    assert!(
+        account.r2_object(&root)?.is_none(),
+        "deleted fixture must have absent bytes"
+    );
+    let response = session_post(
+        &account,
+        serde_json::json!({"operation":"session_roots_attest", "token_seq":0,"session_ref":session,"device":account.pseudonym,"roots":[root]}),
+    )?;
+    assert_refusal(
+        &response,
+        409,
+        "session_root_delete_pending",
+        "deleted root must trigger rebuild rather than byte retry",
+    )
+}
+
+pub(super) fn attest_head_delete_race(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x42, 1_000_000)?;
+    let session = [0x42; 16];
+    let root = [0x43; 16];
+    claim_upload(&account, session, root, 1)?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"purge_pause","stage":"session_attest_head","armed":true}),
+    )?;
+    let mut client = harness.client_for_account(account.id)?;
+    client.mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+    let id = account.id;
+    let device = account.pseudonym;
+    let request = std::thread::spawn(move || {
+        client.post_v2(id, "session", &serde_json::json!({"operation":"session_roots_attest", "token_seq":0,"session_ref":session,"device":device,"roots":[root]}), V2Credential::WorkerToken)
+    });
+    let race = (|| {
+        wait_for(&account, "attestation HEAD pause", |account| {
+            Ok(test_usage(
+                account,
+                serde_json::json!({"op":"purge_pause","stage":"session_attest_head"}),
+            )?["entered"]
+                == true)
+        })?;
+        test_usage(
+            &account,
+            serde_json::json!({"op":"session_expire_and_delete"}),
+        )?;
+        assert!(
+            account.r2_object(&root)?.is_none(),
+            "delete must finish during HEAD await"
+        );
+        Ok::<_, String>(())
+    })();
+    test_usage(
+        &account,
+        serde_json::json!({"op":"purge_pause","stage":"session_attest_head","armed":false}),
+    )?;
+    let response = request
+        .join()
+        .map_err(|_| "attestation thread panicked")??;
+    race?;
+    assert_refusal(
+        &response,
+        409,
+        "session_root_delete_pending",
+        "HEAD deletion race must trigger rebuild rather than byte retry",
+    )
+}
