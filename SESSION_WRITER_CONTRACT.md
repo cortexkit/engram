@@ -172,6 +172,11 @@ So is the hold update after a `cancel_candidate` reply, and so is every forward
 itself: the account checks, after the purge fence and before sending, that its
 incarnation still equals the one the request recorded its hold (or, for an
 attestation, its roots) under, and otherwise refuses without forwarding.
+Lease, lease-read and outbox-read requests are bound to the enrollment that
+admitted them and refuse with
+`409 {"code":"session_forward_incarnation_mismatch"}`; an index declaration or
+finalization is bound to the enrollment that recorded it and refuses with
+`409 {"code":"session_index_incarnation_mismatch"}`.
 
 The session object delivers each holder's outbox entries in sequence order.
 When one holder's entry fails transiently, that holder's later entries wait,
@@ -179,7 +184,12 @@ but other holders' entries are still delivered; the retry delay keeps
 doubling, up to five minutes, while any holder keeps failing. Each delivery
 run continues after the entries the previous run looked at, so a holder with
 many waiting entries cannot keep other holders' later entries from being
-reached.
+reached. This holds however many holders are failing at once: the session
+object stores each holder a delivery run has to hold back as its own row, so
+one pass reaches every holder's oldest waiting entry. An entry written before
+entries carried the account incarnation is refused with
+`session_settle_incarnation_mismatch` without being delivered, which is the
+answer the account gives to every such delivery.
 
 `SessionRootsAttest` carries the confirmed `token_seq`. The account checks the
 holder's committed hold sequence and its per-device attestation watermark in

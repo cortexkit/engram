@@ -1698,3 +1698,59 @@ target = "--lib"
 select = "expected"
 expect_red = ["session_sql_state::sql_fact_row_tests::a_zero_incarnation_entry_is_refused_with_the_accounts_code"]
 expect_message = "a zero-incarnation entry is refused without asking the account"
+
+[[control]]
+id = "session-outbox-sweep-moves-past-any-number-of-failing-holders"
+guards = "However many holders fail at once, one outbox sweep reaches every holder's oldest entry within a bounded number of runs instead of starting over"
+file = "engram-worker/src/session_sql_state.rs"
+old = "    let restart = plan.reaches_end && looked_at_all;"
+new = "    let restart = (plan.reaches_end && looked_at_all) || failed_now; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::more_failing_holders_than_a_sweep_once_remembered_do_not_starve_a_later_holder"]
+expect_message = "the healthy holder's entry was not reached within"
+
+[[control]]
+id = "session-outbox-blocked-holder-rows-consulted"
+guards = "A holder the sweep blocked in an earlier run keeps its later entries waiting, so per-holder order holds without a cap on blocked holders"
+file = "engram-worker/src/session_sql_state.rs"
+old = "                && rows.outbox_holder_blocked(sweep.epoch, &delivery.holder)?"
+new = "                && false // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::more_failing_holders_than_a_sweep_once_remembered_do_not_starve_a_later_holder"]
+expect_message = "each holder is offered its oldest entry once, in order"
+
+[[control]]
+id = "session-outbox-legacy-blocked-sweep-starts-over"
+guards = "A stored sweep that kept blocked holders in its value, as earlier versions did, starts over rather than passing over those holders"
+file = "engram-worker/src/session_sql_state.rs"
+old = "        || !sweep.blocked.is_empty()"
+new = "        || false // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::a_sweep_written_with_blocked_holders_in_it_starts_over"]
+expect_message = "a holder blocked by an earlier version's sweep must not be passed over"
+
+[[control]]
+id = "session-outbox-blocked-rows-pruned"
+guards = "Blocked-holder rows of earlier outbox sweeps are deleted, a bounded page per run"
+file = "engram-worker/src/session_sql_state.rs"
+old = "pub const OUTBOX_BLOCKED_PRUNE_ROWS: usize = 90;"
+new = "pub const OUTBOX_BLOCKED_PRUNE_ROWS: usize = 0; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::more_failing_holders_than_a_sweep_once_remembered_do_not_starve_a_later_holder"]
+expect_message = "an earlier sweep's blocked holders are deleted"
