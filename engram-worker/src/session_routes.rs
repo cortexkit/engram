@@ -379,13 +379,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                         "session_root_object_missing".into(),
                     )));
                 };
-                if object
-                    .session_provenance
-                    .as_ref()
-                    .is_none_or(|provenance| provenance.session_ref != session_ref)
-                {
-                    continue;
-                }
                 // Attesting a root makes it `Live` and protects it, so R2 must
                 // hold exactly the claimed bytes: the same size and `b3`
                 // check settlement and publish admission make, not mere
@@ -395,7 +388,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 // previous root set stays in force.
                 checks.push((*object_id, object));
             }
-            roots = checks.iter().map(|(id, _)| *id).collect();
             let needed = match rows_sql::session_settle_heads_needed(
                 rows,
                 &session_ref,
@@ -669,6 +661,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .in_ownership_transaction(rows, move |page| {
                 require_enrolled(&*page, &authenticated_device)?;
                 page.refuse_receipt_while_purging()?;
+                // Public token and attestation requests can only reach the
+                // session store through this account: lib.rs::classify_edge_route
+                // and lib.rs::fetch_inner route them here; forward_session
+                // sends the private /rows-op request only after admission.
+                // Only account rows record who owns each object. Check them
+                // and save the deletion hold in one transaction before forwarding.
                 let effects = rows_sql::prepare_session_settle_hold(
                     &*page,
                     session_ref,
@@ -1145,6 +1143,9 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
 
 fn index_error(error: RowsError) -> Result<Response> {
     match error {
+        RowsError::SessionUnionForeignObject { object_id } => Response::from_json(
+            &serde_json::json!({"code":"session_union_foreign_object", "object_id":hex(&object_id)}),
+        ).map(|response| response.with_status(409)),
         RowsError::Conflict(code)
             if matches!(
                 code.as_str(),

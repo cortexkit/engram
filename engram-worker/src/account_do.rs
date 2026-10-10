@@ -783,6 +783,12 @@ impl EngramAccountDo {
                 counts["session_do_requests"] = self.test_session_do_requests.get().into();
                 Response::from_json(&counts)
             }
+            Some("session_foreign_fixture") => {
+                // Model a writer contract violation without teaching the normal
+                // writer to produce a union containing another owner's object.
+                rows.counting().exec_direct("UPDATE v2_objects SET session_provenance=NULL WHERE state=0 AND session_provenance IS NOT NULL", &[]).map_err(Error::RustError)?;
+                Response::from_json(&serde_json::json!({"rewritten":true}))
+            }
             Some("session_expire_and_delete") => {
                 // Advance only this reclamation invocation; the concurrent
                 // attestation keeps its own clock and must observe row deletion.

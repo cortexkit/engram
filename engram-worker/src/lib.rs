@@ -726,6 +726,28 @@ mod guard_tests {
     /// Only the session Durable Object may deliver settlements. The edge
     /// must never forward any spelling of that route to the account object.
     #[test]
+    fn session_row_operations_are_private_and_public_sessions_route_to_account() {
+        let account = "01010101010101010101010101010101";
+        let session = "02020202020202020202020202020202";
+        assert!(matches!(
+            super::classify_edge_route(&Method::Post, &["a", account, "session"]),
+            super::EdgeRoute::AccountDo {
+                route: "session",
+                ..
+            }
+        ));
+        for segments in [
+            vec!["session", account, session, "rows-op"],
+            vec!["a", account, "session", "rows-op"],
+        ] {
+            assert_eq!(
+                super::classify_edge_route(&Method::Post, &segments),
+                super::EdgeRoute::NotFound
+            );
+        }
+    }
+
+    #[test]
     fn the_session_settlement_route_is_not_reachable_from_the_edge() {
         let account = "0123456789abcdef0123456789abcdef";
         for method in [Method::Get, Method::Post, Method::Put, Method::Delete] {

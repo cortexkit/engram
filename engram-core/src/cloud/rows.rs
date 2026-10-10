@@ -55,6 +55,7 @@ pub enum RowsError {
     NotFound(String),
     Conflict(String),
     SessionClaimSeqConflict { watermark: u64 },
+    SessionUnionForeignObject { object_id: ObjectId },
     InvalidInput(String),
     Unimplemented(&'static str),
     Storage(String),
@@ -70,6 +71,13 @@ impl std::fmt::Display for RowsError {
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::SessionClaimSeqConflict { watermark } => {
                 write!(f, "conflict: claim_seq_conflict (watermark {watermark})")
+            }
+            Self::SessionUnionForeignObject { object_id } => {
+                write!(
+                    f,
+                    "session_union_foreign_object: {}",
+                    object_cursor(object_id)
+                )
             }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::Unimplemented(method) => write!(f, "unimplemented row read: {method}"),
@@ -629,6 +637,7 @@ pub fn prepare_session_settle_hold<S: AccountRows>(
     if ids.len() > crate::cloud::token::MAX_PROTECTED_UNION {
         return Err(RowsError::Conflict("session_union_over_cap".into()));
     }
+    session_union_provenance_admission(rows, &session, ids)?;
     let mut hold = rows
         .session_settle_hold(&session, &holder)?
         .unwrap_or(SessionSettleHold {
@@ -660,13 +669,7 @@ pub fn prepare_session_settle_hold<S: AccountRows>(
         ) {
             return Err(RowsError::Conflict("session_root_delete_pending".into()));
         }
-        if object
-            .session_provenance
-            .as_ref()
-            .is_some_and(|p| p.session_ref == session)
-        {
-            roots.push(*id);
-        }
+        roots.push(*id);
     }
     roots.sort_unstable();
     roots.dedup();
@@ -3399,6 +3402,29 @@ pub fn session_index_admission<S: AccountRows>(rows: &S, ids: &[ObjectId]) -> R<
     Ok(())
 }
 
+/// Every object named directly by a token, or reached through a completed
+/// index listing, must belong to that session. Otherwise retaining the token
+/// would not prevent the object's actual owner from retiring its last backup.
+pub fn session_union_provenance_admission<S: AccountRows>(
+    rows: &S,
+    session: &SessionRef,
+    ids: &[ObjectId],
+) -> R<()> {
+    visit_settlement_ids(rows, ids, |id| {
+        let object = rows
+            .object(id)?
+            .ok_or_else(|| RowsError::Conflict("session_claim_missing".into()))?;
+        if object
+            .session_provenance
+            .as_ref()
+            .is_none_or(|p| p.session_ref != *session)
+        {
+            return Err(RowsError::SessionUnionForeignObject { object_id: *id });
+        }
+        Ok(())
+    })
+}
+
 /// R2 HEAD bindings for this session's unexpired, current-generation claims
 /// in the union and its finalized index children. Settlement rechecks each
 /// binding in the write transaction after these heads have been awaited.
@@ -4503,6 +4529,7 @@ mod session_settle_tests {
 
     #[test]
     fn ids_that_are_not_this_sessions_claims_are_left_alone() {
+        // Settlement must not mutate another owner's row, even if a legacy delivery names it.
         let mut rows = account();
         claim(&mut rows, TAIL, 1);
         let publish_object = [0x60; 16];

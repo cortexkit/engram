@@ -1530,19 +1530,11 @@ pub fn session_roots_attest_effects<S: AccountRows>(
         return Err(RowsError::Conflict("session_attestation_stale".into()));
     }
     let mut effects = Vec::with_capacity(roots.len().saturating_mul(2));
-    let mut owned = Vec::new();
+    engram_core::cloud::rows::session_union_provenance_admission(rows, session_ref, roots)?;
     for object_id in roots {
         let object = rows
             .object(object_id)?
             .ok_or_else(|| RowsError::Conflict("session_root_object_missing".into()))?;
-        if object
-            .session_provenance
-            .as_ref()
-            .is_none_or(|provenance| provenance.session_ref != *session_ref)
-        {
-            continue;
-        }
-        owned.push(*object_id);
         if matches!(
             object.state,
             ObjectState::DeletePending | ObjectState::Deleted
@@ -1559,18 +1551,18 @@ pub fn session_roots_attest_effects<S: AccountRows>(
             at: Some(rows.request_time()),
         });
     }
-    engram_core::cloud::rows::session_index_admission(rows, &owned)?;
+    engram_core::cloud::rows::session_index_admission(rows, roots)?;
     let previous = rows
         .session_roots(session_ref, device)?
         .map_or_else(Vec::new, |row| row.roots);
-    for object_id in owned.iter().filter(|root| !previous.contains(root)) {
+    for object_id in roots.iter().filter(|root| !previous.contains(root)) {
         effects.push(Effect::InsertSessionRoot {
             session_ref: *session_ref,
             device: *device,
             object_id: *object_id,
         });
     }
-    for object_id in previous.iter().filter(|root| !owned.contains(root)) {
+    for object_id in previous.iter().filter(|root| !roots.contains(root)) {
         effects.push(Effect::RemoveSessionRoot {
             session_ref: *session_ref,
             device: *device,

@@ -140,6 +140,7 @@ pub enum UploadError {
     ObjectIdBoundDifferently,
     ClaimSeqConflict { watermark: u64 },
     SessionRootDeletePending,
+    SessionUnionForeignObject,
     CloudPlaneVersionMismatch,
     Rejected(String),
 }
@@ -161,6 +162,7 @@ impl UploadError {
             (409, Some("retired_id")) => Self::RetiredId,
             (409, Some("object_id_bound_differently")) => Self::ObjectIdBoundDifferently,
             (409, Some("session_root_delete_pending")) => Self::SessionRootDeletePending,
+            (409, Some("session_union_foreign_object")) => Self::SessionUnionForeignObject,
             (409, Some("claim_seq_conflict")) => match value["watermark"].as_u64() {
                 Some(watermark) => Self::ClaimSeqConflict { watermark },
                 None => Self::Rejected(body.to_string()),
@@ -1450,6 +1452,11 @@ mod tests {
                 409,
                 serde_json::json!({"code": "claim_seq_conflict", "watermark": 400}),
                 UploadError::ClaimSeqConflict { watermark: 400 },
+            ),
+            (
+                409,
+                serde_json::json!({"code":"session_union_foreign_object"}),
+                UploadError::SessionUnionForeignObject,
             ),
             (
                 409,

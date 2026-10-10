@@ -1515,7 +1515,7 @@ fn stale_attestation_cannot_release_a_later_committed_head() {
 }
 
 #[test]
-fn mixed_provenance_attestation_replaces_all_valid_session_roots() {
+fn mixed_provenance_attestation_refuses_without_replacing_previous_roots() {
     let mut rows = account_rows();
     let session = [0x74; 16];
     let old = [0x75; 16];
@@ -1531,16 +1531,17 @@ fn mixed_provenance_attestation_replaces_all_valid_session_roots() {
     .unwrap();
     rows.apply(&tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[old], 1).unwrap())
         .unwrap();
-    let effects =
-        tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[current, foreign], 2)
-            .expect("publish-owned union ids must not refuse valid session roots");
-    rows.apply(&effects).unwrap();
+    assert_eq!(
+        tasks::session_roots_attest_effects(&rows, &session, &DEVICE, &[current, foreign], 2),
+        Err(RowsError::SessionUnionForeignObject { object_id: foreign }),
+        "publish-owned union ids must refuse attestation"
+    );
     assert_eq!(
         rows.session_roots(&session, &DEVICE)
             .unwrap()
             .unwrap()
             .roots,
-        vec![current]
+        vec![old]
     );
     assert!(!rows.session_root_protected(&foreign).unwrap());
 }

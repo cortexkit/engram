@@ -924,23 +924,17 @@ expect_red = ["session_hold_commits_recheck_purge_checkpoint"]
 expect_message = "hold ownership commit must recheck persisted purge fence"
 
 [[control]]
-id = "session-attestation-mixed-provenance"
-guards = "Publish-owned union ids do not refuse valid session roots"
+id = "session-attestation-own-provenance"
+guards = "Foreign union ids refuse the whole attestation without replacing previous roots"
 file = "engram-worker/src/reclamation_tasks.rs"
-old = '''.is_none_or(|provenance| provenance.session_ref != *session_ref)
-        {
-            continue;
-        }'''
-new = '''.is_none_or(|provenance| provenance.session_ref != *session_ref)
-        {
-            return Err(RowsError::Conflict("session_root_provenance_mismatch".into())); // NON-VACUITY BREAK
-        }'''
+old = "engram_core::cloud::rows::session_union_provenance_admission(rows, session_ref, roots)?;"
+new = "/* NON-VACUITY BREAK: accept foreign union roots */"
 test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
-expect_red = ["reclamation_scheduler::mixed_provenance_attestation_replaces_all_valid_session_roots"]
-expect_message = "publish-owned union ids must not refuse valid session roots"
+expect_red = ["reclamation_scheduler::mixed_provenance_attestation_refuses_without_replacing_previous_roots"]
+expect_message = "publish-owned union ids must refuse attestation"
 
 [[control]]
 id = "session-superseded-index-terminal-refusal"
@@ -1246,3 +1240,30 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["session_attestation_head_delete_race_normalizes_to_rebuild"]
 expect_message = "HEAD deletion race must trigger rebuild rather than byte retry"
+
+[[control]]
+id = "session-cas-own-provenance"
+guards = "CAS refuses foreign union roots and descendants before holding or forwarding them"
+file = "engram-core/src/cloud/rows.rs"
+old = "session_union_provenance_admission(rows, &session, ids)?;"
+new = "/* NON-VACUITY BREAK: accept foreign CAS union */"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_foreign_union_refused_before_hold_or_forward"]
+expect_message = "CAS must refuse foreign roots and finalized descendants before forward"
+
+[[control]]
+id = "session-foreign-union-stops-writer"
+guards = "Foreign unions persist a degraded writer stop rather than retrying or releasing local history"
+file = "engram-module/src/main.rs"
+old = "if code == \"session_union_foreign_object\" {"
+new = "if false /* NON-VACUITY BREAK */ && code == \"session_union_foreign_object\" {"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::session_foreign_union_stops_degraded_and_keeps_local_data_real_worker"]
+expect_message = "foreign union must not renew or release its lease"

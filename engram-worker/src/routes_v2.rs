@@ -713,6 +713,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             ) => Response::error(error.to_string(), 400),
             Err(rows_sql::RowsError::NotFound(message)) => crate::typed_error(404, &message),
             Err(rows_sql::RowsError::Conflict(message)) => crate::typed_error(409, &message),
+            Err(rows_sql::RowsError::SessionUnionForeignObject { object_id }) => Response::from_json(
+                &serde_json::json!({"code":"session_union_foreign_object", "object_id":hex(&object_id)}),
+            ).map(|response| response.with_status(409)),
             Err(rows_sql::RowsError::SessionClaimSeqConflict { watermark }) => Response::from_json(
                 &serde_json::json!({"code": "claim_seq_conflict", "watermark": watermark}),
             )

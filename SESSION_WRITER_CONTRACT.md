@@ -141,10 +141,16 @@ CAS refusal, remains charged while DeletePending, and refunds only at deletion.
 holder's committed hold sequence and its per-device attestation watermark in
 the same transaction that replaces roots; an older request is refused with
 `session_attestation_stale`. The session DO also stores the per-device sequence
-with its root set. A session union can also name objects owned by a backup
-publication rather than by this session, such as a folded publish commit;
-attestation ignores those, because their protection comes from the backup's
-own generation rows. All valid ids with this session's provenance are retained.
+with its root set. A session token may name only objects whose account row
+has this session's provenance, including every finalized index descendant.
+TokenHeadCas checks the whole union in the ownership transaction before
+recording a hold or forwarding. SessionRootsAttest applies the same admission
+rule before checking bytes and again when committing roots. A foreign id
+refuses the whole request with `409 {"code":"session_union_foreign_object",
+"object_id":<hex>}`; no protection is recorded and previous roots stay intact.
+The writer treats this refusal as a contract violation: it stops the session
+with degraded health, keeps all local data, and does not release its lease.
+All valid ids with this session's provenance are retained.
 Settlement may accumulate at most 1,024 roots per holder between attestations.
 Attestation replaces that accumulated set with its at-most-512-id union; its new
 union is validated without adding the old set against replacement capacity, so
@@ -158,7 +164,7 @@ retryable storage/admission inconsistency, not a normal terminal data refusal.
 Logical registration batches use the 256-row page cap; SqlRows splits them into
 at most 90 bound ids per statement. Child reads use separate 30-row pages.
 
-`SessionRootsAttest` refuses the whole attestation with `409 {"code":"session_root_bytes_unverified","object_id":<hex>}` when R2 does not hold the named root with its claimed size and `b3`. Nothing is recorded: the root stays `Claimed`, gains no protection, and the device's previous root set stays in force.
+`SessionRootsAttest` first admits the union's row ownership and deletion state. A deleted, delete-claimed, or missing root or index child returns `session_root_delete_pending`, even if its bytes are also absent. Only an admissible row whose R2 size or `b3` does not match returns `409 {"code":"session_root_bytes_unverified","object_id":<hex>}`. Admission is rechecked inside the transaction after HEAD awaits and before any byte refusal. Nothing is recorded on refusal; the device's previous root set stays in force.
 
 The shipped writer does not read `outboxRefused` yet. What it should do about a refused tail is not yet part of this contract.
 

@@ -3237,7 +3237,7 @@ impl EngramState {
             // this device is enrolled is then unknown.
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "keystoreError": snap.keystore_error,
-            "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":"session_history_unrepairable","message":message})).collect::<Vec<_>>(),
+            "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
             "captureHalted": capture_halted,
@@ -6732,7 +6732,7 @@ impl EngramState {
             .map_err(|error| ("writer_fold_failed".into(), error))?
             .history_unrepairable
         {
-            return Err(("session_history_unrepairable".into(), message));
+            return Err((session_writer_stop_code(&message).into(), message));
         }
         let recover = || {
             retry_session_root_rejection(
@@ -6743,7 +6743,7 @@ impl EngramState {
                 |message| self.stop_session_history(store, session_ref, message),
             )
         };
-        let result = recover();
+        let mut result = recover();
         if result
             .as_ref()
             .is_err_and(|(code, _)| code == "batch_floor")
@@ -6761,7 +6761,13 @@ impl EngramState {
                         .saturating_add(1)
                         .min(30_001),
                 ));
-                return recover();
+                result = recover();
+            }
+        }
+        if let Err((code, reason)) = &result {
+            if code == "session_union_foreign_object" {
+                let message = format!("session_union_foreign_object: session {} token names another owner's object: {reason}. Local data is retained; renewal is stopped and the lease is not released", hex16(&session_ref));
+                return Err(self.persist_session_writer_stop(store, session_ref, message));
             }
         }
         result
@@ -6774,6 +6780,16 @@ impl EngramState {
         reason: String,
     ) -> (String, String) {
         let message = format!("session {} history cannot be repaired after a fresh-WAL rebuild: {reason}; a committed ancestor becoming DeletePending indicates a bug or pre-hold data. Local data is retained; renewal is stopped and the lease is not released", hex16(&session_ref));
+        self.persist_session_writer_stop(store, session_ref, message)
+    }
+
+    fn persist_session_writer_stop(
+        &self,
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+        message: String,
+    ) -> (String, String) {
+        let code = session_writer_stop_code(&message).to_owned();
         let persisted = (|| {
             let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
             let mut journal = read_fold_journal(store, session_ref)?;
@@ -6786,11 +6802,8 @@ impl EngramState {
                 .insert(session_ref, message.clone());
         }
         match persisted {
-            Ok(()) => ("session_history_unrepairable".into(), message),
-            Err(error) => (
-                "session_history_unrepairable".into(),
-                format!("{message}; stop persistence failed: {error}"),
-            ),
+            Ok(()) => (code, message),
+            Err(error) => (code, format!("{message}; stop persistence failed: {error}")),
         }
     }
 
@@ -6883,7 +6896,7 @@ impl EngramState {
                         && intent.token_seq == token.body.token_seq
                     {
                         target.session_request(ks.account_id, &json!({"operation": "session_roots_attest", "session_ref": session_ref, "device": ks.device_pseudonym, "roots": intent.roots, "token_seq": token.body.token_seq}))
-                            .map_err(|error| ("writer_cloud_failed".into(), format!("root reconciliation: {error:?}")))?;
+                            .map_err(|error| session_upload_error(session::lease_driver::upload_cloud_error(error), "writer_cloud_failed"))?;
                         store
                             .put_session_root(&engram_store::SessionRootRow {
                                 session_ref,
@@ -7378,7 +7391,7 @@ impl EngramState {
                 "leaseState": row.state.as_str(),
                 "pubOk": row.pub_ok.as_str(),
                 "writerUpload": session::WriterDeferral::for_row(&row).map(|reason| reason.json()),
-                "writerError": history_error.as_ref().map(|message| json!({"code":"session_history_unrepairable","message":message})),
+                "writerError": history_error.as_ref().map(|message| json!({"code":session_writer_stop_code(message),"message":message})),
                 "leaseLossCause": store.lease_loss_cause(row.session_ref).map_err(store_error)?.map(|cause| cause.as_str()),
                 "term": row.classification_term.unwrap_or(0),
                 "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
@@ -8403,6 +8416,14 @@ impl EngramState {
                 persisted.roots.clone(),
                 persisted.token_seq,
             );
+            if let Err(cloud::CloudError::Rejected(status, body)) = &mutation {
+                if session::writer::UploadError::from_status_body(*status, body)
+                    == session::writer::UploadError::SessionUnionForeignObject
+                {
+                    let message = format!("session_union_foreign_object: session {} attestation names another owner's object. Local data is retained; renewal is stopped and the lease is not released", hex16(&row.session_ref));
+                    return Err(self.persist_session_writer_stop(store, row.session_ref, message));
+                }
+            }
             let readback = target.session_request(
                 ks.account_id,
                 &serde_json::json!({
@@ -10423,10 +10444,14 @@ fn resume_writer_fold(
             mutation = target.session_request(ks.account_id, &cas);
         }
         if let Err(cloud::CloudError::Rejected(status, body)) = &mutation {
-            if session::writer::UploadError::from_status_body(*status, body)
-                == session::writer::UploadError::SessionRootDeletePending
-            {
-                return Err(format!("session_root_delete_pending: {body}"));
+            match session::writer::UploadError::from_status_body(*status, body) {
+                session::writer::UploadError::SessionRootDeletePending => {
+                    return Err(format!("session_root_delete_pending: {body}"))
+                }
+                session::writer::UploadError::SessionUnionForeignObject => {
+                    return Err(format!("session_union_foreign_object: {body}"))
+                }
+                _ => {}
             }
         }
         writer_fold_crash_point("after_cas").map_err(|(_, message)| message)?;
@@ -10448,6 +10473,8 @@ fn resume_writer_fold(
     run().map_err(|error| {
         let code = if error.starts_with("session_root_delete_pending:") {
             "session_root_delete_pending"
+        } else if error.starts_with("session_union_foreign_object:") {
+            "session_union_foreign_object"
         } else if error.starts_with("batch_floor:") {
             "batch_floor"
         } else {
@@ -16897,6 +16924,10 @@ impl Drop for InFlightOp<'_> {
 
 fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> (String, String) {
     match error {
+        session::writer::UploadError::SessionUnionForeignObject => (
+            "session_union_foreign_object".into(),
+            "a token union member is not owned by this session".into(),
+        ),
         session::writer::UploadError::ClaimSeqConflict { watermark } => {
             ("claim_seq_conflict".into(), watermark.to_string())
         }
@@ -16905,6 +16936,13 @@ fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> 
             "a token union member is already being deleted".into(),
         ),
         other => (fallback.into(), format!("{other:?}")),
+    }
+}
+fn session_writer_stop_code(message: &str) -> &'static str {
+    if message.starts_with("session_union_foreign_object:") {
+        "session_union_foreign_object"
+    } else {
+        "session_history_unrepairable"
     }
 }
 fn session_writer_error(error: session::writer::WriterError, fallback: &str) -> (String, String) {
@@ -29620,6 +29658,97 @@ mod tests {
         assert_eq!(
             state.session_read(&params).unwrap()["records"][0]["walBytes"],
             "deadbeef"
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn session_foreign_union_stops_degraded_and_keeps_local_data_real_worker() {
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = *b"session-foreign1";
+        let Some((worker, path, state, target, mut params)) = session_fix_worker(id) else {
+            return;
+        };
+        session_fix_acquire(&state, &target, id);
+        params["walBytes"] = "feedface".into();
+        state.session_admit(&params).unwrap();
+        session_fix_pub(&state, id, engram_store::LeasePubOk::Ok);
+        let ks = state.enrollment().unwrap();
+        let worker = std::rc::Rc::new(std::cell::RefCell::new(worker));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hook_calls = std::rc::Rc::clone(&calls);
+        let hook_worker = std::rc::Rc::clone(&worker);
+        session::lease_driver::TOKEN_CAS_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                hook_calls.set(hook_calls.get() + 1);
+                let mut client = hook_worker
+                    .borrow()
+                    .client_for_account(ks.account_id)
+                    .unwrap();
+                client
+                    .mint_worker_token(
+                        ks.account_id,
+                        &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                        ks.control_head,
+                        ks.account_generation,
+                    )
+                    .unwrap();
+                let response = client
+                    .post_v2(
+                        ks.account_id,
+                        "test-usage?quiet=1",
+                        &json!({"op":"session_foreign_fixture"}),
+                        engram_worker_harness::V2Credential::WorkerToken,
+                    )
+                    .unwrap();
+                assert_eq!(response.status, 200, "{}", response.text());
+            }));
+        });
+        let ks = state.enrollment().unwrap();
+        let error = state
+            .drive_session_writer(&target, &ks, id, true)
+            .err()
+            .expect("foreign union must refuse the writer");
+        assert_eq!(
+            error.0, "session_union_foreign_object",
+            "foreign union must be a terminal contract violation"
+        );
+        let store = state.store.as_ref().unwrap();
+        let lease = store.get_lease_state(id).unwrap().unwrap();
+        state.session_writer_scheduler_tick(&target, &mut SessionWriterScheduler::default());
+        state.session_scheduler_tick_with_target(|| Some(target.clone()));
+        assert_eq!(
+            calls.get(),
+            1,
+            "foreign union must not retry on scheduler ticks"
+        );
+        assert_eq!(
+            store.get_lease_state(id).unwrap().unwrap(),
+            lease,
+            "foreign union must not renew or release its lease"
+        );
+        assert_eq!(store.session_wal_watermark(id).unwrap(), 1);
+        assert!(
+            read_fold_journal(store, id)
+                .unwrap()
+                .history_unrepairable
+                .is_some(),
+            "foreign union must persist its writer stop"
+        );
+        assert_eq!(
+            state.session_status(&params).unwrap()["sessions"][0]["writerError"]["code"],
+            "session_union_foreign_object"
+        );
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(detail.contains(&hex16(&id)));
+        assert_eq!(
+            metrics["sessionHistoryErrors"][0]["code"],
+            "session_union_foreign_object"
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();

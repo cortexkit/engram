@@ -949,3 +949,74 @@ pub(super) fn attest_head_delete_race(
         "HEAD deletion race must trigger rebuild rather than byte retry",
     )
 }
+
+pub(super) fn foreign_union_refused(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x44, 1_000_000)?;
+    let session = [0x44; 16];
+    let previous = [0x45; 16];
+    let foreign = [0x46; 16];
+    let index = [0x47; 16];
+    claim_upload(&account, session, previous, 1)?;
+    claim_upload(&account, session, index, 2)?;
+    attest(&account, session, vec![previous])?;
+    let wire = object_wire(account.id, foreign, foreign[0], ObjectType::Slab);
+    let claim = claim_for(foreign, ObjectType::Slab, &wire);
+    account.reserve_and_claim([0x48; 16], now_ms() + 600_000, vec![claim])?;
+    register(&account, session, index, foreign)?;
+    let term = acquire(&account, session)?;
+    for root in [foreign, index] {
+        let before = test_usage(&account, serde_json::json!({"op":"counts"}))?
+            ["session_do_requests"]
+            .clone();
+        let response = send_cas(
+            &account,
+            &cas(&account, session, term, 1, vec![root]),
+            false,
+        )?;
+        assert_refusal(
+            &response,
+            409,
+            "session_union_foreign_object",
+            "CAS must refuse foreign roots and finalized descendants before forward",
+        )?;
+        assert_eq!(response.json()?["object_id"], hex(&foreign));
+        let after = test_usage(&account, serde_json::json!({"op":"counts"}))?
+            ["session_do_requests"]
+            .clone();
+        assert_eq!(
+            before, after,
+            "foreign union must not forward to session store"
+        );
+    }
+    let response = session_post(
+        &account,
+        serde_json::json!({"operation":"session_roots_attest", "token_seq":0,"session_ref":session,"device":account.pseudonym,"roots":[foreign]}),
+    )?;
+    assert_refusal(
+        &response,
+        409,
+        "session_union_foreign_object",
+        "attestation must refuse foreign ownership",
+    )?;
+    assert_eq!(response.json()?["object_id"], hex(&foreign));
+    let roots = harness.account_rows(
+        account.id,
+        "SELECT lower(hex(object_id)) FROM v2_session_roots ORDER BY object_id",
+    )?;
+    assert_eq!(
+        roots,
+        vec![vec![Some(hex(&previous))]],
+        "foreign attestation must preserve exact previous roots"
+    );
+    let tables = harness.account_rows(
+        account.id,
+        "SELECT count(*) FROM sqlite_master WHERE name='v2_session_hold_sets'",
+    )?;
+    assert_eq!(
+        tables[0][0].as_deref(),
+        Some("0"),
+        "foreign CAS must create no hold"
+    );
+    Ok(())
+}
