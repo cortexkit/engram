@@ -3327,9 +3327,14 @@ fn settle_decision<S: AccountRows>(
             code: "claim_expired",
             expire: false,
         },
-        // A reseed revokes authority issued under the previous account
-        // generation, so a tail claimed before it is never settled after it.
-        ObjectState::Claimed if provenance.account_generation != account_generation => {
+        // A reseed revokes unpublished claims, not data an accepted session
+        // head already names. Its settlement hold prevents deletion while the
+        // outbox verifies uploaded bytes and installs persistent session roots.
+        // A generation change cannot interrupt that protection transfer.
+        ObjectState::Claimed
+            if provenance.account_generation != account_generation
+                && !rows.session_hold_protected(object_id)? =>
+        {
             SettleDecision::Refuse {
                 code: "claim_generation_superseded",
                 expire: true,

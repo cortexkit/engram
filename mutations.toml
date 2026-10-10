@@ -17,6 +17,21 @@ prebuild = [
 ]
 
 [[control]]
+id = "reseed-preserves-accepted-head-claims"
+guards = "A generation change cannot retire a claim protected by an accepted session head"
+file = "engram-core/src/cloud/rows.rs"
+old = '''            if provenance.account_generation != account_generation
+                && !rows.session_hold_protected(object_id)? =>'''
+new = '''            if provenance.account_generation != account_generation => /* NON-VACUITY BREAK */'''
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::reseed_does_not_retire_a_claim_held_by_a_committed_head"]
+expect_message = "reseed must not revoke an accepted-head claim"
+
+
+[[control]]
 id = "reconstruction-production-gate"
 guards = "All reconstruction operations are disabled without the runtime-test binding"
 file = "engram-worker/src/reclamation_routes.rs"

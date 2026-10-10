@@ -2500,3 +2500,68 @@ fn reconstructed_unknown_without_session_provenance_remains_protected() {
     check(&mut MemRows::new());
     check(&mut account_rows());
 }
+
+#[test]
+fn reseed_does_not_retire_a_claim_held_by_a_committed_head() {
+    fn check(rows: &mut impl AccountRows) {
+        let session = [0xe1; 16];
+        let id = [0xe2; 16];
+        let mut object = session_live_object(id, session);
+        object.state = ObjectState::Claimed;
+        rows.apply(&[
+            Effect::InsertObject(object),
+            Effect::SetSessionSettleHold(SessionSettleHold {
+                session_ref: session,
+                holder: DEVICE,
+                committed: Some(SessionHoldToken {
+                    candidate_generation: 1,
+                    seq: 1,
+                    blob_b3: [1; 32],
+                    roots: vec![id],
+                }),
+                provisional: None,
+            }),
+        ])
+        .unwrap();
+        let mut registers = rows.registers().unwrap();
+        registers.account_generation = 2;
+        rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
+        let now = T0 + PAST_GRACE;
+        let sweep = sweep_expired_session_claims(rows, now)
+            .unwrap()
+            .unwrap_or_default();
+        rows.apply(&sweep).unwrap();
+        let heads = session_settle_heads_needed(rows, &session, &[id], now)
+            .unwrap()
+            .into_iter()
+            .map(|binding| SessionSettleHead {
+                binding,
+                matched: true,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            heads.len(),
+            1,
+            "reseed must not revoke an accepted-head claim"
+        );
+        let (effects, report) =
+            session_settle(rows, &session, &DEVICE, &[id], &heads, now).unwrap();
+        assert!(
+            report.refused.is_empty(),
+            "reseed must not retire held claims"
+        );
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.object(&id).unwrap().unwrap().state, ObjectState::Live);
+        assert!(rows.session_hold_protected(&id).unwrap());
+        assert!(rows.session_root_protected(&id).unwrap());
+        assert!(engram_core::cloud::reclamation::claim_delete(rows, id, now).is_err());
+    }
+    let mut mem = MemRows::new();
+    mem.apply(&[Effect::UpdateRegisters(Registers {
+        account_generation: 1,
+        ..Default::default()
+    })])
+    .unwrap();
+    check(&mut mem);
+    check(&mut account_rows());
+}
