@@ -3516,9 +3516,10 @@ pub(crate) mod sql_fact_row_tests {
 
     fn many_failing_holders_do_not_starve_a_later_holder(rows: impl SessionRows) {
         const OTHER: [u8; 16] = [0x45; 16];
-        // More holders failing at once than the 256 an earlier version of
-        // the sweep could remember. Holder 0 has a second entry after the
-        // healthy holder's, which must wait for its first.
+        // 300 holders fail at once: more than the 256 blocked holders an
+        // earlier version kept in the sweep value before starting over.
+        // Holder 0 also has a second entry after the healthy holder's, which
+        // must not be delivered while holder 0's first entry is pending.
         const FAILING: usize = 300;
         let mut rows = with_outbox(rows, &[]);
         let mut effects: Vec<_> = (0..FAILING)
@@ -3871,8 +3872,9 @@ pub(crate) mod sql_fact_row_tests {
 
     #[test]
     fn pending_reads_do_not_scan_refused_entries() {
-        // The work of reading the oldest pending entry, in a store that
-        // keeps `refused` refused entries before it.
+        // SQLite steps spent reading the oldest pending entry, in a store
+        // whose `refused` oldest entries are all refused, so the pending one
+        // comes after them.
         fn work(refused: u64) -> u64 {
             let (backend, mut rows) = sql_rows();
             let mut effects = vec![SessionEffect::SetIdentity(identity())];
@@ -3894,7 +3896,8 @@ pub(crate) mod sql_fact_row_tests {
                 }));
             }
             rows.apply(&effects).unwrap();
-            // A fresh handle, as each request and alarm run constructs one.
+            // Read through a newly constructed handle, the way each request
+            // and alarm run reads.
             let rows = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
             let before = backend.work().0;
             let pending = rows.pending_outbox(1).unwrap();
@@ -3982,7 +3985,8 @@ pub(crate) mod sql_fact_row_tests {
         };
         assert_eq!(constructions, 3);
         let mut rows = rows;
-        // Effects after the index is complete keep it in step.
+        // Refusing and removing entries after the index is complete update
+        // it, so pending reads still match the in-memory rows.
         let refuse = SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
             seq: 1,
             refusals: vec![OutboxRefusal {

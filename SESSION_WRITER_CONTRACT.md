@@ -184,9 +184,10 @@ but other holders' entries are still delivered; the retry delay keeps
 doubling, up to five minutes, while any holder keeps failing. Each delivery
 run continues after the entries the previous run looked at, so a holder with
 many waiting entries cannot keep other holders' later entries from being
-reached. This holds however many holders are failing at once: the session
-object stores each holder a delivery run has to hold back as its own row, so
-one pass reaches every holder's oldest waiting entry. An entry written before
+reached. Other holders' entries are reached however many holders are
+failing at once: the session object stores each holder a delivery run has to
+hold back as its own row, so one pass reaches every holder's oldest waiting
+entry. An entry written before
 entries carried the account incarnation is refused with
 `session_settle_incarnation_mismatch` without being delivered, which is the
 answer the account gives to every such delivery.
