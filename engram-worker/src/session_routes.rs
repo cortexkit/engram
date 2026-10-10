@@ -1163,15 +1163,7 @@ fn index_error(error: RowsError) -> Result<Response> {
 
 fn root_admission_error(error: RowsError) -> Result<Response> {
     if let RowsError::Conflict(detail) = &error {
-        if matches!(
-            detail.as_str(),
-            "session_root_delete_pending"
-                | "session_root_delete_claimed"
-                | "session_index_child_deleted"
-                | "session_index_child_missing"
-                | "session_claim_missing"
-                | "session_root_object_missing"
-        ) {
+        if deletion_family_refusal(detail) {
             // A token naming a deleted or missing root or index child cannot
             // be retried unchanged. The client uses this single refusal code to
             // rebuild its uncommitted WAL with fresh object identities.
@@ -1182,6 +1174,20 @@ fn root_admission_error(error: RowsError) -> Result<Response> {
         }
     }
     index_error(error)
+}
+
+fn deletion_family_refusal(detail: &str) -> bool {
+    matches!(
+        detail,
+        "session_root_delete_pending"
+            | "session_root_delete_claimed"
+            | "session_index_child_deleted"
+            | "session_index_child_missing"
+            | "session_claim_missing"
+            | "session_root_object_missing"
+            | "claim_expired"
+            | "claim_generation_superseded"
+    )
 }
 
 fn authorize_index_mutation(
@@ -1290,6 +1296,36 @@ mod tests {
         Effect, IndexLevel, IndexRegistration, MemRows, ObjectState, SessionProvenance,
         SignedIndexDeclaration,
     };
+
+    #[test]
+    fn attestation_expired_and_superseded_claims_use_deletion_family_refusal() {
+        for (generation, now, expected) in [
+            (1, 1000, "claim_expired"),
+            (2, 1, "claim_generation_superseded"),
+        ] {
+            let mut rows = MemRows::default();
+            let mut registers = rows.registers().unwrap();
+            registers.account_generation = generation;
+            rows.apply(&[
+                Effect::UpdateRegisters(registers),
+                Effect::InsertObject(claim(10, 1, 1000)),
+            ])
+            .unwrap();
+            rows.request_now = now;
+            let Err(RowsError::Conflict(code)) =
+                attest_effects(&rows, &[2; 16], &[9; 16], &[[10; 16]], &[], 0)
+            else {
+                panic!("attestation must refuse revoked claim");
+            };
+            assert_eq!(code, expected);
+            assert!(
+                deletion_family_refusal(&code),
+                "revoked attestation must map to session_root_delete_pending"
+            );
+            assert!(rows.session_roots(&[2; 16], &[9; 16]).unwrap().is_none());
+        }
+        assert!(!deletion_family_refusal("upload_unverified"));
+    }
 
     #[test]
     fn recorded_index_checks_use_bounded_keyed_reads() {
