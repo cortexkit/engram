@@ -949,7 +949,10 @@ pub enum PreparedEntry {
 /// erases the session store, but an alarm run that was awaiting the account
 /// can still write its sweep afterwards. Entries written after a new genesis
 /// carry a new incarnation, so a stored sweep that does not match the
-/// entries it reads is from an erased store and is discarded.
+/// entries it reads is from an erased store and is discarded. A zero
+/// incarnation is compared like any other: an entry written after a genesis
+/// never carries zero, so a sweep that last looked at a legacy entry does
+/// not match a new enrollment's entries either.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxSweep {
     pub after: Option<u64>,
@@ -975,10 +978,11 @@ pub fn outbox_plan(
     use engram_core::cloud::session_gateway::TokenCasRequest;
     let mut sweep = rows.outbox_sweep()?;
     let mut pending = rows.pending_outbox_after(sweep.after, OUTBOX_SCAN_ROWS)?;
-    let from_erased_store = sweep.account_incarnation != [0; 16]
-        && pending
-            .iter()
-            .any(|row| row.account_incarnation != sweep.account_incarnation);
+    // Starting over is always safe for per-holder order, so any doubt about
+    // where the stored sweep came from resolves to starting over.
+    let from_erased_store = pending
+        .iter()
+        .any(|row| row.account_incarnation != sweep.account_incarnation);
     // Nothing is pending past the sweep's position, or the stored sweep does
     // not belong to these entries: start over from the oldest entry.
     if sweep.after.is_some() && (pending.is_empty() || from_erased_store) {
@@ -998,6 +1002,14 @@ pub fn outbox_plan(
                     code: code.into(),
                 },
             };
+            // An entry written before entries carried an incarnation. The
+            // account refuses every such delivery as terminal
+            // (`validate_session_settlement`: a zero incarnation never
+            // matches), so refuse it here with the same code instead of
+            // asking. It then never blocks its holder or holds the sweep.
+            if row.account_incarnation == [0; 16] {
+                return refuse("session_settle_incarnation_mismatch");
+            }
             // The payload is stored as the writer sent it; this is the first
             // time anything decodes it.
             let Ok(request) = TokenCasRequest::decode_with_optional_ack(&row.payload) else {
@@ -3136,6 +3148,81 @@ pub(crate) mod sql_fact_row_tests {
     fn a_sweep_whose_incarnation_does_not_match_the_entries_is_discarded() {
         a_sweep_left_by_an_erased_store_is_discarded(MemSessionRows::default());
         a_sweep_left_by_an_erased_store_is_discarded(sql_rows().1);
+    }
+
+    fn a_legacy_sweep_cannot_reorder_a_new_enrollment(rows: impl SessionRows) {
+        const NEW: [u8; 16] = [7; 16];
+        // The erased store's last run looked at a legacy entry (zero
+        // incarnation) at sequence 50 and wrote its sweep after the purge.
+        // The new enrollment's store then holds entries 0, 1 and 51.
+        let mut rows = with_outbox(rows, &[]);
+        rows.apply(&[
+            outbox_entry(0, HOLDER, NEW),
+            outbox_entry(1, HOLDER, NEW),
+            outbox_entry(51, HOLDER, NEW),
+            SessionEffect::SetOutboxSweep(OutboxSweep {
+                after: Some(50),
+                account_incarnation: [0; 16],
+                ..OutboxSweep::default()
+            }),
+        ])
+        .unwrap();
+        let rows = std::cell::RefCell::new(rows);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        run_page(&rows, |delivery| {
+            delivered.borrow_mut().push(delivery.seq);
+            settled()
+        });
+        assert_eq!(
+            delivered.take(),
+            vec![0, 1, 51],
+            "a holder's entries settle in sequence order after purge and a new genesis"
+        );
+    }
+
+    #[test]
+    fn a_sweep_left_on_a_legacy_entry_is_discarded_by_a_new_enrollment() {
+        a_legacy_sweep_cannot_reorder_a_new_enrollment(MemSessionRows::default());
+        a_legacy_sweep_cannot_reorder_a_new_enrollment(sql_rows().1);
+    }
+
+    fn legacy_entries_are_refused_locally(rows: impl SessionRows) {
+        let mut rows = with_outbox(rows, &[]);
+        rows.apply(&[
+            outbox_entry(0, HOLDER, [0; 16]),
+            outbox_entry(1, HOLDER, [1; 16]),
+        ])
+        .unwrap();
+        let rows = std::cell::RefCell::new(rows);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            run_page(&rows, |delivery| {
+                delivered.borrow_mut().push(delivery.seq);
+                settled()
+            }),
+            AlarmNext::PageDone
+        );
+        assert_eq!(
+            delivered.take(),
+            vec![1],
+            "a zero-incarnation entry is refused without asking the account"
+        );
+        assert_eq!(
+            rows.borrow().outbox_refusals(8).unwrap(),
+            vec![SessionOutboxRefusalRow {
+                seq: 0,
+                refusals: vec![OutboxRefusal {
+                    object_id: None,
+                    code: "session_settle_incarnation_mismatch".into(),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_zero_incarnation_entry_is_refused_with_the_accounts_code() {
+        legacy_entries_are_refused_locally(MemSessionRows::default());
+        legacy_entries_are_refused_locally(sql_rows().1);
     }
 
     fn a_full_blocked_set_starts_the_sweep_over(rows: impl SessionRows) {

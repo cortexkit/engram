@@ -1670,3 +1670,31 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::session_forward_locks::tests::a_cancelled_wait_leaves_no_lock_behind"]
 expect_message = "a cancelled last waiter must not leave its session in the map"
+
+[[control]]
+id = "session-outbox-legacy-sweep-discarded"
+guards = "A stored sweep whose incarnation is zero (it last looked at a legacy entry) is discarded when a new enrollment's entries do not match it, so their order holds after purge and genesis"
+file = "engram-worker/src/session_sql_state.rs"
+old = "        .any(|row| row.account_incarnation != sweep.account_incarnation);"
+new = "        .any(|row| sweep.account_incarnation != [0; 16] && row.account_incarnation != sweep.account_incarnation); // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::a_sweep_left_on_a_legacy_entry_is_discarded_by_a_new_enrollment"]
+expect_message = "a holder's entries settle in sequence order after purge and a new genesis"
+
+[[control]]
+id = "session-outbox-zero-incarnation-refused-locally"
+guards = "An outbox entry with no incarnation is refused with the account's own terminal code without a delivery"
+file = "engram-worker/src/session_sql_state.rs"
+old = '''                return refuse("session_settle_incarnation_mismatch");'''
+new = '''                let _ = refuse; // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::a_zero_incarnation_entry_is_refused_with_the_accounts_code"]
+expect_message = "a zero-incarnation entry is refused without asking the account"
