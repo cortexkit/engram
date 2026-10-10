@@ -72,6 +72,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["session", "purge"],
     ),
     (
+        "session_forwards_overlap_across_sessions_and_serialize_within_one",
+        session_deletion_safety::forward_locks,
+        &["session"],
+    ),
+    (
         "session_reused_live_index_becomes_a_root",
         session_deletion_safety::reused_live_index,
         &["session"],

@@ -144,7 +144,7 @@ impl EngramAccountDo {
         // Fence account ownership before awaiting independent session stores.
         // An alarm resumes this pre-wipe phase after a disconnect or reset.
         self.arm_session_purge_fence(account).await?;
-        let session_writer = self.session_purge_writer.lock().await;
+        let session_writer = self.session_purge_gate.purge().await;
         // Each session name is recorded before its first forwarded request.
         // Clear these independent stores before sealing usage, so their final
         // invocations and earlier meter reports belong to the terminal snapshot.

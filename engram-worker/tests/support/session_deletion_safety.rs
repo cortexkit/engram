@@ -871,6 +871,114 @@ pub(super) fn hold_purge_fence(harness: &ScenarioMutex<WorkerHarness>) -> Result
     Ok(())
 }
 
+/// The account object holds a forward to a session store until the store
+/// replies. Forwards to different sessions may be in flight together, but a
+/// second token CAS for one session waits for the first one's reply.
+pub(super) fn forward_locks(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let account = V2Account::create(&harness, 0x46, 1_000_000)?;
+    let paused = [0x46; 16];
+    let other = [0x47; 16];
+    let serial = [0x49; 16];
+    let mut setup = BTreeMap::new();
+    for session in [paused, other, serial] {
+        let mut root = session;
+        root[15] = 0xA0;
+        claim_upload(&account, session, root, 1)?;
+        alarm(&account, session, true, false)?;
+        setup.insert(
+            session,
+            cas(
+                &account,
+                session,
+                acquire(&account, session)?,
+                1,
+                vec![root],
+            ),
+        );
+    }
+    let spawn = |body: serde_json::Value| {
+        let mut client = harness.client_for_account(account.id)?;
+        client.mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+        let id = account.id;
+        Ok::<_, String>(std::thread::spawn(move || {
+            client.post_v2(id, "session", &body, V2Credential::WorkerToken)
+        }))
+    };
+    let pause = |session: [u8; 16], armed: bool| {
+        test_usage(
+            &account,
+            serde_json::json!({"op":"session_forward_pause","session":session,"armed":armed}),
+        )
+    };
+    let entrants = || {
+        Ok::<_, String>(
+            test_usage(&account, serde_json::json!({"op":"session_forward_pause"}))?["entrants"]
+                .as_u64(),
+        )
+    };
+    let finish = |thread: std::thread::JoinHandle<Result<real_worker::HttpResponse, String>>| {
+        thread
+            .join()
+            .map_err(|_| "session CAS thread panicked".to_string())?
+    };
+
+    // One session's forward is held before it reaches its store. Another
+    // session's CAS still completes meanwhile.
+    pause(paused, true)?;
+    let held = spawn(setup[&paused].clone())?;
+    wait_for(&account, "paused session forward", |_| {
+        Ok(entrants()? == Some(1))
+    })?;
+    let concurrent = spawn(setup[&other].clone())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !concurrent.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let overlapped = concurrent.is_finished();
+    pause(paused, false)?;
+    let held = finish(held)?;
+    let concurrent = finish(concurrent)?;
+    assert!(
+        overlapped,
+        "another session's token CAS waited for a paused forward"
+    );
+    assert_response(&concurrent, 200, "CAS for another session")?;
+    assert_response(&held, 200, "released CAS")?;
+
+    // Two identical CAS requests for one session: while the first is held
+    // inside its session's lock, the second must not reach the forward. The
+    // window is an observation bound only; without the lock the second
+    // request reaches the pause within milliseconds.
+    pause(serial, true)?;
+    let first = spawn(setup[&serial].clone())?;
+    wait_for(&account, "paused session forward", |_| {
+        Ok(entrants()? == Some(1))
+    })?;
+    let second = spawn(setup[&serial].clone())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut observed = Some(1);
+    while observed == Some(1) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        observed = entrants()?;
+    }
+    let second_finished_early = second.is_finished();
+    pause(serial, false)?;
+    let first = finish(first)?;
+    let second = finish(second)?;
+    assert_eq!(
+        observed,
+        Some(1),
+        "a second forward for the same session overlapped the first"
+    );
+    assert!(
+        !second_finished_early,
+        "a second CAS for the same session finished while the first was held"
+    );
+    assert_response(&first, 200, "first CAS for one session")?;
+    assert_response(&second, 200, "identical replay after the first CAS")
+}
+
 pub(super) fn attest_deleted_root(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0x40, 1_000_000)?;

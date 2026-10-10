@@ -11,6 +11,8 @@ mod purge_lifecycle;
 mod routes_v2;
 #[path = "rows_sql.rs"]
 pub mod rows_sql;
+#[path = "session_forward_locks.rs"]
+mod session_forward_locks;
 
 use rows_sql::AccountRows;
 
@@ -147,6 +149,11 @@ pub struct EngramAccountDo {
     test_followup_capture_pause: TestPause,
     test_session_hold_prepare_pause: TestPause,
     test_session_hold_promote_pause: TestPause,
+    test_session_forward_pause: TestPause,
+    /// The session whose forwards `test_session_forward_pause` holds, and
+    /// how many forwards to it have reached the pause since it was armed.
+    test_session_forward_pause_session: Cell<Option<[u8; 16]>>,
+    test_session_forward_entrants: Cell<u64>,
     test_session_attest_head_pause: TestPause,
     test_purge_sessions_pause: TestPause,
     test_followup_drain_pause: TestPause,
@@ -156,8 +163,8 @@ pub struct EngramAccountDo {
     purge_cache_epoch: Cell<u64>,
     purge_state_cache: RefCell<Option<(Option<purge_lifecycle::Followup>, bool)>>,
     pub(super) wrapper_writer: futures_util::lock::Mutex<()>,
-    pub(super) session_forward_writer: futures_util::lock::Mutex<()>,
-    pub(super) session_purge_writer: futures_util::lock::Mutex<()>,
+    pub(super) session_forward_locks: session_forward_locks::SessionForwardLocks,
+    pub(super) session_purge_gate: session_forward_locks::SessionPurgeGate,
     pub(super) purge_finish_writer: futures_util::lock::Mutex<()>,
     pub(super) sync_window: Cell<(u64, u32, u32)>,
     verified_fold: std::rc::Rc<routes_v2::VerifiedFoldCache>,
@@ -195,6 +202,19 @@ impl EngramAccountDo {
             } else {
                 self.test_session_hold_prepare_pause.wait().await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Test-only: hold a forward to the armed session after it has taken its
+    /// locks and before it reaches the session object, counting each one.
+    pub(super) async fn session_forward_test_pause(&self, session_ref: [u8; 16]) -> Result<()> {
+        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
+            && self.test_session_forward_pause_session.get() == Some(session_ref)
+        {
+            self.test_session_forward_entrants
+                .set(self.test_session_forward_entrants.get() + 1);
+            self.test_session_forward_pause.wait().await?;
         }
         Ok(())
     }
@@ -332,6 +352,9 @@ impl DurableObject for EngramAccountDo {
             test_followup_capture_pause: TestPause::default(),
             test_session_hold_prepare_pause: TestPause::default(),
             test_session_hold_promote_pause: TestPause::default(),
+            test_session_forward_pause: TestPause::default(),
+            test_session_forward_pause_session: Cell::new(None),
+            test_session_forward_entrants: Cell::new(0),
             test_session_attest_head_pause: TestPause::default(),
             test_purge_sessions_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
@@ -341,8 +364,8 @@ impl DurableObject for EngramAccountDo {
             purge_cache_epoch: Cell::new(0),
             purge_state_cache: RefCell::new(None),
             wrapper_writer: futures_util::lock::Mutex::new(()),
-            session_forward_writer: futures_util::lock::Mutex::new(()),
-            session_purge_writer: futures_util::lock::Mutex::new(()),
+            session_forward_locks: Default::default(),
+            session_purge_gate: Default::default(),
             purge_finish_writer: futures_util::lock::Mutex::new(()),
             sync_window: Cell::new((0, 0, 0)),
             verified_fold: std::rc::Rc::new(routes_v2::VerifiedFoldCache::default()),
@@ -661,6 +684,23 @@ impl EngramAccountDo {
         }
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
+            Some("session_forward_pause") => {
+                if let Some(armed) = body["armed"].as_bool() {
+                    if armed {
+                        let session: [u8; 16] = serde_json::from_value(body["session"].clone())?;
+                        self.test_session_forward_pause_session.set(Some(session));
+                        self.test_session_forward_entrants.set(0);
+                        self.test_session_forward_pause.entered.set(false);
+                    } else {
+                        self.test_session_forward_pause_session.set(None);
+                    }
+                    self.test_session_forward_pause.armed.set(armed);
+                }
+                Response::from_json(&serde_json::json!({
+                    "entrants": self.test_session_forward_entrants.get(),
+                    "armed": self.test_session_forward_pause.armed.get(),
+                }))
+            }
             Some("purge_pause") => {
                 let pause = match body["stage"].as_str() {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,

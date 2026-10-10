@@ -1542,3 +1542,43 @@ target = "--lib"
 select = "expected"
 expect_red = ["session_sql_state::sql_fact_row_tests::a_holder_with_more_stalled_entries_than_a_run_reads_does_not_starve_others"]
 expect_message = "the other holder's entry was not reached within three runs"
+
+[[control]]
+id = "session-forward-lock-keyed-by-session"
+guards = "A token CAS for one session does not wait for another session's forward to reply"
+file = "engram-worker/src/session_routes.rs"
+old = "let _writer = account_do.session_forward_locks.lock(session_ref).await;"
+new = "let _writer = account_do.session_forward_locks.lock([0; 16]).await; // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/support/session_deletion_safety.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_forwards_overlap_across_sessions_and_serialize_within_one"]
+expect_message = "another session's token CAS waited for a paused forward"
+
+[[control]]
+id = "session-forward-lock-serializes-one-session"
+guards = "A second token CAS for one session cannot read or change its hold while the first one's forward is in flight"
+file = "engram-worker/src/session_routes.rs"
+old = "let _writer = account_do.session_forward_locks.lock(session_ref).await;"
+new = "let _writer = (); // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/support/session_deletion_safety.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_forwards_overlap_across_sessions_and_serialize_within_one"]
+expect_message = "a second forward for the same session overlapped the first"
+
+[[control]]
+id = "session-purge-gate-admits-forwards-together"
+guards = "Forwards share the purge gate; only purge takes it exclusively"
+file = "engram-worker/src/session_forward_locks.rs"
+old = "        let _entry = self.entry.lock().await;"
+new = "        std::mem::forget(self.entry.lock().await); // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_forward_locks.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::session_forward_locks::tests::purge_waits_for_running_forwards_and_holds_new_ones_back"]
+expect_message = "forwards run together"

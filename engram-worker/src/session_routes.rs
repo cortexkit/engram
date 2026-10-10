@@ -564,9 +564,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ..
     } = &request
     {
-        // Serialize forwards through their replies: a concurrent head read
-        // must not discard protection for a forward still in flight.
-        let _writer = account_do.session_forward_writer.lock().await;
+        // Serialize this session's forwards through their replies: a
+        // concurrent head read must not discard protection for a forward
+        // still in flight. Every row this protects is per session (the
+        // candidate-generation counter and the settlement holds are keyed by
+        // session_ref, and a hold only covers objects of its own session),
+        // so forwards for different sessions run concurrently.
+        let _writer = account_do.session_forward_locks.lock(session_ref).await;
         let candidate = (*seq, *blob_b3);
         let payload =
             match engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
@@ -806,7 +810,8 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
 ) -> Result<Response> {
     // Purge waits for forwards already dispatched, and later forwards recheck
     // the durable fence before touching a session store that purge has erased.
-    let _session_writer = account_do.session_purge_writer.lock().await;
+    // Forwards to different sessions pass the gate together.
+    let _forward = account_do.session_purge_gate.forward().await;
     if let Err(error) = account_do
         .in_ownership_transaction(rows, move |page| {
             page.refuse_receipt_while_purging()?;
@@ -816,6 +821,7 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     {
         return index_error(error);
     }
+    account_do.session_forward_test_pause(session_ref).await?;
     let namespace = account_do.env.durable_object("ENGRAM_SESSION")?;
     let stub = namespace
         .id_from_name(&format!("{account}:{}", hex(&session_ref)))?
