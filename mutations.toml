@@ -1540,7 +1540,12 @@ old = '''        target
                 &uploads,
             )
             .map_err(|e| format!("fold upload: {e:?}"))?;'''
-new = '''        for half in uploads.chunks(uploads.len().div_ceil(2).max(1)) { // NON-VACUITY BREAK: split the fold's claims
+new = '''        // NON-VACUITY BREAK: split the fold's claims into two batches. The
+        // Worker admits claim sequences only in rising order, so each half
+        // carries a contiguous claim_seq range and the fold still succeeds.
+        let mut ordered = uploads.to_vec();
+        ordered.sort_by_key(|upload| upload.claim_seq);
+        for half in ordered.chunks(ordered.len().div_ceil(2).max(1)) {
             target
                 .put_session_fold_batch(
                     ks.account_id,
