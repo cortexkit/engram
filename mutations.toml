@@ -1844,3 +1844,16 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::fold_recovery_tests::fold_recovery_renewal_skips_in_progress_objects_before_claim_and_after_restart"]
 expect_message = "renewal must not claim objects owned by the pending fold"
+
+[[control]]
+id = "account-post-dispatch-incarnation"
+guards = "A suspended request cannot meter a replacement enrollment of the same account id"
+file = "engram-worker/src/account_do.rs"
+old = "&& registers.account_incarnation == admitted"
+new = "&& true /* NON-VACUITY BREAK: ignore the admitted enrollment */"
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["purge_fences_suspended_request_bookkeeping"]
+expect_message = "stale request must not meter the new enrollment"

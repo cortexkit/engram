@@ -347,6 +347,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["purge", "wrapper"],
     ),
     (
+        "purge_fences_suspended_request_bookkeeping",
+        purge_fences_suspended_request_bookkeeping,
+        &["purge", "state"],
+    ),
+    (
         "purge_followup_reclaims_wrapper_after_failed_rollback",
         purge_followup_reclaims_wrapper_after_failed_rollback,
         &["purge", "wrapper"],
@@ -687,6 +692,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
         | "session_foreign_union_refused_before_hold_or_forward"
         | "stale_purge_followup_cannot_fence_reenrolled_account"
+        | "purge_fences_suspended_request_bookkeeping"
         | "session_purge_fences_genesis_and_rechecks_new_cohorts"
         | "session_unforwarded_candidate_cancel_converges"
         | "session_batch_floor_fresh_same_seq_converges"
@@ -6963,6 +6969,110 @@ fn purge_pause(account: &V2Account, stage: &str, armed: Option<bool>) -> Result<
         serde_json::json!({"op":"purge_pause", "stage":stage, "armed":armed}),
     )?;
     Ok(response["entered"].as_bool() == Some(true))
+}
+
+fn purge_fences_suspended_request_bookkeeping(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    for (marker, reenroll) in [(0x4b, false), (0x4c, true)] {
+        let mut old = V2Account::create(&harness, marker, 1_000_000)?;
+        let old_origin = usage_state(&old)?["metered_since"].clone();
+        purge_pause(&old, "request_dispatch", Some(true))?;
+        let client = harness.client_for_account(old.id)?;
+        let id = old.id;
+        let suspended = std::thread::spawn(move || {
+            client.post_v2(
+                id,
+                "test-usage",
+                &serde_json::json!({"op":"paused_request"}),
+                V2Credential::AccountJwt,
+            )
+        });
+        let interleave = (|| -> Result<_, String> {
+            wait_for(&old, "request suspended in dispatch", |account| {
+                purge_pause(account, "request_dispatch", None)
+            })?;
+            let expiry = purge_with_followup(&mut old)?;
+            finish_followup(&old, expiry)?;
+            if reenroll {
+                let new = V2Account::create(&harness, marker, 1_000_000)?;
+                let origin = usage_state(&new)?["metered_since"].clone();
+                assert_ne!(
+                    origin, old_origin,
+                    "re-genesis must establish a fresh metered_since"
+                );
+                let counts = new
+                    .client
+                    .post_v2(
+                        new.id,
+                        "test-usage?quiet=1",
+                        &serde_json::json!({"op":"counts"}),
+                        V2Credential::AccountJwt,
+                    )?
+                    .json()?["do_requests"]
+                    .clone();
+                Ok(Some((new, origin, counts)))
+            } else {
+                Ok(None)
+            }
+        })();
+        old.client.post_v2(
+            old.id,
+            "test-usage?quiet=1",
+            &serde_json::json!({"op":"purge_pause","stage":"request_dispatch","armed":false}),
+            V2Credential::AccountJwt,
+        )?;
+        let response = suspended
+            .join()
+            .map_err(|_| "suspended request panicked")??;
+        let new = interleave?;
+        assert_response(&response, 200, "old dispatch still serves its response")?;
+        if let Some((new, origin, counts)) = new {
+            let after = new
+                .client
+                .post_v2(
+                    new.id,
+                    "test-usage?quiet=1",
+                    &serde_json::json!({"op":"counts"}),
+                    V2Credential::AccountJwt,
+                )?
+                .json()?["do_requests"]
+                .clone();
+            assert_eq!(
+                after, counts,
+                "stale request must not meter the new enrollment"
+            );
+            assert_eq!(
+                usage_state(&new)?["metered_since"],
+                origin,
+                "old request must not move the new metering origin"
+            );
+        } else {
+            let state = old
+                .client
+                .get_v2(old.id, "state", V2Credential::AccountJwt)?;
+            assert_response(&state, 404, "purged account stays absent")?;
+            assert_eq!(
+                state.header("x-engram-test-alarm"),
+                Some("none"),
+                "stale request must not arm the purged account alarm"
+            );
+            let rows = harness.account_rows(old.id, "SELECT (SELECT count(*) FROM v2_usage_open)+(SELECT count(*) FROM v2_usage_meta)+(SELECT count(*) FROM v2_usage_origin)+(SELECT count(*) FROM v2_account_identity)")?;
+            assert_eq!(
+                rows[0][0].as_deref(),
+                Some("0"),
+                "stale request must not recreate usage or identity after purge"
+            );
+            let new = V2Account::create(&harness, marker, 1_000_000)?;
+            assert_ne!(
+                usage_state(&new)?["metered_since"],
+                old_origin,
+                "purge must erase the set-once usage origin"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn purge_followup_refuses_inflight_wrapper_commit(

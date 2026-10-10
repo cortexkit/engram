@@ -16,6 +16,17 @@ mod session_forward_locks;
 
 use rows_sql::AccountRows;
 
+fn request_is_current<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    admitted: [u8; 16],
+) -> rows_sql::R<bool> {
+    if !rows.account_exists()? {
+        return Ok(false);
+    }
+    let registers = rows.registers()?;
+    Ok(!registers.purging && admitted != [0; 16] && registers.account_incarnation == admitted)
+}
+
 const PURGE_DELETE_BATCH_SIZE: u32 = 1_000;
 /// Service binding to the account service's `EngramUsageIngest` entrypoint.
 const USAGE_INGEST_BINDING: &str = "USAGE_INGEST";
@@ -158,6 +169,7 @@ pub struct EngramAccountDo {
     test_session_attest_head_pause: TestPause,
     test_purge_sessions_pause: TestPause,
     test_followup_drain_pause: TestPause,
+    test_request_dispatch_pause: TestPause,
     test_wrapper_rollback_failure: Cell<bool>,
     test_wrapper_rollback_failures: Cell<u64>,
     alarm_tasks_ready: Cell<bool>,
@@ -289,7 +301,34 @@ impl EngramAccountDo {
         &self,
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<()> {
+        self.rearm_alarm(rows, None).await
+    }
+
+    async fn rearm_request_alarm<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        incarnation: [u8; 16],
+    ) -> Result<()> {
+        self.rearm_alarm(rows, Some(incarnation)).await
+    }
+
+    async fn rearm_alarm<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        admitted: Option<[u8; 16]>,
+    ) -> Result<()> {
         let (followup, frozen) = self.purge_runtime_state().await?;
+        // The purge-state read can suspend even after request bookkeeping committed.
+        // Recheck before any schedule backfill or alarm write, with no intervening await.
+        if let Some(incarnation) = admitted {
+            if followup.is_some()
+                || frozen
+                || !request_is_current(rows, incarnation)
+                    .map_err(|error| Error::RustError(error.to_string()))?
+            {
+                return Ok(());
+            }
+        }
         if followup.as_ref().is_some_and(|f| !f.ready) {
             self.state.storage().set_alarm(1i64).await?;
             return Ok(());
@@ -390,6 +429,7 @@ impl DurableObject for EngramAccountDo {
             test_session_attest_head_pause: TestPause::default(),
             test_purge_sessions_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
+            test_request_dispatch_pause: TestPause::default(),
             test_wrapper_rollback_failure: Cell::new(false),
             test_wrapper_rollback_failures: Cell::new(0),
             alarm_tasks_ready: Cell::new(false),
@@ -443,6 +483,94 @@ impl DurableObject for EngramAccountDo {
 }
 
 impl EngramAccountDo {
+    fn capture_request_incarnation<B: rows_sql::SqlBackend>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+    ) -> Result<[u8; 16]> {
+        rows.atomic(|| {
+            rows.prepare_publish_schema()?;
+            let mut registers = rows.registers()?;
+            // Legacy enrollments acquire the same durable identity that session
+            // admission uses, before this request can suspend in a route.
+            if registers.account_incarnation == [0; 16] {
+                getrandom::getrandom(&mut registers.account_incarnation)
+                    .map_err(|error| rows_sql::RowsError::Storage(error.to_string()))?;
+                rows.fork()
+                    .apply(&[rows_sql::Effect::UpdateRegisters(registers.clone())])?;
+            }
+            Ok(registers.account_incarnation)
+        })
+        .map_err(|error| Error::RustError(error.to_string()))
+    }
+
+    async fn finish_request<B: rows_sql::SqlBackend + 'static>(
+        &self,
+        rows: &rows_sql::SqlRows<B>,
+        admitted: Option<[u8; 16]>,
+        genesis: bool,
+        identity: Option<String>,
+        meter: Option<rows_sql::metering::MeterDelta>,
+    ) -> Result<Option<([u8; 16], Option<rows_sql::RowsError>)>> {
+        let page = rows.fork();
+        let work = move || -> rows_sql::R<_> {
+            // A request's admission is not authorization to write after an await:
+            // purge can erase the account, or replace it with a new enrollment.
+            if !page.account_exists()? {
+                return Ok(None);
+            }
+            let incarnation = page.registers()?.account_incarnation;
+            if !request_is_current(&page, admitted.unwrap_or(incarnation))? {
+                return Ok(None);
+            }
+            if genesis {
+                page.finish_genesis_schema()?;
+            }
+            if let Some(identity) = identity {
+                page.record_account_identity(&identity)?;
+            }
+            let error = meter.and_then(|extra| {
+                rows_sql::usage_rows::flush_request(&page, extra, page.request_time()).err()
+            });
+            Ok(Some((incarnation, error)))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let result = {
+            let outcome = std::rc::Rc::new(RefCell::new(None));
+            let captured = std::rc::Rc::clone(&outcome);
+            let transaction = self
+                .state
+                .storage()
+                .transaction(move |txn| async move {
+                    let fences = txn
+                        .get_multiple(vec!["purge_followup", "purge_usage_frozen"])
+                        .await?;
+                    if fences.has(&"purge_followup".into())
+                        || fences.has(&"purge_usage_frozen".into())
+                    {
+                        *captured.borrow_mut() = Some(Ok(None));
+                        return Ok(());
+                    }
+                    let result = work();
+                    let refused = result.is_err();
+                    *captured.borrow_mut() = Some(result);
+                    if refused {
+                        Err(Error::RustError("request bookkeeping failed".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            let result = outcome.borrow_mut().take();
+            rows_sql::reclamation_tasks::transaction_outcome(
+                transaction.map_err(|error| error.to_string()),
+                result,
+            )
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = rows.atomic(work);
+        result.map_err(|error| Error::RustError(error.to_string()))
+    }
+
     async fn fetch_inner(&self, mut req: Request) -> Result<Response> {
         let request_now = crate::request_now(&req, &self.env)?;
         let sync_request = req.path().ends_with("/sync-challenge") || req.path().ends_with("/sync");
@@ -466,20 +594,30 @@ impl EngramAccountDo {
                     .attach_test_counters(Response::error("account not found", 404)?, &counters);
             }
             let post = req.method() == Method::Post;
+            let incarnation = post
+                .then(|| self.capture_request_incarnation(&rows))
+                .transpose()?;
             let response = routes_v2::dispatch_sync(&mut req, &rows, self).await?;
             if post && response.status_code() == 200 {
-                if let Err(error) = rows_sql::usage_rows::flush_request(
-                    &rows,
-                    rows_sql::metering::MeterDelta {
-                        do_requests: 1,
-                        worker_requests: 1,
-                        ..Default::default()
-                    },
-                    request_now,
-                ) {
-                    console_error!("verified sync usage not recorded: {error}");
+                let recorded = self
+                    .finish_request(
+                        &rows,
+                        incarnation,
+                        false,
+                        None,
+                        Some(rows_sql::metering::MeterDelta {
+                            do_requests: 1,
+                            worker_requests: 1,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                if let Some((incarnation, error)) = recorded {
+                    if let Some(error) = error {
+                        console_error!("verified sync usage not recorded: {error}");
+                    }
+                    self.rearm_request_alarm(&rows, incarnation).await?;
                 }
-                self.rearm_publish_alarm(&rows).await?;
             }
             return self.attach_test_counters(response, &counters);
         }
@@ -597,6 +735,11 @@ impl EngramAccountDo {
             rows.prepare_unenrolled_schema()
                 .map_err(|e| Error::RustError(e.to_string()))?;
         }
+        let incarnation = if enrolled && !purge_request {
+            Some(self.capture_request_incarnation(&rows)?)
+        } else {
+            None
+        };
 
         // A client request the edge forwarded (it marks them), or the first of
         // the two hops an unauthenticated sync request makes. Internal hops
@@ -647,25 +790,14 @@ impl EngramAccountDo {
                 None => Response::error("not found", 404),
             },
         };
-        if !enrolled {
-            if !rows
-                .account_exists()
-                .map_err(|e| Error::RustError(e.to_string()))?
-            {
-                rows.invalidate_schema_state();
-                return self.attach_test_counters(response?, &counters);
-            }
-            rows.finish_genesis_schema()
-                .map_err(|e| Error::RustError(e.to_string()))?;
-        }
         // The alarm has no request path, yet the delete executor needs the
         // account's R2 prefix; keep the id the first request names.
-        if !purge_request {
-            if let Some(account) = req.path().split('/').nth(2).and_then(hex_to_array::<16>) {
-                rows.record_account_identity(&hex(&account))
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-            }
-        }
+        let identity = req
+            .path()
+            .split('/')
+            .nth(2)
+            .and_then(hex_to_array::<16>)
+            .map(|account| hex(&account));
         // Metering never fails the user's request: an unrecorded request is
         // logged and served. Only the edge's meter post, whose whole purpose
         // is the record, reports the failure (and the edge ignores it).
@@ -676,20 +808,27 @@ impl EngramAccountDo {
         };
         // The quiet-drain test route invokes the alarm without manufacturing
         // a metered request in the account hour under test.
-        if !purge_request
-            && !frozen
+        let meter = if !frozen
             && (!req.path().ends_with("/test-usage")
                 || !req.url()?.query().unwrap_or_default().contains("quiet=1"))
         {
-            if let Err(error) = rows_sql::usage_rows::flush_request(&rows, extra, request_now) {
-                console_error!("usage not recorded: {error}");
-                if meter_post {
-                    response = crate::internal_error("meter", &error);
-                }
-            }
-        }
+            Some(extra)
+        } else {
+            None
+        };
         if !purge_request {
-            self.rearm_publish_alarm(&rows).await?;
+            if let Some((incarnation, error)) = self
+                .finish_request(&rows, incarnation, !enrolled, identity, meter)
+                .await?
+            {
+                if let Some(error) = error {
+                    console_error!("usage not recorded: {error}");
+                    if meter_post {
+                        response = crate::internal_error("meter", &error);
+                    }
+                }
+                self.rearm_request_alarm(&rows, incarnation).await?;
+            }
         }
         let response = attach_publish_timing(response?, &counters, request_now)?;
         self.attach_test_counters(response, &counters)
@@ -765,6 +904,7 @@ impl EngramAccountDo {
                     Some("session_attest_head") => &self.test_session_attest_head_pause,
                     Some("purge_sessions") => &self.test_purge_sessions_pause,
                     Some("followup_drain") => &self.test_followup_drain_pause,
+                    Some("request_dispatch") => &self.test_request_dispatch_pause,
                     _ => return Response::error("unknown purge pause", 400),
                 };
                 if let Some(armed) = body["armed"].as_bool() {
@@ -776,6 +916,10 @@ impl EngramAccountDo {
                 Response::from_json(
                     &serde_json::json!({"entered":pause.entered.get(),"armed":pause.armed.get()}),
                 )
+            }
+            Some("paused_request") => {
+                self.test_request_dispatch_pause.wait().await?;
+                Response::from_json(&serde_json::json!({"dispatched":true}))
             }
             Some("wrapper_rollback_failure") => {
                 if let Some(on) = body["on"].as_bool() {
