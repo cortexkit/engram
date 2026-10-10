@@ -3458,8 +3458,10 @@ pub(crate) mod sql_fact_row_tests {
         }
         assert_eq!(delivered.borrow()[0], 0);
         assert!(rows.borrow().outbox_sweep().unwrap().epoch >= 1);
-        // The earlier sweep's blocked holders are deleted a page per run.
-        for _ in 0..FAILING.div_ceil(super::OUTBOX_BLOCKED_PRUNE_ROWS) {
+        // The earlier sweep's blocked holders are deleted a page per run:
+        // two runs above already deleted some, and four more pages of 90
+        // cover all 300.
+        for _ in 0..4 {
             run_page(&rows, answer);
         }
         assert!(
