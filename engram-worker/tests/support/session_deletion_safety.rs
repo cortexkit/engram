@@ -299,8 +299,8 @@ pub(super) fn cancel_unforwarded(harness: &ScenarioMutex<WorkerHarness>) -> Resu
     assert_refusal(
         &send_cas(&account, &lost, false)?,
         409,
-        "token_candidate_cancelled",
-        "late delivery of cancelled candidate",
+        "token_head_mismatch",
+        "client resubmission cannot replace an occupied head",
     )?;
     harness.age_account_clock(account.id, 24 * 60 * 60 * 1000)?;
     test_usage(&account, serde_json::json!({"op":"account_alarm"}))?;

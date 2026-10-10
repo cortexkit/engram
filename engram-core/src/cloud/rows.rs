@@ -555,6 +555,8 @@ pub struct SessionRootsRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionHoldToken {
+    #[serde(default)]
+    pub candidate_generation: u64,
     pub seq: u64,
     pub blob_b3: [u8; 32],
     pub roots: Vec<ObjectId>,
@@ -668,12 +670,22 @@ pub fn prepare_session_settle_hold<S: AccountRows>(
     }
     roots.sort_unstable();
     roots.dedup();
+    let candidate_generation = require_sql_integer(
+        "candidate_generation",
+        rows.session_candidate_generation(&session)?
+            .checked_add(1)
+            .ok_or_else(|| RowsError::Conflict("session_candidate_generation_exhausted".into()))?,
+    )?;
     hold.provisional = Some(SessionHoldToken {
+        candidate_generation,
         seq,
         blob_b3,
         roots,
     });
-    Ok(vec![Effect::SetSessionSettleHold(hold)])
+    Ok(vec![
+        Effect::SetSessionCandidateGeneration(session, candidate_generation),
+        Effect::SetSessionSettleHold(hold),
+    ])
 }
 
 pub fn clear_settled_session_hold<S: AccountRows>(
@@ -997,6 +1009,7 @@ pub enum Effect {
     UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
     SetSessionSettleHold(SessionSettleHold),
+    SetSessionCandidateGeneration(SessionRef, u64),
     SetSessionClaimExpirySweep(SessionClaimExpirySweep),
     SetSessionAttestedSeq {
         session_ref: SessionRef,
@@ -1588,6 +1601,7 @@ pub trait AccountRows {
         holder: &Pseudonym,
     ) -> R<Option<SessionSettleHold>>;
     fn session_hold_protected(&self, object_id: &ObjectId) -> R<bool>;
+    fn session_candidate_generation(&self, session: &SessionRef) -> R<u64>;
     fn session_attested_seq(&self, session: &SessionRef, device: &Pseudonym) -> R<Option<u64>>;
     /// True if a current delete claim covers this generation's manifest or
     /// any supported object, including inactive support retained for pins.
@@ -1698,6 +1712,7 @@ pub struct MemRows {
     pub index_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
     pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
     pub session_settle_holds: BTreeMap<(SessionRef, Pseudonym), SessionSettleHold>,
+    pub session_candidate_generations: BTreeMap<SessionRef, u64>,
     pub session_attested_seqs: BTreeMap<(SessionRef, Pseudonym), u64>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
@@ -2140,6 +2155,13 @@ impl AccountRows for MemRows {
         holder: &Pseudonym,
     ) -> R<Option<SessionSettleHold>> {
         Ok(self.session_settle_holds.get(&(*session, *holder)).cloned())
+    }
+    fn session_candidate_generation(&self, session: &SessionRef) -> R<u64> {
+        Ok(self
+            .session_candidate_generations
+            .get(session)
+            .copied()
+            .unwrap_or(0))
     }
     fn session_attested_seq(&self, session: &SessionRef, device: &Pseudonym) -> R<Option<u64>> {
         Ok(self
@@ -2831,6 +2853,14 @@ impl MemRows {
                         row.roots.push(*object_id);
                         row.roots.sort_unstable();
                     }
+                }
+                Effect::SetSessionCandidateGeneration(session, generation) => {
+                    require_sql_integer("candidate_generation", *generation)?;
+                    let stored = self
+                        .session_candidate_generations
+                        .entry(*session)
+                        .or_default();
+                    *stored = (*stored).max(*generation);
                 }
                 Effect::SetSessionSettleHold(hold) => {
                     if hold
@@ -3829,11 +3859,13 @@ mod session_settle_tests {
             session_ref: SESSION,
             holder: HOLDER,
             committed: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 1,
                 blob_b3: [1; 32],
                 roots: vec![old],
             }),
             provisional: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 2,
                 blob_b3: [2; 32],
                 roots: vec![new],
@@ -3865,11 +3897,13 @@ mod session_settle_tests {
             session_ref: SESSION,
             holder: HOLDER,
             committed: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 1,
                 blob_b3: [1; 32],
                 roots: vec![[1; 16]],
             }),
             provisional: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 2,
                 blob_b3: [2; 32],
                 roots: vec![[2; 16]],
@@ -3893,11 +3927,13 @@ mod session_settle_tests {
             session_ref: SESSION,
             holder: HOLDER,
             committed: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 3,
                 blob_b3: [3; 32],
                 roots: vec![[3; 16]],
             }),
             provisional: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 2,
                 blob_b3: [2; 32],
                 roots: vec![[2; 16]],
@@ -3988,6 +4024,7 @@ mod session_settle_tests {
             session_ref: SESSION,
             holder: HOLDER,
             committed: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 1,
                 blob_b3: [1; 32],
                 roots: vec![TAIL],
@@ -4734,6 +4771,7 @@ fn refusal_requires_an_occupied_head_before_releasing_provisional() {
         holder,
         committed: None,
         provisional: Some(SessionHoldToken {
+            candidate_generation: 1,
             seq: 1,
             blob_b3: [3; 32],
             roots: vec![[4; 16]],
@@ -4762,6 +4800,7 @@ fn refusal_requires_an_occupied_head_before_releasing_provisional() {
         holder,
         committed: None,
         provisional: Some(SessionHoldToken {
+            candidate_generation: 1,
             seq: 1,
             blob_b3: [3; 32],
             roots: vec![[4; 16]],

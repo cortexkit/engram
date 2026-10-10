@@ -72,8 +72,7 @@ pub struct SessionOutboxRefusalRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
     CancelCandidate {
-        seq: u64,
-        blob_b3: [u8; 32],
+        candidate_generation: u64,
     },
     SetCasTime(u64),
     PruneIndexMembership(Vec<[u8; 16]>),
@@ -138,11 +137,7 @@ impl std::error::Error for SessionRowsError {}
 
 #[allow(dead_code)]
 pub trait SessionRows {
-    fn candidate_cancelled(
-        &self,
-        seq: u64,
-        blob_b3: &[u8; 32],
-    ) -> std::result::Result<bool, SessionRowsError>;
+    fn cancelled_through(&self) -> std::result::Result<u64, SessionRowsError>;
     fn last_cas_time(&self) -> std::result::Result<Option<u64>, SessionRowsError>;
     fn index_membership(
         &self,
@@ -188,7 +183,7 @@ pub trait SessionRows {
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct MemSessionRows {
-    pub cancelled_candidates: std::collections::BTreeSet<(u64, [u8; 32])>,
+    pub cancelled_through: u64,
     pub last_cas_time: Option<u64>,
     pub index_membership: std::collections::BTreeMap<[u8; 16], bool>,
     pub lease: Option<SessionLeaseRow>,
@@ -207,12 +202,8 @@ pub struct MemSessionRows {
 }
 
 impl SessionRows for MemSessionRows {
-    fn candidate_cancelled(
-        &self,
-        seq: u64,
-        blob_b3: &[u8; 32],
-    ) -> std::result::Result<bool, SessionRowsError> {
-        Ok(self.cancelled_candidates.contains(&(seq, *blob_b3)))
+    fn cancelled_through(&self) -> std::result::Result<u64, SessionRowsError> {
+        Ok(self.cancelled_through)
     }
     fn attested_seq(
         &self,
@@ -292,8 +283,10 @@ impl SessionRows for MemSessionRows {
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
         for effect in effects {
             match effect {
-                SessionEffect::CancelCandidate { seq, blob_b3 } => {
-                    self.cancelled_candidates.insert((*seq, *blob_b3));
+                SessionEffect::CancelCandidate {
+                    candidate_generation,
+                } => {
+                    self.cancelled_through = self.cancelled_through.max(*candidate_generation);
                 }
                 SessionEffect::SetCasTime(now) => self.last_cas_time = Some(*now),
                 SessionEffect::PruneIndexMembership(keep) => {
@@ -307,8 +300,6 @@ impl SessionRows for MemSessionRows {
                 }
                 SessionEffect::SetLease(lease) => self.lease = lease.clone(),
                 SessionEffect::SetTokenHead(head) => {
-                    self.cancelled_candidates
-                        .retain(|(seq, _)| *seq >= head.seq);
                     self.token_head = Some(head.clone());
                 }
                 SessionEffect::AppendHeader { seq, bytes } => {
@@ -366,6 +357,7 @@ pub enum SessionRequest {
     CancelCandidate {
         seq: u64,
         blob_b3: [u8; 32],
+        candidate_generation: u64,
     },
     IndexMembership {
         index_id: [u8; 16],
@@ -390,6 +382,8 @@ pub enum SessionRequest {
         term: u64,
     },
     TokenHeadCas {
+        #[serde(default)]
+        candidate_generation: u64,
         object_id: [u8; 16],
         holder: [u8; 16],
         term: u64,
@@ -525,11 +519,17 @@ pub fn process_session_request(
     now: u64,
 ) -> std::result::Result<Vec<SessionEffect>, SessionRowsError> {
     match request {
-        SessionRequest::CancelCandidate { seq, blob_b3 } => {
+        SessionRequest::CancelCandidate {
+            seq,
+            blob_b3,
+            candidate_generation,
+        } => {
             if cancel_outcome(rows, seq, blob_b3)? != "cancelled" {
                 return Ok(vec![]);
             }
-            Ok(vec![SessionEffect::CancelCandidate { seq, blob_b3 }])
+            Ok(vec![SessionEffect::CancelCandidate {
+                candidate_generation,
+            }])
         }
         SessionRequest::IndexMembership {
             index_id,
@@ -610,6 +610,7 @@ pub fn process_session_request(
             Ok(vec![SessionEffect::SetLease(Some(released))])
         }
         SessionRequest::TokenHeadCas {
+            candidate_generation,
             object_id,
             holder,
             term,
@@ -630,7 +631,7 @@ pub fn process_session_request(
             }
             // A committed replay repairs a lost reply even after its lease
             // expires. Cancellation fences only candidates that never committed.
-            if rows.candidate_cancelled(seq, &blob_b3)? {
+            if candidate_generation <= rows.cancelled_through()? {
                 return Err(SessionRowsError::Conflict("token_candidate_cancelled"));
             }
             let lease = rows.lease()?.ok_or(SessionRowsError::NotFound("lease"))?;
@@ -1048,6 +1049,10 @@ impl<B: SqlBackend> SqlSessionRows<B> {
             }
             Err(error) => return Err(storage_error(error)),
         }
+        // Generation-zero forwards from before the fence are refused, so old
+        // per-blob cancellation evidence is inert. Drain it a bounded page at
+        // a time instead of making the next head advance do an unbounded delete.
+        sql.execute("DELETE FROM v2_session_facts WHERE kind='cancelled_candidate' AND row_key IN (SELECT row_key FROM v2_session_facts WHERE kind='cancelled_candidate' ORDER BY row_key LIMIT 90)", &[]).map_err(storage_error)?;
         Ok(Self { sql })
     }
 
@@ -1115,14 +1120,8 @@ impl<B: SqlBackend> SqlSessionRows<B> {
 }
 
 impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
-    fn candidate_cancelled(
-        &self,
-        seq: u64,
-        blob_b3: &[u8; 32],
-    ) -> std::result::Result<bool, SessionRowsError> {
-        let mut key = seq.to_be_bytes().to_vec();
-        key.extend_from_slice(blob_b3);
-        Ok(self.read_value("cancelled_candidate", &key)?.is_some())
+    fn cancelled_through(&self) -> std::result::Result<u64, SessionRowsError> {
+        Ok(self.read_json("cancelled_through")?.unwrap_or(0))
     }
     fn attested_seq(
         &self,
@@ -1302,10 +1301,8 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
         sql.atomic(|| {
         for effect in effects {
             match effect {
-                SessionEffect::CancelCandidate { seq, blob_b3 } => {
-                    let mut key = seq.to_be_bytes().to_vec();
-                    key.extend_from_slice(blob_b3);
-                    self.write_value("cancelled_candidate", &key, vec![1])?;
+                SessionEffect::CancelCandidate { candidate_generation } => {
+                    self.write_json("cancelled_through", &self.cancelled_through()?.max(*candidate_generation))?;
                 }
                 SessionEffect::PruneIndexMembership(keep) => {
                     // Completion evidence is retained only while the committed union can name it.
@@ -1323,7 +1320,6 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 SessionEffect::SetLease(Some(row)) => self.write_json(KIND_LEASE, row)?,
                 SessionEffect::SetLease(None) => self.delete_value(KIND_LEASE, &SINGLETON_KEY)?,
                 SessionEffect::SetTokenHead(row) => {
-                    self.sql.execute("DELETE FROM v2_session_facts WHERE kind='cancelled_candidate' AND row_key<?", &[SqlParam::Blob(row.seq.to_be_bytes().to_vec())]).map_err(storage_error)?;
                     self.write_json(KIND_TOKEN_HEAD, row)?;
                 }
                 SessionEffect::SetCasTime(now) => self.write_json("last_cas_time", now)?,
@@ -1463,6 +1459,7 @@ fn test_cas_request(
     .encode()
     .unwrap();
     SessionRequest::TokenHeadCas {
+        candidate_generation: seq + 1,
         object_id,
         holder,
         term,
@@ -1608,6 +1605,7 @@ mod v2_row_tests {
             process_session_request(
                 &rows,
                 SessionRequest::TokenHeadCas {
+                    candidate_generation: 1,
                     object_id: [10; 16],
                     holder: [1; 16],
                     term: 1,
@@ -2317,6 +2315,7 @@ mod sql_fact_row_tests {
             predecessor_blob = blob_b3;
             predecessor_header = request.ancestry_header.hash().unwrap();
             let row_request = SessionRequest::TokenHeadCas {
+                candidate_generation: seq + 1,
                 object_id,
                 holder: [1; 16],
                 term: 1,
@@ -2891,7 +2890,7 @@ mod cancellation_tests {
     }
 
     #[test]
-    fn cancelled_candidate_cannot_arrive_late_and_tombstones_prune_after_head_passes() {
+    fn cancelled_candidate_generation_fences_late_delivery_with_constant_storage() {
         fn check(rows: &mut impl SessionRows) {
             rows.apply(&[SessionEffect::SetLease(Some(SessionLeaseRow {
                 acquire_id: [1; 16],
@@ -2900,49 +2899,66 @@ mod cancellation_tests {
                 expires_at: 10000,
             }))])
             .unwrap();
-            let request = test_cas_request([2; 16], 1, 1, None);
+            let mut request = test_cas_request([2; 16], 1, 1, None);
             let SessionRequest::TokenHeadCas { seq, blob_b3, .. } = request.clone() else {
                 unreachable!()
             };
-            let effects =
-                process_session_request(rows, SessionRequest::CancelCandidate { seq, blob_b3 }, 1)
-                    .unwrap();
-            rows.apply(&effects).unwrap();
+            for generation in 1..=10_000 {
+                let effects = process_session_request(
+                    rows,
+                    SessionRequest::CancelCandidate {
+                        seq,
+                        blob_b3,
+                        candidate_generation: generation,
+                    },
+                    1,
+                )
+                .unwrap();
+                rows.apply(&effects).unwrap();
+            }
+            assert_eq!(rows.cancelled_through().unwrap(), 10_000);
             assert_eq!(
-                process_session_request(rows, request, 300),
+                process_session_request(rows, request.clone(), 300),
                 Err(SessionRowsError::Conflict("token_candidate_cancelled")),
                 "cancelled candidate must refuse late delivery"
             );
-            assert!(rows.candidate_cancelled(seq, &blob_b3).unwrap());
-            rows.apply(&[SessionEffect::SetTokenHead(SessionTokenHeadRow {
-                object_id: [9; 16],
-                seq: 1,
-                blob_b3: [9; 32],
-                header_hash: [9; 32],
-            })])
+            let SessionRequest::TokenHeadCas {
+                candidate_generation,
+                ..
+            } = &mut request
+            else {
+                unreachable!()
+            };
+            *candidate_generation = 10_001;
+            let effects = process_session_request(rows, request.clone(), 300).unwrap();
+            rows.apply(&effects).unwrap();
+            // A committed replay remains valid even when a later cancellation fences its generation.
+            rows.apply(&[SessionEffect::CancelCandidate {
+                candidate_generation: 10_002,
+            }])
             .unwrap();
-            assert_eq!(cancel_outcome(rows, seq, blob_b3).unwrap(), "superseded");
-            assert!(rows.candidate_cancelled(seq, &blob_b3).unwrap());
-            rows.apply(&[SessionEffect::SetTokenHead(SessionTokenHeadRow {
-                object_id: [9; 16],
-                seq: 2,
-                blob_b3: [9; 32],
-                header_hash: [9; 32],
-            })])
+            assert_eq!(process_session_request(rows, request, 10001), Ok(vec![]));
+            rows.apply(&[SessionEffect::CancelCandidate {
+                candidate_generation: 2,
+            }])
             .unwrap();
-            assert!(!rows.candidate_cancelled(seq, &blob_b3).unwrap());
+            assert_eq!(rows.cancelled_through().unwrap(), 10_002);
         }
-        check(&mut MemSessionRows::default());
+        let mut mem = MemSessionRows::default();
+        check(&mut mem);
         let (sql, mut rows) = sql_rows();
         check(&mut rows);
-        rows.apply(&[SessionEffect::CancelCandidate {
-            seq: 3,
-            blob_b3: [7; 32],
-        }])
-        .unwrap();
+        let (count, _) = sql.query_typed::<super::V2SessionCount>(
+        "SELECT count(*) AS count FROM v2_session_facts WHERE kind IN ('cancelled_candidate','cancelled_through')", &[]).unwrap();
+        assert_eq!(
+            count[0].count,
+            Some(1),
+            "ten thousand cancellations must use one register"
+        );
         let rows = SqlSessionRows::new(sql).unwrap();
-        assert!(
-            rows.candidate_cancelled(3, &[7; 32]).unwrap(),
+        assert_eq!(
+            rows.cancelled_through().unwrap(),
+            10_002,
             "cancellation must survive session reconstruction"
         );
     }

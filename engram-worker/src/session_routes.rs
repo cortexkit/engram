@@ -120,6 +120,7 @@ impl SessionRouteRequest {
             } => Some((
                 session_ref,
                 SessionRequest::TokenHeadCas {
+                    candidate_generation: 0,
                     object_id,
                     holder,
                     term,
@@ -518,7 +519,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         request => request,
     };
 
-    let Some((session_ref, request)) = request.session_request() else {
+    let Some((session_ref, mut request)) = request.session_request() else {
         return Some(typed_error(400, "invalid_session_request"));
     };
     let path = req.path();
@@ -587,6 +588,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 &crate::session_sql_state::SessionRequest::CancelCandidate {
                     seq: provisional.seq,
                     blob_b3: provisional.blob_b3,
+                    candidate_generation: provisional.candidate_generation,
                 },
                 false,
             )
@@ -654,6 +656,26 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             .await
         {
             return Some(root_admission_error(error));
+        }
+        let generation = match rows.session_settle_hold(&session_ref, &holder) {
+            Ok(Some(hold)) => hold
+                .provisional
+                .iter()
+                .chain(&hold.committed)
+                .find(|token| (token.seq, token.blob_b3) == candidate)
+                .map(|token| token.candidate_generation),
+            Ok(None) => None,
+            Err(error) => return Some(index_error(error)),
+        };
+        let Some(generation) = generation else {
+            return Some(typed_error(503, "session_hold_head_unresolved"));
+        };
+        if let crate::session_sql_state::SessionRequest::TokenHeadCas {
+            candidate_generation,
+            ..
+        } = &mut request
+        {
+            *candidate_generation = generation;
         }
         // A refusal alone cannot release a hold: a delayed forward may still
         // commit. Only a committed head or a durable cancellation resolves it.

@@ -3271,6 +3271,11 @@ impl<B: SqlBackend> SqlRows<B> {
             // table; creating it here also rolls back with the first claim.
             self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_session_claim_expiry_sweep (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)", &[]).map_err(RowsError::Storage)?;
         }
+        if let Effect::SetSessionCandidateGeneration(session, generation) = effect {
+            self.counting.exec_direct("CREATE TABLE IF NOT EXISTS v2_session_candidate_generations(session_ref BLOB PRIMARY KEY,generation INTEGER NOT NULL)", &[]).map_err(RowsError::Storage)?;
+            self.counting.exec_direct("INSERT INTO v2_session_candidate_generations(session_ref,generation) VALUES(?,?) ON CONFLICT(session_ref) DO UPDATE SET generation=MAX(generation,excluded.generation)", &[SqlParam::Blob(session.to_vec()), SqlParam::Integer(sql_i64(*generation)?)]).map_err(RowsError::Storage)?;
+            return Ok(());
+        }
         if let Effect::SetSessionSettleHold(hold) = effect {
             self.ensure_session_hold_schema()?;
             if hold
@@ -3483,6 +3488,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::SetSessionClaimExpirySweep(sweep) => ("INSERT OR REPLACE INTO v2_session_claim_expiry_sweep(id,value) VALUES(1,?)", vec![SqlParam::Text(serde_json::to_string(sweep).map_err(|e| RowsError::Storage(e.to_string()))?)]),
             Effect::SetSessionSettleHold(_) => unreachable!("handled above"),
+            Effect::SetSessionCandidateGeneration(..) => unreachable!("handled above"),
             Effect::SetSessionAttestedSeq { .. } => unreachable!("handled above"),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.scheduled_at)?), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
@@ -4633,6 +4639,18 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(!rows.is_empty())
     }
 
+    fn session_candidate_generation(&self, session: &SessionRef) -> R<u64> {
+        match self.counting.query_typed::<V2BoolSqlRow>(
+            "SELECT generation AS value FROM v2_session_candidate_generations WHERE session_ref=?",
+            &[SqlParam::Blob(session.to_vec())],
+        ) {
+            Ok(rows) => Ok(rows.first().map(|row| row.value.value as u64).unwrap_or(0)),
+            Err(error) if error.contains("no such table: v2_session_candidate_generations") => {
+                Ok(0)
+            }
+            Err(error) => Err(RowsError::Storage(error)),
+        }
+    }
     fn session_settle_hold(
         &self,
         session: &SessionRef,

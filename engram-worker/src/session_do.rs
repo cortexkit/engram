@@ -430,7 +430,7 @@ impl EngramSessionDo {
             // Return the cancellation decision from the same transaction that
             // fences late delivery, not from a later read of a moving head.
             let cancelled = match &request {
-                SessionRequest::CancelCandidate { seq, blob_b3 } => Some(
+                SessionRequest::CancelCandidate { seq, blob_b3, .. } => Some(
                     crate::session_sql_state::cancel_outcome(&*rows, *seq, *blob_b3)?,
                 ),
                 _ => None,

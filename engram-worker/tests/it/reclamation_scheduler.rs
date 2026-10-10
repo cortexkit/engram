@@ -1312,6 +1312,7 @@ fn held_closure_fixture(
             session_ref: session,
             holder: DEVICE,
             committed: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 1,
                 blob_b3: [1; 32],
                 roots: vec![root],
@@ -1484,6 +1485,7 @@ fn stale_attestation_cannot_release_a_later_committed_head() {
         session_ref: session,
         holder: DEVICE,
         committed: Some(SessionHoldToken {
+            candidate_generation: 1,
             seq: 2,
             blob_b3: [2; 32],
             roots: vec![current],
@@ -2241,6 +2243,7 @@ fn expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_cla
             session_ref: session,
             holder,
             committed: Some(SessionHoldToken {
+                candidate_generation: 1,
                 seq: 1,
                 blob_b3: [1; 32],
                 roots: (batch * 512..(batch + 1) * 512).map(id).collect(),
@@ -2337,5 +2340,58 @@ fn expired_held_claim_prefix_has_bounded_pages_and_eventually_reaches_unheld_cla
         sql.object(&id(0)).unwrap().unwrap().state,
         ObjectState::DeletePending,
         "released held claims must be reconsidered"
+    );
+}
+
+#[test]
+fn session_candidate_generations_increase_across_holders_and_reconstruction() {
+    fn check(rows: &mut impl AccountRows) {
+        let session = [0x91; 16];
+        let first = [0x92; 16];
+        let second = [0x93; 16];
+        let effects = prepare_session_settle_hold(rows, session, first, 1, [1; 32], &[]).unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.session_candidate_generation(&session).unwrap(), 1);
+        assert!(
+            prepare_session_settle_hold(rows, session, first, 1, [1; 32], &[])
+                .unwrap()
+                .is_empty()
+        );
+        let effects = prepare_session_settle_hold(rows, session, second, 1, [2; 32], &[]).unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(
+            rows.session_settle_hold(&session, &second)
+                .unwrap()
+                .unwrap()
+                .provisional
+                .unwrap()
+                .candidate_generation,
+            2,
+            "candidate generations must increase across holders"
+        );
+        let mut hold = rows.session_settle_hold(&session, &first).unwrap().unwrap();
+        hold.provisional = None;
+        rows.apply(&[Effect::SetSessionSettleHold(hold)]).unwrap();
+        let effects = prepare_session_settle_hold(rows, session, first, 1, [3; 32], &[]).unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.session_candidate_generation(&session).unwrap(), 3);
+    }
+    check(&mut MemRows::new());
+    let backend = Arc::new(Sqlite::new());
+    let make_rows = || {
+        SqlRows::new(CountingSql::new(
+            Arc::clone(&backend),
+            RequestCounters::new(Arc::new(InstanceGauge::new("generations".into()))),
+        ))
+    };
+    let mut rows = make_rows();
+    rows.prepare_publish_schema().unwrap();
+    check(&mut rows);
+    let reconstructed = make_rows();
+    assert_eq!(
+        reconstructed
+            .session_candidate_generation(&[0x91; 16])
+            .unwrap(),
+        3
     );
 }

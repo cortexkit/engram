@@ -1015,14 +1015,14 @@ expect_message = "a lower or missing head must retain the provisional"
 id = "session-cancel-fences-late-cas"
 guards = "A cancelled candidate cannot commit on delayed delivery"
 file = "engram-worker/src/session_sql_state.rs"
-old = "if rows.candidate_cancelled(seq, &blob_b3)? {"
-new = "if false /* NON-VACUITY BREAK */ && rows.candidate_cancelled(seq, &blob_b3)? {"
+old = "if candidate_generation <= rows.cancelled_through()? {"
+new = "if false /* NON-VACUITY BREAK */ && candidate_generation <= rows.cancelled_through()? {"
 test_file = "engram-worker/src/session_sql_state.rs"
 runner = "cargo"
 package = "engram-worker"
 target = "--lib"
 select = "expected"
-expect_red = ["session_sql_state::cancellation_tests::cancelled_candidate_cannot_arrive_late_and_tombstones_prune_after_head_passes"]
+expect_red = ["session_sql_state::cancellation_tests::cancelled_candidate_generation_fences_late_delivery_with_constant_storage"]
 expect_message = "cancelled candidate must refuse late delivery"
 
 [[control]]
@@ -1201,3 +1201,16 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::uncertain_handoff_tests::session_handoff_resolves_uncertain_renewal_real_worker"]
 expect_message = "handoff must resolve an uncertain renewal"
+
+[[control]]
+id = "session-candidate-generation-monotone"
+guards = "A new holder cannot reuse a generation already cancelled for the session"
+file = "engram-core/src/cloud/rows.rs"
+old = "rows.session_candidate_generation(&session)?"
+new = "0u64 /* NON-VACUITY BREAK */"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::session_candidate_generations_increase_across_holders_and_reconstruction"]
+expect_message = "candidate generations must increase across holders"
