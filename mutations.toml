@@ -895,12 +895,10 @@ guards = "Hold preparation rechecks the purge checkpoint after request admission
 file = "engram-worker/src/session_routes.rs"
 old = '''.in_ownership_transaction(rows, move |page| {
                 require_enrolled(&*page, &authenticated_device)?;
-                page.refuse_receipt_while_purging()?;
-                let effects = rows_sql::prepare_session_settle_hold('''
+                page.refuse_receipt_while_purging()?;'''
 new = '''.in_row_transaction(/* NON-VACUITY BREAK */ rows, move |page| {
                 require_enrolled(&*page, &authenticated_device)?;
-                page.refuse_receipt_while_purging()?;
-                let effects = rows_sql::prepare_session_settle_hold('''
+                page.refuse_receipt_while_purging()?;'''
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
