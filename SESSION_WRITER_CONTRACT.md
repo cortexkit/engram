@@ -144,7 +144,7 @@ After a token CAS, the session object's alarm delivers the CAS to the account ob
 | `outbox_payload_malformed` | the stored CAS body does not decode (`objectId` is null) | none |
 | `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
 | `session_settle_incarnation_mismatch` | the delivery belongs to an earlier account enrollment (`objectId` is null) | none; terminal refusal |
-| `session_settle_candidate_mismatch` | the delivery does not match the holder's exact held `(seq, blob_b3)` candidate (`objectId` is null) | none; terminal refusal |
+| `session_settle_candidate_mismatch` | the delivery does not match the holder's exact held `(seq, blob_b3)` candidate (`objectId` is null) | none; terminal refusal. Once the session head has moved past the entry's sequence, the entry is deleted instead of kept, so it is not listed under `outboxRefused` and does not advance `lastSettledTokenSeq` |
 
 A claim that no delivery ever settles (for example, the writer stopped before its token CAS) is retired the same way when its claim expiry passes.
 
@@ -153,6 +153,26 @@ is intact. Settlement still reports that terminal code for unheld legacy
 deliveries or rows already DeletePending/Deleted; core row tests retain that
 defensive path. The pre-CAS expired-claim scenario now expects the named early
 CAS refusal, remains charged while DeletePending, and refunds only at deletion.
+
+A TokenHeadCas whose union names a still-`Claimed` object (directly or through
+a finalized index) whose claim expiry has passed, or whose claim predates the
+last account key reset, is refused with `409 {"code":"session_root_delete_pending",
+"detail":"claim_expired"}` or `"detail":"claim_generation_superseded"`, unless
+some settlement hold already covers that object. Nothing is recorded or
+forwarded; the writer rebuilds with fresh object ids as for any
+`session_root_delete_pending`.
+
+A SessionRootsAttest is bound to the account enrollment that admitted it. If
+the account is purged and created again under the same id while the request
+waits on its R2 checks, it is refused with
+`409 {"code":"session_attestation_incarnation_mismatch"}` and records nothing.
+The hold updates a TokenHeadCas makes after its forward returns are bound the
+same way and refuse with `409 {"code":"session_hold_incarnation_mismatch"}`.
+
+The session object delivers each holder's outbox entries in sequence order.
+When one holder's entry fails transiently, that holder's later entries wait,
+but other holders' entries are still delivered; the retry delay keeps
+doubling, up to five minutes, while any holder keeps failing.
 
 `SessionRootsAttest` carries the confirmed `token_seq`. The account checks the
 holder's committed hold sequence and its per-device attestation watermark in

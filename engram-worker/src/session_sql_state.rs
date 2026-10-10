@@ -86,6 +86,33 @@ fn outbox_decision_matches(
         .is_some_and(|row| row.account_incarnation == incarnation && row.blob_b3 == blob_b3))
 }
 
+/// True for the account's refusal of an entry whose exact token update no
+/// current settlement hold covers, when this session's head has already moved
+/// past the entry's sequence. Such an entry can never be delivered
+/// successfully: holds are only ever placed for the token a CAS is about to
+/// install, and that sequence is behind the head for good. Whatever the newer
+/// head still names is protected by its own hold and settled by its own entry.
+/// The entry is therefore deleted instead of being kept as a refused entry,
+/// which would otherwise accumulate, payload included, until purge. The
+/// shipped writer does not read the refused entries a lease read lists
+/// (`SESSION_WRITER_CONTRACT.md`, "Settlement refusals"), so nothing it relies
+/// on is lost.
+fn superseded_candidate_refusal(
+    rows: &impl SessionRows,
+    seq: u64,
+    refusals: &[OutboxRefusal],
+) -> std::result::Result<bool, SessionRowsError> {
+    let [OutboxRefusal {
+        object_id: None,
+        code,
+    }] = refusals
+    else {
+        return Ok(false);
+    };
+    Ok(code == "session_settle_candidate_mismatch"
+        && rows.token_head()?.is_some_and(|head| head.seq > seq))
+}
+
 /// Which account and session this object serves. A Durable Object cannot
 /// read back the name it was addressed by, and the alarm that delivers the
 /// outbox has no request to learn it from, so the first request that writes
@@ -391,6 +418,13 @@ impl SessionRows for MemSessionRows {
                 } => {
                     if !outbox_decision_matches(self, *seq, *account_incarnation, *blob_b3)? {
                         return Ok(());
+                    }
+                    if superseded_candidate_refusal(self, *seq, refusals)? {
+                        // Dropped without a refusal record, and without
+                        // counting as settled.
+                        self.outbox.remove(seq);
+                        self.outbox_refusals.remove(seq);
+                        continue;
                     }
                     let effect = if refusals.is_empty() {
                         SessionEffect::RemoveOutbox(*seq)
@@ -836,6 +870,10 @@ pub enum DeliveryOutcome {
 /// up to one R2 head per protected id, so a page stays well inside one
 /// invocation's subrequest budget.
 pub const OUTBOX_DELIVERY_PAGE: usize = 4;
+/// Outbox entries one alarm run reads. More than it delivers: entries of a
+/// holder whose earlier entry failed transiently are skipped without asking
+/// the account object, and the run goes on to other holders' entries.
+pub const OUTBOX_SCAN_ROWS: usize = 4 * OUTBOX_DELIVERY_PAGE;
 const DELIVERY_RETRY_BASE_MS: u64 = 1_000;
 const DELIVERY_RETRY_MAX_MS: u64 = 5 * 60 * 1_000;
 
@@ -860,7 +898,8 @@ pub enum PreparedEntry {
     },
 }
 
-/// The page of outbox entries one alarm run delivers, oldest first.
+/// The entries one alarm run reads, oldest first, and the consecutive
+/// transient failures so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxPlan {
     pub entries: Vec<PreparedEntry>,
@@ -873,7 +912,7 @@ pub fn outbox_plan(
 ) -> std::result::Result<OutboxPlan, SessionRowsError> {
     use engram_core::cloud::session_gateway::TokenCasRequest;
     let entries = rows
-        .pending_outbox(OUTBOX_DELIVERY_PAGE)?
+        .pending_outbox(OUTBOX_SCAN_ROWS)?
         .into_iter()
         .map(|row| {
             let refuse = |code: &str| PreparedEntry::Refuse {
@@ -936,9 +975,16 @@ pub enum AlarmNext {
 /// decision, and in a transaction of this object's own; until then the row
 /// stays and is delivered again, which the account side answers as a no-op
 /// for whatever it already settled. A terminal refusal is recorded beside
-/// the row, which takes it out of the pending set. A transient failure stops
-/// the page and asks for a retry with backoff, so a failing account object
-/// is never called in a loop.
+/// the row, which takes it out of the pending set.
+///
+/// A transient failure holds back only that holder's later entries, so each
+/// holder's entries still settle in sequence order, while other holders'
+/// entries are delivered. One holder whose entry can never settle (for
+/// example a full root set it never attests away) therefore does not stop
+/// the rest of the session. Any transient failure ends the run with a retry
+/// whose delay doubles with every run that has one, so a failing account
+/// object is never called in a loop. At most `OUTBOX_DELIVERY_PAGE` entries
+/// are delivered per run.
 pub async fn drain_outbox<D, A>(
     plan: OutboxPlan,
     mut deliver: D,
@@ -949,6 +995,8 @@ where
     A: AsyncFnMut(Vec<SessionEffect>) -> std::result::Result<(), SessionRowsError>,
 {
     let mut failures = plan.failures;
+    let mut stalled = std::collections::BTreeSet::new();
+    let mut delivered = 0;
     for entry in plan.entries {
         match entry {
             PreparedEntry::Refuse {
@@ -965,47 +1013,61 @@ where
                 }])
                 .await?;
             }
-            PreparedEntry::Deliver(delivery) => match deliver(&delivery).await {
-                DeliveryOutcome::Settled(report) => {
-                    let decided = SessionEffect::DecideOutbox {
-                        seq: delivery.seq,
-                        account_incarnation: delivery.account_incarnation,
-                        blob_b3: delivery.blob_b3,
-                        refusals: report
-                            .refused
-                            .into_iter()
-                            .map(|refusal| OutboxRefusal {
-                                object_id: Some(refusal.object_id),
-                                code: refusal.code,
-                            })
-                            .collect(),
-                    };
-                    let mut effects = vec![decided];
-                    if failures != 0 {
-                        failures = 0;
-                        effects.push(SessionEffect::SetDeliveryFailures(0));
+            PreparedEntry::Deliver(delivery) => {
+                if stalled.contains(&delivery.holder) {
+                    continue;
+                }
+                if delivered == OUTBOX_DELIVERY_PAGE {
+                    break;
+                }
+                delivered += 1;
+                match deliver(&delivery).await {
+                    DeliveryOutcome::Settled(report) => {
+                        let decided = SessionEffect::DecideOutbox {
+                            seq: delivery.seq,
+                            account_incarnation: delivery.account_incarnation,
+                            blob_b3: delivery.blob_b3,
+                            refusals: report
+                                .refused
+                                .into_iter()
+                                .map(|refusal| OutboxRefusal {
+                                    object_id: Some(refusal.object_id),
+                                    code: refusal.code,
+                                })
+                                .collect(),
+                        };
+                        let mut effects = vec![decided];
+                        // The count stays while another holder is still
+                        // failing, so its retries keep backing off.
+                        if failures != 0 && stalled.is_empty() {
+                            failures = 0;
+                            effects.push(SessionEffect::SetDeliveryFailures(0));
+                        }
+                        apply(effects).await?;
                     }
-                    apply(effects).await?;
+                    DeliveryOutcome::Refused(code) => {
+                        apply(vec![SessionEffect::DecideOutbox {
+                            seq: delivery.seq,
+                            account_incarnation: delivery.account_incarnation,
+                            blob_b3: delivery.blob_b3,
+                            refusals: vec![OutboxRefusal {
+                                object_id: None,
+                                code,
+                            }],
+                        }])
+                        .await?;
+                    }
+                    DeliveryOutcome::Transient(_) => {
+                        stalled.insert(delivery.holder);
+                    }
                 }
-                DeliveryOutcome::Refused(code) => {
-                    apply(vec![SessionEffect::DecideOutbox {
-                        seq: delivery.seq,
-                        account_incarnation: delivery.account_incarnation,
-                        blob_b3: delivery.blob_b3,
-                        refusals: vec![OutboxRefusal {
-                            object_id: None,
-                            code,
-                        }],
-                    }])
-                    .await?;
-                }
-                DeliveryOutcome::Transient(_) => {
-                    failures = failures.saturating_add(1);
-                    apply(vec![SessionEffect::SetDeliveryFailures(failures)]).await?;
-                    return Ok(AlarmNext::RetryAfter(delivery_retry_delay(failures)));
-                }
-            },
+            }
         }
+    }
+    if !stalled.is_empty() {
+        failures = failures.saturating_add(1);
+        apply(vec![SessionEffect::SetDeliveryFailures(failures)]).await?;
+        return Ok(AlarmNext::RetryAfter(delivery_retry_delay(failures)));
     }
     Ok(AlarmNext::PageDone)
 }
@@ -1474,7 +1536,12 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                     if !outbox_decision_matches(self, *seq, *account_incarnation, *blob_b3)? {
                         return Ok(());
                     }
-                    if refusals.is_empty() {
+                    if superseded_candidate_refusal(self, *seq, refusals)? {
+                        // Dropped without a refusal record, and without
+                        // counting as settled.
+                        self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
+                        self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                    } else if refusals.is_empty() {
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
                         let settled = self.last_settled_token_seq()?.map_or(*seq, |current| current.max(*seq));
@@ -1755,7 +1822,8 @@ pub(crate) mod sql_fact_row_tests {
         delivery_retry_delay, drain_outbox, lease_status, outbox_plan, process_session_request,
         AlarmNext, DeliveryOutcome, MemSessionRows, OutboxRefusal, PreparedEntry, SessionEffect,
         SessionIdentity, SessionOutboxRefusalRow, SessionOutboxRow, SessionRequest, SessionRows,
-        SessionRowsError, SettleDelivery, SqlSessionRows, OUTBOX_DELIVERY_PAGE,
+        SessionRowsError, SessionTokenHeadRow, SettleDelivery, SqlSessionRows,
+        OUTBOX_DELIVERY_PAGE, OUTBOX_SCAN_ROWS,
     };
     use crate::account_do::rows_sql::{SqlBackend, SqlParam};
     use engram_core::cloud::gateway::SESSION_ATTEST_DEVICE_CAP;
@@ -2764,6 +2832,137 @@ pub(crate) mod sql_fact_row_tests {
         a_transient_failure_keeps_the_entry_and_backs_off(sql_rows().1);
     }
 
+    fn a_stalled_holder_does_not_block_others(rows: impl SessionRows) {
+        const OTHER: [u8; 16] = [0x45; 16];
+        let mut rows = with_outbox(rows, &[]);
+        for (seq, holder) in [(0, HOLDER), (1, HOLDER), (2, OTHER), (3, OTHER)] {
+            rows.apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
+                seq,
+                payload: token_payload(SESSION, holder, vec![TAIL]),
+            })])
+            .unwrap();
+        }
+        let rows = std::cell::RefCell::new(rows);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        let answer = |delivery: &SettleDelivery| {
+            delivered.borrow_mut().push(delivery.seq);
+            if delivery.holder == HOLDER {
+                DeliveryOutcome::Transient("roots full".into())
+            } else {
+                settled()
+            }
+        };
+        assert_eq!(run_page(&rows, answer), AlarmNext::RetryAfter(1_000));
+        assert_eq!(
+            delivered.take(),
+            vec![0, 2, 3],
+            "another holder's entries must be delivered past a failing holder, in order"
+        );
+        fn pending<R: SessionRows>(rows: &std::cell::RefCell<R>) -> Vec<u64> {
+            rows.borrow()
+                .pending_outbox(8)
+                .unwrap()
+                .iter()
+                .map(|row| row.seq)
+                .collect()
+        }
+        assert_eq!(pending(&rows), vec![0, 1]);
+        assert_eq!(rows.borrow().last_settled_token_seq(), Ok(Some(3)));
+        // The failing holder keeps backing off; it is not retried in a loop.
+        assert_eq!(run_page(&rows, answer), AlarmNext::RetryAfter(2_000));
+        assert_eq!(delivered.take(), vec![0]);
+        assert_eq!(rows.borrow().delivery_failures(), Ok(2));
+        // A run delivers at most one page even when nothing fails.
+        for seq in 4..10 {
+            rows.borrow_mut()
+                .apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                    account_incarnation: [1; 16],
+                    blob_b3: [2; 32],
+                    seq,
+                    payload: token_payload(SESSION, OTHER, vec![TAIL]),
+                })])
+                .unwrap();
+        }
+        assert_eq!(
+            run_page(&rows, |delivery| {
+                delivered.borrow_mut().push(delivery.seq);
+                settled()
+            }),
+            AlarmNext::PageDone
+        );
+        assert_eq!(delivered.take(), vec![0, 1, 4, 5]);
+        assert_eq!(rows.borrow().delivery_failures(), Ok(0));
+        assert_eq!(pending(&rows), vec![6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_transiently_failing_holder_does_not_block_other_holders() {
+        a_stalled_holder_does_not_block_others(MemSessionRows::default());
+        a_stalled_holder_does_not_block_others(sql_rows().1);
+    }
+
+    fn superseded_candidate_refusals_are_dropped(rows: impl SessionRows) {
+        let mut rows = with_outbox(rows, &[1, 2, 3]);
+        rows.apply(&[SessionEffect::SetTokenHead(SessionTokenHeadRow {
+            object_id: [1; 16],
+            seq: 3,
+            blob_b3: [3; 32],
+            header_hash: [4; 32],
+        })])
+        .unwrap();
+        let rows = std::cell::RefCell::new(rows);
+        let next = run_page(&rows, |delivery| {
+            DeliveryOutcome::Refused(
+                if delivery.seq == 2 {
+                    "session_settle_incarnation_mismatch"
+                } else {
+                    "session_settle_candidate_mismatch"
+                }
+                .into(),
+            )
+        });
+        assert_eq!(next, AlarmNext::PageDone);
+        let rows = rows.into_inner();
+        assert_eq!(
+            rows.outbox(1),
+            Ok(None),
+            "a superseded candidate refusal must not keep its entry"
+        );
+        assert!(
+            rows.outbox(2).unwrap().is_some(),
+            "other terminal refusals keep their entry"
+        );
+        assert!(
+            rows.outbox(3).unwrap().is_some(),
+            "a refusal for the current head keeps its entry"
+        );
+        assert_eq!(
+            rows.outbox_refusals(8)
+                .unwrap()
+                .iter()
+                .map(|row| row.seq)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(
+            rows.last_settled_token_seq(),
+            Ok(None),
+            "a dropped refusal never counts as settled"
+        );
+        assert!(rows.pending_outbox(8).unwrap().is_empty());
+        let status = lease_status(&rows, 1, None, true).unwrap();
+        assert_eq!(status["outboxRefused"][0]["seq"], 2);
+        assert_eq!(status["outboxRefused"][1]["seq"], 3);
+    }
+
+    #[test]
+    fn a_superseded_candidate_refusal_is_dropped_not_kept() {
+        superseded_candidate_refusals_are_dropped(MemSessionRows::default());
+        superseded_candidate_refusals_are_dropped(sql_rows().1);
+    }
+
     #[test]
     fn settlement_register_advances_only_with_successful_outbox_delete() {
         fn check(rows: impl SessionRows) {
@@ -2921,7 +3120,7 @@ pub(crate) mod sql_fact_row_tests {
 
     #[test]
     fn a_page_is_bounded_and_pending_reads_follow_the_oracle() {
-        let seqs: Vec<u64> = (0..10).collect();
+        let seqs: Vec<u64> = (0..20).collect();
         let mem = with_outbox(MemSessionRows::default(), &seqs);
         let sql = with_outbox(sql_rows().1, &seqs);
         let refuse = SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
@@ -2948,9 +3147,11 @@ pub(crate) mod sql_fact_row_tests {
         );
         assert_eq!(sql.outbox_refusals(8), mem.outbox_refusals(8));
         assert_eq!(sql.identity(), mem.identity());
+        // A run reads a bounded window, wider than the page it delivers, so
+        // it can pass over the entries of a holder that is failing.
         assert_eq!(
             outbox_plan(&sql, &identity()).unwrap().entries.len(),
-            OUTBOX_DELIVERY_PAGE
+            OUTBOX_SCAN_ROWS
         );
         // Removing a refused entry removes its refusal with it.
         for rows in [&mut mem as &mut dyn SessionRows, &mut sql] {

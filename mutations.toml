@@ -1468,3 +1468,31 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["reclamation_scheduler::hold_admission_does_not_revive_expired_or_superseded_claims"]
 expect_message = "an expired unheld claim must not be held again"
+
+[[control]]
+id = "session-outbox-holder-isolation"
+guards = "A holder whose settlement keeps failing transiently does not block other holders' outbox entries"
+file = "engram-worker/src/session_sql_state.rs"
+old = "if stalled.contains(&delivery.holder) {"
+new = "if !stalled.is_empty() { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::a_transiently_failing_holder_does_not_block_other_holders"]
+expect_message = "another holder's entries must be delivered past a failing holder, in order"
+
+[[control]]
+id = "session-outbox-drops-superseded-candidate-refusal"
+guards = "A candidate-mismatch refusal for a sequence behind the session head deletes its outbox entry instead of keeping it"
+file = "engram-worker/src/session_sql_state.rs"
+old = "&& rows.token_head()?.is_some_and(|head| head.seq > seq))"
+new = "&& false) // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::a_superseded_candidate_refusal_is_dropped_not_kept"]
+expect_message = "a superseded candidate refusal must not keep its entry"
