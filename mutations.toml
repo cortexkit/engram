@@ -745,8 +745,8 @@ expect_message = "a synced root must persist head, sequence and generation atomi
 id = "session-terminal-refusal-keeps-outbox"
 guards = "A terminal settlement refusal keeps its outbox entry and cannot acknowledge or redeliver it"
 file = "engram-worker/src/session_sql_state.rs"
-old = "let decided = if report.refused.is_empty() {"
-new = "let decided = if true || report.refused.is_empty() { // NON-VACUITY BREAK"
+old = ".map(|refusal| OutboxRefusal {"
+new = ".filter(|_| false /* NON-VACUITY BREAK */).map(|refusal| OutboxRefusal {"
 test_file = "engram-worker/src/session_sql_state.rs"
 runner = "cargo"
 package = "engram-worker"
@@ -1127,8 +1127,11 @@ expect_message = "documented hold set cap must match MAX_PROTECTED_UNION"
 id = "session-settlement-promotion-monotone"
 guards = "Old settlement cannot replace a newer committed head's hold metadata"
 file = "engram-core/src/cloud/rows.rs"
-old = "&& hold.committed.as_ref().is_none_or(|token| token.seq < seq)"
-new = "&& (true /* NON-VACUITY BREAK */ || hold.committed.as_ref().is_none_or(|token| token.seq < seq))"
+old = '''&& hold
+            .committed
+            .as_ref()
+            .is_none_or(|token| token.seq < candidate.0)'''
+new = "&& true /* NON-VACUITY BREAK */"
 test_file = "engram-core/src/cloud/rows.rs"
 runner = "cargo"
 package = "engram-core"
@@ -1196,10 +1199,8 @@ expect_message = "different candidate must cancel the unforwarded provisional an
 id = "session-deletion-family-rebuild-code"
 guards = "Expired index descendants trigger one fresh writer rebuild instead of an endless retry"
 file = "engram-worker/src/session_routes.rs"
-old = '''if matches!(
-            detail.as_str(),'''
-new = '''if false /* NON-VACUITY BREAK */ && matches!(
-            detail.as_str(),'''
+old = "if deletion_family_refusal(detail) {"
+new = "if false /* NON-VACUITY BREAK */ && deletion_family_refusal(detail) {"
 test_file = "engram-module/src/main.rs"
 runner = "cargo"
 package = "engram-module"
