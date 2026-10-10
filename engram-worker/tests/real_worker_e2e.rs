@@ -8618,6 +8618,8 @@ fn edge_test_controls_require_binding(_: &ScenarioMutex<WorkerHarness>) -> Resul
         serde_json::json!({"operation":"generation_delete","device":account.pseudonym,"rank":1}),
         serde_json::json!({"operation":"reconstruction_begin","account_generation":1,"episode_seq":1,"payload":{"object_id":([1;16]),"object_type":1,"wire_len":100,"wire_b3":([2;32])}}),
         serde_json::json!({"operation":"reconstruction_reattest","device":account.pseudonym,"rank":1,"entry":([1;16]),"object_id":([1;16]),"pin_id":([1;16]),"expires_at":now_ms()+1000}),
+        serde_json::json!({"operation":"reconstruction_unfreeze"}),
+        serde_json::json!({"operation":"reconstruction_reclaim","object_id":([1;16])}),
     ] {
         assert_refusal(
             &account

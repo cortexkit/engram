@@ -2453,3 +2453,50 @@ fn cancelled_refusal_releases_only_exact_provisional_even_with_lower_head() {
     check(&mut MemRows::new());
     check(&mut account_rows());
 }
+
+#[test]
+fn reconstructed_unknown_without_session_provenance_remains_protected() {
+    use engram_core::cloud::reconstruction::{
+        admit_reconstructed_payload, reclaim_after_reconstruction, ReconstructionError,
+        SurvivingPayload,
+    };
+    fn check(rows: &mut impl AccountRows) {
+        let id = [0xea; 16];
+        let effects = admit_reconstructed_payload(
+            rows,
+            SurvivingPayload {
+                object_id: id,
+                object_type: 1,
+                wire_len: 40,
+                wire_b3: [7; 32],
+            },
+            None,
+            T0,
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        // An inactive generation support row supplies the generation reference
+        // required by claim_delete, but no recovered session ownership. With
+        // no active references or pins, ordinary deletion is otherwise allowed;
+        // that does not prove a surviving session no longer needs the object.
+        rows.apply(&[Effect::InsertSupport(SupportRow {
+            device: DEVICE,
+            rank: 1,
+            object_id: id,
+            active_entries: 0,
+        })])
+        .unwrap();
+        assert!(engram_core::cloud::reclamation::claim_delete(rows, id, T0 + PAST_GRACE).is_ok());
+        let before = rows.object(&id).unwrap();
+        let bytes = rows.registers().unwrap().used_bytes;
+        assert!(
+            matches!(reclaim_after_reconstruction(rows, id, T0 + PAST_GRACE), Err(ReconstructionError::Rows(RowsError::Conflict(code))) if code == "reconstruction_session_provenance_unknown"),
+            "missing session provenance must preserve reconstructed inventory"
+        );
+        assert_eq!(rows.object(&id).unwrap(), before);
+        assert!(rows.delete_claim(&id).unwrap().is_none());
+        assert_eq!(rows.registers().unwrap().used_bytes, bytes);
+    }
+    check(&mut MemRows::new());
+    check(&mut account_rows());
+}

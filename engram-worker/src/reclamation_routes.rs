@@ -405,6 +405,9 @@ mod tests {
 }
 
 fn scheduler_owned(request: &ReclamationRequest) -> bool {
+    // The caller admits these operations only with the runtime-test binding.
+    // Account Durable Object reconstruction is disabled in production until
+    // recovery can tell which inventory objects surviving sessions still need.
     matches!(
         request,
         ReclamationRequest::Demote { .. }
@@ -413,6 +416,8 @@ fn scheduler_owned(request: &ReclamationRequest) -> bool {
             | ReclamationRequest::GenerationDelete { .. }
             | ReclamationRequest::ReconstructionBegin { .. }
             | ReclamationRequest::ReconstructionReattest { .. }
+            | ReclamationRequest::ReconstructionUnfreeze
+            | ReclamationRequest::ReconstructionReclaim { .. }
     )
 }
 

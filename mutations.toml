@@ -17,6 +17,34 @@ prebuild = [
 ]
 
 [[control]]
+id = "reconstruction-production-gate"
+guards = "All reconstruction operations are disabled without the runtime-test binding"
+file = "engram-worker/src/reclamation_routes.rs"
+old = '''            | ReclamationRequest::ReconstructionUnfreeze
+            | ReclamationRequest::ReconstructionReclaim { .. }'''
+new = '''            /* NON-VACUITY BREAK */'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["edge_test_controls_require_binding"]
+expect_message = "test control disabled"
+
+[[control]]
+id = "reconstruction-missing-session-provenance"
+guards = "Generation-only reattestation never authorizes deletion of session-unknown reconstructed inventory"
+file = "engram-core/src/cloud/reconstruction.rs"
+old = "if object.state == ObjectState::ProtectedUnknown && object.session_provenance.is_none() {"
+new = "if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::reconstructed_unknown_without_session_provenance_remains_protected"]
+expect_message = "missing session provenance must preserve reconstructed inventory"
+
+
+[[control]]
 id = "session-settlement-exact-candidate"
 guards = "Settlement and hold release distinguish tokens at the same sequence"
 file = "engram-core/src/cloud/rows.rs"

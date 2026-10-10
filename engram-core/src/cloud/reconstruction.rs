@@ -426,7 +426,8 @@ pub fn reclaim_after_reconstruction<S: AccountRows>(
     if rows.task(TaskKind::Freeze)?.is_some() {
         return Err(ReconstructionError::ReclamationFrozen);
     }
-    rows.object(&object_id)?
+    let object = rows
+        .object(&object_id)?
         .ok_or(ReconstructionError::UnknownObject)?;
     let mut after = None;
     loop {
@@ -440,6 +441,13 @@ pub fn reclaim_after_reconstruction<S: AccountRows>(
             break;
         };
         after = Some(next);
+    }
+    // Reattestation rebuilds publication-generation references and restore pins,
+    // not the references in surviving session objects' token heads. An inventory
+    // row with no recovered session owner must stay protected even after those
+    // generation pins expire: their absence cannot prove no session needs it.
+    if object.state == ObjectState::ProtectedUnknown && object.session_provenance.is_none() {
+        return Err(RowsError::Conflict("reconstruction_session_provenance_unknown".into()).into());
     }
     Ok(crate::cloud::reclamation::claim_delete(
         rows, object_id, now_ms,
