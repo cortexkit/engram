@@ -3312,8 +3312,9 @@ fn age_clock(connection: &Connection, by_ms: u64) -> Result<(), String> {
     }
     let has_progress = connection.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_session_claim_expiry_sweep'",[], |_| Ok(true)).optional().map_err(|error| error.to_string())?.unwrap_or(false);
     if has_progress {
-        // The sweep compares its persisted wake and expiry cursor with the
-        // same clock as object claims. Age both so fixtures actually expire.
+        // The expiry sweep stores its next wake time and its cursor as claim
+        // timestamps. Shift them back with the object claims, or the aged
+        // claims stay behind the cursor and never expire in the fixture.
         connection.execute("UPDATE v2_session_claim_expiry_sweep SET value=json_set(value,'$.wake_at',MAX(0,json_extract(value,'$.wake_at')-?1),'$.after[0]',MAX(0,json_extract(value,'$.after[0]')-?1))",params![by]).map_err(|error| error.to_string())?;
     }
     Ok(())

@@ -4640,8 +4640,9 @@ impl EngramStore {
             if let Some(plan) = &plan {
                 let union: Option<(Vec<u8>, u64)> = conn.query_row("SELECT token_object_id,token_seq FROM session_protected_unions WHERE session_ref=?1", params![session_ref], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
                 if let Some(stored) = union {
-                    // The envelope wire tag for Token is 4; the store has no
-                    // dependency on the envelope implementation.
+                    // Token objects carry wire tag 4 in the envelope header.
+                    // The number is used directly so this store crate does not
+                    // depend on the envelope implementation.
                     let token = plan.objects.iter().find(|object| object.object_type == 4).ok_or_else(|| store_conflict("root_rebuild_pending_token_missing"))?;
                     if stored != (token.object_id.to_vec(), plan.token_seq) { return Err(store_conflict("root_rebuild_union_binding_mismatch")); }
                     // The refused pending fold saved this token's protected
