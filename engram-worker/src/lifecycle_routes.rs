@@ -1091,6 +1091,50 @@ mod bootstrap_usage_tests {
     use rows_sql::MemRows;
 
     #[test]
+    fn identical_genesis_after_purge_mints_a_new_account_incarnation() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let record = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &key,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [3; 16],
+                keyset_id: [4; 16],
+                device_pseudonym: [5; 16],
+                recovery_authority_pubkey: key.verifying_key().to_bytes(),
+                bmk_commitment: [6; 32],
+                wrapper_locator: [1; 32],
+                ts: 1,
+            },
+        );
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut rows = MemRows::new();
+            let effects = lifecycle_effects(
+                &rows,
+                [3; 16],
+                LifecycleRequest::GenesisCreate {
+                    account_generation: 1,
+                    quota_bytes: 1000,
+                    device: [5; 16],
+                    control_head: engram_core::control::record_hash(&record),
+                    control_record: engram_core::control::record_to_bytes(&record),
+                },
+            )
+            .unwrap();
+            rows.apply(&effects).unwrap();
+            let incarnation = rows.registers().unwrap().account_incarnation;
+            assert_ne!(incarnation, [0; 16]);
+            assert_ne!(
+                previous,
+                Some(incarnation),
+                "every enrollment must mint a new incarnation"
+            );
+            previous = Some(incarnation);
+        }
+    }
+
+    #[test]
     fn genesis_preserves_starting_usage_when_adding_bootstrap_wrappers() {
         let mut rows = MemRows::new();
         let mut registers = rows.registers().unwrap();
