@@ -5400,6 +5400,81 @@ fn session_fixture_sealed_slab_size(size: usize) -> u64 {
     .len() as u64
 }
 
+/// Checks that a fold claimed its objects as one claim set, given every
+/// `session_claim_batch` body the proxy saw while the fold ran and the ids of
+/// the objects the fold PUT.
+///
+/// The fold sends one claim batch covering all of its uploads. Further batches
+/// can still appear in that window, and they are correct as long as they repeat
+/// the very same claims:
+/// - a resend of the identical body after a lost reply or a 502/504
+///   (`session_claim_batch` is replayable, see `session_operation_replays` in
+///   engram-module/src/cloud.rs);
+/// - the fold claiming its batch again for a fresh receipt when an upload could
+///   outlast the current one (`put_session_fold_batch`);
+/// - the lease renewal timer's claim refresh (`refresh_writer_claims` in
+///   engram-module/src/main.rs), which renews the claims of every journaled,
+///   unsettled fold publication. The fold journals its publication before it
+///   claims, and records the claims' expiry only after all of its uploads
+///   finish, so a renewal tick that lands while the fold is in flight sees those
+///   objects as due and claims them again, with a new expiry and in object-id
+///   order. The timer ticks again after a third of the lease's remaining
+///   lifetime, about every ten seconds in this test; under suite load the fold
+///   runs longer and a tick lands inside it more often.
+///
+/// All of these change at most each claim's expiry and the order of the claims.
+/// A fold that split its objects across batches would instead show two
+/// different claim sets, which is what this check refuses.
+fn assert_session_fold_claims_once(batches: &[&Value], puts: &BTreeSet<String>) {
+    // A claim without its expiry: the binding a resend or renewal must repeat.
+    let claim_set = |body: &Value| -> BTreeSet<String> {
+        body["claims"]
+            .as_array()
+            .expect("claim batch carries a claims array")
+            .iter()
+            .map(|claim| {
+                let mut binding = claim.clone();
+                binding
+                    .as_object_mut()
+                    .expect("claim is an object")
+                    .remove("claim_expiry")
+                    .expect("claim carries an expiry");
+                binding.to_string()
+            })
+            .collect()
+    };
+    let sets: BTreeSet<_> = batches.iter().map(|body| claim_set(body)).collect();
+    assert_eq!(
+        sets.len(),
+        1,
+        "fold claims all objects in one claim set, not split across batches: {batches:#?}"
+    );
+    let claimed: BTreeSet<String> = batches[0]["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| {
+            claim["object_id"]
+                .as_str()
+                .expect("hex object id")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        &claimed, puts,
+        "the fold's one claim set covers exactly the objects it uploads"
+    );
+    let resends = batches[1..]
+        .iter()
+        .filter(|body| **body == batches[0])
+        .count();
+    eprintln!(
+        "fold claim batches: {} sent, one claim set, {resends} identical resend(s), {} renewal(s) of the same claims",
+        batches.len(),
+        batches.len() - 1 - resends
+    );
+}
+
 fn assert_session_fold_transfer(
     requests: &[ProxiedRequest],
     old: &engram_core::commit::SessionCommit,
@@ -5455,7 +5530,7 @@ fn assert_session_fold_transfer(
     let mut slab_put = 0;
     let mut control = 0;
     let mut chunks = 0;
-    let mut batches = 0;
+    let mut claim_batches: Vec<&Value> = Vec::new();
     let mut commit_download = 0;
     let mut index_download = 0;
     for request in requests {
@@ -5503,12 +5578,12 @@ fn assert_session_fold_transfer(
             .is_some_and(|b| b["operation"] == "lease_renew")
         {
             control += request.request_body_bytes;
-            if request
+            if let Some(body) = request
                 .json_body
                 .as_ref()
-                .is_some_and(|b| b["operation"] == "session_claim_batch")
+                .filter(|b| b["operation"] == "session_claim_batch")
             {
-                batches += 1;
+                claim_batches.push(body);
             }
         }
     }
@@ -5516,7 +5591,7 @@ fn assert_session_fold_transfer(
         chunks, rows,
         "membership row encoding is exactly 17 bytes per child"
     );
-    assert_eq!(batches, 1, "fold claims all objects in one batch");
+    assert_session_fold_claims_once(&claim_batches, &puts);
     assert!(
         slab_put <= allowance,
         "slab upload {slab_put} > sealed allowance {allowance}"
