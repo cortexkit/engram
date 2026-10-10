@@ -2565,3 +2565,68 @@ fn reseed_does_not_retire_a_claim_held_by_a_committed_head() {
     check(&mut mem);
     check(&mut account_rows());
 }
+
+#[test]
+fn a_1024_id_hold_write_binds_at_most_90_parameters_per_statement() {
+    let backend = Arc::new(Sqlite::new());
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::clone(&backend),
+        RequestCounters::new(Arc::new(InstanceGauge::new("hold-bind-cap".into()))),
+    ));
+    rows.prepare_publish_schema().unwrap();
+    let ids = (0u64..1024)
+        .map(|n| {
+            let mut id = [0; 16];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            id
+        })
+        .collect::<Vec<_>>();
+    let hold = SessionSettleHold {
+        session_ref: [0xe3; 16],
+        holder: DEVICE,
+        committed: Some(SessionHoldToken {
+            candidate_generation: 1,
+            seq: 1,
+            blob_b3: [1; 32],
+            roots: ids[..512].to_vec(),
+        }),
+        provisional: Some(SessionHoldToken {
+            candidate_generation: 2,
+            seq: 2,
+            blob_b3: [2; 32],
+            roots: ids[512..].to_vec(),
+        }),
+    };
+    backend.executed.lock().unwrap().clear();
+    rows.apply(&[Effect::SetSessionSettleHold(hold.clone())])
+        .unwrap();
+    let statements = backend.executed.lock().unwrap().clone();
+    let inserts = statements
+        .iter()
+        .filter(|sql| sql.starts_with("INSERT OR IGNORE INTO v2_session_hold_roots"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inserts.len(),
+        35,
+        "1024 hold roots must be split into 30-row writes"
+    );
+    assert!(
+        statements.iter().all(|sql| sql.matches('?').count() <= 90),
+        "every hold write must respect the SQL bind cap"
+    );
+    assert_eq!(
+        inserts
+            .iter()
+            .map(|sql| sql.matches('?').count())
+            .sum::<usize>(),
+        3072
+    );
+    assert_eq!(
+        rows.session_settle_hold(&hold.session_ref, &DEVICE)
+            .unwrap(),
+        Some(hold)
+    );
+    for id in ids {
+        assert!(rows.session_hold_protected(&id).unwrap());
+    }
+}

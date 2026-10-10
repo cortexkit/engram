@@ -17,6 +17,20 @@ prebuild = [
 ]
 
 [[control]]
+id = "session-hold-root-bind-cap"
+guards = "A 1024-root hold is written with at most 90 SQL bind parameters in each statement"
+file = "engram-worker/src/rows_sql.rs"
+old = "for chunk in values.chunks(SQL_BIND_PARAM_CAP / columns) {"
+new = "for chunk in values.chunks(values.len()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::a_1024_id_hold_write_binds_at_most_90_parameters_per_statement"]
+expect_message = "1024 hold roots must be split into 30-row writes"
+
+
+[[control]]
 id = "reseed-preserves-accepted-head-claims"
 guards = "A generation change cannot retire a claim protected by an accepted session head"
 file = "engram-core/src/cloud/rows.rs"
