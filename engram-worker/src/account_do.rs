@@ -149,11 +149,12 @@ pub struct EngramAccountDo {
     test_followup_capture_pause: TestPause,
     test_session_hold_prepare_pause: TestPause,
     test_session_hold_promote_pause: TestPause,
-    test_session_forward_pause: TestPause,
-    /// The session whose forwards `test_session_forward_pause` holds, and
-    /// how many forwards to it have reached the pause since it was armed.
-    test_session_forward_pause_session: Cell<Option<[u8; 16]>>,
-    test_session_forward_entrants: Cell<u64>,
+    /// Holds a forward to an armed session after it has passed the purge
+    /// gate and been admitted, before it reaches the session object.
+    test_session_forward_pause: SessionPause,
+    /// Holds a forward to an armed session after the request was admitted,
+    /// before it asks the purge gate.
+    test_session_admitted_pause: SessionPause,
     test_session_attest_head_pause: TestPause,
     test_purge_sessions_pause: TestPause,
     test_followup_drain_pause: TestPause,
@@ -174,6 +175,24 @@ pub struct EngramAccountDo {
 struct TestPause {
     armed: Cell<bool>,
     entered: Cell<bool>,
+}
+
+/// Where in `forward_session` a test can hold a forward.
+#[derive(Clone, Copy)]
+pub(super) enum SessionPauseStage {
+    /// Before the forward asks the purge gate.
+    Admitted,
+    /// After the forward passed the gate and its admission transaction.
+    Forward,
+}
+
+/// A test pause for forwards to some sessions: the sessions it holds, and
+/// how many forwards to them have reached it since it was armed.
+#[derive(Default)]
+struct SessionPause {
+    pause: TestPause,
+    sessions: RefCell<Vec<[u8; 16]>>,
+    entrants: Cell<u64>,
 }
 
 impl TestPause {
@@ -206,15 +225,29 @@ impl EngramAccountDo {
         Ok(())
     }
 
-    /// Test-only: hold a forward to the armed session after it has taken its
-    /// locks and before it reaches the session object, counting each one.
-    pub(super) async fn session_forward_test_pause(&self, session_ref: [u8; 16]) -> Result<()> {
-        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok()
-            && self.test_session_forward_pause_session.get() == Some(session_ref)
-        {
-            self.test_session_forward_entrants
-                .set(self.test_session_forward_entrants.get() + 1);
-            self.test_session_forward_pause.wait().await?;
+    /// Test-only: hold a forward to an armed session at `stage`, counting
+    /// each one.
+    ///
+    /// Without the test binding this returns `Ok` at once, before reading
+    /// any state: production config (`wrangler.toml` `[vars]`, and the
+    /// secrets) never sets `TEST_ROW_COUNTERS`. The pause can only be armed
+    /// through `/test-usage`, which is refused without the same binding, so
+    /// even with it set an unarmed pause returns `Ok` without waiting.
+    pub(super) async fn session_forward_test_pause(
+        &self,
+        stage: SessionPauseStage,
+        session_ref: [u8; 16],
+    ) -> Result<()> {
+        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_err() {
+            return Ok(());
+        }
+        let pause = match stage {
+            SessionPauseStage::Admitted => &self.test_session_admitted_pause,
+            SessionPauseStage::Forward => &self.test_session_forward_pause,
+        };
+        if pause.sessions.borrow().contains(&session_ref) {
+            pause.entrants.set(pause.entrants.get() + 1);
+            pause.pause.wait().await?;
         }
         Ok(())
     }
@@ -352,9 +385,8 @@ impl DurableObject for EngramAccountDo {
             test_followup_capture_pause: TestPause::default(),
             test_session_hold_prepare_pause: TestPause::default(),
             test_session_hold_promote_pause: TestPause::default(),
-            test_session_forward_pause: TestPause::default(),
-            test_session_forward_pause_session: Cell::new(None),
-            test_session_forward_entrants: Cell::new(0),
+            test_session_forward_pause: SessionPause::default(),
+            test_session_admitted_pause: SessionPause::default(),
             test_session_attest_head_pause: TestPause::default(),
             test_purge_sessions_pause: TestPause::default(),
             test_followup_drain_pause: TestPause::default(),
@@ -685,20 +717,41 @@ impl EngramAccountDo {
         let body = req.json::<serde_json::Value>().await?;
         match body["op"].as_str() {
             Some("session_forward_pause") => {
+                // `stage` is "admitted" (before the purge gate) or, by
+                // default, "forward" (after it). `session` arms one session,
+                // `sessions` several.
+                let pause = match body["stage"].as_str() {
+                    Some("admitted") => &self.test_session_admitted_pause,
+                    _ => &self.test_session_forward_pause,
+                };
                 if let Some(armed) = body["armed"].as_bool() {
                     if armed {
-                        let session: [u8; 16] = serde_json::from_value(body["session"].clone())?;
-                        self.test_session_forward_pause_session.set(Some(session));
-                        self.test_session_forward_entrants.set(0);
-                        self.test_session_forward_pause.entered.set(false);
+                        let sessions: Vec<[u8; 16]> = if body["sessions"].is_array() {
+                            serde_json::from_value(body["sessions"].clone())?
+                        } else {
+                            vec![serde_json::from_value(body["session"].clone())?]
+                        };
+                        *pause.sessions.borrow_mut() = sessions;
+                        pause.entrants.set(0);
+                        pause.pause.entered.set(false);
                     } else {
-                        self.test_session_forward_pause_session.set(None);
+                        pause.sessions.borrow_mut().clear();
                     }
-                    self.test_session_forward_pause.armed.set(armed);
+                    pause.pause.armed.set(armed);
                 }
                 Response::from_json(&serde_json::json!({
-                    "entrants": self.test_session_forward_entrants.get(),
-                    "armed": self.test_session_forward_pause.armed.get(),
+                    "entrants": pause.entrants.get(),
+                    "armed": pause.pause.armed.get(),
+                }))
+            }
+            Some("session_forward_state") => {
+                // What the purge gate and the per-session forward locks hold
+                // right now, so a test can tell where requests are waiting.
+                let (in_flight, purge_holds_gate) = self.session_purge_gate.state();
+                Response::from_json(&serde_json::json!({
+                    "in_flight": in_flight,
+                    "purge_holds_gate": purge_holds_gate,
+                    "locked_sessions": self.session_forward_locks.tracked(),
                 }))
             }
             Some("purge_pause") => {

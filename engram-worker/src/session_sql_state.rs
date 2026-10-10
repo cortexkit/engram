@@ -191,6 +191,17 @@ pub enum SessionEffect {
     /// Record how far the delivery alarm's walk over pending entries has
     /// reached. The default value clears it.
     SetOutboxSweep(OutboxSweep),
+    /// Record that the outbox sweep numbered `epoch` has blocked `holder`
+    /// (see `OutboxSweep`).
+    BlockOutboxHolder {
+        epoch: u64,
+        holder: [u8; 16],
+    },
+    /// Delete up to `OUTBOX_BLOCKED_PRUNE_ROWS` blocked-holder records of
+    /// sweeps numbered below `before_epoch`, oldest first.
+    PruneOutboxBlocked {
+        before_epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +269,14 @@ pub trait SessionRows {
     ) -> std::result::Result<Vec<SessionOutboxRow>, SessionRowsError>;
     /// Where the delivery alarm's walk over the pending entries has reached.
     fn outbox_sweep(&self) -> std::result::Result<OutboxSweep, SessionRowsError>;
+    /// Whether the outbox sweep numbered `epoch` has blocked `holder`.
+    fn outbox_holder_blocked(
+        &self,
+        epoch: u64,
+        holder: &[u8; 16],
+    ) -> std::result::Result<bool, SessionRowsError>;
+    /// Whether the outbox sweep numbered `epoch` has blocked any holder.
+    fn outbox_any_holder_blocked(&self, epoch: u64) -> std::result::Result<bool, SessionRowsError>;
     /// The oldest terminally refused outbox entries, at most `limit`.
     fn outbox_refusals(
         &self,
@@ -292,6 +311,8 @@ pub struct MemSessionRows {
     pub delivery_failures: u32,
     pub last_settled_token_seq: Option<u64>,
     pub outbox_sweep: OutboxSweep,
+    /// Blocked holders of outbox sweeps, as (sweep epoch, holder).
+    pub outbox_blocked: std::collections::BTreeSet<(u64, [u8; 16])>,
 }
 
 impl SessionRows for MemSessionRows {
@@ -366,6 +387,22 @@ impl SessionRows for MemSessionRows {
 
     fn outbox_sweep(&self) -> std::result::Result<OutboxSweep, SessionRowsError> {
         Ok(self.outbox_sweep.clone())
+    }
+
+    fn outbox_holder_blocked(
+        &self,
+        epoch: u64,
+        holder: &[u8; 16],
+    ) -> std::result::Result<bool, SessionRowsError> {
+        Ok(self.outbox_blocked.contains(&(epoch, *holder)))
+    }
+
+    fn outbox_any_holder_blocked(&self, epoch: u64) -> std::result::Result<bool, SessionRowsError> {
+        Ok(self
+            .outbox_blocked
+            .range((epoch, [0; 16])..=(epoch, [0xFF; 16]))
+            .next()
+            .is_some())
     }
 
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
@@ -471,6 +508,20 @@ impl SessionRows for MemSessionRows {
                 }
                 SessionEffect::SetDeliveryFailures(count) => self.delivery_failures = *count,
                 SessionEffect::SetOutboxSweep(sweep) => self.outbox_sweep = sweep.clone(),
+                SessionEffect::BlockOutboxHolder { epoch, holder } => {
+                    self.outbox_blocked.insert((*epoch, *holder));
+                }
+                SessionEffect::PruneOutboxBlocked { before_epoch } => {
+                    let stale: Vec<_> = self
+                        .outbox_blocked
+                        .range(..(*before_epoch, [0; 16]))
+                        .take(OUTBOX_BLOCKED_PRUNE_ROWS)
+                        .copied()
+                        .collect();
+                    for key in stale {
+                        self.outbox_blocked.remove(&key);
+                    }
+                }
             }
         }
         Ok(())
@@ -896,11 +947,10 @@ pub const OUTBOX_DELIVERY_PAGE: usize = 4;
 /// holder whose earlier entry failed transiently are skipped without asking
 /// the account object, and the run goes on to other holders' entries.
 pub const OUTBOX_SCAN_ROWS: usize = 4 * OUTBOX_DELIVERY_PAGE;
-/// How many holders a sweep remembers as blocked (an entry of theirs is
-/// still pending behind the sweep's position). When one more would be
-/// needed, the sweep starts over from the oldest entry instead, so the
-/// stored sweep stays small and every run reads it cheaply.
-pub const OUTBOX_BLOCKED_HOLDER_CAP: usize = 256;
+/// How many blocked-holder rows of earlier sweeps one alarm run deletes.
+/// Rows of an earlier sweep are never read again, so they only need to go
+/// eventually, and a bounded delete keeps each run's work bounded.
+pub const OUTBOX_BLOCKED_PRUNE_ROWS: usize = 90;
 const DELIVERY_RETRY_BASE_MS: u64 = 1_000;
 const DELIVERY_RETRY_MAX_MS: u64 = 5 * 60 * 1_000;
 
@@ -936,36 +986,72 @@ pub enum PreparedEntry {
 /// from the oldest entry once it has passed the newest one.
 ///
 /// Each holder's entries must still settle in sequence order. `blocked`
-/// names every holder that has an entry at or before `after` still pending:
-/// an entry whose delivery failed transiently, or that was skipped because
-/// the holder was already blocked. Every other holder has no pending entry at
-/// or before `after`, so its first entry after `after` is its oldest and may
-/// be delivered. Settling or refusing entries only removes pending entries,
-/// and a token CAS only adds entries with a higher sequence than any stored
-/// one, so neither can break that rule between runs.
+/// holders are those with an entry at or before `after` still pending: an
+/// entry whose delivery failed transiently, or that was skipped because the
+/// holder was already blocked. Every other holder has no pending entry at or
+/// before `after`, so its first entry after `after` is its oldest and may be
+/// delivered. Settling or refusing entries only removes pending entries, and
+/// a token CAS only adds entries with a higher sequence than any stored one,
+/// so neither can break that rule between runs.
+///
+/// The blocked holders are stored one row each, keyed by `epoch` and the
+/// holder (`SessionEffect::BlockOutboxHolder`), not in this value, so their
+/// number is not capped: however many holders keep failing, the sweep still
+/// moves past their entries, and every holder's oldest pending entry is
+/// offered once per sweep. A sweep looks at every entry it passes, and a run
+/// passes at least `OUTBOX_DELIVERY_PAGE` entries unless it reaches the
+/// end, so a sweep over `n` pending entries takes at most
+/// `ceil(n / OUTBOX_DELIVERY_PAGE)` runs. Starting over takes the next
+/// `epoch`, which empties the blocked set without deleting anything; the
+/// earlier sweeps' rows are deleted a bounded page per run.
 ///
 /// `account_incarnation` is the incarnation of the last entry the sweep
 /// looked at (zero for entries written before entries carried one). A purge
 /// erases the session store, but an alarm run that was awaiting the account
 /// can still write its sweep afterwards. Entries written after a new genesis
 /// carry a new incarnation, so a stored sweep that does not match the
-/// entries it reads is from an erased store and is discarded.
+/// entries it reads is from an erased store and is discarded. A zero
+/// incarnation is compared like any other: an entry written after a genesis
+/// never carries zero, so a sweep that last looked at a legacy entry does
+/// not match a new enrollment's entries either.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxSweep {
     pub after: Option<u64>,
+    /// Only ever read: earlier versions kept a sweep's blocked holders here,
+    /// at most 256 of them. A stored sweep that still has some is started
+    /// over, since its blocked holders have no rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<[u8; 16]>,
     pub account_incarnation: [u8; 16],
+    /// Which sweep this is; the blocked-holder rows of this sweep carry it.
+    #[serde(default)]
+    pub epoch: u64,
+}
+
+impl OutboxSweep {
+    /// A sweep that starts over from the oldest entry, with no blocked
+    /// holders: the next epoch, whose rows nothing has written yet.
+    fn start_over(&self) -> Self {
+        Self {
+            epoch: self.epoch.wrapping_add(1),
+            ..Self::default()
+        }
+    }
 }
 
 /// The entries one alarm run reads, oldest first, the consecutive transient
 /// failures so far, the sweep they continue, and whether they are the last
-/// pending entries after the sweep's position.
+/// pending entries after the sweep's position. `blocked` lists the holders
+/// of these entries that the sweep has already blocked, and `any_blocked`
+/// says whether the sweep has blocked any holder at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxPlan {
     pub entries: Vec<PreparedEntry>,
     pub failures: u32,
     pub sweep: OutboxSweep,
     pub reaches_end: bool,
+    pub blocked: Vec<[u8; 16]>,
+    pub any_blocked: bool,
 }
 
 pub fn outbox_plan(
@@ -975,18 +1061,22 @@ pub fn outbox_plan(
     use engram_core::cloud::session_gateway::TokenCasRequest;
     let mut sweep = rows.outbox_sweep()?;
     let mut pending = rows.pending_outbox_after(sweep.after, OUTBOX_SCAN_ROWS)?;
-    let from_erased_store = sweep.account_incarnation != [0; 16]
-        && pending
-            .iter()
-            .any(|row| row.account_incarnation != sweep.account_incarnation);
+    // Starting over is always safe for per-holder order, so any doubt about
+    // where the stored sweep came from resolves to starting over.
+    let from_erased_store = pending
+        .iter()
+        .any(|row| row.account_incarnation != sweep.account_incarnation);
     // Nothing is pending past the sweep's position, or the stored sweep does
-    // not belong to these entries: start over from the oldest entry.
-    if sweep.after.is_some() && (pending.is_empty() || from_erased_store) {
-        sweep = OutboxSweep::default();
+    // not belong to these entries, or it was written by an earlier version
+    // that kept blocked holders in it: start over from the oldest entry.
+    if sweep.after.is_some() && (pending.is_empty() || from_erased_store)
+        || !sweep.blocked.is_empty()
+    {
+        sweep = sweep.start_over();
         pending = rows.pending_outbox_after(None, OUTBOX_SCAN_ROWS)?;
     }
     let reaches_end = pending.len() < OUTBOX_SCAN_ROWS;
-    let entries = pending
+    let entries: Vec<PreparedEntry> = pending
         .into_iter()
         .map(|row| {
             let refuse = |code: &str| PreparedEntry::Refuse {
@@ -998,6 +1088,14 @@ pub fn outbox_plan(
                     code: code.into(),
                 },
             };
+            // An entry written before entries carried an incarnation. The
+            // account refuses every such delivery as terminal
+            // (`validate_session_settlement`: a zero incarnation never
+            // matches), so refuse it here with the same code instead of
+            // asking. It then never blocks its holder or holds the sweep.
+            if row.account_incarnation == [0; 16] {
+                return refuse("session_settle_incarnation_mismatch");
+            }
             // The payload is stored as the writer sent it; this is the first
             // time anything decodes it.
             let Ok(request) = TokenCasRequest::decode_with_optional_ack(&row.payload) else {
@@ -1021,11 +1119,25 @@ pub fn outbox_plan(
             })
         })
         .collect();
+    // At most one keyed read per distinct holder in the window.
+    let mut blocked = Vec::new();
+    for entry in &entries {
+        if let PreparedEntry::Deliver(delivery) = entry {
+            if !blocked.contains(&delivery.holder)
+                && rows.outbox_holder_blocked(sweep.epoch, &delivery.holder)?
+            {
+                blocked.push(delivery.holder);
+            }
+        }
+    }
+    let any_blocked = !blocked.is_empty() || rows.outbox_any_holder_blocked(sweep.epoch)?;
     Ok(OutboxPlan {
         entries,
         failures: rows.delivery_failures()?,
         sweep,
         reaches_end,
+        blocked,
+        any_blocked,
     })
 }
 
@@ -1075,11 +1187,13 @@ where
 {
     let mut failures = plan.failures;
     let mut sweep = plan.sweep.clone();
-    let mut blocked: std::collections::BTreeSet<[u8; 16]> =
-        plan.sweep.blocked.iter().copied().collect();
+    // Holders whose later entries this run skips: those the sweep blocked in
+    // earlier runs (as far as this window names them), and those that fail
+    // now. Only the ones that fail now are new and stored at the end.
+    let mut blocked: std::collections::BTreeSet<[u8; 16]> = plan.blocked.iter().copied().collect();
+    let mut newly_blocked = Vec::new();
     let mut failed_now = false;
     let mut looked_at_all = true;
-    let mut start_over = false;
     let mut delivered = 0;
     for entry in plan.entries {
         let (seq, incarnation) = match &entry {
@@ -1133,7 +1247,7 @@ where
                         // The count stays while another holder is still
                         // blocked in this sweep, so its retries keep backing
                         // off.
-                        if failures != 0 && blocked.is_empty() {
+                        if failures != 0 && !plan.any_blocked && blocked.is_empty() {
                             failures = 0;
                             effects.push(SessionEffect::SetDeliveryFailures(0));
                         }
@@ -1153,13 +1267,9 @@ where
                     }
                     DeliveryOutcome::Transient(_) => {
                         failed_now = true;
-                        if blocked.len() == OUTBOX_BLOCKED_HOLDER_CAP {
-                            // The sweep cannot remember one more blocked
-                            // holder, so it must not move past this entry.
-                            start_over = true;
-                            break;
+                        if blocked.insert(delivery.holder) {
+                            newly_blocked.push(delivery.holder);
                         }
-                        blocked.insert(delivery.holder);
                     }
                 }
             }
@@ -1167,15 +1277,30 @@ where
         sweep.after = Some(seq);
         sweep.account_incarnation = incarnation;
     }
-    let next_sweep = if start_over || (plan.reaches_end && looked_at_all) {
-        OutboxSweep::default()
-    } else {
-        sweep.blocked = blocked.into_iter().collect();
-        sweep
-    };
+    let restart = plan.reaches_end && looked_at_all;
     // Written every run, also when unchanged from the plan, so a stored sweep
     // the plan discarded is replaced.
-    let mut effects = vec![SessionEffect::SetOutboxSweep(next_sweep)];
+    let mut effects = Vec::new();
+    if restart {
+        effects.push(SessionEffect::SetOutboxSweep(sweep.start_over()));
+    } else {
+        effects.extend(
+            newly_blocked
+                .into_iter()
+                .map(|holder| SessionEffect::BlockOutboxHolder {
+                    epoch: sweep.epoch,
+                    holder,
+                }),
+        );
+        effects.push(SessionEffect::SetOutboxSweep(sweep.clone()));
+    }
+    effects.push(SessionEffect::PruneOutboxBlocked {
+        before_epoch: if restart {
+            sweep.start_over().epoch
+        } else {
+            sweep.epoch
+        },
+    });
     if failed_now {
         failures = failures.saturating_add(1);
         effects.push(SessionEffect::SetDeliveryFailures(failures));
@@ -1271,9 +1396,21 @@ fn hex(bytes: &[u8]) -> String {
 //   kind `outbox_sweep`, row_key [0]          -> where the delivery alarm's
 //                                               walk over pending entries
 //                                               has reached, as JSON.
+//   kind `outbox_blocked`, sweep epoch (8 B, BE) + holder (16 B)
+//                                            -> empty: that sweep has
+//                                               blocked that holder;
+//   kind `outbox_pending`, row_key seq         -> empty: that outbox entry
+//                                               is stored and not refused;
+//   kind `outbox_pending_backfill`, row_key [0] -> how far indexing the
+//                                               entries stored before
+//                                               `outbox_pending` existed
+//                                               has got, as JSON.
 // The non-point reads are the count of `roots` rows, which the device cap
-// bounds, and the oldest-first pages of `outbox` and `outbox_refused` rows
-// (from the start, or after a sequence), which a LIMIT bounds. Sequence keys are big-endian, so key order is
+// bounds, and the oldest-first pages of `outbox_pending` (each joined to its
+// `outbox` row), `outbox` and `outbox_refused` rows (from the start, or
+// after a sequence), which a LIMIT bounds, and the
+// one-row probe and bounded delete of an epoch's `outbox_blocked` range.
+// Sequence and epoch keys are big-endian, so key order is
 // sequence order. A root row holds at most MAX_PROTECTED_UNION ids (8 KiB), so no
 // single value approaches the 2 MB Durable Object value limit.
 const V2_SESSION_FACTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_facts (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
@@ -1290,8 +1427,15 @@ const KIND_OUTBOX_REFUSED: &str = "outbox_refused";
 const KIND_IDENTITY: &str = "identity";
 const KIND_DELIVERY: &str = "delivery";
 const KIND_OUTBOX_SWEEP: &str = "outbox_sweep";
+const KIND_OUTBOX_BLOCKED: &str = "outbox_blocked";
+const KIND_OUTBOX_PENDING: &str = "outbox_pending";
+const KIND_OUTBOX_PENDING_BACKFILL: &str = "outbox_pending_backfill";
 const KIND_SETTLED: &str = "last_settled_token_seq";
 const SINGLETON_KEY: [u8; 1] = [0];
+
+fn outbox_blocked_key(epoch: u64, holder: &[u8; 16]) -> Vec<u8> {
+    [epoch.to_be_bytes().as_slice(), holder].concat()
+}
 
 #[derive(Debug, Deserialize)]
 struct V2SessionValue {
@@ -1324,6 +1468,27 @@ fn storage_error(error: impl std::fmt::Display) -> SessionRowsError {
 
 pub struct SqlSessionRows<B: SqlBackend> {
     sql: Arc<B>,
+    /// Whether every pending outbox entry has its `outbox_pending` row, so
+    /// pending reads can use that index instead of filtering refusals.
+    pending_indexed: bool,
+}
+
+/// How far the one-time build of the `outbox_pending` index over outbox
+/// entries written before it existed has got.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PendingBackfill {
+    after: Option<u64>,
+    done: bool,
+}
+
+/// Outbox entries one `SqlSessionRows::new` indexes while the backfill runs.
+const PENDING_BACKFILL_ROWS: usize = 90;
+
+#[derive(Debug, Deserialize)]
+struct V2SessionBackfillRow {
+    #[serde(with = "serde_bytes")]
+    row_key: Vec<u8>,
+    refused: i64,
 }
 
 impl<B: SqlBackend> SqlSessionRows<B> {
@@ -1341,7 +1506,57 @@ impl<B: SqlBackend> SqlSessionRows<B> {
         // per-blob cancellation evidence is inert. Drain it a bounded page at
         // a time instead of making the next head advance do an unbounded delete.
         sql.execute("DELETE FROM v2_session_facts WHERE kind='cancelled_candidate' AND row_key IN (SELECT row_key FROM v2_session_facts WHERE kind='cancelled_candidate' ORDER BY row_key LIMIT 90)", &[]).map_err(storage_error)?;
-        Ok(Self { sql })
+        let mut rows = Self {
+            sql,
+            pending_indexed: false,
+        };
+        rows.pending_indexed = rows.backfill_pending_index()?;
+        Ok(rows)
+    }
+
+    /// Index one bounded page of outbox entries written before the
+    /// `outbox_pending` index existed, and say whether every entry is now
+    /// indexed. Entries written since are indexed by the effects that write
+    /// them, so this only has to walk the entries that were there before;
+    /// a store that never had one finishes on its first page. Until it
+    /// finishes, pending reads filter refusals as they did before.
+    fn backfill_pending_index(&self) -> std::result::Result<bool, SessionRowsError> {
+        let state: PendingBackfill = self
+            .read_json(KIND_OUTBOX_PENDING_BACKFILL)?
+            .unwrap_or_default();
+        if state.done {
+            return Ok(true);
+        }
+        self.sql
+            .atomic(|| {
+                let (page, _) = self
+                    .sql
+                    .query_typed::<V2SessionBackfillRow>(
+                        "SELECT o.row_key AS row_key, EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) AS refused FROM v2_session_facts o WHERE o.kind=? AND o.row_key>? ORDER BY o.row_key LIMIT ?",
+                        &[
+                            SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
+                            SqlParam::Text(KIND_OUTBOX.into()),
+                            SqlParam::Blob(state.after.map_or_else(Vec::new, |seq| seq.to_be_bytes().to_vec())),
+                            SqlParam::Integer(PENDING_BACKFILL_ROWS as i64),
+                        ],
+                    )
+                    .map_err(storage_error)?;
+                for row in &page {
+                    if row.refused == 0 {
+                        self.write_value(KIND_OUTBOX_PENDING, &row.row_key, Vec::new())?;
+                    }
+                }
+                let next = PendingBackfill {
+                    after: match page.last() {
+                        Some(row) => Some(seq_from_key(&row.row_key)?),
+                        None => state.after,
+                    },
+                    done: page.len() < PENDING_BACKFILL_ROWS,
+                };
+                self.write_json(KIND_OUTBOX_PENDING_BACKFILL, &next)?;
+                Ok(next.done)
+            })
+            .map_err(storage_error)?
     }
 
     fn read_value(
@@ -1518,26 +1733,35 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
         limit: usize,
     ) -> std::result::Result<Vec<SessionOutboxRow>, SessionRowsError> {
         let limit = SqlParam::Integer(i64::try_from(limit).map_err(storage_error)?);
-        let kinds = [
-            SqlParam::Text(KIND_OUTBOX.into()),
-            SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
-        ];
-        let (rows, _) = match after {
-            None => self.sql.query_typed::<V2SessionKeyedValue>(
-                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
-                &[kinds[0].clone(), kinds[1].clone(), limit],
-            ),
-            // Sequence keys are big-endian, so a key comparison is a
-            // sequence comparison and the primary key serves the range.
-            Some(after) => self.sql.query_typed::<V2SessionKeyedValue>(
-                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND o.row_key>? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
+        // Sequence keys are big-endian, so a key comparison is a sequence
+        // comparison and the primary key serves the range. An empty key
+        // sorts below every sequence.
+        let after = SqlParam::Blob(after.map_or_else(Vec::new, |seq| seq.to_be_bytes().to_vec()));
+        let (rows, _) = if self.pending_indexed {
+            // Walks only pending entries, each joined to its stored entry by
+            // key, so the work is bounded by `limit` however many refused
+            // entries are kept. CROSS JOIN keeps the index as the outer loop.
+            self.sql.query_typed::<V2SessionKeyedValue>(
+                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts p CROSS JOIN v2_session_facts o ON o.kind=? AND o.row_key=p.row_key WHERE p.kind=? AND p.row_key>? ORDER BY p.row_key LIMIT ?",
                 &[
-                    kinds[0].clone(),
-                    SqlParam::Blob(after.to_be_bytes().to_vec()),
-                    kinds[1].clone(),
+                    SqlParam::Text(KIND_OUTBOX.into()),
+                    SqlParam::Text(KIND_OUTBOX_PENDING.into()),
+                    after,
                     limit,
                 ],
-            ),
+            )
+        } else {
+            // Until the index covers every entry: skip refused entries one
+            // by one, which passes over every refused entry before `limit`.
+            self.sql.query_typed::<V2SessionKeyedValue>(
+                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND o.row_key>? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
+                &[
+                    SqlParam::Text(KIND_OUTBOX.into()),
+                    after,
+                    SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
+                    limit,
+                ],
+            )
         }
         .map_err(storage_error)?;
         rows.into_iter()
@@ -1580,6 +1804,31 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
 
     fn outbox_sweep(&self) -> std::result::Result<OutboxSweep, SessionRowsError> {
         Ok(self.read_json(KIND_OUTBOX_SWEEP)?.unwrap_or_default())
+    }
+
+    fn outbox_holder_blocked(
+        &self,
+        epoch: u64,
+        holder: &[u8; 16],
+    ) -> std::result::Result<bool, SessionRowsError> {
+        Ok(self
+            .read_value(KIND_OUTBOX_BLOCKED, &outbox_blocked_key(epoch, holder))?
+            .is_some())
+    }
+
+    fn outbox_any_holder_blocked(&self, epoch: u64) -> std::result::Result<bool, SessionRowsError> {
+        let (rows, _) = self
+            .sql
+            .query_typed::<V2SessionValue>(
+                "SELECT value FROM v2_session_facts WHERE kind=? AND row_key>=? AND row_key<=? LIMIT 1",
+                &[
+                    SqlParam::Text(KIND_OUTBOX_BLOCKED.into()),
+                    SqlParam::Blob(outbox_blocked_key(epoch, &[0; 16])),
+                    SqlParam::Blob(outbox_blocked_key(epoch, &[0xFF; 16])),
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok(!rows.is_empty())
     }
 
     fn delivery_failures(&self) -> std::result::Result<u32, SessionRowsError> {
@@ -1664,7 +1913,13 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 }
                 SessionEffect::SetAttestedSeq { device, seq } => self.write_value("attested_seq", device, seq.to_le_bytes().to_vec())?,
                 SessionEffect::SetOutbox(row) => {
-                    self.write_value(KIND_OUTBOX, &row.seq.to_be_bytes(), row.encode())?
+                    let key = row.seq.to_be_bytes();
+                    self.write_value(KIND_OUTBOX, &key, row.encode())?;
+                    // Pending means stored and not refused, as in the
+                    // in-memory rows.
+                    if self.read_value(KIND_OUTBOX_REFUSED, &key)?.is_none() {
+                        self.write_value(KIND_OUTBOX_PENDING, &key, Vec::new())?;
+                    }
                 }
                 SessionEffect::DecideOutbox { seq, account_incarnation, blob_b3, refusals } => {
                     // An alarm can resume after purge and another enrollment has
@@ -1677,18 +1932,22 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                         // counting as settled.
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     } else if refusals.is_empty() {
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                         let settled = self.last_settled_token_seq()?.map_or(*seq, |current| current.max(*seq));
                         self.write_json(KIND_SETTLED, &settled)?;
                     } else {
                         self.write_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes(), serde_json::to_vec(refusals).map_err(storage_error)?)?;
+                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     }
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                     self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                    self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     // The alarm applies this effect in its outbox transaction.
                     // A refusal keeps the entry and never reaches this branch.
                     let settled = self
@@ -1697,11 +1956,14 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                     self.write_json(KIND_SETTLED, &settled)?;
                 }
                 SessionEffect::SetIdentity(identity) => self.write_json(KIND_IDENTITY, identity)?,
-                SessionEffect::SetOutboxRefusal(row) => self.write_value(
-                    KIND_OUTBOX_REFUSED,
-                    &row.seq.to_be_bytes(),
-                    serde_json::to_vec(&row.refusals).map_err(storage_error)?,
-                )?,
+                SessionEffect::SetOutboxRefusal(row) => {
+                    self.write_value(
+                        KIND_OUTBOX_REFUSED,
+                        &row.seq.to_be_bytes(),
+                        serde_json::to_vec(&row.refusals).map_err(storage_error)?,
+                    )?;
+                    self.delete_value(KIND_OUTBOX_PENDING, &row.seq.to_be_bytes())?;
+                }
                 SessionEffect::SetDeliveryFailures(0) => {
                     self.delete_value(KIND_DELIVERY, &SINGLETON_KEY)?
                 }
@@ -1712,6 +1974,26 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                     self.delete_value(KIND_OUTBOX_SWEEP, &SINGLETON_KEY)?
                 }
                 SessionEffect::SetOutboxSweep(sweep) => self.write_json(KIND_OUTBOX_SWEEP, sweep)?,
+                SessionEffect::BlockOutboxHolder { epoch, holder } => self.write_value(
+                    KIND_OUTBOX_BLOCKED,
+                    &outbox_blocked_key(*epoch, holder),
+                    Vec::new(),
+                )?,
+                SessionEffect::PruneOutboxBlocked { before_epoch } => {
+                    // An 8-byte epoch sorts below every 24-byte key of that
+                    // epoch and above every key of a lower one.
+                    self.sql
+                        .execute(
+                            "DELETE FROM v2_session_facts WHERE kind=? AND row_key IN (SELECT row_key FROM v2_session_facts WHERE kind=? AND row_key<? ORDER BY row_key LIMIT ?)",
+                            &[
+                                SqlParam::Text(KIND_OUTBOX_BLOCKED.into()),
+                                SqlParam::Text(KIND_OUTBOX_BLOCKED.into()),
+                                SqlParam::Blob(before_epoch.to_be_bytes().to_vec()),
+                                SqlParam::Integer(OUTBOX_BLOCKED_PRUNE_ROWS as i64),
+                            ],
+                        )
+                        .map_err(storage_error)?;
+                }
             }
         }
         Ok(())
@@ -1963,7 +2245,7 @@ pub(crate) mod sql_fact_row_tests {
         AlarmNext, DeliveryOutcome, MemSessionRows, OutboxRefusal, OutboxSweep, PreparedEntry,
         SessionEffect, SessionIdentity, SessionOutboxRefusalRow, SessionOutboxRow, SessionRequest,
         SessionRows, SessionRowsError, SessionTokenHeadRow, SettleDelivery, SqlSessionRows,
-        OUTBOX_BLOCKED_HOLDER_CAP, OUTBOX_DELIVERY_PAGE, OUTBOX_SCAN_ROWS,
+        OUTBOX_DELIVERY_PAGE, OUTBOX_SCAN_ROWS,
     };
     use crate::account_do::rows_sql::{SqlBackend, SqlParam};
     use engram_core::cloud::gateway::SESSION_ATTEST_DEVICE_CAP;
@@ -3108,15 +3390,28 @@ pub(crate) mod sql_fact_row_tests {
         rows.apply(&[
             outbox_entry(0, HOLDER, [1; 16]),
             outbox_entry(51, HOLDER, [1; 16]),
+            SessionEffect::BlockOutboxHolder {
+                epoch: 3,
+                holder: HOLDER,
+            },
             SessionEffect::SetOutboxSweep(OutboxSweep {
                 after: Some(50),
-                blocked: vec![HOLDER],
                 account_incarnation: [9; 16],
+                epoch: 3,
+                ..OutboxSweep::default()
             }),
         ])
         .unwrap();
         let plan = outbox_plan(&rows, &identity()).unwrap();
-        assert_eq!(plan.sweep, OutboxSweep::default());
+        assert_eq!(
+            plan.sweep,
+            OutboxSweep {
+                epoch: 4,
+                ..OutboxSweep::default()
+            },
+            "a discarded sweep starts over in a new epoch, without its blocked holders"
+        );
+        assert!(plan.blocked.is_empty() && !plan.any_blocked);
         let seqs: Vec<u64> = plan
             .entries
             .iter()
@@ -3138,40 +3433,183 @@ pub(crate) mod sql_fact_row_tests {
         a_sweep_left_by_an_erased_store_is_discarded(sql_rows().1);
     }
 
-    fn a_full_blocked_set_starts_the_sweep_over(rows: impl SessionRows) {
-        const OTHER: [u8; 16] = [0x45; 16];
+    fn a_legacy_sweep_cannot_reorder_a_new_enrollment(rows: impl SessionRows) {
+        const NEW: [u8; 16] = [7; 16];
+        // The erased store's last run looked at a legacy entry (zero
+        // incarnation) at sequence 50 and wrote its sweep after the purge.
+        // The new enrollment's store then holds entries 0, 1 and 51.
         let mut rows = with_outbox(rows, &[]);
-        let blocked: Vec<[u8; 16]> = (0..OUTBOX_BLOCKED_HOLDER_CAP)
-            .map(|index| {
-                let mut holder = [0xB0; 16];
-                holder[..8].copy_from_slice(&(index as u64).to_be_bytes());
-                holder
-            })
-            .collect();
         rows.apply(&[
-            outbox_entry(1, OTHER, [1; 16]),
-            outbox_entry(2, OTHER, [1; 16]),
+            outbox_entry(0, HOLDER, NEW),
+            outbox_entry(1, HOLDER, NEW),
+            outbox_entry(51, HOLDER, NEW),
             SessionEffect::SetOutboxSweep(OutboxSweep {
-                after: Some(0),
-                blocked,
-                account_incarnation: [1; 16],
+                after: Some(50),
+                account_incarnation: [0; 16],
+                ..OutboxSweep::default()
             }),
         ])
         .unwrap();
         let rows = std::cell::RefCell::new(rows);
-        let next = run_page(&rows, |_| DeliveryOutcome::Transient("503".into()));
-        assert_eq!(next, AlarmNext::RetryAfter(1_000));
+        let delivered = std::cell::RefCell::new(Vec::new());
+        run_page(&rows, |delivery| {
+            delivered.borrow_mut().push(delivery.seq);
+            settled()
+        });
         assert_eq!(
-            rows.borrow().outbox_sweep(),
-            Ok(OutboxSweep::default()),
-            "a holder the sweep cannot remember must not be passed over"
+            delivered.take(),
+            vec![0, 1, 51],
+            "a holder's entries settle in sequence order after purge and a new genesis"
         );
     }
 
     #[test]
-    fn a_sweep_that_cannot_remember_another_blocked_holder_starts_over() {
-        a_full_blocked_set_starts_the_sweep_over(MemSessionRows::default());
-        a_full_blocked_set_starts_the_sweep_over(sql_rows().1);
+    fn a_sweep_left_on_a_legacy_entry_is_discarded_by_a_new_enrollment() {
+        a_legacy_sweep_cannot_reorder_a_new_enrollment(MemSessionRows::default());
+        a_legacy_sweep_cannot_reorder_a_new_enrollment(sql_rows().1);
+    }
+
+    fn legacy_entries_are_refused_locally(rows: impl SessionRows) {
+        let mut rows = with_outbox(rows, &[]);
+        rows.apply(&[
+            outbox_entry(0, HOLDER, [0; 16]),
+            outbox_entry(1, HOLDER, [1; 16]),
+        ])
+        .unwrap();
+        let rows = std::cell::RefCell::new(rows);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            run_page(&rows, |delivery| {
+                delivered.borrow_mut().push(delivery.seq);
+                settled()
+            }),
+            AlarmNext::PageDone
+        );
+        assert_eq!(
+            delivered.take(),
+            vec![1],
+            "a zero-incarnation entry is refused without asking the account"
+        );
+        assert_eq!(
+            rows.borrow().outbox_refusals(8).unwrap(),
+            vec![SessionOutboxRefusalRow {
+                seq: 0,
+                refusals: vec![OutboxRefusal {
+                    object_id: None,
+                    code: "session_settle_incarnation_mismatch".into(),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_zero_incarnation_entry_is_refused_with_the_accounts_code() {
+        legacy_entries_are_refused_locally(MemSessionRows::default());
+        legacy_entries_are_refused_locally(sql_rows().1);
+    }
+
+    fn failing_holder(index: usize) -> [u8; 16] {
+        let mut holder = [0xB0; 16];
+        holder[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        holder
+    }
+
+    fn many_failing_holders_do_not_starve_a_later_holder(rows: impl SessionRows) {
+        const OTHER: [u8; 16] = [0x45; 16];
+        // 300 holders fail at once: more than the 256 blocked holders an
+        // earlier version kept in the sweep value before starting over.
+        // Holder 0 also has a second entry after the healthy holder's, which
+        // must not be delivered while holder 0's first entry is pending.
+        const FAILING: usize = 300;
+        let mut rows = with_outbox(rows, &[]);
+        let mut effects: Vec<_> = (0..FAILING)
+            .map(|index| outbox_entry(index as u64, failing_holder(index), [1; 16]))
+            .collect();
+        effects.push(outbox_entry(FAILING as u64, OTHER, [1; 16]));
+        effects.push(outbox_entry(FAILING as u64 + 1, failing_holder(0), [1; 16]));
+        rows.apply(&effects).unwrap();
+        let rows = std::cell::RefCell::new(rows);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        let answer = |delivery: &SettleDelivery| {
+            delivered.borrow_mut().push(delivery.seq);
+            if delivery.holder == OTHER {
+                settled()
+            } else {
+                DeliveryOutcome::Transient("roots full".into())
+            }
+        };
+        // One sweep offers every holder's oldest entry, a page per run.
+        let bound = (FAILING + 2).div_ceil(OUTBOX_DELIVERY_PAGE);
+        let mut runs = 0;
+        while rows.borrow().outbox(FAILING as u64).unwrap().is_some() {
+            assert!(
+                runs < bound,
+                "the healthy holder's entry was not reached within {bound} runs"
+            );
+            run_page(&rows, answer);
+            runs += 1;
+        }
+        assert_eq!(
+            delivered.take(),
+            (0..=FAILING as u64).collect::<Vec<_>>(),
+            "each holder is offered its oldest entry once, in order"
+        );
+        // The sweep then starts over: holder 0 is offered its first entry
+        // again before its second.
+        while delivered.borrow().is_empty() {
+            run_page(&rows, answer);
+        }
+        assert_eq!(delivered.borrow()[0], 0);
+        assert!(rows.borrow().outbox_sweep().unwrap().epoch >= 1);
+        // The earlier sweep's blocked holders are deleted a page per run:
+        // two runs above already deleted some, and four more pages of 90
+        // cover all 300.
+        for _ in 0..4 {
+            run_page(&rows, answer);
+        }
+        assert!(
+            (0..FAILING).all(|index| !rows
+                .borrow()
+                .outbox_holder_blocked(0, &failing_holder(index))
+                .unwrap()),
+            "an earlier sweep's blocked holders are deleted"
+        );
+    }
+
+    #[test]
+    fn more_failing_holders_than_a_sweep_once_remembered_do_not_starve_a_later_holder() {
+        many_failing_holders_do_not_starve_a_later_holder(MemSessionRows::default());
+        many_failing_holders_do_not_starve_a_later_holder(sql_rows().1);
+    }
+
+    fn a_sweep_with_blocked_holders_in_its_value_starts_over(rows: impl SessionRows) {
+        // Written by an earlier version, which kept blocked holders in the
+        // sweep itself: HOLDER's entry 0 is still pending behind `after`.
+        let mut rows = with_outbox(rows, &[0, 1]);
+        rows.apply(&[SessionEffect::SetOutboxSweep(OutboxSweep {
+            after: Some(0),
+            blocked: vec![HOLDER],
+            account_incarnation: [1; 16],
+            epoch: 0,
+        })])
+        .unwrap();
+        let rows = std::cell::RefCell::new(rows);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        run_page(&rows, |delivery| {
+            delivered.borrow_mut().push(delivery.seq);
+            DeliveryOutcome::Transient("503".into())
+        });
+        assert_eq!(
+            delivered.take(),
+            vec![0],
+            "a holder blocked by an earlier version's sweep must not be passed over"
+        );
+    }
+
+    #[test]
+    fn a_sweep_written_with_blocked_holders_in_it_starts_over() {
+        a_sweep_with_blocked_holders_in_its_value_starts_over(MemSessionRows::default());
+        a_sweep_with_blocked_holders_in_its_value_starts_over(sql_rows().1);
     }
 
     fn superseded_candidate_refusals_are_dropped(rows: impl SessionRows) {
@@ -3406,7 +3844,8 @@ pub(crate) mod sql_fact_row_tests {
         sql.apply(std::slice::from_ref(&refuse)).unwrap();
         assert_eq!(
             sql.pending_outbox(OUTBOX_DELIVERY_PAGE),
-            mem.pending_outbox(OUTBOX_DELIVERY_PAGE)
+            mem.pending_outbox(OUTBOX_DELIVERY_PAGE),
+            "pending reads must match the in-memory rows"
         );
         assert_eq!(
             mem.pending_outbox(OUTBOX_DELIVERY_PAGE)
@@ -3428,6 +3867,141 @@ pub(crate) mod sql_fact_row_tests {
         for rows in [&mut mem as &mut dyn SessionRows, &mut sql] {
             rows.apply(&[SessionEffect::RemoveOutbox(1)]).unwrap();
             assert_eq!(rows.outbox_refusals(8), Ok(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn pending_reads_do_not_scan_refused_entries() {
+        // SQLite steps spent reading the oldest pending entry, in a store
+        // whose `refused` oldest entries are all refused, so the pending one
+        // comes after them.
+        fn work(refused: u64) -> u64 {
+            let (backend, mut rows) = sql_rows();
+            let mut effects = vec![SessionEffect::SetIdentity(identity())];
+            for seq in 0..=refused {
+                effects.push(SessionEffect::SetOutbox(SessionOutboxRow {
+                    account_incarnation: [1; 16],
+                    blob_b3: [2; 32],
+                    seq,
+                    payload: vec![0xAB; 8],
+                }));
+            }
+            for seq in 0..refused {
+                effects.push(SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                    seq,
+                    refusals: vec![OutboxRefusal {
+                        object_id: None,
+                        code: "claim_expired".into(),
+                    }],
+                }));
+            }
+            rows.apply(&effects).unwrap();
+            // Read through a newly constructed handle, the way each request
+            // and alarm run reads.
+            let rows = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
+            let before = backend.work().0;
+            let pending = rows.pending_outbox(1).unwrap();
+            assert_eq!(
+                pending.iter().map(|row| row.seq).collect::<Vec<_>>(),
+                vec![refused]
+            );
+            backend.work().0 - before
+        }
+        let alone = work(0);
+        let behind = work(2_000);
+        assert!(
+            behind <= alone + 50,
+            "pending reads must not scan refused entries: {alone} steps alone, {behind} behind 2000 refused entries"
+        );
+    }
+
+    #[test]
+    fn outbox_entries_stored_before_the_pending_index_are_indexed_in_bounded_pages() {
+        let (backend, _) = sql_rows();
+        // Entries and refusals as an earlier version stored them: no
+        // `outbox_pending` rows and no record of indexing them.
+        let mut mem = MemSessionRows::default();
+        for seq in 0..200u64 {
+            let row = SessionOutboxRow {
+                seq,
+                payload: vec![seq as u8; 8],
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
+            };
+            backend
+                .execute(
+                    "INSERT INTO v2_session_facts(kind,row_key,value) VALUES('outbox',?,?)",
+                    &[
+                        SqlParam::Blob(seq.to_be_bytes().to_vec()),
+                        SqlParam::Blob(row.encode()),
+                    ],
+                )
+                .unwrap();
+            mem.apply(&[SessionEffect::SetOutbox(row)]).unwrap();
+            if seq % 3 == 0 {
+                let refusals = vec![OutboxRefusal {
+                    object_id: None,
+                    code: "claim_expired".into(),
+                }];
+                backend
+                    .execute(
+                        "INSERT INTO v2_session_facts(kind,row_key,value) VALUES('outbox_refused',?,?)",
+                        &[
+                            SqlParam::Blob(seq.to_be_bytes().to_vec()),
+                            SqlParam::Blob(serde_json::to_vec(&refusals).unwrap()),
+                        ],
+                    )
+                    .unwrap();
+                mem.apply(&[SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                    seq,
+                    refusals,
+                })])
+                .unwrap();
+            }
+        }
+        backend
+            .execute(
+                "DELETE FROM v2_session_facts WHERE kind IN ('outbox_pending','outbox_pending_backfill')",
+                &[],
+            )
+            .unwrap();
+        // Each construction indexes one page of 90; pending reads are right
+        // before, during and after.
+        let mut constructions = 0;
+        let rows = loop {
+            let rows = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
+            constructions += 1;
+            for after in [None, Some(100)] {
+                assert_eq!(
+                    rows.pending_outbox_after(after, 300),
+                    mem.pending_outbox_after(after, 300),
+                    "entries stored before the index must stay pending"
+                );
+            }
+            if rows.pending_indexed {
+                break rows;
+            }
+            assert!(constructions < 3, "200 entries take three pages");
+        };
+        assert_eq!(constructions, 3);
+        let mut rows = rows;
+        // Refusing and removing entries after the index is complete update
+        // it, so pending reads still match the in-memory rows.
+        let refuse = SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+            seq: 1,
+            refusals: vec![OutboxRefusal {
+                object_id: None,
+                code: "claim_expired".into(),
+            }],
+        });
+        for effects in [vec![refuse], vec![SessionEffect::RemoveOutbox(2)]] {
+            rows.apply(&effects).unwrap();
+            mem.apply(&effects).unwrap();
+            assert_eq!(
+                rows.pending_outbox(300),
+                mem.pending_outbox(300),
+                "entries stored before the index must stay pending"
+            );
         }
     }
 }

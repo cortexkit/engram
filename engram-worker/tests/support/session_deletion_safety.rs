@@ -979,6 +979,249 @@ pub(super) fn forward_locks(harness: &ScenarioMutex<WorkerHarness>) -> Result<()
     assert_response(&second, 200, "identical replay after the first CAS")
 }
 
+/// Purge waits for every forward already past the purge gate. Two sessions'
+/// token CAS forwards are held after passing the gate, a replay of one waits
+/// for that session's lock, and purge then waits at the gate. Once the held
+/// forwards are released, every request and the purge must finish: purge
+/// never waits for a session lock, and a forward holding the gate never waits
+/// for purge.
+pub(super) fn purge_with_forwards_in_flight(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x9a, 1_000_000)?;
+    let sessions = [[0x9a; 16], [0x9b; 16]];
+    let mut bodies = Vec::new();
+    for session in sessions {
+        let mut root = session;
+        root[15] = 0xA0;
+        claim_upload(&account, session, root, 1)?;
+        alarm(&account, session, true, false)?;
+        bodies.push(cas(
+            &account,
+            session,
+            acquire(&account, session)?,
+            1,
+            vec![root],
+        ));
+    }
+    type Request = std::thread::JoinHandle<Result<real_worker::HttpResponse, String>>;
+    // Runs `run` on its own thread with its own client, so it can wait inside
+    // the Worker while this thread goes on.
+    fn spawn(
+        harness: &WorkerHarness,
+        account: &V2Account,
+        run: impl FnOnce(real_worker::WorkerClient) -> Result<real_worker::HttpResponse, String>
+            + Send
+            + 'static,
+    ) -> Result<Request, String> {
+        let mut client = harness.client_for_account(account.id)?;
+        client.mint_worker_token(account.id, &account.device, account.control_head, 1)?;
+        Ok(std::thread::spawn(move || run(client)))
+    }
+    fn post(
+        harness: &WorkerHarness,
+        account: &V2Account,
+        body: serde_json::Value,
+    ) -> Result<Request, String> {
+        let id = account.id;
+        spawn(harness, account, move |client| {
+            client.post_v2(id, "session", &body, V2Credential::WorkerToken)
+        })
+    }
+    fn state(account: &V2Account) -> Result<serde_json::Value, String> {
+        test_usage(account, serde_json::json!({"op":"session_forward_state"}))
+    }
+
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_forward_pause","sessions":sessions,"armed":true}),
+    )?;
+    let held = [
+        post(&harness, &account, bodies[0].clone())?,
+        post(&harness, &account, bodies[1].clone())?,
+    ];
+    wait_for(
+        &account,
+        "both forwards held past the purge gate",
+        |account| {
+            Ok(
+                test_usage(account, serde_json::json!({"op":"session_forward_pause"}))?["entrants"]
+                    == 2,
+            )
+        },
+    )?;
+    // Waits for the first session's lock, which a held forward owns.
+    let replay = post(&harness, &account, bodies[0].clone())?;
+    assert_response(
+        &account.lifecycle_act(engram_core::control::LifecycleAct::PurgeRequest)?,
+        200,
+        "request purge with forwards in flight",
+    )?;
+    let id = account.id;
+    let purge = spawn(&harness, &account, move |client| {
+        client.delete_v2(id, "purge", V2Credential::WorkerToken)
+    })?;
+    wait_for(&account, "purge waiting at the gate", |account| {
+        let state = state(account)?;
+        Ok(state["purge_holds_gate"] == true && state["in_flight"] == 2)
+    })?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_forward_pause","armed":false}),
+    )?;
+    // Every request either answers or fails at the client's own timeout, so
+    // these joins return. A request that could not finish shows up as a
+    // transport error, which is reported as the deadlock it would be.
+    let join = |name: &str, thread: Request| {
+        thread
+            .join()
+            .map_err(|_| format!("{name} thread panicked"))?
+            .map_err(|error| {
+                format!("purge and the forwards it waits for did not all finish: {name}: {error}")
+            })
+    };
+    let held = held.map(|thread| join("held forward", thread));
+    let replay = join("replay waiting for its session lock", replay);
+    let purged = join("purge", purge)?;
+    for response in held {
+        // The session object accepted the forward, which was admitted before
+        // the purge; recording the reply is refused by the purge fence.
+        assert_refusal(
+            &response?,
+            409,
+            "purge_followup_pending",
+            "a forward released during purge finishes against the fence",
+        )?;
+    }
+    assert_refusal(
+        &replay?,
+        409,
+        "purge_followup_pending",
+        "a CAS that waited for its session's lock finishes against the fence",
+    )?;
+    assert_response(&purged, 200, "purge after the forwards it waited for")?;
+    let mut complete = purged.json()?["complete"] == true;
+    for _ in 0..64 {
+        if complete {
+            break;
+        }
+        let response = account
+            .client
+            .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+        assert_response(&response, 200, "finish bounded wipe")?;
+        complete = response.json()?["complete"] == true;
+    }
+    assert!(complete, "purge must finish its bounded wipe");
+    let state = state(&account)?;
+    assert_equal(
+        state["in_flight"].as_u64(),
+        Some(0),
+        "no forward left running",
+    )?;
+    assert_equal(
+        state["purge_holds_gate"].as_bool(),
+        Some(false),
+        "purge released the gate",
+    )?;
+    assert_equal(
+        state["locked_sessions"].as_u64(),
+        Some(0),
+        "no session lock left behind",
+    )
+}
+
+/// A lease request and an index registration admitted before a purge, still
+/// waiting at the purge gate while the account is purged and created again
+/// under the same id, must not reach the new account's session store.
+pub(super) fn admitted_forwards_across_purge(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x9c, 1_000_000)?;
+    let leased = [0x9c; 16];
+    let indexed = [0x9d; 16];
+    let index = [0x9e; 16];
+    let mut declaration = SignedIndexDeclaration {
+        registration: IndexRegistration {
+            index_id: index,
+            declared_by: [0; 16],
+            declared_at: 0,
+            level: IndexLevel::Leaf,
+            child_count: 1,
+            set_digest: *blake3::hash(&[0x9f; 16]).as_bytes(),
+            finalized: false,
+        },
+        signer_pubkey: account.device.verifying_key().to_bytes(),
+        signature: [0; 64],
+    };
+    declaration.signature = account
+        .device
+        .sign(&declaration.signing_bytes(&account.id, &indexed))
+        .to_bytes();
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_forward_pause","stage":"admitted","sessions":[leased, indexed],"armed":true}),
+    )?;
+    let id = account.id;
+    let mut client = harness.client_for_account(id)?;
+    client.mint_worker_token(id, &account.device, account.control_head, 1)?;
+    let lease = serde_json::json!({"operation":"lease_acquire","session_ref":leased,"acquire_id":leased,"holder":account.pseudonym,"expires_at":now_ms()+60_000,"force":false});
+    let lease = std::thread::spawn(move || {
+        client.post_v2(id, "session", &lease, V2Credential::WorkerToken)
+    });
+    let mut client = harness.client_for_account(id)?;
+    client.mint_worker_token(id, &account.device, account.control_head, 1)?;
+    let route = format!("session-index/{}/{}/declare", hex(&indexed), hex(&index));
+    let bytes = declaration.encode();
+    let declare = std::thread::spawn(move || {
+        client.post_v2_bytes(id, &route, bytes, V2Credential::WorkerToken)
+    });
+    wait_for(&account, "both requests admitted and held", |account| {
+        Ok(test_usage(
+            account,
+            serde_json::json!({"op":"session_forward_pause","stage":"admitted"}),
+        )?["entrants"]
+            == 2)
+    })?;
+    // The held requests have not reached the gate, so purge runs to the end,
+    // and the same id is enrolled again with the same device.
+    let expiry = purge_with_followup(&mut account)?;
+    finish_followup(&account, expiry)?;
+    let account = V2Account::create(&harness, 0x9c, 1_000_000)?;
+    test_usage(
+        &account,
+        serde_json::json!({"op":"session_forward_pause","stage":"admitted","armed":false}),
+    )?;
+    let join = |thread: std::thread::JoinHandle<Result<real_worker::HttpResponse, String>>| {
+        thread
+            .join()
+            .map_err(|_| "request thread panicked".to_string())?
+    };
+    assert_refusal(
+        &join(lease)?,
+        409,
+        "session_forward_incarnation_mismatch",
+        "a lease request admitted before purge must not reach the new account's session",
+    )?;
+    assert_refusal(
+        &join(declare)?,
+        409,
+        "session_index_incarnation_mismatch",
+        "an index registered before purge must not reach the new account's session",
+    )?;
+    let status = session_post(
+        &account,
+        serde_json::json!({"operation":"lease_read","session_ref":leased}),
+    )?;
+    assert_response(&status, 200, "read the new account's lease")?;
+    assert!(
+        status.json()?["holder"].is_null(),
+        "the new account's session must not hold the earlier request's lease"
+    );
+    Ok(())
+}
+
 pub(super) fn attest_deleted_root(harness: &ScenarioMutex<WorkerHarness>) -> Result<(), String> {
     let harness = harness.lock()?;
     let account = V2Account::create(&harness, 0x40, 1_000_000)?;

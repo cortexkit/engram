@@ -77,6 +77,16 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["session"],
     ),
     (
+        "session_purge_finishes_with_forwards_in_flight_for_two_sessions",
+        session_deletion_safety::purge_with_forwards_in_flight,
+        &["session", "purge"],
+    ),
+    (
+        "session_forwards_admitted_before_purge_cannot_reach_reenrolled_account",
+        session_deletion_safety::admitted_forwards_across_purge,
+        &["session", "purge"],
+    ),
+    (
         "session_reused_live_index_becomes_a_root",
         session_deletion_safety::reused_live_index,
         &["session"],

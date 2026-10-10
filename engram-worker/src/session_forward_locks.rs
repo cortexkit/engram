@@ -16,6 +16,32 @@
 //!
 //! Both are lost when the object restarts; that is safe because nothing they
 //! order outlives the restart (see `forward_session` in `session_routes.rs`).
+//!
+//! # Lock order
+//!
+//! Every request that takes more than one of the account object's in-memory
+//! locks takes them in this order, so no two requests can each hold one and
+//! wait for the other:
+//!
+//! 1. `purge_finish_writer` (purge route, purge alarm, wipe resume);
+//! 2. one session's `SessionForwardLocks` entry (token CAS only);
+//! 3. `SessionPurgeGate`: shared by `forward`, exclusive by `purge`.
+//!
+//! Purge takes 1 and then 3; it never takes 2 and never forwards through
+//! `forward_session`, so it waits only for `ForwardPass`es to drop. A token
+//! CAS takes 2 and then 3 once per forward, and its `ForwardPass` is dropped
+//! when `forward_session` returns, before the next forward asks the gate
+//! again. While a `ForwardPass` is held, the request awaits only its own
+//! storage transaction and the session object's reply. Neither takes any of
+//! these locks: the session object answers a forward without calling this
+//! account object (it returns its usage in a reply header), and its
+//! settlement delivery runs from its own alarm through `/session-settle`,
+//! which takes none of them. So a forward that holds a pass always finishes,
+//! and purge, which waits only for passes, always gets the gate. While purge
+//! holds the gate it awaits each session object's purge reply; that handler
+//! reports usage through `/session-meter`, which also takes none of these
+//! locks. A token CAS waiting at the gate while purge runs holds lock 2,
+//! which purge never asks for.
 
 use futures_util::lock::{Mutex, MutexGuard, OwnedMutexGuard};
 use std::cell::{Cell, RefCell};
@@ -24,13 +50,25 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 
 /// One lock per session, created on first use and dropped once no request
-/// holds or awaits it, so the map holds only sessions with forwards running.
+/// holds or awaits it, so the map holds only sessions with forwards running
+/// or waiting. A request that is cancelled while it waits (its client went
+/// away) counts as no longer waiting.
 #[derive(Default)]
 pub struct SessionForwardLocks {
-    locks: RefCell<HashMap<[u8; 16], Arc<Mutex<()>>>>,
+    locks: RefCell<HashMap<[u8; 16], SessionLock>>,
 }
 
-/// Holds one session's forward lock until dropped.
+#[derive(Default)]
+struct SessionLock {
+    lock: Arc<Mutex<()>>,
+    /// Requests that hold this lock or wait for it. Counted separately from
+    /// the `Arc` because a cancelled wait drops its `Arc` clone with no hook
+    /// that could then remove the entry.
+    users: usize,
+}
+
+/// Holds one session's forward lock until dropped. While the lock is still
+/// being awaited, `guard` is empty and dropping this ends the wait.
 pub struct SessionForwardGuard<'a> {
     locks: &'a SessionForwardLocks,
     session: [u8; 16],
@@ -39,33 +77,40 @@ pub struct SessionForwardGuard<'a> {
 
 impl SessionForwardLocks {
     pub async fn lock(&self, session: [u8; 16]) -> SessionForwardGuard<'_> {
-        let lock = Arc::clone(self.locks.borrow_mut().entry(session).or_default());
-        let guard = lock.lock_owned().await;
-        SessionForwardGuard {
+        let lock = {
+            let mut locks = self.locks.borrow_mut();
+            let entry = locks.entry(session).or_default();
+            entry.users += 1;
+            Arc::clone(&entry.lock)
+        };
+        // Built before the wait, so if this request is cancelled while it
+        // waits, dropping `held` still takes its count back out of the map.
+        let mut held = SessionForwardGuard {
             locks: self,
             session,
-            guard: Some(guard),
-        }
+            guard: None,
+        };
+        held.guard = Some(lock.lock_owned().await);
+        held
     }
 
-    #[cfg(test)]
-    fn tracked(&self) -> usize {
+    /// How many sessions have a forward holding or waiting for their lock.
+    pub fn tracked(&self) -> usize {
         self.locks.borrow().len()
     }
 }
 
 impl Drop for SessionForwardGuard<'_> {
     fn drop(&mut self) {
-        // Release first, which also drops this guard's reference. A request
-        // still waiting for the lock holds its own reference, so the entry
-        // is removed only when the map's reference is the last one.
+        // Release first (if held), then remove the entry once no request
+        // holds or waits for it.
         drop(self.guard.take());
         let mut locks = self.locks.locks.borrow_mut();
-        if locks
-            .get(&self.session)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
-        {
-            locks.remove(&self.session);
+        if let Some(entry) = locks.get_mut(&self.session) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                locks.remove(&self.session);
+            }
         }
     }
 }
@@ -111,6 +156,11 @@ impl SessionPurgeGate {
         .await;
         entry
     }
+
+    /// How many forwards are running, and whether purge holds the gate.
+    pub fn state(&self) -> (usize, bool) {
+        (self.in_flight.get(), self.entry.try_lock().is_none())
+    }
 }
 
 impl Drop for ForwardPass<'_> {
@@ -153,6 +203,34 @@ mod tests {
             .expect("the waiting forward runs once the first is done");
         drop((again, other));
         assert_eq!(locks.tracked(), 0, "unused locks are dropped");
+    }
+
+    #[test]
+    fn a_cancelled_wait_leaves_no_lock_behind() {
+        let locks = SessionForwardLocks::default();
+        // The last waiter is cancelled after the holder released the lock.
+        let first = locks.lock(ONE).now_or_never().expect("free lock");
+        let mut waiting = Box::pin(locks.lock(ONE));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(first);
+        assert_eq!(locks.tracked(), 1, "the waiter still counts");
+        drop(waiting);
+        assert_eq!(
+            locks.tracked(),
+            0,
+            "a cancelled last waiter must not leave its session in the map"
+        );
+        // The waiter is cancelled while the holder still has the lock.
+        let first = locks.lock(TWO).now_or_never().expect("free lock");
+        let mut waiting = Box::pin(locks.lock(TWO));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(waiting);
+        drop(first);
+        assert_eq!(locks.tracked(), 0);
+        // The session's lock still works afterwards.
+        let again = locks.lock(ONE).now_or_never().expect("free lock");
+        drop(again);
+        assert_eq!(locks.tracked(), 0);
     }
 
     #[test]
