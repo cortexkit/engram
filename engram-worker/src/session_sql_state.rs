@@ -1398,10 +1398,17 @@ fn hex(bytes: &[u8]) -> String {
 //                                               has reached, as JSON.
 //   kind `outbox_blocked`, sweep epoch (8 B, BE) + holder (16 B)
 //                                            -> empty: that sweep has
-//                                               blocked that holder.
+//                                               blocked that holder;
+//   kind `outbox_pending`, row_key seq         -> empty: that outbox entry
+//                                               is stored and not refused;
+//   kind `outbox_pending_backfill`, row_key [0] -> how far indexing the
+//                                               entries stored before
+//                                               `outbox_pending` existed
+//                                               has got, as JSON.
 // The non-point reads are the count of `roots` rows, which the device cap
-// bounds, and the oldest-first pages of `outbox` and `outbox_refused` rows
-// (from the start, or after a sequence), which a LIMIT bounds, and the
+// bounds, and the oldest-first pages of `outbox_pending` (each joined to its
+// `outbox` row), `outbox` and `outbox_refused` rows (from the start, or
+// after a sequence), which a LIMIT bounds, and the
 // one-row probe and bounded delete of an epoch's `outbox_blocked` range.
 // Sequence and epoch keys are big-endian, so key order is
 // sequence order. A root row holds at most MAX_PROTECTED_UNION ids (8 KiB), so no
@@ -1421,6 +1428,8 @@ const KIND_IDENTITY: &str = "identity";
 const KIND_DELIVERY: &str = "delivery";
 const KIND_OUTBOX_SWEEP: &str = "outbox_sweep";
 const KIND_OUTBOX_BLOCKED: &str = "outbox_blocked";
+const KIND_OUTBOX_PENDING: &str = "outbox_pending";
+const KIND_OUTBOX_PENDING_BACKFILL: &str = "outbox_pending_backfill";
 const KIND_SETTLED: &str = "last_settled_token_seq";
 const SINGLETON_KEY: [u8; 1] = [0];
 
@@ -1459,6 +1468,27 @@ fn storage_error(error: impl std::fmt::Display) -> SessionRowsError {
 
 pub struct SqlSessionRows<B: SqlBackend> {
     sql: Arc<B>,
+    /// Whether every pending outbox entry has its `outbox_pending` row, so
+    /// pending reads can use that index instead of filtering refusals.
+    pending_indexed: bool,
+}
+
+/// How far the one-time build of the `outbox_pending` index over outbox
+/// entries written before it existed has got.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PendingBackfill {
+    after: Option<u64>,
+    done: bool,
+}
+
+/// Outbox entries one `SqlSessionRows::new` indexes while the backfill runs.
+const PENDING_BACKFILL_ROWS: usize = 90;
+
+#[derive(Debug, Deserialize)]
+struct V2SessionBackfillRow {
+    #[serde(with = "serde_bytes")]
+    row_key: Vec<u8>,
+    refused: i64,
 }
 
 impl<B: SqlBackend> SqlSessionRows<B> {
@@ -1476,7 +1506,57 @@ impl<B: SqlBackend> SqlSessionRows<B> {
         // per-blob cancellation evidence is inert. Drain it a bounded page at
         // a time instead of making the next head advance do an unbounded delete.
         sql.execute("DELETE FROM v2_session_facts WHERE kind='cancelled_candidate' AND row_key IN (SELECT row_key FROM v2_session_facts WHERE kind='cancelled_candidate' ORDER BY row_key LIMIT 90)", &[]).map_err(storage_error)?;
-        Ok(Self { sql })
+        let mut rows = Self {
+            sql,
+            pending_indexed: false,
+        };
+        rows.pending_indexed = rows.backfill_pending_index()?;
+        Ok(rows)
+    }
+
+    /// Index one bounded page of outbox entries written before the
+    /// `outbox_pending` index existed, and say whether every entry is now
+    /// indexed. Entries written since are indexed by the effects that write
+    /// them, so this only has to walk the entries that were there before;
+    /// a store that never had one finishes on its first page. Until it
+    /// finishes, pending reads filter refusals as they did before.
+    fn backfill_pending_index(&self) -> std::result::Result<bool, SessionRowsError> {
+        let state: PendingBackfill = self
+            .read_json(KIND_OUTBOX_PENDING_BACKFILL)?
+            .unwrap_or_default();
+        if state.done {
+            return Ok(true);
+        }
+        self.sql
+            .atomic(|| {
+                let (page, _) = self
+                    .sql
+                    .query_typed::<V2SessionBackfillRow>(
+                        "SELECT o.row_key AS row_key, EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) AS refused FROM v2_session_facts o WHERE o.kind=? AND o.row_key>? ORDER BY o.row_key LIMIT ?",
+                        &[
+                            SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
+                            SqlParam::Text(KIND_OUTBOX.into()),
+                            SqlParam::Blob(state.after.map_or_else(Vec::new, |seq| seq.to_be_bytes().to_vec())),
+                            SqlParam::Integer(PENDING_BACKFILL_ROWS as i64),
+                        ],
+                    )
+                    .map_err(storage_error)?;
+                for row in &page {
+                    if row.refused == 0 {
+                        self.write_value(KIND_OUTBOX_PENDING, &row.row_key, Vec::new())?;
+                    }
+                }
+                let next = PendingBackfill {
+                    after: match page.last() {
+                        Some(row) => Some(seq_from_key(&row.row_key)?),
+                        None => state.after,
+                    },
+                    done: page.len() < PENDING_BACKFILL_ROWS,
+                };
+                self.write_json(KIND_OUTBOX_PENDING_BACKFILL, &next)?;
+                Ok(next.done)
+            })
+            .map_err(storage_error)?
     }
 
     fn read_value(
@@ -1653,26 +1733,35 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
         limit: usize,
     ) -> std::result::Result<Vec<SessionOutboxRow>, SessionRowsError> {
         let limit = SqlParam::Integer(i64::try_from(limit).map_err(storage_error)?);
-        let kinds = [
-            SqlParam::Text(KIND_OUTBOX.into()),
-            SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
-        ];
-        let (rows, _) = match after {
-            None => self.sql.query_typed::<V2SessionKeyedValue>(
-                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
-                &[kinds[0].clone(), kinds[1].clone(), limit],
-            ),
-            // Sequence keys are big-endian, so a key comparison is a
-            // sequence comparison and the primary key serves the range.
-            Some(after) => self.sql.query_typed::<V2SessionKeyedValue>(
-                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND o.row_key>? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
+        // Sequence keys are big-endian, so a key comparison is a sequence
+        // comparison and the primary key serves the range. An empty key
+        // sorts below every sequence.
+        let after = SqlParam::Blob(after.map_or_else(Vec::new, |seq| seq.to_be_bytes().to_vec()));
+        let (rows, _) = if self.pending_indexed {
+            // Walks only pending entries, each joined to its stored entry by
+            // key, so the work is bounded by `limit` however many refused
+            // entries are kept. CROSS JOIN keeps the index as the outer loop.
+            self.sql.query_typed::<V2SessionKeyedValue>(
+                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts p CROSS JOIN v2_session_facts o ON o.kind=? AND o.row_key=p.row_key WHERE p.kind=? AND p.row_key>? ORDER BY p.row_key LIMIT ?",
                 &[
-                    kinds[0].clone(),
-                    SqlParam::Blob(after.to_be_bytes().to_vec()),
-                    kinds[1].clone(),
+                    SqlParam::Text(KIND_OUTBOX.into()),
+                    SqlParam::Text(KIND_OUTBOX_PENDING.into()),
+                    after,
                     limit,
                 ],
-            ),
+            )
+        } else {
+            // Until the index covers every entry: skip refused entries one
+            // by one, which passes over every refused entry before `limit`.
+            self.sql.query_typed::<V2SessionKeyedValue>(
+                "SELECT o.row_key AS row_key, o.value AS value FROM v2_session_facts o WHERE o.kind=? AND o.row_key>? AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind=? AND r.row_key=o.row_key) ORDER BY o.row_key LIMIT ?",
+                &[
+                    SqlParam::Text(KIND_OUTBOX.into()),
+                    after,
+                    SqlParam::Text(KIND_OUTBOX_REFUSED.into()),
+                    limit,
+                ],
+            )
         }
         .map_err(storage_error)?;
         rows.into_iter()
@@ -1824,7 +1913,13 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 }
                 SessionEffect::SetAttestedSeq { device, seq } => self.write_value("attested_seq", device, seq.to_le_bytes().to_vec())?,
                 SessionEffect::SetOutbox(row) => {
-                    self.write_value(KIND_OUTBOX, &row.seq.to_be_bytes(), row.encode())?
+                    let key = row.seq.to_be_bytes();
+                    self.write_value(KIND_OUTBOX, &key, row.encode())?;
+                    // Pending means stored and not refused, as in the
+                    // in-memory rows.
+                    if self.read_value(KIND_OUTBOX_REFUSED, &key)?.is_none() {
+                        self.write_value(KIND_OUTBOX_PENDING, &key, Vec::new())?;
+                    }
                 }
                 SessionEffect::DecideOutbox { seq, account_incarnation, blob_b3, refusals } => {
                     // An alarm can resume after purge and another enrollment has
@@ -1837,18 +1932,22 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                         // counting as settled.
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     } else if refusals.is_empty() {
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                         let settled = self.last_settled_token_seq()?.map_or(*seq, |current| current.max(*seq));
                         self.write_json(KIND_SETTLED, &settled)?;
                     } else {
                         self.write_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes(), serde_json::to_vec(refusals).map_err(storage_error)?)?;
+                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     }
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                     self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                    self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     // The alarm applies this effect in its outbox transaction.
                     // A refusal keeps the entry and never reaches this branch.
                     let settled = self
@@ -1857,11 +1956,14 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                     self.write_json(KIND_SETTLED, &settled)?;
                 }
                 SessionEffect::SetIdentity(identity) => self.write_json(KIND_IDENTITY, identity)?,
-                SessionEffect::SetOutboxRefusal(row) => self.write_value(
-                    KIND_OUTBOX_REFUSED,
-                    &row.seq.to_be_bytes(),
-                    serde_json::to_vec(&row.refusals).map_err(storage_error)?,
-                )?,
+                SessionEffect::SetOutboxRefusal(row) => {
+                    self.write_value(
+                        KIND_OUTBOX_REFUSED,
+                        &row.seq.to_be_bytes(),
+                        serde_json::to_vec(&row.refusals).map_err(storage_error)?,
+                    )?;
+                    self.delete_value(KIND_OUTBOX_PENDING, &row.seq.to_be_bytes())?;
+                }
                 SessionEffect::SetDeliveryFailures(0) => {
                     self.delete_value(KIND_DELIVERY, &SINGLETON_KEY)?
                 }
@@ -3741,7 +3843,8 @@ pub(crate) mod sql_fact_row_tests {
         sql.apply(std::slice::from_ref(&refuse)).unwrap();
         assert_eq!(
             sql.pending_outbox(OUTBOX_DELIVERY_PAGE),
-            mem.pending_outbox(OUTBOX_DELIVERY_PAGE)
+            mem.pending_outbox(OUTBOX_DELIVERY_PAGE),
+            "pending reads must match the in-memory rows"
         );
         assert_eq!(
             mem.pending_outbox(OUTBOX_DELIVERY_PAGE)
@@ -3763,6 +3866,138 @@ pub(crate) mod sql_fact_row_tests {
         for rows in [&mut mem as &mut dyn SessionRows, &mut sql] {
             rows.apply(&[SessionEffect::RemoveOutbox(1)]).unwrap();
             assert_eq!(rows.outbox_refusals(8), Ok(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn pending_reads_do_not_scan_refused_entries() {
+        // The work of reading the oldest pending entry, in a store that
+        // keeps `refused` refused entries before it.
+        fn work(refused: u64) -> u64 {
+            let (backend, mut rows) = sql_rows();
+            let mut effects = vec![SessionEffect::SetIdentity(identity())];
+            for seq in 0..=refused {
+                effects.push(SessionEffect::SetOutbox(SessionOutboxRow {
+                    account_incarnation: [1; 16],
+                    blob_b3: [2; 32],
+                    seq,
+                    payload: vec![0xAB; 8],
+                }));
+            }
+            for seq in 0..refused {
+                effects.push(SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                    seq,
+                    refusals: vec![OutboxRefusal {
+                        object_id: None,
+                        code: "claim_expired".into(),
+                    }],
+                }));
+            }
+            rows.apply(&effects).unwrap();
+            // A fresh handle, as each request and alarm run constructs one.
+            let rows = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
+            let before = backend.work().0;
+            let pending = rows.pending_outbox(1).unwrap();
+            assert_eq!(
+                pending.iter().map(|row| row.seq).collect::<Vec<_>>(),
+                vec![refused]
+            );
+            backend.work().0 - before
+        }
+        let alone = work(0);
+        let behind = work(2_000);
+        assert!(
+            behind <= alone + 50,
+            "pending reads must not scan refused entries: {alone} steps alone, {behind} behind 2000 refused entries"
+        );
+    }
+
+    #[test]
+    fn outbox_entries_stored_before_the_pending_index_are_indexed_in_bounded_pages() {
+        let (backend, _) = sql_rows();
+        // Entries and refusals as an earlier version stored them: no
+        // `outbox_pending` rows and no record of indexing them.
+        let mut mem = MemSessionRows::default();
+        for seq in 0..200u64 {
+            let row = SessionOutboxRow {
+                seq,
+                payload: vec![seq as u8; 8],
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
+            };
+            backend
+                .execute(
+                    "INSERT INTO v2_session_facts(kind,row_key,value) VALUES('outbox',?,?)",
+                    &[
+                        SqlParam::Blob(seq.to_be_bytes().to_vec()),
+                        SqlParam::Blob(row.encode()),
+                    ],
+                )
+                .unwrap();
+            mem.apply(&[SessionEffect::SetOutbox(row)]).unwrap();
+            if seq % 3 == 0 {
+                let refusals = vec![OutboxRefusal {
+                    object_id: None,
+                    code: "claim_expired".into(),
+                }];
+                backend
+                    .execute(
+                        "INSERT INTO v2_session_facts(kind,row_key,value) VALUES('outbox_refused',?,?)",
+                        &[
+                            SqlParam::Blob(seq.to_be_bytes().to_vec()),
+                            SqlParam::Blob(serde_json::to_vec(&refusals).unwrap()),
+                        ],
+                    )
+                    .unwrap();
+                mem.apply(&[SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                    seq,
+                    refusals,
+                })])
+                .unwrap();
+            }
+        }
+        backend
+            .execute(
+                "DELETE FROM v2_session_facts WHERE kind IN ('outbox_pending','outbox_pending_backfill')",
+                &[],
+            )
+            .unwrap();
+        // Each construction indexes one page of 90; pending reads are right
+        // before, during and after.
+        let mut constructions = 0;
+        let rows = loop {
+            let rows = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
+            constructions += 1;
+            for after in [None, Some(100)] {
+                assert_eq!(
+                    rows.pending_outbox_after(after, 300),
+                    mem.pending_outbox_after(after, 300),
+                    "entries stored before the index must stay pending"
+                );
+            }
+            if rows.pending_indexed {
+                break rows;
+            }
+            assert!(constructions < 3, "200 entries take three pages");
+        };
+        assert_eq!(constructions, 3);
+        let mut rows = rows;
+        // Effects after the index is complete keep it in step.
+        let refuse = SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+            seq: 1,
+            refusals: vec![OutboxRefusal {
+                object_id: None,
+                code: "claim_expired".into(),
+            }],
+        });
+        for effects in [vec![refuse], vec![SessionEffect::RemoveOutbox(2)]] {
+            rows.apply(&effects).unwrap();
+            mem.apply(&effects).unwrap();
+            assert_eq!(
+                rows.pending_outbox(300),
+                mem.pending_outbox(300),
+                "entries stored before the index must stay pending"
+            );
         }
     }
 }

@@ -1754,3 +1754,45 @@ target = "--lib"
 select = "expected"
 expect_red = ["session_sql_state::sql_fact_row_tests::more_failing_holders_than_a_sweep_once_remembered_do_not_starve_a_later_holder"]
 expect_message = "an earlier sweep's blocked holders are deleted"
+
+[[control]]
+id = "session-outbox-pending-reads-use-index"
+guards = "Reading pending outbox entries walks only pending entries, so its work does not grow with the refused entries kept"
+file = "engram-worker/src/session_sql_state.rs"
+old = "        let (rows, _) = if self.pending_indexed {"
+new = "        let (rows, _) = if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::pending_reads_do_not_scan_refused_entries"]
+expect_message = "pending reads must not scan refused entries"
+
+[[control]]
+id = "session-outbox-pending-index-backfills-stored-entries"
+guards = "Outbox entries stored before the pending index existed are indexed before pending reads rely on the index"
+file = "engram-worker/src/session_sql_state.rs"
+old = "                    if row.refused == 0 {"
+new = "                    if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::outbox_entries_stored_before_the_pending_index_are_indexed_in_bounded_pages"]
+expect_message = "entries stored before the index must stay pending"
+
+[[control]]
+id = "session-outbox-refusal-leaves-pending-index"
+guards = "Recording a refusal takes the entry out of the pending index, as it takes it out of the in-memory pending set"
+file = "engram-worker/src/session_sql_state.rs"
+old = "                    self.delete_value(KIND_OUTBOX_PENDING, &row.seq.to_be_bytes())?;"
+new = "                    // NON-VACUITY BREAK: refusal leaves the entry indexed as pending"
+test_file = "engram-worker/src/session_sql_state.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["session_sql_state::sql_fact_row_tests::a_page_is_bounded_and_pending_reads_follow_the_oracle"]
+expect_message = "pending reads must match the in-memory rows"
