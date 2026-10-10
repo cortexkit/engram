@@ -2567,6 +2567,133 @@ fn reseed_does_not_retire_a_claim_held_by_a_committed_head() {
 }
 
 #[test]
+fn hold_admission_does_not_revive_expired_or_superseded_claims() {
+    fn check<R: AccountRows>(rows: &mut R) {
+        let session = [0xc1; 16];
+        let other = [0xc2; 16];
+        let claimed = |id: ObjectId, expiry: u64, generation: u64| {
+            let mut object = session_live_object(id, session);
+            object.state = ObjectState::Claimed;
+            object.unreferenced_since = None;
+            object.claim_expiry = Some(expiry);
+            object
+                .session_provenance
+                .as_mut()
+                .unwrap()
+                .account_generation = generation;
+            object
+        };
+        let fresh = [0xc3; 16];
+        let expired = [0xc4; 16];
+        let superseded = [0xc5; 16];
+        let held = [0xc6; 16];
+        let index = [0xc7; 16];
+        let expired_child = [0xc8; 16];
+        rows.set_request_time(T0);
+        rows.apply(&[
+            Effect::InsertObject(claimed(fresh, T0 + 1, 1)),
+            Effect::InsertObject(claimed(expired, T0, 1)),
+            Effect::InsertObject(claimed(superseded, T0 + 1, 0)),
+            Effect::InsertObject(claimed(held, T0 + 1, 1)),
+            Effect::InsertObject(claimed(index, T0 + 1, 1)),
+            Effect::InsertObject(claimed(expired_child, T0, 1)),
+            Effect::UpsertIndexRegistration(IndexRegistration {
+                index_id: index,
+                declared_by: DEVICE,
+                declared_at: T0,
+                level: IndexLevel::Leaf,
+                child_count: 1,
+                set_digest: *blake3::hash(&expired_child).as_bytes(),
+                finalized: true,
+            }),
+            Effect::InsertIndexChild {
+                index_id: index,
+                child: IndexChild {
+                    child_id: expired_child,
+                    kind: IndexChildKind::Slab,
+                },
+            },
+        ])
+        .unwrap();
+        let refusal = |rows: &R, ids: &[ObjectId]| match prepare_session_settle_hold(
+            rows, session, DEVICE, 1, [1; 32], ids,
+        ) {
+            Err(RowsError::Conflict(code)) => Some(code),
+            _ => None,
+        };
+        assert_eq!(
+            refusal(rows, &[fresh, expired]).as_deref(),
+            Some("claim_expired"),
+            "an expired unheld claim must not be held again"
+        );
+        assert_eq!(
+            refusal(rows, &[fresh, superseded]).as_deref(),
+            Some("claim_generation_superseded"),
+            "a claim from before a reseed must not be held again"
+        );
+        assert_eq!(
+            refusal(rows, &[index]).as_deref(),
+            Some("claim_expired"),
+            "an index must not revive its expired child"
+        );
+        assert_eq!(rows.session_settle_hold(&session, &DEVICE).unwrap(), None);
+        for id in [expired, superseded, expired_child] {
+            assert!(!rows.session_hold_protected(&id).unwrap());
+        }
+
+        // A claim held before its expiry and before a reseed stays admissible
+        // for this holder's next token update and for another holder's.
+        let effects =
+            prepare_session_settle_hold(&*rows, session, DEVICE, 1, [1; 32], &[fresh, held])
+                .unwrap();
+        rows.apply(&effects).unwrap();
+        let mut hold = rows
+            .session_settle_hold(&session, &DEVICE)
+            .unwrap()
+            .unwrap();
+        hold.resolve(&session, Some((1, [1; 32]))).unwrap();
+        rows.apply(&[Effect::SetSessionSettleHold(hold)]).unwrap();
+        let mut registers = rows.registers().unwrap();
+        registers.account_generation = 2;
+        rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
+        rows.set_request_time(T0 + PAST_GRACE);
+        let effects =
+            prepare_session_settle_hold(&*rows, session, DEVICE, 2, [2; 32], &[held]).unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(
+            rows.session_settle_hold(&session, &DEVICE)
+                .unwrap()
+                .unwrap()
+                .provisional
+                .map(|token| token.roots),
+            Some(vec![held]),
+            "a claim already held across the reseed must stay admissible"
+        );
+        let effects =
+            prepare_session_settle_hold(&*rows, session, other, 1, [3; 32], &[held]).unwrap();
+        rows.apply(&effects).unwrap();
+        assert!(rows
+            .session_settle_hold(&session, &other)
+            .unwrap()
+            .is_some());
+        let third = [0xc9; 16];
+        assert!(matches!(
+            prepare_session_settle_hold(&*rows, session, third, 1, [4; 32], &[expired]),
+            Err(RowsError::Conflict(code)) if code == "claim_generation_superseded"
+        ));
+    }
+    let mut mem = MemRows::new();
+    mem.apply(&[Effect::UpdateRegisters(Registers {
+        quota_bytes: 10_000_000,
+        account_generation: 1,
+        ..Default::default()
+    })])
+    .unwrap();
+    check(&mut mem);
+    check(&mut account_rows());
+}
+
+#[test]
 fn a_1024_id_hold_write_binds_at_most_90_parameters_per_statement() {
     let backend = Arc::new(Sqlite::new());
     let mut rows = SqlRows::new(CountingSql::new(

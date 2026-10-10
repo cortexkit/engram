@@ -659,6 +659,7 @@ pub fn prepare_session_settle_hold<S: AccountRows>(
         return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
     }
     session_index_admission(rows, ids)?;
+    session_hold_claim_admission(rows, ids)?;
     let mut roots = Vec::new();
     for id in ids {
         let object = rows
@@ -690,6 +691,49 @@ pub fn prepare_session_settle_hold<S: AccountRows>(
         Effect::SetSessionCandidateGeneration(session, candidate_generation),
         Effect::SetSessionSettleHold(hold),
     ])
+}
+
+/// A settlement hold exempts every `Claimed` row it covers, directly or through
+/// a finalized index, from claim expiry and from the account-generation check
+/// (see `settle_decision`), so a held claim survives until settlement makes it
+/// `Live`. A new hold must therefore not cover a claim that has already lost
+/// its authorization: one whose expiry has passed, or one made before the last
+/// account key reset (an older `account_generation`). Holding it would bring
+/// it back. Such a claim is refused with the code settlement uses for it,
+/// which the writer treats as a reason to rebuild with fresh object ids.
+///
+/// A claim some hold already covers stays admissible: that hold was placed
+/// while the claim was valid, and it keeps the claim valid for a later token
+/// update that still names it. Holds only ever cover objects of their own
+/// session (`session_union_provenance_admission`), so any hold covering an
+/// object of this session is a hold of this session.
+fn session_hold_claim_admission<S: AccountRows>(rows: &S, ids: &[ObjectId]) -> R<()> {
+    let generation = rows.registers()?.account_generation;
+    let now_ms = rows.request_time();
+    visit_settlement_ids(rows, ids, |id| {
+        let Some(object) = rows.object(id)? else {
+            return Ok(());
+        };
+        if object.state != ObjectState::Claimed {
+            return Ok(());
+        }
+        let superseded = object
+            .session_provenance
+            .as_ref()
+            .is_some_and(|provenance| provenance.account_generation != generation);
+        let expired = object.claim_expiry.is_none_or(|expiry| expiry <= now_ms);
+        if !(superseded || expired) || rows.session_hold_protected(id)? {
+            return Ok(());
+        }
+        Err(RowsError::Conflict(
+            if superseded {
+                "claim_generation_superseded"
+            } else {
+                "claim_expired"
+            }
+            .into(),
+        ))
+    })
 }
 
 pub fn clear_settled_session_hold<S: AccountRows>(

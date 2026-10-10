@@ -1455,3 +1455,16 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::routes_v2::session_routes::tests::attestation_admitted_before_purge_cannot_replace_reenrolled_roots"]
 expect_message = "an attestation must not apply to a purged account"
+
+[[control]]
+id = "session-hold-admission-refuses-revoked-claims"
+guards = "A new settlement hold cannot cover an expired or pre-reseed claim that no hold already covers"
+file = "engram-core/src/cloud/rows.rs"
+old = "if !(superseded || expired) || rows.session_hold_protected(id)? {"
+new = "if true { // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/it/reclamation_scheduler.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["reclamation_scheduler::hold_admission_does_not_revive_expired_or_superseded_claims"]
+expect_message = "an expired unheld claim must not be held again"
