@@ -1605,9 +1605,8 @@ expect_message = "a cancellation forwarded before purge must not release the new
 id = "session-forward-prepared-account-incarnation"
 guards = "A forward prepared under an earlier enrollment is refused before it reaches the session store"
 file = "engram-worker/src/session_routes.rs"
-old = '''    if let Some((incarnation, code)) = prepared {
-        require_admitted_incarnation(&*page, incarnation, code)?;
-    }'''
+old = '''    let (incarnation, code) = prepared;
+    require_admitted_incarnation(&*page, incarnation, code)?;'''
 new = '''    let _ = prepared; // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/session_routes.rs"
 runner = "cargo"
@@ -1616,3 +1615,58 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::routes_v2::session_routes::tests::cancellation_and_forwards_before_purge_cannot_reach_reenrolled_account"]
 expect_message = "a forward prepared before purge must not reach the new enrollment's session store"
+
+[[control]]
+id = "session-forward-lease-and-index-bound-across-purge"
+guards = "A lease request and an index registration admitted before a purge and a same-id genesis are refused before they reach the new account's session store"
+file = "engram-worker/src/session_routes.rs"
+old = """    let (incarnation, code) = prepared;
+    require_admitted_incarnation(&*page, incarnation, code)?;"""
+new = """    let _ = prepared; // NON-VACUITY BREAK"""
+test_file = "engram-worker/tests/support/session_deletion_safety.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_forwards_admitted_before_purge_cannot_reach_reenrolled_account"]
+expect_message = "a lease request admitted before purge must not reach the new account's session"
+
+[[control]]
+id = "session-admission-refuses-removed-account"
+guards = "A session request admitted after purge removed the account neither records a session nor mints an incarnation"
+file = "engram-worker/src/session_routes.rs"
+old = "    if !page.account_exists()? {"
+new = "    if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::cancellation_and_forwards_before_purge_cannot_reach_reenrolled_account"]
+expect_message = "a request admitted after purge removed the account must not record a session"
+
+[[control]]
+id = "session-purge-gate-wakes-purge"
+guards = "Purge waiting at the gate is woken when the last forward in flight finishes, so purge completes while forwards to two sessions are in flight"
+file = "engram-worker/src/session_forward_locks.rs"
+old = "                waker.wake();"
+new = "                drop(waker); // NON-VACUITY BREAK"
+test_file = "engram-worker/tests/support/session_deletion_safety.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["session_purge_finishes_with_forwards_in_flight_for_two_sessions"]
+expect_message = "purge and the forwards it waits for did not all finish"
+
+[[control]]
+id = "session-forward-lock-cancelled-waiter-removed"
+guards = "A request cancelled while waiting for a session's forward lock leaves no entry in the lock map"
+file = "engram-worker/src/session_forward_locks.rs"
+old = "        drop(self.guard.take());"
+new = "        if self.guard.take().is_none() { return; } // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_forward_locks.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::session_forward_locks::tests::a_cancelled_wait_leaves_no_lock_behind"]
+expect_message = "a cancelled last waiter must not leave its session in the map"
