@@ -1085,9 +1085,10 @@ mod attestation_tests {
         );
     }
 }
-/// The rows a real `genesis_create` writes for a one-device account, so tests
-/// of other routes can enroll, purge and enroll the same account id again
-/// through the production genesis path.
+/// Returns the rows that account creation (the `genesis_create` lifecycle
+/// operation) writes for a one-device account. Tests of other routes use it to
+/// create, purge and re-create the same account id through the production
+/// account-creation code.
 #[cfg(test)]
 pub(super) fn genesis_effects_for_test(
     rows: &impl AccountRows,

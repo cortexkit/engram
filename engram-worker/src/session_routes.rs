@@ -501,8 +501,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .find_map(|(id, result)| matches!(result, Ok(false)).then_some(id));
             let attest_roots = roots.clone();
             let attest_indexes = index_ids.clone();
-            // `device` equals `authenticated_device`: the owner check at the
-            // top of `dispatch` refuses any other device.
+            // `device` is the device that signed this request: the owner
+            // check at the top of this function refuses a request naming any
+            // other device.
             match account_do
                 .in_ownership_transaction(rows, move |page| {
                     commit_roots_attestation(
@@ -1273,9 +1274,10 @@ fn verify_index_declaration(
     .map_err(|_| "index_signature_invalid")
 }
 
-/// Gives an account created before incarnations existed its incarnation, the
-/// random id that tells this enrollment of the account id apart from any
-/// later one, and returns the current incarnation.
+/// Returns the account's incarnation: a random id, minted when the account is
+/// created and wiped by purge, that distinguishes this account from a later
+/// one re-created under the same account id. Accounts created before this id
+/// existed have none, so one is assigned here on first use.
 fn ensure_account_incarnation<S: AccountRows>(
     page: &mut S,
 ) -> std::result::Result<[u8; 16], RowsError> {
@@ -1353,9 +1355,11 @@ fn release_refused_hold<S: AccountRows>(
     page.apply(&effects)
 }
 
-/// Records one roots attestation inside the ownership transaction that runs
-/// after its R2 HEADs. Those HEADs were awaits, so everything they relied on
-/// is checked again here against the rows as they are now:
+/// Records one roots attestation: a device's report of the objects its session
+/// still needs. Before this runs, the route issues an R2 HEAD request per root
+/// to confirm the stored bytes match. Those requests are awaits, during which
+/// other requests (even a purge) can run, so this transaction re-checks
+/// everything they relied on against the rows as they are now:
 /// - the account is still the enrollment that admitted the request;
 /// - the device is still on the roster;
 /// - every named index is still recorded;
@@ -1384,9 +1388,10 @@ fn commit_roots_attestation<S: AccountRows>(
     require_enrolled(&*page, device)?;
     require_recorded_indexes(&*page, attest_indexes)?;
     if byte_refusal.is_some() {
-        // Missing bytes may mean deletion completed during HEAD.
-        // Row admission takes precedence so the writer rebuilds
-        // instead of retrying a permanently deleted identity.
+        // Missing bytes may mean the object was deleted while the R2 HEAD
+        // check was waiting. Check the object rows first: a deleted root must
+        // be reported as a deletion, so the device rebuilds its session from
+        // local records once, instead of retrying an object that is gone.
         rows_sql::reclamation_tasks::session_roots_attest_effects(
             &*page,
             session_ref,
@@ -1662,14 +1667,16 @@ mod tests {
             mut purge: impl FnMut(&mut R),
             snapshot: impl Fn(&R) -> String,
         ) {
-            // Enrollment A prepares a hold for a forward that is then awaited.
+            // Account A records a deletion hold for a token update and
+            // forwards it to the session object; the reply is still pending.
             let first = genesis(rows);
             rows.apply(&[live(X)]).unwrap();
             let stale = (5, [1; 32]);
             prepare(rows, stale, &[X]);
             purge(rows);
-            // Enrollment B, same id, session and holder: one committed token
-            // and one uncertain forward.
+            // A is purged and re-created as account B with the same account
+            // id, session and holder. B has one committed token update and one
+            // forwarded update whose reply is still pending.
             let second = genesis(rows);
             assert_ne!(second, first);
             rows.apply(&[live(X), live(Y)]).unwrap();

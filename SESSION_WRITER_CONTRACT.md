@@ -144,7 +144,7 @@ After a token CAS, the session object's alarm delivers the CAS to the account ob
 | `outbox_payload_malformed` | the stored CAS body does not decode (`objectId` is null) | none |
 | `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
 | `session_settle_incarnation_mismatch` | the delivery belongs to an earlier account enrollment (`objectId` is null) | none; terminal refusal |
-| `session_settle_candidate_mismatch` | the delivery does not match the holder's exact held `(seq, blob_b3)` candidate (`objectId` is null) | none; terminal refusal. If this session's committed token head already has a higher sequence than the refused entry, the session object deletes the entry instead of keeping it, so it is not listed under `outboxRefused` and does not advance `lastSettledTokenSeq` |
+| `session_settle_candidate_mismatch` | the delivery does not match the holder's exact held `(seq, blob_b3)` candidate (`objectId` is null) | none; terminal refusal. If this session's committed token head already has a higher sequence than the refused entry, that entry can never settle: its update was superseded. So the session object deletes the entry instead of keeping it; it is not listed under `outboxRefused` and does not advance `lastSettledTokenSeq` |
 
 A claim that no delivery ever settles (for example, the writer stopped before its token CAS) is retired the same way when its claim expiry passes.
 
