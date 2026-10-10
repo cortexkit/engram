@@ -14,6 +14,7 @@ pub enum UploadError {
     ObjectIdBoundDifferently,
     ClaimSeqConflict { watermark: u64 },
     SessionRootDeletePending,
+    SessionUnionForeignObject,
     CloudPlaneVersionMismatch,
     Rejected(String),
 }
@@ -35,6 +36,7 @@ An error body is JSON with a required string field named `code`. The writer deco
 | `409` | `{"code":"object_id_bound_differently"}` | `ObjectIdBoundDifferently` |
 | `409` | `{"code":"claim_seq_conflict","watermark":N}` | `ClaimSeqConflict { watermark: N }` |
 | `409` | `{"code":"session_root_delete_pending"}` | `SessionRootDeletePending` |
+| `409` | `{"code":"session_union_foreign_object","object_id":<hex>}` | `SessionUnionForeignObject` |
 | `426` | `{"code":"cloud_plane_version_mismatch"}` | `CloudPlaneVersionMismatch` |
 | any other status/body pair, including a known code under the wrong status | arbitrary | `Rejected(String)` |
 
@@ -85,6 +87,16 @@ stays charged. Settlement replaces the hold with roots in the same transaction.
 A terminal refusal retains the hold, and ending the writer's lease does not
 release the committed head's data.
 
+Settlement and its acknowledgement carry the random account incarnation minted
+at genesis and the exact `(seq, blob_b3)` candidate. The account rechecks both
+inside its ownership transaction before any claim or root effects. A stale
+incarnation or candidate is terminally refused without changing rows. Session
+purge clears stored outboxes but cannot retract reverse deliveries already in
+flight. Re-enrollment mints a new incarnation, so comparing the delivered id
+with the current account register rejects those old calls.
+Acknowledgement applies only to the matching incarnation and candidate still
+stored in the session outbox, never a reused sequence.
+
 Holds have no time limit, just like session roots. Each session/holder keeps one
 committed set of at most 512 union ids and at most one provisional forward of
 the same size (1,024 ids during an uncertain forward). These are union-root
@@ -102,9 +114,12 @@ refusal status alone, cannot prove that an earlier forward will not arrive.
 
 Before admitting a different candidate while a provisional remains unresolved,
 the account asks the session to `cancel_candidate` for that exact sequence and
-blob. The session transaction reports `committed`, `superseded`, or durably
-records a tombstone and reports `cancelled`. A cancelled candidate cannot commit
-on late delivery; tombstones are pruned once the head passes their sequence.
+blob and its account-assigned, per-session candidate generation. The session
+transaction reports `committed`, `superseded`, or advances a durable
+`cancelled_through` generation fence and reports `cancelled`. Late delivery of
+an uncommitted candidate at or below that fence cannot commit. The fence is a
+single monotone register, not a sequence/blob tombstone set; a fresh candidate
+at the same sequence receives a higher generation and can commit normally.
 The account promotes a committed candidate or releases a superseded/cancelled
 provisional before preparing the new one. Failed or malformed cancellation
 replies retain both sets and return retryable `session_hold_head_unresolved`.
@@ -123,11 +138,13 @@ After a token CAS, the session object's alarm delivers the CAS to the account ob
 | code | meaning | row effect |
 |---|---|---|
 | `claim_expired` | an unheld claim's expiry passed before settlement, or the row already left `Claimed` (`DeletePending`/`Deleted`) | an unheld still-`Claimed` row moves to `DeletePending`; no refund, and delete-confirm charges its bytes off once |
-| `claim_generation_superseded` | the claim was admitted under an earlier account generation; a reseed revoked it | as `claim_expired` |
+| `claim_generation_superseded` | an account key reset increments `account_generation`; an unheld claim whose stored generation differs from that counter is no longer authorized | as `claim_expired` |
 | `upload_unverified` | R2 holds no object with the claim's exact size and `b3` | no root is added through that object; the row stays `Claimed`, and any accepted-head hold remains in force |
 | `session_claim_missing` | the token protects an id with no account row | none |
 | `outbox_payload_malformed` | the stored CAS body does not decode (`objectId` is null) | none |
 | `outbox_session_mismatch` | the stored CAS names another session (`objectId` is null) | none |
+| `session_settle_incarnation_mismatch` | the delivery belongs to an earlier account enrollment (`objectId` is null) | none; terminal refusal |
+| `session_settle_candidate_mismatch` | the delivery does not match the holder's exact held `(seq, blob_b3)` candidate (`objectId` is null) | none; terminal refusal |
 
 A claim that no delivery ever settles (for example, the writer stopped before its token CAS) is retired the same way when its claim expiry passes.
 
@@ -212,6 +229,7 @@ The scenario is the owner of the named variant and must assert the status, `code
 | `RetiredId` | S6 | a delete-confirmed id is terminal, advances `claim_seq`, and restart derives a fresh id. |
 | `CloudPlaneVersionMismatch` | S7 | `426` plus the typed code stops handoff without advancing `claim_seq` and requires an upgrade. |
 | `SessionRootDeletePending` | S8 | `409` rejects the token's condemned object references; replace only uncommitted references with fresh claims from the confirmed head once, or persist `session_history_unrepairable` and stop without releasing the lease. |
+| `SessionUnionForeignObject` | `session_foreign_union_stops_degraded_and_keeps_local_data_real_worker` | `409` names a foreign id and stops the session with degraded health; preserve local bytes and the lease. |
 
 The deterministic schedule test additionally pins abort/retry (S3), key rotation/retry (S4), and delete-claim/delete-confirm/retry (S5/S6). The writer reaches `Live` within two `claim_seq` values whenever it is not aborted again before the refreshed expiry.
 

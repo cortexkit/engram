@@ -31,6 +31,34 @@ select = "expected"
 expect_red = ["account_do::routes_v2::lifecycle_routes::bootstrap_usage_tests::identical_genesis_after_purge_mints_a_new_account_incarnation"]
 expect_message = "every enrollment must mint a new incarnation"
 
+[[control]]
+id = "session-writer-contract-candidate-fence"
+guards = "The cancellation contract describes the durable candidate-generation fence rather than sequence tombstones"
+file = "SESSION_WRITER_CONTRACT.md"
+old = "`cancelled_through` generation fence"
+new = "`cancelled_through` sequence tombstones <!-- NON-VACUITY BREAK -->"
+test_file = "engram-module/src/session/writer.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::writer::tests::session_writer_contract_lists_foreign_union_and_candidate_generation_fence"]
+expect_message = "cancellation contract must name candidate-generation fence"
+
+[[control]]
+id = "session-writer-contract-foreign-union"
+guards = "The documented error set includes the typed foreign-session union refusal"
+file = "SESSION_WRITER_CONTRACT.md"
+old = "    SessionUnionForeignObject,"
+new = "    // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/writer.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::writer::tests::session_writer_contract_lists_foreign_union_and_candidate_generation_fence"]
+expect_message = "contract error set must list foreign union refusal"
+
 
 [[control]]
 id = "session-hold-root-bind-cap"

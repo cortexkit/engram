@@ -1424,6 +1424,43 @@ mod tests {
     }
 
     #[test]
+    fn session_writer_contract_lists_foreign_union_and_candidate_generation_fence() {
+        let contract = include_str!("../../../SESSION_WRITER_CONTRACT.md");
+        let variants = contract
+            .split("```rust")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        assert!(
+            variants.contains("    SessionUnionForeignObject,"),
+            "contract error set must list foreign union refusal"
+        );
+        let wire = contract
+            .split("## Status and body mapping")
+            .nth(1)
+            .unwrap()
+            .split("## Settlement refusals")
+            .next()
+            .unwrap();
+        assert!(wire.contains("| `409` | `{\"code\":\"session_union_foreign_object\",\"object_id\":<hex>}` | `SessionUnionForeignObject` |"));
+        let cancellation = contract
+            .split("Before admitting a different candidate")
+            .nth(1)
+            .unwrap()
+            .split("Claim-expiry scans")
+            .next()
+            .unwrap();
+        assert!(cancellation.contains("per-session candidate generation"));
+        assert!(
+            cancellation.contains("`cancelled_through` generation fence"),
+            "cancellation contract must name candidate-generation fence"
+        );
+        assert!(!cancellation.contains("tombstones are pruned"));
+    }
+
+    #[test]
     fn session_upload_refusals_keep_the_closed_typed_contract() {
         for (status, body, expected) in [
             (
