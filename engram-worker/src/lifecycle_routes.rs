@@ -230,6 +230,8 @@ fn lifecycle_effects(
                 return Err(RowsError::InvalidInput("control_head_mismatch".into()));
             }
             registers.account_generation = account_generation;
+            getrandom::getrandom(&mut registers.account_incarnation)
+                .map_err(|error| RowsError::Storage(error.to_string()))?;
             registers.quota_bytes = quota_bytes;
             // Bootstrap uploads precede quota enrollment; charge those accepted
             // bytes now, without discarding any starting usage in the registers.

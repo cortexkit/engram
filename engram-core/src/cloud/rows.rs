@@ -533,6 +533,7 @@ pub fn effective_quota(quota_bytes: u64) -> u64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registers {
+    pub account_incarnation: [u8; 16],
     pub account_generation: u64,
     pub delete_episode_seq: u64,
     pub used_bytes: u64,
@@ -695,21 +696,36 @@ pub fn clear_settled_session_hold<S: AccountRows>(
     rows: &S,
     session: &SessionRef,
     holder: &Pseudonym,
-    seq: u64,
+    candidate: (u64, [u8; 32]),
 ) -> R<Vec<Effect>> {
     let Some(mut hold) = rows.session_settle_hold(session, holder)? else {
-        return Ok(vec![]);
+        return Err(RowsError::Conflict(
+            "session_settle_candidate_mismatch".into(),
+        ));
     };
+    if !hold
+        .committed
+        .iter()
+        .chain(&hold.provisional)
+        .any(|token| settled_candidate_matches(token, candidate))
+    {
+        return Err(RowsError::Conflict(
+            "session_settle_candidate_mismatch".into(),
+        ));
+    }
     for token in hold.committed.iter_mut().chain(&mut hold.provisional) {
-        if token.seq == seq {
+        if settled_candidate_matches(token, candidate) {
             token.roots.clear();
         }
     }
     if hold
         .provisional
         .as_ref()
-        .is_some_and(|token| token.seq == seq)
-        && hold.committed.as_ref().is_none_or(|token| token.seq < seq)
+        .is_some_and(|token| settled_candidate_matches(token, candidate))
+        && hold
+            .committed
+            .as_ref()
+            .is_none_or(|token| token.seq < candidate.0)
     {
         // A settlement delivery for this sequence comes from the session
         // object's outbox, which it writes only after committing the token.
@@ -719,6 +735,41 @@ pub fn clear_settled_session_hold<S: AccountRows>(
         hold.committed = hold.provisional.take();
     }
     Ok(vec![Effect::SetSessionSettleHold(hold)])
+}
+
+fn settled_candidate_matches(token: &SessionHoldToken, candidate: (u64, [u8; 32])) -> bool {
+    (token.seq, token.blob_b3) == candidate
+}
+
+/// Purge clears session storage, but cannot retract a settlement request already
+/// sent to the account. Bind that reverse delivery to this enrollment and exact
+/// token before it can change claims, roots, or holds.
+pub fn validate_session_settlement<S: AccountRows>(
+    rows: &S,
+    incarnation: [u8; 16],
+    session: &SessionRef,
+    holder: &Pseudonym,
+    candidate: (u64, [u8; 32]),
+) -> R<()> {
+    if incarnation == [0; 16] || rows.registers()?.account_incarnation != incarnation {
+        return Err(RowsError::Conflict(
+            "session_settle_incarnation_mismatch".into(),
+        ));
+    }
+    if !rows
+        .session_settle_hold(session, holder)?
+        .is_some_and(|hold| {
+            hold.committed
+                .iter()
+                .chain(&hold.provisional)
+                .any(|token| settled_candidate_matches(token, candidate))
+        })
+    {
+        return Err(RowsError::Conflict(
+            "session_settle_candidate_mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn clear_refused_session_hold<S: AccountRows>(
@@ -3968,7 +4019,7 @@ mod session_settle_tests {
             }),
         })])
         .unwrap();
-        rows.apply(&clear_settled_session_hold(&rows, &SESSION, &HOLDER, 2).unwrap())
+        rows.apply(&clear_settled_session_hold(&rows, &SESSION, &HOLDER, (2, [2; 32])).unwrap())
             .unwrap();
         let hold = rows
             .session_settle_hold(&SESSION, &HOLDER)

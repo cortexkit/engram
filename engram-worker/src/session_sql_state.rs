@@ -39,6 +39,51 @@ pub struct SessionRootsRow {
 pub struct SessionOutboxRow {
     pub seq: u64,
     pub payload: Vec<u8>,
+    #[serde(default)]
+    pub account_incarnation: [u8; 16],
+    #[serde(default)]
+    pub blob_b3: [u8; 32],
+}
+
+impl SessionOutboxRow {
+    fn decode(seq: u64, bytes: Vec<u8>) -> Self {
+        const PREFIX: &[u8; 16] = b"ENGRAM_OUTBOX_V1";
+        if bytes.len() >= 64 && bytes.starts_with(PREFIX) {
+            return Self {
+                seq,
+                account_incarnation: bytes[16..32].try_into().unwrap(),
+                blob_b3: bytes[32..64].try_into().unwrap(),
+                payload: bytes[64..].to_vec(),
+            };
+        }
+        Self {
+            seq,
+            payload: bytes,
+            account_incarnation: [0; 16],
+            blob_b3: [0; 32],
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [
+            b"ENGRAM_OUTBOX_V1".as_slice(),
+            &self.account_incarnation,
+            &self.blob_b3,
+            &self.payload,
+        ]
+        .concat()
+    }
+}
+
+fn outbox_decision_matches(
+    rows: &impl SessionRows,
+    seq: u64,
+    incarnation: [u8; 16],
+    blob_b3: [u8; 32],
+) -> std::result::Result<bool, SessionRowsError> {
+    Ok(rows
+        .outbox(seq)?
+        .is_some_and(|row| row.account_incarnation == incarnation && row.blob_b3 == blob_b3))
 }
 
 /// Which account and session this object serves. A Durable Object cannot
@@ -103,6 +148,12 @@ pub enum SessionEffect {
         seq: u64,
     },
     SetOutbox(SessionOutboxRow),
+    DecideOutbox {
+        seq: u64,
+        account_incarnation: [u8; 16],
+        blob_b3: [u8; 32],
+        refusals: Vec<OutboxRefusal>,
+    },
     RemoveOutbox(u64),
     SetIdentity(SessionIdentity),
     /// Mark an outbox entry as terminally refused; the entry is kept.
@@ -332,6 +383,25 @@ impl SessionRows for MemSessionRows {
                 SessionEffect::SetOutbox(row) => {
                     self.outbox.insert(row.seq, row.clone());
                 }
+                SessionEffect::DecideOutbox {
+                    seq,
+                    account_incarnation,
+                    blob_b3,
+                    refusals,
+                } => {
+                    if !outbox_decision_matches(self, *seq, *account_incarnation, *blob_b3)? {
+                        return Ok(());
+                    }
+                    let effect = if refusals.is_empty() {
+                        SessionEffect::RemoveOutbox(*seq)
+                    } else {
+                        SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                            seq: *seq,
+                            refusals: refusals.clone(),
+                        })
+                    };
+                    self.apply(&[effect])?;
+                }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.outbox.remove(seq);
                     self.outbox_refusals.remove(seq);
@@ -382,6 +452,8 @@ pub enum SessionRequest {
         term: u64,
     },
     TokenHeadCas {
+        #[serde(default)]
+        account_incarnation: [u8; 16],
         #[serde(default)]
         candidate_generation: u64,
         object_id: [u8; 16],
@@ -610,6 +682,7 @@ pub fn process_session_request(
             Ok(vec![SessionEffect::SetLease(Some(released))])
         }
         SessionRequest::TokenHeadCas {
+            account_incarnation,
             candidate_generation,
             object_id,
             holder,
@@ -674,6 +747,8 @@ pub fn process_session_request(
                 SessionEffect::SetOutbox(SessionOutboxRow {
                     seq,
                     payload: outbox_payload,
+                    account_incarnation,
+                    blob_b3,
                 }),
             ]);
             Ok(effects)
@@ -736,6 +811,8 @@ pub const OUTBOX_STATUS_ROWS: usize = 16;
 /// settled tails join. The account object decides each id on its own row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettleDelivery {
+    pub account_incarnation: [u8; 16],
+    pub blob_b3: [u8; 32],
     pub session_ref: [u8; 16],
     pub seq: u64,
     pub holder: [u8; 16],
@@ -749,6 +826,7 @@ pub struct SettleDelivery {
 pub enum DeliveryOutcome {
     /// The account object committed its decision for every id.
     Settled(engram_core::cloud::rows::SessionSettleReport),
+    Refused(String),
     /// Nothing was decided (unreachable account object, R2 error, a full
     /// root set, ...). The entry is delivered again later.
     Transient(String),
@@ -776,6 +854,8 @@ pub enum PreparedEntry {
     /// account object.
     Refuse {
         seq: u64,
+        account_incarnation: [u8; 16],
+        blob_b3: [u8; 32],
         refusal: OutboxRefusal,
     },
 }
@@ -798,6 +878,8 @@ pub fn outbox_plan(
         .map(|row| {
             let refuse = |code: &str| PreparedEntry::Refuse {
                 seq: row.seq,
+                account_incarnation: row.account_incarnation,
+                blob_b3: row.blob_b3,
                 refusal: OutboxRefusal {
                     object_id: None,
                     code: code.into(),
@@ -816,6 +898,8 @@ pub fn outbox_plan(
                 return refuse("outbox_payload_malformed");
             };
             PreparedEntry::Deliver(SettleDelivery {
+                account_incarnation: row.account_incarnation,
+                blob_b3: row.blob_b3,
                 session_ref: identity.session_ref,
                 seq: row.seq,
                 holder: header.holder,
@@ -828,6 +912,14 @@ pub fn outbox_plan(
         entries,
         failures: rows.delivery_failures()?,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettleAcknowledgement {
+    pub account_incarnation: [u8; 16],
+    pub seq: u64,
+    pub blob_b3: [u8; 32],
+    pub report: engram_core::cloud::rows::SessionSettleReport,
 }
 
 /// What the alarm does after a page.
@@ -859,31 +951,34 @@ where
     let mut failures = plan.failures;
     for entry in plan.entries {
         match entry {
-            PreparedEntry::Refuse { seq, refusal } => {
-                apply(vec![SessionEffect::SetOutboxRefusal(
-                    SessionOutboxRefusalRow {
-                        seq,
-                        refusals: vec![refusal],
-                    },
-                )])
+            PreparedEntry::Refuse {
+                seq,
+                account_incarnation,
+                blob_b3,
+                refusal,
+            } => {
+                apply(vec![SessionEffect::DecideOutbox {
+                    seq,
+                    account_incarnation,
+                    blob_b3,
+                    refusals: vec![refusal],
+                }])
                 .await?;
             }
             PreparedEntry::Deliver(delivery) => match deliver(&delivery).await {
                 DeliveryOutcome::Settled(report) => {
-                    let decided = if report.refused.is_empty() {
-                        SessionEffect::RemoveOutbox(delivery.seq)
-                    } else {
-                        SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
-                            seq: delivery.seq,
-                            refusals: report
-                                .refused
-                                .into_iter()
-                                .map(|refusal| OutboxRefusal {
-                                    object_id: Some(refusal.object_id),
-                                    code: refusal.code,
-                                })
-                                .collect(),
-                        })
+                    let decided = SessionEffect::DecideOutbox {
+                        seq: delivery.seq,
+                        account_incarnation: delivery.account_incarnation,
+                        blob_b3: delivery.blob_b3,
+                        refusals: report
+                            .refused
+                            .into_iter()
+                            .map(|refusal| OutboxRefusal {
+                                object_id: Some(refusal.object_id),
+                                code: refusal.code,
+                            })
+                            .collect(),
                     };
                     let mut effects = vec![decided];
                     if failures != 0 {
@@ -891,6 +986,18 @@ where
                         effects.push(SessionEffect::SetDeliveryFailures(0));
                     }
                     apply(effects).await?;
+                }
+                DeliveryOutcome::Refused(code) => {
+                    apply(vec![SessionEffect::DecideOutbox {
+                        seq: delivery.seq,
+                        account_incarnation: delivery.account_incarnation,
+                        blob_b3: delivery.blob_b3,
+                        refusals: vec![OutboxRefusal {
+                            object_id: None,
+                            code,
+                        }],
+                    }])
+                    .await?;
                 }
                 DeliveryOutcome::Transient(_) => {
                     failures = failures.saturating_add(1);
@@ -1221,7 +1328,7 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
     fn outbox(&self, seq: u64) -> std::result::Result<Option<SessionOutboxRow>, SessionRowsError> {
         Ok(self
             .read_value(KIND_OUTBOX, &seq.to_be_bytes())?
-            .map(|payload| SessionOutboxRow { seq, payload }))
+            .map(|payload| SessionOutboxRow::decode(seq, payload)))
     }
 
     fn pending_outbox(
@@ -1241,10 +1348,10 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
             .map_err(storage_error)?;
         rows.into_iter()
             .map(|row| {
-                Ok(SessionOutboxRow {
-                    seq: seq_from_key(&row.row_key)?,
-                    payload: row.value,
-                })
+                Ok(SessionOutboxRow::decode(
+                    seq_from_key(&row.row_key)?,
+                    row.value,
+                ))
             })
             .collect()
     }
@@ -1359,7 +1466,22 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 }
                 SessionEffect::SetAttestedSeq { device, seq } => self.write_value("attested_seq", device, seq.to_le_bytes().to_vec())?,
                 SessionEffect::SetOutbox(row) => {
-                    self.write_value(KIND_OUTBOX, &row.seq.to_be_bytes(), row.payload.clone())?
+                    self.write_value(KIND_OUTBOX, &row.seq.to_be_bytes(), row.encode())?
+                }
+                SessionEffect::DecideOutbox { seq, account_incarnation, blob_b3, refusals } => {
+                    // An alarm can resume after purge and another enrollment has
+                    // reused the sequence. Never acknowledge that newer entry.
+                    if !outbox_decision_matches(self, *seq, *account_incarnation, *blob_b3)? {
+                        return Ok(());
+                    }
+                    if refusals.is_empty() {
+                        self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
+                        self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
+                        let settled = self.last_settled_token_seq()?.map_or(*seq, |current| current.max(*seq));
+                        self.write_json(KIND_SETTLED, &settled)?;
+                    } else {
+                        self.write_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes(), serde_json::to_vec(refusals).map_err(storage_error)?)?;
+                    }
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
@@ -1459,6 +1581,7 @@ fn test_cas_request(
     .encode()
     .unwrap();
     SessionRequest::TokenHeadCas {
+        account_incarnation: [1; 16],
         candidate_generation: seq + 1,
         object_id,
         holder,
@@ -1605,6 +1728,7 @@ mod v2_row_tests {
             process_session_request(
                 &rows,
                 SessionRequest::TokenHeadCas {
+                    account_incarnation: [1; 16],
                     candidate_generation: 1,
                     object_id: [10; 16],
                     holder: [1; 16],
@@ -2315,6 +2439,7 @@ mod sql_fact_row_tests {
             predecessor_blob = blob_b3;
             predecessor_header = request.ancestry_header.hash().unwrap();
             let row_request = SessionRequest::TokenHeadCas {
+                account_incarnation: [1; 16],
                 candidate_generation: seq + 1,
                 object_id,
                 holder: [1; 16],
@@ -2408,6 +2533,8 @@ mod sql_fact_row_tests {
             // Payload size is a storage-layout probe, independent of the
             // valid header used to exercise the CAS transition above.
             rows.apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
                 seq,
                 payload: vec![0xAB; LARGE_OUTBOX_PAYLOAD],
             })])
@@ -2422,8 +2549,12 @@ mod sql_fact_row_tests {
             (MAX_PROTECTED_UNION * 16) as i64
         );
         // Every outbox entry is its own row, so thirty-two of them never add up
-        // into one value; the largest value is one payload.
-        assert_eq!(backend.largest_value(None), LARGE_OUTBOX_PAYLOAD as i64);
+        // into one value; the largest value is one payload and its fixed-size
+        // enrollment/candidate binding envelope.
+        assert_eq!(
+            backend.largest_value(None),
+            (LARGE_OUTBOX_PAYLOAD + 64) as i64
+        );
         assert!(backend.largest_value(None) < 2_000_000 / 16);
     }
 
@@ -2462,6 +2593,8 @@ mod sql_fact_row_tests {
         let effects: Vec<SessionEffect> = (0..1_000u64)
             .map(|seq| {
                 SessionEffect::SetOutbox(SessionOutboxRow {
+                    account_incarnation: [1; 16],
+                    blob_b3: [2; 32],
                     seq,
                     payload: vec![0xCD; 4096],
                 })
@@ -2550,6 +2683,8 @@ mod sql_fact_row_tests {
         let mut effects = vec![SessionEffect::SetIdentity(identity())];
         for seq in seqs {
             effects.push(SessionEffect::SetOutbox(SessionOutboxRow {
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
                 seq: *seq,
                 payload: token_payload(SESSION, HOLDER, vec![TAIL]),
             }));
@@ -2647,6 +2782,8 @@ mod sql_fact_row_tests {
             assert!(rows.borrow().outbox(1).unwrap().is_none());
             rows.borrow_mut()
                 .apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                    account_incarnation: [1; 16],
+                    blob_b3: [2; 32],
                     seq: 2,
                     payload: token_payload(SESSION, HOLDER, vec![TAIL]),
                 })])
@@ -2683,6 +2820,8 @@ mod sql_fact_row_tests {
         let rows = std::cell::RefCell::new(with_outbox(rows, &[0, 1]));
         rows.borrow_mut()
             .apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
                 seq: 2,
                 payload: vec![0xFF; 12],
             })])
@@ -2750,6 +2889,8 @@ mod sql_fact_row_tests {
     fn an_entry_for_another_session_is_refused_without_asking_the_account() {
         let mut rows = with_outbox(MemSessionRows::default(), &[]);
         rows.apply(&[SessionEffect::SetOutbox(SessionOutboxRow {
+            account_incarnation: [1; 16],
+            blob_b3: [2; 32],
             seq: 4,
             payload: token_payload([0x11; 16], HOLDER, vec![TAIL]),
         })])
@@ -2758,6 +2899,8 @@ mod sql_fact_row_tests {
         assert_eq!(
             plan.entries,
             vec![PreparedEntry::Refuse {
+                account_incarnation: [1; 16],
+                blob_b3: [2; 32],
                 seq: 4,
                 refusal: OutboxRefusal {
                     object_id: None,
@@ -2967,5 +3110,286 @@ mod cancellation_tests {
             10_002,
             "cancellation must survive session reconstruction"
         );
+    }
+}
+
+#[cfg(test)]
+mod incarnation_tests {
+    use super::*;
+    use crate::account_do::rows_sql::{self as account, AccountRows};
+
+    const SESSION: [u8; 16] = [2; 16];
+    const HOLDER: [u8; 16] = [4; 16];
+    const X: [u8; 16] = [10; 16];
+    const Y: [u8; 16] = [11; 16];
+
+    fn accept(
+        rows: &mut impl SessionRows,
+        incarnation: [u8; 16],
+        term: u64,
+        union: Vec<[u8; 16]>,
+    ) -> [u8; 32] {
+        rows.apply(&[SessionEffect::SetLease(Some(SessionLeaseRow {
+            acquire_id: [5; 16],
+            holder: HOLDER,
+            term,
+            expires_at: 1000,
+        }))])
+        .unwrap();
+        let mut request = super::test_cas_request(HOLDER, term, 1, None);
+        let SessionRequest::TokenHeadCas {
+            account_incarnation,
+            blob_b3,
+            outbox_payload,
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *account_incarnation = incarnation;
+        let digest = *blob_b3;
+        let mut payload =
+            engram_core::cloud::session_gateway::TokenCasRequest::decode_with_optional_ack(
+                outbox_payload,
+            )
+            .unwrap();
+        payload.protected_union = union;
+        *outbox_payload = payload.encode().unwrap();
+        let effects = process_session_request(rows, request, 1).unwrap();
+        rows.apply(&effects).unwrap();
+        digest
+    }
+
+    fn enroll(rows: &mut impl AccountRows, incarnation: [u8; 16], ids: &[[u8; 16]]) {
+        rows.apply(&[account::Effect::UpdateRegisters(account::Registers {
+            account_incarnation: incarnation,
+            account_generation: 1,
+            quota_bytes: 10000,
+            ..Default::default()
+        })])
+        .unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            let object = account::ObjectRow {
+                object_id: *id,
+                object_type: 1,
+                wire_len: 1,
+                wire_b3: [7; 32],
+                state: account::ObjectState::Claimed,
+                refcount: 0,
+                unreferenced_since: None,
+                claim_expiry: Some(100),
+                upload_seq: 1,
+                session_provenance: Some(account::SessionProvenance {
+                    session_ref: SESSION,
+                    claim_seq: index as u64 + 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    account_generation: 1,
+                    key_epoch: 1,
+                }),
+            };
+            rows.apply(&account::session_claim_batch_member(rows, object, 1).unwrap())
+                .unwrap();
+        }
+    }
+
+    fn settle(
+        rows: &mut impl AccountRows,
+        delivery: &SettleDelivery,
+    ) -> Result<(), account::RowsError> {
+        account::validate_session_settlement(
+            rows,
+            delivery.account_incarnation,
+            &delivery.session_ref,
+            &delivery.holder,
+            (delivery.seq, delivery.blob_b3),
+        )?;
+        let heads = account::session_settle_heads_needed(rows, &SESSION, &delivery.object_ids, 1)?
+            .into_iter()
+            .map(|binding| account::SessionSettleHead {
+                binding,
+                matched: true,
+            })
+            .collect::<Vec<_>>();
+        let (mut effects, report) =
+            account::session_settle(rows, &SESSION, &HOLDER, &delivery.object_ids, &heads, 1)?;
+        assert!(report.refused.is_empty());
+        effects.extend(account::clear_settled_session_hold(
+            rows,
+            &SESSION,
+            &HOLDER,
+            (delivery.seq, delivery.blob_b3),
+        )?);
+        rows.apply(&effects)
+    }
+
+    fn parked_delivery_regression<A: AccountRows, S: SessionRows>(
+        rows: &mut A,
+        sessions: &mut S,
+        mut purge: impl FnMut(&mut A, &mut S),
+        exact_candidate: bool,
+    ) {
+        enroll(rows, [1; 16], &[X]);
+        let old_digest = accept(sessions, [1; 16], 1, vec![X]);
+        rows.apply(
+            &account::prepare_session_settle_hold(rows, SESSION, HOLDER, 1, old_digest, &[X])
+                .unwrap(),
+        )
+        .unwrap();
+        let identity = SessionIdentity {
+            account: "01".into(),
+            session_ref: SESSION,
+        };
+        let PreparedEntry::Deliver(mut old) =
+            outbox_plan(sessions, &identity).unwrap().entries.remove(0)
+        else {
+            panic!("accepted CAS must create delivery")
+        };
+        purge(rows, sessions);
+        enroll(rows, [2; 16], &[X, Y]);
+        let new_digest = accept(sessions, [2; 16], 2, vec![X, Y]);
+        rows.apply(
+            &account::prepare_session_settle_hold(rows, SESSION, HOLDER, 1, new_digest, &[X, Y])
+                .unwrap(),
+        )
+        .unwrap();
+        let mut hold = rows
+            .session_settle_hold(&SESSION, &HOLDER)
+            .unwrap()
+            .unwrap();
+        hold.resolve(&SESSION, Some((1, new_digest))).unwrap();
+        rows.apply(&[account::Effect::SetSessionSettleHold(hold.clone())])
+            .unwrap();
+        assert!(
+            settle(rows, &old).is_err(),
+            "parked delivery must be refused without changing rows"
+        );
+        if exact_candidate {
+            old.account_incarnation = [2; 16];
+            assert!(
+                matches!(settle(rows, &old), Err(account::RowsError::Conflict(code)) if code == "session_settle_candidate_mismatch"),
+                "same sequence must not authorize another token"
+            );
+            assert!(
+                account::clear_settled_session_hold(rows, &SESSION, &HOLDER, (1, old_digest))
+                    .is_err()
+            );
+        } else {
+            // Reusing even an identical candidate does not authorize an earlier enrollment.
+            old.blob_b3 = new_digest;
+            assert!(
+                matches!(settle(rows, &old), Err(account::RowsError::Conflict(code)) if code == "session_settle_incarnation_mismatch"),
+                "earlier enrollment must not clear a new hold"
+            );
+        }
+        assert_eq!(
+            rows.session_settle_hold(&SESSION, &HOLDER).unwrap(),
+            Some(hold)
+        );
+        let effects = account::sweep_expired_session_claims(rows, 200)
+            .unwrap()
+            .unwrap_or_default();
+        rows.apply(&effects).unwrap();
+        assert!(rows.session_hold_protected(&Y).unwrap());
+        assert_eq!(
+            rows.object(&Y).unwrap().unwrap().state,
+            account::ObjectState::Claimed
+        );
+        assert!(
+            engram_core::cloud::reclamation::claim_delete(rows, Y, 200).is_err(),
+            "row state must leave Y intact"
+        );
+    }
+
+    fn run_both(exact_candidate: bool) {
+        parked_delivery_regression(
+            &mut account::MemRows::default(),
+            &mut MemSessionRows::default(),
+            |rows, sessions| {
+                *rows = account::MemRows::default();
+                *sessions = MemSessionRows::default();
+            },
+            exact_candidate,
+        );
+        let (backend, _) = super::sql_fact_row_tests::sql_rows();
+        let counters = account::RequestCounters::new(Arc::new(account::InstanceGauge::new(
+            "incarnation".into(),
+        )));
+        let mut rows = account::SqlRows::new(account::CountingSql::new(backend, counters));
+        rows.prepare_publish_schema().unwrap();
+        let (session_backend, mut sessions) = super::sql_fact_row_tests::sql_rows();
+        parked_delivery_regression(
+            &mut rows,
+            &mut sessions,
+            |rows, _| {
+                let mut progress = account::purge_rows::WipeProgress::default();
+                while !progress.sql_done {
+                    account::purge_rows::wipe_sql_page(rows, &mut progress).unwrap();
+                }
+                session_backend
+                    .execute("DELETE FROM v2_session_facts", &[])
+                    .unwrap();
+            },
+            exact_candidate,
+        );
+    }
+
+    #[test]
+    fn stale_settlement_across_purge_preserves_new_head_hold() {
+        run_both(false);
+    }
+
+    #[test]
+    fn settlement_requires_exact_candidate_not_only_sequence() {
+        run_both(true);
+    }
+
+    #[test]
+    fn stale_acknowledgement_cannot_remove_reenrolled_outbox() {
+        fn check(rows: &mut impl SessionRows) {
+            let new = SessionOutboxRow {
+                seq: 1,
+                payload: vec![1],
+                account_incarnation: [2; 16],
+                blob_b3: [3; 32],
+            };
+            rows.apply(&[SessionEffect::SetOutbox(new.clone())])
+                .unwrap();
+            for (incarnation, digest) in [([1; 16], [3; 32]), ([2; 16], [4; 32])] {
+                for refusals in [
+                    vec![],
+                    vec![OutboxRefusal {
+                        object_id: None,
+                        code: "stale".into(),
+                    }],
+                ] {
+                    rows.apply(&[SessionEffect::DecideOutbox {
+                        seq: 1,
+                        account_incarnation: incarnation,
+                        blob_b3: digest,
+                        refusals,
+                    }])
+                    .unwrap();
+                    assert_eq!(
+                        rows.outbox(1).unwrap(),
+                        Some(new.clone()),
+                        "stale acknowledgement must preserve current outbox"
+                    );
+                    assert!(rows.outbox_refusals(1).unwrap().is_empty());
+                    assert_eq!(rows.last_settled_token_seq().unwrap(), None);
+                }
+            }
+            rows.apply(&[SessionEffect::DecideOutbox {
+                seq: 1,
+                account_incarnation: [2; 16],
+                blob_b3: [3; 32],
+                refusals: vec![],
+            }])
+            .unwrap();
+            assert_eq!(rows.outbox(1).unwrap(), None);
+            assert_eq!(rows.last_settled_token_seq().unwrap(), Some(1));
+        }
+        check(&mut MemSessionRows::default());
+        check(&mut super::sql_fact_row_tests::sql_rows().1);
     }
 }

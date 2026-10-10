@@ -120,6 +120,7 @@ impl SessionRouteRequest {
             } => Some((
                 session_ref,
                 SessionRequest::TokenHeadCas {
+                    account_incarnation: [0; 16],
                     candidate_generation: 0,
                     object_id,
                     holder,
@@ -657,7 +658,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         if let Err(error) = account_do.session_hold_test_pause(false).await {
             return Some(Err(error));
         }
-        if let Err(error) = account_do
+        let prepared = account_do
             .in_ownership_transaction(rows, move |page| {
                 require_enrolled(&*page, &authenticated_device)?;
                 page.refuse_receipt_while_purging()?;
@@ -675,31 +676,41 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     candidate.1,
                     &payload.protected_union,
                 )?;
-                page.apply(&effects)
+                let mut effects = effects;
+                let mut registers = page.registers()?;
+                if registers.account_incarnation == [0; 16] {
+                    // Accounts created before incarnation binding acquire one
+                    // before any new settlement can be authorized.
+                    getrandom::getrandom(&mut registers.account_incarnation)
+                        .map_err(|error| RowsError::Storage(error.to_string()))?;
+                    effects.push(rows_sql::Effect::UpdateRegisters(registers.clone()));
+                }
+                page.apply(&effects)?;
+                let generation = page
+                    .session_settle_hold(&session_ref, &holder)?
+                    .and_then(|hold| {
+                        hold.provisional
+                            .iter()
+                            .chain(&hold.committed)
+                            .find(|token| (token.seq, token.blob_b3) == candidate)
+                            .map(|token| token.candidate_generation)
+                    })
+                    .ok_or_else(|| RowsError::Conflict("session_hold_head_unresolved".into()))?;
+                Ok((generation, registers.account_incarnation))
             })
-            .await
-        {
-            return Some(root_admission_error(error));
-        }
-        let generation = match rows.session_settle_hold(&session_ref, &holder) {
-            Ok(Some(hold)) => hold
-                .provisional
-                .iter()
-                .chain(&hold.committed)
-                .find(|token| (token.seq, token.blob_b3) == candidate)
-                .map(|token| token.candidate_generation),
-            Ok(None) => None,
-            Err(error) => return Some(index_error(error)),
-        };
-        let Some(generation) = generation else {
-            return Some(typed_error(503, "session_hold_head_unresolved"));
+            .await;
+        let (generation, incarnation) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Some(root_admission_error(error)),
         };
         if let crate::session_sql_state::SessionRequest::TokenHeadCas {
             candidate_generation,
+            account_incarnation,
             ..
         } = &mut request
         {
             *candidate_generation = generation;
+            *account_incarnation = incarnation;
         }
         // A refusal alone cannot release a hold: a delayed forward may still
         // commit. Only a committed head or a durable cancellation resolves it.
@@ -846,8 +857,8 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
 ///
 /// Status tells the session object what to do with its outbox row: 200 with
 /// the committed report means decided (acknowledge it, or record its
-/// refusals); anything else means nothing was committed and the entry must be
-/// delivered again later. See `session_settle_url` for how the caller is
+/// refusals). An incarnation or candidate mismatch is terminal and commits
+/// nothing; other failures retry later. See `session_settle_url` for how the caller is
 /// authenticated.
 pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -883,6 +894,9 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     else {
         return typed_error(400, "malformed_session_settle");
     };
+    if let Err(error) = validate_delivery(rows, &delivery) {
+        return settlement_error(error);
+    }
     if let Err(error) = require_recorded_indexes(rows, &delivery.index_ids) {
         return index_error(error);
     }
@@ -940,6 +954,7 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
     // whose binding no longer matches what was headed.
     let result = account_do
         .in_ownership_transaction(rows, move |write_rows| {
+            validate_delivery(&*write_rows, &delivery)?;
             require_recorded_indexes(&*write_rows, &delivery.index_ids)?;
             let (mut effects, report) = rows_sql::session_settle(
                 &*write_rows,
@@ -954,22 +969,51 @@ pub async fn settle<B: rows_sql::SqlBackend + 'static>(
                     &*write_rows,
                     &delivery.session_ref,
                     &delivery.holder,
-                    delivery.seq,
+                    (delivery.seq, delivery.blob_b3),
                 )?);
             }
             write_rows.apply(&effects)?;
-            Ok(report)
+            Ok(crate::session_sql_state::SettleAcknowledgement {
+                account_incarnation: delivery.account_incarnation,
+                seq: delivery.seq,
+                blob_b3: delivery.blob_b3,
+                report,
+            })
         })
         .await;
     match result {
         Ok(report) => Response::from_json(&report),
-        Err(RowsError::Conflict(code)) if code == "index_membership_unrecorded" => {
+        Err(error) => settlement_error(error),
+    }
+}
+
+fn validate_delivery(
+    rows: &impl AccountRows,
+    delivery: &crate::session_sql_state::SettleDelivery,
+) -> std::result::Result<(), RowsError> {
+    rows_sql::validate_session_settlement(
+        rows,
+        delivery.account_incarnation,
+        &delivery.session_ref,
+        &delivery.holder,
+        (delivery.seq, delivery.blob_b3),
+    )
+}
+
+fn settlement_error(error: RowsError) -> Result<Response> {
+    match error {
+        RowsError::Conflict(code)
+            if matches!(
+                code.as_str(),
+                "session_settle_incarnation_mismatch"
+                    | "session_settle_candidate_mismatch"
+                    | "index_membership_unrecorded"
+            ) =>
+        {
             typed_error(409, &code)
         }
-        // Settlement is an internal retrying outbox delivery; a changed claim
-        // is transient here, not a permanent client mutation refusal.
-        Err(RowsError::Conflict(code)) => typed_error(503, &code),
-        Err(error) => crate::internal_unavailable("session settle", &error),
+        RowsError::Conflict(code) => typed_error(503, &code),
+        error => crate::internal_unavailable("session settle", &error),
     }
 }
 

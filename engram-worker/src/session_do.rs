@@ -88,6 +88,9 @@ impl DurableObject for EngramSessionDo {
                 )
                 .await?;
                 self.state.storage().delete_alarm().await?;
+                // Clearing this store does not retract reverse settlement calls
+                // already in flight. The account checks their incarnation, and
+                // acknowledgement checks the outbox identity after any await.
                 self.state.storage().delete_all().await?;
                 self.meter_account.borrow_mut().take();
                 self.state.storage().delete_alarm().await?;
@@ -369,7 +372,8 @@ impl EngramSessionDo {
 
     /// Send one outbox entry to the account object's internal settlement
     /// route and classify the answer. Only a 200 carrying the account's
-    /// committed report counts as decided; anything else is transient.
+    /// committed, identity-bound report counts as decided. Stale enrollment or
+    /// candidate deliveries are terminal; transport/storage failures retry.
     async fn deliver(
         &self,
         identity: &SessionIdentity,
@@ -398,12 +402,39 @@ impl EngramSessionDo {
             Ok::<_, Error>((status, text))
         };
         match attempt.await {
-            Ok((200, text)) => match serde_json::from_str(&text) {
-                Ok(report) => DeliveryOutcome::Settled(report),
-                Err(error) => {
-                    DeliveryOutcome::Transient(format!("settlement report unreadable: {error}"))
+            Ok((200, text)) => {
+                match serde_json::from_str::<crate::session_sql_state::SettleAcknowledgement>(&text)
+                {
+                    Ok(ack)
+                        if ack.account_incarnation == delivery.account_incarnation
+                            && ack.seq == delivery.seq
+                            && ack.blob_b3 == delivery.blob_b3 =>
+                    {
+                        DeliveryOutcome::Settled(ack.report)
+                    }
+                    Ok(_) => DeliveryOutcome::Transient(
+                        "settlement acknowledgement identity mismatch".into(),
+                    ),
+                    Err(error) => {
+                        DeliveryOutcome::Transient(format!("settlement report unreadable: {error}"))
+                    }
                 }
-            },
+            }
+            Ok((409, text))
+                if serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|body| body["code"].as_str().map(str::to_owned))
+                    .is_some_and(|code| {
+                        matches!(
+                            code.as_str(),
+                            "session_settle_incarnation_mismatch"
+                                | "session_settle_candidate_mismatch"
+                        )
+                    }) =>
+            {
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                DeliveryOutcome::Refused(body["code"].as_str().unwrap().to_owned())
+            }
             Ok((status, text)) => {
                 console_error!("session settlement answered {status}: {text}");
                 DeliveryOutcome::Transient(format!("{status}: {text}"))

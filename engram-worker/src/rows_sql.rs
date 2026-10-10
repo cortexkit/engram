@@ -1891,6 +1891,12 @@ struct V2RegistersSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct IncarnationSqlRow {
+    #[serde(with = "serde_bytes")]
+    incarnation: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2GenerationSqlRow {
     #[serde(with = "serde_bytes")]
     device: Vec<u8>,
@@ -2916,6 +2922,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
             "CREATE INDEX IF NOT EXISTS v2_rates_expiry ON v2_rates(timestamp)",
             "CREATE TABLE IF NOT EXISTS v2_control_meta (id INTEGER PRIMARY KEY CHECK(id = 1), control_head BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_account_incarnation (id INTEGER PRIMARY KEY CHECK(id = 1), incarnation BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_wrappers (locator BLOB PRIMARY KEY, wire_b3 BLOB NOT NULL, wire_len INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
@@ -3147,6 +3154,14 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect, publication_task_key: Option<&str>) -> R<()> {
+        if let Effect::UpdateRegisters(row) = effect {
+            self.counting
+                .exec_direct(
+                    "INSERT OR REPLACE INTO v2_account_incarnation(id,incarnation) VALUES(1,?)",
+                    &[SqlParam::Blob(row.account_incarnation.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+        }
         if matches!(
             effect,
             Effect::UpsertIndexRegistration(_)
@@ -4340,6 +4355,17 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         if let Some(row) = rows.first() {
             let row = row.deref();
             return Ok(Registers {
+                account_incarnation: self
+                    .counting
+                    .query_typed::<IncarnationSqlRow>(
+                        "SELECT incarnation FROM v2_account_incarnation WHERE id=1",
+                        &[],
+                    )
+                    .map_err(RowsError::Storage)?
+                    .first()
+                    .map(|row| fixed(row.incarnation.clone(), "incarnation"))
+                    .transpose()?
+                    .unwrap_or([0; 16]),
                 account_generation: row.account_generation as u64,
                 delete_episode_seq: row.delete_episode_seq as u64,
                 used_bytes: row.used_bytes as u64,

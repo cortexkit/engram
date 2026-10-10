@@ -1093,7 +1093,7 @@ fn unsettled_head_hold_survives_expiry_and_protects_index_descendants() {
     let (mut effects, report) =
         session_settle(&rows, &session, &DEVICE, &[index], &heads, now).unwrap();
     assert!(report.refused.is_empty());
-    effects.extend(clear_settled_session_hold(&rows, &session, &DEVICE, 1).unwrap());
+    effects.extend(clear_settled_session_hold(&rows, &session, &DEVICE, (1, [1; 32])).unwrap());
     rows.apply(&effects).unwrap();
     assert!(rows.session_root_protected(&child).unwrap());
     assert!(!rows.session_hold_protected(&child).unwrap());
@@ -1204,7 +1204,7 @@ fn session_hold_adapters_protect_both_index_hops_until_atomic_settlement() {
         session_settle(&mem, &session, &DEVICE, &[super_id], &heads, now).unwrap()
     );
     assert!(report.refused.is_empty());
-    effects.extend(clear_settled_session_hold(&sql, &session, &DEVICE, 1).unwrap());
+    effects.extend(clear_settled_session_hold(&sql, &session, &DEVICE, (1, [1; 32])).unwrap());
     sql.apply(&effects).unwrap();
     mem.apply(&effects).unwrap();
     for id in [super_id, leaf, child] {
@@ -1496,7 +1496,7 @@ fn stale_attestation_cannot_release_a_later_committed_head() {
     let (mut effects, report) =
         session_settle(&rows, &session, &DEVICE, &[current], &[], T0).unwrap();
     assert!(report.refused.is_empty());
-    effects.extend(clear_settled_session_hold(&rows, &session, &DEVICE, 2).unwrap());
+    effects.extend(clear_settled_session_hold(&rows, &session, &DEVICE, (2, [2; 32])).unwrap());
     rows.apply(&effects).unwrap();
     assert!(
         matches!(tasks::session_roots_attest_effects(&rows,&session,&DEVICE,&[old],1), Err(RowsError::Conflict(code)) if code == "session_attestation_stale"),
