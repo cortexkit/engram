@@ -1616,3 +1616,35 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::routes_v2::session_routes::tests::cancellation_and_forwards_before_purge_cannot_reach_reenrolled_account"]
 expect_message = "a forward prepared before purge must not reach the new enrollment's session store"
+
+[[control]]
+id = "session-fold-claims-one-claim-set"
+guards = "A fold claims every object it uploads in one claim set; renewals and resends of that same set are allowed, a split is not"
+file = "engram-module/src/main.rs"
+old = '''        target
+            .put_session_fold_batch(
+                ks.account_id,
+                u32::try_from(plan.account_generation).map_err(|_| "generation overflow")?,
+                &uploads,
+            )
+            .map_err(|e| format!("fold upload: {e:?}"))?;'''
+new = '''        // NON-VACUITY BREAK: split the fold's claims into two batches. The
+        // Worker admits claim sequences only in rising order, so each half
+        // carries a contiguous claim_seq range and the fold still succeeds.
+        let mut ordered = uploads.to_vec();
+        ordered.sort_by_key(|upload| upload.claim_seq);
+        for half in ordered.chunks(ordered.len().div_ceil(2).max(1)) {
+            target
+                .put_session_fold_batch(
+                    ks.account_id,
+                    u32::try_from(plan.account_generation).map_err(|_| "generation overflow")?,
+                    half,
+                )
+                .map_err(|e| format!("fold upload: {e:?}"))?;
+        }'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker"]
+expect_message = "fold claims all objects in one claim set, not split across batches"
