@@ -1073,9 +1073,9 @@ id = "session-hold-promotion-ownership-fence"
 guards = "Accepted-head promotion cannot bypass a newly persisted purge checkpoint"
 file = "engram-worker/src/session_routes.rs"
 old = '''.in_ownership_transaction(rows, move |page| {
-                    if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {'''
+                    promote_forwarded_hold(page, incarnation, &session_ref, &holder, candidate)'''
 new = '''.in_row_transaction(/* NON-VACUITY BREAK */ rows, move |page| {
-                    if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {'''
+                    promote_forwarded_hold(page, incarnation, &session_ref, &holder, candidate)'''
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
@@ -1496,3 +1496,35 @@ target = "--lib"
 select = "expected"
 expect_red = ["session_sql_state::sql_fact_row_tests::a_superseded_candidate_refusal_is_dropped_not_kept"]
 expect_message = "a superseded candidate refusal must not keep its entry"
+
+[[control]]
+id = "session-forwarded-promotion-account-incarnation"
+guards = "Promoting a candidate forwarded before a purge cannot drop the tokens of a later enrollment's hold"
+file = "engram-worker/src/session_routes.rs"
+old = '''    require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
+    if let Some(mut hold) = page.session_settle_hold(session_ref, holder)? {'''
+new = '''    // NON-VACUITY BREAK: no incarnation check before promotion
+    if let Some(mut hold) = page.session_settle_hold(session_ref, holder)? {'''
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::forwarded_hold_updates_before_purge_cannot_change_reenrolled_hold"]
+expect_message = "a promotion forwarded before purge must not touch the new enrollment's hold"
+
+[[control]]
+id = "session-forwarded-refusal-account-incarnation"
+guards = "A refusal of a candidate forwarded before a purge cannot release a later enrollment's identical pending forward"
+file = "engram-worker/src/session_routes.rs"
+old = '''    require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
+    let effects = rows_sql::clear_refused_session_hold('''
+new = '''    // NON-VACUITY BREAK: no incarnation check before release
+    let effects = rows_sql::clear_refused_session_hold('''
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::forwarded_hold_updates_before_purge_cannot_change_reenrolled_hold"]
+expect_message = "a refusal forwarded before purge must not touch the new enrollment's hold"

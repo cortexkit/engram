@@ -750,21 +750,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
-                    if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {
-                        // A purge and a new genesis for this account id can
-                        // complete while the forward is awaited. A hold read
-                        // now then belongs to the new enrollment, and
-                        // `resolve` would drop its tokens because they match
-                        // neither this candidate nor its sequence.
-                        require_admitted_incarnation(
-                            &*page,
-                            incarnation,
-                            "session_hold_incarnation_mismatch",
-                        )?;
-                        hold.resolve(&session_ref, Some(candidate))?;
-                        page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
-                    }
-                    Ok(())
+                    promote_forwarded_hold(page, incarnation, &session_ref, &holder, candidate)
                 })
                 .await
             {
@@ -789,20 +775,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             response = Response::from_json(&response_body).map(|r| r.with_status(status_code));
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
-                    require_admitted_incarnation(
-                        &*page,
+                    release_refused_hold(
+                        page,
                         incarnation,
-                        "session_hold_incarnation_mismatch",
-                    )?;
-                    let effects = rows_sql::clear_refused_session_hold(
-                        &*page,
                         &session_ref,
                         &holder,
                         candidate,
                         head,
                         cancelled,
-                    )?;
-                    page.apply(&effects)
+                    )
                 })
                 .await
             {
@@ -1324,6 +1305,54 @@ fn require_admitted_incarnation(
     Ok(())
 }
 
+/// Promotes the forwarded candidate in the holder's settlement hold after the
+/// session object accepted it (answered 200). `incarnation` is the account
+/// incarnation the hold was prepared under. A purge and a new genesis for this
+/// account id can complete while the forward is awaited; a hold read now then
+/// belongs to the new enrollment, and `resolve` would drop its tokens because
+/// they match neither this candidate nor its sequence. So the request is
+/// refused unless the account is still the enrollment that prepared the hold.
+fn promote_forwarded_hold<S: AccountRows>(
+    page: &mut S,
+    incarnation: [u8; 16],
+    session_ref: &[u8; 16],
+    holder: &[u8; 16],
+    candidate: (u64, [u8; 32]),
+) -> std::result::Result<(), RowsError> {
+    require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
+    if let Some(mut hold) = page.session_settle_hold(session_ref, holder)? {
+        hold.resolve(session_ref, Some(candidate))?;
+        page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
+    }
+    Ok(())
+}
+
+/// Releases the forwarded candidate from the holder's settlement hold after
+/// the session object refused it, when the refusal proves it can never commit
+/// (see `clear_refused_session_hold`). Bound to the enrollment that prepared
+/// the hold, as `promote_forwarded_hold` is, so a refusal that arrives after a
+/// purge and a new genesis never changes the new enrollment's hold.
+fn release_refused_hold<S: AccountRows>(
+    page: &mut S,
+    incarnation: [u8; 16],
+    session_ref: &[u8; 16],
+    holder: &[u8; 16],
+    candidate: (u64, [u8; 32]),
+    head: Option<(u64, [u8; 32])>,
+    cancelled: bool,
+) -> std::result::Result<(), RowsError> {
+    require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
+    let effects = rows_sql::clear_refused_session_hold(
+        &*page,
+        session_ref,
+        holder,
+        candidate,
+        head,
+        cancelled,
+    )?;
+    page.apply(&effects)
+}
+
 /// Records one roots attestation inside the ownership transaction that runs
 /// after its R2 HEADs. Those HEADs were awaits, so everything they relied on
 /// is checked again here against the rows as they are now:
@@ -1593,6 +1622,148 @@ mod tests {
                 rows_sql::purge_rows::wipe_sql_page(rows, &mut progress).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn forwarded_hold_updates_before_purge_cannot_change_reenrolled_hold() {
+        const ACCOUNT: [u8; 16] = [3; 16];
+        const SESSION: [u8; 16] = [2; 16];
+        const HOLDER: [u8; 16] = [5; 16];
+        const X: [u8; 16] = [0x41; 16];
+        const Y: [u8; 16] = [0x42; 16];
+        fn live(id: [u8; 16]) -> Effect {
+            let mut object = claim(id[0], 1, 1000);
+            object.state = ObjectState::Live;
+            Effect::InsertObject(object)
+        }
+        fn genesis<R: AccountRows>(rows: &mut R) -> [u8; 16] {
+            let effects =
+                super::super::lifecycle_routes::genesis_effects_for_test(&*rows, ACCOUNT, HOLDER);
+            rows.apply(&effects).unwrap();
+            rows.registers().unwrap().account_incarnation
+        }
+        fn prepare<R: AccountRows>(rows: &mut R, candidate: (u64, [u8; 32]), ids: &[[u8; 16]]) {
+            let effects = rows_sql::prepare_session_settle_hold(
+                &*rows,
+                SESSION,
+                HOLDER,
+                candidate.0,
+                candidate.1,
+                ids,
+            )
+            .unwrap();
+            rows.apply(&effects).unwrap();
+        }
+        fn mismatch(result: std::result::Result<(), RowsError>) -> bool {
+            matches!(result, Err(RowsError::Conflict(code)) if code == "session_hold_incarnation_mismatch")
+        }
+        fn check<R: AccountRows>(
+            rows: &mut R,
+            mut purge: impl FnMut(&mut R),
+            snapshot: impl Fn(&R) -> String,
+        ) {
+            // Enrollment A prepares a hold for a forward that is then awaited.
+            let first = genesis(rows);
+            rows.apply(&[live(X)]).unwrap();
+            let stale = (5, [1; 32]);
+            prepare(rows, stale, &[X]);
+            purge(rows);
+            // Enrollment B, same id, session and holder: one committed token
+            // and one uncertain forward.
+            let second = genesis(rows);
+            assert_ne!(second, first);
+            rows.apply(&[live(X), live(Y)]).unwrap();
+            prepare(rows, (1, [2; 32]), &[X]);
+            promote_forwarded_hold(rows, second, &SESSION, &HOLDER, (1, [2; 32])).unwrap();
+            let pending = (2, [3; 32]);
+            prepare(rows, pending, &[X, Y]);
+            let hold = rows
+                .session_settle_hold(&SESSION, &HOLDER)
+                .unwrap()
+                .unwrap();
+            assert!(hold.committed.is_some() && hold.provisional.is_some());
+            let before = snapshot(rows);
+
+            // Without the binding, promoting A's candidate would drop both of
+            // B's tokens: they match neither its digest nor its sequence.
+            let mut unbound = hold.clone();
+            unbound.resolve(&SESSION, Some(stale)).unwrap();
+            assert!(unbound.committed.is_none() && unbound.provisional.is_none());
+            assert!(
+                mismatch(promote_forwarded_hold(
+                    rows, first, &SESSION, &HOLDER, stale
+                )),
+                "a promotion forwarded before purge must not touch the new enrollment's hold"
+            );
+            assert_eq!(snapshot(rows), before);
+
+            // A durable cancellation for a candidate identical to B's pending
+            // forward would release it if it were not bound to enrollment A.
+            assert!(!rows_sql::clear_refused_session_hold(
+                &*rows, &SESSION, &HOLDER, pending, None, true
+            )
+            .unwrap()
+            .is_empty());
+            assert!(
+                mismatch(release_refused_hold(
+                    rows, first, &SESSION, &HOLDER, pending, None, true
+                )),
+                "a refusal forwarded before purge must not touch the new enrollment's hold"
+            );
+            assert_eq!(snapshot(rows), before);
+            assert_eq!(
+                rows.session_settle_hold(&SESSION, &HOLDER).unwrap(),
+                Some(hold)
+            );
+            for id in [X, Y] {
+                assert!(rows.session_hold_protected(&id).unwrap());
+            }
+        }
+        let mut mem = MemRows::new();
+        mem.request_now = 10;
+        check(
+            &mut mem,
+            |rows| {
+                *rows = MemRows::new();
+                rows.request_now = 10;
+            },
+            |rows| format!("{:?}", rows.session_settle_hold(&SESSION, &HOLDER).unwrap()),
+        );
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let counters = rows_sql::RequestCounters::new(std::sync::Arc::new(
+            rows_sql::InstanceGauge::new("forwarded-hold".into()),
+        ));
+        let mut sql = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+            .with_request_time(10);
+        sql.prepare_publish_schema().unwrap();
+        check(
+            &mut sql,
+            |rows| {
+                let mut progress = rows_sql::purge_rows::WipeProgress::default();
+                while !progress.sql_done {
+                    rows_sql::purge_rows::wipe_sql_page(rows, &mut progress).unwrap();
+                }
+            },
+            // The stored rows themselves: the hold value and its root rows.
+            |rows| {
+                [
+                    "SELECT session_ref, holder, value FROM v2_session_hold_sets ORDER BY session_ref, holder",
+                    "SELECT session_ref, holder, object_id FROM v2_session_hold_roots ORDER BY session_ref, holder, object_id",
+                ]
+                .iter()
+                .map(|sql| {
+                    rows.counting()
+                        .query_typed::<serde_json::Value>(sql, &[])
+                        .unwrap()
+                        .iter()
+                        .map(|row| serde_json::Value::clone(row).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect::<Vec<_>>()
+                .join("\n--\n")
+            },
+        );
     }
 
     #[test]
