@@ -348,6 +348,24 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             if roots.len() > engram_core::cloud::token::MAX_PROTECTED_UNION {
                 return Some(typed_error(409, "session_attest_roots_cap_exceeded"));
             }
+            // Remember which enrollment of this account admitted the request.
+            // The R2 HEADs below are awaits, during which the account can be
+            // purged and created again under the same id with this device
+            // enrolled again; the transaction that records roots refuses the
+            // request unless the account is still that enrollment.
+            let admitted_incarnation = match rows.registers() {
+                Ok(registers) if registers.account_incarnation != [0; 16] => {
+                    registers.account_incarnation
+                }
+                Ok(_) => match account_do
+                    .in_ownership_transaction(rows, ensure_account_incarnation)
+                    .await
+                {
+                    Ok(incarnation) => incarnation,
+                    Err(error) => return Some(index_error(error)),
+                },
+                Err(error) => return Some(index_error(error)),
+            };
             if let Err(error) = require_recorded_indexes(rows, &index_ids) {
                 return Some(index_error(error));
             }
@@ -481,38 +499,23 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let byte_refusal = results
                 .into_iter()
                 .find_map(|(id, result)| matches!(result, Ok(false)).then_some(id));
-            // The heads above were awaits: the delete executor may have claimed
-            // or deleted a root meanwhile. Re-read every root inside the write
-            // transaction and refuse rather than resurrect it.
             let attest_roots = roots.clone();
             let attest_indexes = index_ids.clone();
+            // `device` equals `authenticated_device`: the owner check at the
+            // top of `dispatch` refuses any other device.
             match account_do
                 .in_ownership_transaction(rows, move |page| {
-                    require_enrolled(&*page, &authenticated_device)?;
-                    require_recorded_indexes(&*page, &attest_indexes)?;
-                    if byte_refusal.is_some() {
-                        // Missing bytes may mean deletion completed during HEAD.
-                        // Row admission takes precedence so the writer rebuilds
-                        // instead of retrying a permanently deleted identity.
-                        rows_sql::reclamation_tasks::session_roots_attest_effects(
-                            &*page,
-                            &session_ref,
-                            &device,
-                            &attest_roots,
-                            token_seq,
-                        )?;
-                        return Ok(byte_refusal);
-                    }
-                    let effects = attest_effects(
-                        &*page,
+                    commit_roots_attestation(
+                        page,
+                        admitted_incarnation,
                         &session_ref,
                         &device,
                         &attest_roots,
+                        &attest_indexes,
                         &heads,
                         token_seq,
-                    )?;
-                    page.apply(&effects)?;
-                    Ok(None)
+                        byte_refusal,
+                    )
                 })
                 .await
             {
@@ -748,6 +751,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
                     if let Some(mut hold) = page.session_settle_hold(&session_ref, &holder)? {
+                        // A purge and a new genesis for this account id can
+                        // complete while the forward is awaited. A hold read
+                        // now then belongs to the new enrollment, and
+                        // `resolve` would drop its tokens because they match
+                        // neither this candidate nor its sequence.
+                        require_admitted_incarnation(
+                            &*page,
+                            incarnation,
+                            "session_hold_incarnation_mismatch",
+                        )?;
                         hold.resolve(&session_ref, Some(candidate))?;
                         page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
                     }
@@ -776,6 +789,11 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             response = Response::from_json(&response_body).map(|r| r.with_status(status_code));
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
+                    require_admitted_incarnation(
+                        &*page,
+                        incarnation,
+                        "session_hold_incarnation_mismatch",
+                    )?;
                     let effects = rows_sql::clear_refused_session_hold(
                         &*page,
                         &session_ref,
@@ -1274,6 +1292,86 @@ fn verify_index_declaration(
     .map_err(|_| "index_signature_invalid")
 }
 
+/// Gives an account created before incarnations existed its incarnation, the
+/// random id that tells this enrollment of the account id apart from any
+/// later one, and returns the current incarnation.
+fn ensure_account_incarnation<S: AccountRows>(
+    page: &mut S,
+) -> std::result::Result<[u8; 16], RowsError> {
+    let mut registers = page.registers()?;
+    if registers.account_incarnation == [0; 16] {
+        getrandom::getrandom(&mut registers.account_incarnation)
+            .map_err(|error| RowsError::Storage(error.to_string()))?;
+        page.apply(&[rows_sql::Effect::UpdateRegisters(registers.clone())])?;
+    }
+    Ok(registers.account_incarnation)
+}
+
+/// Refuses row work for a request admitted under an earlier enrollment of
+/// this account id. A purge erases the account rows, and a later genesis for
+/// the same id mints a new incarnation, so a request still awaiting R2 or the
+/// session object across that purge sees a different (or, before genesis, a
+/// zero) incarnation here. Its rows describe the earlier enrollment and must
+/// not replace the new enrollment's protection.
+fn require_admitted_incarnation(
+    rows: &impl AccountRows,
+    admitted: [u8; 16],
+    code: &str,
+) -> std::result::Result<(), RowsError> {
+    if admitted == [0; 16] || rows.registers()?.account_incarnation != admitted {
+        return Err(RowsError::Conflict(code.into()));
+    }
+    Ok(())
+}
+
+/// Records one roots attestation inside the ownership transaction that runs
+/// after its R2 HEADs. Those HEADs were awaits, so everything they relied on
+/// is checked again here against the rows as they are now:
+/// - the account is still the enrollment that admitted the request;
+/// - the device is still on the roster;
+/// - every named index is still recorded;
+/// - the delete executor has not claimed or deleted a root meanwhile
+///   (refused rather than resurrected).
+///
+/// Returns the id whose R2 bytes did not match, if any; nothing is recorded
+/// in that case.
+#[allow(clippy::too_many_arguments)]
+fn commit_roots_attestation<S: AccountRows>(
+    page: &mut S,
+    admitted_incarnation: [u8; 16],
+    session_ref: &[u8; 16],
+    device: &[u8; 16],
+    attest_roots: &[[u8; 16]],
+    attest_indexes: &[[u8; 16]],
+    heads: &[rows_sql::SessionSettleHead],
+    token_seq: u64,
+    byte_refusal: Option<[u8; 16]>,
+) -> std::result::Result<Option<[u8; 16]>, RowsError> {
+    require_admitted_incarnation(
+        &*page,
+        admitted_incarnation,
+        "session_attestation_incarnation_mismatch",
+    )?;
+    require_enrolled(&*page, device)?;
+    require_recorded_indexes(&*page, attest_indexes)?;
+    if byte_refusal.is_some() {
+        // Missing bytes may mean deletion completed during HEAD.
+        // Row admission takes precedence so the writer rebuilds
+        // instead of retrying a permanently deleted identity.
+        rows_sql::reclamation_tasks::session_roots_attest_effects(
+            &*page,
+            session_ref,
+            device,
+            attest_roots,
+            token_seq,
+        )?;
+        return Ok(byte_refusal);
+    }
+    let effects = attest_effects(&*page, session_ref, device, attest_roots, heads, token_seq)?;
+    page.apply(&effects)?;
+    Ok(None)
+}
+
 fn attest_effects<S: AccountRows>(
     rows: &S,
     session_ref: &[u8; 16],
@@ -1371,6 +1469,129 @@ mod tests {
             assert!(rows.session_roots(&[2; 16], &[9; 16]).unwrap().is_none());
         }
         assert!(!deletion_family_refusal("upload_unverified"));
+    }
+
+    #[test]
+    fn attestation_admitted_before_purge_cannot_replace_reenrolled_roots() {
+        const ACCOUNT: [u8; 16] = [3; 16];
+        const SESSION: [u8; 16] = [2; 16];
+        const DEVICE: [u8; 16] = [5; 16];
+        const OLD: [u8; 16] = [0x31; 16];
+        const NEW: [u8; 16] = [0x32; 16];
+        fn live(id: [u8; 16]) -> Effect {
+            let mut object = claim(id[0], 1, 1000);
+            object.state = ObjectState::Live;
+            Effect::InsertObject(object)
+        }
+        fn genesis<R: AccountRows>(rows: &mut R) -> [u8; 16] {
+            let effects =
+                super::super::lifecycle_routes::genesis_effects_for_test(&*rows, ACCOUNT, DEVICE);
+            rows.apply(&effects).unwrap();
+            let incarnation = rows.registers().unwrap().account_incarnation;
+            assert_ne!(incarnation, [0; 16], "genesis must mint an incarnation");
+            incarnation
+        }
+        fn attest<R: AccountRows>(
+            rows: &mut R,
+            admitted: [u8; 16],
+            roots: &[[u8; 16]],
+            token_seq: u64,
+        ) -> std::result::Result<Option<[u8; 16]>, RowsError> {
+            commit_roots_attestation(
+                rows,
+                admitted,
+                &SESSION,
+                &DEVICE,
+                roots,
+                &[],
+                &[],
+                token_seq,
+                None,
+            )
+        }
+        fn roots<R: AccountRows>(rows: &R) -> Option<Vec<[u8; 16]>> {
+            rows.session_roots(&SESSION, &DEVICE)
+                .unwrap()
+                .map(|row| row.roots)
+        }
+        fn check<R: AccountRows>(rows: &mut R, mut purge: impl FnMut(&mut R)) {
+            let first = genesis(rows);
+            rows.apply(&[live(OLD)]).unwrap();
+            assert_eq!(attest(rows, first, &[OLD], 1), Ok(None));
+            let hold =
+                rows_sql::prepare_session_settle_hold(&*rows, SESSION, DEVICE, 2, [1; 32], &[OLD])
+                    .unwrap();
+            rows.apply(&hold).unwrap();
+            // A second attestation of OLD is admitted under this enrollment and
+            // then waits on its R2 HEADs while the account is purged.
+            let admitted = rows.registers().unwrap().account_incarnation;
+            purge(rows);
+            // The purge leaves nothing of the first enrollment: no incarnation,
+            // roots, attestation sequence, settlement hold or candidate counter.
+            assert_eq!(rows.registers().unwrap().account_incarnation, [0; 16]);
+            assert_eq!(roots(&*rows), None);
+            assert_eq!(rows.session_attested_seq(&SESSION, &DEVICE).unwrap(), None);
+            assert_eq!(rows.session_settle_hold(&SESSION, &DEVICE).unwrap(), None);
+            assert_eq!(rows.session_candidate_generation(&SESSION).unwrap(), 0);
+            assert!(!rows.session_hold_protected(&OLD).unwrap());
+            assert!(
+                matches!(attest(rows, admitted, &[OLD], 7), Err(RowsError::Conflict(code)) if code == "session_attestation_incarnation_mismatch"),
+                "an attestation must not apply to a purged account"
+            );
+            // The same id is enrolled again with the same device, which uploads
+            // OLD's id again beside a new object and attests only the new one.
+            let second = genesis(rows);
+            assert_ne!(
+                second, first,
+                "every enrollment must mint a new incarnation"
+            );
+            rows.apply(&[live(OLD), live(NEW)]).unwrap();
+            assert_eq!(attest(rows, second, &[NEW], 1), Ok(None));
+            // Apart from its enrollment, the waiting request is admissible: it
+            // names an object of this session at a newer sequence.
+            assert!(attest_effects(&*rows, &SESSION, &DEVICE, &[OLD], &[], 7).is_ok());
+            assert!(
+                matches!(attest(rows, admitted, &[OLD], 7), Err(RowsError::Conflict(code)) if code == "session_attestation_incarnation_mismatch"),
+                "an attestation admitted before purge must not replace the new enrollment's roots"
+            );
+            assert_eq!(roots(&*rows), Some(vec![NEW]));
+            assert!(rows.session_root_protected(&NEW).unwrap());
+            assert!(!rows.session_root_protected(&OLD).unwrap());
+            assert!(
+                matches!(attest(rows, [0; 16], &[OLD], 8), Err(RowsError::Conflict(code)) if code == "session_attestation_incarnation_mismatch"),
+                "a zero incarnation never authorizes an attestation"
+            );
+            // Enrollment is checked in the same transaction, not only when the
+            // request arrives.
+            rows.apply(&[Effect::UpdateRoster(rows_sql::RosterState {
+                devices: Vec::new(),
+            })])
+            .unwrap();
+            assert!(
+                matches!(attest(rows, second, &[OLD], 9), Err(RowsError::Conflict(code)) if code == "device_not_enrolled"),
+                "a device removed while the request waited must not attest"
+            );
+            assert_eq!(roots(&*rows), Some(vec![NEW]));
+        }
+        let mut mem = MemRows::new();
+        mem.request_now = 10;
+        check(&mut mem, |rows| {
+            *rows = MemRows::new();
+            rows.request_now = 10;
+        });
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let counters = rows_sql::RequestCounters::new(std::sync::Arc::new(
+            rows_sql::InstanceGauge::new("attestation".into()),
+        ));
+        let mut sql = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+            .with_request_time(10);
+        sql.prepare_publish_schema().unwrap();
+        check(&mut sql, |rows| {
+            let mut progress = rows_sql::purge_rows::WipeProgress::default();
+            while !progress.sql_done {
+                rows_sql::purge_rows::wipe_sql_page(rows, &mut progress).unwrap();
+            }
+        });
     }
 
     #[test]

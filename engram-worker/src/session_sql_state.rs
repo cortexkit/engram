@@ -1750,7 +1750,7 @@ mod v2_row_tests {
 /// database, and the per-fact layout is checked for its caps, its largest
 /// stored value, and the independence of a lease read from the outbox.
 #[cfg(test)]
-mod sql_fact_row_tests {
+pub(crate) mod sql_fact_row_tests {
     use super::{
         delivery_retry_delay, drain_outbox, lease_status, outbox_plan, process_session_request,
         AlarmNext, DeliveryOutcome, MemSessionRows, OutboxRefusal, PreparedEntry, SessionEffect,
@@ -1798,7 +1798,7 @@ mod sql_fact_row_tests {
 
     /// SQLite backend that also reports how much work each query did: the
     /// virtual-machine steps SQLite ran and the bytes it returned.
-    pub(super) struct Sqlite {
+    pub(crate) struct Sqlite {
         connection: Mutex<rusqlite::Connection>,
         vm_steps: AtomicU64,
         bytes_returned: AtomicU64,
@@ -1927,7 +1927,7 @@ mod sql_fact_row_tests {
         }
     }
 
-    pub(super) fn sql_rows() -> (Arc<Sqlite>, SqlSessionRows<Sqlite>) {
+    pub(crate) fn sql_rows() -> (Arc<Sqlite>, SqlSessionRows<Sqlite>) {
         let backend = Sqlite::open();
         let rows = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
         (backend, rows)

@@ -1085,6 +1085,44 @@ mod attestation_tests {
         );
     }
 }
+/// The rows a real `genesis_create` writes for a one-device account, so tests
+/// of other routes can enroll, purge and enroll the same account id again
+/// through the production genesis path.
+#[cfg(test)]
+pub(super) fn genesis_effects_for_test(
+    rows: &impl AccountRows,
+    account_id: [u8; 16],
+    device: [u8; 16],
+) -> Vec<Effect> {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &key,
+        engram_core::control::RecordBody::Genesis {
+            account_id,
+            keyset_id: [4; 16],
+            device_pseudonym: device,
+            recovery_authority_pubkey: key.verifying_key().to_bytes(),
+            bmk_commitment: [6; 32],
+            wrapper_locator: [1; 32],
+            ts: 1,
+        },
+    );
+    lifecycle_effects(
+        rows,
+        account_id,
+        LifecycleRequest::GenesisCreate {
+            account_generation: 1,
+            quota_bytes: 1_000_000,
+            device,
+            control_head: engram_core::control::record_hash(&record),
+            control_record: engram_core::control::record_to_bytes(&record),
+        },
+    )
+    .unwrap()
+}
+
 #[cfg(test)]
 mod bootstrap_usage_tests {
     use super::*;

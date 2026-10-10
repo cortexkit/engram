@@ -1388,12 +1388,12 @@ id = "session-attestation-byte-refusal-rechecks-deletion"
 guards = "Deletion during HEAD produces a rebuild refusal, not a retryable byte mismatch"
 file = "engram-worker/src/session_routes.rs"
 old = '''rows_sql::reclamation_tasks::session_roots_attest_effects(
-                            &*page,
-                            &session_ref,
-                            &device,
-                            &attest_roots,
-                            token_seq,
-                        )?;'''
+            &*page,
+            session_ref,
+            device,
+            attest_roots,
+            token_seq,
+        )?;'''
 new = "/* NON-VACUITY BREAK: omit deletion admission after HEAD */"
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
@@ -1441,3 +1441,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stale_purge_followup_cannot_fence_reenrolled_account"]
 expect_message = "stale continuation must not resurrect the checkpoint"
+
+[[control]]
+id = "session-attestation-account-incarnation"
+guards = "A roots attestation admitted before a purge cannot replace the roots of a later enrollment of the same account id"
+file = "engram-worker/src/session_routes.rs"
+old = "if admitted == [0; 16] || rows.registers()?.account_incarnation != admitted {"
+new = "if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::attestation_admitted_before_purge_cannot_replace_reenrolled_roots"]
+expect_message = "an attestation must not apply to a purged account"
