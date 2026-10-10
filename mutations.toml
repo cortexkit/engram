@@ -1582,3 +1582,37 @@ target = "--lib"
 select = "expected"
 expect_red = ["account_do::session_forward_locks::tests::purge_waits_for_running_forwards_and_holds_new_ones_back"]
 expect_message = "forwards run together"
+
+[[control]]
+id = "session-cancel-continuation-account-incarnation"
+guards = "A cancel_candidate reply awaited across a purge and re-genesis cannot release the new enrollment's byte-identical provisional candidate"
+file = "engram-worker/src/session_routes.rs"
+old = '''    require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
+    let mut hold = page
+        .session_settle_hold(session_ref, holder)?'''
+new = '''    // NON-VACUITY BREAK: no incarnation check before resolving the cancellation
+    let mut hold = page
+        .session_settle_hold(session_ref, holder)?'''
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::cancellation_and_forwards_before_purge_cannot_reach_reenrolled_account"]
+expect_message = "a cancellation forwarded before purge must not release the new enrollment's candidate"
+
+[[control]]
+id = "session-forward-prepared-account-incarnation"
+guards = "A forward prepared under an earlier enrollment is refused before it reaches the session store"
+file = "engram-worker/src/session_routes.rs"
+old = '''    if let Some((incarnation, code)) = prepared {
+        require_admitted_incarnation(&*page, incarnation, code)?;
+    }'''
+new = '''    let _ = prepared; // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/session_routes.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::session_routes::tests::cancellation_and_forwards_before_purge_cannot_reach_reenrolled_account"]
+expect_message = "a forward prepared before purge must not reach the new enrollment's session store"

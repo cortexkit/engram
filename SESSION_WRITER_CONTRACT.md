@@ -168,6 +168,10 @@ waits on its R2 checks, it is refused with
 `409 {"code":"session_attestation_incarnation_mismatch"}` and records nothing.
 The hold updates a TokenHeadCas makes after its forward returns are bound the
 same way and refuse with `409 {"code":"session_hold_incarnation_mismatch"}`.
+So is the hold update after a `cancel_candidate` reply, and so is every forward
+itself: the account checks, after the purge fence and before sending, that its
+incarnation still equals the one the request recorded its hold (or, for an
+attestation, its roots) under, and otherwise refuses without forwarding.
 
 The session object delivers each holder's outbox entries in sequence order.
 When one holder's entry fails transiently, that holder's later entries wait,

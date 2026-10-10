@@ -199,7 +199,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(typed_error(403, "session_device_mismatch"));
         }
     }
-    let request = match request {
+    let (request, prepared_incarnation) = match request {
         SessionRouteRequest::SessionClaimWatermark {
             session_ref,
             account_generation,
@@ -531,15 +531,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 }
                 Err(error) => return Some(root_admission_error(error)),
             }
-            SessionRouteRequest::SessionRootsAttest {
-                session_ref,
-                device,
-                roots,
-                index_ids,
-                token_seq,
-            }
+            (
+                SessionRouteRequest::SessionRootsAttest {
+                    session_ref,
+                    device,
+                    roots,
+                    index_ids,
+                    token_seq,
+                },
+                Some((
+                    admitted_incarnation,
+                    "session_attestation_incarnation_mismatch",
+                )),
+            )
         }
-        request => request,
+        request => (request, None),
     };
 
     let Some((session_ref, mut request)) = request.session_request() else {
@@ -607,6 +613,23 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .and_then(|hold| hold.provisional.as_ref())
                 .unwrap();
             let cancelled_candidate = (provisional.seq, provisional.blob_b3);
+            // The enrollment this cancellation is made under. The hold was
+            // read with no await since, so it belongs to this enrollment
+            // unless the account has no incarnation yet; then one is minted,
+            // and the hold comparison below refuses if anything changed.
+            let cancel_incarnation = match rows.registers() {
+                Ok(registers) if registers.account_incarnation != [0; 16] => {
+                    registers.account_incarnation
+                }
+                Ok(_) => match account_do
+                    .in_ownership_transaction(rows, ensure_account_incarnation)
+                    .await
+                {
+                    Ok(incarnation) => incarnation,
+                    Err(error) => return Some(index_error(error)),
+                },
+                Err(error) => return Some(index_error(error)),
+            };
             let read = forward_session(
                 account_do,
                 rows,
@@ -617,6 +640,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     blob_b3: provisional.blob_b3,
                     candidate_generation: provisional.candidate_generation,
                 },
+                Some((cancel_incarnation, "session_hold_incarnation_mismatch")),
                 false,
             )
             .await;
@@ -637,26 +661,22 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             let holder = *holder;
             if let Err(error) = account_do
                 .in_ownership_transaction(rows, move |page| {
-                    let mut hold = page
-                        .session_settle_hold(&session_ref, &holder)?
-                        .ok_or_else(|| {
-                            RowsError::Conflict("session_hold_head_unresolved".into())
-                        })?;
-                    if Some(&hold) != current.as_ref() {
-                        return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
-                    }
-                    if outcome == "committed" {
-                        hold.resolve(&session_ref, Some(cancelled_candidate))?;
-                    } else {
-                        // The session transaction either occupied the sequence
-                        // or fenced this exact candidate against late delivery.
-                        hold.provisional = None;
-                    }
-                    page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])
+                    resolve_cancelled_candidate(
+                        page,
+                        cancel_incarnation,
+                        &session_ref,
+                        &holder,
+                        current.as_ref(),
+                        cancelled_candidate,
+                        outcome,
+                    )
                 })
                 .await
             {
                 return Some(match error {
+                    RowsError::Conflict(code) if code == "session_hold_incarnation_mismatch" => {
+                        typed_error(409, &code)
+                    }
                     RowsError::Conflict(_) => typed_error(503, "session_hold_head_unresolved"),
                     error => index_error(error),
                 });
@@ -747,8 +767,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 .flatten()
                 .as_deref()
                 == Some("yes");
-        let mut response =
-            forward_session(account_do, rows, account, session_ref, &request, crash).await;
+        let mut response = forward_session(
+            account_do,
+            rows,
+            account,
+            session_ref,
+            &request,
+            Some((incarnation, "session_hold_incarnation_mismatch")),
+            crash,
+        )
+        .await;
         if response.as_ref().is_ok_and(|r| r.status_code() == 200) {
             if let Err(error) = account_do.session_hold_test_pause(true).await {
                 return Some(Err(error));
@@ -797,7 +825,38 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
         return Some(response);
     }
-    Some(forward_session(account_do, rows, account, session_ref, &request, false).await)
+    Some(
+        forward_session(
+            account_do,
+            rows,
+            account,
+            session_ref,
+            &request,
+            prepared_incarnation,
+            false,
+        )
+        .await,
+    )
+}
+
+/// The account-side admission of one forward to a session object, run in a
+/// transaction after the forward has passed the purge gate. A purge in
+/// progress refuses it (the durable fence). When the caller recorded account
+/// rows under an incarnation before forwarding, `prepared` names it with the
+/// code to refuse with: a purge and a new genesis for this account id can
+/// complete while the caller awaited, and its request then describes the
+/// earlier enrollment, so it must not reach the new enrollment's session
+/// store.
+fn admit_forward<B: rows_sql::SqlBackend>(
+    page: &mut rows_sql::SqlRows<B>,
+    session_ref: &[u8; 16],
+    prepared: Option<([u8; 16], &str)>,
+) -> std::result::Result<(), RowsError> {
+    page.refuse_receipt_while_purging()?;
+    if let Some((incarnation, code)) = prepared {
+        require_admitted_incarnation(&*page, incarnation, code)?;
+    }
+    page.record_session_object(session_ref)
 }
 
 async fn forward_session<B: rows_sql::SqlBackend + 'static>(
@@ -806,6 +865,7 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     account: &str,
     session_ref: [u8; 16],
     request: &crate::session_sql_state::SessionRequest,
+    prepared: Option<([u8; 16], &'static str)>,
     crash_before_arm: bool,
 ) -> Result<Response> {
     // Purge waits for forwards already dispatched, and later forwards recheck
@@ -814,8 +874,7 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     let _forward = account_do.session_purge_gate.forward().await;
     if let Err(error) = account_do
         .in_ownership_transaction(rows, move |page| {
-            page.refuse_receipt_while_purging()?;
-            page.record_session_object(&session_ref)
+            admit_forward(page, &session_ref, prepared)
         })
         .await
     {
@@ -1188,6 +1247,7 @@ async fn register_index<B: rows_sql::SqlBackend + 'static>(
             index_id,
             finalized: *operation == "finalize",
         },
+        None,
         false,
     )
     .await
@@ -1333,6 +1393,42 @@ fn promote_forwarded_hold<S: AccountRows>(
         page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])?;
     }
     Ok(())
+}
+
+/// Applies the session object's answer to a `cancel_candidate` for the
+/// holder's provisional candidate, before a different candidate is prepared.
+/// `current` is the hold as read before the cancellation was forwarded, and
+/// `incarnation` the account incarnation it was read under. The hold must
+/// still be exactly that snapshot, or another request changed it meanwhile.
+/// The incarnation check is needed as well: a purge and a new genesis for
+/// this account id can complete while the cancellation is awaited, and the
+/// new enrollment can hold a byte-identical hold (the same candidate, and
+/// the candidate generation counter starts again after purge). The answer
+/// describes the earlier enrollment and must not change that hold.
+fn resolve_cancelled_candidate<S: AccountRows>(
+    page: &mut S,
+    incarnation: [u8; 16],
+    session_ref: &[u8; 16],
+    holder: &[u8; 16],
+    current: Option<&rows_sql::SessionSettleHold>,
+    cancelled_candidate: (u64, [u8; 32]),
+    outcome: &str,
+) -> std::result::Result<(), RowsError> {
+    require_admitted_incarnation(&*page, incarnation, "session_hold_incarnation_mismatch")?;
+    let mut hold = page
+        .session_settle_hold(session_ref, holder)?
+        .ok_or_else(|| RowsError::Conflict("session_hold_head_unresolved".into()))?;
+    if Some(&hold) != current {
+        return Err(RowsError::Conflict("session_hold_head_unresolved".into()));
+    }
+    if outcome == "committed" {
+        hold.resolve(session_ref, Some(cancelled_candidate))?;
+    } else {
+        // The session transaction either occupied the sequence or fenced
+        // this exact candidate against late delivery.
+        hold.provisional = None;
+    }
+    page.apply(&[rows_sql::Effect::SetSessionSettleHold(hold)])
 }
 
 /// Releases the forwarded candidate from the holder's settlement hold after
@@ -1777,6 +1873,143 @@ mod tests {
                 .join("\n--\n")
             },
         );
+    }
+
+    #[test]
+    fn cancellation_and_forwards_before_purge_cannot_reach_reenrolled_account() {
+        const ACCOUNT: [u8; 16] = [3; 16];
+        const SESSION: [u8; 16] = [2; 16];
+        const HOLDER: [u8; 16] = [5; 16];
+        const X: [u8; 16] = [0x41; 16];
+        fn live(id: [u8; 16]) -> Effect {
+            let mut object = claim(id[0], 1, 1000);
+            object.state = ObjectState::Live;
+            Effect::InsertObject(object)
+        }
+        fn genesis<R: AccountRows>(rows: &mut R) -> [u8; 16] {
+            let effects =
+                super::super::lifecycle_routes::genesis_effects_for_test(&*rows, ACCOUNT, HOLDER);
+            rows.apply(&effects).unwrap();
+            rows.registers().unwrap().account_incarnation
+        }
+        fn prepare<R: AccountRows>(rows: &mut R, candidate: (u64, [u8; 32])) {
+            let effects = rows_sql::prepare_session_settle_hold(
+                &*rows,
+                SESSION,
+                HOLDER,
+                candidate.0,
+                candidate.1,
+                &[X],
+            )
+            .unwrap();
+            rows.apply(&effects).unwrap();
+        }
+        fn mismatch<T>(result: std::result::Result<T, RowsError>) -> bool {
+            matches!(result, Err(RowsError::Conflict(code)) if code == "session_hold_incarnation_mismatch")
+        }
+        fn cancellation<R: AccountRows>(rows: &mut R, mut purge: impl FnMut(&mut R)) {
+            // Account A holds a provisional candidate. A token CAS for a
+            // different candidate reads that hold and forwards
+            // cancel_candidate; the reply is still pending.
+            let first = genesis(rows);
+            rows.apply(&[live(X)]).unwrap();
+            let candidate = (5, [1; 32]);
+            prepare(rows, candidate);
+            let snapshot = rows.session_settle_hold(&SESSION, &HOLDER).unwrap();
+            purge(rows);
+            // A is purged and re-created as B, which prepares the same
+            // candidate. The candidate generation counter starts again, so
+            // B's hold is byte-identical to the snapshot A's request took.
+            let second = genesis(rows);
+            assert_ne!(second, first);
+            rows.apply(&[live(X)]).unwrap();
+            prepare(rows, candidate);
+            let hold = rows.session_settle_hold(&SESSION, &HOLDER).unwrap();
+            assert_eq!(hold, snapshot, "the hold comparison cannot tell A from B");
+            assert!(
+                mismatch(resolve_cancelled_candidate(
+                    rows,
+                    first,
+                    &SESSION,
+                    &HOLDER,
+                    snapshot.as_ref(),
+                    candidate,
+                    "cancelled",
+                )),
+                "a cancellation forwarded before purge must not release the new enrollment's candidate"
+            );
+            assert_eq!(rows.session_settle_hold(&SESSION, &HOLDER).unwrap(), hold);
+            assert!(rows.session_hold_protected(&X).unwrap());
+            // The same answer under B's own incarnation applies.
+            resolve_cancelled_candidate(
+                rows,
+                second,
+                &SESSION,
+                &HOLDER,
+                hold.as_ref(),
+                candidate,
+                "cancelled",
+            )
+            .unwrap();
+            assert!(rows
+                .session_settle_hold(&SESSION, &HOLDER)
+                .unwrap()
+                .is_some_and(|hold| hold.provisional.is_none()));
+        }
+        fn sql() -> rows_sql::SqlRows<crate::session_sql_state::sql_fact_row_tests::Sqlite> {
+            let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+            let counters = rows_sql::RequestCounters::new(std::sync::Arc::new(
+                rows_sql::InstanceGauge::new("cancellation-incarnation".into()),
+            ));
+            let sql = rows_sql::SqlRows::new(rows_sql::CountingSql::new(backend, counters))
+                .with_request_time(10);
+            sql.prepare_publish_schema().unwrap();
+            sql
+        }
+        fn wipe<B: rows_sql::SqlBackend>(rows: &mut rows_sql::SqlRows<B>) {
+            let mut progress = rows_sql::purge_rows::WipeProgress::default();
+            while !progress.sql_done {
+                rows_sql::purge_rows::wipe_sql_page(rows, &mut progress).unwrap();
+            }
+        }
+
+        let mut mem = MemRows::new();
+        mem.request_now = 10;
+        cancellation(&mut mem, |rows| {
+            *rows = MemRows::new();
+            rows.request_now = 10;
+        });
+        cancellation(&mut sql(), wipe);
+
+        // A forward prepared under A reaches the account again after A was
+        // purged and re-created as B. It is refused before it is forwarded or
+        // recorded. The purge fence and the session registry exist only in
+        // the SQL rows, so this part has no in-memory counterpart.
+        let mut rows = sql();
+        let first = genesis(&mut rows);
+        wipe(&mut rows);
+        let second = genesis(&mut rows);
+        assert!(
+            mismatch(admit_forward(
+                &mut rows,
+                &SESSION,
+                Some((first, "session_hold_incarnation_mismatch")),
+            )),
+            "a forward prepared before purge must not reach the new enrollment's session store"
+        );
+        let recorded = |rows: &rows_sql::SqlRows<_>| {
+            rows.counting()
+                .query_typed::<serde_json::Value>("SELECT session_ref FROM v2_session_objects", &[])
+                .map_or(0, |found| found.len())
+        };
+        assert_eq!(recorded(&rows), 0, "a refused forward records no session");
+        admit_forward(
+            &mut rows,
+            &SESSION,
+            Some((second, "session_hold_incarnation_mismatch")),
+        )
+        .unwrap();
+        assert_eq!(recorded(&rows), 1);
     }
 
     #[test]
