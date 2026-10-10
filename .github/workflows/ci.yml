@@ -16,7 +16,9 @@ env:
 
 jobs:
   test:
-    runs-on: sengi-standard-4-ubuntu-2404
+    # GitHub-hosted while Sengi runners are not starting jobs for the org;
+    # switch back to sengi-standard-4-ubuntu-2404 once Sengi recovers.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: engram
