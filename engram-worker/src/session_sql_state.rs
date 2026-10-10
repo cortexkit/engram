@@ -1401,10 +1401,9 @@ fn hex(bytes: &[u8]) -> String {
 //                                               blocked that holder;
 //   kind `outbox_pending`, row_key seq         -> empty: that outbox entry
 //                                               is stored and not refused;
-//   kind `outbox_pending_backfill`, row_key [0] -> how far indexing the
-//                                               entries stored before
-//                                               `outbox_pending` existed
-//                                               has got, as JSON.
+//   kind `outbox_pending_backfill`, row_key [0] -> bounded pending-index
+//                                               rebuild progress, as JSON;
+//   kind `outbox_pending_generation`, row_key [0] -> persistent trigger version.
 // The non-point reads are the count of `roots` rows, which the device cap
 // bounds, and the oldest-first pages of `outbox_pending` (each joined to its
 // `outbox` row), `outbox` and `outbox_refused` rows (from the start, or
@@ -1414,6 +1413,15 @@ fn hex(bytes: &[u8]) -> String {
 // sequence order. A root row holds at most MAX_PROTECTED_UNION ids (8 KiB), so no
 // single value approaches the 2 MB Durable Object value limit.
 const V2_SESSION_FACTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_facts (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
+
+// Triggers survive a binary rollback: writers that know only the outbox and
+// refusal facts still maintain pending membership. Every probe is keyed by the
+// changed sequence, including a two-key repair if an UPDATE moves a fact.
+const PENDING_INDEX_TRIGGERS: &[&str] = &[
+    "CREATE TRIGGER IF NOT EXISTS session_pending_insert AFTER INSERT ON v2_session_facts WHEN NEW.kind IN ('outbox','outbox_refused') BEGIN DELETE FROM v2_session_facts WHERE kind='outbox_pending' AND row_key=NEW.row_key AND NEW.kind='outbox_refused'; INSERT OR IGNORE INTO v2_session_facts(kind,row_key,value) SELECT 'outbox_pending',NEW.row_key,X'' WHERE NEW.kind='outbox' AND NOT EXISTS (SELECT 1 FROM v2_session_facts WHERE kind='outbox_refused' AND row_key=NEW.row_key); END",
+    "CREATE TRIGGER IF NOT EXISTS session_pending_delete AFTER DELETE ON v2_session_facts WHEN OLD.kind IN ('outbox','outbox_refused') BEGIN DELETE FROM v2_session_facts WHERE kind='outbox_pending' AND row_key=OLD.row_key AND OLD.kind='outbox'; INSERT OR IGNORE INTO v2_session_facts(kind,row_key,value) SELECT 'outbox_pending',OLD.row_key,X'' WHERE OLD.kind='outbox_refused' AND EXISTS (SELECT 1 FROM v2_session_facts WHERE kind='outbox' AND row_key=OLD.row_key) AND NOT EXISTS (SELECT 1 FROM v2_session_facts WHERE kind='outbox_refused' AND row_key=OLD.row_key); END",
+    "CREATE TRIGGER IF NOT EXISTS session_pending_update AFTER UPDATE ON v2_session_facts WHEN OLD.kind IN ('outbox','outbox_refused') OR NEW.kind IN ('outbox','outbox_refused') BEGIN DELETE FROM v2_session_facts WHERE kind='outbox_pending' AND row_key IN (OLD.row_key,NEW.row_key); INSERT OR IGNORE INTO v2_session_facts(kind,row_key,value) SELECT 'outbox_pending',o.row_key,X'' FROM v2_session_facts o WHERE o.kind='outbox' AND o.row_key IN (OLD.row_key,NEW.row_key) AND NOT EXISTS (SELECT 1 FROM v2_session_facts r WHERE r.kind='outbox_refused' AND r.row_key=o.row_key); END",
+];
 
 const KIND_INDEX_MEMBERSHIP: &str = "index_membership";
 const KIND_LEASE: &str = "lease";
@@ -1430,6 +1438,7 @@ const KIND_OUTBOX_SWEEP: &str = "outbox_sweep";
 const KIND_OUTBOX_BLOCKED: &str = "outbox_blocked";
 const KIND_OUTBOX_PENDING: &str = "outbox_pending";
 const KIND_OUTBOX_PENDING_BACKFILL: &str = "outbox_pending_backfill";
+const KIND_PENDING_INDEX_GENERATION: &str = "outbox_pending_generation";
 const KIND_SETTLED: &str = "last_settled_token_seq";
 const SINGLETON_KEY: [u8; 1] = [0];
 
@@ -1473,12 +1482,13 @@ pub struct SqlSessionRows<B: SqlBackend> {
     pending_indexed: bool,
 }
 
-/// How far the one-time build of the `outbox_pending` index over outbox
-/// entries written before it existed has got.
+/// Progress rebuilding pending membership before indexed reads are enabled.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PendingBackfill {
     after: Option<u64>,
     done: bool,
+    #[serde(default)]
+    clearing: bool,
 }
 
 /// Outbox entries one `SqlSessionRows::new` indexes while the backfill runs.
@@ -1510,18 +1520,39 @@ impl<B: SqlBackend> SqlSessionRows<B> {
             sql,
             pending_indexed: false,
         };
+        rows.install_pending_index()?;
         rows.pending_indexed = rows.backfill_pending_index()?;
         Ok(rows)
     }
 
-    /// Index one bounded page of outbox entries written before the
-    /// `outbox_pending` index existed, and say whether every entry is now
-    /// indexed. Entries written since are indexed by the effects that write
-    /// them, so this only has to walk the entries that were there before;
-    /// a store that never had one finishes on its first page. Until it
-    /// finishes, pending reads filter refusals as they did before.
+    fn install_pending_index(&self) -> std::result::Result<(), SessionRowsError> {
+        if self.read_json::<u32>(KIND_PENDING_INDEX_GENERATION)? == Some(1) {
+            return Ok(());
+        }
+        self.sql
+            .atomic(|| {
+                for trigger in PENDING_INDEX_TRIGGERS {
+                    self.sql.execute(trigger, &[]).map_err(storage_error)?;
+                }
+                // A completed pre-trigger backfill may have drifted during a
+                // rollback. Clear its markers in bounded pages before rebuilding.
+                self.write_json(
+                    KIND_OUTBOX_PENDING_BACKFILL,
+                    &PendingBackfill {
+                        clearing: true,
+                        ..Default::default()
+                    },
+                )?;
+                self.write_json(KIND_PENDING_INDEX_GENERATION, &1u32)
+            })
+            .map_err(storage_error)?
+    }
+
+    /// Clear or index one bounded page, using the legacy pending query until
+    /// the rebuild finishes. Triggers cover writes ahead of or behind the
+    /// cursor, including writes by a rolled-back binary.
     fn backfill_pending_index(&self) -> std::result::Result<bool, SessionRowsError> {
-        let state: PendingBackfill = self
+        let mut state: PendingBackfill = self
             .read_json(KIND_OUTBOX_PENDING_BACKFILL)?
             .unwrap_or_default();
         if state.done {
@@ -1529,6 +1560,13 @@ impl<B: SqlBackend> SqlSessionRows<B> {
         }
         self.sql
             .atomic(|| {
+                if state.clearing {
+                    let deleted = self.sql.execute("DELETE FROM v2_session_facts WHERE kind='outbox_pending' AND row_key IN (SELECT row_key FROM v2_session_facts WHERE kind='outbox_pending' ORDER BY row_key LIMIT 90)", &[]).map_err(storage_error)?;
+                    if deleted >= PENDING_BACKFILL_ROWS as u64 {
+                        return Ok(false);
+                    }
+                    state.clearing = false;
+                }
                 let (page, _) = self
                     .sql
                     .query_typed::<V2SessionBackfillRow>(
@@ -1552,6 +1590,7 @@ impl<B: SqlBackend> SqlSessionRows<B> {
                         None => state.after,
                     },
                     done: page.len() < PENDING_BACKFILL_ROWS,
+                    clearing: false,
                 };
                 self.write_json(KIND_OUTBOX_PENDING_BACKFILL, &next)?;
                 Ok(next.done)
@@ -1915,11 +1954,6 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                 SessionEffect::SetOutbox(row) => {
                     let key = row.seq.to_be_bytes();
                     self.write_value(KIND_OUTBOX, &key, row.encode())?;
-                    // Pending means stored and not refused, as in the
-                    // in-memory rows.
-                    if self.read_value(KIND_OUTBOX_REFUSED, &key)?.is_none() {
-                        self.write_value(KIND_OUTBOX_PENDING, &key, Vec::new())?;
-                    }
                 }
                 SessionEffect::DecideOutbox { seq, account_incarnation, blob_b3, refusals } => {
                     // An alarm can resume after purge and another enrollment has
@@ -1932,22 +1966,18 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                         // counting as settled.
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
-                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     } else if refusals.is_empty() {
                         self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                         self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
-                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                         let settled = self.last_settled_token_seq()?.map_or(*seq, |current| current.max(*seq));
                         self.write_json(KIND_SETTLED, &settled)?;
                     } else {
                         self.write_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes(), serde_json::to_vec(refusals).map_err(storage_error)?)?;
-                        self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     }
                 }
                 SessionEffect::RemoveOutbox(seq) => {
                     self.delete_value(KIND_OUTBOX, &seq.to_be_bytes())?;
                     self.delete_value(KIND_OUTBOX_REFUSED, &seq.to_be_bytes())?;
-                    self.delete_value(KIND_OUTBOX_PENDING, &seq.to_be_bytes())?;
                     // The alarm applies this effect in its outbox transaction.
                     // A refusal keeps the entry and never reaches this branch.
                     let settled = self
@@ -1962,7 +1992,6 @@ impl<B: SqlBackend> SessionRows for SqlSessionRows<B> {
                         &row.seq.to_be_bytes(),
                         serde_json::to_vec(&row.refusals).map_err(storage_error)?,
                     )?;
-                    self.delete_value(KIND_OUTBOX_PENDING, &row.seq.to_be_bytes())?;
                 }
                 SessionEffect::SetDeliveryFailures(0) => {
                     self.delete_value(KIND_DELIVERY, &SINGLETON_KEY)?
@@ -3913,6 +3942,108 @@ pub(crate) mod sql_fact_row_tests {
             behind <= alone + 50,
             "pending reads must not scan refused entries: {alone} steps alone, {behind} behind 2000 refused entries"
         );
+    }
+
+    #[test]
+    fn rollback_outbox_writes_repair_and_keep_pending_index_in_bounded_pages() {
+        let (backend, mut rows) = sql_rows();
+        let row = |seq| SessionOutboxRow {
+            seq,
+            payload: vec![0xab; 8],
+            account_incarnation: [1; 16],
+            blob_b3: [2; 32],
+        };
+        let mut mem = MemSessionRows::default();
+        let effects = (0..200)
+            .map(|seq| SessionEffect::SetOutbox(row(seq)))
+            .collect::<Vec<_>>();
+        rows.apply(&effects).unwrap();
+        mem.apply(&effects).unwrap();
+        // Model a store deployed before persistent maintenance existed, with
+        // a completed index, then writes from a binary that knows only facts.
+        for trigger in [
+            "session_pending_insert",
+            "session_pending_delete",
+            "session_pending_update",
+        ] {
+            backend
+                .execute(&format!("DROP TRIGGER {trigger}"), &[])
+                .unwrap();
+        }
+        backend
+            .execute(
+                "DELETE FROM v2_session_facts WHERE kind='outbox_pending_generation'",
+                &[],
+            )
+            .unwrap();
+        let legacy_write = |seq: u64, refused: u64, removed: u64, moved: u64| {
+            backend.execute("INSERT OR REPLACE INTO v2_session_facts(kind,row_key,value) VALUES('outbox',?,?)", &[SqlParam::Blob(seq.to_be_bytes().to_vec()), SqlParam::Blob(row(seq).encode())]).unwrap();
+            let refusals = vec![OutboxRefusal {
+                object_id: None,
+                code: "claim_expired".into(),
+            }];
+            backend.execute("INSERT OR REPLACE INTO v2_session_facts(kind,row_key,value) VALUES('outbox_refused',?,?)", &[SqlParam::Blob(refused.to_be_bytes().to_vec()), SqlParam::Blob(serde_json::to_vec(&refusals).unwrap())]).unwrap();
+            backend
+                .execute(
+                    "DELETE FROM v2_session_facts WHERE kind='outbox' AND row_key=?",
+                    &[SqlParam::Blob(removed.to_be_bytes().to_vec())],
+                )
+                .unwrap();
+            backend.execute("UPDATE v2_session_facts SET row_key=?,value=? WHERE kind='outbox' AND row_key=?", &[SqlParam::Blob((moved + 300).to_be_bytes().to_vec()), SqlParam::Blob(row(moved + 300).encode()), SqlParam::Blob(moved.to_be_bytes().to_vec())]).unwrap();
+            vec![
+                SessionEffect::SetOutbox(row(seq)),
+                SessionEffect::SetOutboxRefusal(SessionOutboxRefusalRow {
+                    seq: refused,
+                    refusals,
+                }),
+                SessionEffect::RemoveOutbox(removed),
+                SessionEffect::RemoveOutbox(moved),
+                SessionEffect::SetOutbox(row(moved + 300)),
+            ]
+        };
+        mem.apply(&legacy_write(200u64, 1u64, 2u64, 3u64)).unwrap();
+        let mut constructions = 0;
+        loop {
+            let before = backend.work().1;
+            let reopened = SqlSessionRows::new(Arc::clone(&backend)).unwrap();
+            assert!(
+                backend.work().1 - before < 2_000,
+                "roll-forward rebuild reads only one bounded key page"
+            );
+            constructions += 1;
+            for after in [None, Some(100)] {
+                assert_eq!(
+                    reopened.pending_outbox_after(after, 20),
+                    mem.pending_outbox_after(after, 20),
+                    "rollback writes must keep pending reads equal to the memory oracle"
+                );
+            }
+            if reopened.pending_indexed {
+                break;
+            }
+            assert!(
+                constructions < 5,
+                "clearing and backfill must finish in bounded pages"
+            );
+        }
+        // Later rollbacks do not remove SQL triggers. The old write path must
+        // keep the completed index current without another rebuild.
+        mem.apply(&legacy_write(400u64, 4u64, 5u64, 6u64)).unwrap();
+        backend
+            .execute(
+                "DELETE FROM v2_session_facts WHERE kind='outbox_refused' AND row_key=?",
+                &[SqlParam::Blob(1u64.to_be_bytes().to_vec())],
+            )
+            .unwrap();
+        mem.outbox_refusals.remove(&1);
+        let reopened = SqlSessionRows::new(backend).unwrap();
+        assert!(reopened.pending_indexed);
+        assert_eq!(
+            reopened.pending_outbox(300),
+            mem.pending_outbox(300),
+            "rollback writes must keep pending reads equal to the memory oracle"
+        );
+        assert_eq!(constructions, 5);
     }
 
     #[test]
