@@ -1648,3 +1648,19 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::session_full_wal_64_and_256_mib_fold_transfer_is_delta_bounded_real_worker"]
 expect_message = "fold claims all objects in one claim set, not split across batches"
+
+[[control]]
+id = "session-fold-renewal-skips-in-progress-objects"
+guards = "Lease renewal excludes the durable pending fold's objects before its first claim and across an upload restart"
+file = "engram-module/src/main.rs"
+old = '''            if in_progress.contains(&claim.object_id) {
+                return false;
+            }'''
+new = '''            let _ = &in_progress; // NON-VACUITY BREAK'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::fold_recovery_renewal_skips_in_progress_objects_before_claim_and_after_restart"]
+expect_message = "renewal must not claim objects owned by the pending fold"

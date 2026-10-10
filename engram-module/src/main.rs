@@ -8159,8 +8159,9 @@ impl EngramState {
             if self.session_history_errors().contains_key(&row.session_ref) {
                 continue;
             }
-            // A lease must not outlive claims protecting an unfinished fold.
-            // Continue after confirmation until settlement is observed.
+            // Keep uploaded records claimed until the server confirms their
+            // transfer to session roots. A fold uploading its new objects owns
+            // their renewal; the timer must not race that fold's first claim.
             if refresh_writer_claims(store, target, &ks, row.session_ref, session_wall_now_ms())
                 .is_err()
             {
@@ -10224,6 +10225,14 @@ fn refresh_writer_claims(
     let pending = store
         .pending_writer_fold_plan(session_ref)
         .map_err(|e| e.to_string())?;
+    // The durable pending plan owns its object claims, including after restart.
+    // put_session_fold_batch renews them in plan order whenever an upload receipt
+    // has too little time left for a PUT. An absent journal expiry means that
+    // upload path has not returned yet, not that the timer should claim the id.
+    let in_progress: std::collections::BTreeSet<_> = pending
+        .iter()
+        .flat_map(|plan| plan.objects.iter().map(|object| object.object_id))
+        .collect();
     let completed_seq = store
         .writer_fold_watermarks(session_ref)
         .map_err(|e| e.to_string())?
@@ -10298,9 +10307,45 @@ fn refresh_writer_claims(
         );
     }
     journal.expiries.retain(|(id, _)| claims.contains_key(id));
+    // Uploads may finish long before index finalization or token publication.
+    // Only after the fold records accepted claims may the timer renew its batch,
+    // still in saved plan order rather than mixing it into object-id ordering.
+    // This keeps slow publication retries alive without racing the first claim.
+    let fold_due = pending
+        .as_ref()
+        .filter(|plan| {
+            !plan.objects.is_empty()
+                && plan.objects.iter().all(|object| {
+                    journal
+                        .expiries
+                        .iter()
+                        .any(|(id, _)| *id == object.object_id)
+                })
+                && plan.objects.iter().any(|object| {
+                    journal.expiries.iter().any(|(id, expiry)| {
+                        *id == object.object_id
+                            && *expiry < now.saturating_add(CLAIM_REFRESH_MARGIN_MS)
+                    })
+                })
+        })
+        .map(|plan| {
+            plan.objects
+                .iter()
+                .map(|object| {
+                    claims
+                        .get(&object.object_id)
+                        .cloned()
+                        .ok_or_else(|| "pending fold claim missing from publication journal".into())
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?;
     let due: Vec<_> = claims
         .into_values()
         .filter(|claim| {
+            if in_progress.contains(&claim.object_id) {
+                return false;
+            }
             journal
                 .expiries
                 .iter()
@@ -10309,12 +10354,12 @@ fn refresh_writer_claims(
                 < now.saturating_add(CLAIM_REFRESH_MARGIN_MS)
         })
         .collect();
-    if !due.is_empty() {
+    for due in fold_due.into_iter().chain((!due.is_empty()).then_some(due)) {
         if due.len() > engram_core::cloud::token::MAX_SESSION_CLAIM_BATCH {
             return Err("session_claim_batch_size_invalid".into());
         }
-        // One body includes record objects, index-only children, metadata and
-        // completed tails. No record bytes are needed for claim refresh.
+        // Both renewal forms use saved object bindings, so extending claims
+        // never requires downloading the encrypted record bytes.
         if let Err(error) = target.session_request(
             ks.account_id,
             &json!({"operation": "session_claim_batch", "claims": due}),
@@ -27074,6 +27119,7 @@ mod tests {
 
         struct Remote {
             objects: BTreeMap<String, Vec<u8>>,
+            claims: BTreeMap<[u8; 16], engram_core::cloud::rows::SessionClaimWire>,
             requests: Vec<(String, String, Vec<u8>)>,
             current: Option<TokenCasRequest>,
             interval: Vec<Vec<u8>>,
@@ -27093,6 +27139,7 @@ mod tests {
         impl Remote {
             fn status(&self) -> serde_json::Value {
                 json!({"term": self.term, "holder": hex16(&self.holder), "nowDoMs": self.now,
+                    "unexpired": self.now < self.expiry,
                     "expiryDoMs": self.expiry, "tokenSeq": self.current.as_ref().map_or(0, |r| r.ancestry_header.body.token_seq),
                     "currentObjectId": self.current.as_ref().map(|r| hex16(&r.new_blob.object_id)),
                     "currentBlobB3": self.current.as_ref().map(|r| hex32(&r.new_blob.wire_b3())),
@@ -27134,6 +27181,7 @@ mod tests {
                 let address = listener.local_addr().unwrap();
                 let remote = Arc::new(Mutex::new(Remote {
                     objects: BTreeMap::new(),
+                    claims: BTreeMap::new(),
                     requests: vec![],
                     current: None,
                     interval: vec![],
@@ -27189,6 +27237,10 @@ mod tests {
                                 "lease_read" => {
                                     (200, serde_json::to_vec(&remote.status()).unwrap())
                                 }
+                                "lease_renew" => {
+                                    remote.expiry = remote.now + 60_000;
+                                    (200, serde_json::to_vec(&remote.status()).unwrap())
+                                }
                                 "session_claim_watermark" => (
                                     200,
                                     serde_json::to_vec(&json!({"claim_seq": remote.claim_seq}))
@@ -27200,6 +27252,9 @@ mod tests {
                                 "session_claim_batch" => {
                                     let claims: Vec<engram_core::cloud::rows::SessionClaimWire> =
                                         serde_json::from_value(value["claims"].clone()).unwrap();
+                                    for claim in &claims {
+                                        remote.claims.insert(claim.object_id, claim.clone());
+                                    }
                                     remote.claim_seq = remote.claim_seq.max(
                                         claims
                                             .iter()
@@ -27839,12 +27894,181 @@ mod tests {
         }
 
         #[test]
+        fn fold_recovery_renewal_skips_in_progress_objects_before_claim_and_after_restart() {
+            let _kdf_slot = crate::test_support::kdf();
+            let mut f = Fixture::new();
+            f.append(b"first");
+            f.crash("after_plan");
+            let plan = f.pending();
+            assert!(!plan.objects.is_empty());
+            assert!(plan.objects.iter().all(|object| !f
+                .server
+                .remote
+                .lock()
+                .unwrap()
+                .claims
+                .contains_key(&object.object_id)));
+
+            // after_plan stops between saving the fold publication and sending
+            // its session_claim_batch. Repeat with a partially uploaded plan to
+            // check that restart never turns missing expiries into new claims.
+            for partially_uploaded in [false, true] {
+                f.restart();
+                f.server.clear_requests();
+                assert!(matches!(
+                    f.state.drive_session_scheduler_tick(
+                        f.store(),
+                        f.store().lease_states().unwrap(),
+                        &f.server.target,
+                        &mut None,
+                    ),
+                    session::renewal::Outcome::Renewed(_)
+                ));
+                let remote = f.server.remote.lock().unwrap();
+                let requests: Vec<serde_json::Value> = remote
+                    .requests
+                    .iter()
+                    .filter_map(|(_, _, body)| serde_json::from_slice(body).ok())
+                    .collect();
+                assert!(requests.iter().any(|v| v["operation"] == "lease_renew"));
+                for request in requests
+                    .iter()
+                    .filter(|v| v["operation"] == "session_claim_batch")
+                {
+                    let claims: Vec<engram_core::cloud::rows::SessionClaimWire> =
+                        serde_json::from_value(request["claims"].clone()).unwrap();
+                    assert!(
+                        claims.iter().all(|claim| !plan
+                            .objects
+                            .iter()
+                            .any(|object| object.object_id == claim.object_id)),
+                        "renewal must not claim objects owned by the pending fold"
+                    );
+                }
+                drop(remote);
+                let journal = read_fold_journal(f.store(), SESSION).unwrap();
+                assert!(plan.objects.iter().all(|object| !journal
+                    .expiries
+                    .iter()
+                    .any(|(id, _)| *id == object.object_id)));
+                if !partially_uploaded {
+                    let puts = f.server.remote.lock().unwrap().puts;
+                    f.server.remote.lock().unwrap().fail_put_after = Some(puts + 1);
+                    assert!(f.drive(false).is_err());
+                    assert_eq!(f.pending(), plan);
+                }
+            }
+            f.server.remote.lock().unwrap().fail_put_after = None;
+            f.drive(false).unwrap();
+            assert!(f
+                .store()
+                .pending_writer_fold_plan(SESSION)
+                .unwrap()
+                .is_none());
+            let remote = f.server.remote.lock().unwrap();
+            for object in &plan.objects {
+                let claim = &remote.claims[&object.object_id];
+                assert!(claim.claim_expiry > session_wall_now_ms());
+                assert_eq!(claim.wire_len, object.wire_len);
+                assert_eq!(claim.wire_b3, object.wire_b3);
+                let bytes = &remote.objects[&format!("/o/{}", hex16(&object.object_id))];
+                assert_eq!(bytes.len() as u64, object.wire_len);
+                assert_eq!(*blake3::hash(bytes).as_bytes(), object.wire_b3);
+            }
+            assert_eq!(
+                remote
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .ancestry_header
+                    .hash()
+                    .unwrap(),
+                plan.token_header_hash
+            );
+            drop(remote);
+            assert_eq!(f.replay()[0].bytes, b"first");
+        }
+
+        #[test]
+        fn fold_recovery_uploaded_pending_fold_renews_in_plan_order_before_confirmation() {
+            let _kdf_slot = crate::test_support::kdf();
+            let mut f = Fixture::new();
+            f.append(b"first");
+            f.server.remote.lock().unwrap().auto_settle = false;
+            f.crash("after_cas");
+            let plan = f.pending();
+            let ids: Vec<_> = plan.objects.iter().map(|o| o.object_id).collect();
+            let mut sorted_ids = ids.clone();
+            sorted_ids.sort_unstable();
+            assert_ne!(
+                ids, sorted_ids,
+                "fixture must distinguish plan order from id order"
+            );
+            let tails = f.store().completed_tail_uploads(SESSION).unwrap();
+            assert!(!tails.is_empty());
+            f.restart();
+            let start = session_wall_now_ms() + 301_000;
+            for cycle in 0..7 {
+                f.server.clear_requests();
+                refresh_writer_claims(
+                    f.store(),
+                    &f.server.target,
+                    &f.ks,
+                    SESSION,
+                    start + cycle * 301_000,
+                )
+                .unwrap();
+                let remote = f.server.remote.lock().unwrap();
+                let batches: Vec<_> = remote
+                    .requests
+                    .iter()
+                    .filter_map(|(_, _, body)| {
+                        serde_json::from_slice::<serde_json::Value>(body).ok()
+                    })
+                    .filter(|v| v["operation"] == "session_claim_batch")
+                    .collect();
+                assert_eq!(
+                    batches.len(),
+                    2,
+                    "fold renewal stays separate from its input tails"
+                );
+                let claims: Vec<engram_core::cloud::rows::SessionClaimWire> =
+                    serde_json::from_value(batches[0]["claims"].clone()).unwrap();
+                assert_eq!(
+                    claims.iter().map(|c| c.object_id).collect::<Vec<_>>(),
+                    plan.objects.iter().map(|o| o.object_id).collect::<Vec<_>>(),
+                    "uploaded pending fold renewal must retain plan order"
+                );
+                assert!(claims.iter().all(|claim| {
+                    claim.claim_expiry > start + cycle * 301_000 + CLAIM_REFRESH_MARGIN_MS
+                }));
+                let tail_claims: Vec<engram_core::cloud::rows::SessionClaimWire> =
+                    serde_json::from_value(batches[1]["claims"].clone()).unwrap();
+                assert_eq!(tail_claims.len(), tails.len());
+                assert!(tail_claims.iter().all(|claim| tails
+                    .iter()
+                    .any(|tail| tail.claim.object_id == claim.object_id)));
+                assert!(!remote.requests.iter().any(|(method, _, _)| method == "PUT"));
+            }
+            f.drive(false).unwrap();
+            assert!(f
+                .store()
+                .pending_writer_fold_plan(SESSION)
+                .unwrap()
+                .is_none());
+            assert_eq!(f.replay()[0].bytes, b"first");
+        }
+
+        #[test]
         fn fold_recovery_claim_expiry_refreshes_three_periods_without_put_or_get() {
             let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
-            f.crash("after_plan");
-            let plan = f.pending();
+            f.server.remote.lock().unwrap().auto_settle = false;
+            f.drive(true).unwrap();
+            let plan = read_fold_journal(f.store(), SESSION).unwrap().publications[0]
+                .plan
+                .clone();
             let tails = f.store().completed_tail_uploads(SESSION).unwrap();
             f.server.clear_requests();
             let start = session_wall_now_ms() + 301_000;
@@ -27871,7 +28095,7 @@ mod tests {
             assert_eq!(
                 batches.len(),
                 7,
-                "each approaching expiry must re-adopt the plan"
+                "each approaching expiry must re-adopt the unsettled publication"
             );
             for (_, _, bytes) in batches {
                 let claims: Vec<engram_core::cloud::rows::SessionClaimWire> =
@@ -27972,7 +28196,7 @@ mod tests {
                 &f.server.target,
                 &f.ks,
                 SESSION,
-                session_wall_now_ms()
+                session_wall_now_ms() + 301_000
             )
             .is_err());
             f.server.clear_requests();
@@ -28010,7 +28234,7 @@ mod tests {
         }
 
         #[test]
-        fn maximum_input_pending_fold_refreshes_one_batch_and_keeps_all_completed_tails() {
+        fn maximum_input_unsettled_fold_refreshes_one_batch_and_keeps_all_completed_tails() {
             let _kdf_slot = crate::test_support::kdf();
             let f = Fixture::new();
             f.append(b"first");
@@ -28056,6 +28280,9 @@ mod tests {
                 },
             )
             .unwrap();
+            f.store()
+                .complete_writer_fold_plan(SESSION, plan.token_header_hash)
+                .unwrap();
             f.server.clear_requests();
             refresh_writer_claims(
                 f.store(),
