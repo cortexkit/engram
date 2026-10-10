@@ -6665,6 +6665,50 @@ impl EngramState {
         )
     }
 
+    fn session_writer_lease_row(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        resolve_uncertain: bool,
+    ) -> Result<engram_store::LeaseRow, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session writer requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if resolve_uncertain && row.state == engram_store::LeaseState::Uncertain {
+            // A renewal reply timeout is not proof that the holder lost its
+            // lease. Final publication must read it back before refusing; the
+            // driver only resends when signed readback proves that is safe.
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            match driver.resume_renewal(session_wall_now_ms()) {
+                Ok(_)
+                | Err(session::lease_driver::DriverError::Transport(_))
+                | Err(session::lease_driver::DriverError::AdmissionRefused) => {}
+                Err(error) => return Err(("lease_driver_failed".into(), format!("{error:?}"))),
+            }
+            // Failed readback may leave Uncertain or prove LocalOnly. Use the
+            // persisted state so refusal still names the actual lease state.
+            row = store
+                .get_lease_state(session_ref)
+                .map_err(store_error)?
+                .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        }
+        Ok(row)
+    }
+
     /// `force_fold` drives a final fold CAS even when no new tail bytes are
     /// pending — the handoff path requires the LAST CAS to be a fold, and
     /// waiting for the fold triggers would strand an idle handoff forever.
@@ -6781,10 +6825,9 @@ impl EngramState {
             "no_storage".into(),
             "session writer requires the module store".into(),
         ))?;
-        let row = store
-            .get_lease_state(session_ref)
-            .map_err(store_error)?
-            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        // Final folds must finish before handoff; ordinary admission and timer
+        // uploads can defer until the independent renewal job resolves doubt.
+        let row = self.session_writer_lease_row(target, ks, session_ref, force_fold)?;
         if let Some((retry_at, _)) = store.writer_schedule(session_ref).map_err(store_error)? {
             let now = session_wall_now_ms();
             if now < retry_at {
@@ -7430,10 +7473,10 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        let starting_handoff = row.state == engram_store::LeaseState::Active;
         if !matches!(
             row.state,
             engram_store::LeaseState::Active
+                | engram_store::LeaseState::Uncertain
                 | engram_store::LeaseState::Handoff
                 | engram_store::LeaseState::Ambiguous
         ) {
@@ -7455,7 +7498,17 @@ impl EngramState {
                 ))
             }
         };
-        if starting_handoff {
+        let row = self.session_writer_lease_row(&target, &ks, session_ref, true)?;
+        if !matches!(
+            row.state,
+            engram_store::LeaseState::Active
+                | engram_store::LeaseState::Handoff
+                | engram_store::LeaseState::Ambiguous
+        ) {
+            session::WriterOutcome::Deferred(session::WriterDeferral::LeaseNotActive(row.state))
+                .require_upload()?;
+        }
+        if row.state == engram_store::LeaseState::Active {
             let status = target
                 .session_status(ks.account_id, session_ref)
                 .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
@@ -29792,6 +29845,303 @@ mod tests {
         );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    mod uncertain_handoff_tests {
+        use super::*;
+        use crate::session::lease_driver::{
+            AcquireReply, CloudLeaseTransport, DriverError, LeaseDriver, LeaseRead, LeaseTransport,
+            RenewReply, TransportError,
+        };
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+
+        struct LostRenewalReply(CloudLeaseTransport);
+
+        impl LeaseTransport for LostRenewalReply {
+            fn holder(&self) -> [u8; 16] {
+                self.0.holder()
+            }
+
+            fn acquire(
+                &mut self,
+                session_ref: [u8; 16],
+                acquire_id: [u8; 16],
+                force: bool,
+            ) -> Result<AcquireReply, TransportError> {
+                self.0.acquire(session_ref, acquire_id, force)
+            }
+
+            fn renew(
+                &mut self,
+                session_ref: [u8; 16],
+                term: u64,
+            ) -> Result<RenewReply, TransportError> {
+                // Commit the renewal at the real Worker, then discard its reply
+                // at the driver's transport boundary to model a reply timeout.
+                let reply = self.0.renew(session_ref, term)?;
+                assert!(reply.same_holder && reply.unexpired);
+                Err(TransportError::Timeout)
+            }
+
+            fn release(&mut self, session_ref: [u8; 16], term: u64) -> Result<(), TransportError> {
+                self.0.release(session_ref, term)
+            }
+
+            fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
+                // The first readback is unavailable too; only the caller that
+                // follows this renewal can learn that the mutation landed.
+                Err(TransportError::Timeout)
+            }
+        }
+
+        fn inject_timeout(state: &EngramState, target: &cloud::CloudTarget, session_ref: [u8; 16]) {
+            let ks = state.enrollment().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let before = target.session_status(ks.account_id, session_ref).unwrap()["expiryDoMs"]
+                .as_u64()
+                .unwrap();
+            let transport = LostRenewalReply(CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref,
+                holder: ks.device_pseudonym,
+            });
+            let mut driver = LeaseDriver::load(store, session_ref, transport).unwrap();
+            assert!(matches!(
+                driver.renew(session_wall_now_ms()),
+                Err(DriverError::Transport(TransportError::Timeout))
+            ));
+            assert_eq!(
+                store.get_lease_state(session_ref).unwrap().unwrap().state,
+                engram_store::LeaseState::Uncertain
+            );
+            assert!(
+                target.session_status(ks.account_id, session_ref).unwrap()["expiryDoMs"]
+                    .as_u64()
+                    .unwrap()
+                    > before
+            );
+        }
+
+        fn run_success(required_fold: bool) {
+            let _kdf_slot = crate::test_support::kdf();
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let marker = *b"handoff-lost-001";
+            let Some((_worker, path, state, target, mut params)) = session_fix_worker(marker)
+            else {
+                return;
+            };
+            session_fix_acquire(&state, &target, marker);
+            params["walBytes"] = "aabbcc".into();
+            state.session_admit(&params).unwrap();
+            session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            let target = cloud::CloudTarget::new(proxy.url(), target.jwt.clone(), None);
+            let ks = state.enrollment().unwrap();
+            target.ensure_worker_token(&ks).unwrap();
+            params["workerUrl"] = proxy.url().into();
+            inject_timeout(&state, &target, marker);
+            proxy.take_requests();
+            let deferred = state
+                .drive_session_writer(&target, &ks, marker, false)
+                .unwrap()
+                .json();
+            assert_eq!(deferred["deferred"], "lease_not_active");
+            assert_eq!(deferred["leaseState"], "uncertain");
+            if required_fold {
+                state
+                    .drive_session_writer(&target, &ks, marker, true)
+                    .unwrap()
+                    .require_upload()
+                    .expect("required fold must resolve an uncertain renewal");
+            }
+            let handed = state
+                .session_handoff(&params)
+                .expect("handoff must resolve an uncertain renewal");
+            assert_eq!(handed["leaseState"], "inactive");
+            assert_eq!(
+                read_session_token_fields(&target, &ks, marker).unwrap().1,
+                1
+            );
+            assert_eq!(
+                state.session_read(&params).unwrap()["records"][0]["walBytes"],
+                "aabbcc"
+            );
+            let requests = proxy.take_requests();
+            assert!(requests.iter().any(|request| request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "lease_read")));
+            assert!(
+                !requests.iter().any(|request| request
+                    .json_body
+                    .as_ref()
+                    .is_some_and(|body| body["operation"] == "lease_renew")),
+                "signed readback of the landed renewal must not resend it"
+            );
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn session_handoff_resolves_uncertain_renewal_real_worker() {
+            run_success(false);
+        }
+
+        #[test]
+        fn required_fold_resolves_uncertain_renewal_real_worker() {
+            run_success(true);
+        }
+
+        #[test]
+        fn session_handoff_uncertain_foreign_holder_refuses_real_worker() {
+            use engram_worker_harness::V2Credential;
+            let _kdf_slot = crate::test_support::kdf();
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let marker = *b"handoff-lost-003";
+            let Some((worker, path, state, target, mut params)) = session_fix_worker(marker) else {
+                return;
+            };
+            session_fix_acquire(&state, &target, marker);
+            params["walBytes"] = "cafe".into();
+            state.session_admit(&params).unwrap();
+            session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+            inject_timeout(&state, &target, marker);
+
+            let ks = state.enrollment().unwrap();
+            let mut client = worker.client_for_account(marker).unwrap();
+            let first = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            let second = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
+            let holder =
+                engram_core::cloud::sync::device_pseudonym(&second.verifying_key().to_bytes());
+            client
+                .mint_worker_token(marker, &first, ks.control_head, ks.account_generation)
+                .unwrap();
+            let add = engram_core::control::sign_record(
+                ks.control_head,
+                ks.control_seq + 1,
+                &first,
+                engram_core::control::RecordBody::RosterAdd {
+                    new_pubkey: second.verifying_key().to_bytes(),
+                    device_pseudonym: holder,
+                    ts: session_wall_now_ms(),
+                },
+            );
+            let head = engram_core::control::record_hash(&add);
+            let added = client.post_v2(marker, "roster", &json!({"operation": "control_head_cas", "expected_head": ks.control_head,
+                "new_head": head, "seq": ks.control_seq + 1, "record": engram_core::control::record_to_bytes(&add), "devices": [ks.device_pseudonym, holder]}), V2Credential::WorkerToken).unwrap();
+            assert_eq!(added.status, 200, "{}", added.text());
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .advance_control_root_with_roster(
+                    head,
+                    ks.control_seq + 1,
+                    vec![
+                        (first.verifying_key().to_bytes(), ks.device_pseudonym),
+                        (second.verifying_key().to_bytes(), holder),
+                    ],
+                )
+                .unwrap();
+            client
+                .mint_worker_token(marker, &second, head, ks.account_generation)
+                .unwrap();
+            let taken = client.post_v2(marker, "session", &json!({"operation": "lease_acquire", "session_ref": marker,
+                "acquire_id": vec![9; 16], "holder": holder, "expires_at": session_wall_now_ms() + 60_000, "force": true}), V2Credential::WorkerToken).unwrap();
+            assert_eq!(taken.status, 200, "{}", taken.text());
+
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            params["workerUrl"] = proxy.url().into();
+            let refused = state.session_handoff(&params).unwrap_err();
+            assert_eq!(refused.0, "lease_not_active");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&refused.1).unwrap()["leaseState"],
+                "local_only"
+            );
+            let store = state.store.as_ref().unwrap();
+            assert_eq!(
+                store.lease_loss_cause(marker).unwrap(),
+                Some(engram_store::LeaseLossCause::ForeignHolder)
+            );
+            assert_eq!(
+                store.writer_uploaded_through(marker).unwrap().unwrap_or(0),
+                0
+            );
+            assert_eq!(
+                client
+                    .post_v2(
+                        marker,
+                        "session",
+                        &json!({"operation": "lease_read", "session_ref": marker}),
+                        V2Credential::WorkerToken
+                    )
+                    .unwrap()
+                    .json()
+                    .unwrap()["holder"],
+                hex16(&holder)
+            );
+            assert!(!proxy.take_requests().iter().any(|request| request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "lease_renew"
+                    || body["operation"] == "lease_release")));
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        #[test]
+        fn session_handoff_uncertain_readback_failure_names_state_real_worker() {
+            let _kdf_slot = crate::test_support::kdf();
+            let _serial = SESSION_FIX_TESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let marker = *b"handoff-lost-002";
+            let Some((_worker, path, state, target, mut params)) = session_fix_worker(marker)
+            else {
+                return;
+            };
+            session_fix_acquire(&state, &target, marker);
+            session_fix_pub(&state, marker, engram_store::LeasePubOk::Ok);
+            inject_timeout(&state, &target, marker);
+            let proxy = RecordingProxy::start(target.base_url.clone()).unwrap();
+            params["workerUrl"] = proxy.url().into();
+            proxy.set_fault(Some(Box::new(|request| {
+                request
+                    .json_body
+                    .as_ref()
+                    .is_some_and(|body| body["operation"] == "lease_read")
+                    .then_some(ProxyFault::DropRequest)
+            })));
+            let refused = state.session_handoff(&params).unwrap_err();
+            assert_eq!(refused.0, "lease_not_active");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&refused.1).unwrap()["leaseState"],
+                "uncertain"
+            );
+            let requests = proxy.take_requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request
+                        .json_body
+                        .as_ref()
+                        .is_some_and(|body| body["operation"] == "lease_read"))
+                    .count(),
+                8,
+                "readback uses the existing bounded read retries"
+            );
+            assert!(!requests.iter().any(|request| request
+                .json_body
+                .as_ref()
+                .is_some_and(|body| body["operation"] == "lease_renew")));
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]

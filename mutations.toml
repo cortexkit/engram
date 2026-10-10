@@ -1187,3 +1187,17 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["lifecycle_write_is_observed_by_state_and_has_bidirectional_fences"]
 expect_message = "lifecycle genesis: rows exceeded bound"
+
+[[control]]
+id = "session-handoff-resolves-uncertain-renewal"
+guards = "Final publication reads back an uncertain renewal before refusing a session handoff"
+file = "engram-module/src/main.rs"
+old = "if resolve_uncertain && row.state == engram_store::LeaseState::Uncertain {"
+new = "if false /* NON-VACUITY BREAK */ && resolve_uncertain && row.state == engram_store::LeaseState::Uncertain {"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::uncertain_handoff_tests::session_handoff_resolves_uncertain_renewal_real_worker"]
+expect_message = "handoff must resolve an uncertain renewal"
