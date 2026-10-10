@@ -88,9 +88,11 @@ impl DurableObject for EngramSessionDo {
                 )
                 .await?;
                 self.state.storage().delete_alarm().await?;
-                // Clearing this store does not retract reverse settlement calls
-                // already in flight. The account checks their incarnation, and
-                // acknowledgement checks the outbox identity after any await.
+                // Deleting this store cannot recall a settlement request this
+                // object already sent to the account. The account refuses it if
+                // its account incarnation no longer matches. When a reply comes
+                // back, the outbox row is acknowledged only if it is still the
+                // same entry that was sent.
                 self.state.storage().delete_all().await?;
                 self.meter_account.borrow_mut().take();
                 self.state.storage().delete_alarm().await?;
@@ -372,8 +374,10 @@ impl EngramSessionDo {
 
     /// Send one outbox entry to the account object's internal settlement
     /// route and classify the answer. Only a 200 carrying the account's
-    /// committed, identity-bound report counts as decided. Stale enrollment or
-    /// candidate deliveries are terminal; transport/storage failures retry.
+    /// committed report for this exact entry counts as decided. A refusal
+    /// because the account was re-created (incarnation mismatch) or because no
+    /// current hold covers this token update is terminal. Transport and
+    /// storage failures retry.
     async fn deliver(
         &self,
         identity: &SessionIdentity,

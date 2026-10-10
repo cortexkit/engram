@@ -405,9 +405,10 @@ mod tests {
 }
 
 fn scheduler_owned(request: &ReclamationRequest) -> bool {
-    // The caller admits these operations only with the runtime-test binding.
-    // Account Durable Object reconstruction is disabled in production until
-    // recovery can tell which inventory objects surviving sessions still need.
+    // These operations are admitted only when the test-only
+    // TEST_ROW_COUNTERS binding is configured, which production never sets.
+    // Rebuilding a lost account object is disabled in production until the
+    // rebuild can tell which surviving objects sessions still need.
     matches!(
         request,
         ReclamationRequest::Demote { .. }

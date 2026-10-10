@@ -851,9 +851,11 @@ async fn forward_session<B: rows_sql::SqlBackend + 'static>(
     Response::from_bytes(response.bytes().await?).map(|response| response.with_status(status))
 }
 
-/// The session object's settlement delivery (`CLOUD_PLANE_V2.md` §5, step 7):
-/// R2-head this session's claims named by one outbox entry, then decide and
-/// apply every claim in one account transaction.
+/// Handles one settlement request from a session object. After the session
+/// object commits a token update, it queues an outbox entry naming that
+/// update's uploaded claims and sends it here. This checks each claim's bytes
+/// in R2, then decides and applies every claim in one account transaction
+/// (design: `CLOUD_PLANE_V2.md` §5, step 7).
 ///
 /// Status tells the session object what to do with its outbox row: 200 with
 /// the committed report means decided (acknowledge it, or record its

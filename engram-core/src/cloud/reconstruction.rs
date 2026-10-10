@@ -442,10 +442,12 @@ pub fn reclaim_after_reconstruction<S: AccountRows>(
         };
         after = Some(next);
     }
-    // Reattestation rebuilds publication-generation references and restore pins,
-    // not the references in surviving session objects' token heads. An inventory
-    // row with no recovered session owner must stay protected even after those
-    // generation pins expire: their absence cannot prove no session needs it.
+    // After the account object is lost, devices re-attest only their published
+    // backups and restore pins. Nothing rebuilds which objects a session's latest
+    // accepted update still names, because those lists live in the separate
+    // session objects. So a rebuilt object with no recovered session owner stays
+    // protected even once no backup or pin needs it: that absence does not prove
+    // that no session needs it.
     if object.state == ObjectState::ProtectedUnknown && object.session_provenance.is_none() {
         return Err(RowsError::Conflict("reconstruction_session_provenance_unknown".into()).into());
     }

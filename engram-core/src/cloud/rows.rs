@@ -741,9 +741,12 @@ fn settled_candidate_matches(token: &SessionHoldToken, candidate: (u64, [u8; 32]
     (token.seq, token.blob_b3) == candidate
 }
 
-/// Purge clears session storage, but cannot retract a settlement request already
-/// sent to the account. Bind that reverse delivery to this enrollment and exact
-/// token before it can change claims, roots, or holds.
+/// Checks a session object's settlement request before it may change claims,
+/// roots or holds. A purge deletes the session object's storage but cannot
+/// recall a request it already sent, and the same account id may since have
+/// been re-created. So the request must carry the account incarnation (a random
+/// id minted at account creation and never reused), and must name exactly the
+/// token update, (seq, token blob digest), that a current hold covers.
 pub fn validate_session_settlement<S: AccountRows>(
     rows: &S,
     incarnation: [u8; 16],
@@ -3327,10 +3330,12 @@ fn settle_decision<S: AccountRows>(
             code: "claim_expired",
             expire: false,
         },
-        // A reseed revokes unpublished claims, not data an accepted session
-        // head already names. Its settlement hold prevents deletion while the
-        // outbox verifies uploaded bytes and installs persistent session roots.
-        // A generation change cannot interrupt that protection transfer.
+        // A reseed bumps the account generation and revokes upload claims that
+        // no accepted session update names. A claim that an accepted update
+        // does name is still covered by that update's settlement hold, which
+        // blocks its deletion until settlement checks the uploaded bytes and
+        // makes it a permanent session root. Retiring it here would cut that
+        // hand-off short, so only unheld old-generation claims are retired.
         ObjectState::Claimed
             if provenance.account_generation != account_generation
                 && !rows.session_hold_protected(object_id)? =>
