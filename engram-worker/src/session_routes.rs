@@ -1523,7 +1523,8 @@ mod tests {
                     .unwrap();
             rows.apply(&hold).unwrap();
             // A second attestation of OLD is admitted under this enrollment and
-            // then waits on its R2 HEADs while the account is purged.
+            // then waits for its R2 HEAD requests (byte checks) while the
+            // account is purged.
             let admitted = rows.registers().unwrap().account_incarnation;
             purge(rows);
             // The purge leaves nothing of the first enrollment: no incarnation,

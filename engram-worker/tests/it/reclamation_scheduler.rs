@@ -2641,8 +2641,10 @@ fn hold_admission_does_not_revive_expired_or_superseded_claims() {
             assert!(!rows.session_hold_protected(&id).unwrap());
         }
 
-        // A claim held before its expiry and before a reseed stays admissible
-        // for this holder's next token update and for another holder's.
+        // A claim already covered by a hold placed before its expiry and before
+        // a reseed (an account key reset that bumps account_generation) may
+        // still be named by a new hold: this holder's next token update, and
+        // another holder's token update in the same session, both admit it.
         let effects =
             prepare_session_settle_hold(&*rows, session, DEVICE, 1, [1; 32], &[fresh, held])
                 .unwrap();
