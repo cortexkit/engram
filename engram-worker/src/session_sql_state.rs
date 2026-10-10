@@ -1414,9 +1414,10 @@ fn hex(bytes: &[u8]) -> String {
 // single value approaches the 2 MB Durable Object value limit.
 const V2_SESSION_FACTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS v2_session_facts (kind TEXT NOT NULL, row_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,row_key))";
 
-// Triggers survive a binary rollback: writers that know only the outbox and
-// refusal facts still maintain pending membership. Every probe is keyed by the
-// changed sequence, including a two-key repair if an UPDATE moves a fact.
+// Rolling back the Worker can run code that writes outbox and refusal facts
+// without updating outbox_pending. These SQL triggers remain in the store and
+// maintain that index for either version. Probes use the changed sequence keys,
+// including both keys when an UPDATE moves a fact.
 const PENDING_INDEX_TRIGGERS: &[&str] = &[
     "CREATE TRIGGER IF NOT EXISTS session_pending_insert AFTER INSERT ON v2_session_facts WHEN NEW.kind IN ('outbox','outbox_refused') BEGIN DELETE FROM v2_session_facts WHERE kind='outbox_pending' AND row_key=NEW.row_key AND NEW.kind='outbox_refused'; INSERT OR IGNORE INTO v2_session_facts(kind,row_key,value) SELECT 'outbox_pending',NEW.row_key,X'' WHERE NEW.kind='outbox' AND NOT EXISTS (SELECT 1 FROM v2_session_facts WHERE kind='outbox_refused' AND row_key=NEW.row_key); END",
     "CREATE TRIGGER IF NOT EXISTS session_pending_delete AFTER DELETE ON v2_session_facts WHEN OLD.kind IN ('outbox','outbox_refused') BEGIN DELETE FROM v2_session_facts WHERE kind='outbox_pending' AND row_key=OLD.row_key AND OLD.kind='outbox'; INSERT OR IGNORE INTO v2_session_facts(kind,row_key,value) SELECT 'outbox_pending',OLD.row_key,X'' WHERE OLD.kind='outbox_refused' AND EXISTS (SELECT 1 FROM v2_session_facts WHERE kind='outbox' AND row_key=OLD.row_key) AND NOT EXISTS (SELECT 1 FROM v2_session_facts WHERE kind='outbox_refused' AND row_key=OLD.row_key); END",
@@ -1482,7 +1483,7 @@ pub struct SqlSessionRows<B: SqlBackend> {
     pending_indexed: bool,
 }
 
-/// Progress rebuilding pending membership before indexed reads are enabled.
+/// Progress rebuilding the outbox_pending rows used by indexed outbox reads.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PendingBackfill {
     after: Option<u64>,
@@ -1534,8 +1535,9 @@ impl<B: SqlBackend> SqlSessionRows<B> {
                 for trigger in PENDING_INDEX_TRIGGERS {
                     self.sql.execute(trigger, &[]).map_err(storage_error)?;
                 }
-                // A completed pre-trigger backfill may have drifted during a
-                // rollback. Clear its markers in bounded pages before rebuilding.
+                // Before triggers were installed, an older Worker could change
+                // outbox facts without maintaining outbox_pending. Clear the
+                // possibly stale index in bounded pages before rebuilding it.
                 self.write_json(
                     KIND_OUTBOX_PENDING_BACKFILL,
                     &PendingBackfill {
@@ -1548,9 +1550,10 @@ impl<B: SqlBackend> SqlSessionRows<B> {
             .map_err(storage_error)?
     }
 
-    /// Clear or index one bounded page, using the legacy pending query until
-    /// the rebuild finishes. Triggers cover writes ahead of or behind the
-    /// cursor, including writes by a rolled-back binary.
+    /// Clear or rebuild one bounded page of outbox_pending rows. Until complete,
+    /// pending reads filter the outbox and refusal facts directly. Triggers keep
+    /// changes on either side of the cursor indexed, even from older Workers
+    /// whose code does not maintain outbox_pending.
     fn backfill_pending_index(&self) -> std::result::Result<bool, SessionRowsError> {
         let mut state: PendingBackfill = self
             .read_json(KIND_OUTBOX_PENDING_BACKFILL)?
@@ -3959,8 +3962,8 @@ pub(crate) mod sql_fact_row_tests {
             .collect::<Vec<_>>();
         rows.apply(&effects).unwrap();
         mem.apply(&effects).unwrap();
-        // Model a store deployed before persistent maintenance existed, with
-        // a completed index, then writes from a binary that knows only facts.
+        // Model an index completed before SQL triggers were installed, then
+        // changed by an older Worker that writes outbox/refusal facts only.
         for trigger in [
             "session_pending_insert",
             "session_pending_delete",
@@ -4026,8 +4029,8 @@ pub(crate) mod sql_fact_row_tests {
                 "clearing and backfill must finish in bounded pages"
             );
         }
-        // Later rollbacks do not remove SQL triggers. The old write path must
-        // keep the completed index current without another rebuild.
+        // Rolling back application code leaves the installed SQL triggers intact.
+        // They must index fact-only writes from the older Worker without rebuilding.
         mem.apply(&legacy_write(400u64, 4u64, 5u64, 6u64)).unwrap();
         backend
             .execute(
