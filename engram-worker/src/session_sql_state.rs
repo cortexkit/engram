@@ -2903,12 +2903,17 @@ mod cancellation_tests {
             let SessionRequest::TokenHeadCas { seq, blob_b3, .. } = request.clone() else {
                 unreachable!()
             };
-            for generation in 1..=10_000 {
+            for generation in 1u64..=10_000 {
+                let mut cancelled_blob = [0; 32];
+                cancelled_blob[..8].copy_from_slice(&generation.to_be_bytes());
+                if generation == 2 {
+                    cancelled_blob = blob_b3;
+                }
                 let effects = process_session_request(
                     rows,
                     SessionRequest::CancelCandidate {
                         seq,
-                        blob_b3,
+                        blob_b3: cancelled_blob,
                         candidate_generation: generation,
                     },
                     1,
@@ -2922,6 +2927,7 @@ mod cancellation_tests {
                 Err(SessionRowsError::Conflict("token_candidate_cancelled")),
                 "cancelled candidate must refuse late delivery"
             );
+            request = test_cas_request([2; 16], 1, 1, None);
             let SessionRequest::TokenHeadCas {
                 candidate_generation,
                 ..
