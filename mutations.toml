@@ -1621,10 +1621,11 @@ id = "session-fold-claims-one-claim-set"
 guards = "A fold claims every object it uploads in one claim set; renewals and resends of that same set are allowed, a split is not"
 file = "engram-module/src/main.rs"
 old = '''        target
-            .put_session_fold_batch(
+            .put_session_fold_batch_with_acceptance(
                 ks.account_id,
                 u32::try_from(plan.account_generation).map_err(|_| "generation overflow")?,
                 &uploads,
+                &mut record_accepted,
             )
             .map_err(|e| format!("fold upload: {e:?}"))?;'''
 new = '''        // NON-VACUITY BREAK: split the fold's claims into two batches. The
@@ -1634,10 +1635,11 @@ new = '''        // NON-VACUITY BREAK: split the fold's claims into two batches.
         ordered.sort_by_key(|upload| upload.claim_seq);
         for half in ordered.chunks(ordered.len().div_ceil(2).max(1)) {
             target
-                .put_session_fold_batch(
+                .put_session_fold_batch_with_acceptance(
                     ks.account_id,
                     u32::try_from(plan.account_generation).map_err(|_| "generation overflow")?,
                     half,
+                    &mut record_accepted,
                 )
                 .map_err(|e| format!("fold upload: {e:?}"))?;
         }'''
@@ -1857,3 +1859,21 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["purge_fences_suspended_request_bookkeeping"]
 expect_message = "stale request must not meter the new enrollment"
+
+[[control]]
+id = "session-fold-accepted-expiry-before-upload"
+guards = "Upload exhaustion leaves accepted pending-fold claims durably eligible for ordered renewal"
+file = "engram-module/src/cloud.rs"
+old = '''        let mut receipt =
+            self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
+        accepted(receipt.expires_at)?;'''
+new = '''        let mut receipt =
+            self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
+        let _ = &mut accepted; // NON-VACUITY BREAK: lose initial claim acceptance'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::fold_recovery_tests::fold_recovery_exhausted_upload_keeps_accepted_claims_renewable"]
+expect_message = "accepted fold claims must be journaled despite upload exhaustion"

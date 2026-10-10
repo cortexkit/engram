@@ -3548,8 +3548,25 @@ impl CloudTarget {
         account_generation: u32,
         uploads: &[crate::session::writer::TailUpload],
     ) -> Result<(), CloudError> {
+        self.put_session_fold_batch_with_acceptance(account_id, account_generation, uploads, |_| {
+            Ok(())
+        })
+    }
+
+    /// Persist accepted claim coverage before the first PUT and every receipt
+    /// renewal. A failed upload must not hide its already accepted claims from
+    /// recovery's timer. The returned receipt expiry is a conservative lower
+    /// bound on claim coverage, even when upload admission is shorter lived.
+    pub fn put_session_fold_batch_with_acceptance(
+        &self,
+        account_id: [u8; 16],
+        account_generation: u32,
+        uploads: &[crate::session::writer::TailUpload],
+        mut accepted: impl FnMut(u64) -> Result<(), CloudError>,
+    ) -> Result<(), CloudError> {
         let mut receipt =
             self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
+        accepted(receipt.expires_at)?;
         for upload in uploads {
             let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
             let body = Bytes::copy_from_slice(&upload.bytes);
@@ -3557,6 +3574,7 @@ impl CloudTarget {
                 if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
                     receipt =
                         self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
+                    accepted(receipt.expires_at)?;
                     if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
                         return Err(CloudError::Http(format!(
                             "a fresh session claim receipt expires at {}, too soon for one upload",

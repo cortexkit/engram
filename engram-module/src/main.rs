@@ -10228,7 +10228,8 @@ fn refresh_writer_claims(
     // The durable pending plan owns its object claims, including after restart.
     // put_session_fold_batch renews them in plan order whenever an upload receipt
     // has too little time left for a PUT. An absent journal expiry means that
-    // upload path has not returned yet, not that the timer should claim the id.
+    // acceptance has not been persisted, so the timer must not make a first
+    // claim for that id. Accepted claims renew even if the upload later failed.
     let in_progress: std::collections::BTreeSet<_> = pending
         .iter()
         .flat_map(|plan| plan.objects.iter().map(|object| object.object_id))
@@ -10307,10 +10308,9 @@ fn refresh_writer_claims(
         );
     }
     journal.expiries.retain(|(id, _)| claims.contains_key(id));
-    // Uploads may finish long before index finalization or token publication.
-    // Only after the fold records accepted claims may the timer renew its batch,
-    // still in saved plan order rather than mixing it into object-id ordering.
-    // This keeps slow publication retries alive without racing the first claim.
+    // A claim batch may be accepted long before uploads, index finalization or
+    // token publication finish. Once acceptance is durable, the timer renews
+    // the whole batch in saved plan order, including partly uploaded plans.
     let fold_due = pending
         .as_ref()
         .filter(|plan| {
@@ -10412,26 +10412,24 @@ fn resume_writer_fold(
                 .declare_session_index(ks, session_ref, *id, index)
                 .map_err(|e| format!("index declare: {e:?}"))?;
         }
-        let claim_started = session_wall_now_ms();
+        let mut record_accepted = |expiry| {
+            let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
+            let mut journal =
+                read_fold_journal(store, session_ref).map_err(cloud::CloudError::Http)?;
+            for object in &plan.objects {
+                journal.expiries.retain(|(id, _)| *id != object.object_id);
+                journal.expiries.push((object.object_id, expiry));
+            }
+            write_fold_journal(store, session_ref, &journal).map_err(cloud::CloudError::Http)
+        };
         target
-            .put_session_fold_batch(
+            .put_session_fold_batch_with_acceptance(
                 ks.account_id,
                 u32::try_from(plan.account_generation).map_err(|_| "generation overflow")?,
                 &uploads,
+                &mut record_accepted,
             )
             .map_err(|e| format!("fold upload: {e:?}"))?;
-        {
-            let _guard = FOLD_RECOVERY_LANE.lock().unwrap();
-            let mut journal = read_fold_journal(store, session_ref)?;
-            for object in &plan.objects {
-                journal.expiries.retain(|(id, _)| *id != object.object_id);
-                journal.expiries.push((
-                    object.object_id,
-                    claim_started.saturating_add(CLAIM_LIFETIME_MS),
-                ));
-            }
-            write_fold_journal(store, session_ref, &journal)?;
-        }
         for (id, index) in &indexes {
             target
                 .finalize_session_index(ks, session_ref, *id, index)
@@ -27131,6 +27129,7 @@ mod tests {
             settled: u64,
             auto_settle: bool,
             fail_put_after: Option<usize>,
+            fail_put_transport: bool,
             puts: usize,
             fail_claim: bool,
             lose_cas_reply: bool,
@@ -27193,6 +27192,7 @@ mod tests {
                     settled: 0,
                     auto_settle: true,
                     fail_put_after: None,
+                    fail_put_transport: false,
                     puts: 0,
                     fail_claim: false,
                     lose_cas_reply: false,
@@ -27225,7 +27225,10 @@ mod tests {
                             (200, serde_json::to_vec(&json!({"account_generation": 1, "used_bytes": 0, "quota_bytes": 1 << 30})).unwrap())
                         } else if method == "PUT" {
                             if remote.fail_put_after.is_some_and(|n| remote.puts >= n) {
-                                (409, br#"{"error":"injected_mid_upload"}"#.to_vec())
+                                (
+                                    if remote.fail_put_transport { 502 } else { 409 },
+                                    br#"{"error":"injected_mid_upload"}"#.to_vec(),
+                                )
                             } else {
                                 remote.puts += 1;
                                 remote.objects.insert(path.clone(), body);
@@ -27909,9 +27912,9 @@ mod tests {
                 .claims
                 .contains_key(&object.object_id)));
 
-            // after_plan stops between saving the fold publication and sending
-            // its session_claim_batch. Repeat with a partially uploaded plan to
-            // check that restart never turns missing expiries into new claims.
+            // Before acceptance, restart must not turn missing expiries into
+            // new claims. After a partial upload, the accepted expiries survive
+            // restart but are not yet due for renewal.
             for partially_uploaded in [false, true] {
                 f.restart();
                 f.server.clear_requests();
@@ -27947,10 +27950,11 @@ mod tests {
                 }
                 drop(remote);
                 let journal = read_fold_journal(f.store(), SESSION).unwrap();
-                assert!(plan.objects.iter().all(|object| !journal
+                assert!(plan.objects.iter().all(|object| journal
                     .expiries
                     .iter()
-                    .any(|(id, _)| *id == object.object_id)));
+                    .any(|(id, _)| *id == object.object_id)
+                    == partially_uploaded));
                 if !partially_uploaded {
                     let puts = f.server.remote.lock().unwrap().puts;
                     f.server.remote.lock().unwrap().fail_put_after = Some(puts + 1);
@@ -27984,6 +27988,109 @@ mod tests {
                     .hash()
                     .unwrap(),
                 plan.token_header_hash
+            );
+            drop(remote);
+            assert_eq!(f.replay()[0].bytes, b"first");
+        }
+
+        #[test]
+        fn fold_recovery_exhausted_upload_keeps_accepted_claims_renewable() {
+            let _kdf_slot = crate::test_support::kdf();
+            let mut f = Fixture::new();
+            f.append(b"first");
+            f.crash("after_plan");
+            let plan = f.pending();
+            {
+                let mut remote = f.server.remote.lock().unwrap();
+                remote.fail_put_after = Some(remote.puts + 1);
+                remote.fail_put_transport = true;
+            }
+            f.server.clear_requests();
+            let error = f.drive(false).err().expect("transport must fail");
+            assert!(
+                error.1.contains("injected_mid_upload"),
+                "upload must return the exhausted transport failure: {error:?}"
+            );
+            let accepted = {
+                let remote = f.server.remote.lock().unwrap();
+                assert_eq!(
+                    remote
+                        .requests
+                        .iter()
+                        .filter(|(method, _, _)| method == "PUT")
+                        .count(),
+                    9
+                );
+                plan.objects
+                    .iter()
+                    .map(|object| {
+                        (
+                            object.object_id,
+                            remote.claims[&object.object_id].claim_expiry,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            f.restart();
+            let journal = read_fold_journal(f.store(), SESSION).unwrap();
+            assert!(
+                accepted
+                    .iter()
+                    .all(|expiry| journal.expiries.contains(expiry)),
+                "accepted fold claims must be journaled despite upload exhaustion"
+            );
+            let now = accepted.iter().map(|(_, expiry)| *expiry).min().unwrap()
+                - CLAIM_REFRESH_MARGIN_MS
+                + 1;
+            f.server.clear_requests();
+            refresh_writer_claims(f.store(), &f.server.target, &f.ks, SESSION, now).unwrap();
+            {
+                let mut remote = f.server.remote.lock().unwrap();
+                let batches: Vec<serde_json::Value> = remote
+                    .requests
+                    .iter()
+                    .filter_map(|(_, _, body)| serde_json::from_slice(body).ok())
+                    .filter(|body: &serde_json::Value| body["operation"] == "session_claim_batch")
+                    .collect();
+                let renewed: Vec<engram_core::cloud::rows::SessionClaimWire> =
+                    serde_json::from_value(batches[0]["claims"].clone()).unwrap();
+                assert_eq!(
+                    renewed
+                        .iter()
+                        .map(|claim| claim.object_id)
+                        .collect::<Vec<_>>(),
+                    plan.objects
+                        .iter()
+                        .map(|object| object.object_id)
+                        .collect::<Vec<_>>(),
+                    "partially uploaded fold must renew in plan order"
+                );
+                assert!(plan
+                    .objects
+                    .iter()
+                    .all(|object| remote.claims[&object.object_id].claim_expiry
+                        > now + CLAIM_REFRESH_MARGIN_MS));
+                assert!(!remote
+                    .requests
+                    .iter()
+                    .any(|(method, _, _)| method == "PUT" || method == "GET"));
+                remote.fail_put_after = None;
+            }
+            f.drive(false).unwrap();
+            assert!(f
+                .store()
+                .pending_writer_fold_plan(SESSION)
+                .unwrap()
+                .is_none());
+            let remote = f.server.remote.lock().unwrap();
+            assert!(
+                plan.objects
+                    .iter()
+                    .all(|object| remote.claims[&object.object_id].claim_expiry > now
+                        && remote
+                            .objects
+                            .contains_key(&format!("/o/{}", hex16(&object.object_id)))),
+                "retry must complete with every fold object still claimed"
             );
             drop(remote);
             assert_eq!(f.replay()[0].bytes, b"first");
