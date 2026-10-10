@@ -257,6 +257,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &[],
     ),
     (
+        "account_request_row_reads_are_invariant_across_restart",
+        account_request_row_reads_are_invariant_across_restart,
+        &["state"],
+    ),
+    (
         "sql_transaction_sync_rolls_back_nested_errors_and_panics",
         sql_transaction_sync_rolls_back_nested_errors_and_panics,
         &[],
@@ -716,6 +721,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "worker_500_response_keeps_route_and_body"
         | "scenario_error_keeps_logs_and_reasons"
         | "negative_trial_forced_restart_fails_with_nonce_mismatch"
+        | "account_request_row_reads_are_invariant_across_restart"
         | "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put"
         | "concurrent_abandoned_publications_all_release_quota"
         | "device_auth_cold_backfill_does_not_hydrate_populated_objects"
@@ -9665,6 +9671,34 @@ fn alarm_rearming_has_one_statement_and_no_schema_writes(
             "warm alarm re-arm does not rewrite schema or ensure obligations",
         )?;
     }
+    Ok(())
+}
+
+fn account_request_row_reads_are_invariant_across_restart(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut account = V2Account::create(&harness, 0x02, 2_000_000)?;
+    populate_v2_entries(&mut account, 5_000)?;
+    let warm = account.client.state(account.id)?;
+    assert_response(&warm, 200, "warm account state")?;
+    let warm = require_counters(&warm, "warm account state")?;
+
+    // Restart preserves SQL but drops instance-local alarm preparation, just
+    // like idle eviction while another account is being populated.
+    harness.restart()?;
+    let cold = account.client.state(account.id)?;
+    assert_response(&cold, 200, "cold account state")?;
+    let cold = require_counters(&cold, "cold account state")?;
+    if warm.instance_nonce == cold.instance_nonce {
+        return Err("cold account state did not reach a new object instance".into());
+    }
+    assert_equal(cold.rows_read, warm.rows_read, "cold/warm state row reads")?;
+    assert_equal(
+        cold.rows_written,
+        warm.rows_written,
+        "cold/warm state row writes",
+    )?;
     Ok(())
 }
 

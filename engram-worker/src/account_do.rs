@@ -345,9 +345,13 @@ impl EngramAccountDo {
         }
         let followup_deadline = followup.map(|f| f.deadline);
         if !self.alarm_tasks_ready.get() {
-            if !rows
-                .account_exists()
-                .map_err(|e| Error::RustError(e.to_string()))?
+            // An admitted request already verified enrollment above, with no
+            // intervening await. Repeating that read only on a cold instance
+            // would make request cost depend on whether the object was evicted.
+            if admitted.is_none()
+                && !rows
+                    .account_exists()
+                    .map_err(|e| Error::RustError(e.to_string()))?
             {
                 if let Some(deadline) = followup_deadline {
                     self.state
