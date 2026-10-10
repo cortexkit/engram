@@ -144,6 +144,7 @@ pub struct EngramAccountDo {
     test_wrapper_commit_pause: TestPause,
     test_wrapper_put_pause: TestPause,
     test_followup_delete_pause: TestPause,
+    test_followup_capture_pause: TestPause,
     test_session_hold_prepare_pause: TestPause,
     test_session_hold_promote_pause: TestPause,
     test_session_attest_head_pause: TestPause,
@@ -328,6 +329,7 @@ impl DurableObject for EngramAccountDo {
             test_wrapper_commit_pause: TestPause::default(),
             test_wrapper_put_pause: TestPause::default(),
             test_followup_delete_pause: TestPause::default(),
+            test_followup_capture_pause: TestPause::default(),
             test_session_hold_prepare_pause: TestPause::default(),
             test_session_hold_promote_pause: TestPause::default(),
             test_session_attest_head_pause: TestPause::default(),
@@ -664,6 +666,7 @@ impl EngramAccountDo {
                     Some("wrapper_commit") => &self.test_wrapper_commit_pause,
                     Some("wrapper_put") => &self.test_wrapper_put_pause,
                     Some("followup_delete") => &self.test_followup_delete_pause,
+                    Some("followup_capture") => &self.test_followup_capture_pause,
                     Some("session_hold_prepare") => &self.test_session_hold_prepare_pause,
                     Some("session_hold_promote") => &self.test_session_hold_promote_pause,
                     Some("session_attest_head") => &self.test_session_attest_head_pause,
@@ -867,9 +870,18 @@ impl EngramAccountDo {
                 };
                 let ran = rows.request_time() >= followup.deadline;
                 if ran {
+                    if body["capture"].as_bool() == Some(true) {
+                        self.test_followup_capture_pause.wait().await?;
+                    }
                     self.purge_followup(followup, rows.request_time()).await?;
                 }
-                Response::from_json(&serde_json::json!({"ran":ran,"pending":true}))
+                let pending = self
+                    .state
+                    .storage()
+                    .get::<purge_lifecycle::Followup>("purge_followup")
+                    .await?
+                    .is_some();
+                Response::from_json(&serde_json::json!({"ran":ran,"pending":pending}))
             }
             Some("atomicity_probe") => {
                 // This branch is reached only after the test-binding gate in fetch_inner.

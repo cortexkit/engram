@@ -11,6 +11,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Delete || !req.path().ends_with("/purge") {
         return None;
     }
+    // A late page must re-read purge authority before listing or deleting the
+    // account prefix, not only after its R2 awaits have already removed bytes.
+    let _continuation = account_do.purge_finish_writer.lock().await;
     let registers = match rows.registers() {
         Ok(registers) => registers,
         Err(error) => return Some(crate::internal_error("purge", &error)),
@@ -31,7 +34,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Ok(mut progress) => {
                 if progress.complete {
                     match account_do
-                        .finish_purge(rows, account, progress.r2_lists)
+                        .finish_purge_locked(rows, account, progress.r2_lists)
                         .await
                     {
                         Ok(acknowledged) => progress.complete = acknowledged,

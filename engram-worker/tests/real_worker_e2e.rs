@@ -27,6 +27,11 @@ type Scenario = fn(&ScenarioMutex<WorkerHarness>) -> Result<(), String>;
 
 const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
     (
+        "stale_purge_followup_cannot_fence_reenrolled_account",
+        stale_purge_followup_cannot_fence_reenrolled_account,
+        &["purge"],
+    ),
+    (
         "session_foreign_union_refused_before_hold_or_forward",
         session_deletion_safety::foreign_union_refused,
         &["session", "publish"],
@@ -666,6 +671,7 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
     match name {
         "product_meters_runtime_counts_pins_uploads_and_coverage"
         | "session_foreign_union_refused_before_hold_or_forward"
+        | "stale_purge_followup_cannot_fence_reenrolled_account"
         | "session_purge_fences_genesis_and_rechecks_new_cohorts"
         | "session_unforwarded_candidate_cancel_converges"
         | "session_batch_floor_fresh_same_seq_converges"
@@ -10416,5 +10422,67 @@ fn product_stub_coverage_contract(account: &V2Account) -> Result<(), String> {
             "invalid start stores nothing",
         )?;
     }
+    Ok(())
+}
+
+fn stale_purge_followup_cannot_fence_reenrolled_account(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let mut old = V2Account::create(&harness, 0x4a, 1_000_000)?;
+    let expiry = purge_with_followup(&mut old)?;
+    purge_pause(&old, "followup_capture", Some(true))?;
+    let stale_client = harness.client_for_account(old.id)?;
+    let id = old.id;
+    let stale = std::thread::spawn(move || {
+        stale_client.post_v2_with_header(
+            id,
+            "test-usage?quiet=1",
+            &serde_json::json!({"op":"followup","capture":true}),
+            V2Credential::AccountJwt,
+            "x-engram-test-now-ms",
+            &(expiry + 180_001).to_string(),
+        )
+    });
+    let race = (|| {
+        wait_for(&old, "captured purge continuation", |account| {
+            purge_pause(account, "followup_capture", None)
+        })?;
+        finish_followup(&old, expiry)?;
+        let new = V2Account::create(&harness, 0x4a, 1_000_000)?;
+        let locator = [0xae; 32];
+        let mut wire = vec![0xaf; 96];
+        wire[..4].copy_from_slice(b"ENGW");
+        assert_response(
+            &new.client
+                .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?,
+            200,
+            "new account owns wrapper before stale continuation resumes",
+        )?;
+        Ok::<_, String>((new, locator, wire))
+    })();
+    purge_pause(&old, "followup_capture", Some(false))?;
+    let response = stale.join().map_err(|_| "stale purge thread panicked")??;
+    let (new, locator, wire) = race?;
+    assert_response(&response, 200, "stale purge continuation is a no-op")?;
+    assert_eq!(
+        response.json()?["pending"],
+        false,
+        "stale continuation must not resurrect the checkpoint"
+    );
+    assert_eq!(
+        test_usage(&new, serde_json::json!({"op":"followup"}))?["pending"],
+        false,
+        "completed purge must stay complete after re-enrollment"
+    );
+    let read = new.client.get_wrapper(&locator, V2Credential::AccountJwt)?;
+    assert_response(&read, 200, "new-account wrapper survives stale purge")?;
+    assert_eq!(read.body, wire);
+    let state = harness.account_rows(new.id, "SELECT count(*) FROM v2_wrappers")?;
+    assert_eq!(
+        state[0][0].as_deref(),
+        Some("1"),
+        "new-account ownership rows survive stale purge"
+    );
     Ok(())
 }

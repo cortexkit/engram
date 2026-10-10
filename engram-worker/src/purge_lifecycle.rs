@@ -110,17 +110,16 @@ impl EngramAccountDo {
         *self.purge_state_cache.borrow_mut() = None;
     }
 
-    pub(super) async fn finish_purge<B: rows_sql::SqlBackend + 'static>(
+    pub(super) async fn finish_purge_locked<B: rows_sql::SqlBackend + 'static>(
         &self,
         rows: &rows_sql::SqlRows<B>,
         account: &str,
         r2_lists: u64,
     ) -> Result<bool> {
         use rows_sql::usage_rows as usage;
-        // A queued alarm or client retry may have observed the pre-wipe phase
-        // before another invocation finished it. Serialize the whole phase and
-        // re-read its checkpoint before preparing or recreating account rows.
-        let _finish = self.purge_finish_writer.lock().await;
+        // The caller holds purge_finish_writer through all page awaits. A
+        // missing checkpoint authorizes initial finish only while the current
+        // account rows still request purge; it cannot fence a re-enrolled account.
         if let Some(followup) = self
             .state
             .storage()
@@ -133,6 +132,12 @@ impl EngramAccountDo {
             if followup.wipe.is_some() {
                 return self.delete_all_state(rows).await;
             }
+        } else if !rows
+            .registers()
+            .map_err(|e| Error::RustError(e.to_string()))?
+            .purging
+        {
+            return Ok(true);
         }
         let failed = |error: rows_sql::RowsError| Error::RustError(error.to_string());
         rows.prepare_purge_schema().map_err(failed)?;
@@ -413,13 +418,12 @@ impl EngramAccountDo {
         rows: &rows_sql::SqlRows<B>,
     ) -> Result<Response> {
         let _finish = self.purge_finish_writer.lock().await;
-        let ready = self
+        let followup = self
             .state
             .storage()
             .get::<Followup>("purge_followup")
-            .await?
-            .is_some_and(|followup| followup.ready);
-        let complete = if ready {
+            .await?;
+        let complete = if followup.is_none_or(|followup| followup.ready) {
             true
         } else {
             self.delete_all_state(rows).await?
@@ -429,11 +433,19 @@ impl EngramAccountDo {
         )
     }
 
-    pub(super) async fn purge_followup(
-        &self,
-        mut followup: Followup,
-        now: u64,
-    ) -> Result<Response> {
+    pub(super) async fn purge_followup(&self, _observed: Followup, now: u64) -> Result<Response> {
+        // A queued alarm or request can carry a snapshot from before the final
+        // checkpoint was removed. Serialize every phase and use only the live
+        // checkpoint so that snapshot cannot resurrect purge after enrollment.
+        let _continuation = self.purge_finish_writer.lock().await;
+        let current = self
+            .state
+            .storage()
+            .get::<Followup>("purge_followup")
+            .await?;
+        let Some(mut followup) = current else {
+            return Response::ok("purge follow-up already complete");
+        };
         if !followup.ready {
             #[cfg(target_arch = "wasm32")]
             let backend = Arc::new(self.worker_sql.clone());
@@ -448,10 +460,11 @@ impl EngramAccountDo {
                     .with_request_time(now)
                     .with_product_meters(self.product_meters, false)
                     .with_schema_state(Arc::clone(&self.publish_schema_ready));
-                self.finish_purge(&rows, &followup.account, 0).await?;
+                self.finish_purge_locked(&rows, &followup.account, 0)
+                    .await?;
                 return Response::ok("purge session and usage phase complete");
             }
-            self.resume_purge_wipe(&rows).await?;
+            self.delete_all_state(&rows).await?;
             return Response::ok("purge wipe page complete");
         }
         self.purge_followup_page(&mut followup, now).await
