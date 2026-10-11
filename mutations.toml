@@ -1040,10 +1040,24 @@ expect_message = "fresh same-sequence token must converge after definite refusal
 
 [[control]]
 id = "session-monotone-cross-holder-resolution"
-guards = "A returning holder resolves another holder's later committed head"
+guards = "Direct hold resolution accepts a strictly later head that matches neither retained token"
 file = "engram-core/src/cloud/rows.rs"
 old = ".is_some_and(|token| seq == token.seq)"
 new = ".is_some_and(|token| seq == token.seq) || true /* NON-VACUITY BREAK */"
+test_file = "engram-core/src/cloud/rows.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::rows::session_settle_tests::monotone_head_resolution_keeps_lower_and_foreign_heads_but_drops_superseded_sets"]
+expect_message = "a later head must resolve superseded hold sets"
+
+[[control]]
+id = "session-cross-holder-cancellation-resolution"
+guards = "A returning holder releases its superseded provisional through the session cancellation outcome"
+file = "engram-worker/src/session_routes.rs"
+old = "hold.provisional = None;"
+new = "/* NON-VACUITY BREAK: retain superseded provisional */"
 test_file = "engram-worker/tests/real_worker_e2e.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]

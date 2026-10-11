@@ -4049,7 +4049,9 @@ mod session_settle_tests {
         assert!(foreign.resolve(&[0; 16], Some((3, [3; 32]))).is_err());
         assert_eq!(foreign, original);
         let mut later = original;
-        later.resolve(&SESSION, Some((3, [3; 32]))).unwrap();
+        later
+            .resolve(&SESSION, Some((3, [3; 32])))
+            .expect("a later head must resolve superseded hold sets");
         assert!(later.committed.is_none() && later.provisional.is_none());
     }
 

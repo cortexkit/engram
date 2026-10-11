@@ -923,7 +923,20 @@ fn an_index_child_attestation_at_any_executor_await_never_coexists_with_the_dele
     let index_id = [0x78; 16];
     let setup = || {
         let (mut rows, victim, now) = claimed_retired_object();
+        let provenance = SessionProvenance {
+            session_ref,
+            claim_seq: 1,
+            first_seq: 1,
+            last_seq: 1,
+            account_generation: 1,
+            key_epoch: 0,
+        };
+        // A foreign child is refused before the delete fence, which would hide
+        // whether an in-flight delete blocks an otherwise valid attestation.
+        let mut child = rows.object(&victim.object_id).unwrap().unwrap();
+        child.session_provenance = Some(provenance.clone());
         rows.apply(&[
+            Effect::InsertObject(child),
             Effect::InsertObject(ObjectRow {
                 object_id: index_id,
                 object_type: engram_core::envelope::ObjectType::Slab as u8,
@@ -934,14 +947,7 @@ fn an_index_child_attestation_at_any_executor_await_never_coexists_with_the_dele
                 refcount: 0,
                 unreferenced_since: None,
                 claim_expiry: None,
-                session_provenance: Some(SessionProvenance {
-                    session_ref,
-                    claim_seq: 1,
-                    first_seq: 1,
-                    last_seq: 1,
-                    account_generation: 1,
-                    key_epoch: 0,
-                }),
+                session_provenance: Some(provenance),
             }),
             Effect::UpsertIndexRegistration(IndexRegistration {
                 index_id,
@@ -960,6 +966,12 @@ fn an_index_child_attestation_at_any_executor_await_never_coexists_with_the_dele
                 },
             },
         ])
+        .unwrap();
+        engram_core::cloud::rows::session_union_provenance_admission(
+            &rows,
+            &session_ref,
+            &[index_id],
+        )
         .unwrap();
         (rows, victim, now)
     };
@@ -994,7 +1006,12 @@ fn an_index_child_attestation_at_any_executor_await_never_coexists_with_the_dele
                     )?);
                     page.apply(&effects)
                 });
-                hook_refused.set(result.is_err());
+                hook_refused.set(matches!(
+                    result,
+                    Err(RowsError::Conflict(ref code))
+                        if code == "session_root_delete_claimed"
+                            || code == "session_index_child_deleted"
+                ));
             }),
             Box::new(move |deleted| {
                 (deleted == guarded_key && guard_rows.session_root_protected(&child).unwrap())
