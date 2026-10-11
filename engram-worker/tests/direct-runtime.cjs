@@ -40,6 +40,10 @@ async function main() {
   // without and then with product meters. That tests activation on an
   // existing account the way a production deploy does it. The Rust code has
   // no test-only way to turn the meters on, so this binding is the only way.
+  // wrangler.toml turns the switch on for production, so the value inherited
+  // from it is removed here: every runtime starts with the meters off unless
+  // its scenario asked for them.
+  delete worker.bindings.ENGRAM_PRODUCT_METERS;
   if (fs.existsSync(path.join(persistence, "product-meters-enabled"))) {
     worker.bindings.ENGRAM_PRODUCT_METERS = "1";
   }
