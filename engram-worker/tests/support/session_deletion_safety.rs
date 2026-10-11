@@ -1094,12 +1094,28 @@ pub(super) fn purge_with_forwards_in_flight(
             "a forward released during purge finishes against the fence",
         )?;
     }
-    assert_refusal(
-        &replay?,
+    // The replay takes its session's lock only after a held forward lets go,
+    // and nothing orders that against the purge: if the purge is still
+    // wiping rows the replay meets the purging register (`purge_in_progress`);
+    // if the wipe already finished it meets the follow-up fence
+    // (`purge_followup_pending`). Both refuse the update without writing
+    // anything, which is the property under test.
+    let replay = replay?;
+    if assert_refusal(
+        &replay,
         409,
         "purge_followup_pending",
         "a CAS that waited for its session's lock finishes against the fence",
-    )?;
+    )
+    .is_err()
+    {
+        assert_refusal(
+            &replay,
+            409,
+            "purge_in_progress",
+            "a CAS that waited for its session's lock is refused by the purge",
+        )?;
+    }
     assert_response(&purged, 200, "purge after the forwards it waited for")?;
     let mut complete = purged.json()?["complete"] == true;
     for _ in 0..64 {
