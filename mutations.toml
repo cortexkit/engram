@@ -1441,7 +1441,7 @@ package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::session_foreign_union_stops_degraded_and_keeps_local_data_real_worker"]
-expect_message = "foreign union must not renew or release its lease"
+expect_message = "foreign union must persist its writer stop"
 
 [[control]]
 id = "purge-continuation-reloads-live-checkpoint"
