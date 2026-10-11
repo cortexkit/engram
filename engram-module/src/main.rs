@@ -2139,6 +2139,7 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // The loop ran and had nothing to do. Not a refusal; its TIMESTAMP is
         // the live-producer proof that the capture loop is reaching the funnel.
         "nothing_to_capture" => "routine",
+        engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE => "transient",
         // A caller sent a malformed request. Nothing about the box is wrong.
         "invalid_request" => "caller",
         // Configuration, not failure: the module cannot capture until an
@@ -11182,6 +11183,9 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PublishRecoveryAction {
     RefreshReservation,
+    TransientUpload {
+        detail: String,
+    },
     ReplanObjectIds {
         code: String,
         object_ids: Vec<[u8; 16]>,
@@ -11209,6 +11213,11 @@ fn classify_publish_recovery(
     error: &cloud::CloudError,
     reservation_refreshes: u32,
 ) -> PublishRecoveryAction {
+    if matches!(error, cloud::CloudError::UploadTransport { .. }) {
+        return PublishRecoveryAction::TransientUpload {
+            detail: format!("{error:?}"),
+        };
+    }
     let cloud::CloudError::PublishRefusal(refusal) = error else {
         return PublishRecoveryAction::Terminal {
             code: "cloud_publish_failed".into(),
@@ -13601,7 +13610,14 @@ impl EngramState {
             if !ks.wrapper_wire.is_empty() {
                 target
                     .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
-                    .map_err(|error| ("cloud_wrapper_failed".into(), format!("{error:?}")))?;
+                    .map_err(|error| {
+                        let code = if matches!(error, cloud::CloudError::UploadTransport { .. }) {
+                            engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE
+                        } else {
+                            "cloud_wrapper_failed"
+                        };
+                        (code.into(), format!("{error:?}"))
+                    })?;
             }
             let quota_bytes = ks.cloud_quota_bytes.ok_or((
                 "quota_bytes_required".into(),
@@ -13774,6 +13790,12 @@ impl EngramState {
                 }
                 PublishRecoveryAction::Terminal { code, detail } => {
                     return Err((code, detail));
+                }
+                PublishRecoveryAction::TransientUpload { detail } => {
+                    // Keep the reservation and batch markers intact. The next
+                    // scheduler tick drains the same staged generation, even
+                    // when the separate gate for new captures is closed.
+                    return Err((engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE.into(), detail));
                 }
                 PublishRecoveryAction::RefreshReservation => {
                     return Err((
@@ -28013,13 +28035,16 @@ mod tests {
             );
             let accepted = {
                 let remote = f.server.remote.lock().unwrap();
+                // One object was stored before the injected HTTP 502s. Server
+                // errors now use six upload attempts, not eight transport sends;
+                // the accepted-claim recovery assertions below stay unchanged.
                 assert_eq!(
                     remote
                         .requests
                         .iter()
                         .filter(|(method, _, _)| method == "PUT")
                         .count(),
-                    9
+                    7
                 );
                 plan.objects
                     .iter()
@@ -29610,6 +29635,180 @@ mod tests {
         let params = json!({"sessionRef": hex16(&marker), "workerUrl": worker.base_url(), "accountJwt": jwt});
         state.session_register(&params).unwrap();
         Some((worker, path, state, target, params))
+    }
+
+    type UploadRetryFixture = (
+        engram_worker_harness::WorkerHarness,
+        std::path::PathBuf,
+        EngramState,
+        serde_json::Value,
+    );
+
+    fn upload_retry_fixture(marker: [u8; 16]) -> Option<UploadRetryFixture> {
+        let (worker, path, state, _target, mut params) = session_fix_worker(marker)?;
+        let source = path.join("upload-source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/data.bin"), vec![0x5a; 96_000]).unwrap();
+        let descriptor = path.join("upload-catalog.json");
+        std::fs::write(&descriptor, r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#).unwrap();
+        params["descriptorPath"] = json!(descriptor);
+        params["sourceRoot"] = json!(source);
+        Some((worker, path, state, params))
+    }
+
+    #[test]
+    fn publish_retries_internal_error_in_one_run_without_capture_failure() {
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, mut params)) = upload_retry_fixture([0xf1; 16]) else {
+            return;
+        };
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        let mut attempts = std::collections::BTreeMap::<String, usize>::new();
+        proxy.set_fault(Some(Box::new(move |request| {
+            if request.method == "PUT" && request.path.starts_with("/o/") {
+                let count = attempts.entry(request.path.clone()).or_default();
+                *count += 1;
+                if *count <= 3 {
+                    return Some(ProxyFault::InternalError);
+                }
+            }
+            None
+        })));
+        params["workerUrl"] = json!(proxy.url());
+        let environment = capture_environment_token(&state, &params);
+        let response = state
+            .backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
+            .expect("transient storage errors must recover in the same publish");
+        assert_eq!(response["published"], true);
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.unpublished_count().unwrap(), 0);
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(row.consecutive_failures, 0);
+        assert!(row.outcome_code.is_none());
+        let requests = proxy.take_requests();
+        let puts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.starts_with("/o/"))
+            .collect();
+        assert!(!puts.is_empty(), "the fault must reach real object uploads");
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for put in &puts {
+            *counts.entry(&put.path).or_default() += 1;
+        }
+        assert!(counts.values().all(|count| *count == 4), "{counts:?}");
+        assert_eq!(
+            puts.iter()
+                .filter(|r| r.fault == Some(ProxyFault::InternalError))
+                .count(),
+            3 * counts.len()
+        );
+        assert_eq!(capture_failure_gate_holds(&state, environment), Some(false));
+        drop(proxy);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn exhausted_upload_is_transient_does_not_halt_and_next_tick_retries() {
+        use engram_worker_harness::proxy::{ProxyFault, RecordingProxy};
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, mut params)) = upload_retry_fixture([0xf2; 16]) else {
+            return;
+        };
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        proxy.set_fault(Some(Box::new(|request| {
+            (request.method == "PUT" && request.path.starts_with("/o/"))
+                .then_some(ProxyFault::InternalError)
+        })));
+        params["workerUrl"] = json!(proxy.url());
+        let environment = capture_environment_token(&state, &params);
+        let store = state.store.as_ref().unwrap();
+        // Two recorded capture failures leave the capture failure gate one
+        // failure below its three-failure ceiling. This capture succeeds locally,
+        // so a storage outage must not become the third failure that halts it.
+        for _ in 0..2 {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some("prior failure"),
+                    None,
+                    Some(environment),
+                    engram_store::CaptureCaller::Scheduler,
+                )
+                .unwrap();
+        }
+        let error = state
+            .backup_run(&params, engram_store::CaptureCaller::Scheduler, environment)
+            .expect_err("persistent storage errors must exhaust the upload budget");
+        assert_eq!(error.0, engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE);
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            row.outcome_code.as_deref(),
+            Some(engram_store::TRANSIENT_PUBLISH_UPLOAD_CODE)
+        );
+        assert_eq!(
+            row.consecutive_failures, 0,
+            "transient uploads must not count toward capture HALT"
+        );
+        assert!(row.phase.is_none());
+        assert_eq!(capture_outcome_class(&error.0), "transient");
+        assert_eq!(capture_failure_gate_holds(&state, environment), Some(false));
+        let generation = store.generation(None).unwrap().unwrap();
+        let reservation = store
+            .publication_reservation(generation.pub_id)
+            .unwrap()
+            .unwrap();
+        let first = proxy.take_requests();
+        let mut puts = std::collections::BTreeMap::<&str, usize>::new();
+        for request in &first {
+            if request.method == "PUT" && request.path.starts_with("/o/") {
+                assert_eq!(request.fault, Some(ProxyFault::InternalError));
+                *puts.entry(&request.path).or_default() += 1;
+            }
+        }
+        assert!(!puts.is_empty());
+        assert!(puts.values().all(|count| *count == 6), "{puts:?}");
+        let state = Arc::new(state);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(drain_staged_backlog(Arc::clone(&state), params.clone()));
+        let retry = proxy.take_requests();
+        assert!(
+            retry
+                .iter()
+                .any(|r| r.method == "PUT" && puts.contains_key(r.path.as_str())),
+            "the next tick must retry the same staged upload"
+        );
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(store.unpublished_count().unwrap(), 1);
+        assert_eq!(
+            store.publication_reservation(generation.pub_id).unwrap(),
+            Some(reservation)
+        );
+        assert_eq!(
+            store
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+        proxy.set_fault(None);
+        runtime.block_on(drain_staged_backlog(Arc::clone(&state), params));
+        assert_eq!(
+            store.unpublished_count().unwrap(),
+            0,
+            "the original generation must resume and publish"
+        );
+        drop(proxy);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     fn session_fix_acquire(

@@ -1406,10 +1406,10 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
         )
         .await;
 
-        // Refuse the third object PUT of batch 1: the two before it land and
-        // are read back, and the batch stops there. Uploads run several lanes
-        // at once, so a few PUTs started beside the refused one may land too;
-        // the rest of the batch never leaves the device.
+        // Fail uploads from the third PUT of batch 1 onward. A single HTTP 503
+        // now recovers inside the publish, so the storage outage must persist
+        // through its retry budget to exercise interrupted-batch recovery. The
+        // first two PUTs still land and are read back before the batch stops.
         const INTERRUPTED_BATCH: u64 = 1;
         let mut current_batch = None;
         let mut puts_in_batch = 0usize;
@@ -1423,7 +1423,7 @@ fn publish_interrupted_inside_a_batch_reuploads_that_whole_batch() {
                 return false;
             }
             puts_in_batch += 1;
-            puts_in_batch == 3
+            puts_in_batch >= 3
         })));
         let interrupted = rpc_error(&mut consumer, route, 84, "backup.run", params).await;
         let first = proxy.take_requests();

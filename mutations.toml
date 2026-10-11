@@ -17,6 +17,34 @@ prebuild = [
 ]
 
 [[control]]
+id = "publish-immutable-put-server-retry"
+guards = "Transient storage errors on immutable object PUTs recover in the same publish without a capture strike"
+file = "engram-module/src/cloud.rs"
+old = "if retry_uploads && retryable_upload_error(&error) =>"
+new = "if false && retry_uploads && retryable_upload_error(&error) => // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::publish_retries_internal_error_in_one_run_without_capture_failure"]
+expect_message = "transient storage errors must recover in the same publish"
+
+[[control]]
+id = "publish-transient-upload-no-capture-strike"
+guards = "A successfully staged capture with exhausted transient uploads cannot supply the third capture HALT strike"
+file = "engram-store/src/lib.rs"
+old = "let failed = outcome_code.is_some_and(|code| code != TRANSIENT_PUBLISH_UPLOAD_CODE);"
+new = "let failed = outcome_code.is_some(); // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::exhausted_upload_is_transient_does_not_halt_and_next_tick_retries"]
+expect_message = "transient uploads must not count toward capture HALT"
+
+[[control]]
 id = "session-account-incarnation-minted-at-genesis"
 guards = "Even an identical same-id genesis after purge mints a new enrollment identity"
 file = "engram-worker/src/lifecycle_routes.rs"

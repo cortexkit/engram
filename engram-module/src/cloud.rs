@@ -46,6 +46,16 @@ const TRANSPORT_BACKOFF_BASE_MS: u64 = 250;
 const TRANSPORT_BACKOFF_BASE_MS: u64 = 1;
 const TRANSPORT_BACKOFF_CAP_MS: u64 = 4_000;
 
+// Immutable PUTs can be replayed after storage errors even if the first write
+// landed. Six server-error attempts sleep 62–93 seconds in total, giving storage
+// time to recover without changing the replay rules for control-plane writes.
+const UPLOAD_SERVER_ATTEMPTS: u32 = 6;
+#[cfg(not(test))]
+const UPLOAD_BACKOFF_BASE_MS: u64 = 2_000;
+#[cfg(test)]
+const UPLOAD_BACKOFF_BASE_MS: u64 = 1;
+const UPLOAD_BACKOFF_CAP_MS: u64 = 32_000;
+
 /// Build the route code without adding a second static copy: the session
 /// writer's typed-error table is the binary's canonical strings-check entry.
 pub fn cloud_plane_version_mismatch_code() -> String {
@@ -441,7 +451,7 @@ impl CloudTarget {
                     transport = Some(detail.clone());
                     CloudError::Http(detail)
                 }
-                AttemptError::Answered(error) => error,
+                AttemptError::Answered(error) | AttemptError::UploadReply(error) => error,
             })
         });
         match (minted, transport) {
@@ -854,21 +864,29 @@ impl CloudTarget {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
         // Identical bytes at a bound locator are answered "exists"
         // (wrapper_routes.rs:put_wrapper), so a lost reply is resent as is.
-        retrying("wrapper PUT", || {
-            let mut req = self
-                .client()
-                .put(&url)
-                .bearer_auth(&self.jwt)
-                .body(wire.to_vec());
-            if let Some(att) = &self.attestation {
-                req = req.header("x-engram-enable-attestation", att);
-            }
-            let reply = exchange(req)?;
-            if reply.status != 200 {
-                return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-            }
-            Ok(())
-        })
+        retry_on_upload(
+            "wrapper PUT",
+            |_| Ok(()),
+            || {
+                let mut req = self
+                    .client()
+                    .put(&url)
+                    .bearer_auth(&self.jwt)
+                    .body(wire.to_vec());
+                if let Some(att) = &self.attestation {
+                    req = req.header("x-engram-enable-attestation", att);
+                }
+                let reply = exchange(req)?;
+                if reply.status != 200 {
+                    return Err(AttemptError::UploadReply(CloudError::Rejected(
+                        reply.status,
+                        reply.error_text(),
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .map(|_| ())
     }
 
     /// GET the recovery wrapper (total-loss path: JWT is the only
@@ -1625,7 +1643,9 @@ impl CloudTarget {
                     return Ok(())
                 }
                 Err(AttemptError::Transport(detail)) => last = Some(CloudError::Http(detail)),
-                Err(AttemptError::Answered(error)) => return Err(error),
+                Err(AttemptError::Answered(error) | AttemptError::UploadReply(error)) => {
+                    return Err(error)
+                }
             }
         }
         Err(last.unwrap_or_else(|| CloudError::Http("restore pin release did not run".into())))
@@ -2097,8 +2117,8 @@ pub enum CloudError {
     // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
-    /// The object PUT never received a server verdict. This is separate from
-    /// `PublishRefusal`: retrying it is safe, while retrying a typed refusal is not.
+    /// An immutable PUT exhausted retries after transport or server failures.
+    /// Replaying its exact bytes is safe; this is not a terminal publish refusal.
     UploadTransport {
         #[allow(dead_code)]
         attempts: u32,
@@ -2272,6 +2292,34 @@ fn transport_backoff(retry: u32) -> std::time::Duration {
     )
 }
 
+fn upload_backoff(retry: u32) -> std::time::Duration {
+    let base = UPLOAD_BACKOFF_BASE_MS
+        .saturating_mul(
+            1u64.checked_shl(retry.saturating_sub(1))
+                .unwrap_or(u64::MAX),
+        )
+        .min(UPLOAD_BACKOFF_CAP_MS);
+    let mut random = [0; 8];
+    // A failed entropy read still gives the bounded base delay. Randomness is
+    // only to spread retry traffic, not to establish a security property.
+    let _ = getrandom::getrandom(&mut random);
+    let jitter = u64::from_le_bytes(random) % (base / 2 + 1);
+    std::time::Duration::from_millis(base + jitter)
+}
+
+fn retryable_upload_error(error: &CloudError) -> bool {
+    let (status, detail) = match error {
+        CloudError::Rejected(status, detail) => (*status, detail.as_str()),
+        CloudError::PublishRefusal(refusal) => (refusal.status, refusal.detail.as_str()),
+        _ => return false,
+    };
+    // A typed 4xx remains a refusal, particularly object_id_bound_differently:
+    // retrying that conflict cannot make the immutable binding valid.
+    !(400..500).contains(&status)
+        && ((500..600).contains(&status)
+            || typed_refusal_code(detail).as_deref() == Some("internal_error"))
+}
+
 /// Why one send of a cloud request failed.
 ///
 /// A dropped connection is an UNKNOWN outcome: the Worker may have applied the
@@ -2285,9 +2333,12 @@ enum AttemptError {
     /// was read, or the edge reported that its own connection dropped
     /// (`edge_reported_transport_failure`).
     Transport(String),
-    /// The server gave a verdict (any 4xx, any other 5xx), or its reply could
-    /// not be used. Never retried.
+    /// The server answered, or its reply could not be used. Only an immutable
+    /// upload may retry server failures; typed 4xx refusals are never retried.
     Answered(CloudError),
+    /// An answered immutable PUT, not a token mint or claim POST that had to
+    /// precede it. Only this boundary admits server-error upload retries.
+    UploadReply(CloudError),
 }
 
 impl From<CloudError> for AttemptError {
@@ -2303,7 +2354,7 @@ impl AttemptError {
     fn into_cloud_error(self) -> CloudError {
         match self {
             Self::Transport(detail) => CloudError::Http(detail),
-            Self::Answered(error) => error,
+            Self::Answered(error) | Self::UploadReply(error) => error,
         }
     }
 }
@@ -2334,31 +2385,74 @@ impl RetryError {
 /// Returns the result and how many retries it took.
 fn retry_on_transport<T>(
     what: &str,
+    admit_retry: impl FnMut(u64) -> Result<(), CloudError>,
+    attempt: impl FnMut() -> Result<T, AttemptError>,
+) -> Result<(T, u32), RetryError> {
+    retry_on_failure(what, admit_retry, attempt, false)
+}
+
+/// Only immutable object and wrapper PUTs use this policy. A server error says
+/// nothing about whether the bytes landed, but exact replay is safe on these
+/// routes. Fenced POSTs must retain their readback rules instead.
+fn retry_on_upload<T>(
+    what: &str,
+    admit_retry: impl FnMut(u64) -> Result<(), CloudError>,
+    attempt: impl FnMut() -> Result<T, AttemptError>,
+) -> Result<(T, u32), CloudError> {
+    retry_on_failure(what, admit_retry, attempt, true).map_err(|error| match error {
+        RetryError::Answered(error) => error,
+        RetryError::Exhausted { attempts, detail } => CloudError::UploadTransport {
+            attempts,
+            detail: format!("{what} did not confirm storage: {detail}"),
+        },
+    })
+}
+
+fn retry_on_failure<T>(
+    what: &str,
     mut admit_retry: impl FnMut(u64) -> Result<(), CloudError>,
     mut attempt: impl FnMut() -> Result<T, AttemptError>,
+    retry_uploads: bool,
 ) -> Result<(T, u32), RetryError> {
     let mut last_transport_detail = String::new();
+    let mut server_failures = 0;
+    let mut attempts = 0;
     for attempt_number in 1..=TRANSPORT_ATTEMPTS {
+        attempts = attempt_number;
+        let mut server_failure = false;
         match attempt() {
             Ok(value) => return Ok((value, attempt_number - 1)),
-            Err(AttemptError::Answered(error)) => return Err(RetryError::Answered(error)),
+            Err(AttemptError::UploadReply(error))
+                if retry_uploads && retryable_upload_error(&error) =>
+            {
+                server_failure = true;
+                server_failures += 1;
+                last_transport_detail = format!("{error:?}");
+            }
+            Err(AttemptError::Answered(error) | AttemptError::UploadReply(error)) => {
+                return Err(RetryError::Answered(error));
+            }
             Err(AttemptError::Transport(detail)) => last_transport_detail = detail,
         }
-        if attempt_number == TRANSPORT_ATTEMPTS {
+        if attempt_number == TRANSPORT_ATTEMPTS || server_failures == UPLOAD_SERVER_ATTEMPTS {
             break;
         }
         let retry = attempt_number;
-        let backoff = transport_backoff(retry);
+        let backoff = if server_failure {
+            upload_backoff(server_failures)
+        } else {
+            transport_backoff(retry)
+        };
         admit_retry(now_ms().saturating_add(backoff.as_millis() as u64))
             .map_err(RetryError::Answered)?;
         eprintln!(
-            "engram: {what} lost transport on attempt {attempt_number}/{TRANSPORT_ATTEMPTS}; retry {retry} in {}ms: {last_transport_detail}",
+            "engram: {what} transient failure on attempt {attempt_number}/{TRANSPORT_ATTEMPTS}; retry {retry} in {}ms: {last_transport_detail}",
             backoff.as_millis()
         );
         std::thread::sleep(backoff);
     }
     Err(RetryError::Exhausted {
-        attempts: TRANSPORT_ATTEMPTS,
+        attempts,
         detail: last_transport_detail,
     })
 }
@@ -2450,7 +2544,9 @@ fn fenced_write_bounded<T>(
     loop {
         let detail = match mutate() {
             Ok(reply) => return Ok(Fenced::Answered(reply)),
-            Err(AttemptError::Answered(error)) => return Err(error),
+            Err(AttemptError::Answered(error) | AttemptError::UploadReply(error)) => {
+                return Err(error)
+            }
             Err(AttemptError::Transport(detail)) => detail,
         };
         match readback() {
@@ -3210,7 +3306,7 @@ impl CloudTarget {
         // answered "stored" (objects.rs, the re-sent object check before the
         // conditional put). Each attempt, and each retry before its backoff,
         // must still start inside the claim receipt's admission window.
-        retry_on_transport(
+        retry_on_upload(
             &format!("object upload {}", hex(object_id)),
             |retry_at| {
                 if claim_receipt_allows_upload(receipt_expires_at, retry_at) {
@@ -3240,23 +3336,12 @@ impl CloudTarget {
                 }
                 let detail = reply.error_text();
                 self.maybe_discard_stale_token(reply.status, &detail);
-                Err(
-                    CloudError::PublishRefusal(classify_publish_refusal(reply.status, detail))
-                        .into(),
-                )
+                Err(AttemptError::UploadReply(CloudError::PublishRefusal(
+                    classify_publish_refusal(reply.status, detail),
+                )))
             },
         )
         .map(|((), retries)| retries)
-        .map_err(|error| match error {
-            RetryError::Answered(error) => error,
-            RetryError::Exhausted { attempts, detail } => CloudError::UploadTransport {
-                attempts,
-                detail: format!(
-                    "object PUT /o/{} received no server verdict: {detail}",
-                    hex(object_id)
-                ),
-            },
-        })
     }
 
     /// PUT one claim batch's Upload objects, each followed by a full readback,
@@ -3570,33 +3655,43 @@ impl CloudTarget {
         for upload in uploads {
             let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
             let body = Bytes::copy_from_slice(&upload.bytes);
-            retrying("session fold PUT", || {
-                if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
-                    receipt =
-                        self.claim_session_fold_receipt(account_id, account_generation, uploads)?;
-                    accepted(receipt.expires_at)?;
+            retry_on_upload(
+                "session fold PUT",
+                |_| Ok(()),
+                || {
                     if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
-                        return Err(CloudError::Http(format!(
+                        receipt = self.claim_session_fold_receipt(
+                            account_id,
+                            account_generation,
+                            uploads,
+                        )?;
+                        accepted(receipt.expires_at)?;
+                        if !session_receipt_admits_upload(receipt.expires_at, now_ms()) {
+                            return Err(CloudError::Http(format!(
                             "a fresh session claim receipt expires at {}, too soon for one upload",
                             receipt.expires_at
                         ))
-                        .into());
+                            .into());
+                        }
                     }
-                }
-                let reply = exchange(
-                    self.client()
-                        .put(&url)
-                        .bearer_auth(self.bearer()?)
-                        .header("x-engram-claim-receipt", &receipt.receipt_header)
-                        .header("x-engram-claim-domain", "session")
-                        .header("x-engram-claim-batch", &receipt.batch_header)
-                        .body(body.clone()),
-                )?;
-                if reply.status != 200 {
-                    return Err(CloudError::Rejected(reply.status, reply.error_text()).into());
-                }
-                Ok(())
-            })?;
+                    let reply = exchange(
+                        self.client()
+                            .put(&url)
+                            .bearer_auth(self.bearer()?)
+                            .header("x-engram-claim-receipt", &receipt.receipt_header)
+                            .header("x-engram-claim-domain", "session")
+                            .header("x-engram-claim-batch", &receipt.batch_header)
+                            .body(body.clone()),
+                    )?;
+                    if reply.status != 200 {
+                        return Err(AttemptError::UploadReply(CloudError::Rejected(
+                            reply.status,
+                            reply.error_text(),
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
@@ -4468,6 +4563,16 @@ mod tests {
         assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
     }
 
+    #[test]
+    fn wrapper_put_retries_internal_error_then_succeeds() {
+        let (target, server) = upload_server(vec![
+            UploadReply::Http(500, r#"{"code":"internal_error"}"#),
+            UploadReply::Http(200, "exists"),
+        ]);
+        target.put_wrapper(&[0xab; 32], b"wrapper").unwrap();
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 2);
+    }
+
     fn put_test_object(target: &CloudTarget) -> Result<u32, CloudError> {
         target.put_publish_object(
             &[0xA1; 16],
@@ -4790,6 +4895,68 @@ mod tests {
             })
         ));
         assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
+    }
+
+    #[test]
+    fn object_upload_binding_conflict_is_not_retried() {
+        let (target, server) = upload_server(vec![UploadReply::Http(
+            409,
+            r#"{"code":"object_id_bound_differently"}"#,
+        )]);
+        assert!(matches!(
+            put_test_object(&target),
+            Err(CloudError::PublishRefusal(PublishRefusal {
+                kind: PublishRefusalKind::Terminal,
+                status: 409,
+                ..
+            }))
+        ));
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 1);
+    }
+
+    #[test]
+    fn object_upload_retries_all_server_errors_and_preserves_4xx() {
+        let (target, server) = upload_server(vec![
+            UploadReply::Http(
+                500,
+                "edge PUT /o/id failed: Error: put: internal error (10001)",
+            ),
+            UploadReply::Http(502, "bad gateway"),
+            UploadReply::Http(503, r#"{"code":"unavailable"}"#),
+            UploadReply::Http(504, "gateway timeout"),
+            UploadReply::Http(599, "storage failed"),
+            UploadReply::Http(200, "stored"),
+        ]);
+        assert_eq!(put_test_object(&target).unwrap(), 5);
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 6);
+        assert!(retryable_upload_error(&CloudError::Rejected(
+            300,
+            r#"{"code":"internal_error"}"#.into()
+        )));
+        assert!(!retryable_upload_error(&CloudError::Rejected(
+            403,
+            r#"{"code":"internal_error"}"#.into()
+        )));
+        for retry in 1..=5 {
+            let base = UPLOAD_BACKOFF_BASE_MS * (1 << (retry - 1));
+            let delay = upload_backoff(retry).as_millis() as u64;
+            assert!((base..=base + base / 2).contains(&delay));
+        }
+    }
+
+    #[test]
+    fn object_upload_persistent_internal_error_is_transient_at_six_attempts() {
+        let (target, server) = upload_server(
+            (0..6)
+                .map(|_| UploadReply::Http(500, r#"{"code":"internal_error"}"#))
+                .collect(),
+        );
+        let error = put_test_object(&target).unwrap_err();
+        assert!(
+            matches!(error, CloudError::UploadTransport { attempts: 6, .. }),
+            "{error:?}"
+        );
+        assert_eq!(engram_worker_harness::join_test_thread(server).unwrap(), 6);
     }
 
     #[test]
@@ -6493,7 +6660,11 @@ mod tests {
             encoding: engram_core::envelope::Encoding::Raw,
         };
         let wire = engram_core::envelope::seal(&[5; 32], &context, &[6; 24], b"record").unwrap();
-        for (status, code) in [(409, "delete_pending_reuse"), (429, "batch_floor")] {
+        for (status, code) in [
+            (409, "delete_pending_reuse"),
+            (429, "batch_floor"),
+            (500, "internal_error"),
+        ] {
             let refusal = serde_json::json!({"code": code, "retryAfterDoMs": 20});
             let (target, server) = scripted_server(vec![
                 json_step(status, refusal),
@@ -6525,6 +6696,60 @@ mod tests {
                 "a refused claim must not be replaced by an object GET: {seen:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_tail_put_retries_internal_error_and_reads_back_exact_bytes() {
+        let context = engram_core::envelope::ObjectContext {
+            account_id: [2; 16],
+            keyset_id: [3; 16],
+            object_id: [4; 16],
+            object_type: engram_core::envelope::ObjectType::Slab,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Raw,
+        };
+        let wire = engram_core::envelope::seal(&[5; 32], &context, &[6; 24], b"record").unwrap();
+        let claims = [client_ops::PublishClaim {
+            object_id: context.object_id,
+            object_type: context.object_type as u8,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
+        }];
+        let receipt = serde_json::json!({ "claim_receipt": client_ops::ClaimReceipt {
+            domain: client_ops::ReceiptDomain::Session,
+            account_id: [2; 16],
+            account_generation: 4,
+            reservation_token_digest: [0; 32],
+            batch_seq: 1,
+            claims_b3: client_ops::publish_claims_digest(&claims),
+            expires_at: now_ms() + 600_000,
+            mac: [0; 32],
+        }});
+        let (target, server) = scripted_server(vec![
+            json_step(200, receipt),
+            json_step(500, serde_json::json!({"code":"internal_error"})),
+            Step::Reply(200, b"stored".to_vec()),
+            Step::Reply(200, wire.clone()),
+        ]);
+        with_cached_worker_token(&target);
+        target
+            .put_session_tail(
+                [2; 16],
+                4,
+                crate::session::writer::TailUpload {
+                    object_id: [4; 16],
+                    session_ref: [7; 16],
+                    claim_seq: 1,
+                    first_seq: 1,
+                    last_seq: 1,
+                    bytes: wire,
+                },
+            )
+            .unwrap();
+        let seen = engram_worker_harness::join_test_thread(server).unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[1], seen[2], "the same immutable PUT must be replayed");
+        assert_eq!(seen[3].0, "GET");
     }
 
     #[test]

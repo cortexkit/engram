@@ -48,9 +48,11 @@ pub struct ProxiedRequest {
     pub fault: Option<ProxyFault>,
 }
 
-/// Drop before forwarding, lose a completed response, or stall its delivery.
+/// Inject a storage error, drop a request/reply, or stall reply delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyFault {
+    /// Answer with the Worker's storage-error envelope without forwarding.
+    InternalError,
     DropRequest,
     DropResponse,
     DelayResponse(Duration),
@@ -287,6 +289,12 @@ fn serve_one(
     if record.fault == Some(ProxyFault::DropRequest) {
         return Ok(());
     }
+    if record.fault == Some(ProxyFault::InternalError) {
+        let body = r#"{"code":"internal_error"}"#;
+        record_response(body.len());
+        write_simple(&mut stream, 500, "Internal Server Error", body);
+        return Ok(());
+    }
     let method = match reqwest::Method::from_bytes(record.method.as_bytes()) {
         Ok(method) => method,
         Err(_) => {
@@ -460,6 +468,24 @@ mod tests {
             records[0].response_body_bytes,
             Some(PROXY_REFUSAL_BODY.len() as u64)
         );
+    }
+
+    #[test]
+    fn internal_error_is_a_500_without_forwarding() {
+        let proxy = RecordingProxy::start("http://127.0.0.1:1".into()).unwrap();
+        proxy.set_fault(Some(Box::new(|_| Some(ProxyFault::InternalError))));
+        let response = client().put(proxy.url()).body("wire").send().unwrap();
+        assert_eq!(response.status(), 500);
+        let body = response.text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["code"],
+            "internal_error"
+        );
+        let records = proxy.take_requests();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].fault, Some(ProxyFault::InternalError));
+        assert_eq!(records[0].response_body_bytes, Some(body.len() as u64));
+        assert!(!records[0].refused);
     }
 
     #[test]

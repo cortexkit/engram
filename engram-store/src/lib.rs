@@ -1690,6 +1690,10 @@ pub struct RotationWalRow {
     pub state: RotationWalState,
 }
 
+/// A capture completed locally, but immutable cloud uploads need another drain
+/// attempt. The latch retains this diagnosis without counting a capture strike.
+pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
+
 /// Logical capture I/O measured without adding reads to the capture path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureAttemptCost {
@@ -2591,7 +2595,10 @@ impl EngramStore {
                 previous_phase,
             ) = previous.unwrap_or((0, now, None, 0, None, None, None));
 
-            let failed = outcome_code.is_some();
+            // This outcome follows a successfully captured, durably staged
+            // generation. A storage outage delays publication but is not a
+            // failed capture, so it must not close the capture failure gate.
+            let failed = outcome_code.is_some_and(|code| code != TRANSIENT_PUBLISH_UPLOAD_CODE);
             let streak = if failed {
                 previous_streak.max(0).saturating_add(1)
             } else {
