@@ -64,6 +64,13 @@ entrypoint = "EngramUsageIngest"
 # this file rather than hidden in secret storage.
 ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"
 ENGRAM_ENFORCE_ATTESTATION = "1"
+# The four product meters (stored, uploaded and restored bytes, restore
+# count). They turn on only after the account ledger registers those
+# resources, because the ledger refuses a batch naming an unknown one and
+# that refusal would also hold back the cost usage in the same batch
+# (METERING.md, "Product activation and coverage"). Keep this set in the
+# committed config: dropping it on a later deploy stops product reporting.
+ENGRAM_PRODUCT_METERS = "1"
 # Usage metering operator inputs, deliberately unset (METERING.md, "Accounts
 # metered before metered_since"). Set for a single deploy only, then remove:
 #   USAGE_METERED_SINCE_OVERRIDE = "YYYY-MM-DDTHH:MM:SSZ"  exact metered_since
