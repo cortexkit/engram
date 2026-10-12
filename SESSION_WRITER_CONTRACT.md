@@ -16,6 +16,7 @@ pub enum UploadError {
     SessionRootDeletePending,
     SessionUnionForeignObject,
     CloudPlaneVersionMismatch,
+    StorageCeiling,
     Rejected(String),
 }
 ```
@@ -38,6 +39,7 @@ An error body is JSON with a required string field named `code`. The writer deco
 | `409` | `{"code":"session_root_delete_pending"}` | `SessionRootDeletePending` |
 | `409` | `{"code":"session_union_foreign_object","object_id":<hex>}` | `SessionUnionForeignObject` |
 | `426` | `{"code":"cloud_plane_version_mismatch"}` | `CloudPlaneVersionMismatch` |
+| `409` | `{"code":"storage_ceiling_exceeded"}` or the older `{"code":"quota_exceeded"}` | `StorageCeiling` |
 | any other status/body pair, including a known code under the wrong status | arbitrary | `Rejected(String)` |
 
 A `429` `batch_floor` body without a positive integer `retryAfterDoMs` is malformed and maps to `Rejected(String)`; there is no guessed retry delay. Each typed refusal test observes both the wire status/body and the resulting enum variant.
@@ -48,7 +50,7 @@ object ids, retrying the session operation once. A second conflict is an error,
 not a loop. This lets a newly enrolled device continue a session without a
 cross-object watermark read on every lease observation.
 
-The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectIdBoundDifferently`, and `ClaimSeqConflict`) consume `PendingTailClaim` and advance `claim_seq`, forcing the next attempt to derive a fresh object id. `CloudPlaneVersionMismatch` also stops the current attempt but does not advance `claim_seq`: the client must upgrade before retrying. `BatchFloor` and `Rejected` preserve the pending attempt for retry.
+The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectIdBoundDifferently`, and `ClaimSeqConflict`) consume `PendingTailClaim` and advance `claim_seq`, forcing the next attempt to derive a fresh object id. `CloudPlaneVersionMismatch` also stops the current attempt but does not advance `claim_seq`: the client must upgrade before retrying. `StorageCeiling` (the account's fixed storage safety ceiling, `quota_bytes`, refused the claim) admits nothing and does not consume the pending claim, so the claim is retried once the ceiling is raised or space is reclaimed. A Worker deployed before the code was renamed still sends `quota_exceeded`, so both codes decode to it. `BatchFloor` and `Rejected` preserve the pending attempt for retry.
 
 ## Settlement refusals
 
