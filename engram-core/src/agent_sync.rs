@@ -1467,10 +1467,6 @@ mod tests {
 
     #[test]
     fn record_signature_domain_separation_both_directions() {
-        // Literal label bytes, so a constant that drifts onto another label is caught.
-        assert_eq!(RECORD_DOMAIN, b"engram/record/v1");
-        assert_eq!(RECORD_SEAL_KEY_INFO, b"engram/record/v1/seal");
-        assert_eq!(RECORD_ROW_KEY_INFO, b"engram/record/v1/row-key");
         let others: [&[u8]; 5] = [
             b"engram/identity-log/v1",
             b"engram/agent-claim/v1",
@@ -1481,16 +1477,12 @@ mod tests {
         let key = signer();
         let vk = key.verifying_key();
 
-        // A record signature authenticates only under the record label.
+        // A record signature authenticates only under the record label. The
+        // other labels are literals, so a record label that drifts onto one of
+        // them makes its genuine signature verify there and fails this loop.
         let envelope = record(ROW_A, 1, b"opaque body");
         let wire = envelope.encode();
         let canonical = &wire[..wire.len() - 64];
-        let mut intended = b"engram/record/v1".to_vec();
-        intended.extend_from_slice(canonical);
-        assert_eq!(envelope.signing_bytes(), intended);
-        assert!(vk
-            .verify_strict(&intended, &Signature::from_bytes(&envelope.signature))
-            .is_ok());
         for domain in others {
             let mut signed = domain.to_vec();
             signed.extend_from_slice(canonical);
@@ -1506,6 +1498,18 @@ mod tests {
             forged.signature = key.sign(blake3::hash(&signed).as_bytes()).to_bytes();
             assert_eq!(forged.verify_signature(), Err(Error::VerifyFailed));
         }
+        let mut intended = b"engram/record/v1".to_vec();
+        intended.extend_from_slice(canonical);
+        assert_eq!(
+            envelope.signing_bytes(),
+            intended,
+            "record signatures must cover the engram/record/v1 label"
+        );
+        assert!(vk
+            .verify_strict(&intended, &Signature::from_bytes(&envelope.signature))
+            .is_ok());
+        assert_eq!(RECORD_SEAL_KEY_INFO, b"engram/record/v1/seal");
+        assert_eq!(RECORD_ROW_KEY_INFO, b"engram/record/v1/row-key");
 
         // Identity-log and claim signatures never authenticate as records, and
         // their canonical bytes signed under the record label are not accepted.
@@ -1584,9 +1588,14 @@ mod tests {
         assert_eq!(
             record_row,
             *blake3::keyed_hash(&hkdf32(&bmk, b"engram/record/v1/row-key"), text.as_bytes())
-                .as_bytes()
+                .as_bytes(),
+            "record row keys must use the engram/record/v1/row-key label"
         );
-        assert_ne!(record_row, keys.row_key(&Subject::parse(text).unwrap()));
+        assert_ne!(
+            record_row,
+            keys.row_key(&Subject::parse(text).unwrap()),
+            "a record and a claim with equal subject text must not share a row"
+        );
         assert!(!record_row.windows(text.len()).any(|w| w == text.as_bytes()));
         assert_ne!(
             record_row,
@@ -1596,7 +1605,11 @@ mod tests {
 
     #[test]
     fn record_subject_bounds() {
-        assert_eq!(RecordSubject::parse(""), Err(Error::InvalidSubject));
+        assert_eq!(
+            RecordSubject::parse(""),
+            Err(Error::InvalidSubject),
+            "an empty subject must refuse"
+        );
         // Any non-empty text is a subject; there is no typed prefix rule.
         for ok in [
             "x".to_owned(),
@@ -1613,17 +1626,21 @@ mod tests {
                 Err(Error::TooLarge {
                     field: "subject",
                     cap: 256
-                })
+                }),
+                "a 257-byte subject must refuse too_large"
             );
         }
     }
 
     #[test]
     fn record_keys_come_from_epoch_zero() {
-        assert!(matches!(
-            StableKeys::from_epoch_zero(None),
-            Err(Error::KeyUnavailable)
-        ));
+        assert!(
+            matches!(
+                StableKeys::from_epoch_zero(None),
+                Err(Error::KeyUnavailable)
+            ),
+            "missing epoch 0 must refuse key_unavailable"
+        );
         let epoch_zero = [11; 32];
         let keys = StableKeys::from_epoch_zero(Some(&epoch_zero)).unwrap();
         let subject = RecordSubject::parse("agent:private").unwrap();
@@ -1706,7 +1723,11 @@ mod tests {
         preimage.extend_from_slice(&(body.len() as u32).to_le_bytes());
         preimage.extend_from_slice(body);
         let key = hkdf32(&bmk, b"engram/agent-sync/v1/request-digest");
-        assert_eq!(digest, *blake3::keyed_hash(&key, &preimage).as_bytes());
+        assert_eq!(
+            digest,
+            *blake3::keyed_hash(&key, &preimage).as_bytes(),
+            "record digest preimage must be discriminator 3 then its inputs"
+        );
         let max = vec![0; limits::RECORD_DATA_CAP];
         let mut request = DigestRequest::Record {
             id: &[1; 16],
@@ -1725,7 +1746,8 @@ mod tests {
             Err(Error::TooLarge {
                 field: "body",
                 cap: limits::RECORD_DATA_CAP
-            })
+            }),
+            "an over-cap digest body must refuse too_large"
         );
     }
 
@@ -1784,28 +1806,33 @@ mod tests {
         // of the requested one.
         assert_eq!(
             open_record(&b, &ROW_A, 2, epoch_zero_key),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "another subject's record must refuse verify_failed"
         );
         assert_eq!(
             open_record(&a3, &ROW_A, 2, epoch_zero_key),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "another version's record must refuse verify_failed"
         );
         assert_eq!(
             open_record(&a, &ROW_A, 3, epoch_zero_key),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "another version's record must refuse verify_failed"
         );
         // Swapping ciphertext or header without a new signature.
         let mut swapped = a.clone();
         swapped.ciphertext = b.ciphertext.clone();
         assert_eq!(
             open_record(&swapped, &ROW_A, 2, epoch_zero_key),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "a swapped ciphertext must refuse verify_failed"
         );
         let mut swapped = a.clone();
         swapped.header = b.header.clone();
         assert_eq!(
             open_record(&swapped, &ROW_B, 2, epoch_zero_key),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "a swapped header must refuse verify_failed"
         );
         let wire = a.encode();
         for i in 0..wire.len() {
@@ -1835,7 +1862,8 @@ mod tests {
         moved.header.row_key = ROW_B;
         assert_eq!(
             open_record(&resign(moved), &ROW_B, 2, epoch_zero_key),
-            Err(Error::DecryptFailed)
+            Err(Error::DecryptFailed),
+            "a re-signed record moved to another row must fail AEAD"
         );
         // ...and to its version.
         let mut bumped = a.clone();
@@ -1864,7 +1892,8 @@ mod tests {
     fn record_version_zero_is_refused() {
         assert_eq!(
             seal_record(record_header(0, ROW_A, 0), b"x", &[11; 32], &signer()),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "version 0 must refuse"
         );
         let mut wire = record(ROW_A, 1, b"x").encode();
         // The version follows the envelope version, account id and row key.
@@ -1877,7 +1906,8 @@ mod tests {
         let other = SigningKey::from_bytes(&[8; 32]);
         assert_eq!(
             seal_record(record_header(0, ROW_A, 1), b"x", &[11; 32], &other),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "a header naming another signer must refuse"
         );
     }
 
@@ -1911,7 +1941,8 @@ mod tests {
             Err(Error::TooLarge {
                 field: "body",
                 cap: limits::RECORD_DATA_CAP
-            })
+            }),
+            "an over-cap body must refuse too_large"
         );
     }
 
@@ -1948,7 +1979,8 @@ mod tests {
             Err(Error::TooLarge {
                 field: "body",
                 cap: limits::RECORD_BODY_CAP
-            })
+            }),
+            "an over-cap record request must refuse too_large"
         );
         let mut bloated = request.envelope;
         bloated.ciphertext = vec![0; limits::RECORD_CIPHERTEXT_CAP + 1];
@@ -1957,7 +1989,8 @@ mod tests {
             Err(Error::TooLarge {
                 field: "ciphertext",
                 cap: limits::RECORD_CIPHERTEXT_CAP
-            })
+            }),
+            "an over-cap record ciphertext must refuse too_large"
         );
     }
 }
