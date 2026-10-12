@@ -142,6 +142,7 @@ pub enum UploadError {
     SessionRootDeletePending,
     SessionUnionForeignObject,
     CloudPlaneVersionMismatch,
+    StorageCeiling,
     Rejected(String),
 }
 
@@ -168,6 +169,13 @@ impl UploadError {
                 None => Self::Rejected(body.to_string()),
             },
             (426, Some("cloud_plane_version_mismatch")) => Self::CloudPlaneVersionMismatch,
+            // The account's storage safety ceiling refused the claim; nothing
+            // was admitted, so the pending claim stays for a later retry. Both
+            // codes count: a Worker deployed before the code was renamed from
+            // `quota_exceeded` still sends the old one.
+            (409, Some(code)) if engram_core::cloud::rows::is_storage_ceiling_code(code) => {
+                Self::StorageCeiling
+            }
             _ => Self::Rejected(body.to_owned()),
         }
     }
@@ -1505,6 +1513,16 @@ mod tests {
                 serde_json::json!({"code": "cloud_plane_version_mismatch"}),
                 UploadError::CloudPlaneVersionMismatch,
             ),
+            (
+                409,
+                serde_json::json!({"code": "storage_ceiling_exceeded"}),
+                UploadError::StorageCeiling,
+            ),
+            (
+                409,
+                serde_json::json!({"code": "quota_exceeded"}),
+                UploadError::StorageCeiling,
+            ),
         ] {
             assert_eq!(
                 UploadError::from_status_body(status, &body.to_string()),
@@ -1527,6 +1545,7 @@ mod tests {
             UploadError::Rejected(_)
         ));
         assert!(!UploadError::SessionRootDeletePending.consumes_pending_claim());
+        assert!(!UploadError::StorageCeiling.consumes_pending_claim());
     }
 
     #[test]

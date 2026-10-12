@@ -235,13 +235,25 @@ fn lifecycle_effects(
             registers.quota_bytes = quota_bytes;
             // Bootstrap uploads precede quota enrollment; charge those accepted
             // bytes now, without discarding any starting usage in the registers.
-            registers.used_bytes = registers
-                .used_bytes
-                .checked_add(rows.wrapper_totals()?.1)
-                .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
-            if registers.used_bytes > quota_bytes {
-                return Err(RowsError::Conflict("quota_exceeded".into()));
-            }
+            // `quota_bytes` is the account's fixed storage safety ceiling, not
+            // a plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`.
+            let used_bytes = registers.used_bytes;
+            let bootstrap_bytes = rows.wrapper_totals()?.1;
+            let Some(charged) = used_bytes
+                .checked_add(bootstrap_bytes)
+                .filter(|charged| *charged <= quota_bytes)
+            else {
+                rows_sql::log_storage_ceiling(
+                    &hex(&account_id),
+                    quota_bytes,
+                    used_bytes,
+                    bootstrap_bytes,
+                );
+                return Err(RowsError::Conflict(
+                    rows_sql::STORAGE_CEILING_EXCEEDED.into(),
+                ));
+            };
+            registers.used_bytes = charged;
             Ok(vec![
                 Effect::UpdateRegisters(registers),
                 Effect::SetControlHead(control_head),

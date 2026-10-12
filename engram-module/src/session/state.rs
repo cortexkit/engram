@@ -267,6 +267,10 @@ impl From<super::writer::UploadError> for FoldError {
             super::writer::UploadError::ClaimSeqConflict { watermark } => {
                 Self::ClaimConflict { watermark }
             }
+            super::writer::UploadError::StorageCeiling => Self::Invalid(format!(
+                "fold upload: {}",
+                engram_core::cloud::rows::STORAGE_CEILING_MESSAGE
+            )),
             other => Self::Invalid(format!("fold upload: {other:?}")),
         }
     }

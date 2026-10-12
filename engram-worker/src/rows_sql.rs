@@ -936,6 +936,65 @@ fn publish_invalid(message: impl Into<String>) -> RowsError {
     RowsError::InvalidInput(message.into())
 }
 
+/// The operator log line for a write refused at the account's storage safety
+/// ceiling. It names every number the check compared, so an operator can see
+/// it was this fixed `quota_bytes` ceiling that refused, and by how much.
+pub fn storage_ceiling_log_line(
+    account: &str,
+    quota_bytes: u64,
+    used_bytes: u64,
+    requested_bytes: u64,
+) -> String {
+    format!(
+        "{STORAGE_CEILING_EXCEEDED}: account={account} quota_bytes={quota_bytes} \
+         used_bytes={used_bytes} requested_bytes={requested_bytes}"
+    )
+}
+
+/// Log one line for a write refused at the account's storage safety ceiling.
+pub fn log_storage_ceiling(account: &str, quota_bytes: u64, used_bytes: u64, requested_bytes: u64) {
+    let line = storage_ceiling_log_line(account, quota_bytes, used_bytes, requested_bytes);
+    #[cfg(target_arch = "wasm32")]
+    worker::console_warn!("{line}");
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{line}");
+}
+
+/// Log `error` when it is the storage safety ceiling refusal, reading the
+/// numbers the refusing check compared from `rows`. Call it inside the
+/// refused transaction, before anything else is applied, so the registers
+/// still hold the values the check saw. Returns `error` unchanged.
+pub fn note_storage_ceiling<S: AccountRows + ?Sized>(
+    rows: &S,
+    account: &str,
+    requested_bytes: u64,
+    error: RowsError,
+) -> RowsError {
+    if matches!(&error, RowsError::Conflict(code) if code == STORAGE_CEILING_EXCEEDED) {
+        match rows.registers() {
+            Ok(registers) => log_storage_ceiling(
+                account,
+                effective_quota(registers.quota_bytes),
+                registers.used_bytes,
+                requested_bytes,
+            ),
+            Err(read) => log_storage_ceiling_unread(account, requested_bytes, &read),
+        }
+    }
+    error
+}
+
+fn log_storage_ceiling_unread(account: &str, requested_bytes: u64, read: &RowsError) {
+    let line = format!(
+        "{STORAGE_CEILING_EXCEEDED}: account={account} requested_bytes={requested_bytes} \
+         (registers unreadable: {read})"
+    );
+    #[cfg(target_arch = "wasm32")]
+    worker::console_warn!("{line}");
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{line}");
+}
+
 /// Settle one publish request. The outer `Err` is a refusal or failure that
 /// wrote nothing, so the caller rolls its transaction back. `Ok(Err(_))` is a
 /// refusal that aborted a staged publication (see
@@ -972,7 +1031,7 @@ pub fn process_publish_outcome<S: AccountRows>(
                 .checked_add(bytes)
                 .ok_or_else(|| publish_invalid("quota accounting overflow"))?;
             if projected > registers.quota_bytes {
-                return Err(publish_conflict("quota_exceeded"));
+                return Err(publish_conflict(STORAGE_CEILING_EXCEEDED));
             }
             registers.used_bytes = projected;
             let deadline = rows
@@ -5971,5 +6030,19 @@ mod integer_binding_tests {
             let error = SqlParam::Integer(value).to_storage_value().unwrap_err();
             assert!(error.contains("sql_integer_precision_overflow"));
         }
+    }
+}
+
+#[cfg(test)]
+mod storage_ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn storage_ceiling_log_line_names_the_account_and_every_compared_number() {
+        let line = storage_ceiling_log_line("0a0b", 1_000, 900, 200);
+        assert_eq!(
+            line,
+            "storage_ceiling_exceeded: account=0a0b quota_bytes=1000 used_bytes=900 requested_bytes=200"
+        );
     }
 }

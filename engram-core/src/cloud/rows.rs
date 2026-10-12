@@ -531,6 +531,27 @@ pub fn effective_quota(quota_bytes: u64) -> u64 {
     }
 }
 
+/// Refusal code for a write that would take the account's `used_bytes` past
+/// its `quota_bytes`. That register is a fixed, operator-set hard safety
+/// ceiling set far above any hosted plan; plan storage allowances are soft,
+/// evaluated by the account service, and never refuse a write. The code says
+/// "ceiling" so that neither users nor other services read this refusal as
+/// a plan limit.
+pub const STORAGE_CEILING_EXCEEDED: &str = "storage_ceiling_exceeded";
+
+/// The code this refusal had before it was renamed; Workers deployed before
+/// the rename still send it. Clients keep accepting it so a daemon and a
+/// Worker of either age agree.
+pub const LEGACY_STORAGE_CEILING_EXCEEDED: &str = "quota_exceeded";
+
+/// True for either spelling of the storage safety ceiling refusal code.
+pub fn is_storage_ceiling_code(code: &str) -> bool {
+    code == STORAGE_CEILING_EXCEEDED || code == LEGACY_STORAGE_CEILING_EXCEEDED
+}
+
+/// What a client tells its user when the storage safety ceiling refuses.
+pub const STORAGE_CEILING_MESSAGE: &str = "the account's storage safety ceiling was reached";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registers {
     pub account_incarnation: [u8; 16],
@@ -3149,7 +3170,7 @@ fn session_claim_inner<S: AccountRows>(
         .used_bytes
         .checked_add(claim.wire_len)
         .filter(|used| *used <= registers.quota_bytes && *used <= MAX_SQL_INTEGER)
-        .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
+        .ok_or_else(|| RowsError::Conflict(STORAGE_CEILING_EXCEEDED.into()))?;
     let watermark = SessionWatermark {
         session_ref: provenance.session_ref,
         watermark: provenance.claim_seq,

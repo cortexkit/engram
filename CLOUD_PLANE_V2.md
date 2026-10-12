@@ -456,6 +456,16 @@ used_bytes == Σ wire_len over non-refunded objects in {Claimed, Live, DeletePen
             + Σ unspent_allotment over reservations in state Open
 ```
 
+`quota_bytes` is the account's hard storage safety ceiling: fixed, set by an
+operator, and far above any hosted plan. It is not a plan limit. Plan storage
+allowances are soft, evaluated by the account service, and never refuse a
+write. Every operation below that would take `used_bytes` past `quota_bytes`
+(Reserve, SessionClaimBatch, a charged wrapper upload, GenesisCreate's
+bootstrap charge) is refused `409 {"code":"storage_ceiling_exceeded"}`, and
+the Worker logs one line naming the account, `quota_bytes`, `used_bytes` and
+the requested bytes. Workers deployed before this code was renamed
+sent `quota_exceeded` for the same refusal; the daemon accepts both codes.
+
 | Operation | `unspent_allotment` | object rows | `used_bytes` |
 |---|---|---|---|
 | Reserve(bytes) | += bytes | — | += bytes |

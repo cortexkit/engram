@@ -633,6 +633,16 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         let phases = Arc::clone(&rows.counting().counters().phases);
         let apply_before = phases.apply_ms.load(Ordering::SeqCst);
         let transaction_started = rows_sql::wall_clock_ms();
+        let ceiling_account = path
+            .trim_matches('/')
+            .split('/')
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let reserve_bytes = match &request {
+            rows_sql::PublishRequest::Reserve { bytes, .. } => *bytes,
+            _ => 0,
+        };
         let result = account_do
             .in_ownership_transaction(rows, move |publish_rows| {
                 require_enrolled(&*publish_rows, &authenticated_device)?;
@@ -657,7 +667,15 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                     ),
                     _ => None,
                 };
-                let reply = match rows_sql::process_publish_outcome(publish_rows, request, now)? {
+                let reply = match rows_sql::process_publish_outcome(publish_rows, request, now)
+                    .map_err(|error| {
+                        rows_sql::note_storage_ceiling(
+                            &*publish_rows,
+                            &ceiling_account,
+                            reserve_bytes,
+                            error,
+                        )
+                    })? {
                     Ok(reply) => reply,
                     Err(refusal) => return Ok(Err(refusal)),
                 };

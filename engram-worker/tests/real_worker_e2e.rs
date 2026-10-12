@@ -8353,7 +8353,7 @@ fn edge_wrapper_quota_and_bootstrap_cap(
             .client
             .put_wrapper(&[2; 32], &wire, V2Credential::AccountJwt)?,
         409,
-        "quota_exceeded",
+        "storage_ceiling_exceeded",
         "wrapper quota bound",
     )?;
     assert_response(
@@ -9326,7 +9326,7 @@ fn edge_enrolled_wrapper_cap_and_concurrent_quota(
         assert_refusal(
             refused,
             409,
-            "quota_exceeded",
+            "storage_ceiling_exceeded",
             "concurrent wrapper quota admission",
         )?;
     }

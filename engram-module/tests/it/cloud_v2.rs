@@ -4376,8 +4376,8 @@ fn retention_quota_and_purge_sign_lifecycle_records_through_the_module() {
 /// there. The second generation here keeps a large incompressible file and
 /// changes one small one, and the quota is lowered to half again the used
 /// bytes: above used + the bytes the generation uploads, below used + its
-/// whole closure. Reserving the whole closure is refused `quota_exceeded`;
-/// reserving the uploads publishes.
+/// whole closure. Reserving the whole closure is refused at the storage
+/// safety ceiling (`storage_ceiling_exceeded`); reserving the uploads publishes.
 #[test]
 fn a_mostly_reused_generation_publishes_under_a_quota_its_whole_closure_exceeds() {
     let _kdf_slot = crate::support::kdf();

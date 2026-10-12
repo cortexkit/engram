@@ -8,7 +8,11 @@ use worker::{Method, Request, Response, Result};
 const BOOTSTRAP_WRAPPERS: u64 = 2;
 const ENROLLED_WRAPPERS: u64 = 64;
 
-fn wrapper_effects(rows: &impl AccountRows, row: &WrapperRow) -> rows_sql::R<Vec<Effect>> {
+fn wrapper_effects(
+    rows: &impl AccountRows,
+    account: &str,
+    row: &WrapperRow,
+) -> rows_sql::R<Vec<Effect>> {
     let mut registers = rows.registers()?;
     if registers.purging {
         return Err(RowsError::Conflict("purge_in_progress".into()));
@@ -37,13 +41,19 @@ fn wrapper_effects(rows: &impl AccountRows, row: &WrapperRow) -> rows_sql::R<Vec
     }
     let mut effects = vec![Effect::UpsertWrapper(row.clone())];
     if enrolled {
-        registers.used_bytes = registers
-            .used_bytes
+        // `quota_bytes` is the account's fixed storage safety ceiling, not a
+        // plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`.
+        let used_bytes = registers.used_bytes;
+        let projected = used_bytes
             .checked_add(row.wire_len)
-            .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
-        if registers.used_bytes > registers.quota_bytes {
-            return Err(RowsError::Conflict("quota_exceeded".into()));
-        }
+            .filter(|projected| *projected <= registers.quota_bytes);
+        let Some(projected) = projected else {
+            rows_sql::log_storage_ceiling(account, registers.quota_bytes, used_bytes, row.wire_len);
+            return Err(RowsError::Conflict(
+                rows_sql::STORAGE_CEILING_EXCEEDED.into(),
+            ));
+        };
+        registers.used_bytes = projected;
         effects.push(Effect::UpdateRegisters(registers));
     }
     Ok(effects)
@@ -97,11 +107,16 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     if let Err(error) = super::super::purge_lifecycle::refuse_ownership(pending) {
         return wrapper_error(error);
     }
-    if let Err(error) = wrapper_effects(rows, &row) {
+    let path = req.path();
+    let account = path
+        .trim_matches('/')
+        .split('/')
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    if let Err(error) = wrapper_effects(rows, &account, &row) {
         return wrapper_error(error);
     }
-    let path = req.path();
-    let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
     let key = format!("{account}/wrapper/{}", hex(&locator));
     let bucket = account_do.env.bucket("ENGRAM_OBJECTS")?;
     rows.counting()
@@ -167,7 +182,7 @@ async fn store<B: rows_sql::SqlBackend + 'static>(
     }
     let committed = account_do
         .in_ownership_transaction(rows, move |page| {
-            let effects = wrapper_effects(&*page, &row)?;
+            let effects = wrapper_effects(&*page, &account, &row)?;
             page.apply(&effects)
         })
         .await;

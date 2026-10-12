@@ -2150,6 +2150,10 @@ pub enum PublishRefusalKind {
     ReservationExpired,
     StaleObjectId,
     UploadNotYetLive,
+    /// The account's fixed storage safety ceiling (`quota_bytes`) refused the
+    /// reservation. Retrying cannot help until an operator raises it or the
+    /// account frees space, so the publish stops with a message saying so.
+    StorageCeiling,
     Terminal,
 }
 
@@ -2189,6 +2193,25 @@ impl CloudError {
         matches!(self, Self::Rejected(409, detail)
             if publish_refusal_token(detail, "device_auth_account_mismatch"))
     }
+
+    /// True when the Worker refused at the account's storage safety ceiling.
+    /// Accepts both the current code and the one older Workers send, so a
+    /// daemon and a Worker deployed in either order agree.
+    pub fn is_storage_ceiling_refusal(&self) -> bool {
+        match self {
+            Self::Rejected(409, detail) => storage_ceiling_detail(detail),
+            Self::PublishRefusal(refusal) => refusal.kind == PublishRefusalKind::StorageCeiling,
+            _ => false,
+        }
+    }
+}
+
+fn storage_ceiling_detail(detail: &str) -> bool {
+    publish_refusal_token(detail, engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED)
+        || publish_refusal_token(
+            detail,
+            engram_core::cloud::rows::LEGACY_STORAGE_CEILING_EXCEEDED,
+        )
 }
 
 fn publish_refusal_token(detail: &str, token: &str) -> bool {
@@ -2225,6 +2248,11 @@ pub(crate) fn classify_publish_refusal(status: u16, detail: String) -> PublishRe
         (PublishRefusalKind::StaleObjectId, "retired_id")
     } else if publish_refusal_token(&detail, "upload_not_yet_live") {
         (PublishRefusalKind::UploadNotYetLive, "upload_not_yet_live")
+    } else if storage_ceiling_detail(&detail) {
+        (
+            PublishRefusalKind::StorageCeiling,
+            engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED,
+        )
     } else if detail.contains(UPLOADS_EXCEED_RESERVED_BYTES) {
         // The reservation covers exactly the objects this publication planned
         // to upload, so the Worker charging more means it classified a planned
@@ -5093,6 +5121,41 @@ mod tests {
     }
 
     #[test]
+    fn storage_ceiling_refusal_is_typed_under_its_current_and_legacy_codes() {
+        // A Worker deployed before the code was renamed still answers
+        // `quota_exceeded`; the daemon must read both spellings as the same
+        // ceiling refusal.
+        for body in [
+            r#"{"code":"storage_ceiling_exceeded"}"#,
+            r#"{"code":"quota_exceeded"}"#,
+        ] {
+            let refusal = classify_publish_refusal(409, body.to_string());
+            assert_eq!(refusal.kind, PublishRefusalKind::StorageCeiling, "{body}");
+            assert_eq!(refusal.code, "storage_ceiling_exceeded", "{body}");
+            assert!(
+                CloudError::Rejected(409, body.to_string()).is_storage_ceiling_refusal(),
+                "{body}"
+            );
+            assert!(CloudError::PublishRefusal(refusal).is_storage_ceiling_refusal());
+        }
+        // Only the exact code counts, and only on a conflict answer.
+        for (status, body) in [
+            (409, r#"{"code":"quota_exceeded_soon"}"#),
+            (409, r#"{"code":"quota_below_used_bytes"}"#),
+            (503, r#"{"code":"storage_ceiling_exceeded"}"#),
+        ] {
+            assert!(
+                !CloudError::Rejected(status, body.to_string()).is_storage_ceiling_refusal(),
+                "{status} {body}"
+            );
+        }
+        assert_eq!(
+            classify_publish_refusal(409, r#"{"code":"quota_below_used_bytes"}"#.into()).kind,
+            PublishRefusalKind::Terminal
+        );
+    }
+
+    #[test]
     fn stale_object_refusal_carries_the_exact_claim_batch_for_map_repair() {
         let error = CloudError::PublishRefusal(classify_publish_refusal(
             409,
@@ -5719,7 +5782,7 @@ mod tests {
                     Some((held, held_expiry, _)) if held == bytes && held_expiry == expires_at => {}
                     Some(_) => return (409, b"pub_id_bound_differently".to_vec()),
                     None if worker.used_bytes + bytes > worker.quota_bytes => {
-                        return (409, b"quota_exceeded".to_vec())
+                        return (409, br#"{"code":"storage_ceiling_exceeded"}"#.to_vec())
                     }
                     None => {
                         worker.used_bytes += bytes;

@@ -480,7 +480,7 @@ fn session_reclaim_respects_episode_boundary_and_shared_quota() {
     competing.object_id = [71; 16];
     competing.session_provenance.as_mut().unwrap().session_ref = [2; 16];
     assert!(
-        matches!(session_claim(&rows, competing, 1), Err(RowsError::Conflict(code)) if code == "quota_exceeded")
+        matches!(session_claim(&rows, competing, 1), Err(RowsError::Conflict(code)) if code == "storage_ceiling_exceeded")
     );
     assert_eq!(rows.registers().unwrap().used_bytes, 10);
     rows.apply(&[

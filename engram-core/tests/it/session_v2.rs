@@ -334,7 +334,7 @@ fn concurrent_session_claims_share_one_account_quota_transaction() {
     assert_eq!(
         session_claim(&rows, claim(2, 12), 1),
         Err(engram_core::cloud::rows::RowsError::Conflict(
-            "quota_exceeded".into()
+            "storage_ceiling_exceeded".into()
         ))
     );
     assert_eq!(rows.registers().unwrap().used_bytes, 6);
@@ -383,7 +383,7 @@ fn zero_quota_session_claim_uses_publish_default() {
     over.session_provenance.as_mut().unwrap().claim_seq = 2;
     assert_eq!(
         session_claim(&rows, over, 1),
-        Err(RowsError::Conflict("quota_exceeded".into()))
+        Err(RowsError::Conflict("storage_ceiling_exceeded".into()))
     );
     assert!(rows.object(&[12; 16]).unwrap().is_none());
 }

@@ -280,12 +280,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             }
             let now = rows.request_time();
             let expires_at = expires_at.min(now.saturating_add(crate::MAX_EDGE_UPLOAD_MS));
+            let ceiling_account = hex(&account_id);
             return Some(
                 match account_do
                     .in_ownership_transaction(rows, move |page| {
                         require_enrolled(&*page, &authenticated_device)?;
                         page.refuse_receipt_while_purging()?;
-                        apply_claim_batch(page, claims, now)?;
+                        apply_claim_batch(page, &ceiling_account, claims, now)?;
                         page.record_receipt_deadline(expires_at)
                     })
                     .await
@@ -1102,6 +1103,7 @@ fn settlement_error(error: RowsError) -> Result<Response> {
 
 fn apply_claim_batch<S: AccountRows>(
     page: &mut S,
+    account: &str,
     claims: Vec<ObjectRow>,
     now: u64,
 ) -> std::result::Result<(), RowsError> {
@@ -1111,7 +1113,13 @@ fn apply_claim_batch<S: AccountRows>(
     let mut watermark: Option<rows_sql::SessionWatermark> = None;
     let mut expiry: Option<u64> = None;
     for claim in claims {
-        let mut effects = rows_sql::session_claim_batch_member(&*page, claim, now)?;
+        let requested_bytes = claim.wire_len;
+        // The registers still hold this member's starting state when it is
+        // refused, because nothing of it has been applied yet.
+        let mut effects =
+            rows_sql::session_claim_batch_member(&*page, claim, now).map_err(|error| {
+                rows_sql::note_storage_ceiling(&*page, account, requested_bytes, error)
+            })?;
         for effect in &effects {
             if let rows_sql::Effect::InsertObject(row) = effect {
                 if row.state == rows_sql::ObjectState::Claimed {
@@ -2383,7 +2391,7 @@ mod tests {
         too_large.wire_len = 2_000_000;
         let response = client.post_v2(account, "session", &serde_json::json!({"operation":"session_claim_batch", "claims":[engram_core::cloud::rows::SessionClaimWire::try_from(claim(42, 3, expiry)).unwrap(), engram_core::cloud::rows::SessionClaimWire::try_from(too_large).unwrap()]}), V2Credential::WorkerToken).unwrap();
         assert_eq!(response.status, 409, "{}", response.text());
-        assert_eq!(response.json().unwrap()["code"], "quota_exceeded");
+        assert_eq!(response.json().unwrap()["code"], "storage_ceiling_exceeded");
         let mut after_rollback = claim(42, 3, expiry);
         after_rollback.wire_b3 = [99; 32];
         let response = client
@@ -2554,6 +2562,7 @@ mod tests {
         rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
         apply_claim_batch(
             &mut rows,
+            "test-account",
             vec![claim(10, 1, 1000), claim(11, 1, 1000), claim(12, 1, 1000)],
             1,
         )
@@ -2669,10 +2678,22 @@ mod tests {
         let mut registers = rows.registers().unwrap();
         registers.account_generation = 1;
         rows.apply(&[Effect::UpdateRegisters(registers)]).unwrap();
-        apply_claim_batch(&mut rows, vec![claim(10, 1, 100), claim(11, 1, 100)], 1).unwrap();
+        apply_claim_batch(
+            &mut rows,
+            "test-account",
+            vec![claim(10, 1, 100), claim(11, 1, 100)],
+            1,
+        )
+        .unwrap();
         assert_eq!(rows.registers().unwrap().used_bytes, 200);
-        apply_claim_batch(&mut rows, vec![claim(12, 2, 100)], 1).unwrap();
-        apply_claim_batch(&mut rows, vec![claim(10, 1, 200), claim(11, 1, 200)], 2).unwrap();
+        apply_claim_batch(&mut rows, "test-account", vec![claim(12, 2, 100)], 1).unwrap();
+        apply_claim_batch(
+            &mut rows,
+            "test-account",
+            vec![claim(10, 1, 200), claim(11, 1, 200)],
+            2,
+        )
+        .unwrap();
         assert_eq!(
             rows.object(&[10; 16]).unwrap().unwrap().claim_expiry,
             Some(200)
@@ -2687,10 +2708,16 @@ mod tests {
             2
         );
         assert!(matches!(
-            apply_claim_batch(&mut rows, vec![claim(13, 1, 200)], 2),
+            apply_claim_batch(&mut rows, "test-account", vec![claim(13, 1, 200)], 2),
             Err(RowsError::SessionClaimSeqConflict { watermark: 2 })
         ));
-        apply_claim_batch(&mut rows, vec![claim(14, 5, 300), claim(15, 3, 300)], 3).unwrap();
+        apply_claim_batch(
+            &mut rows,
+            "test-account",
+            vec![claim(14, 5, 300), claim(15, 3, 300)],
+            3,
+        )
+        .unwrap();
         assert_eq!(
             rows.session_watermark(&[2; 16]).unwrap().unwrap().watermark,
             5

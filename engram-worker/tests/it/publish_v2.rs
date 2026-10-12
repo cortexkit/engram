@@ -1083,7 +1083,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
             },
             10,
         ),
-        Err(RowsError::Conflict("quota_exceeded".into()))
+        Err(RowsError::Conflict("storage_ceiling_exceeded".into()))
     );
     assert_eq!(
         process_publish(

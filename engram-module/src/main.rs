@@ -9169,6 +9169,15 @@ fn generation_commit_ref(row: &engram_store::GenerationRow) -> engram_core::comm
 }
 
 fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
+    if error.is_storage_ceiling_refusal() {
+        return (
+            engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
+            format!(
+                "{}: {error:?}",
+                engram_core::cloud::rows::STORAGE_CEILING_MESSAGE
+            ),
+        );
+    }
     match error {
         cloud::CloudError::Rejected(status, detail) => (
             "gateway_refused".into(),
@@ -11265,6 +11274,15 @@ fn classify_publish_recovery(
             code: refusal.code.clone(),
             object_ids: refusal.candidate_object_ids.clone(),
         },
+        cloud::PublishRefusalKind::StorageCeiling => PublishRecoveryAction::Terminal {
+            code: engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
+            detail: format!(
+                "{} (HTTP {}): {}",
+                engram_core::cloud::rows::STORAGE_CEILING_MESSAGE,
+                refusal.status,
+                refusal.detail
+            ),
+        },
         cloud::PublishRefusalKind::Terminal => PublishRecoveryAction::Terminal {
             code: "cloud_publish_terminal".into(),
             detail: format!(
@@ -12530,7 +12548,7 @@ impl EngramState {
         // published head's manifest entries before capture. The map is warmed
         // with this capture's own just-minted object ids and persisted BEFORE
         // the publish runs; if that publish then fails for any reason other
-        // than stale_dedup_plan (e.g. quota exceeded, transient network),
+        // than stale_dedup_plan (e.g. a storage ceiling refusal, transient network),
         // those unpublished ids stay in the map and poison the next capture
         // (pin refused at reserve). Resetting to published truth every capture
         // makes the map reflect ONLY cloud-live objects, so a failed publish
@@ -16042,7 +16060,8 @@ async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
 }
 
 /// Log the account's cloud quota (usedBytes / quotaBytes) to stderr.
-/// Diagnostic for "quota exceeded" publish failures: surfaces the real
+/// Diagnostic for publishes refused at the account's storage safety ceiling
+/// (`storage_ceiling_exceeded`): surfaces the real
 /// numbers in the supervisor log instead of guessing whether the account
 /// is genuinely full or the reserve is inflated by duplicate objects from
 /// an empty-map capture.
@@ -17015,6 +17034,10 @@ fn session_upload_error(error: session::writer::UploadError, fallback: &str) -> 
         session::writer::UploadError::SessionRootDeletePending => (
             "session_root_delete_pending".into(),
             "a token union member is already being deleted".into(),
+        ),
+        session::writer::UploadError::StorageCeiling => (
+            engram_core::cloud::rows::STORAGE_CEILING_EXCEEDED.into(),
+            engram_core::cloud::rows::STORAGE_CEILING_MESSAGE.into(),
         ),
         other => (fallback.into(), format!("{other:?}")),
     }
@@ -33552,6 +33575,40 @@ mod tests {
             ),
             PublishRecoveryAction::Terminal { ref code, .. } if code == "cloud_publish_terminal"
         ));
+        // Both the current and the legacy ceiling code stop the publish with
+        // the ceiling's own code and message, never as an unclassified refusal.
+        for body in [
+            r#"{"code":"storage_ceiling_exceeded"}"#,
+            r#"{"code":"quota_exceeded"}"#,
+        ] {
+            let error = cloud::CloudError::PublishRefusal(cloud::classify_publish_refusal(
+                409,
+                body.to_string(),
+            ));
+            let PublishRecoveryAction::Terminal { code, detail } =
+                classify_publish_recovery(&error, 0)
+            else {
+                panic!("ceiling refusal must stop the publish: {body}");
+            };
+            assert_eq!(code, "storage_ceiling_exceeded", "{body}");
+            assert!(
+                detail.starts_with("the account's storage safety ceiling was reached"),
+                "{detail}"
+            );
+            let (code, detail) =
+                cloud_route_error(cloud::CloudError::Rejected(409, body.to_string()));
+            assert_eq!(code, "storage_ceiling_exceeded", "{body}");
+            assert!(
+                detail.starts_with("the account's storage safety ceiling was reached"),
+                "{detail}"
+            );
+            let (code, detail) = session_upload_error(
+                session::writer::UploadError::from_status_body(409, body),
+                "session_claim_failed",
+            );
+            assert_eq!(code, "storage_ceiling_exceeded", "{body}");
+            assert_eq!(detail, "the account's storage safety ceiling was reached");
+        }
     }
 
     /// One durable claim batch recording that the worker classified `object_id`
