@@ -1610,7 +1610,8 @@ mod tests {
             Err(Error::InvalidSubject),
             "an empty subject must refuse"
         );
-        // Any non-empty text is a subject; there is no typed prefix rule.
+        // Any non-empty text is a subject: unlike the claim `Subject`, no
+        // `agent:` or `role:` prefix is required.
         for ok in [
             "x".to_owned(),
             "move:cut-1".to_owned(),
