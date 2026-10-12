@@ -22,6 +22,10 @@ pub(super) fn mutate(
     let Some(signer) = signer else {
         return Ok((403, json!({"error":"not_member"})));
     };
+    // Cut envelopes have their own route; they never write log or claim rows.
+    if matches!(request.envelope.header, Header::Cut { .. }) {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
     let claim = matches!(request.envelope.header, Header::Claim { .. });
     if let Some(receipt) = rows.agent_receipt(claim, &request.request_id)? {
         return Ok(if receipt.digest == request.digest {
@@ -95,6 +99,7 @@ pub(super) fn mutate(
                 })],
             )
         }
+        Header::Cut { .. } => return Ok((422, json!({"error":"verify_failed"}))),
     };
     effects.push(Effect::InsertAgentReceipt(AgentReceiptRow {
         claim,
@@ -128,6 +133,7 @@ pub(super) fn verified_mutate(
     let integer = match &request.envelope.header {
         Header::Log { position, .. } => *position,
         Header::Claim { epoch, .. } => *epoch,
+        Header::Cut { .. } => return Ok((422, json!({"error":"verify_failed"}))),
     };
     if crate::bounded_sql_integer(integer).is_err()
         || crate::bounded_sql_integer(common.control_seq).is_err()
