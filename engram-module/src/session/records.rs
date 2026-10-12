@@ -54,6 +54,7 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<Record>, String> {
     Ok(records)
 }
 
+#[cfg(test)]
 pub fn stream_ends(records: &[Record]) -> Result<std::collections::BTreeMap<String, u64>, String> {
     let mut ends = std::collections::BTreeMap::<String, u64>::new();
     for record in records {

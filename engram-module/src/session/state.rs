@@ -27,16 +27,22 @@ fn open_object(
     epoch: u32,
     encoding: u8,
     kind: ObjectType,
+    cache: Option<&super::read_cache::ReadCache>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let wire = target
-        .get_object(&id)
-        .map_err(|error| {
-            format!(
-                "{}: {error:?}",
-                object_error("session_object_fetch_failed", &id)
-            )
-        })?
-        .ok_or_else(|| object_error("session_object_missing", &id))?;
+    let cached = cache.map(|cache| cache.get(id)).transpose()?.flatten();
+    let was_cached = cached.is_some();
+    let wire = match cached {
+        Some(wire) => wire,
+        None => target
+            .get_object(&id)
+            .map_err(|error| {
+                format!(
+                    "{}: {error:?}",
+                    object_error("session_object_fetch_failed", &id)
+                )
+            })?
+            .ok_or_else(|| object_error("session_object_missing", &id))?,
+    };
     let bmk = ks
         .bmk_for_epoch(epoch)
         .ok_or_else(|| object_error("session_key_epoch_unavailable", &id))?;
@@ -51,6 +57,11 @@ fn open_object(
     };
     let raw = envelope::open(&bmk, &context, &wire)
         .map_err(|_| object_error("session_object_corrupt", &id))?;
+    if !was_cached {
+        if let Some(cache) = cache {
+            cache.put(id, &wire)?;
+        }
+    }
     Ok((raw, wire))
 }
 
@@ -60,6 +71,16 @@ pub fn read_reference(
     reference: &ObjRef,
     kind: ObjectType,
 ) -> Result<Vec<u8>, String> {
+    read_reference_cached(target, ks, reference, kind, None)
+}
+
+pub(crate) fn read_reference_cached(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    kind: ObjectType,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<Vec<u8>, String> {
     let (raw, wire) = open_object(
         target,
         ks,
@@ -67,6 +88,7 @@ pub fn read_reference(
         reference.key_epoch,
         reference.encoding_id,
         kind,
+        cache,
     )?;
     if raw.len() as u64 != reference.raw_len
         || *blake3::hash(&raw).as_bytes() != reference.digest
@@ -83,6 +105,15 @@ pub fn read_commit(
     ks: &Keystore,
     reference: &CommitRef,
 ) -> Result<SessionCommit, String> {
+    read_commit_cached(target, ks, reference, None)
+}
+
+fn read_commit_cached(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<SessionCommit, String> {
     let (raw, _) = open_object(
         target,
         ks,
@@ -90,6 +121,7 @@ pub fn read_commit(
         reference.key_epoch,
         reference.encoding_id,
         ObjectType::Slab,
+        cache,
     )?;
     let commit = SignedSessionCommit::decode_plaintext(&raw)
         .map_err(|_| object_error("session_commit_malformed", &reference.object_id))?;
@@ -112,7 +144,17 @@ pub fn read_index(
     reference: &ObjRef,
     level: Level,
 ) -> Result<SessionIndex, String> {
-    let raw = read_reference(target, ks, reference, ObjectType::Slab)?;
+    read_index_cached(target, ks, reference, level, None)
+}
+
+fn read_index_cached(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &ObjRef,
+    level: Level,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<SessionIndex, String> {
+    let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
     let index = SessionIndex::decode(&raw)
         .map_err(|_| object_error("session_index_malformed", &reference.object_id))?;
     if index.level != level {
@@ -146,10 +188,35 @@ pub fn fold_refs(
     Ok(commit_roots(&read_commit(target, ks, reference)?))
 }
 
+pub fn fold_refs_cached(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+    cache: &super::read_cache::ReadCache,
+) -> Result<Vec<ObjRef>, String> {
+    Ok(commit_roots(&read_commit_cached(
+        target,
+        ks,
+        reference,
+        Some(cache),
+    )?))
+}
+
+#[cfg(test)]
 fn history_entries(
     target: &CloudTarget,
     ks: &Keystore,
     commit: &SessionCommit,
+    visit: impl FnMut(SessionIndexEntry) -> Result<(), String>,
+) -> Result<(), String> {
+    history_entries_cached(target, ks, commit, None, visit)
+}
+
+fn history_entries_cached(
+    target: &CloudTarget,
+    ks: &Keystore,
+    commit: &SessionCommit,
+    cache: Option<&super::read_cache::ReadCache>,
     mut visit: impl FnMut(SessionIndexEntry) -> Result<(), String>,
 ) -> Result<(), String> {
     for reference in commit
@@ -157,14 +224,14 @@ fn history_entries(
         .iter()
         .chain(commit.open_super_index.iter())
     {
-        for leaf in read_index(target, ks, reference, Level::Super)?.entries {
-            for entry in read_index(target, ks, &leaf.obj, Level::Leaf)?.entries {
+        for leaf in read_index_cached(target, ks, reference, Level::Super, cache)?.entries {
+            for entry in read_index_cached(target, ks, &leaf.obj, Level::Leaf, cache)?.entries {
                 visit(entry)?;
             }
         }
     }
     if let Some(reference) = &commit.open_leaf {
-        for entry in read_index(target, ks, reference, Level::Leaf)?.entries {
+        for entry in read_index_cached(target, ks, reference, Level::Leaf, cache)?.entries {
             visit(entry)?;
         }
     }
@@ -178,13 +245,28 @@ pub fn archive_refs(
     ks: &Keystore,
     reference: &CommitRef,
 ) -> Result<Vec<ObjRef>, String> {
+    archive_refs_cached(target, ks, reference, None)
+}
+
+pub fn archive_refs_cached(
+    target: &CloudTarget,
+    ks: &Keystore,
+    reference: &CommitRef,
+    cache: Option<&super::read_cache::ReadCache>,
+) -> Result<Vec<ObjRef>, String> {
     let mut archives = Vec::new();
-    history_entries(target, ks, &read_commit(target, ks, reference)?, |entry| {
-        if entry.kind == ChildKind::HeaderArchive {
-            archives.push(entry.obj);
-        }
-        Ok(())
-    })?;
+    history_entries_cached(
+        target,
+        ks,
+        &read_commit_cached(target, ks, reference, cache)?,
+        cache,
+        |entry| {
+            if entry.kind == ChildKind::HeaderArchive {
+                archives.push(entry.obj);
+            }
+            Ok(())
+        },
+    )?;
     Ok(archives)
 }
 
@@ -200,45 +282,63 @@ pub fn read_records(
     String,
 > {
     let mut records = Vec::new();
+    let offsets = visit_records(target, ks, body, None, |_, record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok((records, offsets))
+}
+
+/// Walk authenticated slabs in index order with at most one slab in memory.
+/// Both byte-range reads and takeover import use this path and the same cache.
+pub fn visit_records(
+    target: &CloudTarget,
+    ks: &Keystore,
+    body: &engram_core::cloud::token::TokenBody,
+    cache: Option<&super::read_cache::ReadCache>,
+    mut visit: impl FnMut(u64, super::records::Record) -> Result<(), String>,
+) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let mut offsets = std::collections::BTreeMap::<String, u64>::new();
+    let mut seq = 0;
+    let mut slab = |reference: &ObjRef| -> Result<(), String> {
+        let raw = read_reference_cached(target, ks, reference, ObjectType::Slab, cache)?;
+        for record in super::records::decode(&raw)? {
+            let end = offsets.entry(record.stream.clone()).or_default();
+            if record.offset != *end {
+                return Err("session stream offset is discontinuous".into());
+            }
+            *end = end
+                .checked_add(record.bytes.len() as u64)
+                .ok_or("session stream offset overflow")?;
+            seq += 1;
+            visit(seq, record)?;
+        }
+        Ok(())
+    };
     if let Some(reference) = &body.folded_commit {
-        let commit = read_commit(target, ks, reference)?;
+        let commit = read_commit_cached(target, ks, reference, cache)?;
         if commit.folded_seq > body.last_seq {
             return Err("session_fold_sequence_invalid".into());
         }
-        history_entries(target, ks, &commit, |entry| {
-            let kind = match entry.kind {
-                ChildKind::Slab => ObjectType::Slab,
-                ChildKind::HeaderArchive => SESSION_ARCHIVE_OBJECT_TYPE,
-                ChildKind::LeafIndex => return Err("session_index_child_kind_invalid".into()),
-            };
-            let raw = read_reference(target, ks, &entry.obj, kind)?;
-            if entry.kind == ChildKind::Slab {
-                records.extend(super::records::decode(&raw)?);
+        history_entries_cached(target, ks, &commit, cache, |entry| match entry.kind {
+            ChildKind::Slab => slab(&entry.obj),
+            ChildKind::HeaderArchive => {
+                read_reference_cached(target, ks, &entry.obj, SESSION_ARCHIVE_OBJECT_TYPE, cache)
+                    .map(|_| ())
             }
-            Ok(())
+            ChildKind::LeafIndex => Err("session_index_child_kind_invalid".into()),
         })?;
         if let Some(reference) = &commit.open_slab {
-            records.extend(super::records::decode(&read_reference(
-                target,
-                ks,
-                reference,
-                ObjectType::Slab,
-            )?)?);
+            slab(reference)?;
         }
     }
     for reference in &body.tails {
-        records.extend(super::records::decode(&read_reference(
-            target,
-            ks,
-            reference,
-            ObjectType::Slab,
-        )?)?);
+        slab(reference)?;
     }
-    // Packing retains complete framed records in each slab. Decode each
-    // authenticated object before fetching the next, avoiding a second full
-    // plaintext history buffer alongside the replay records.
-    let offsets = super::records::stream_ends(&records)?;
-    Ok((records, offsets))
+    if seq != body.last_seq {
+        return Err("cloud record count disagrees with token".into());
+    }
+    Ok(offsets)
 }
 
 #[derive(Debug)]

@@ -2744,3 +2744,146 @@ target = "--lib"
 select = "expected"
 expect_red = ["guard_tests::cut_route_classifies_only_keyed_put_and_get"]
 expect_message = "cut manifest PUT and GET must reach the account DO"
+
+[[control]]
+id = "session-door-scoped-caller-refused"
+guards = "Only unscoped daemon-attested module callers may use the participant door"
+file = "engram-module/src/session_door.rs"
+old = "principal.filter(|_| !scoped)"
+new = "principal.filter(|_| true) /* NON-VACUITY BREAK */"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::principal_label_and_scope_are_checked_before_storage"]
+
+[[control]]
+id = "session-door-label-cap-before-storage"
+guards = "Principal stream labels longer than 64 bytes are refused before writing rows"
+file = "engram-module/src/session_door.rs"
+old = "if label.len() > 64 {"
+new = "if false && label.len() > 64 { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::principal_label_and_scope_are_checked_before_storage"]
+
+[[control]]
+id = "session-door-record-cap-before-acquire"
+guards = "Oversized records are refused before lease acquisition or network I/O"
+file = "engram-module/src/session_door.rs"
+old = "if encoded.len() > payload_cap(stream) * 2 {"
+new = "if false && encoded.len() > payload_cap(stream) * 2 { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::oversized_admission_does_not_acquire_or_append"]
+
+[[control]]
+id = "session-door-read-is-principal-isolated"
+guards = "Byte-range reads never return another principal's records"
+file = "engram-module/src/session_door.rs"
+old = "if record.stream != stream || out.len() == limit {"
+new = "if out.len() == limit { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::byte_ranges_ignore_record_boundaries_and_other_principals"]
+
+[[control]]
+id = "session-operator-reserved-label-refused"
+guards = "The operator route cannot append to principal-named participant streams"
+file = "engram-module/src/main.rs"
+old = "if stream.starts_with(\"reserved:\") {"
+new = "if false && stream.starts_with(\"reserved:\") { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::operator_admission_refuses_reserved_labels_without_advancing_end"]
+
+[[control]]
+id = "session-superseded-acquire-live-foreign-evidence"
+guards = "A higher released or expired term is free, not a foreign takeover"
+file = "engram-module/src/session/lease_driver.rs"
+old = "let foreign = read.unexpired && read.holder != self.transport.holder();"
+new = "let foreign = true; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/lease_driver.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::lease_driver::tests::superseded_acquire_requires_a_live_foreign_holder"]
+
+[[control]]
+id = "session-read-cache-lru-bound"
+guards = "The ciphertext read cache evicts least-recently-used objects at its byte cap"
+file = "engram-module/src/session/read_cache.rs"
+old = "if total + bytes.len() as u64 <= self.cap {"
+new = "if true { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/read_cache.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::read_cache::tests::disk_cache_is_bounded_lru_and_container_scoped"]
+
+[[control]]
+id = "session-read-cache-objects-fetched-once"
+guards = "Chunked participant reads and verification import reuse authenticated ciphertext objects"
+file = "engram-module/src/session/read_cache.rs"
+old = "match fs::read(self.path(id)) {"
+new = "match Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::NotFound)) { // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--test it"
+select = "expected"
+expect_red = ["cloud_v2::session_door_two_principals_replay_and_cache_from_real_worker"]
+
+[[control]]
+id = "session-read-cache-cleared-after-verification"
+guards = "Verified records live in indexed WAL, not a second retained read-cache copy"
+file = "engram-module/src/session/read_cache.rs"
+old = ".starts_with(&self.prefix)"
+new = ".starts_with(\"NON-VACUITY BREAK impossible prefix\")"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--test it"
+select = "expected"
+expect_red = ["cloud_v2::session_door_two_principals_replay_and_cache_from_real_worker"]
+
+[[control]]
+id = "session-door-direct-caller-refused"
+guards = "Direct connections cannot use the participant session service"
+file = "engram-module/src/session_door.rs"
+old = "return Err(refusal(\"caller_forbidden\"));"
+new = "return Ok(\"reserved:direct\".into()); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::direct_route_is_refused_caller_forbidden"]
+
+[[control]]
+id = "session-door-confirmed-coverage-never-rewinds"
+guards = "The door's cloud offset uses monotonically confirmed WAL coverage"
+file = "engram-module/src/main.rs"
+old = "journal.confirmed_last_seq = journal.confirmed_last_seq.max(last_seq);"
+new = "journal.confirmed_last_seq = last_seq; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::byte_ranges_ignore_record_boundaries_and_other_principals"]
