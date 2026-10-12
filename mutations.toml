@@ -2508,3 +2508,239 @@ target = "--lib"
 select = "expected"
 expect_red = ["cut::tests::decoder_accepts_only_the_canonical_encoding"]
 expect_message = "label padding must be all zero"
+
+[[control]]
+id = "worker-cut-route-id-binding"
+guards = "A signed cut envelope cannot be written or replayed under another cut id"
+file = "engram-worker/src/cut_routes.rs"
+old = "if *header_id != cut_id {"
+new = "if false && *header_id != cut_id { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_header_route_binding_mem_sql"]
+expect_message = "header cut id must match route before receipt lookup"
+
+[[control]]
+id = "worker-cut-receipt-digest-match"
+guards = "A reused cut id reports the stored manifest digest rather than replaying different items"
+file = "engram-worker/src/cut_routes.rs"
+old = "let matching = receipt.kind == *kind && receipt.digest == request.digest;"
+new = "let matching = receipt.kind == *kind; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::manifest_first_write_and_matching_reseal_mem_sql"]
+expect_message = "digest reuse must name the stored manifest digest"
+
+[[control]]
+id = "worker-cut-receipt-kind-match"
+guards = "An abort and manifest are never matching writes even with equal digest fields"
+file = "engram-worker/src/cut_routes.rs"
+old = "let matching = receipt.kind == *kind && receipt.digest == request.digest;"
+new = "let matching = receipt.digest == request.digest; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::abort_fences_delayed_manifest_mem_sql"]
+expect_message = "receipt matching must compare kind even if digests match"
+
+[[control]]
+id = "worker-cut-abort-fences-delayed-manifest"
+guards = "A delayed manifest cannot pass a committed abort receipt"
+file = "engram-worker/src/cut_routes.rs"
+old = "if let Some(receipt) = rows.cut_receipt(&cut_id)? {"
+new = "if let Some(receipt) = rows.cut_receipt(&cut_id)?.filter(|r| !(r.kind == CutKind::Abort && *kind == CutKind::Manifest)) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::abort_fences_delayed_manifest_mem_sql"]
+expect_message = "delayed manifest must lose to the abort receipt"
+
+[[control]]
+id = "worker-cut-authentication-before-replay"
+guards = "Unauthorized signers cannot learn or replay cut receipts"
+file = "engram-worker/src/cut_routes.rs"
+old = "if signer.is_none() {"
+new = "if false && signer.is_none() { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "unauthorized signers cannot replay"
+
+[[control]]
+id = "worker-cut-signature-and-account-binding"
+guards = "A receipt replay still requires a valid signature and matching account"
+file = "engram-worker/src/cut_routes.rs"
+old = "if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {"
+new = "if false && (Some(common.account_id) != account || request.envelope.verify_signature().is_err()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "account binding precedes replay"
+
+[[control]]
+id = "worker-cut-abort-zero-digest"
+guards = "Abort receipts use the canonical zero digest"
+file = "engram-worker/src/cut_routes.rs"
+old = "if *kind == CutKind::Abort && request.digest != [0; 32] {"
+new = "if false && *kind == CutKind::Abort && request.digest != [0; 32] { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "abort digest must be zero"
+
+[[control]]
+id = "worker-cut-read-current-members-only"
+guards = "Manifest readback is refused to a token device outside the current roster"
+file = "engram-worker/src/cut_routes.rs"
+old = "if !rows.roster()?.devices.contains(&device) {"
+new = "if false && !rows.roster()?.devices.contains(&device) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_reads_require_current_member_mem_sql"]
+expect_message = "cut reads require an enrolled device"
+
+[[control]]
+id = "worker-cut-abort-is-not-readable"
+guards = "An abort receipt is hidden from manifest readers"
+file = "engram-worker/src/cut_routes.rs"
+old = "Some(r) if r.kind == CutKind::Manifest => Ok(("
+new = "Some(r) => Ok(( // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::abort_fences_delayed_manifest_mem_sql"]
+expect_message = "abort must never be readable as a manifest"
+
+[[control]]
+id = "worker-cut-body-cap"
+guards = "The cut-specific edge cap admits 1024 maximum-sized items and rejects 1025"
+file = "engram-worker/src/lib.rs"
+old = '''    if route == "cut" {
+        return Some(engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP as u64);
+    }'''
+new = '''    // NON-VACUITY BREAK
+    if route == "cut" {
+        return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64);
+    }'''
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::cut_route_bounds_a_full_1024_item_manifest"]
+expect_message = "full manifest must fit the cut-specific body cap exactly"
+
+[[control]]
+id = "worker-cut-device-token-policy"
+guards = "Account JWTs cannot reach the cut route"
+file = "engram-worker/src/lib.rs"
+old = '''| "identity-log" | "claim" | "session-index" | "cut",'''
+new = '''| "identity-log" | "claim" | "session-index", // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::cut_route_requires_worker_token"]
+expect_message = "cut route must reject account JWTs"
+
+[[control]]
+id = "worker-cut-mem-receipt-immutable"
+guards = "The in-memory receipt effect preserves the first write"
+file = "engram-core/src/cloud/rows.rs"
+old = '''                Effect::InsertCutReceipt(row) => {
+                    self.cut_receipts
+                        .entry(row.cut_id)
+                        .or_insert_with(|| row.clone());
+                }'''
+new = '''                Effect::InsertCutReceipt(row) => {
+                    // NON-VACUITY BREAK
+                    self.cut_receipts.insert(row.cut_id, row.clone());
+                }'''
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_receipt_effect_is_first_write_wins_mem_sql"]
+expect_message = "receipt storage must preserve its first write"
+
+[[control]]
+id = "worker-cut-sql-receipt-immutable"
+guards = "The SQL receipt effect preserves the first write"
+file = "engram-worker/src/rows_sql.rs"
+old = "INSERT OR IGNORE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?)"
+new = "INSERT OR REPLACE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?) -- NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_receipt_effect_is_first_write_wins_mem_sql"]
+expect_message = "receipt storage must preserve its first write"
+
+[[control]]
+id = "worker-cut-stale-control-head"
+guards = "Signed cut writes require the current control head before receipt replay"
+file = "engram-worker/src/cut_routes.rs"
+old = "if common.control_head != rows.control_head()?"
+new = "if false && common.control_head != rows.control_head()? // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "control head must be current"
+
+[[control]]
+id = "worker-cut-sql-integer-bound"
+guards = "Cut control sequence numbers must fit the worker SQL integer precision bound"
+file = "engram-worker/src/cut_routes.rs"
+old = "if crate::bounded_sql_integer(common.control_seq).is_err() {"
+new = "if false && crate::bounded_sql_integer(common.control_seq).is_err() { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "sql_integer_precision_overflow"
+
+[[control]]
+id = "worker-cut-route-classification"
+guards = "Canonical keyed cut GET and PUT requests reach the account object"
+file = "engram-worker/src/lib.rs"
+old = "if canonical_account_id(cut_id) =>"
+new = "if false && canonical_account_id(cut_id) => // NON-VACUITY BREAK"
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::cut_route_classifies_only_keyed_put_and_get"]
+expect_message = "cut manifest PUT and GET must reach the account DO"

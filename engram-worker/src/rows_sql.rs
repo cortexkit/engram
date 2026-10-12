@@ -41,6 +41,14 @@ struct AgentReceiptSql {
     outcome: i64,
 }
 #[derive(Deserialize)]
+struct CutReceiptSql {
+    kind: i64,
+    #[serde(with = "serde_bytes")]
+    digest: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+#[derive(Deserialize)]
 struct RosterBackfillSqlRow {
     #[serde(with = "serde_bytes")]
     control_head: Vec<u8>,
@@ -2469,6 +2477,24 @@ impl<B: SqlBackend> SqlRows<B> {
         self
     }
 
+    /// Create the manifest/abort receipt table only when cuts are used, so
+    /// initial account enrollment and other routes pay no extra schema writes.
+    pub fn prepare_cut_schema(&self) -> R<()> {
+        match self
+            .counting
+            .query_typed::<serde_json::Value>("SELECT cut_id FROM v2_cut_receipts LIMIT 0", &[])
+        {
+            Ok(_) => return Ok(()),
+            Err(error) if error.contains("no such table") => {}
+            Err(error) => return Err(RowsError::Storage(error)),
+        }
+        self.counting.exec_direct(
+            "CREATE TABLE IF NOT EXISTS v2_cut_receipts (cut_id BLOB PRIMARY KEY, kind INTEGER NOT NULL CHECK(kind IN (0,1)), digest BLOB NOT NULL, wire BLOB NOT NULL)",
+            &[],
+        ).map_err(RowsError::Storage)?;
+        Ok(())
+    }
+
     pub fn with_request_time(mut self, now: u64) -> Self {
         self.request_now = now;
         self
@@ -3489,6 +3515,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::SetIdentityHead(h) => ("INSERT OR REPLACE INTO v2_identity_head (id,head) VALUES (1,?)",vec![SqlParam::Integer(sql_i64(*h)?)]),
             Effect::UpsertAgentClaim(r) => ("INSERT OR REPLACE INTO v2_agent_claims (row_key,epoch,holder,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.row_key.to_vec()),SqlParam::Integer(sql_i64(r.epoch)?),SqlParam::Blob(r.holder.to_vec()),SqlParam::Blob(r.wire.clone())]),
             Effect::InsertAgentReceipt(r) => ("INSERT INTO v2_agent_receipts (claim,id,digest,outcome) VALUES (?,?,?,?)",vec![SqlParam::Integer(i64::from(r.claim)),SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.digest.to_vec()),SqlParam::Integer(sql_i64(r.outcome)?)]),
+            Effect::InsertCutReceipt(r) => ("INSERT OR IGNORE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.cut_id.to_vec()),SqlParam::Integer(r.kind as i64),SqlParam::Blob(r.digest.to_vec()),SqlParam::Blob(r.wire.clone())]),
             Effect::InsertPending(row) => (
                 "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
                 vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.object_type)?), SqlParam::Integer(sql_i64(row.wire_len)?), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(i64::from(row.in_closure))],
@@ -3659,6 +3686,31 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
+        self.prepare_cut_schema()?;
+        let rows = self
+            .counting
+            .query_typed::<CutReceiptSql>(
+                "SELECT kind,digest,wire FROM v2_cut_receipts WHERE cut_id=?",
+                &[SqlParam::Blob(cut_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| {
+                let kind = match r.kind {
+                    0 => engram_core::agent_sync::CutKind::Manifest,
+                    1 => engram_core::agent_sync::CutKind::Abort,
+                    _ => return Err(RowsError::Storage("invalid cut receipt kind".into())),
+                };
+                Ok(CutReceiptRow {
+                    cut_id: *cut_id,
+                    kind,
+                    digest: fixed(r.digest.clone(), "digest")?,
+                    wire: r.wire.clone(),
+                })
+            })
+            .transpose()
+    }
     fn identity_head(&self) -> R<u64> {
         self.prepare_agent_sync_schema()?;
         let rows = self
@@ -5156,6 +5208,12 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        if effects
+            .iter()
+            .any(|e| matches!(e, Effect::InsertCutReceipt(_)))
+        {
+            self.prepare_cut_schema()?;
+        }
         if effects.iter().any(|e| {
             matches!(
                 e,
