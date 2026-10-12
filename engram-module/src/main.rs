@@ -1699,14 +1699,17 @@ fn cap_escalation_json(
 /// The log line written when a PageDb entry finishes capturing: how big the
 /// database is, how many pages were copied while its read transaction was
 /// held (changed pages plus unchanged pages of slabs being repacked) and in
-/// how many contiguous runs, and how long that hold lasted. A
+/// how many contiguous runs, how many free pages were backed up as zeros
+/// instead of their leftover deleted bytes, and how long that hold lasted. A
 /// module owner asks these to judge what a capture costs their database.
 fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageDbStatus) -> String {
     format!(
-        "engram: page-db capture {entry_id} pages={} copied={} ranges={} read_hold_ms={:.3}",
+        "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
+         read_hold_ms={:.3}",
         status.page_count,
         status.selected_pages,
         status.selected_ranges,
+        status.zeroed_pages,
         status.read_transaction_hold.as_secs_f64() * 1000.0,
     )
 }
@@ -17744,7 +17747,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_and_read_hold() {
+    fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_hold() {
         let status = engram_core::staging::PageDbStatus {
             page_count: 2_418_432,
             seq: 7,
@@ -17757,12 +17760,13 @@ mod tests {
             cap_escalation: None,
             selected_pages: 517,
             selected_ranges: 42,
+            zeroed_pages: 14_523,
             read_transaction_hold: std::time::Duration::from_micros(18_250),
         };
         assert_eq!(
             page_db_capture_log_line("astrocyte/store", &status),
             "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
-             read_hold_ms=18.250"
+             zeroed=14523 read_hold_ms=18.250"
         );
     }
 
