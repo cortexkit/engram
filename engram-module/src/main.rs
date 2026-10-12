@@ -1698,11 +1698,12 @@ fn cap_escalation_json(
 
 /// The log line written when a PageDb entry finishes capturing: how big the
 /// database is, how many pages were copied while its read transaction was
-/// held and in how many contiguous runs, and how long that hold lasted. A
+/// held (changed pages plus unchanged pages of slabs being repacked) and in
+/// how many contiguous runs, and how long that hold lasted. A
 /// module owner asks these to judge what a capture costs their database.
 fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageDbStatus) -> String {
     format!(
-        "engram: page-db capture {entry_id} pages={} dirty={} ranges={} read_hold_ms={:.3}",
+        "engram: page-db capture {entry_id} pages={} copied={} ranges={} read_hold_ms={:.3}",
         status.page_count,
         status.selected_pages,
         status.selected_ranges,
@@ -17737,7 +17738,7 @@ mod tests {
         };
         assert_eq!(
             page_db_capture_log_line("astrocyte/store", &status),
-            "engram: page-db capture astrocyte/store pages=2418432 dirty=517 ranges=42 \
+            "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
              read_hold_ms=18.250"
         );
     }
