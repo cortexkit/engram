@@ -1963,3 +1963,210 @@ target = "--lib"
 select = "expected"
 expect_red = ["session_sql_state::sql_fact_row_tests::rollback_outbox_writes_repair_and_keep_pending_index_in_bounded_pages"]
 expect_message = "rollback writes must keep pending reads equal to the memory oracle"
+
+[[control]]
+id = "session-wal-append-writes-index-row"
+guards = "A framed session WAL append, the path verification import takes, writes its per-record index row in the same transaction"
+file = "engram-store/src/lib.rs"
+old = "index_session_record(conn, session_ref, seq, frame)?;"
+new = "let _ = frame; // NON-VACUITY BREAK: imported records get no index row"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::verification_import_appends_index_rows_and_admission_continues_the_chain", "tests::index_row_commits_atomically_with_the_wal_append"]
+expect_message = "/verification import must write each record's index row|a framed WAL append must fail when its index row fails/"
+
+[[control]]
+id = "session-record-admission-writes-index-row"
+guards = "Admitting a session record writes its per-record index row in the same transaction as the append"
+file = "engram-store/src/lib.rs"
+old = "index_session_record(conn, session_ref, seq as u64, &record)?;"
+new = "let _ = &record; // NON-VACUITY BREAK: admitted records get no index row"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::stream_digests_from_the_index_match_the_original_bytes_after_pruning", "tests::index_row_commits_atomically_with_the_wal_append", "tests::verification_import_appends_index_rows_and_admission_continues_the_chain", "tests::streams_not_indexed_from_offset_zero_report_no_digest"]
+expect_message = "every admitted record has an index row"
+
+[[control]]
+id = "session-index-carries-running-state-forward"
+guards = "Each index row resumes the stream's SHA-256 from the previous row's stored chaining value"
+file = "engram-store/src/lib.rs"
+old = "engram_core::session_index::RunningSha256::from_parts(chaining, &tail, end)"
+new = "engram_core::session_index::RunningSha256::from_parts({ let _ = chaining; [0x6a; 32] }, &tail, end) // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::stream_digests_from_the_index_match_the_original_bytes_after_pruning", "tests::verification_import_appends_index_rows_and_admission_continues_the_chain"]
+expect_message = "/must match the original bytes|the digest finished from imported running state must match the bytes/"
+
+[[control]]
+id = "session-index-skips-a-gap"
+guards = "A record that does not continue its stream's last indexed end gets no row instead of failing the append"
+file = "engram-store/src/lib.rs"
+old = "Some((end, _, _)) if end != frame.offset => return Ok(()),"
+new = "Some((end, _, _)) if false && end != frame.offset => return Ok(()), // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::streams_not_indexed_from_offset_zero_report_no_digest"]
+expect_message = "a gap in an indexed stream must not fail the append"
+
+[[control]]
+id = "session-index-starts-only-at-offset-zero"
+guards = "A stream whose earlier bytes predate the index gets no rows instead of failing admission"
+file = "engram-store/src/lib.rs"
+old = "None if frame.offset == 0 => engram_core::session_index::RunningSha256::new(),"
+new = "None if true => engram_core::session_index::RunningSha256::new(), // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::streams_not_indexed_from_offset_zero_report_no_digest"]
+expect_message = "a stream whose bytes predate the index must still admit"
+
+[[control]]
+id = "session-record-frame-matches-admission"
+guards = "Admission refuses a frame whose stream, offset or payload length differs from the cursor it was assigned"
+file = "engram-store/src/lib.rs"
+old = "if record.stream != stream || record.offset != offset || record.payload.len() as u64 != payload_len {"
+new = "if false /* NON-VACUITY BREAK */ && (record.stream != stream || record.offset != offset || record.payload.len() as u64 != payload_len) {"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::admission_refuses_a_frame_that_disagrees_with_its_cursor"]
+expect_message = "a frame that disagrees with its admission must be refused"
+
+[[control]]
+id = "cut-open-refuses-another-cuts-id"
+guards = "A valid cut manifest served for another cut id is refused verify_failed"
+file = "engram-core/src/agent_sync.rs"
+old = "if cut_id != requested_cut_id {"
+new = "if false && cut_id != requested_cut_id { // NON-VACUITY BREAK"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_envelope_binds_cut_id_and_kind_and_refuses_another_cuts_manifest"]
+expect_message = "a manifest for another cut must be refused verify_failed"
+
+[[control]]
+id = "cut-body-item-count-by-kind"
+guards = "A cut manifest names at least one item and an abort receipt names none"
+file = "engram-core/src/agent_sync.rs"
+old = '''        CutKind::Manifest if count == 0 => Err(Error::InvalidEncoding),
+        CutKind::Abort if count != 0 => Err(Error::InvalidEncoding),'''
+new = '''        // NON-VACUITY BREAK: any item count for either kind
+        CutKind::Manifest if false && count == 0 => Err(Error::InvalidEncoding),
+        CutKind::Abort if false && count != 0 => Err(Error::InvalidEncoding),'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_abort_receipts_name_no_items_and_manifests_name_some"]
+expect_message = "a manifest must name at least one item"
+
+[[control]]
+id = "cut-manifest-content-length-cap"
+guards = "A cut request larger than a sealed 1,024-item manifest is refused by content length before parsing"
+file = "engram-core/src/agent_sync.rs"
+old = '''cap(wire.len(), limits::CUT_MANIFEST_BODY_CAP, "body")?;'''
+new = "// NON-VACUITY BREAK: no cut content-length cap"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_manifest_body_cap_admits_1024_items_and_refuses_1025"]
+expect_message = "a 1,025-item manifest must be refused by content length"
+
+[[control]]
+id = "cut-items-encoder-item-cap"
+guards = "The canonical item encoder refuses more than 1,024 items"
+file = "engram-core/src/cut.rs"
+old = "if items.len() > MAX_ITEMS {"
+new = "if false && items.len() > MAX_ITEMS { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap", "agent_sync::tests::cut_manifest_body_cap_admits_1024_items_and_refuses_1025"]
+expect_message = "/more than 1,024 items must be refused|a 1,025-item manifest must not seal/"
+
+[[control]]
+id = "cut-items-decoder-item-cap"
+guards = "Decoding refuses an item encoding longer than 1,024 items"
+file = "engram-core/src/cut.rs"
+old = "if bytes.len() / ITEM_LEN > MAX_ITEMS {"
+new = "if false && bytes.len() / ITEM_LEN > MAX_ITEMS { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap"]
+expect_message = "decoding more than 1,024 items must be refused"
+
+[[control]]
+id = "cut-items-encoder-refuses-duplicates"
+guards = "The canonical item encoder refuses two items naming the same session and stream"
+file = "engram-core/src/cut.rs"
+old = "(pair[0].session_ref, &pair[0].stream) == (pair[1].session_ref, &pair[1].stream)"
+new = "false && (pair[0].session_ref, &pair[0].stream) == (pair[1].session_ref, &pair[1].stream) // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap"]
+expect_message = "duplicate items must be refused"
+
+[[control]]
+id = "cut-items-label-refuses-nul"
+guards = "A stream label containing NUL is refused, since NUL padding would make it encode like a shorter label"
+file = "engram-core/src/cut.rs"
+old = "|| stream.as_bytes().contains(&0)"
+new = "/* NON-VACUITY BREAK: NUL allowed */"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap"]
+expect_message = "invalid labels must be refused"
+
+[[control]]
+id = "cut-items-decoder-canonical-order"
+guards = "Decoding refuses items that are out of (sessionRef, stream) order or repeated"
+file = "engram-core/src/cut.rs"
+old = "(pair[0].session_ref, &pair[0].stream) >= (pair[1].session_ref, &pair[1].stream)"
+new = "false && (pair[0].session_ref, &pair[0].stream) >= (pair[1].session_ref, &pair[1].stream) // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::decoder_accepts_only_the_canonical_encoding"]
+expect_message = "out-of-order items must be refused"
+
+[[control]]
+id = "cut-items-decoder-zero-padding"
+guards = "Decoding refuses a stream label field whose padding is not all zero"
+file = "engram-core/src/cut.rs"
+old = "if label[used..].iter().any(|byte| *byte != 0) {"
+new = "if false && label[used..].iter().any(|byte| *byte != 0) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::decoder_accepts_only_the_canonical_encoding"]
+expect_message = "label padding must be all zero"

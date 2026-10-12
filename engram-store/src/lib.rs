@@ -7596,7 +7596,10 @@ mod tests {
                 .session_stream_digest(session, stream, *end)
                 .unwrap()
                 .unwrap();
-            assert_eq!(found.digest, *digest, "{stream} at {end}");
+            assert_eq!(
+                found.digest, *digest,
+                "the index digest of {stream} at {end} must match the original bytes"
+            );
             // The empty record ends where its predecessor did; the first
             // record reaching that end is reported.
             if *seq != 4 {
@@ -7655,7 +7658,8 @@ mod tests {
             vec![
                 (1, "reserved:mc".into(), 0, 3),
                 (2, "reserved:mc".into(), 3, 7)
-            ]
+            ],
+            "verification import must write each record's index row"
         );
         assert_eq!(
             s.session_stream_digest(session, "reserved:mc", 7)
@@ -7664,7 +7668,8 @@ mod tests {
             SessionStreamDigest {
                 seq: 2,
                 digest: one_pass_sha256(b"abcdefg")
-            }
+            },
+            "the digest finished from imported running state must match the bytes"
         );
         // The next local admission continues the imported running state.
         s.append_session_record(
@@ -7681,7 +7686,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .digest,
-            hex_array::<32>("7307ee3a44539d5d87e27bbf904e028ebe727ae9f91e138e332cfb4e4fce7bb1")
+            hex_array::<32>("7307ee3a44539d5d87e27bbf904e028ebe727ae9f91e138e332cfb4e4fce7bb1"),
+            "admission must continue the imported running state"
         );
     }
 
@@ -7697,11 +7703,16 @@ mod tests {
                 )
             })
             .unwrap();
-        assert!(s
-            .append_session_record(session, "host", Some(0), 3, esr("host", b"one"))
-            .is_err());
+        assert!(
+            s.append_session_record(session, "host", Some(0), 3, esr("host", b"one"))
+                .is_err(),
+            "admission must fail when its index row fails"
+        );
         let frame = engram_core::session_index::encode_record_frame("host", 0, b"one").unwrap();
-        assert!(s.append_session_wal(session, &frame).is_err());
+        assert!(
+            s.append_session_wal(session, &frame).is_err(),
+            "a framed WAL append must fail when its index row fails"
+        );
         assert!(session_wal_rows(&s, session).is_empty());
         assert!(s.session_stream_offsets(session).unwrap().is_empty());
         assert_eq!(s.session_wal_watermark(session).unwrap(), 0);
@@ -7723,9 +7734,11 @@ mod tests {
             (3, Box::new(|_| esr("host", b"one")(9))),
         ];
         for (len, framer) in framers {
-            assert!(s
-                .append_session_record(session, "host", Some(0), len, framer)
-                .is_err());
+            assert!(
+                s.append_session_record(session, "host", Some(0), len, framer)
+                    .is_err(),
+                "a frame that disagrees with its admission must be refused"
+            );
         }
         assert!(session_wal_rows(&s, session).is_empty());
         assert!(index_rows(&s, session).is_empty());
@@ -7752,13 +7765,14 @@ mod tests {
         )
         .unwrap();
         s.append_session_record(session, "old", Some(5), 2, esr("old", b"xy"))
-            .unwrap();
+            .expect("a stream whose bytes predate the index must still admit");
         assert_eq!(s.session_stream_digest(session, "old", 7).unwrap(), None);
         // A gap in an indexed stream stops the chain for good.
         s.append_session_record(session, "new", Some(0), 3, esr("new", b"abc"))
             .unwrap();
         let gap = engram_core::session_index::encode_record_frame("new", 10, b"de").unwrap();
-        s.append_session_wal(session, &gap).unwrap();
+        s.append_session_wal(session, &gap)
+            .expect("a gap in an indexed stream must not fail the append");
         let after = engram_core::session_index::encode_record_frame("new", 12, b"f").unwrap();
         s.append_session_wal(session, &after).unwrap();
         assert_eq!(

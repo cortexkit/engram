@@ -210,7 +210,8 @@ mod tests {
             Err(CutItemError::Duplicate {
                 session_ref: [0x22; 16],
                 stream: "reserved:mc".into()
-            })
+            }),
+            "duplicate items must be refused"
         );
         for stream in [String::new(), "x".repeat(65), "a\0".into()] {
             let item = CutItem {
@@ -219,7 +220,8 @@ mod tests {
             };
             assert_eq!(
                 encode_items(&[item]),
-                Err(CutItemError::InvalidStream { stream })
+                Err(CutItemError::InvalidStream { stream }),
+                "invalid labels must be refused"
             );
         }
         let full: Vec<CutItem> = (0..MAX_ITEMS as u32 + 1)
@@ -234,7 +236,19 @@ mod tests {
             encode_items(&full[..MAX_ITEMS]).unwrap().len(),
             MAX_ITEMS * ITEM_LEN
         );
-        assert_eq!(encode_items(&full), Err(CutItemError::TooLarge));
+        assert_eq!(
+            encode_items(&full),
+            Err(CutItemError::TooLarge),
+            "more than 1,024 items must be refused"
+        );
+        // Decoding refuses more than the cap as well.
+        let mut over = encode_items(&full[..MAX_ITEMS]).unwrap();
+        over.extend_from_slice(&[0xff; ITEM_LEN]);
+        assert_eq!(
+            decode_items(&over),
+            Err(CutItemError::TooLarge),
+            "decoding more than 1,024 items must be refused"
+        );
     }
 
     #[test]
@@ -244,15 +258,27 @@ mod tests {
         let mut swapped = encoded[ITEM_LEN..2 * ITEM_LEN].to_vec();
         swapped.extend_from_slice(&encoded[..ITEM_LEN]);
         swapped.extend_from_slice(&encoded[2 * ITEM_LEN..]);
-        assert_eq!(decode_items(&swapped), Err(CutItemError::InvalidEncoding));
+        assert_eq!(
+            decode_items(&swapped),
+            Err(CutItemError::InvalidEncoding),
+            "out-of-order items must be refused"
+        );
         // Repeated.
         let mut repeated = encoded[..ITEM_LEN].to_vec();
         repeated.extend_from_slice(&encoded[..ITEM_LEN]);
-        assert_eq!(decode_items(&repeated), Err(CutItemError::InvalidEncoding));
+        assert_eq!(
+            decode_items(&repeated),
+            Err(CutItemError::InvalidEncoding),
+            "repeated items must be refused"
+        );
         // A byte after the label's NUL padding starts.
         let mut padded = encoded.clone();
         padded[16 + 63] = b'x';
-        assert_eq!(decode_items(&padded), Err(CutItemError::InvalidEncoding));
+        assert_eq!(
+            decode_items(&padded),
+            Err(CutItemError::InvalidEncoding),
+            "label padding must be all zero"
+        );
         // Truncated.
         assert_eq!(
             decode_items(&encoded[..encoded.len() - 1]),

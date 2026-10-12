@@ -1357,7 +1357,8 @@ mod tests {
         // for cut Y is refused.
         assert_eq!(
             open_cut(&parsed, &y, |_| Some([11; 32])),
-            Err(Error::VerifyFailed)
+            Err(Error::VerifyFailed),
+            "a manifest for another cut must be refused verify_failed"
         );
         // Relabelling the cut id or the kind on the wire breaks the signature.
         for at in [1 + 16, 1 + 16 + 16] {
@@ -1423,7 +1424,8 @@ mod tests {
                 &[11; 32],
                 &signer()
             ),
-            Err(Error::InvalidEncoding)
+            Err(Error::InvalidEncoding),
+            "a manifest must name at least one item"
         );
         assert_eq!(
             seal_cut(
@@ -1432,7 +1434,8 @@ mod tests {
                 &[11; 32],
                 &signer()
             ),
-            Err(Error::InvalidEncoding)
+            Err(Error::InvalidEncoding),
+            "an abort receipt must name no items"
         );
         assert_eq!(
             seal_cut(log_header(0), &cut_body(1), &[11; 32], &signer()),
@@ -1488,7 +1491,8 @@ mod tests {
             Err(Error::TooLarge {
                 field: "cut.items",
                 cap: 1024
-            })
+            }),
+            "a 1,025-item manifest must not seal"
         );
         let mut envelope = request.envelope.clone();
         envelope
@@ -1506,7 +1510,8 @@ mod tests {
             Err(Error::TooLarge {
                 field: "body",
                 cap: limits::CUT_MANIFEST_BODY_CAP
-            })
+            }),
+            "a 1,025-item manifest must be refused by content length"
         );
         // One byte over is refused too.
         let mut one_over = request.encode();
