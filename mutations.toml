@@ -1988,7 +1988,7 @@ runner = "cargo"
 package = "engram-store"
 target = "--lib"
 expect_red = ["tests::stream_digests_from_the_index_match_the_original_bytes_after_pruning", "tests::index_row_commits_atomically_with_the_wal_append", "tests::verification_import_appends_index_rows_and_admission_continues_the_chain", "tests::streams_not_indexed_from_offset_zero_report_no_digest"]
-expect_message = "every admitted record has an index row"
+expect_message = "/every admitted record has an index row|admission must fail when its index row fails|admission must continue the imported running state|only the record chained from offset 0 is indexed/"
 
 [[control]]
 id = "session-index-carries-running-state-forward"

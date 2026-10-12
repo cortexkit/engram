@@ -7689,7 +7689,7 @@ mod tests {
         assert_eq!(
             s.session_stream_digest(session, "reserved:mc", 77)
                 .unwrap()
-                .unwrap()
+                .expect("admission must continue the imported running state")
                 .digest,
             hex_array::<32>("7307ee3a44539d5d87e27bbf904e028ebe727ae9f91e138e332cfb4e4fce7bb1"),
             "admission must continue the imported running state"
