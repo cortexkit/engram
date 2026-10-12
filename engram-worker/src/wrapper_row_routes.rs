@@ -42,13 +42,15 @@ fn wrapper_effects(
     let mut effects = vec![Effect::UpsertWrapper(row.clone())];
     if enrolled {
         // `quota_bytes` is the account's fixed storage safety ceiling, not a
-        // plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`.
+        // plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`. A stored 0
+        // means the default ceiling, exactly as publish reservations read it.
+        let ceiling = rows_sql::effective_quota(registers.quota_bytes);
         let used_bytes = registers.used_bytes;
         let projected = used_bytes
             .checked_add(row.wire_len)
-            .filter(|projected| *projected <= registers.quota_bytes);
+            .filter(|projected| *projected <= ceiling);
         let Some(projected) = projected else {
-            rows_sql::log_storage_ceiling(account, registers.quota_bytes, used_bytes, row.wire_len);
+            rows_sql::log_storage_ceiling(account, ceiling, used_bytes, row.wire_len);
             return Err(RowsError::Conflict(
                 rows_sql::STORAGE_CEILING_EXCEEDED.into(),
             ));
@@ -217,5 +219,63 @@ fn wrapper_error(error: RowsError) -> Result<Response> {
         RowsError::Conflict(code) => typed_error(409, &code),
         RowsError::InvalidInput(code) => typed_error(400, &code),
         error => crate::internal_error("wrapper", &error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rows_sql::{
+        effective_quota, AccountRows, Effect, MemRows, RowsError, WrapperRow, DEFAULT_QUOTA_BYTES,
+    };
+    use super::wrapper_effects;
+
+    /// An enrolled account (non-zero control head) whose registers keep the
+    /// stored quota at 0 and have `used_bytes` already charged.
+    fn enrolled_zero_quota(used_bytes: u64) -> MemRows {
+        let mut rows = MemRows::new();
+        let mut registers = rows.registers().unwrap();
+        assert_eq!(registers.quota_bytes, 0);
+        registers.used_bytes = used_bytes;
+        rows.apply(&[
+            Effect::SetControlHead([7; 32]),
+            Effect::UpdateRegisters(registers),
+        ])
+        .unwrap();
+        rows
+    }
+
+    fn wrapper(locator: u8, wire_len: u64) -> WrapperRow {
+        WrapperRow {
+            locator: [locator; 32],
+            wire_b3: [locator; 32],
+            wire_len,
+        }
+    }
+
+    /// A stored quota of 0 means the default 10 GiB ceiling, as publish
+    /// reservations read it: a wrapper that lands exactly on that ceiling is
+    /// charged, the stored quota stays 0, and one byte more is refused.
+    #[test]
+    fn zero_quota_wrapper_upload_uses_the_default_ceiling() {
+        assert_eq!(effective_quota(0), DEFAULT_QUOTA_BYTES);
+        let fresh = enrolled_zero_quota(0);
+        let effects = wrapper_effects(&fresh, "acct", &wrapper(1, 96)).unwrap();
+        assert!(
+            matches!(effects.last(), Some(Effect::UpdateRegisters(registers)) if registers.used_bytes == 96 && registers.quota_bytes == 0),
+            "{effects:?}"
+        );
+
+        let rows = enrolled_zero_quota(DEFAULT_QUOTA_BYTES - 100);
+        let effects = wrapper_effects(&rows, "acct", &wrapper(2, 100)).unwrap();
+        assert!(
+            matches!(effects.last(), Some(Effect::UpdateRegisters(registers)) if registers.used_bytes == DEFAULT_QUOTA_BYTES && registers.quota_bytes == 0),
+            "{effects:?}"
+        );
+        assert_eq!(
+            wrapper_effects(&rows, "acct", &wrapper(3, 101)),
+            Err(RowsError::Conflict(
+                super::rows_sql::STORAGE_CEILING_EXCEEDED.into()
+            ))
+        );
     }
 }

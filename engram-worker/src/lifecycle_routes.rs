@@ -236,16 +236,19 @@ fn lifecycle_effects(
             // Bootstrap uploads precede quota enrollment; charge those accepted
             // bytes now, without discarding any starting usage in the registers.
             // `quota_bytes` is the account's fixed storage safety ceiling, not
-            // a plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`.
+            // a plan allowance; see `rows_sql::STORAGE_CEILING_EXCEEDED`. A
+            // stored 0 means the default ceiling, exactly as publish
+            // reservations read it; the stored value itself stays 0.
+            let ceiling = rows_sql::effective_quota(quota_bytes);
             let used_bytes = registers.used_bytes;
             let bootstrap_bytes = rows.wrapper_totals()?.1;
             let Some(charged) = used_bytes
                 .checked_add(bootstrap_bytes)
-                .filter(|charged| *charged <= quota_bytes)
+                .filter(|charged| *charged <= ceiling)
             else {
                 rows_sql::log_storage_ceiling(
                     &hex(&account_id),
-                    quota_bytes,
+                    ceiling,
                     used_bytes,
                     bootstrap_bytes,
                 );
@@ -566,6 +569,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Genesis with a stored quota of 0 charges bootstrap wrappers against the
+    /// default 10 GiB ceiling, as publish reservations read it: bootstrap
+    /// bytes that land exactly on that ceiling are charged and the stored
+    /// quota stays 0, while one byte more is refused at the ceiling.
+    #[test]
+    fn zero_quota_genesis_charges_bootstrap_wrappers_against_the_default_ceiling() {
+        use super::rows_sql::{effective_quota, WrapperRow, DEFAULT_QUOTA_BYTES};
+        assert_eq!(effective_quota(0), DEFAULT_QUOTA_BYTES);
+        let device = SigningKey::from_bytes(&[0x11; 32]);
+        let record = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: ACCOUNT,
+                keyset_id: [0x22; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: SigningKey::from_bytes(&[0x33; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: [0x44; 32],
+                wrapper_locator: [0x55; 32],
+                ts: 1,
+            },
+        );
+        // An account that already holds `used_bytes` and one bootstrap
+        // wrapper of `wrapper_len` bytes, then asks for genesis with quota 0.
+        let genesis = |used_bytes: u64, wrapper_len: u64| {
+            let mut rows = MemRows::new();
+            let mut registers = rows.registers().unwrap();
+            registers.used_bytes = used_bytes;
+            rows.apply(&[
+                Effect::UpdateRegisters(registers),
+                Effect::UpsertWrapper(WrapperRow {
+                    locator: [0x55; 32],
+                    wire_b3: [0x66; 32],
+                    wire_len: wrapper_len,
+                }),
+            ])
+            .unwrap();
+            lifecycle_effects(
+                &rows,
+                ACCOUNT,
+                LifecycleRequest::GenesisCreate {
+                    account_generation: 1,
+                    quota_bytes: 0,
+                    control_head: record_hash(&record),
+                    control_record: record_to_bytes(&record),
+                    device: [1; 16],
+                },
+            )
+        };
+        let charged = |result: Result<Vec<Effect>, RowsError>| match result {
+            Ok(effects) => match effects.first() {
+                Some(Effect::UpdateRegisters(registers)) => {
+                    assert_eq!(registers.quota_bytes, 0, "stored quota stays 0");
+                    registers.used_bytes
+                }
+                other => panic!("expected a register update first, got {other:?}"),
+            },
+            Err(error) => panic!("genesis refused: {error:?}"),
+        };
+        assert_eq!(charged(genesis(0, 192)), 192);
+        assert_eq!(
+            charged(genesis(DEFAULT_QUOTA_BYTES - 192, 192)),
+            DEFAULT_QUOTA_BYTES
+        );
+        assert_eq!(
+            genesis(DEFAULT_QUOTA_BYTES - 192, 193),
+            Err(RowsError::Conflict(
+                super::rows_sql::STORAGE_CEILING_EXCEEDED.into()
+            ))
+        );
     }
 
     impl Fixture {
