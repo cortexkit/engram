@@ -1,3 +1,4 @@
+mod agent_sync_vectors;
 mod cap_escalation;
 mod ckcred_contract;
 mod cloud_row_invariants;
