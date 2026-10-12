@@ -89,14 +89,14 @@ pub fn encode_items(items: &[CutItem]) -> Result<Vec<u8>, CutItemError> {
 /// (wrong length, out of order, repeated, bad padding) is refused, so one set
 /// of items has exactly one accepted encoding.
 pub fn decode_items(bytes: &[u8]) -> Result<Vec<CutItem>, CutItemError> {
-    if bytes.len() % ITEM_LEN != 0 {
+    if !bytes.len().is_multiple_of(ITEM_LEN) {
         return Err(CutItemError::InvalidEncoding);
     }
     if bytes.len() / ITEM_LEN > MAX_ITEMS {
         return Err(CutItemError::TooLarge);
     }
     let mut items = Vec::with_capacity(bytes.len() / ITEM_LEN);
-    for chunk in bytes.chunks_exact(ITEM_LEN) {
+    for chunk in bytes.as_chunks::<ITEM_LEN>().0 {
         let (session_ref, rest) = chunk.split_at(SESSION_REF_LEN);
         let (label, rest) = rest.split_at(STREAM_FIELD_LEN);
         let (end_offset, digest) = rest.split_at(8);

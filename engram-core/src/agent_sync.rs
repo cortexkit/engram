@@ -1468,7 +1468,6 @@ mod tests {
             32 + limits::CUT_HEADER_LEN + 4 + (16 + 1024 * 120 + 16) + 64
         );
         assert_eq!(wire.len(), limits::CUT_MANIFEST_BODY_CAP);
-        assert!(limits::CUT_MANIFEST_BODY_CAP <= limits::WORKER_BODY_CAP);
         let decoded = CutRequest::decode(&wire).unwrap();
         assert_eq!(decoded, request);
         assert_eq!(

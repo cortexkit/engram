@@ -7490,12 +7490,10 @@ mod tests {
     }
 
     /// Frame a payload the way the module's session record encoder does.
-    fn esr(
-        stream: &'static str,
-        payload: &'static [u8],
-    ) -> impl Fn(u64) -> Result<Vec<u8>, String> {
+    fn esr(stream: &str, payload: &[u8]) -> impl Fn(u64) -> Result<Vec<u8>, String> {
+        let (stream, payload) = (stream.to_owned(), payload.to_vec());
         move |offset| {
-            engram_core::session_index::encode_record_frame(stream, offset, payload)
+            engram_core::session_index::encode_record_frame(&stream, offset, &payload)
                 .map_err(|error| error.to_string())
         }
     }
@@ -7546,21 +7544,27 @@ mod tests {
         let session = [0xB1; 16];
         const LONG: &str = "reserved:ooooooooooooooooooooooooooooooooooooooooooooooooooooooo";
         assert_eq!(LONG.len(), 64);
-        static BIG: std::sync::LazyLock<Vec<u8>> =
-            std::sync::LazyLock::new(|| (0..150u32).map(|i| (i % 251) as u8).collect());
-        // Record boundaries fall mid-line and mid-block, and one record is empty.
-        let a: [&[u8]; 4] = [b"{\"a\":1}\n{\"b\"", b":2}\n", b"", &BIG];
-        let b: [&[u8]; 2] = [&[b'x'; 64], b"y"];
+        let big: Vec<u8> = (0..150u32).map(|i| (i % 251) as u8).collect();
+        // Two streams interleave. Record boundaries fall mid-line and
+        // mid-block, and one record is empty.
+        let records: [(&str, &[u8]); 6] = [
+            ("reserved:mc", b"{\"a\":1}\n{\"b\""),
+            (LONG, &[b'x'; 64]),
+            ("reserved:mc", b":2}\n"),
+            ("reserved:mc", b""),
+            (LONG, b"y"),
+            ("reserved:mc", &big),
+        ];
         let mut ends = Vec::new();
         let mut a_bytes = Vec::new();
         let mut b_bytes = Vec::new();
-        for step in 0..6 {
-            let (stream, payload, bytes) = match step {
-                0 | 2 | 3 | 5 => ("reserved:mc", a[[0, 0, 1, 2, 0, 3][step]], &mut a_bytes),
-                _ => (LONG, b[[0, 0, 0, 0, 1, 0][step]], &mut b_bytes),
+        for (stream, payload) in records {
+            let bytes = if stream == LONG {
+                &mut b_bytes
+            } else {
+                &mut a_bytes
             };
             let offset = bytes.len() as u64;
-            let payload: &'static [u8] = Box::leak(payload.to_vec().into_boxed_slice());
             let appended = s
                 .append_session_record(
                     session,
@@ -7707,32 +7711,22 @@ mod tests {
     fn admission_refuses_a_frame_that_disagrees_with_its_cursor() {
         let (_dir, s) = store();
         let session = [0xB4; 16];
-        for (stream, len, framer) in [
-            ("host", 3, esr("mc", b"one")),
-            ("host", 4, esr("host", b"one")),
-            (
-                "host",
-                3,
-                Box::new(|_| Ok(b"one".to_vec())) as Box<dyn Fn(u64) -> Result<Vec<u8>, String>>,
-            ),
-        ]
-        .into_iter()
-        .map(
-            |(stream, len, framer)| -> (_, _, Box<dyn Fn(u64) -> Result<Vec<u8>, String>>) {
-                (stream, len, Box::new(framer))
-            },
-        ) {
+        type Framer = Box<dyn Fn(u64) -> Result<Vec<u8>, String>>;
+        let framers: Vec<(u64, Framer)> = vec![
+            // Another stream's label.
+            (3, Box::new(esr("mc", b"one"))),
+            // A payload length other than the admitted one.
+            (4, Box::new(esr("host", b"one"))),
+            // Not a record frame at all.
+            (3, Box::new(|_| Ok(b"one".to_vec()))),
+            // Another offset than the cursor assigned.
+            (3, Box::new(|_| esr("host", b"one")(9))),
+        ];
+        for (len, framer) in framers {
             assert!(s
-                .append_session_record(session, stream, Some(0), len, framer)
+                .append_session_record(session, "host", Some(0), len, framer)
                 .is_err());
         }
-        let wrong_offset = |_| {
-            engram_core::session_index::encode_record_frame("host", 9, b"one")
-                .map_err(|error| error.to_string())
-        };
-        assert!(s
-            .append_session_record(session, "host", Some(0), 3, wrong_offset)
-            .is_err());
         assert!(session_wal_rows(&s, session).is_empty());
         assert!(index_rows(&s, session).is_empty());
         assert!(s.session_stream_offsets(session).unwrap().is_empty());

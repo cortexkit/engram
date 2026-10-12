@@ -60,8 +60,8 @@ impl RunningSha256 {
             return None;
         }
         let mut state = [0u32; 8];
-        for (word, bytes) in state.iter_mut().zip(chaining_value.chunks_exact(4)) {
-            *word = u32::from_be_bytes(bytes.try_into().expect("four-byte chunk"));
+        for (word, bytes) in state.iter_mut().zip(chaining_value.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         Some(Self {
             state,
@@ -72,11 +72,7 @@ impl RunningSha256 {
 
     /// The chaining value after the last whole block, as big-endian words.
     pub fn chaining_value(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (bytes, word) in out.chunks_exact_mut(4).zip(self.state) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-        out
+        words_to_bytes(self.state)
     }
 
     /// Bytes past the last whole block; always shorter than one block.
@@ -109,13 +105,13 @@ impl RunningSha256 {
             sha2::compress256(&mut self.state, std::slice::from_ref(&block));
             self.tail.clear();
         }
-        let whole = bytes.len() - bytes.len() % BLOCK_LEN;
-        let blocks: Vec<_> = bytes[..whole]
-            .chunks_exact(BLOCK_LEN)
-            .map(GenericArray::clone_from_slice)
+        let (whole, rest) = bytes.as_chunks::<BLOCK_LEN>();
+        let blocks: Vec<_> = whole
+            .iter()
+            .map(|block| GenericArray::clone_from_slice(block))
             .collect();
         sha2::compress256(&mut self.state, &blocks);
-        self.tail.extend_from_slice(&bytes[whole..]);
+        self.tail.extend_from_slice(rest);
     }
 
     /// The digest of every byte hashed so far; the running state is unchanged.
@@ -128,16 +124,22 @@ impl RunningSha256 {
         }
         last.extend_from_slice(&self.len.wrapping_mul(8).to_be_bytes());
         let blocks: Vec<_> = last
-            .chunks_exact(BLOCK_LEN)
-            .map(GenericArray::clone_from_slice)
+            .as_chunks::<BLOCK_LEN>()
+            .0
+            .iter()
+            .map(|block| GenericArray::clone_from_slice(block))
             .collect();
         sha2::compress256(&mut state, &blocks);
-        let mut out = [0u8; 32];
-        for (bytes, word) in out.chunks_exact_mut(4).zip(state) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-        out
+        words_to_bytes(state)
     }
+}
+
+fn words_to_bytes(words: [u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *bytes = word.to_be_bytes();
+    }
+    out
 }
 
 /// Session record frame magic. The layout is: magic, one label-length byte,
