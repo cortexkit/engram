@@ -330,7 +330,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if let Err(error) = rows.prepare_publish_schema() {
         if matches!(
             path.trim_matches('/').split('/').nth(2),
-            Some("identity-log" | "claim")
+            Some("identity-log" | "claim" | "record")
         ) {
             worker::console_error!("agent sync schema unavailable: {error}");
             return Some(

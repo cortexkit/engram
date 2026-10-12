@@ -2239,3 +2239,235 @@ target = "--test it"
 select = "expected"
 expect_red = ["agent_sync_vectors::pinned_identity_log_request_decodes_verifies_and_opens"]
 expect_message = "pinned envelope opens"
+
+[[control]]
+id = "record-worker-version-cas"
+guards = "A stale record CAS returns the current version and author without writing"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if current_version.checked_add(1) != Some(header.version) {"
+new = "if false && current_version.checked_add(1) != Some(header.version) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_version_moved_has_current_author"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-receipt-before-version"
+guards = "A lost-reply retry replays its receipt even after a later write lands"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "rows.agent_record_receipt(&request.request_id)?"
+new = "rows.agent_record_receipt(&request.request_id)?.filter(|_| false) /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_precede_version_and_reuse"]
+expect_message = "replayed"
+
+[[control]]
+id = "record-worker-id-reuse"
+guards = "Account-wide write IDs cannot replay a different digest or subject"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "return Ok(if request.digest == receipt.digest {"
+new = "return Ok(if true || request.digest == receipt.digest { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_precede_version_and_reuse"]
+expect_message = "id_reused"
+
+[[control]]
+id = "record-worker-member-before-replay"
+guards = "An unauthorized record writer is refused before receipt replay"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "let Some(author) = signer else {"
+new = "let Some(author) = Some(signer.unwrap_or([0;16])) else { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_precede_version_and_reuse"]
+expect_message = "403"
+
+[[control]]
+id = "record-worker-envelope-verification"
+guards = "Record envelopes verify account, signature and safe SQL integers before replay"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = '''    if crate::bounded_sql_integer(request.envelope.header.version).is_err()
+        || crate::bounded_sql_integer(common.control_seq).is_err()
+        || Some(common.account_id) != account
+        || request.envelope.verify_signature().is_err()'''
+new = '''    if false && (crate::bounded_sql_integer(request.envelope.header.version).is_err() // NON-VACUITY BREAK
+        || crate::bounded_sql_integer(common.control_seq).is_err()
+        || Some(common.account_id) != account
+        || request.envelope.verify_signature().is_err())'''
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_verifies_member_signature_account_and_control_before_replay"]
+expect_message = "verify_failed"
+
+[[control]]
+id = "record-worker-control-head-before-replay"
+guards = "Record receipt replay still requires the current signed control head and sequence"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = '''    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));
+    }
+    mutate_record(rows, request, signer)'''
+new = '''    let tip = rows.chain_page(common.control_seq, None)?;
+    if false && (common.control_head != rows.control_head()? // NON-VACUITY BREAK
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq)
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));
+    }
+    mutate_record(rows, request, signer)'''
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_verifies_member_signature_account_and_control_before_replay"]
+expect_message = "control_head_stale"
+
+[[control]]
+id = "record-worker-retry-bound"
+guards = "Writing version 65 forgets write 1 but keeps write 2 and other subjects"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "header.version.checked_sub(64)"
+new = "header.version.checked_sub(65) /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_keep_latest_64_per_subject"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-sql-prune-effect"
+guards = "SQL receipt pruning is applied in the write batch"
+file = "engram-worker/src/rows_sql.rs"
+old = "DELETE FROM v2_agent_record_receipts WHERE row_key=? AND version<=?"
+new = "DELETE FROM v2_agent_record_receipts WHERE row_key=? AND version<=? AND 0 /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_keep_latest_64_per_subject"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-mem-prune-effect"
+guards = "The memory backend removes expired record receipts by subject and version"
+file = "engram-core/src/cloud/rows.rs"
+old = "self.agent_record_receipts.remove(&id);"
+new = "let _ = &id; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_keep_latest_64_per_subject"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-read-many-count"
+guards = "A record batch contains one to 64 keys"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if !(1..=64).contains(&request.row_keys.len()) {"
+new = "if false && !(1..=64).contains(&request.row_keys.len()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_validates_keys_and_count"]
+expect_message = "is_none"
+
+[[control]]
+id = "record-worker-read-many-keys"
+guards = "Malformed batch row keys are invalid requests"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "request.row_keys.iter().map(|s| unhex::<32>(s)).collect()"
+new = "request.row_keys.iter().map(|s| Some(unhex::<32>(s).unwrap_or([0;32]))).collect() /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_validates_keys_and_count"]
+expect_message = "is_none"
+
+[[control]]
+id = "record-worker-read-many-byte-budget"
+guards = "Batch responses stop at the envelope wire byte budget"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {"
+new = "if false && !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_is_keyed_ordered_and_byte_bounded"]
+expect_message = "right: 3"
+
+[[control]]
+id = "record-worker-read-many-first-row"
+guards = "The first record is included even when its wire alone exceeds the page cap"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {"
+new = "if bytes + size > agent_sync::limits::PAGE_DATA_CAP { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_is_keyed_ordered_and_byte_bounded"]
+expect_message = "left: 0"
+
+[[control]]
+id = "record-worker-device-token-required"
+guards = "Account JWTs cannot access the record route family"
+file = "engram-worker/src/lib.rs"
+old = '''| "identity-log" | "claim" | "record" | "session-index",'''
+new = '''| "identity-log" | "claim" | "session-index", // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::agent_sync_route_policy_and_body_caps"]
+expect_message = "device_token_required"
+
+[[control]]
+id = "record-worker-body-cap"
+guards = "Record routes use their smaller body cap rather than the identity log cap"
+file = "engram-worker/src/lib.rs"
+old = "return Some(engram_core::agent_sync::limits::RECORD_BODY_CAP as u64);"
+new = "return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64); // NON-VACUITY BREAK"
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::agent_sync_route_policy_and_body_caps"]
+expect_message = "assertion"

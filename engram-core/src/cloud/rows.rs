@@ -1014,6 +1014,12 @@ pub enum Effect {
     SetIdentityHead(u64),
     UpsertAgentClaim(AgentClaimRow),
     InsertAgentReceipt(AgentReceiptRow),
+    UpsertAgentRecord(AgentRecordRow),
+    InsertAgentRecordReceipt(AgentRecordReceiptRow),
+    PruneAgentRecordReceipts {
+        row_key: [u8; 32],
+        through_version: u64,
+    },
     InsertObject(ObjectRow),
     InsertPending(PendingRow),
     RemovePending(ObjectId),
@@ -1199,6 +1205,21 @@ pub struct AgentReceiptRow {
     pub id: [u8; 16],
     pub digest: [u8; 32],
     pub outcome: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRecordRow {
+    pub row_key: [u8; 32],
+    pub version: u64,
+    pub author: [u8; 16],
+    pub wire: Vec<u8>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRecordReceiptRow {
+    pub id: [u8; 16],
+    pub row_key: [u8; 32],
+    pub version: u64,
+    pub digest: [u8; 32],
 }
 
 /// Cloud-visible index structure contains ids and kinds, never object contents.
@@ -1629,6 +1650,12 @@ pub trait AccountRows {
         Err(RowsError::Unimplemented("agent_receipt"))
     }
     fn set_request_time(&mut self, now: u64);
+    fn agent_record(&self, _key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
+        Err(RowsError::Unimplemented("agent_record"))
+    }
+    fn agent_record_receipt(&self, _id: &[u8; 16]) -> R<Option<AgentRecordReceiptRow>> {
+        Err(RowsError::Unimplemented("agent_record_receipt"))
+    }
     fn request_time(&self) -> u64;
     fn chain_page(&self, _from: u64, _after: Option<Cursor>) -> R<Page<ChainRow>> {
         Err(RowsError::Unimplemented("chain_page"))
@@ -1804,6 +1831,9 @@ pub struct MemRows {
     pub identity_entries: BTreeMap<u64, IdentityEntryRow>,
     pub agent_claims: BTreeMap<[u8; 32], AgentClaimRow>,
     pub agent_receipts: BTreeMap<(bool, [u8; 16]), AgentReceiptRow>,
+    pub agent_records: BTreeMap<[u8; 32], AgentRecordRow>,
+    pub agent_record_receipts: BTreeMap<[u8; 16], AgentRecordReceiptRow>,
+    pub agent_record_receipt_versions: BTreeMap<([u8; 32], u64), [u8; 16]>,
     pub request_now: u64,
     pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub objects: BTreeMap<ObjectId, ObjectRow>,
@@ -1959,6 +1989,12 @@ impl AccountRows for MemRows {
     }
     fn agent_claim(&self, key: &[u8; 32]) -> R<Option<AgentClaimRow>> {
         Ok(self.agent_claims.get(key).cloned())
+    }
+    fn agent_record(&self, key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
+        Ok(self.agent_records.get(key).cloned())
+    }
+    fn agent_record_receipt(&self, id: &[u8; 16]) -> R<Option<AgentRecordReceiptRow>> {
+        Ok(self.agent_record_receipts.get(id).cloned())
     }
     fn agent_receipt(&self, claim: bool, id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
         Ok(self.agent_receipts.get(&(claim, *id)).cloned())
@@ -2572,6 +2608,28 @@ impl MemRows {
                 }
                 Effect::InsertObject(obj) => {
                     self.objects.insert(obj.object_id, obj.clone());
+                }
+                Effect::UpsertAgentRecord(row) => {
+                    self.agent_records.insert(row.row_key, row.clone());
+                }
+                Effect::InsertAgentRecordReceipt(row) => {
+                    self.agent_record_receipt_versions
+                        .insert((row.row_key, row.version), row.id);
+                    self.agent_record_receipts.insert(row.id, row.clone());
+                }
+                Effect::PruneAgentRecordReceipts {
+                    row_key,
+                    through_version,
+                } => {
+                    let expired: Vec<_> = self
+                        .agent_record_receipt_versions
+                        .range((*row_key, 0)..=(*row_key, *through_version))
+                        .map(|(key, id)| (*key, *id))
+                        .collect();
+                    for (key, id) in expired {
+                        self.agent_record_receipt_versions.remove(&key);
+                        self.agent_record_receipts.remove(&id);
+                    }
                 }
                 Effect::InsertPending(pending) => {
                     for rows in self.reservation_claims_map.values_mut() {

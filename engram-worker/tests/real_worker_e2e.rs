@@ -302,6 +302,11 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["identity-log", "claim"],
     ),
     (
+        "agent_record_routes_and_retry_bound",
+        agent_record_routes_and_retry_bound,
+        &["record"],
+    ),
+    (
         "agent_sync_caps_and_pages",
         agent_sync_caps_and_pages,
         &["identity-log", "claim"],
@@ -4028,6 +4033,7 @@ fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "recovery",
         "identity-log",
         "claim",
+        "record",
     ]);
     let covered = ROUTE_TRIALS
         .iter()
@@ -7565,6 +7571,40 @@ impl AgentClient {
             .unwrap(),
         }
     }
+    fn record(
+        &self,
+        id: u8,
+        expected_version: u64,
+        row_key: [u8; 32],
+        body: &[u8],
+    ) -> engram_core::agent_sync::RecordMutationRequest {
+        use engram_core::agent_sync::*;
+        let request_id = [id; 16];
+        RecordMutationRequest {
+            request_id,
+            digest: StableKeys::from_epoch_zero(Some(&[0x42; 32]))
+                .unwrap()
+                .request_digest(&DigestRequest::Record {
+                    id: &request_id,
+                    signer: &self.account.pseudonym,
+                    expected_version,
+                    row_key: &row_key,
+                    body,
+                })
+                .unwrap(),
+            envelope: seal_record(
+                RecordHeader {
+                    common: self.common(),
+                    row_key,
+                    version: expected_version + 1,
+                },
+                body,
+                &[0x42; 32],
+                &self.account.device,
+            )
+            .unwrap(),
+        }
+    }
     fn url(&self, path: &str) -> String {
         format!("{}/a/{}/{}", self.base, hex(&self.account.id), path)
     }
@@ -10647,5 +10687,217 @@ fn stale_purge_followup_cannot_fence_reenrolled_account(
         Some("1"),
         "new-account ownership rows survive stale purge"
     );
+    Ok(())
+}
+
+fn agent_record_routes_and_retry_bound(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::agent_sync::*;
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0xb7)?;
+    let key = [0x81; 32];
+    let path = format!("record/{}", hex(&key));
+    assert_equal(
+        a.get(&path)?,
+        serde_json::json!({"version":0}),
+        "absent record",
+    )?;
+    for route in [&path, "record/read_many", "record/cas"] {
+        let builder = if route == path {
+            a.http.get(a.url(route))
+        } else {
+            a.http.post(a.url(route)).body("{}")
+        };
+        let reply = send_http(builder.bearer_auth(a.account.client.account_jwt()))?;
+        assert_response(&reply, 403, "record refuses account JWT")?;
+        assert_equal(
+            reply.json()?["code"].clone(),
+            serde_json::json!("device_token_required"),
+            "JWT denial",
+        )?;
+    }
+    let malformed = send_http(
+        a.http
+            .get(a.url("record/not-hex"))
+            .bearer_auth(a.account.client.worker_token().unwrap()),
+    )?;
+    assert_response(&malformed, 422, "invalid row key")?;
+    let first = a.record(1, 0, key, b"first");
+    agent_reply(
+        a.send("record/cas", first.encode())?,
+        200,
+        "version",
+        serde_json::json!(1),
+    )?;
+    let confirmed = a.get(&path)?;
+    let wire = decode_hex(confirmed["envelope"].as_str().ok_or("missing envelope")?)?;
+    assert_equal(
+        open_record(
+            &RecordEnvelope::decode(&wire).map_err(|e| format!("{e:?}"))?,
+            &key,
+            1,
+            |_| Some([0x42; 32]),
+        )
+        .map_err(|e| format!("{e:?}"))?,
+        b"first".to_vec(),
+        "record body opens",
+    )?;
+    agent_reply(
+        a.send("record/cas", a.record(2, 1, key, b"").encode())?,
+        200,
+        "version",
+        serde_json::json!(2),
+    )?;
+    assert_equal(
+        a.send("record/cas", first.encode())?,
+        (200, serde_json::json!({"version":1,"replayed":true})),
+        "lost reply replay before version CAS",
+    )?;
+    agent_reply(
+        a.send(
+            "record/cas",
+            a.record(1, 0, [0x82; 32], b"different").encode(),
+        )?,
+        409,
+        "error",
+        serde_json::json!("id_reused"),
+    )?;
+    assert_equal(
+        a.send("record/cas", a.record(3, 0, key, b"stale").encode())?,
+        (
+            409,
+            serde_json::json!({"error":"version_moved","current_version":2,"author":hex(&a.account.pseudonym)}),
+        ),
+        "version moved metadata",
+    )?;
+    for version in 3..=65 {
+        agent_reply(
+            a.send(
+                "record/cas",
+                a.record(version as u8, version - 1, key, b"").encode(),
+            )?,
+            200,
+            "version",
+            serde_json::json!(version),
+        )?;
+    }
+    agent_reply(
+        a.send("record/cas", first.encode())?,
+        409,
+        "error",
+        serde_json::json!("version_moved"),
+    )?;
+    assert_equal(
+        a.send("record/cas", a.record(2, 1, key, b"").encode())?,
+        (200, serde_json::json!({"version":2,"replayed":true})),
+        "version two still remembered",
+    )?;
+    let mut tampered = a.record(66, 65, key, b"bad");
+    tampered.envelope.signature[0] ^= 1;
+    agent_reply(
+        a.send("record/cas", tampered.encode())?,
+        422,
+        "error",
+        serde_json::json!("verify_failed"),
+    )?;
+    let mut stale = a.record(66, 65, key, b"bad");
+    stale.envelope.header.common.control_head = [0; 32];
+    use ed25519_dalek::Signer;
+    stale.envelope.signature = a
+        .account
+        .device
+        .sign(&stale.envelope.signing_bytes())
+        .to_bytes();
+    agent_reply(
+        a.send("record/cas", stale.encode())?,
+        409,
+        "error",
+        serde_json::json!("control_head_stale"),
+    )?;
+    for count in [0, 65] {
+        agent_reply(
+            a.send(
+                "record/read_many",
+                serde_json::to_vec(&serde_json::json!({"row_keys":vec![hex(&key);count]})).unwrap(),
+            )?,
+            422,
+            "error",
+            serde_json::json!("invalid_request"),
+        )?;
+    }
+    let keys = serde_json::json!({"row_keys":[hex(&[0x82;32]),hex(&key),hex(&key)]});
+    let reply = send_http(
+        a.http
+            .post(a.url("record/read_many"))
+            .bearer_auth(a.account.client.worker_token().unwrap())
+            .header("content-type", "text/plain")
+            .body(keys.to_string()),
+    )?;
+    assert_response(&reply, 200, "read_many ignores content type")?;
+    let page = reply.json()?;
+    assert_equal(
+        page["rows"][0].clone(),
+        serde_json::json!({"version":0}),
+        "read order absent",
+    )?;
+    assert_equal(page["rows"][1].clone(), a.get(&path)?, "read order present")?;
+    assert_equal(
+        page["rows"][1].clone(),
+        page["rows"][2].clone(),
+        "duplicate keys",
+    )?;
+    assert_equal(
+        page["next"].clone(),
+        serde_json::Value::Null,
+        "complete page",
+    )?;
+    let large_key = [0x83; 32];
+    agent_reply(
+        a.send(
+            "record/cas",
+            a.record(100, 0, large_key, &vec![7; limits::RECORD_DATA_CAP])
+                .encode(),
+        )?,
+        200,
+        "version",
+        serde_json::json!(1),
+    )?;
+    let large_keys = serde_json::json!({"row_keys":vec![hex(&large_key);64]});
+    let (_, page) = a.send("record/read_many", large_keys.to_string().into_bytes())?;
+    assert_equal(
+        page["rows"].as_array().ok_or("rows missing")?.len(),
+        15,
+        "wire byte page bound",
+    )?;
+    assert_equal(
+        page["next"].clone(),
+        serde_json::json!(15),
+        "page next index",
+    )?;
+    let mut answered = 15;
+    while answered < 64 {
+        let (_, tail) = a.send(
+            "record/read_many",
+            serde_json::json!({"row_keys":vec![hex(&large_key);64-answered]})
+                .to_string()
+                .into_bytes(),
+        )?;
+        let count = tail["rows"].as_array().ok_or("tail rows missing")?.len();
+        assert_equal(count, (64 - answered).min(15), "re-request remainder size")?;
+        let next = if answered + count == 64 {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(count)
+        };
+        assert_equal(tail["next"].clone(), next, "re-request remainder next")?;
+        answered += count;
+    }
+    agent_reply(
+        a.send("record/cas", vec![0; limits::RECORD_BODY_CAP + 1])?,
+        413,
+        "error",
+        serde_json::json!("too_large"),
+    )?;
     Ok(())
 }
