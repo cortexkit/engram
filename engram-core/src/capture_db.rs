@@ -4,7 +4,9 @@
 //! content-defined chunking. PageDb reads pager-resolved pages through
 //! `sqlite_dbpage` on a `mode=ro` WAL connection, verifies the assembled image,
 //! and seals position-addressed whole regions. Both paths keep plaintext only
-//! in a private staging subdirectory and delete it before returning.
+//! in a private staging subdirectory and delete it before returning. Both back
+//! up the database's free leaf pages as zeros, so bytes of rows a module
+//! deleted, which SQLite leaves in freed pages, never reach a backup.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -1902,13 +1904,262 @@ impl PageMapCache<'_> {
     }
 }
 
+// Free pages are backed up as zeros.
+//
+// SQLite leaves a deleted row's bytes in the page that held it when the page
+// joins the freelist (unless `secure_delete` is on), so copying free pages as
+// they are would carry data a module deleted into every backup until the
+// module compacts its file. The freelist is a chain of trunk pages; each trunk
+// names the next trunk and a list of leaf pages. SQLite never reads a leaf's
+// contents (it overwrites a leaf when it reuses it), so a leaf can be backed
+// up as zeros and the restored database is still valid. Trunk pages hold the
+// list itself and are always copied exactly.
+
+/// Offset in page 1 of the first freelist trunk page number.
+const FREELIST_TRUNK_OFFSET: usize = 32;
+/// Offset in page 1 of the total number of freelist pages, trunks and leaves.
+const FREELIST_COUNT_OFFSET: usize = 36;
+/// Offset in page 1 of the bytes reserved at the end of every page.
+const RESERVED_BYTES_OFFSET: usize = 20;
+
+/// A test's edit to one page the freelist walk reads, given its page number.
+#[cfg(test)]
+type PageTamper = Box<dyn Fn(u32, &mut Vec<u8>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test alter each page the freelist walk reads, before the walk
+    /// interprets it, to present an inconsistent freelist without corrupting
+    /// the database file itself.
+    static FREELIST_TAMPER: std::cell::RefCell<Option<PageTamper>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+/// The free leaf pages of one database snapshot, as 0-based page indexes
+/// (page number - 1), found by walking the freelist that page 1 names.
+///
+/// `read_page` returns the bytes of a page by its 1-based page number and must
+/// read the same snapshot `page_count` describes. The outer error is a failed
+/// read. The inner `Err` is the reason the walk does not add up (the header's
+/// count disagrees with what the chain holds, a page number is outside the
+/// database, a page appears twice, or a trunk's leaf count cannot fit its
+/// page); the caller then zeroes nothing, because zeroing a page that is not
+/// really free would corrupt every restore of this capture, while copying a
+/// free page only keeps its old bytes until the next capture.
+fn free_leaf_pages(
+    page_count: u64,
+    page_size: usize,
+    read_page: &mut dyn FnMut(u32) -> Result<Vec<u8>, DbCaptureError>,
+) -> Result<Result<BTreeSet<u32>, String>, DbCaptureError> {
+    let mut read = |page_number: u32| -> Result<Vec<u8>, DbCaptureError> {
+        #[allow(unused_mut)]
+        let mut page = read_page(page_number)?;
+        #[cfg(test)]
+        FREELIST_TAMPER.with(|tamper| {
+            if let Some(tamper) = tamper.borrow().as_ref() {
+                tamper(page_number, &mut page);
+            }
+        });
+        Ok(page)
+    };
+    if page_count == 0 {
+        return Ok(Ok(BTreeSet::new()));
+    }
+    let first = read(1)?;
+    if first.len() != page_size || page_size < 512 {
+        return Ok(Err(format!(
+            "page 1 is {} bytes, expected {page_size}",
+            first.len()
+        )));
+    }
+    let usable = page_size - usize::from(first[RESERVED_BYTES_OFFSET]);
+    // SQLite refuses databases whose usable page size is below 480 bytes.
+    if usable < 480 {
+        return Ok(Err(format!(
+            "usable page size {usable} is below SQLite's minimum"
+        )));
+    }
+    let expected = u64::from(be_u32(&first, FREELIST_COUNT_OFFSET));
+    let max_leaves = usable / 4 - 2;
+    // The page holding the file-locking bytes at offset 1 GiB is never used
+    // by SQLite, so it cannot be free either.
+    let lock_page = 0x4000_0000u64 / page_size as u64 + 1;
+    let in_range =
+        |page: u32| page >= 2 && u64::from(page) <= page_count && u64::from(page) != lock_page;
+
+    let mut seen = HashSet::new();
+    let mut leaves = BTreeSet::new();
+    let mut trunks = 0u64;
+    let mut trunk = be_u32(&first, FREELIST_TRUNK_OFFSET);
+    while trunk != 0 {
+        if !in_range(trunk) {
+            return Ok(Err(format!(
+                "trunk page {trunk} is outside the database's {page_count} pages"
+            )));
+        }
+        if !seen.insert(trunk) {
+            return Ok(Err(format!(
+                "trunk page {trunk} appears twice, so the trunk chain loops"
+            )));
+        }
+        trunks += 1;
+        let page = read(trunk)?;
+        if page.len() != page_size {
+            return Ok(Err(format!(
+                "trunk page {trunk} is {} bytes, expected {page_size}",
+                page.len()
+            )));
+        }
+        let count = be_u32(&page, 4) as usize;
+        if count > max_leaves {
+            return Ok(Err(format!(
+                "trunk page {trunk} claims {count} leaves, more than the {max_leaves} it can hold"
+            )));
+        }
+        for slot in 0..count {
+            let leaf = be_u32(&page, 8 + 4 * slot);
+            if !in_range(leaf) {
+                return Ok(Err(format!(
+                    "leaf page {leaf} on trunk {trunk} is outside the database's {page_count} pages"
+                )));
+            }
+            if !seen.insert(leaf) {
+                return Ok(Err(format!(
+                    "leaf page {leaf} on trunk {trunk} appears twice in the freelist"
+                )));
+            }
+            leaves.insert(leaf - 1);
+        }
+        // Bound the walk by the header's count so a corrupt chain cannot run
+        // through every page of a large database before being refused.
+        if seen.len() as u64 > expected {
+            break;
+        }
+        trunk = be_u32(&page, 0);
+    }
+    if seen.len() as u64 != expected {
+        return Ok(Err(format!(
+            "page 1 counts {expected} free pages but the chain holds {trunks} trunks and {} leaves",
+            leaves.len()
+        )));
+    }
+    Ok(Ok(leaves))
+}
+
+/// Free leaves of the PageDb source, read inside the capture's read
+/// transaction through the pager view so they describe exactly the snapshot
+/// the sweep reads. An inconsistent freelist yields an empty set and one log
+/// line naming the entry and the reason.
+fn page_db_free_leaves(
+    transaction: &rusqlite::Transaction<'_>,
+    entry_id: &str,
+    page_count: usize,
+    page_size: usize,
+) -> Result<BTreeSet<u32>, DbCaptureError> {
+    let mut statement = transaction
+        .prepare("SELECT data FROM sqlite_dbpage WHERE pgno = ?1")
+        .map_err(|e| DbCaptureError::PageSweep(format!("prepare freelist read: {e}")))?;
+    let mut read_page = |page_number: u32| -> Result<Vec<u8>, DbCaptureError> {
+        statement
+            .query_row([page_number], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|e| {
+                DbCaptureError::PageSweep(format!("read freelist page {page_number}: {e}"))
+            })
+    };
+    Ok(
+        match free_leaf_pages(page_count as u64, page_size, &mut read_page)? {
+            Ok(leaves) => leaves,
+            Err(reason) => {
+                eprintln!(
+                    "engram: page-db capture {entry_id}: free pages copied as they are, not \
+                     zeroed, because the freelist does not add up: {reason}"
+                );
+                BTreeSet::new()
+            }
+        },
+    )
+}
+
+/// Zero the free leaf pages of a WholeDb snapshot file in place, returning
+/// how many were zeroed. The snapshot is engram's own private copy, so editing
+/// it never touches the module's database. An inconsistent freelist, or a
+/// snapshot that is not a single self-contained file, zeroes nothing and logs
+/// one line naming the entry and the reason.
+fn zero_snapshot_free_leaves(entry_id: &str, snapshot: &Path) -> Result<u64, DbCaptureError> {
+    let refuse = |reason: String| {
+        eprintln!(
+            "engram: whole-db capture {entry_id}: free pages copied as they are, not zeroed, \
+             because {reason}"
+        );
+        Ok(0)
+    };
+    // With a write-ahead log beside it the file alone is not the snapshot,
+    // and its freelist could be stale.
+    let mut wal = snapshot.as_os_str().to_os_string();
+    wal.push("-wal");
+    if Path::new(&wal).exists() {
+        return refuse("the snapshot still has a write-ahead log beside it".into());
+    }
+    let mut file = crate::private_fs::open_options()
+        .read(true)
+        .write(true)
+        .open(snapshot)?;
+    let mut header = [0u8; 100];
+    if file.read_exact(&mut header).is_err() {
+        return refuse("the snapshot is shorter than a database header".into());
+    }
+    // Bytes 16-17 hold the page size; the value 1 stands for 65536.
+    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536usize,
+        size => usize::from(size),
+    };
+    if !page_size.is_power_of_two() || !(512..=65_536).contains(&page_size) {
+        return refuse(format!("the header's page size {page_size} is invalid"));
+    }
+    let length = file.metadata()?.len();
+    if length % page_size as u64 != 0 {
+        return refuse(format!(
+            "the snapshot's {length} bytes are not a whole number of {page_size}-byte pages"
+        ));
+    }
+    let page_count = length / page_size as u64;
+    let mut read_page = |page_number: u32| -> Result<Vec<u8>, DbCaptureError> {
+        let mut page = vec![0u8; page_size];
+        file.seek(SeekFrom::Start(
+            (u64::from(page_number) - 1) * page_size as u64,
+        ))?;
+        file.read_exact(&mut page)?;
+        Ok(page)
+    };
+    let leaves = match free_leaf_pages(page_count, page_size, &mut read_page)? {
+        Ok(leaves) => leaves,
+        Err(reason) => return refuse(format!("the freelist does not add up: {reason}")),
+    };
+    let zeros = vec![0u8; page_size];
+    for &index in &leaves {
+        file.seek(SeekFrom::Start(u64::from(index) * page_size as u64))?;
+        file.write_all(&zeros)?;
+    }
+    file.flush()?;
+    Ok(leaves.len() as u64)
+}
+
 /// Hash a pager-consistent view without copying each page out of SQLite's row.
+///
+/// A page in `free_leaves` (0-based indexes) is digested as a zero page,
+/// because capture backs free leaves up as zeros; its bytes are not hashed.
 fn sweep_page_digests(
     transaction: &rusqlite::Transaction<'_>,
     page_count: usize,
     page_size: usize,
     head_map: Option<&MaterializedPageMap>,
+    free_leaves: &BTreeSet<u32>,
 ) -> Result<(Vec<[u8; 32]>, BTreeSet<u32>), DbCaptureError> {
+    let zero_digest = *blake3::hash(&vec![0u8; page_size]).as_bytes();
     let mut digests = Vec::with_capacity(page_count);
     let mut dirty = BTreeSet::new();
     let mut statement = transaction
@@ -1935,7 +2186,11 @@ fn sweep_page_digests(
             )));
         }
         let index = (number - 1) as u32;
-        let digest = *blake3::hash(page).as_bytes();
+        let digest = if free_leaves.contains(&index) {
+            zero_digest
+        } else {
+            *blake3::hash(page).as_bytes()
+        };
         digests.push(digest);
         if head_map
             .filter(|h| index < h.header.page_count)
@@ -1973,11 +2228,13 @@ fn contiguous_ranges(pages: &BTreeSet<u32>) -> usize {
 
 /// Copy only selected pages while the same read transaction is held. Sparse
 /// logical offsets let sealing read by page index without a second offset map.
+/// A selected page in `free_leaves` is written as zeros without being read.
 fn spool_page_ranges(
     transaction: &rusqlite::Transaction<'_>,
     path: &Path,
     selected: &BTreeSet<u32>,
     page_size: usize,
+    free_leaves: &BTreeSet<u32>,
 ) -> Result<std::io::BufReader<fs::File>, DbCaptureError> {
     let file = crate::private_fs::open_options()
         .create_new(true)
@@ -1986,12 +2243,22 @@ fn spool_page_ranges(
         .open(path)?;
     let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
     let mut next_offset = 0;
+    // Free leaves are backed up as zeros, so their bytes are never read.
+    let zeros = vec![0u8; page_size];
+    for &index in selected.intersection(free_leaves) {
+        let offset = u64::from(index) * page_size as u64;
+        if offset != next_offset {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        file.write_all(&zeros)?;
+        next_offset = offset + page_size as u64;
+    }
     // sqlite_dbpage seeks only for pgno equality. A BETWEEN query scans the
     // entire database, so repeating it for dirty ranges costs ranges × pages.
     let mut statement = transaction
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    for &index in selected {
+    for &index in selected.difference(free_leaves) {
         let mut rows = statement
             .query([u64::from(index) + 1])
             .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage copy: {e}")))?;
@@ -2144,8 +2411,9 @@ impl Staging<'_> {
                 fs::set_permissions(&snapshot_dir, fs::Permissions::from_mode(0o700))?;
             }
 
+            let free_leaves = page_db_free_leaves(&transaction, entry_id, page_count, page_size)?;
             let (page_digests, dirty_indices) =
-                sweep_page_digests(&transaction, page_count, page_size, head_map)?;
+                sweep_page_digests(&transaction, page_count, page_size, head_map, &free_leaves)?;
 
             let repack = match head_map {
                 Some(head) => plan_repack_selection(
@@ -2214,6 +2482,7 @@ impl Staging<'_> {
                 &snapshot_dir.join("pages"),
                 &pages_to_copy,
                 page_size,
+                &free_leaves,
             )?;
 
             transaction.commit().map_err(|error| {
@@ -2563,6 +2832,7 @@ impl Staging<'_> {
                 }),
                 selected_pages: pages_to_copy.len() as u32,
                 selected_ranges: contiguous_ranges(&pages_to_copy) as u32,
+                zeroed_pages: free_leaves.len() as u32,
                 read_transaction_hold,
             };
 
@@ -2595,9 +2865,9 @@ impl Staging<'_> {
     /// before returning, success or error).
     pub fn capture_whole_db(
         &self,
-        // Kept for the common database-capture API; the caller assigns entries,
-        // while a WholeDb item's path is always the single database filename.
-        _entry_id: &str,
+        // Names the entry in the log line; the caller assigns entries, while a
+        // WholeDb item's path is always the single database filename.
+        entry_id: &str,
         source_db: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
@@ -2614,9 +2884,13 @@ impl Staging<'_> {
         let result = (|| {
             let snap = snap_dir.join("db-snapshot");
             snapshot_db(source_db, &snap, crate::staging::CAPTURE_HOLD_DEADLINE)?;
+            // Zero before the integrity check, so the check covers the image
+            // that is actually chunked and uploaded.
+            let zeroed = zero_snapshot_free_leaves(entry_id, &snap)?;
             integrity_check(&snap)?;
             let mut item = self.stage_file(&snap, mint_object_id, dedup)?;
             item.mode = crate::staging::captured_mode(&fs::metadata(source_db)?);
+            eprintln!("engram: whole-db capture {entry_id} zeroed={zeroed}");
             Ok(vec![item])
         })();
 
@@ -4687,5 +4961,613 @@ mod tests {
             !st.dir.join("snapshot").exists(),
             "no plaintext residue on failure"
         );
+    }
+
+    /// Bytes of a deleted row that must never reach a backup.
+    const DELETED_MARKER: &[u8] = b"engram-deleted-row-marker-5f1c";
+
+    fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// A WAL database whose free pages still hold rows deleted from `gone`,
+    /// each carrying [`DELETED_MARKER`].
+    ///
+    /// The marker sits deep in each 12 KB value, past the part SQLite keeps
+    /// in the table's own pages, so it only ever lives in overflow pages, and
+    /// every one of those becomes a free leaf when its row is deleted. Two
+    /// `keep` rows are deleted first so the freelist already has a trunk page
+    /// without the marker when `gone` is emptied: SQLite starts a new trunk
+    /// only when the freelist is empty or its trunk is full, so every page
+    /// `gone` frees becomes a leaf. `secure_delete` is off, as it is by
+    /// default, so the freed pages keep their bytes. With
+    /// `checkpoint_after_delete` false the deletes are still in the WAL.
+    fn make_deleted_marker_db(path: &Path, checkpoint_after_delete: bool) -> Connection {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA page_size=4096;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 PRAGMA secure_delete=OFF;
+                 CREATE TABLE keep (id INTEGER PRIMARY KEY, v BLOB NOT NULL);
+                 CREATE TABLE gone (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for _ in 0..40 {
+            transaction
+                .execute("INSERT INTO keep (v) VALUES (?1)", [vec![b'K'; 6000]])
+                .unwrap();
+        }
+        let mut value = vec![b'x'; 12_000];
+        for offset in [5000, 9000] {
+            value[offset..offset + DELETED_MARKER.len()].copy_from_slice(DELETED_MARKER);
+        }
+        for _ in 0..120 {
+            transaction
+                .execute("INSERT INTO gone (v) VALUES (?1)", [&value])
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 DELETE FROM keep WHERE id <= 2;
+                 DELETE FROM gone WHERE id > 0;",
+            )
+            .unwrap();
+        if checkpoint_after_delete {
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        connection
+    }
+
+    /// Every page of the database as its connection sees it, WAL included.
+    fn dbpage_pages(connection: &Connection) -> Vec<Vec<u8>> {
+        let mut statement = connection
+            .prepare("SELECT data FROM sqlite_dbpage ORDER BY pgno")
+            .unwrap();
+        let pages = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        pages
+    }
+
+    /// Page numbers SQLite's `dbstat` view places in some table or index.
+    /// Every other page of these fixtures is on the freelist. This oracle is
+    /// independent of the freelist walk under test.
+    fn btree_pages(connection: &Connection) -> BTreeSet<u32> {
+        let mut statement = connection
+            .prepare("SELECT DISTINCT pageno FROM dbstat")
+            .unwrap();
+        let pages = statement
+            .query_map([], |row| row.get::<_, u32>(0))
+            .unwrap()
+            .collect::<Result<BTreeSet<_>, _>>()
+            .unwrap();
+        pages
+    }
+
+    fn freelist_count(connection: &Connection) -> u32 {
+        connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The freelist walk over a live connection's pager view.
+    fn walk_free_leaves(connection: &Connection) -> Result<BTreeSet<u32>, String> {
+        let (page_count, page_size) = read_page_geometry(connection).unwrap();
+        free_leaf_pages(page_count, page_size as usize, &mut |page_number| {
+            Ok(connection
+                .query_row(
+                    "SELECT data FROM sqlite_dbpage WHERE pgno = ?1",
+                    [page_number],
+                    |row| row.get(0),
+                )
+                .unwrap())
+        })
+        .unwrap()
+    }
+
+    /// Clears the freelist tamper hook when dropped, even if the test panics.
+    struct FreelistTamper;
+
+    impl Drop for FreelistTamper {
+        fn drop(&mut self) {
+            FREELIST_TAMPER.with(|tamper| tamper.borrow_mut().take());
+        }
+    }
+
+    fn tamper_freelist(tamper: impl Fn(u32, &mut Vec<u8>) + 'static) -> FreelistTamper {
+        FREELIST_TAMPER.with(|slot| *slot.borrow_mut() = Some(Box::new(tamper)));
+        FreelistTamper
+    }
+
+    fn add_to_be_u32(bytes: &mut [u8], offset: usize, delta: i64) {
+        let value = i64::from(be_u32(bytes, offset)) + delta;
+        bytes[offset..offset + 4].copy_from_slice(&(value as u32).to_be_bytes());
+    }
+
+    /// A restored database holds none of the deleted rows, is valid, keeps the
+    /// source's freelist, and differs from the source only in free pages, which
+    /// it holds as zeros.
+    ///
+    /// The online-backup API behind WholeDb rewrites header fields of page 1
+    /// (such as the change counter), so with `header_rewritten` page 1 is
+    /// compared only on the freelist fields this change depends on.
+    fn assert_restored_without_deleted_rows(
+        restored: &Path,
+        source: &Connection,
+        header_rewritten: bool,
+    ) {
+        let bytes = fs::read(restored).unwrap();
+        assert!(
+            !holds(&bytes, DELETED_MARKER),
+            "a deleted row's bytes survive in the restored database"
+        );
+        let in_btrees = btree_pages(source);
+        let source_pages = dbpage_pages(source);
+        assert_eq!(bytes.len(), source_pages.len() * 4096);
+        for (index, (restored_page, source_page)) in
+            bytes.chunks(4096).zip(&source_pages).enumerate()
+        {
+            if index == 0 && header_rewritten {
+                let freelist_fields = FREELIST_TRUNK_OFFSET..FREELIST_COUNT_OFFSET + 4;
+                assert_eq!(
+                    restored_page[freelist_fields.clone()],
+                    source_page[freelist_fields]
+                );
+                continue;
+            }
+            if restored_page != source_page.as_slice() {
+                let page_number = index as u32 + 1;
+                assert!(
+                    !in_btrees.contains(&page_number),
+                    "page {page_number} belongs to a table but was not restored exactly"
+                );
+                assert!(
+                    restored_page.iter().all(|byte| *byte == 0),
+                    "free page {page_number} was restored as neither its own bytes nor zeros"
+                );
+            }
+        }
+        let connection = Connection::open(restored).unwrap();
+        let check: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(freelist_count(&connection), freelist_count(source));
+        let kept: u32 = connection
+            .query_row("SELECT COUNT(*) FROM keep", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 38);
+    }
+
+    fn page_db_restore_holds_no_deleted_rows(checkpoint_after_delete: bool) {
+        let tmp = tempdir("deleted-rows");
+        let db = tmp.join("live.db");
+        let source = make_deleted_marker_db(&db, checkpoint_after_delete);
+        // The deleted rows' bytes are still in the source, both in its file
+        // and in the pager view a capture reads.
+        assert!(holds(&fs::read(&db).unwrap(), DELETED_MARKER));
+        assert!(holds(&dbpage_pages(&source).concat(), DELETED_MARKER));
+        let st = staging(&[0x74; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        let restored = tmp.join("restored.db");
+        crate::restore::restore_page_db(&StagedPageSource(&st), &capture.map_tip, &restored)
+            .unwrap();
+        assert_restored_without_deleted_rows(&restored, &source, false);
+        // The fixture's freelist has a single trunk, so every other free
+        // page is a leaf.
+        assert_eq!(capture.status.zeroed_pages, freelist_count(&source) - 1);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn page_db_restore_holds_no_deleted_rows_while_the_deletes_are_in_the_wal() {
+        page_db_restore_holds_no_deleted_rows(false);
+    }
+
+    #[test]
+    fn page_db_restore_holds_no_deleted_rows_after_a_checkpoint() {
+        page_db_restore_holds_no_deleted_rows(true);
+    }
+
+    fn reassemble_whole_db(st: &Staging<'_>, items: &[StagedItem], dest: &Path) {
+        assert_eq!(items.len(), 1);
+        let mut bytes = Vec::new();
+        for chunk in &items[0].chunks {
+            bytes.extend_from_slice(&st.read_chunk(chunk).unwrap());
+        }
+        fs::write(dest, bytes).unwrap();
+    }
+
+    #[test]
+    fn whole_db_restore_holds_no_deleted_rows() {
+        let tmp = tempdir("whole-deleted-rows");
+        let db = tmp.join("live.db");
+        let source = make_deleted_marker_db(&db, false);
+        assert!(holds(&dbpage_pages(&source).concat(), DELETED_MARKER));
+        let st = staging(&[0x75; 32], &tmp.join("stage"));
+        let items = st
+            .capture_whole_db("mod/db", &db, &mut seq_ids(), None)
+            .unwrap();
+        let restored = tmp.join("restored.db");
+        reassemble_whole_db(&st, &items, &restored);
+        assert_restored_without_deleted_rows(&restored, &source, true);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn free_page_churn_uploads_no_new_slabs_for_pages_that_stay_free() {
+        let tmp = tempdir("free-churn");
+        let db = tmp.join("live.db");
+        let source = make_deleted_marker_db(&db, true);
+        let st = staging(&[0x76; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let leaves_before = walk_free_leaves(&source).unwrap();
+        let pages_before = dbpage_pages(&source);
+        let first = st.capture_page_db("db", &db, &mut ids, None).unwrap();
+        let head = materialize_page_map(&first.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+
+        // New rows take their pages from the freelist and deleting them frees
+        // those pages again, now holding these rows' bytes.
+        let transaction = source.unchecked_transaction().unwrap();
+        for _ in 0..60 {
+            transaction
+                .execute("INSERT INTO gone (v) VALUES (?1)", [vec![b'y'; 12_000]])
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        source.execute("DELETE FROM gone WHERE id > 0", []).unwrap();
+
+        let leaves_after = walk_free_leaves(&source).unwrap();
+        let pages_after = dbpage_pages(&source);
+        let stayed_free: BTreeSet<u32> =
+            leaves_before.intersection(&leaves_after).copied().collect();
+        assert!(
+            stayed_free
+                .iter()
+                .any(|&index| pages_before[index as usize] != pages_after[index as usize]),
+            "the fixture must change the bytes of pages that stay free"
+        );
+
+        let second = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        assert!(!second.status.is_base);
+        assert_eq!(second.status.repacked_slabs, 0);
+        let map = materialize_page_map(&second.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        let new_slabs: HashSet<_> = second.slabs_sealed.iter().map(|s| s.object_id).collect();
+        for index in &stayed_free {
+            let row = &map.rows[index];
+            assert!(
+                !new_slabs.contains(&row.slab.as_ref().unwrap().object_id),
+                "page {} stayed free but was uploaded again",
+                index + 1
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn an_inconsistent_freelist_zeroes_nothing_and_restores_the_source_exactly() {
+        let tmp = tempdir("freelist-fail-safe");
+        let db = tmp.join("live.db");
+        let source = make_deleted_marker_db(&db, true);
+        // Page 1 claims one more free page than the chain holds.
+        let _tamper = tamper_freelist(|page_number, bytes| {
+            if page_number == 1 {
+                add_to_be_u32(bytes, FREELIST_COUNT_OFFSET, 1);
+            }
+        });
+        let st = staging(&[0x77; 32], &tmp.join("stage"));
+        let capture = st.capture_page_db("db", &db, &mut seq_ids(), None).unwrap();
+        assert_eq!(
+            capture.status.zeroed_pages, 0,
+            "an inconsistent freelist must zero nothing"
+        );
+        let restored = tmp.join("restored.db");
+        crate::restore::restore_page_db(&StagedPageSource(&st), &capture.map_tip, &restored)
+            .unwrap();
+        assert!(
+            fs::read(&restored).unwrap() == fs::read(&db).unwrap(),
+            "a capture that zeroed nothing must restore the source byte for byte"
+        );
+
+        // WholeDb falls back the same way: the deleted rows' bytes are kept.
+        let items = st
+            .capture_whole_db("mod/db", &db, &mut seq_ids(), None)
+            .unwrap();
+        let whole = tmp.join("whole.db");
+        reassemble_whole_db(&st, &items, &whole);
+        assert!(holds(&fs::read(&whole).unwrap(), DELETED_MARKER));
+        drop(source);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn the_freelist_walk_refuses_every_inconsistency() {
+        let tmp = tempdir("freelist-walk");
+        let db = tmp.join("live.db");
+        let source = make_deleted_marker_db(&db, true);
+        let leaves = walk_free_leaves(&source).unwrap();
+        assert_eq!(leaves.len() as u32, freelist_count(&source) - 1);
+        let (page_count, _) = read_page_geometry(&source).unwrap();
+        let page_count = page_count as i64;
+        let first_page = dbpage_pages(&source).swap_remove(0);
+        let trunk = be_u32(&first_page, FREELIST_TRUNK_OFFSET);
+
+        type Tamper = PageTamper;
+        let on_trunk = |edit: fn(&mut Vec<u8>)| -> Tamper {
+            Box::new(move |page_number, bytes| {
+                if page_number == trunk {
+                    edit(bytes)
+                }
+            })
+        };
+        let cases: Vec<(&str, Tamper, &str)> = vec![
+            (
+                "header counts one page too many",
+                Box::new(|page_number, bytes: &mut Vec<u8>| {
+                    if page_number == 1 {
+                        add_to_be_u32(bytes, FREELIST_COUNT_OFFSET, 1);
+                    }
+                }),
+                "counts",
+            ),
+            (
+                "header counts one page too few",
+                Box::new(|page_number, bytes: &mut Vec<u8>| {
+                    if page_number == 1 {
+                        add_to_be_u32(bytes, FREELIST_COUNT_OFFSET, -1);
+                    }
+                }),
+                "counts",
+            ),
+            (
+                "trunk chain loops",
+                Box::new(move |page_number, bytes: &mut Vec<u8>| {
+                    if page_number == trunk {
+                        bytes[0..4].copy_from_slice(&trunk.to_be_bytes());
+                    }
+                }),
+                "loops",
+            ),
+            (
+                "leaf past the end of the database",
+                Box::new(move |page_number, bytes: &mut Vec<u8>| {
+                    if page_number == trunk {
+                        bytes[8..12].copy_from_slice(&((page_count + 1) as u32).to_be_bytes());
+                    }
+                }),
+                "outside",
+            ),
+            (
+                "leaf names page 1",
+                on_trunk(|bytes| bytes[8..12].copy_from_slice(&1u32.to_be_bytes())),
+                "outside",
+            ),
+            (
+                "leaf repeats",
+                on_trunk(|bytes| {
+                    let first = bytes[8..12].to_vec();
+                    bytes[12..16].copy_from_slice(&first);
+                }),
+                "twice",
+            ),
+            (
+                "trunk claims more leaves than fit",
+                on_trunk(|bytes| bytes[4..8].copy_from_slice(&2000u32.to_be_bytes())),
+                "can hold",
+            ),
+        ];
+        for (name, tamper, expected) in cases {
+            let _tamper = tamper_freelist(tamper);
+            let reason = walk_free_leaves(&source).expect_err(name);
+            assert!(
+                reason.contains(expected),
+                "{name}: refusal {reason:?} does not say {expected:?}"
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Bytes a capture's items would upload: every distinct object staged by
+    /// this capture, at its sealed size.
+    fn staged_upload_bytes(items: &[StagedItem]) -> u64 {
+        let mut objects = HashMap::new();
+        for chunk in items
+            .iter()
+            .flat_map(|item| item.chunks.iter().chain(&item.closure_only))
+            .filter(|chunk| chunk.staged_locally)
+        {
+            objects.insert(chunk.object_id, chunk.wire_len.unwrap_or(chunk.raw_len));
+        }
+        objects.values().sum()
+    }
+
+    /// Text shaped like a module's stored messages: words from a small
+    /// vocabulary, so it compresses about as well as real rows do.
+    fn message_text(seed: &mut u64, bytes: usize) -> String {
+        const WORDS: &[&str] = &[
+            "the",
+            "session",
+            "context",
+            "tool",
+            "result",
+            "agent",
+            "file",
+            "error",
+            "memory",
+            "connection",
+            "revoked",
+            "request",
+            "response",
+            "token",
+            "page",
+            "database",
+            "capture",
+            "restore",
+            "engram",
+            "plexus",
+            "module",
+            "value",
+        ];
+        let mut text = String::with_capacity(bytes + 16);
+        while text.len() < bytes {
+            *seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            text.push_str(WORDS[(*seed >> 33) as usize % WORDS.len()]);
+            text.push_str(if (*seed >> 20).is_multiple_of(11) {
+                "; "
+            } else {
+                " "
+            });
+            // Now and then a unique hex token, standing in for the ids and hashes
+            // real rows carry, which do not compress.
+            if (*seed >> 13).is_multiple_of(7) {
+                text.push_str(&format!("{:x} ", *seed >> 16));
+            }
+        }
+        text
+    }
+
+    /// One capture with or without free-page zeroing. Zeroing is turned off
+    /// through the test hook by raising page 1's free-page count by one, so
+    /// the freelist walk finds fewer pages than the header claims and the
+    /// capture falls back to copying every page exactly as captures did
+    /// before zeroing existed. Prints the zeroed
+    /// pages, the capture times and the upload sizes of a Base capture, of a
+    /// Patch after free-page churn, and of a WholeDb capture.
+    fn measure_free_page_zeroing(db: &Path, stage: &Path, zero: bool) {
+        let _tamper = (!zero).then(|| {
+            tamper_freelist(|page_number, bytes| {
+                if page_number == 1 {
+                    add_to_be_u32(bytes, FREELIST_COUNT_OFFSET, 1);
+                }
+            })
+        });
+        let label = if zero { "new (zeroed)" } else { "old (copied)" };
+        let st = staging(&[0x78; 32], stage);
+        let mut ids = seq_ids();
+        let started = Instant::now();
+        let base = st.capture_page_db("db", db, &mut ids, None).unwrap();
+        let base_time = started.elapsed();
+        let head = materialize_page_map(&base.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+
+        // Churn: rows written then deleted, as a session store does daily.
+        let connection = Connection::open(db).unwrap();
+        let mut seed = 0xC0FFEE;
+        let transaction = connection.unchecked_transaction().unwrap();
+        for session in 0..20_000 {
+            transaction
+                .execute(
+                    "INSERT INTO messages (session, body) VALUES (?1, ?2)",
+                    (1_000_000 + session, message_text(&mut seed, 3000)),
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute("DELETE FROM messages WHERE session >= 1000000", [])
+            .unwrap();
+        drop(connection);
+
+        let started = Instant::now();
+        let patch = st.capture_page_db("db", db, &mut ids, Some(&head)).unwrap();
+        let patch_time = started.elapsed();
+        let started = Instant::now();
+        let whole = st.capture_whole_db("whole", db, &mut ids, None).unwrap();
+        let whole_time = started.elapsed();
+        eprintln!(
+            "{label}: pages={} zeroed={} | base {base_time:?} upload={} bytes | \
+             churn patch {patch_time:?} slabs_written={} upload={} bytes | \
+             whole-db {whole_time:?} upload={} bytes",
+            base.status.page_count,
+            base.status.zeroed_pages,
+            staged_upload_bytes(&base.items),
+            patch.status.slabs_written,
+            staged_upload_bytes(&patch.items),
+            staged_upload_bytes(&whole),
+        );
+    }
+
+    #[test]
+    #[ignore = "about 1 GiB delete-churn measurement; run explicitly with --ignored --nocapture"]
+    fn free_page_zeroing_one_gib_measurement() {
+        let tmp = tempdir("free-page-measurement");
+        let built = tmp.join("built.db");
+        let connection = Connection::open(&built).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA page_size=4096;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, session INTEGER NOT NULL,
+                     body TEXT NOT NULL);
+                 CREATE INDEX messages_session ON messages (session);",
+            )
+            .unwrap();
+        let mut seed = 0x5EED;
+        let started = Instant::now();
+        // About 1.1 GiB of rows, then 40% of them deleted across the whole
+        // file, modelling the file a store is left with after it purges old
+        // sessions without compacting.
+        let transaction = connection.unchecked_transaction().unwrap();
+        for row in 0..380_000u32 {
+            let bytes = 1500 + (row as usize * 7919) % 4500;
+            transaction
+                .execute(
+                    "INSERT INTO messages (session, body) VALUES (?1, ?2)",
+                    (row / 40, message_text(&mut seed, bytes)),
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM messages WHERE session % 5 IN (1, 3);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        let file_bytes = fs::metadata(&built).unwrap().len();
+        eprintln!(
+            "built {file_bytes} bytes, {} free pages, in {:?}",
+            freelist_count(&connection),
+            started.elapsed()
+        );
+        drop(connection);
+        for zero in [false, true] {
+            let db = tmp.join("measured.db");
+            fs::copy(&built, &db).unwrap();
+            // Page-db capture refuses a WAL database without its -wal file,
+            // because it could not see commits not yet checkpointed. The copy
+            // has none: SQLite deletes it when the last connection closes. A
+            // read through a connection recreates it, and keeping that
+            // connection open keeps it present while the captures run.
+            let keeper = Connection::open(&db).unwrap();
+            keeper
+                .query_row("SELECT COUNT(*) FROM messages", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            let stage = tmp.join("stage");
+            measure_free_page_zeroing(&db, &stage, zero);
+            drop(keeper);
+            fs::remove_dir_all(&stage).unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = fs::remove_file(tmp.join(format!("measured.db{suffix}")));
+            }
+        }
+        fs::remove_dir_all(tmp).unwrap();
     }
 }

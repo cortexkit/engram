@@ -23,14 +23,14 @@ file = "engram-core/src/capture_db.rs"
 old = '''    let mut statement = transaction
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    for &index in selected {
+    for &index in selected.difference(free_leaves) {
         let mut rows = statement
             .query([u64::from(index) + 1])'''
 new = '''    // NON-VACUITY BREAK
     let mut statement = transaction
         .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    let mut indices = selected.iter().copied().peekable();
+    let mut indices = selected.difference(free_leaves).copied().peekable();
     while let Some(start) = indices.next() {
         let mut end = start;
         while indices.peek().is_some_and(|next| Some(*next) == end.checked_add(1)) {
@@ -45,6 +45,68 @@ target = "--lib"
 select = "expected"
 expect_red = ["capture_db::tests::page_db_scattered_copy_has_linear_vm_work_and_restores_exact_bytes"]
 expect_message = "dbpage copy must use linear VM work"
+
+[[control]]
+id = "page-db-free-leaves-zeroed"
+guards = "PageDb capture backs free leaf pages up as zeros, so deleted rows' bytes never reach a restore, whether the deletes are in the WAL or checkpointed"
+file = "engram-core/src/capture_db.rs"
+old = '''            Ok(leaves) => leaves,
+            Err(reason) => {'''
+new = '''            Ok(_) => BTreeSet::new(), // NON-VACUITY BREAK
+            Err(reason) => {'''
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = [
+  "capture_db::tests::page_db_restore_holds_no_deleted_rows_while_the_deletes_are_in_the_wal",
+  "capture_db::tests::page_db_restore_holds_no_deleted_rows_after_a_checkpoint",
+]
+expect_message = "a deleted row's bytes survive in the restored database"
+
+[[control]]
+id = "whole-db-free-leaves-zeroed"
+guards = "WholeDb capture zeroes the free leaf pages of its private snapshot before chunking"
+file = "engram-core/src/capture_db.rs"
+old = '''        file.seek(SeekFrom::Start(u64::from(index) * page_size as u64))?;
+        file.write_all(&zeros)?;'''
+new = '''        let _ = (&zeros, index); // NON-VACUITY BREAK'''
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::whole_db_restore_holds_no_deleted_rows"]
+expect_message = "a deleted row's bytes survive in the restored database"
+
+[[control]]
+id = "freelist-walk-fail-safe"
+guards = "A freelist whose walk disagrees with page 1's free-page count zeroes nothing, so the capture restores the source byte for byte"
+file = "engram-core/src/capture_db.rs"
+old = "    if seen.len() as u64 != expected {"
+new = "    if false && seen.len() as u64 != expected { // NON-VACUITY BREAK"
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::an_inconsistent_freelist_zeroes_nothing_and_restores_the_source_exactly"]
+expect_message = "an inconsistent freelist must zero nothing"
+
+[[control]]
+id = "free-leaf-digest-substitution"
+guards = "The PageDb sweep digests a free leaf as a zero page, matching the zeros spooled for it, so the capture neither refuses itself nor re-uploads free-page churn"
+file = "engram-core/src/capture_db.rs"
+old = "        let digest = if free_leaves.contains(&index) {"
+new = "        let digest = if false && free_leaves.contains(&index) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::free_page_churn_uploads_no_new_slabs_for_pages_that_stay_free"]
+expect_message = "DigestMismatch"
 
 [[control]]
 id = "publish-immutable-put-server-retry"
@@ -1963,6 +2025,282 @@ target = "--lib"
 select = "expected"
 expect_red = ["session_sql_state::sql_fact_row_tests::rollback_outbox_writes_repair_and_keep_pending_index_in_bounded_pages"]
 expect_message = "rollback writes must keep pending reads equal to the memory oracle"
+
+[[control]]
+id = "record-row-key-label"
+guards = "Record row keys derive under engram/record/v1/row-key, so a record never shares a cloud row with a claim of equal subject text"
+file = "engram-core/src/agent_sync.rs"
+old = 'const RECORD_ROW_KEY_INFO: &[u8] = b"engram/record/v1/row-key";'
+new = 'const RECORD_ROW_KEY_INFO: &[u8] = b"engram/agent-claim/v1/row-key"; // NON-VACUITY BREAK'
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_and_claim_row_keys_are_separate"]
+expect_message = "record row keys must use the engram/record/v1/row-key label"
+
+[[control]]
+id = "record-seal-key-label"
+guards = "Record bodies are sealed under a key separate from the identity-log and claim seal keys"
+file = "engram-core/src/agent_sync.rs"
+old = 'const RECORD_SEAL_KEY_INFO: &[u8] = b"engram/record/v1/seal";'
+new = 'const RECORD_SEAL_KEY_INFO: &[u8] = b"engram/agent-claim/v1/seal"; // NON-VACUITY BREAK'
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::derived_keys_are_pairwise_separated"]
+expect_message = "share a purpose"
+
+[[control]]
+id = "record-signature-domain"
+guards = "A record signature covers the engram/record/v1 label and never verifies as an identity-log entry, claim, control record or signed request"
+file = "engram-core/src/agent_sync.rs"
+old = 'pub const RECORD_DOMAIN: &[u8] = b"engram/record/v1";'
+new = 'pub const RECORD_DOMAIN: &[u8] = b"engram/agent-claim/v1"; // NON-VACUITY BREAK'
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_signature_domain_separation_both_directions"]
+expect_message = "a record signature verified under"
+
+[[control]]
+id = "record-digest-discriminator"
+guards = "Record request digests start with discriminator 3, apart from Append (0) and the claim kinds (1, 2)"
+file = "engram-core/src/agent_sync.rs"
+old = '''                out.push(3);'''
+new = '''                out.push(0); // NON-VACUITY BREAK'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_digest_preimage_is_pinned"]
+expect_message = "record digest preimage must be discriminator 3 then its inputs"
+
+[[control]]
+id = "record-digest-covers-row-key"
+guards = "A record request digest covers the row key, so a write_id reused on another subject refuses id_reused instead of replaying"
+file = "engram-core/src/agent_sync.rs"
+old = '''                out.extend_from_slice(*row_key);
+                put_bytes(&mut out, body);'''
+new = '''                put_bytes(&mut out, body); // NON-VACUITY BREAK: row key not digested'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_digest_changes_with_each_covered_field"]
+expect_message = "the record digest ignores row_key"
+
+[[control]]
+id = "record-digest-body-cap"
+guards = "A record request digest refuses a body over 64 KiB"
+file = "engram-core/src/agent_sync.rs"
+old = '''                cap(body.len(), limits::RECORD_DATA_CAP, "body")?;
+                out.push(3);'''
+new = '''                cap(body.len(), limits::RECORD_DATA_CAP + 1, "body")?; // NON-VACUITY BREAK
+                out.push(3);'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_digest_preimage_is_pinned"]
+expect_message = "an over-cap digest body must refuse too_large"
+
+[[control]]
+id = "record-open-binds-row-and-version"
+guards = "A validly signed record of another subject or version, served in place of the requested one, refuses verify_failed"
+file = "engram-core/src/agent_sync.rs"
+old = "if envelope.header.row_key != *row_key || envelope.header.version != version {"
+new = "if false /* NON-VACUITY BREAK */ && (envelope.header.row_key != *row_key || envelope.header.version != version) {"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_from_another_subject_or_version_refuses_verify_failed"]
+expect_message = "another subject's record must refuse verify_failed"
+
+[[control]]
+id = "record-open-verifies-signature"
+guards = "Opening a record verifies its signature first, so a swapped ciphertext refuses verify_failed rather than decrypt_failed"
+file = "engram-core/src/agent_sync.rs"
+old = '''    envelope.verify_signature()?;
+    if envelope.header.row_key != *row_key'''
+new = '''    // NON-VACUITY BREAK: signature not checked
+    if envelope.header.row_key != *row_key'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_from_another_subject_or_version_refuses_verify_failed"]
+expect_message = "a swapped ciphertext must refuse verify_failed"
+
+[[control]]
+id = "record-aead-binds-row-and-version"
+guards = "The sealed body's associated data names its row key and version, so a member re-signing it under another row refuses decrypt_failed"
+file = "engram-core/src/agent_sync.rs"
+old = '''        out.extend_from_slice(&self.row_key);
+        out.extend_from_slice(&self.version.to_le_bytes());'''
+new = '''        // NON-VACUITY BREAK: row key and version left out of the associated data'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::member_resigned_record_refuses_decrypt_failed"]
+expect_message = "a re-signed record moved to another row must fail AEAD"
+
+[[control]]
+id = "record-subject-empty"
+guards = "An empty record subject is refused"
+file = "engram-core/src/agent_sync.rs"
+old = '''        if value.is_empty() {
+            return Err(Error::InvalidSubject);'''
+new = '''        if false && value.is_empty() { // NON-VACUITY BREAK
+            return Err(Error::InvalidSubject);'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_subject_bounds"]
+expect_message = "an empty subject must refuse"
+
+[[control]]
+id = "record-subject-cap"
+guards = "A record subject over 256 bytes refuses too_large"
+file = "engram-core/src/agent_sync.rs"
+old = 'cap(value.len(), limits::RECORD_SUBJECT_CAP, "subject")?;'
+new = 'cap(value.len(), limits::RECORD_SUBJECT_CAP + 1, "subject")?; // NON-VACUITY BREAK'
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_subject_bounds"]
+expect_message = "a 257-byte subject must refuse too_large"
+
+[[control]]
+id = "record-stable-keys-need-epoch-zero"
+guards = "Record row-key and digest keys refuse key_unavailable when the epoch-0 key is missing, rather than deriving from anything else"
+file = "engram-core/src/agent_sync.rs"
+old = "let bmk = epoch_zero.ok_or(Error::KeyUnavailable)?;"
+new = "let bmk = epoch_zero.unwrap_or(&[0; 32]); // NON-VACUITY BREAK"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_keys_come_from_epoch_zero"]
+expect_message = "missing epoch 0 must refuse key_unavailable"
+
+[[control]]
+id = "record-version-zero"
+guards = "Version 0 means no record, so no envelope may claim it"
+file = "engram-core/src/agent_sync.rs"
+old = "if self.common.envelope_version != ENVELOPE_VERSION || self.version == 0 {"
+new = "if self.common.envelope_version != ENVELOPE_VERSION /* NON-VACUITY BREAK */ {"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_version_zero_is_refused"]
+expect_message = "version 0 must refuse"
+
+[[control]]
+id = "record-seal-signer-match"
+guards = "seal_record refuses a header naming a signer other than the signing key"
+file = "engram-core/src/agent_sync.rs"
+old = "if header.common.signer != signer.verifying_key().to_bytes() {"
+new = "if false /* NON-VACUITY BREAK */ && header.common.signer != signer.verifying_key().to_bytes() {"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_seal_refuses_a_foreign_signer"]
+expect_message = "a header naming another signer must refuse"
+
+[[control]]
+id = "record-seal-body-cap"
+guards = "seal_record refuses a body over 64 KiB"
+file = "engram-core/src/agent_sync.rs"
+old = '''    cap(body.len(), limits::RECORD_DATA_CAP, "body")?;
+    header.validate()?;'''
+new = '''    cap(body.len(), limits::RECORD_DATA_CAP + 1, "body")?; // NON-VACUITY BREAK
+    header.validate()?;'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_body_caps_match_maximum_wire_request"]
+expect_message = "an over-cap body must refuse too_large"
+
+[[control]]
+id = "record-request-body-cap"
+guards = "A record CAS body over RECORD_BODY_CAP refuses too_large before decoding"
+file = "engram-core/src/agent_sync.rs"
+old = 'cap(wire.len(), limits::RECORD_BODY_CAP, "body")?;'
+new = 'cap(wire.len(), limits::RECORD_BODY_CAP + 1, "body")?; // NON-VACUITY BREAK'
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_request_round_trips_and_refuses_over_cap"]
+expect_message = "an over-cap record request must refuse too_large"
+
+[[control]]
+id = "record-ciphertext-cap"
+guards = "A record envelope whose ciphertext exceeds RECORD_CIPHERTEXT_CAP refuses too_large"
+file = "engram-core/src/agent_sync.rs"
+old = '''            .bytes(limits::RECORD_CIPHERTEXT_CAP, "ciphertext")?'''
+new = '''            .bytes(limits::RECORD_CIPHERTEXT_CAP + 1, "ciphertext")? // NON-VACUITY BREAK'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::record_request_round_trips_and_refuses_over_cap"]
+expect_message = "an over-cap record ciphertext must refuse too_large"
+
+[[control]]
+id = "identity-log-append-digest-pinned"
+guards = "The pinned identity-log Append digest vector catches any change to the Append digest inputs"
+file = "engram-core/src/agent_sync.rs"
+old = '''                out.push(0);'''
+new = '''                out.push(4); // NON-VACUITY BREAK'''
+test_file = "engram-core/tests/it/agent_sync_vectors.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--test it"
+select = "expected"
+expect_red = ["agent_sync_vectors::pinned_append_digest_is_unchanged"]
+expect_message = "identity-log Append digest moved"
+
+[[control]]
+id = "identity-log-request-vector-pinned"
+guards = "The pinned identity-log MutationRequest vector catches a moved identity-log seal label"
+file = "engram-core/src/agent_sync.rs"
+old = 'const LOG_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v1/seal";'
+new = 'const LOG_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v2/seal"; // NON-VACUITY BREAK'
+test_file = "engram-core/tests/it/agent_sync_vectors.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--test it"
+select = "expected"
+expect_red = ["agent_sync_vectors::pinned_identity_log_request_decodes_verifies_and_opens"]
+expect_message = "pinned envelope opens"
 
 [[control]]
 id = "session-wal-append-writes-index-row"
