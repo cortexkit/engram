@@ -17721,7 +17721,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_db_capture_log_line_names_the_entry_pages_dirty_ranges_and_read_hold() {
+    fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_and_read_hold() {
         let status = engram_core::staging::PageDbStatus {
             page_count: 2_418_432,
             seq: 7,
