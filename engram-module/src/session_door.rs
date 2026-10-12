@@ -1,0 +1,621 @@
+//! Participant byte streams named from the caller module identity supplied by
+//! the daemon's route binding, never from a request's stream parameter.
+
+use crate::{session, EngramState};
+use engram_store::{LeaseState, SessionRecordAppend};
+use serde_json::{json, Value};
+use subc_protocol::Principal;
+
+pub const SERVICE_ID: &str = "session-door";
+// Serialize the verifier's short lease-row updates with the independent
+// timer's re-acquire, so a newer fencing term is never overwritten.
+pub(crate) static VERIFY_LEASE_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub const METHODS: &[&str] = &[
+    "session.admit",
+    "session.read",
+    "session.cover",
+    "cut.seal",
+    "cut.abort",
+    "cut.handoff",
+    "cut.takeover",
+    "cut.accept",
+    "cut.status",
+    "cut.read",
+];
+type Result<T> = std::result::Result<T, Value>;
+fn refusal(code: &str) -> Value {
+    json!({"error":code})
+}
+fn storage(error: impl std::fmt::Display) -> Value {
+    json!({"error":"unavailable","message":error.to_string()})
+}
+fn route_error((code, message): (String, String)) -> Value {
+    json!({"error":code,"message":message})
+}
+fn number(params: &Value, name: &str) -> Result<u64> {
+    params[name]
+        .as_u64()
+        .ok_or_else(|| refusal("invalid_request"))
+}
+
+pub fn stream(principal: Option<&Principal>, scoped: bool) -> Result<String> {
+    let Some(Principal::Reserved { module_id }) = principal.filter(|_| !scoped) else {
+        return Err(refusal("caller_forbidden"));
+    };
+    let label = format!("reserved:{module_id}");
+    if label.len() > 64 {
+        return Err(json!({"error":"stream_label_too_long","cap":64}));
+    }
+    Ok(label)
+}
+
+pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
+    let value = serde_json::to_value(target).unwrap_or(Value::Null);
+    value["kind"] == "internal_service" && value["service_id"] == SERVICE_ID
+}
+
+fn payload_cap(stream: &str) -> usize {
+    session::writer::MAX_RECORD_BYTES - 17 - stream.len()
+}
+
+pub(crate) fn read_cache(
+    state: &EngramState,
+    ks: &crate::keystore::Keystore,
+    session_ref: [u8; 16],
+) -> std::result::Result<session::read_cache::ReadCache, (String, String)> {
+    let root = state
+        .keystore
+        .as_ref()
+        .map(|kf| kf.data_dir().to_path_buf())
+        .or_else(|| {
+            state
+                .connection_file_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("engram-cache-{}", std::process::id()))
+        });
+    Ok(session::read_cache::ReadCache::new(
+        root.join("session-read-cache"),
+        ks.account_id,
+        session_ref,
+    ))
+}
+
+fn offsets(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<Value> {
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let end = store
+        .session_stream_offsets(session_ref)
+        .map_err(storage)?
+        .get(stream)
+        .copied()
+        .unwrap_or(0);
+    let confirmed = crate::read_fold_journal(store, session_ref)
+        .map_err(storage)?
+        .confirmed_last_seq;
+    // Missing index history is unknown coverage, not an admission failure.
+    // Zero is the conservative wire lower bound until an indexed end is confirmed.
+    let cloud = store
+        .session_stream_covered_offset(session_ref, stream, confirmed)
+        .map_err(storage)?
+        .unwrap_or(0);
+    Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
+}
+
+/// Resolve only acquisition states. Active/uncertain holders remain locally
+/// writable offline; a token-bearing acquisition is imported by the scheduler.
+pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()> {
+    let store = state
+        .store
+        .as_ref()
+        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let lease = store
+        .get_lease_state(session_ref)
+        .map_err(storage)?
+        .map_or(LeaseState::Inactive, |row| row.state);
+    match lease {
+        LeaseState::Active | LeaseState::Uncertain => return Ok(()),
+        LeaseState::TakeoverVerify => return Err(refusal("lease_acquiring")),
+        LeaseState::Inactive | LeaseState::LocalOnly | LeaseState::AcquireAmbiguous => {}
+        _ => return Err(json!({"error":"lease_not_writable","state":format!("{lease:?}")})),
+    }
+    let ks = state
+        .enrollment()
+        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let ks = state
+        .enrollment()
+        .ok_or_else(|| refusal("lease_unavailable"))?;
+    let transport = session::lease_driver::CloudLeaseTransport {
+        target: target.clone(),
+        account_id: ks.account_id,
+        session_ref,
+        holder: ks.device_pseudonym,
+    };
+    let mut driver =
+        session::lease_driver::LeaseDriver::load(store, session_ref, transport).map_err(storage)?;
+    let mut acquired = if lease == LeaseState::AcquireAmbiguous {
+        driver.resume_acquire()
+    } else {
+        driver.acquire(false)
+    };
+    // A higher released/expired term is free, not evidence of a takeover.
+    if acquired.is_err()
+        && driver.state().lease == engram_core::cloud::session_lease::LeaseState::LocalOnly
+        && store
+            .lease_loss_cause(session_ref)
+            .map_err(storage)?
+            .is_none()
+    {
+        acquired = driver.acquire(false);
+    }
+    if acquired.is_err() {
+        if matches!(
+            acquired,
+            Err(session::lease_driver::DriverError::ForeignHolder)
+        ) {
+            return Err(refusal("lease_held_elsewhere"));
+        }
+        return Err(refusal(
+            if lease == LeaseState::AcquireAmbiguous
+                || matches!(acquired, Err(session::lease_driver::DriverError::Ambiguous))
+            {
+                "lease_acquiring"
+            } else {
+                "lease_unavailable"
+            },
+        ));
+    }
+    let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
+    match crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
+        .map_err(|_| refusal("lease_unavailable"))?
+    {
+        None => state
+            .complete_takeover_verify(&target, &ks, session_ref)
+            .map_err(route_error),
+        Some(_) => Err(refusal("lease_acquiring")),
+    }
+}
+
+pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
+    let session_ref = EngramState::session_ref(params).map_err(route_error)?;
+    match method {
+        "session.admit" => {
+            let from = number(params, "fromOffset")?;
+            let encoded = params["bytes"]
+                .as_str()
+                .ok_or_else(|| refusal("invalid_request"))?;
+            if encoded.len() > payload_cap(stream) * 2 {
+                return Err(json!({"error":"record_too_large","cap":payload_cap(stream)}));
+            }
+            let bytes = crate::hex_decode(encoded).ok_or_else(|| refusal("invalid_request"))?;
+            let lane = state.session_lane_for(session_ref);
+            let _lane = lane.lock().map_err(storage)?;
+            let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+            let end = store
+                .session_stream_offsets(session_ref)
+                .map_err(storage)?
+                .get(stream)
+                .copied()
+                .unwrap_or(0);
+            if from != end {
+                return Err(json!({"error":"offset_mismatch","expectedOffset":end}));
+            }
+            writable(state, session_ref)?;
+            match store
+                .append_session_record(
+                    session_ref,
+                    stream,
+                    Some(from),
+                    bytes.len() as u64,
+                    |offset| {
+                        session::records::encode(&session::records::Record {
+                            stream: stream.into(),
+                            offset,
+                            bytes: bytes.clone(),
+                        })
+                    },
+                )
+                .map_err(storage)?
+            {
+                SessionRecordAppend::Appended { .. } => offsets(state, session_ref, stream),
+                SessionRecordAppend::OffsetMismatch { expected_offset } => {
+                    Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
+                }
+            }
+        }
+        "session.cover" => {
+            let lane = state.session_lane_for(session_ref);
+            let _lane = lane.lock().map_err(storage)?;
+            let ks = state
+                .enrollment()
+                .ok_or_else(|| refusal("lease_unavailable"))?;
+            let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+                .ok_or_else(|| refusal("lease_unavailable"))?;
+            state
+                .drive_session_writer(&target, &ks, session_ref, false)
+                .map_err(route_error)?;
+            offsets(state, session_ref, stream)
+        }
+        "session.read" => read(state, session_ref, stream, params),
+        _ => Err(refusal("invalid_request")),
+    }
+}
+
+fn copy_range(
+    record: &session::records::Record,
+    stream: &str,
+    from: u64,
+    limit: usize,
+    out: &mut Vec<u8>,
+) {
+    if record.stream != stream || out.len() == limit {
+        return;
+    }
+    let end = record.offset + record.bytes.len() as u64;
+    let next = from + out.len() as u64;
+    if next >= record.offset && next < end {
+        let start = (next - record.offset) as usize;
+        let count = (limit - out.len()).min(record.bytes.len() - start);
+        out.extend_from_slice(&record.bytes[start..start + count]);
+    }
+}
+
+fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value) -> Result<Value> {
+    let from = number(params, "fromOffset")?;
+    let limit =
+        usize::try_from(number(params, "limit")?).map_err(|_| refusal("invalid_request"))?;
+    if limit > payload_cap(stream) {
+        return Err(json!({"error":"record_too_large","cap":payload_cap(stream)}));
+    }
+    // A cut-bound read must not fall back to an unbounded live stream.
+    if params.get("cutId").is_some() {
+        return Err(refusal("not_found"));
+    }
+    let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+    let mut end = store
+        .session_stream_offsets(session_ref)
+        .map_err(storage)?
+        .get(stream)
+        .copied()
+        .unwrap_or(0);
+    let mut bytes = Vec::new();
+    let local_end = store.session_wal_watermark(session_ref).map_err(storage)?;
+    // WAL reads are slab-bounded too: no read allocates the container's backlog.
+    for seq in 1..=local_end {
+        let raw = store
+            .read_session_wal(session_ref, seq, seq)
+            .map_err(storage)?;
+        for record in session::records::decode(&raw).map_err(storage)? {
+            copy_range(&record, stream, from, limit, &mut bytes);
+        }
+        if bytes.len() == limit {
+            break;
+        }
+    }
+    let requested = end.saturating_sub(from).min(limit as u64) as usize;
+    if bytes.len() != requested
+        || (local_end == 0 && end == 0)
+        || (from > end && state.enrollment().is_some())
+    {
+        let ks = state
+            .enrollment()
+            .ok_or_else(|| refusal("lease_unavailable"))?;
+        let target = crate::cloud_worker_target(&Value::Null, &ks, state.keystore.as_ref())
+            .ok_or_else(|| refusal("lease_unavailable"))?;
+        let cache = read_cache(state, &ks, session_ref).map_err(route_error)?;
+        if let Some((_, token)) =
+            crate::read_current_session_token_cached(&target, &ks, session_ref, Some(&cache))
+                .map_err(storage)?
+        {
+            let mut cloud_bytes = Vec::new();
+            let ends = session::state::visit_records(
+                &target,
+                &ks,
+                &token.body,
+                Some(&cache),
+                |_, record| {
+                    copy_range(&record, stream, from, limit, &mut cloud_bytes);
+                    Ok(())
+                },
+            )
+            .map_err(storage)?;
+            end = end.max(ends.get(stream).copied().unwrap_or(0));
+            // Local records can extend the confirmed cloud prefix offline.
+            for seq in 1..=local_end {
+                let raw = store
+                    .read_session_wal(session_ref, seq, seq)
+                    .map_err(storage)?;
+                for record in session::records::decode(&raw).map_err(storage)? {
+                    copy_range(&record, stream, from, limit, &mut cloud_bytes);
+                }
+                if cloud_bytes.len() == limit {
+                    break;
+                }
+            }
+            bytes = cloud_bytes;
+        }
+    }
+    if from > end {
+        return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
+    }
+    if bytes.len() as u64 != end.saturating_sub(from).min(limit as u64) {
+        return Err(refusal("unavailable"));
+    }
+    Ok(
+        json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end}),
+    )
+}
+
+pub async fn serve(
+    frame: subc_protocol::Frame,
+    writer: &tokio::sync::mpsc::Sender<subc_protocol::Frame>,
+    state: &std::sync::Arc<EngramState>,
+) -> std::result::Result<(), crate::ModuleError> {
+    let binding = state
+        .agent_routes
+        .lock()
+        .ok()
+        .and_then(|routes| routes.get(&frame.header.channel).cloned());
+    let request = serde_json::from_slice::<crate::ManagementRequest>(&frame.body).ok();
+    let result = match (binding, request) {
+        (Some(binding), Some(request)) if binding.epoch == frame.header.epoch => {
+            match stream(binding.principal.as_ref(), binding.scoped) {
+                Ok(label) => {
+                    let state = std::sync::Arc::clone(state);
+                    tokio::task::spawn_blocking(move || {
+                        execute(&state, &label, &request.method, &request.params)
+                    })
+                    .await
+                    .map_err(|e| crate::ModuleError::Message(e.to_string()))?
+                }
+                Err(error) => Err(error),
+            }
+        }
+        _ => Err(refusal("caller_forbidden")),
+    };
+    let (ty, body) = match result {
+        Ok(value) => (subc_protocol::FrameType::Response, json!({"result":value})),
+        Err(error) => (
+            subc_protocol::FrameType::Error,
+            crate::agent_sync::error_body(error),
+        ),
+    };
+    let reply = subc_protocol::Frame::build_with_version(
+        frame.header.ver,
+        ty,
+        frame.header.flags,
+        frame.header.channel,
+        frame.header.epoch,
+        frame.header.corr,
+        serde_json::to_vec(&body).map_err(crate::ModuleError::Json)?,
+    )
+    .map_err(|e| crate::ModuleError::Message(e.to_string()))?;
+    crate::send(writer, reply).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (session::TestDirectory, EngramState) {
+        let mut id = [0; 16];
+        getrandom::getrandom(&mut id).unwrap();
+        let unique = crate::hex16(&id);
+        let dir = session::TestDirectory(std::env::temp_dir().join(format!("door-{unique}")));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let store = engram_store::EngramStore::open(&cortexkit_store_types::StorageDescriptor {
+            module_id: unique,
+            storage_namespace: "engram".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: cortexkit_store_types::StorageBackend::Sqlite {
+                path: dir.0.join("store.db").to_string_lossy().into(),
+            },
+        })
+        .unwrap();
+        let state = EngramState {
+            store: Some(store),
+            connection_file_path: dir.0.join("connection.json"),
+            ..Default::default()
+        };
+        (dir, state)
+    }
+    fn active(state: &EngramState, id: [u8; 16]) {
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref: id,
+                state: LeaseState::Active,
+                pub_ok: engram_store::LeasePubOk::Ok,
+                classification_term: Some(1),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(false),
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
+            })
+            .unwrap();
+    }
+    fn params(id: [u8; 16], from: u64, bytes: &[u8]) -> Value {
+        json!({"sessionRef":crate::hex16(&id),"fromOffset":from,"bytes":crate::hex_bytes(bytes)})
+    }
+
+    #[test]
+    fn principal_label_and_scope_are_checked_before_storage() {
+        assert_eq!(
+            stream(Some(&Principal::Direct), false).unwrap_err()["error"],
+            "caller_forbidden"
+        );
+        let principal = Principal::Reserved {
+            module_id: "mc".into(),
+        };
+        assert_eq!(
+            stream(Some(&principal), true).unwrap_err()["error"],
+            "caller_forbidden"
+        );
+        assert_eq!(stream(Some(&principal), false).unwrap(), "reserved:mc");
+        let long = Principal::Reserved {
+            module_id: "x".repeat(56),
+        };
+        assert_eq!(
+            stream(Some(&long), false).unwrap_err(),
+            json!({"error":"stream_label_too_long","cap":64})
+        );
+    }
+
+    #[test]
+    fn oversized_admission_does_not_acquire_or_append() {
+        let (_dir, state) = fixture();
+        let id = [8; 16];
+        let error = execute(
+            &state,
+            "reserved:mc",
+            "session.admit",
+            &params(id, 0, &vec![0; payload_cap("reserved:mc") + 1]),
+        )
+        .unwrap_err();
+        assert_eq!(error["error"], "record_too_large");
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .get_lease_state(id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .session_wal_watermark(id)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn byte_ranges_ignore_record_boundaries_and_other_principals() {
+        let (_dir, state) = fixture();
+        let id = [4; 16];
+        active(&state, id);
+        execute(
+            &state,
+            "reserved:mc",
+            "session.admit",
+            &params(id, 0, b"one\npar"),
+        )
+        .unwrap();
+        execute(
+            &state,
+            "reserved:broca",
+            "session.admit",
+            &params(id, 0, b"secret"),
+        )
+        .unwrap();
+        let admitted = execute(
+            &state,
+            "reserved:mc",
+            "session.admit",
+            &params(id, 7, b"tial\n\0\xff"),
+        )
+        .unwrap();
+        assert_eq!(admitted, json!({"durableOffset":14,"cloudOffset":0}));
+        let other = execute(
+            &state,
+            "reserved:broca",
+            "session.read",
+            &json!({"sessionRef":crate::hex16(&id),"fromOffset":0,"limit":64}),
+        )
+        .unwrap();
+        assert_eq!(other["bytes"], crate::hex_bytes(b"secret"));
+        let read = execute(&state,"reserved:mc","session.read", &json!({"sessionRef":crate::hex16(&id),"fromOffset":5,"limit":6,"stream":"reserved:broca"})).unwrap();
+        assert_eq!(
+            read,
+            json!({"bytes":crate::hex_bytes(b"artial"),"fromOffset":5,"endOffset":11,"streamEnd":14})
+        );
+        let read = execute(
+            &state,
+            "reserved:mc",
+            "session.read",
+            &json!({"sessionRef":crate::hex16(&id),"fromOffset":14,"limit":6}),
+        )
+        .unwrap();
+        assert_eq!(read["bytes"], "");
+        let error = execute(
+            &state,
+            "reserved:mc",
+            "session.read",
+            &json!({"sessionRef":crate::hex16(&id),"fromOffset":15,"limit":6}),
+        )
+        .unwrap_err();
+        assert_eq!(error["error"], "offset_out_of_range");
+        let mismatch =
+            execute(&state, "reserved:mc", "session.admit", &params(id, 0, b"x")).unwrap_err();
+        let body: subc_protocol::ErrorBody =
+            serde_json::from_value(crate::agent_sync::error_body(mismatch)).unwrap();
+        assert_eq!(body.code, "offset_mismatch");
+        assert_eq!(body.detail.unwrap()["expectedOffset"], 14);
+        crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 2).unwrap();
+        assert_eq!(
+            offsets(&state, id, "reserved:mc").unwrap()["cloudOffset"],
+            7
+        );
+        crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 3).unwrap();
+        crate::confirm_session_coverage(state.store.as_ref().unwrap(), id, 1).unwrap();
+        assert_eq!(
+            offsets(&state, id, "reserved:mc").unwrap()["cloudOffset"],
+            14
+        );
+    }
+
+    #[test]
+    fn operator_admission_refuses_reserved_labels_without_advancing_end() {
+        let (_dir, state) = fixture();
+        let id = [7; 16];
+        active(&state, id);
+        let error = state.session_admit(&json!({"sessionRef":crate::hex16(&id),"stream":"reserved:mc","fromOffset":0,"walBytes":"ff"})).unwrap_err();
+        assert_eq!(error.0, "invalid_request");
+        assert!(error.1.contains("reserved:mc"));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .session_stream_offsets(id)
+            .unwrap()
+            .is_empty());
+        let own = state.session_admit(&json!({"sessionRef":crate::hex16(&id),"stream":"host","fromOffset":0,"walBytes":"ff"})).unwrap();
+        assert_eq!(own["durableOffset"], 1);
+    }
+
+    #[tokio::test]
+    async fn direct_route_is_refused_caller_forbidden() {
+        let state = std::sync::Arc::new(EngramState::default());
+        state.agent_routes.lock().unwrap().insert(
+            1,
+            crate::agent_sync::Binding {
+                epoch: 1,
+                principal: Some(Principal::Direct),
+                scoped: false,
+                session_door: true,
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            crate::control_flags(),
+            1,
+            1,
+            1,
+            serde_json::to_vec(&json!({"method":"session.admit","params":{}})).unwrap(),
+        )
+        .unwrap();
+        serve(frame, &tx, &state).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "caller_forbidden");
+    }
+}

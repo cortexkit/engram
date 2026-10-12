@@ -5734,3 +5734,314 @@ fn session_claim_entry_maximum_fields_fit_the_512_byte_allowance() {
         encoded.len()
     );
 }
+
+// The regular management fixtures are unsupervised. This variant uses the
+// same daemon storage and cloud recovery helpers, with a supervisor so caller
+// identities on the participant door are authenticated by their launch nonces.
+async fn open_supervised_engram_for_door() -> (
+    support::TestDaemon,
+    subc_daemon::SupervisedModule,
+    tokio::net::TcpStream,
+    (u16, u32),
+    subc_daemon::SupervisorHandle,
+) {
+    let handle = subc_daemon::SupervisorHandle::new();
+    let daemon = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let module = subc_daemon::Supervisor::new(
+        daemon.registry.clone(),
+        subc_daemon::RestartPolicy::new(0, std::time::Duration::from_millis(50)),
+    )
+    .with_handle(handle.clone())
+    .with_connection_file_path(&daemon.connection_file_path)
+    .spawn(subc_daemon::ModuleSpec {
+        module_id: MODULE_ID.into(),
+        program: cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-engram")),
+        args: vec![
+            "--subc".into(),
+            daemon.connection_file_path.display().to_string(),
+        ],
+        env: vec![(
+            "XDG_CONFIG_HOME".into(),
+            daemon.temp_dir.join("config").display().to_string(),
+        )],
+        reserved: true,
+        reserved_prefixes: vec![],
+        protocol: Default::default(),
+        overlap: Default::default(),
+    })
+    .unwrap();
+    support::wait_for_registration(
+        &daemon.registry,
+        MODULE_ID,
+        std::time::Duration::from_secs(60),
+    )
+    .await;
+    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+    let route = support::route_open(&mut stream, &daemon.temp_dir, 1).await;
+    (daemon, module, stream, route, handle)
+}
+
+#[tokio::test]
+#[ignore = "supervised participant subprocess used by session_door_two_principals_replay_and_cache_from_real_worker"]
+async fn session_door_participant_child() {
+    use subc_protocol::{
+        manifest::ModuleManifest, Flags, Frame, ModuleHelloBody, Priority, PROTOCOL_VERSION,
+    };
+    use subc_transport::{read_frame, write_frame};
+    let nonce = subc_os::launch_nonce::launch_nonce().unwrap().unwrap();
+    let id = std::env::var("DOOR_PARTICIPANT_ID").unwrap();
+    let path = std::path::PathBuf::from(std::env::var("DOOR_CONNECTION").unwrap());
+    let mut connection = support::connect_consumer(&path).await;
+    let manifest = ModuleManifest::builder(&id, "0.1.0")
+        .protocol_ver(PROTOCOL_VERSION)
+        .build();
+    let hello = ModuleHelloBody {
+        manifest,
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: None,
+        launch_nonce: Some(nonce.value().into()),
+    };
+    write_frame(
+        &mut connection,
+        &Frame::build(
+            FrameType::Hello,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            1,
+            serde_json::to_vec(&hello).unwrap(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .header
+            .ty,
+        FrameType::HelloAck
+    );
+    std::fs::write(
+        path.with_extension(format!("{id}.identity")),
+        serde_json::to_vec(&json!({"kind":"module","module_id":id,"launch_nonce":nonce.value()}))
+            .unwrap(),
+    )
+    .unwrap();
+    while let Some(frame) = read_frame(&mut connection).await.unwrap() {
+        let value: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
+        if frame.header.ty == FrameType::Request && value["op"] == "health.check" {
+            let body = json!({"status":"healthy"});
+            write_frame(
+                &mut connection,
+                &Frame::build(
+                    FrameType::Response,
+                    frame.header.flags,
+                    0,
+                    0,
+                    frame.header.corr,
+                    serde_json::to_vec(&body).unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+async fn open_door_participant(
+    daemon: &support::TestDaemon,
+    handle: &subc_daemon::SupervisorHandle,
+    id: &str,
+) -> (
+    subc_daemon::SupervisedModule,
+    tokio::net::TcpStream,
+    (u16, u32),
+) {
+    let child = subc_daemon::Supervisor::new(
+        daemon.registry.clone(),
+        subc_daemon::RestartPolicy::new(0, std::time::Duration::from_millis(50)),
+    )
+    .with_handle(handle.clone())
+    .with_connection_file_path(&daemon.connection_file_path)
+    .spawn(subc_daemon::ModuleSpec {
+        module_id: id.into(),
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "exec '{}' --exact cloud_v2::session_door_participant_child --ignored --nocapture",
+                std::env::current_exe().unwrap().display()
+            ),
+        ],
+        env: vec![
+            (
+                "DOOR_CONNECTION".into(),
+                daemon.connection_file_path.display().to_string(),
+            ),
+            ("DOOR_PARTICIPANT_ID".into(), id.into()),
+        ],
+        reserved: true,
+        reserved_prefixes: vec![],
+        protocol: Default::default(),
+        overlap: Default::default(),
+    })
+    .unwrap();
+    let identity_path = daemon
+        .connection_file_path
+        .with_extension(format!("{id}.identity"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !identity_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "participant {id} never registered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let identity: Value = serde_json::from_slice(&std::fs::read(identity_path).unwrap()).unwrap();
+    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+    let route = open_door_route(&mut stream, &daemon.temp_dir, Some(identity)).await;
+    (child, stream, route)
+}
+
+async fn open_door_route(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    consumer: Option<Value>,
+) -> (u16, u32) {
+    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":"session-door"},"identity":subc_protocol::BindIdentity::new(root,"door-test","session-1")});
+    if let Some(consumer) = consumer {
+        request["consumer_identity"] = consumer;
+    }
+    let frame = control_rpc(stream, 1, request).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    (
+        body["route_channel"].as_u64().unwrap() as u16,
+        body["route_epoch"].as_u64().unwrap() as u32,
+    )
+}
+
+fn configure_door_cloud(daemon: &support::TestDaemon, url: &str, jwt: &str) {
+    let dir = daemon.temp_dir.join("config/cortexkit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("account.jwt");
+    std::fs::write(&path, jwt).unwrap();
+    std::fs::write(
+        dir.join("engram.jsonc"),
+        serde_json::to_vec(
+            &json!({"workerUrl":url.replace("127.0.0.1","localhost"),"jwtPath":path}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn session_door_two_principals_replay_and_cache_from_real_worker() {
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account = [0xE2; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (a,a_module,mut operator,a_route,a_handle) = open_supervised_engram_for_door().await;
+        let (code,a_keys) = enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        configure_door_cloud(&a,&url,&jwt);
+        let (mc,mut mc_stream,mc_route) = open_door_participant(&a,&a_handle,"mc").await;
+        let (broca,mut broca_stream,broca_route) = open_door_participant(&a,&a_handle,"broca").await;
+        let id = hex(&[0x68;16]); let mut expected_mc = Vec::new(); let mut expected_broca = Vec::new();
+        let mut direct = support::connect_consumer(&a.connection_file_path).await;
+        let direct_route = open_door_route(&mut direct,&a.temp_dir,None).await;
+        let refused = rpc_error(&mut direct,direct_route,2,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"aa"})).await;
+        assert_eq!(refused["code"],"caller_forbidden");
+        let operator_refusal = rpc_error(&mut operator,a_route,3,"session.admit",json!({"sessionRef":id,"stream":"reserved:mc","fromOffset":0,"walBytes":"aa"})).await;
+        assert_eq!(operator_refusal["code"],"invalid_request");
+        proxy.take_requests();
+        let too_large = rpc_error(&mut mc_stream,mc_route,3,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"aa".repeat(3*1024*1024)})).await;
+        assert_eq!(too_large["code"],"record_too_large");
+        assert!(proxy.take_requests().is_empty(),"oversized admission must precede any network call");
+        for turn in 0..3u64 {
+            let mut raw = vec![b'a'+turn as u8;2*1024*1024]; raw[9] = b'\n'; let last = raw.len()-1; raw[last] = b'p';
+            let reply = rpc(&mut mc_stream,mc_route,10+turn,"session.admit",json!({"sessionRef":id,"fromOffset":expected_mc.len(),"bytes":hex(&raw),"stream":"reserved:broca"})).await;
+            expected_mc.extend(raw); assert_eq!(reply["result"]["durableOffset"],expected_mc.len());
+            let raw = format!("artial-line-{turn}\n").into_bytes();
+            let reply = rpc(&mut broca_stream,broca_route,20+turn,"session.admit",json!({"sessionRef":id,"fromOffset":expected_broca.len(),"bytes":hex(&raw)})).await;
+            expected_broca.extend(raw); assert_eq!(reply["result"]["durableOffset"],expected_broca.len());
+        }
+        let mismatch = rpc_error(&mut mc_stream,mc_route,30,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"aa"})).await;
+        assert_eq!(mismatch["code"],"offset_mismatch"); assert_eq!(mismatch["detail"]["expectedOffset"],expected_mc.len());
+        let deadline = tokio::time::Instant::now()+std::time::Duration::from_secs(120);
+        loop {
+            let frame = route_request_with(&mut mc_stream,mc_route,31,json!({"method":"session.cover","params":{"sessionRef":id}}),CLOUD_WORK_TIMEOUT).await;
+            let value: Value = serde_json::from_slice(&frame.body).unwrap();
+            if value["result"]["cloudOffset"].as_u64()==Some(expected_mc.len() as u64) { break; }
+            assert!(tokio::time::Instant::now()<deadline,"coverage never reached the principal end: {value}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let cloud = json!({"sessionRef":id,"workerUrl":url,"accountJwt":jwt});
+        let handed = rpc(&mut operator,a_route,40,"session.handoff",cloud.clone()).await;
+        assert_eq!(handed["result"]["leaseState"],"inactive");
+        let slab_paths: BTreeSet<String> = tokio::task::block_in_place(|| {
+            client.mint_worker_token(account, &SigningKey::from_bytes(&bytes::<32>(&a_keys,"device_seed")), bytes::<32>(&a_keys,"control_head"), a_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+            let (token, commit, indexes) = session_fixture_state(&client,&a_keys,[0x68;16]);
+            let mut slabs: Vec<_> = token.tails.iter().map(|r|r.object_id).collect();
+            slabs.extend(commit.open_slab.iter().map(|r|r.object_id));
+            for (_,index) in indexes { slabs.extend(index.entries.into_iter().filter(|e|e.kind==engram_core::commit::SessionIndexChildKind::Slab).map(|e|e.obj.object_id)); }
+            slabs.into_iter().map(|id|format!("/o/{}",hex(&id))).collect()
+        });
+        assert_eq!(slab_paths.len(),3,"the token must reference exactly three record-bearing slabs");
+        let (b,b_module,mut b_operator,b_route,b_handle) = open_supervised_engram_for_door().await;
+        recover_on_fresh_machine(&mut b_operator,b_route,&url,&jwt,account,&code).await;
+        configure_door_cloud(&b,&url,&jwt);
+        let (b_mc,mut b_mc_stream,b_mc_route) = open_door_participant(&b,&b_handle,"mc").await;
+        let (b_broca,mut b_broca_stream,b_broca_route) = open_door_participant(&b,&b_handle,"broca").await;
+        proxy.take_requests();
+        let mut imported = Vec::new();
+        while imported.len()<expected_mc.len() {
+            let reply = rpc(&mut b_mc_stream,b_mc_route,50,"session.read",json!({"sessionRef":id,"fromOffset":imported.len(),"limit":777777})).await;
+            let encoded = reply["result"]["bytes"].as_str().unwrap();
+            imported.extend((0..encoded.len()).step_by(2).map(|at|u8::from_str_radix(&encoded[at..at+2],16).unwrap()));
+            assert_eq!(reply["result"]["streamEnd"],expected_mc.len());
+        }
+        assert_eq!(imported,expected_mc,"chunked reads preserve bytes across mid-line record boundaries");
+        let reply = rpc(&mut b_broca_stream,b_broca_route,51,"session.read",json!({"sessionRef":id,"fromOffset":0,"limit":1000})).await;
+        assert_eq!(reply["result"]["bytes"],hex(&expected_broca));
+        let requests = proxy.take_requests();
+        let mut gets = std::collections::BTreeMap::<String,usize>::new();
+        for request in requests.iter().filter(|r|r.method=="GET" && r.path.starts_with("/o/")) { *gets.entry(request.path.clone()).or_default()+=1; }
+        assert!(slab_paths.iter().all(|path|gets.get(path)==Some(&1)),"all three record-bearing slabs must be fetched once: {gets:?}");
+        assert!(gets.values().all(|n|*n==1),"each cached object is fetched once across chunked reads: {gets:?}");
+        let cache_dir = b.temp_dir.join("data/cortexkit/engram/session-read-cache");
+        assert!(std::fs::read_dir(&cache_dir).unwrap().count()>=3);
+        let acquiring = rpc_error(&mut b_mc_stream,b_mc_route,60,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"ff"})).await;
+        assert_eq!(acquiring["code"],"lease_acquiring");
+        let deadline = tokio::time::Instant::now()+std::time::Duration::from_secs(60);
+        loop {
+            let status = rpc(&mut b_operator,b_route,61,"session.status",cloud.clone()).await;
+            if status["result"]["sessions"].as_array().unwrap().iter().any(|row|row["sessionRef"]==id && row["leaseState"]=="active") { break; }
+            assert!(tokio::time::Instant::now()<deadline,"verification never activated: {status}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(),0,"verification consumes cached objects into indexed WAL");
+        let import_gets: Vec<_> = proxy.take_requests().into_iter().filter(|r|r.method=="GET" && gets.contains_key(&r.path)).collect();
+        assert!(import_gets.is_empty(),"verification must reuse read cache instead of fetching slabs twice: {import_gets:?}");
+        let continued = rpc(&mut b_mc_stream,b_mc_route,62,"session.admit",json!({"sessionRef":id,"fromOffset":expected_mc.len(),"bytes":"00ff"})).await;
+        assert_eq!(continued["result"]["durableOffset"],expected_mc.len()+2);
+        drop((b_mc,b_broca,b_module,mc,broca,a_module));
+    });
+}

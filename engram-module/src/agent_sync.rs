@@ -906,6 +906,7 @@ pub struct Binding {
     pub epoch: u32,
     pub principal: Option<subc_protocol::Principal>,
     pub scoped: bool,
+    pub session_door: bool,
 }
 /// The service id is the only routing distinction from management.
 pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
@@ -916,7 +917,7 @@ pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
 /// (`head` on `head_moved`, `field` and `cap` on `too_large`, ...) go under
 /// `detail`: `ErrorBody` has no catch-all, so a client decoding it would
 /// silently drop them at top level.
-fn error_body(error: Value) -> Value {
+pub(crate) fn error_body(error: Value) -> Value {
     let mut fields = match error {
         Value::Object(fields) => fields,
         _ => Default::default(),
@@ -1300,6 +1301,7 @@ mod tests {
         state.agent_routes.lock().unwrap().insert(
             9,
             Binding {
+                session_door: false,
                 epoch: 1,
                 principal: Some(serde_json::from_value(json!({"kind":"direct"})).unwrap()),
                 scoped: false,

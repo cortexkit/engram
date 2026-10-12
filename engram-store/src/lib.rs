@@ -4003,6 +4003,26 @@ impl EngramStore {
         }))
     }
 
+    /// Last indexed stream end covered by the confirmed token's WAL sequence.
+    /// A missing or broken index chain (including records written before the
+    /// per-record index was introduced in migration 49)
+    /// yields `None` or the last indexed end, possibly below true coverage.
+    /// This never infers coverage from pruned payloads or another stream.
+    pub fn session_stream_covered_offset(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        last_seq: u64,
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3",
+                params![session_ref, stream, sql_u64(last_seq)?],
+                |row| Ok(row.get::<_, Option<i64>>(0)?.map(|end| end as u64)),
+            )
+        }).map_err(Into::into)
+    }
+
     pub fn session_stream_offsets(
         &self,
         session_ref: [u8; 16],
@@ -7541,6 +7561,57 @@ mod tests {
         s.complete_writer_fold_plan(session, plan.token_header_hash)
             .unwrap();
         assert!(session_wal_rows(s, session).is_empty(), "payloads pruned");
+    }
+
+    #[test]
+    fn covered_stream_end_survives_pruning_and_is_isolated() {
+        let (_dir, s) = store();
+        let session = [0xC8; 16];
+        s.append_session_record(session, "reserved:a", Some(0), 3, esr("reserved:a", b"abc"))
+            .unwrap();
+        s.append_session_record(
+            session,
+            "reserved:b",
+            Some(0),
+            6,
+            esr("reserved:b", b"abcdef"),
+        )
+        .unwrap();
+        s.append_session_record(session, "reserved:a", Some(3), 2, esr("reserved:a", b"de"))
+            .unwrap();
+        prune_all_uploaded(&s, session, 3);
+        assert_eq!(
+            s.session_stream_covered_offset(session, "reserved:a", 2)
+                .unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            s.session_stream_covered_offset(session, "reserved:a", 3)
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            s.session_stream_covered_offset(session, "reserved:b", 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            s.session_stream_covered_offset(session, "absent", 3)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            s.session_stream_covered_offset([0xC9; 16], "reserved:a", 3)
+                .unwrap(),
+            None
+        );
+        let plan: String = s.inner.with_conn(|conn| conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3",
+            params![session, "reserved:a", 3], |row| row.get(3))).unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("session_record_index_stream"),
+            "{plan}"
+        );
     }
 
     #[test]
