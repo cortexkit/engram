@@ -247,6 +247,20 @@ pub struct PageDbStatus {
     /// share (and in journals written before the field existed).
     #[serde(default)]
     pub cap_escalation: Option<CapEscalationStatus>,
+    /// Pages copied out of the database while its read transaction was held:
+    /// every changed page, plus the unchanged pages of slabs chosen for
+    /// repacking. A Base copies every page. Zero in journals written before
+    /// the field existed.
+    #[serde(default)]
+    pub selected_pages: u32,
+    /// How many runs of consecutive page numbers `selected_pages` forms.
+    /// Zero in journals written before the field existed.
+    #[serde(default)]
+    pub selected_ranges: u32,
+    /// Wall time the capture held the database's read transaction, from BEGIN
+    /// through COMMIT. Zero in journals written before the field existed.
+    #[serde(default)]
+    pub read_transaction_hold: std::time::Duration,
 }
 
 /// What packing did for one filetree capture (`FILETREE_PACKING.md`).

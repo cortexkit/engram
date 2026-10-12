@@ -1961,6 +1961,16 @@ thread_local! {
     static SPOOL_WORK: std::cell::Cell<(i32, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
+/// Number of runs of consecutive page indices in `pages`; zero when empty.
+fn contiguous_ranges(pages: &BTreeSet<u32>) -> usize {
+    usize::from(!pages.is_empty())
+        + pages
+            .iter()
+            .zip(pages.iter().skip(1))
+            .filter(|(a, b)| **b != **a + 1)
+            .count()
+}
+
 /// Copy only selected pages while the same read transaction is held. Sparse
 /// logical offsets let sealing read by page index without a second offset map.
 fn spool_page_ranges(
@@ -2005,19 +2015,11 @@ fn spool_page_ranges(
         }
     }
     #[cfg(test)]
-    {
-        let ranges = usize::from(!selected.is_empty())
-            + selected
-                .iter()
-                .zip(selected.iter().skip(1))
-                .filter(|(a, b)| **b != **a + 1)
-                .count();
-        SPOOL_WORK.set((
-            statement.get_status(rusqlite::StatementStatus::VmStep),
-            selected.len(),
-            ranges,
-        ));
-    }
+    SPOOL_WORK.set((
+        statement.get_status(rusqlite::StatementStatus::VmStep),
+        selected.len(),
+        contiguous_ranges(selected),
+    ));
     file.flush()?;
     Ok(std::io::BufReader::with_capacity(
         1024 * 1024,
@@ -2559,6 +2561,9 @@ impl Staging<'_> {
                     slabs_repacked: repack.escalation_slabs,
                     pages_moved: repack.escalation_pages,
                 }),
+                selected_pages: pages_to_copy.len() as u32,
+                selected_ranges: contiguous_ranges(&pages_to_copy) as u32,
+                read_transaction_hold,
             };
 
             Ok(PageDbCapture {
@@ -3168,6 +3173,79 @@ mod tests {
             .collect::<BTreeSet<_>>()
             .len();
         assert_eq!(count, declaration.support.len(), "generationClosure parity");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// The page indices whose bytes differ between two images of the same
+    /// database, computed from the files themselves rather than the capture.
+    fn changed_pages(before: &[u8], after: &[u8], page_size: usize) -> BTreeSet<u32> {
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "fixture must not grow the database"
+        );
+        before
+            .chunks(page_size)
+            .zip(after.chunks(page_size))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(index, _)| index as u32)
+            .collect()
+    }
+
+    #[test]
+    fn page_db_status_reports_selected_pages_ranges_and_read_hold() {
+        let tmp = tempdir("capture-stats");
+        let db = tmp.join("live.db");
+        let connection = make_page_db(&db, 64);
+        let st = staging(&[0x64; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+
+        let base_image = fs::read(&db).unwrap();
+        let total_pages = (base_image.len() / 4096) as u32;
+        assert!(total_pages >= 8, "fixture too small: {total_pages} pages");
+        let base = st.capture_page_db("db", &db, &mut ids, None).unwrap();
+        assert_eq!(base.status.page_count, total_pages);
+        // A Base copies every page, which is one run.
+        assert_eq!(base.status.selected_pages, total_pages);
+        assert_eq!(base.status.selected_ranges, 1);
+        assert!(base.status.read_transaction_hold > Duration::ZERO);
+        assert_eq!(
+            base.status.read_transaction_hold,
+            base.read_transaction_hold
+        );
+
+        // Rewrite two rows far apart so the changed pages are not adjacent.
+        let head = materialize_page_map(&base.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        connection
+            .execute_batch(
+                "UPDATE t SET v = zeroblob(960) WHERE id IN (1, 60);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        let expected = changed_pages(&base_image, &fs::read(&db).unwrap(), 4096);
+        let expected_ranges = contiguous_ranges(&expected) as u32;
+        assert!(
+            expected_ranges >= 2,
+            "updates must touch separate pages: {expected:?}"
+        );
+
+        let patch = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        assert!(!patch.status.is_base);
+        assert_eq!(
+            patch.status.repacked_slabs, 0,
+            "no repack, so only changed pages are copied"
+        );
+        assert_eq!(patch.status.page_count, total_pages);
+        assert_eq!(patch.status.selected_pages, expected.len() as u32);
+        assert_eq!(patch.status.selected_ranges, expected_ranges);
+        assert!(patch.status.read_transaction_hold > Duration::ZERO);
+        assert_eq!(
+            patch.status.read_transaction_hold,
+            patch.read_transaction_hold
+        );
         fs::remove_dir_all(tmp).unwrap();
     }
 
