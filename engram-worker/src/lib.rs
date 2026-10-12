@@ -250,7 +250,7 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 pub(crate) fn is_agent_sync_path(path: &str) -> bool {
     matches!(
         path.trim_matches('/').split('/').nth(2),
-        Some("identity-log" | "claim")
+        Some("identity-log" | "claim" | "record")
     )
 }
 pub(crate) fn agent_sync_unavailable() -> Result<Response> {
@@ -260,6 +260,9 @@ pub(crate) fn agent_sync_unavailable() -> Result<Response> {
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
     if route == "session-index" {
         return Some(510);
+    }
+    if route == "record" {
+        return Some(engram_core::agent_sync::limits::RECORD_BODY_CAP as u64);
     }
     if matches!(route, "identity-log" | "claim") {
         return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64);
@@ -316,8 +319,17 @@ mod guard_tests {
     fn agent_sync_route_policy_and_body_caps() {
         use crate::auth::CredentialProfile;
         let cap = engram_core::agent_sync::limits::WORKER_BODY_CAP as u64;
-        for route in ["identity-log", "claim"] {
-            assert_eq!(account_route_content_length_limit(route), Some(cap));
+        for route in ["identity-log", "claim", "record"] {
+            let expected_cap = if route == "record" {
+                engram_core::agent_sync::limits::RECORD_BODY_CAP as u64
+            } else {
+                cap
+            };
+            assert_eq!(
+                account_route_content_length_limit(route),
+                Some(expected_cap)
+            );
+            assert!(super::is_agent_sync_path(&format!("/a/id/{route}/op")));
             assert_eq!(
                 account_route_credential_denial(CredentialProfile::AccountJwt, route),
                 Some("device_token_required")
@@ -335,6 +347,9 @@ mod guard_tests {
             (Method::Post, vec!["a", "id", "claim", "change"]),
             (Method::Get, vec!["a", "id", "identity-log"]),
             (Method::Get, vec!["a", "id", "claim", "abcd"]),
+            (Method::Get, vec!["a", "id", "record", "abcd"]),
+            (Method::Post, vec!["a", "id", "record", "read_many"]),
+            (Method::Post, vec!["a", "id", "record", "cas"]),
         ] {
             assert!(matches!(
                 classify_edge_route(&method, &path),
@@ -851,6 +866,18 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
             route: "claim",
             trailing_segment: Some("change"),
         },
+        (Method::Get, ["a", account_id, "record", key]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "record",
+            trailing_segment: Some(key),
+        },
+        (Method::Post, ["a", account_id, "record", operation @ ("read_many" | "cas")]) => {
+            EdgeRoute::AccountDo {
+                account_id,
+                route: "record",
+                trailing_segment: Some(operation),
+            }
+        }
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (
@@ -1007,7 +1034,7 @@ pub(crate) fn account_route_credential_denial(
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "reclamation" | "generations" | "purge"
-            | "identity-log" | "claim" | "session-index",
+            | "identity-log" | "claim" | "record" | "session-index",
         ) => Some("device_token_required"),
         _ => None,
     }
@@ -1304,7 +1331,7 @@ async fn forward_to_account_do(
     }
     if let Some(limit) = account_route_content_length_limit(route) {
         if let Some(response) = precheck_content_length(&req, limit) {
-            if matches!(route, "identity-log" | "claim") {
+            if matches!(route, "identity-log" | "claim" | "record") {
                 return Ok(Response::from_json(
                     &serde_json::json!({"error":"too_large","field":"body"}),
                 )?
@@ -1333,7 +1360,7 @@ async fn forward_to_account_do(
     {
         let limit = account_route_content_length_limit(route).unwrap_or(MAX_SIGNED_OP_BYTES);
         let Some(body) = read_limited_body(&mut req, limit).await? else {
-            if matches!(route, "identity-log" | "claim") {
+            if matches!(route, "identity-log" | "claim" | "record") {
                 return Ok(Response::from_json(
                     &serde_json::json!({"error":"too_large","field":"body"}),
                 )?
