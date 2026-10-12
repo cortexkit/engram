@@ -1956,7 +1956,12 @@ fn sweep_page_digests(
     Ok((digests, dirty))
 }
 
-/// Copy only selected ranges while the same read transaction is held. Sparse
+#[cfg(test)]
+thread_local! {
+    static SPOOL_WORK: std::cell::Cell<(i32, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Copy only selected pages while the same read transaction is held. Sparse
 /// logical offsets let sealing read by page index without a second offset map.
 fn spool_page_ranges(
     transaction: &rusqlite::Transaction<'_>,
@@ -1971,20 +1976,14 @@ fn spool_page_ranges(
         .open(path)?;
     let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
     let mut next_offset = 0;
+    // sqlite_dbpage seeks only for pgno equality. A BETWEEN query scans the
+    // entire database, so repeating it for dirty ranges costs ranges × pages.
     let mut statement = transaction
-        .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
+        .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
         .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
-    let mut indices = selected.iter().copied().peekable();
-    while let Some(start) = indices.next() {
-        let mut end = start;
-        while indices
-            .peek()
-            .is_some_and(|next| Some(*next) == end.checked_add(1))
-        {
-            end = indices.next().unwrap();
-        }
+    for &index in selected {
         let mut rows = statement
-            .query([u64::from(start) + 1, u64::from(end) + 1])
+            .query([u64::from(index) + 1])
             .map_err(|e| DbCaptureError::PageSweep(format!("query dbpage copy: {e}")))?;
         while let Some(row) = rows
             .next()
@@ -2004,6 +2003,20 @@ fn spool_page_ranges(
             file.write_all(page)?;
             next_offset = offset + page_size as u64;
         }
+    }
+    #[cfg(test)]
+    {
+        let ranges = usize::from(!selected.is_empty())
+            + selected
+                .iter()
+                .zip(selected.iter().skip(1))
+                .filter(|(a, b)| **b != **a + 1)
+                .count();
+        SPOOL_WORK.set((
+            statement.get_status(rusqlite::StatementStatus::VmStep),
+            selected.len(),
+            ranges,
+        ));
     }
     file.flush()?;
     Ok(std::io::BufReader::with_capacity(
@@ -2886,6 +2899,68 @@ mod tests {
         };
         crate::publish::journal_to_entries(&journal, &crate::dedup::DedupMap::default(), 0, 0)
             .unwrap()
+    }
+
+    fn scattered_page_db_capture(rows: u32, stride: u32, verify_restore: bool) -> (i32, usize) {
+        let tmp = tempdir("scattered-copy");
+        let db = tmp.join("live.db");
+        let connection = make_page_db(&db, rows);
+        let st = staging(&[0x73; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let first = st.capture_page_db("db", &db, &mut ids, None).unwrap();
+        let head = materialize_page_map(&first.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
+        connection
+            .execute("UPDATE t SET v = zeroblob(960) WHERE id % ?1 = 0", [stride])
+            .unwrap();
+        // Leave the updates in the WAL: the capture must copy the reader's
+        // committed view, not just bytes in the last checkpointed database file.
+        SPOOL_WORK.set((0, 0, 0));
+        let started = Instant::now();
+        let patch = st
+            .capture_page_db("db", &db, &mut ids, Some(&head))
+            .unwrap();
+        let elapsed = started.elapsed();
+        let (steps, selected, ranges) = SPOOL_WORK.get();
+        eprintln!(
+            "SQLite {}: {} pages, {} bytes, {selected} selected in {ranges} ranges, \
+             {steps} copy VM steps, capture {elapsed:?}, read transaction {:?}",
+            rusqlite::version(),
+            patch.page_digests.len(),
+            patch.page_digests.len() * 4096,
+            patch.read_transaction_hold,
+        );
+        assert!(
+            ranges >= 400,
+            "fixture must exercise hundreds of disjoint copy ranges: {ranges}"
+        );
+        if verify_restore {
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            assert_restored_image(
+                &st,
+                &patch.map_tip,
+                &fs::read(&db).unwrap(),
+                &tmp.join("restored.db"),
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+        (steps, selected)
+    }
+
+    #[test]
+    fn page_db_scattered_copy_has_linear_vm_work_and_restores_exact_bytes() {
+        let (steps, selected) = scattered_page_db_capture(16_384, 28, true);
+        assert!(
+            i64::from(steps) <= 32 * selected as i64 + 100,
+            "dbpage copy must use linear VM work: {steps} steps for {selected} selected pages"
+        );
+    }
+
+    #[test]
+    #[ignore = "1 GiB capture timing fixture; run explicitly with --ignored --nocapture"]
+    fn page_db_scattered_copy_one_gib_timing() {
+        scattered_page_db_capture(1_048_576, 2_048, false);
     }
 
     #[test]

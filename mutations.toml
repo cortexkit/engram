@@ -17,6 +17,36 @@ prebuild = [
 ]
 
 [[control]]
+id = "page-db-scattered-copy-linear-vm-work"
+guards = "Scattered PageDb copying seeks selected pages instead of rescanning the database for each dirty range"
+file = "engram-core/src/capture_db.rs"
+old = '''    let mut statement = transaction
+        .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno = ?1")
+        .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
+    for &index in selected {
+        let mut rows = statement
+            .query([u64::from(index) + 1])'''
+new = '''    // NON-VACUITY BREAK
+    let mut statement = transaction
+        .prepare("SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ?1 AND ?2 ORDER BY pgno")
+        .map_err(|e| DbCaptureError::PageSweep(format!("prepare dbpage copy: {e}")))?;
+    let mut indices = selected.iter().copied().peekable();
+    while let Some(start) = indices.next() {
+        let mut end = start;
+        while indices.peek().is_some_and(|next| Some(*next) == end.checked_add(1)) {
+            end = indices.next().unwrap();
+        }
+        let mut rows = statement
+            .query([u64::from(start) + 1, u64::from(end) + 1])'''
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::page_db_scattered_copy_has_linear_vm_work_and_restores_exact_bytes"]
+expect_message = "dbpage copy must use linear VM work"
+
+[[control]]
 id = "publish-immutable-put-server-retry"
 guards = "Transient storage errors on immutable object PUTs recover in the same publish without a capture strike"
 file = "engram-module/src/cloud.rs"
