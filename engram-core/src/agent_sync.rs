@@ -1396,7 +1396,8 @@ mod tests {
             open_cut(&rekinded, &x, |_| Some([11; 32])),
             Err(Error::DecryptFailed)
         );
-        // The cut wire is not a log or claim envelope, and they are not cuts.
+        // The cut wire is not a log or claim envelope, and a log or claim
+        // envelope is not a cut.
         assert!(Envelope::decode_log(&wire).map_or(true, |e| e.verify_signature().is_err()));
         assert!(Envelope::decode_claim(&wire).map_or(true, |e| e.verify_signature().is_err()));
         let log = seal_log(log_header(0), &entry(), &[11; 32], &signer()).unwrap();

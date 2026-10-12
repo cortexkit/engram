@@ -1202,10 +1202,12 @@ impl From<rusqlite::Error> for EngramStoreError {
     }
 }
 
-/// A stream's SHA-256 prefix digest, finished from the per-record index.
+/// SHA-256 over a stream's bytes from offset 0 up to an end offset, finished
+/// from the running state stored in the per-record index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionStreamDigest {
-    /// WAL seq of the first record whose end reaches the requested offset.
+    /// WAL sequence number of the first record of the stream that ends at the
+    /// digest's end offset.
     pub seq: u64,
     pub digest: [u8; 32],
 }
@@ -3886,7 +3888,8 @@ impl EngramStore {
     ///
     /// Bytes that start with the session record magic must be exactly one
     /// record frame, and that record's index row is written in the same
-    /// transaction (this is how verification imports cloud records). Bytes
+    /// transaction. Takeover verification appends records decoded from the
+    /// cloud through this method, so imported records are indexed too. Bytes
     /// without the magic are not stream records and get no index row.
     pub fn append_session_wal(
         &self,
@@ -3921,7 +3924,8 @@ impl EngramStore {
         })
     }
 
-    /// Atomically compare a producer's byte cursor, append one framed record,
+    /// Atomically check that `from_offset` equals the stream's current end
+    /// (when given), append one framed record,
     /// write its index row, and advance its stream end. The callback frames
     /// the assigned offset; the frame must name this stream, that offset and
     /// `payload_len` bytes. Pruning uploaded WAL payloads never changes these
@@ -7519,7 +7523,8 @@ mod tests {
     }
 
     /// The digest the index must reproduce, hashed in one pass over the
-    /// original bytes (engram-core checks this one-pass hash against `sha2`).
+    /// original bytes. engram-core's own tests check this one-pass hash
+    /// against the `sha2` crate, so here it serves as the reference.
     fn one_pass_sha256(bytes: &[u8]) -> [u8; 32] {
         let mut running = engram_core::session_index::RunningSha256::new();
         running.update(bytes);
@@ -7728,9 +7733,9 @@ mod tests {
             (3, Box::new(esr("mc", b"one"))),
             // A payload length other than the admitted one.
             (4, Box::new(esr("host", b"one"))),
-            // Not a record frame at all.
+            // Raw payload bytes instead of an encoded record frame.
             (3, Box::new(|_| Ok(b"one".to_vec()))),
-            // Another offset than the cursor assigned.
+            // A frame naming offset 9, not the offset 0 the cursor assigned.
             (3, Box::new(|_| esr("host", b"one")(9))),
         ];
         for (len, framer) in framers {
@@ -7758,7 +7763,8 @@ mod tests {
     fn streams_not_indexed_from_offset_zero_report_no_digest() {
         let (_dir, s) = store();
         let session = [0xB5; 16];
-        // A stream whose earlier bytes predate the index.
+        // A stream that already holds 5 bytes with no index rows, as after
+        // upgrading a store whose records were appended before the index.
         s.import_session_stream_offsets(
             session,
             &std::collections::BTreeMap::from([("old".to_string(), 5)]),
@@ -7767,7 +7773,8 @@ mod tests {
         s.append_session_record(session, "old", Some(5), 2, esr("old", b"xy"))
             .expect("a stream whose bytes predate the index must still admit");
         assert_eq!(s.session_stream_digest(session, "old", 7).unwrap(), None);
-        // A gap in an indexed stream stops the chain for good.
+        // A record that skips past the stream's last indexed end gets no row,
+        // and neither does any later record of that stream.
         s.append_session_record(session, "new", Some(0), 3, esr("new", b"abc"))
             .unwrap();
         let gap = engram_core::session_index::encode_record_frame("new", 10, b"de").unwrap();

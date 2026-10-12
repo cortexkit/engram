@@ -22,7 +22,9 @@ pub(super) fn mutate(
     let Some(signer) = signer else {
         return Ok((403, json!({"error":"not_member"})));
     };
-    // Cut envelopes have their own route; they never write log or claim rows.
+    // This handler writes identity-log and claim rows only. A cut manifest
+    // or abort envelope is refused here; cut envelopes are stored by a
+    // separate cut manifest route.
     if matches!(request.envelope.header, Header::Cut { .. }) {
         return Ok((422, json!({"error":"verify_failed"})));
     }

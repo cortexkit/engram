@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn decoder_accepts_only_the_canonical_encoding() {
         let encoded = encode_items(&golden_items()).unwrap();
-        // Out of order.
+        // The first two items swapped out of canonical order.
         let mut swapped = encoded[ITEM_LEN..2 * ITEM_LEN].to_vec();
         swapped.extend_from_slice(&encoded[..ITEM_LEN]);
         swapped.extend_from_slice(&encoded[2 * ITEM_LEN..]);
@@ -263,7 +263,7 @@ mod tests {
             Err(CutItemError::InvalidEncoding),
             "out-of-order items must be refused"
         );
-        // Repeated.
+        // The first item twice.
         let mut repeated = encoded[..ITEM_LEN].to_vec();
         repeated.extend_from_slice(&encoded[..ITEM_LEN]);
         assert_eq!(
@@ -271,7 +271,7 @@ mod tests {
             Err(CutItemError::InvalidEncoding),
             "repeated items must be refused"
         );
-        // A byte after the label's NUL padding starts.
+        // A nonzero byte inside the label's NUL padding.
         let mut padded = encoded.clone();
         padded[16 + 63] = b'x';
         assert_eq!(
@@ -279,12 +279,12 @@ mod tests {
             Err(CutItemError::InvalidEncoding),
             "label padding must be all zero"
         );
-        // Truncated.
+        // The encoding shortened by one byte.
         assert_eq!(
             decode_items(&encoded[..encoded.len() - 1]),
             Err(CutItemError::InvalidEncoding)
         );
-        // Empty label.
+        // An all-zero (empty) label field.
         let mut empty = encoded;
         empty[16..80].fill(0);
         assert_eq!(
