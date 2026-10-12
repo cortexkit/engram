@@ -257,6 +257,12 @@ pub struct PageDbStatus {
     /// Zero in journals written before the field existed.
     #[serde(default)]
     pub selected_ranges: u32,
+    /// Free leaf pages of the captured snapshot, which are backed up as zeros
+    /// so data the module deleted does not reach the backup. Zero when the
+    /// freelist did not add up and every page was copied as it is, and in
+    /// journals written before the field existed.
+    #[serde(default)]
+    pub zeroed_pages: u32,
     /// Wall time the capture held the database's read transaction, from BEGIN
     /// through COMMIT. Zero in journals written before the field existed.
     #[serde(default)]
