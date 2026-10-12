@@ -1114,8 +1114,8 @@ fn apply_claim_batch<S: AccountRows>(
     let mut expiry: Option<u64> = None;
     for claim in claims {
         let requested_bytes = claim.wire_len;
-        // The registers still hold this member's starting state when it is
-        // refused, because nothing of it has been applied yet.
+        // The registers still hold this claim's starting state when it is
+        // refused, because none of its changes have been applied yet.
         let mut effects =
             rows_sql::session_claim_batch_member(&*page, claim, now).map_err(|error| {
                 rows_sql::note_storage_ceiling(&*page, account, requested_bytes, error)

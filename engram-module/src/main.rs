@@ -16069,11 +16069,11 @@ async fn session_writer_scheduler_loop(state: Arc<EngramState>) {
 /// Mints a worker token before reading. `/state` is bearer-gated, and under
 /// the collapsed device-auth profile the account JWT on disk is expired by
 /// design, so a target built without a token falls back to that dead JWT and
-/// the read fails 401 on every scheduler tick. Publishing was unaffected --
-/// it mints first -- which is why this line was mistaken for a credential
-/// outage during the 2026-08-12 publish stall while the real blocker was
-/// elsewhere. A diagnostic that cannot read is worse than none: it reports a
-/// failure of itself in the vocabulary of the thing it was watching.
+/// the read fails 401 on every scheduler tick. Publishing is unaffected,
+/// because it mints first, so a 401 here once read as a credential outage
+/// while publishing was actually blocked by something else. A diagnostic that
+/// cannot read is worse than none: it reports a failure of itself in the
+/// vocabulary of the thing it was watching.
 fn log_cloud_quota(state: &EngramState) {
     let Some(ks) = state.enrollment() else {
         eprintln!("engram: quota diagnostic skipped (not enrolled)");
