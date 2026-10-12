@@ -2211,3 +2211,31 @@ target = "--lib"
 select = "expected"
 expect_red = ["agent_sync::tests::record_request_round_trips_and_refuses_over_cap"]
 expect_message = "an over-cap record ciphertext must refuse too_large"
+
+[[control]]
+id = "identity-log-append-digest-pinned"
+guards = "The pinned identity-log Append digest vector catches any change to the Append digest inputs"
+file = "engram-core/src/agent_sync.rs"
+old = '''                out.push(0);'''
+new = '''                out.push(4); // NON-VACUITY BREAK'''
+test_file = "engram-core/tests/it/agent_sync_vectors.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--test it"
+select = "expected"
+expect_red = ["agent_sync_vectors::pinned_append_digest_is_unchanged"]
+expect_message = "identity-log Append digest moved"
+
+[[control]]
+id = "identity-log-request-vector-pinned"
+guards = "The pinned identity-log MutationRequest vector catches a moved identity-log seal label"
+file = "engram-core/src/agent_sync.rs"
+old = 'const LOG_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v1/seal";'
+new = 'const LOG_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v2/seal"; // NON-VACUITY BREAK'
+test_file = "engram-core/tests/it/agent_sync_vectors.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--test it"
+select = "expected"
+expect_red = ["agent_sync_vectors::pinned_identity_log_request_decodes_verifies_and_opens"]
+expect_message = "pinned envelope opens"

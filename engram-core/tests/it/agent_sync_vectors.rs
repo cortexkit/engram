@@ -105,7 +105,11 @@ fn pinned_identity_log_request_decodes_verifies_and_opens() {
 #[test]
 fn pinned_append_digest_is_unchanged() {
     let digest = pinned("append_digest");
-    assert_eq!(append().as_slice(), digest.as_slice());
+    assert_eq!(
+        append().as_slice(),
+        digest.as_slice(),
+        "identity-log Append digest moved"
+    );
     let wire = pinned("request");
     let request = MutationRequest::decode(&wire, false).unwrap();
     assert_eq!(request.digest.as_slice(), digest.as_slice());
