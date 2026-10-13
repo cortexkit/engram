@@ -291,6 +291,13 @@ ENGRAM_REQUIRE_WORKER_RUNTIME=1 cargo gate -p engram-module --test it session_tw
 
 ## Opaque producer records and cloud replay
 
+Two surfaces append session records: engram's operator surface and the
+participant door. Both advance the same per-stream cursor
+(`session_stream_offsets`), so a stream label belongs to exactly one of them:
+labels beginning with `reserved:` belong to the door.
+
+### Operator surface
+
 `session.admit` retains `walBytes` (hexadecimal bytes) and accepts an optional
 `stream` label (1–64 UTF-8 bytes, default `host`). One admission is one record.
 Engram length-frames the label, stream byte offset, and payload; neither packing
@@ -299,13 +306,89 @@ is the stream's locally durable byte end. An optional `fromOffset` must equal
 that end; `offset_mismatch` returns `expectedOffset` and `stream` without appending.
 A record is oversized when, with engram's framing, it exceeds the 3 MiB slab
 plaintext ceiling (which leaves room under the 4 MiB sealed-wire cap); it is
-refused before claim allocation or network I/O.
+refused before claim allocation or network I/O. A `stream` label beginning with
+`reserved:` is refused `invalid_request`, naming the label; nothing is appended
+and the stream's end is unchanged. The operator surface keeps its own labels
+(`host`, `mc`) for this contract's tests.
 
-`session.read` reads the authenticated cloud copy, not local admission state.
-It returns ordered `{stream, offset, walBytes}` records and `durableOffsets`,
-optionally filtered by `stream`. Takeover verifies the token, signed folds, and
-every referenced object before importing the records to the new device's WAL.
-Local records that disagree with the cloud prefix refuse takeover.
+The operator surface's `session.read` reads the authenticated cloud copy, not
+local admission state. It returns ordered `{stream, offset, walBytes}` records
+and `durableOffsets`, optionally filtered by `stream`. Takeover verifies the
+token, signed folds, and every referenced object before importing the records
+to the new device's WAL. Local records that disagree with the cloud prefix
+refuse takeover.
+
+### Participant door
+
+The participant door is the `session-door` internal service (route target
+`{kind: internal_service, module_id: engram, service_id: session-door}`), a
+separate route from the operator surface. It admits only daemon-attested module
+callers; `direct`, session-scoped and flow-scoped callers are refused
+`caller_forbidden`. The caller's stream label is `reserved:<module_id>`, taken
+from the principal the daemon set on the route bind, never from the request,
+so each caller reads and writes only its own stream in a container. A label
+longer than 64 bytes is refused `stream_label_too_long` (`cap: 64`) before any
+row is written. Door refusals carry their extra fields in the error's `detail`.
+
+Door `session.admit {sessionRef, fromOffset, bytes}` appends one record of
+opaque hexadecimal `bytes` and returns `{durableOffset, cloudOffset}`. A
+record's payload may be at most the 3 MiB record ceiling minus engram's
+framing (17 bytes plus the label's length); a larger one is refused
+`record_too_large` with that `cap`, before any lease work or network I/O.
+`fromOffset` must equal the stream's durable end; otherwise the admission is
+refused `offset_mismatch` with the current end as `expectedOffset`, and nothing
+is appended.
+
+Door `session.read {sessionRef, fromOffset, limit, cutId?}` returns
+`{bytes, fromOffset, endOffset, streamEnd}`: a flat byte range of the caller's
+own stream, not a list of records. A read may start or stop inside a record,
+record boundaries are not reproduced, and other streams in the container are
+never returned. `limit` counts payload bytes; its ceiling is the admission
+payload ceiling above, so a reply fits the same frame as an admission, and a
+larger `limit` is refused `record_too_large`. `fromOffset` equal to
+`streamEnd` returns empty `bytes`; a `fromOffset` past it is refused
+`offset_out_of_range` with `streamEnd`. With `cutId`, `streamEnd` is that
+cut's `endOffset` for the caller's stream and the read never returns bytes past
+it; a cut that cannot be read is refused as `cut.read` refuses it (`not_found`,
+`verify_failed`), and a cut with no item for the caller's stream is refused
+`cut_item_missing`. The read serves the range from the local WAL when it holds
+it. Otherwise (payloads pruned after upload, or a receiving device that never
+admitted them) it verifies the current cloud token, decodes the token's slabs
+in index order until the range is complete, and extends that prefix with any
+local records past it. Verified slab ciphertext is cached on disk in the
+module's `session-read-cache` directory, keyed by account, container and
+object id, bounded at 64 MiB with least-recently-used eviction; takeover
+verification clears a container's entries once it has imported them. A range
+that cannot be produced in full is refused `unavailable`, never returned
+partially. Reads never acquire, check or wait on a lease.
+
+### Per-record index
+
+Every path that appends a session WAL record writes that record's row in
+`session_record_index` in the same store transaction as the append: operator
+and door admission, and takeover verification, which appends the records it
+decodes from the cloud through `append_session_wal`. A row holds the WAL
+sequence number, the stream, the record's byte range
+`[start_offset, end_offset)`, and the stream's SHA-256 running state at the
+record's end: the 32-byte chaining value and the unprocessed tail (fewer than
+64 bytes). The running state is carried forward from the stream's previous row,
+so the hashed byte count equals `end_offset`. A stream is indexed only from
+offset 0: a record that does not continue the stream's last indexed end gets no
+row, so a stream whose earlier records predate the index has an unknown digest
+rather than a wrong one. Pruning uploaded WAL payloads never removes index
+rows.
+
+Two readers rely on the index instead of payload bytes. `cloudOffset` is the
+largest indexed `end_offset` of the caller's stream among rows whose sequence
+is at most the `last_seq` of the token this device has confirmed, and `0` when
+no such row exists; it never infers coverage from pruned payloads or another
+stream. `cut.seal` finishes each item's SHA-256 prefix digest from the row of
+the first record ending at that item's `endOffset`, and publish coverage
+compares the confirmed token's `last_seq` with that row's sequence, so sealing
+reads no WAL payload and fetches no cloud object. When no row ends exactly at
+an item's `endOffset` (for example, a stream whose earlier records predate the
+index), the seal refuses that item `cut_item_unknown` rather than guessing a
+digest.
 
 Cloud durability is a separate position from the locally fsynced watermark.
 The checkpoint's `last_seq` advances only through uploaded records, including
