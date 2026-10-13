@@ -2,7 +2,7 @@
 //! the daemon's route binding, never from a request's stream parameter.
 
 use crate::{session, EngramState};
-use engram_store::{LeaseState, SessionRecordAppend};
+use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 
@@ -180,6 +180,9 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
+    if method.starts_with("cut.") {
+        return crate::cut_ops::execute(state, stream, method, params);
+    }
     let session_ref = EngramState::session_ref(params).map_err(route_error)?;
     match method {
         "session.admit" => {
@@ -194,6 +197,11 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
             let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
+            if let Some((id, handed_off)) = store.session_cut_fence(session_ref).map_err(storage)? {
+                return Err(
+                    json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&id)}),
+                );
+            }
             let end = store
                 .session_stream_offsets(session_ref)
                 .map_err(storage)?
@@ -205,10 +213,10 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             }
             writable(state, session_ref)?;
             match store
-                .append_session_record(
+                .append_session_door_record(
                     session_ref,
                     stream,
-                    Some(from),
+                    from,
                     bytes.len() as u64,
                     |offset| {
                         session::records::encode(&session::records::Record {
@@ -220,10 +228,15 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
                 )
                 .map_err(storage)?
             {
-                SessionRecordAppend::Appended { .. } => offsets(state, session_ref, stream),
-                SessionRecordAppend::OffsetMismatch { expected_offset } => {
+                DoorAppend::Record(SessionRecordAppend::Appended { .. }) => {
+                    offsets(state, session_ref, stream)
+                }
+                DoorAppend::Record(SessionRecordAppend::OffsetMismatch { expected_offset }) => {
                     Err(json!({"error":"offset_mismatch","expectedOffset":expected_offset}))
                 }
+                DoorAppend::Fenced { cut_id, handed_off } => Err(
+                    json!({"error":if handed_off {"container_handed_off"} else {"cut_pending_handoff"},"cutId":crate::hex16(&cut_id)}),
+                ),
             }
         }
         "session.cover" => {
@@ -270,10 +283,28 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     if limit > payload_cap(stream) {
         return Err(json!({"error":"record_too_large","cap":payload_cap(stream)}));
     }
-    // A cut-bound read must not fall back to an unbounded live stream.
-    if params.get("cutId").is_some() {
-        return Err(refusal("not_found"));
+    let cut_end = if let Some(id) = params.get("cutId") {
+        let id = id
+            .as_str()
+            .and_then(engram_core::wire_hex::decode)
+            .ok_or_else(|| refusal("invalid_request"))?;
+        let cut = crate::cut_ops::read(state, id)?;
+        Some(
+            cut.items
+                .iter()
+                .find(|i| i.session_ref == session_ref && i.stream == stream)
+                .ok_or_else(|| refusal("cut_item_missing"))?
+                .end_offset,
+        )
+    } else {
+        None
+    };
+    if let Some(end) = cut_end {
+        if from > end {
+            return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
+        }
     }
+    let limit = cut_end.map_or(limit, |end| limit.min(end.saturating_sub(from) as usize));
     let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
     let mut end = store
         .session_stream_offsets(session_ref)
@@ -281,6 +312,9 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         .get(stream)
         .copied()
         .unwrap_or(0);
+    if let Some(bound) = cut_end {
+        end = bound;
+    }
     let mut bytes = Vec::new();
     let local_end = store.session_wal_watermark(session_ref).map_err(storage)?;
     // WAL reads are slab-bounded too: no read allocates the container's backlog.
@@ -323,6 +357,9 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             )
             .map_err(storage)?;
             end = end.max(ends.get(stream).copied().unwrap_or(0));
+            if let Some(bound) = cut_end {
+                end = bound;
+            }
             // Local records can extend the confirmed cloud prefix offline.
             for seq in 1..=local_end {
                 let raw = store

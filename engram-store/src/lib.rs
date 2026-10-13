@@ -1170,6 +1170,16 @@ const MIGRATIONS: &[Migration] = &[
             ON session_record_index(session_ref, stream, end_offset, seq);
         "#,
     },
+    Migration {
+        version: 50,
+        // Cut decisions share the WAL admission transaction and survive restart.
+        statements: r#"
+        CREATE TABLE session_cuts (cut_id BLOB PRIMARY KEY CHECK(length(cut_id)=16), data BLOB NOT NULL) STRICT;
+        CREATE TABLE session_cut_containers (cut_id BLOB NOT NULL REFERENCES session_cuts(cut_id), session_ref BLOB NOT NULL CHECK(length(session_ref)=16), PRIMARY KEY(cut_id,session_ref)) STRICT;
+        CREATE INDEX session_cut_container_lookup ON session_cut_containers(session_ref);
+        CREATE TABLE session_handed_off (session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16), cut_id BLOB NOT NULL CHECK(length(cut_id)=16)) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1210,6 +1220,173 @@ pub struct SessionStreamDigest {
     /// digest's end offset.
     pub seq: u64,
     pub digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutState {
+    Pending,
+    Published,
+    Aborted,
+    Failed,
+}
+
+/// Non-secret cut bookkeeping. Items use the shared canonical byte encoding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CutRow {
+    pub cut_id: [u8; 16],
+    pub items: Vec<u8>,
+    pub digest: [u8; 32],
+    pub author: [u8; 16],
+    pub local: bool,
+    pub state: CutState,
+    pub publish_sent: bool,
+    pub fenced: bool,
+    pub abort_requested: bool,
+    pub failure: Option<String>,
+    pub handoff: BTreeMap<String, String>,
+    pub takeover: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CutOutcome {
+    Row(CutRow),
+    Refused {
+        code: String,
+        session_ref: Option<[u8; 16]>,
+        stream: Option<String>,
+        end: Option<u64>,
+    },
+}
+impl CutOutcome {
+    fn refused(code: &str) -> Self {
+        Self::Refused {
+            code: code.into(),
+            session_ref: None,
+            stream: None,
+            end: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorAppend {
+    Record(SessionRecordAppend),
+    Fenced { cut_id: [u8; 16], handed_off: bool },
+}
+
+fn append_record_conn(
+    conn: &rusqlite::Connection,
+    session_ref: [u8; 16],
+    stream: &str,
+    from_offset: Option<u64>,
+    payload_len: u64,
+    frame: &impl Fn(u64) -> Result<Vec<u8>, String>,
+) -> rusqlite::Result<SessionRecordAppend> {
+    let offset = conn
+        .query_row(
+            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+            params![session_ref, stream],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0) as u64;
+    if from_offset.is_some_and(|from| from != offset) {
+        return Ok(SessionRecordAppend::OffsetMismatch {
+            expected_offset: offset,
+        });
+    }
+    let end = offset
+        .checked_add(payload_len)
+        .ok_or_else(|| index_error("session stream offset overflow"))?;
+    let bytes = frame(offset).map_err(|e| index_error(&e))?;
+    let record = engram_core::session_index::parse_record_frame(&bytes)
+        .map_err(|e| index_error(&e.to_string()))?;
+    if record.stream != stream
+        || record.offset != offset
+        || record.payload.len() as u64 != payload_len
+    {
+        return Err(index_error(
+            "session record frame disagrees with its admission",
+        ));
+    }
+    let previous: i64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |r| r.get(0))?;
+    let seq = previous
+        .checked_add(1)
+        .ok_or_else(|| index_error("session sequence overflow"))?;
+    conn.execute(
+        "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+        params![session_ref, seq, bytes],
+    )?;
+    index_session_record(conn, session_ref, seq as u64, &record)?;
+    conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, sql_u64(end)?])?;
+    Ok(SessionRecordAppend::Appended {
+        seq: seq as u64,
+        offset,
+        end_offset: end,
+    })
+}
+
+fn cut_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cut_load(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<Option<CutRow>> {
+    let data: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT data FROM session_cuts WHERE cut_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    data.map(|v| serde_json::from_slice(&v).map_err(|e| index_error(&e.to_string())))
+        .transpose()
+}
+fn cut_save(conn: &rusqlite::Connection, row: &CutRow) -> rusqlite::Result<()> {
+    let data = serde_json::to_vec(row).map_err(|e| index_error(&e.to_string()))?;
+    conn.execute("INSERT INTO session_cuts(cut_id,data) VALUES(?1,?2) ON CONFLICT(cut_id) DO UPDATE SET data=excluded.data", params![row.cut_id, data])?;
+    Ok(())
+}
+fn cut_items(row: &CutRow) -> rusqlite::Result<Vec<engram_core::cut::CutItem>> {
+    engram_core::cut::decode_items(&row.items).map_err(|e| index_error(&e.to_string()))
+}
+fn cut_fence(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<([u8; 16], bool)>> {
+    let latch: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT cut_id FROM session_handed_off WHERE session_ref=?1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = latch {
+        return Ok(Some((
+            id.try_into().map_err(|_| index_error("bad cut latch"))?,
+            true,
+        )));
+    }
+    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON i.cut_id=c.cut_id WHERE i.session_ref=?1 ORDER BY c.cut_id")?;
+    for data in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
+        let row: CutRow =
+            serde_json::from_slice(&data?).map_err(|e| index_error(&e.to_string()))?;
+        if row.fenced && matches!(row.state, CutState::Pending | CutState::Published) {
+            return Ok(Some((row.cut_id, false)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+thread_local! { static CUT_ADMISSION_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
+fn cut_admission_interleave() {
+    #[cfg(test)]
+    CUT_ADMISSION_INTERLEAVE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
 }
 
 fn index_error(message: &str) -> rusqlite::Error {
@@ -3944,20 +4121,315 @@ impl EngramStore {
             ));
         }
         self.with_conn_fenced(|conn| {
-            let offset = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![session_ref, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
-            if from_offset.is_some_and(|from| from != offset) { return Ok(SessionRecordAppend::OffsetMismatch { expected_offset: offset }); }
-            let end_offset = offset.checked_add(payload_len).and_then(|end| i64::try_from(end).ok()).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session stream offset overflow"))))?;
-            let bytes = frame(offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error))))?;
-            let record = engram_core::session_index::parse_record_frame(&bytes).map_err(|error| index_error(&error.to_string()))?;
-            if record.stream != stream || record.offset != offset || record.payload.len() as u64 != payload_len {
-                return Err(index_error("session record frame disagrees with its admission"));
+            append_record_conn(conn, session_ref, stream, from_offset, payload_len, &frame)
+        })
+    }
+
+    /// The fence lookup and WAL/index/cursor writes are indivisible with seal.
+    pub fn append_session_door_record(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        from_offset: u64,
+        payload_len: u64,
+        frame: impl Fn(u64) -> Result<Vec<u8>, String>,
+    ) -> Result<DoorAppend, EngramStoreError> {
+        if stream.is_empty() || stream.len() > 64 {
+            return Err(EngramStoreError::InvalidData(
+                "invalid session stream label".into(),
+            ));
+        }
+        cut_admission_interleave();
+        self.with_conn_fenced(|conn| {
+            if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
+                return Ok(DoorAppend::Fenced { cut_id, handed_off });
             }
-            let previous = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |row| row.get::<_, i64>(0))?;
-            let seq = previous.checked_add(1).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session sequence overflow"))))?;
-            conn.execute("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)", params![session_ref, seq, bytes])?;
-            index_session_record(conn, session_ref, seq as u64, &record)?;
-            conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, end_offset])?;
-            Ok(SessionRecordAppend::Appended { seq: seq as u64, offset, end_offset: end_offset as u64 })
+            append_record_conn(
+                conn,
+                session_ref,
+                stream,
+                Some(from_offset),
+                payload_len,
+                &frame,
+            )
+            .map(DoorAppend::Record)
+        })
+    }
+
+    pub fn session_cut_fence(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<([u8; 16], bool)>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| cut_fence(conn, session_ref))
+            .map_err(Into::into)
+    }
+
+    /// Record an authenticated loss together with the fenced lease downgrade.
+    /// A newer renewal/acquisition snapshot must win over this observation.
+    pub fn record_cut_lease_loss(
+        &self,
+        expected: &LeaseRow,
+        term: u64,
+        token_hash: [u8; 32],
+        foreign: bool,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            Ok(conn.execute("UPDATE lease_state SET state='local_only',classification_term=?2,classification_token_hash=?3,classification_cloud_durable=NULL,acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?4 WHERE session_ref=?1 AND state=?5 AND classification_term IS ?6 AND acquire_id IS ?7 AND renewal_deadline_unix_ms IS ?8 AND last_token_hash IS ?9 AND pub_ok=?10",params![expected.session_ref,sql_u64(term)?,token_hash,if foreign {"foreign_holder"} else {"expired"},expected.state.as_str(),expected.classification_term.map(sql_u64).transpose()?,expected.acquire_id,expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,expected.last_token_hash,expected.pub_ok.as_str()])?==1)
+        })
+    }
+
+    pub fn session_cut(&self, id: [u8; 16]) -> Result<Option<CutRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| cut_load(conn, id))
+            .map_err(Into::into)
+    }
+    pub fn session_cuts(&self) -> Result<Vec<CutRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut q = conn.prepare("SELECT data FROM session_cuts ORDER BY cut_id")?;
+                let rows = q
+                    .query_map([], |r| {
+                        let data: Vec<u8> = r.get(0)?;
+                        serde_json::from_slice(&data).map_err(|e| index_error(&e.to_string()))
+                    })?
+                    .collect();
+                rows
+            })
+            .map_err(Into::into)
+    }
+
+    /// Idempotency precedes end/digest checks; insert and stream checks share
+    /// the same writer transaction as participant admission.
+    pub fn seal_session_cut(
+        &self,
+        id: [u8; 16],
+        items: &[engram_core::cut::CutItem],
+        author: [u8; 16],
+    ) -> Result<CutOutcome, EngramStoreError> {
+        let encoded = engram_core::cut::encode_items(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            if let Some(row) = cut_load(conn, id)? { return Ok(if row.digest == digest && row.local { CutOutcome::Row(row) } else { CutOutcome::refused("id_reused") }); }
+            for item in items {
+                let end: Option<i64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| r.get(0)).optional()?;
+                let fail = |code: &str| CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end: end.map(|v| v as u64) };
+                let Some(end) = end else { return Ok(fail("cut_item_unknown")); };
+                if end as u64 != item.end_offset { return Ok(fail("cut_end_mismatch")); }
+                let state: Option<(Vec<u8>,Vec<u8>)> = conn.query_row("SELECT sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1", params![item.session_ref, item.stream, end], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let Some((chaining,tail)) = state else { return Ok(fail("cut_item_unknown")); };
+                let running = engram_core::session_index::RunningSha256::from_parts(chaining.try_into().map_err(|_| index_error("bad chaining"))?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
+                if running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); }
+            }
+            let row = CutRow { cut_id: id, items: encoded.clone(), digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new() };
+            cut_save(conn, &row)?;
+            for item in items { conn.execute("INSERT OR IGNORE INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,item.session_ref])?; }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Recheck imported ends before writing, and again when reserving publication.
+    pub fn prepare_session_cut(
+        &self,
+        id: [u8; 16],
+        publish: bool,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn,id)? else { return Ok(CutOutcome::refused("not_found")); };
+            if row.state != CutState::Pending { return Ok(CutOutcome::Row(row)); }
+            for item in cut_items(&row)? {
+                let end: i64 = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref,item.stream], |r| r.get(0))?;
+                if end as u64 != item.end_offset {
+                    row.state = CutState::Failed; row.fenced = false;
+                    row.failure = Some(serde_json::json!({"sessionRef":cut_hex(&item.session_ref),"code":"cut_end_stale","stream":item.stream,"endOffset":end}).to_string());
+                    cut_save(conn,&row)?; return Ok(CutOutcome::Row(row));
+                }
+            }
+            if publish { row.publish_sent = true; cut_save(conn,&row)?; }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Terminal outcomes never overwrite one another, including a late PUT reply.
+    pub fn resolve_session_cut(
+        &self,
+        id: [u8; 16],
+        state: CutState,
+        failure: Option<String>,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if row.state == CutState::Pending && state != CutState::Pending {
+                row.state = state;
+                row.failure = failure.clone();
+                if matches!(state, CutState::Aborted | CutState::Failed) {
+                    row.fenced = false;
+                }
+                cut_save(conn, &row)?;
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// A sent publication needs a Worker receipt; unsent aborts commit locally.
+    pub fn abort_session_cut(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if !row.local {
+                return Ok(CutOutcome::refused("not_found"));
+            }
+            if !row.handoff.is_empty() {
+                return Ok(CutOutcome::refused("cut_handoff_started"));
+            }
+            for item in cut_items(&row)? {
+                let loss: Option<String> = conn
+                    .query_row(
+                        "SELECT loss_cause FROM lease_state WHERE session_ref=?1",
+                        params![item.session_ref],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let latch: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_handed_off WHERE session_ref=?1)",
+                    params![item.session_ref],
+                    |r| r.get(0),
+                )?;
+                if latch || loss.as_deref() == Some("foreign_holder") {
+                    return Ok(CutOutcome::refused("cut_handoff_started"));
+                }
+            }
+            if row.state == CutState::Pending && row.publish_sent {
+                return Ok(CutOutcome::Row(row));
+            }
+            if row.state != CutState::Failed {
+                if row.state == CutState::Pending {
+                    row.state = CutState::Aborted;
+                }
+                row.abort_requested = true;
+                row.fenced = false;
+                cut_save(conn, &row)?;
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    pub fn start_cut_handoff(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn,id)? else { return Ok(CutOutcome::refused("not_found")); };
+            if !row.local { return Ok(CutOutcome::refused("not_found")); }
+            if row.state != CutState::Published { return Ok(CutOutcome::refused("cut_not_published")); }
+            if row.abort_requested { return Ok(CutOutcome::refused("cut_handoff_started")); }
+            for item in cut_items(&row)? {
+                let session = cut_hex(&item.session_ref);
+                if let Some(status) = row.handoff.get_mut(&session) {
+                    if status.starts_with("failed:") { *status = "in_progress".into(); }
+                } else {
+                    row.handoff.insert(session,"in_progress".into());
+                    conn.execute("INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",params![item.session_ref,id])?;
+                }
+            }
+            row.fenced = false; cut_save(conn,&row)?;
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Persist the verified incoming manifest and the takeover reason before I/O.
+    pub fn start_cut_takeover(
+        &self,
+        id: [u8; 16],
+        items: &[engram_core::cut::CutItem],
+        author: [u8; 16],
+    ) -> Result<CutOutcome, EngramStoreError> {
+        let encoded = engram_core::cut::encode_items(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            if let Some(row) = cut_load(conn, id)? {
+                return Ok(if row.local {
+                    CutOutcome::refused("invalid_request")
+                } else if row.digest != digest {
+                    CutOutcome::refused("id_reused")
+                } else {
+                    CutOutcome::Row(row)
+                });
+            }
+            let takeover = items
+                .iter()
+                .map(|i| (cut_hex(&i.session_ref), "in_progress".into()))
+                .collect();
+            let row = CutRow {
+                cut_id: id,
+                items: encoded.clone(),
+                digest,
+                author,
+                local: false,
+                state: CutState::Published,
+                publish_sent: false,
+                fenced: false,
+                abort_requested: false,
+                failure: None,
+                handoff: BTreeMap::new(),
+                takeover,
+            };
+            cut_save(conn, &row)?;
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Compare the previous per-container result so late retries cannot rewind it.
+    pub fn advance_cut_move(
+        &self,
+        id: [u8; 16],
+        takeover: bool,
+        session: [u8; 16],
+        previous: &str,
+        next: &str,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            let key = cut_hex(&session);
+            let progress = if takeover {
+                &mut row.takeover
+            } else {
+                &mut row.handoff
+            };
+            if progress.get(&key).is_some_and(|v| v == previous)
+                && !matches!(previous, "taken" | "released" | "taken_over")
+            {
+                progress.insert(key, next.into());
+                cut_save(conn, &row)?;
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Only a signature-verified incoming cut may lift these container latches.
+    pub fn accept_cut_containers(
+        &self,
+        items: &[engram_core::cut::CutItem],
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let mut lifted = Vec::new();
+            for item in items {
+                if conn.execute(
+                    "DELETE FROM session_handed_off WHERE session_ref=?1",
+                    params![item.session_ref],
+                )? != 0
+                {
+                    lifted.push(item.session_ref);
+                }
+            }
+            Ok(lifted)
         })
     }
 
@@ -5670,6 +6142,339 @@ impl EngramStore {
 mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend};
+
+    fn cut_fixture(s: &EngramStore, session: [u8; 16]) -> engram_core::cut::CutItem {
+        s.append_session_record(
+            session,
+            "reserved:mc",
+            Some(0),
+            3,
+            esr("reserved:mc", b"abc"),
+        )
+        .unwrap();
+        engram_core::cut::CutItem {
+            session_ref: session,
+            stream: "reserved:mc".into(),
+            end_offset: 3,
+            digest: one_pass_sha256(b"abc"),
+        }
+    }
+    fn cut_row(outcome: CutOutcome) -> CutRow {
+        let CutOutcome::Row(row) = outcome else {
+            panic!("expected cut row: {outcome:?}")
+        };
+        row
+    }
+    fn cut_code(outcome: CutOutcome) -> String {
+        let CutOutcome::Refused { code, .. } = outcome else {
+            panic!("expected refusal")
+        };
+        code
+    }
+
+    #[test]
+    fn cut_seal_checks_and_insert_survive_restart_atomically() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        let mut wrong = item.clone();
+        wrong.digest = [0; 32];
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[wrong], [2; 16]).unwrap()),
+            "cut_digest_mismatch"
+        );
+        let mut wrong = item.clone();
+        wrong.end_offset = 2;
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[wrong], [2; 16]).unwrap()),
+            "cut_end_mismatch"
+        );
+        let mut wrong = item.clone();
+        wrong.stream = "reserved:missing".into();
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[wrong], [2; 16]).unwrap()),
+            "cut_item_unknown"
+        );
+        s.inner.with_conn(|c|c.execute_batch("CREATE TRIGGER fail_cut_container BEFORE INSERT ON session_cut_containers BEGIN SELECT RAISE(ABORT,'test rollback'); END;")).unwrap();
+        assert!(s
+            .seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+            .is_err());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(s.session_cut([9; 16]).unwrap().is_none());
+        assert!(s.session_cut_fence(item.session_ref).unwrap().is_none());
+        s.inner
+            .with_conn(|c| c.execute_batch("DROP TRIGGER fail_cut_container"))
+            .unwrap();
+        let sealed = cut_row(
+            s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+                .unwrap(),
+        );
+        assert_eq!(sealed.state, CutState::Pending);
+        s.append_session_wal(item.session_ref, &esr("reserved:mc", b"d")(3).unwrap())
+            .unwrap();
+        s.import_session_stream_offsets(
+            item.session_ref,
+            &BTreeMap::from([("reserved:mc".into(), 4)]),
+        )
+        .unwrap();
+        assert_eq!(
+            cut_row(
+                s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+                    .unwrap()
+            ),
+            sealed,
+            "reseal must check idempotency before current ends"
+        );
+        let mut different = item;
+        different.end_offset = 4;
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[different], [2; 16]).unwrap()),
+            "id_reused"
+        );
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(s.session_cut([9; 16]).unwrap(), Some(sealed));
+        assert_eq!(
+            s.session_cut_fence([1; 16]).unwrap(),
+            Some(([9; 16], false))
+        );
+    }
+
+    #[test]
+    fn cut_pending_handoff_lookup_and_append_are_fenced() {
+        for turn in 0..32u8 {
+            let (dir, s) = store();
+            let session = [turn; 16];
+            let item = cut_fixture(&s, session);
+            let s = std::sync::Arc::new(s);
+            let (paused, wait) = std::sync::mpsc::channel();
+            let (resume, continued) = std::sync::mpsc::channel();
+            let admitting = std::sync::Arc::clone(&s);
+            let thread = std::thread::spawn(move || {
+                CUT_ADMISSION_INTERLEAVE.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        paused.send(()).unwrap();
+                        continued.recv().unwrap();
+                    }))
+                });
+                admitting
+                    .append_session_door_record(
+                        session,
+                        "reserved:mc",
+                        3,
+                        1,
+                        esr("reserved:mc", b"d"),
+                    )
+                    .unwrap()
+            });
+            wait.recv().unwrap();
+            assert_eq!(
+                cut_row(s.seal_session_cut([99; 16], &[item], [2; 16]).unwrap()).state,
+                CutState::Pending
+            );
+            resume.send(()).unwrap();
+            assert_eq!(
+                thread.join().unwrap(),
+                DoorAppend::Fenced {
+                    cut_id: [99; 16],
+                    handed_off: false
+                },
+                "seal pending must never coexist with an appended record"
+            );
+            drop(s);
+            let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+            assert_eq!(s.session_stream_offsets(session).unwrap()["reserved:mc"], 3);
+            assert_eq!(s.session_wal_watermark(session).unwrap(), 1);
+            assert_eq!(index_rows(&s, session).len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        assert!(matches!(
+            s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::Record(SessionRecordAppend::Appended { .. })
+        ));
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[item], [2; 16]).unwrap()),
+            "cut_end_mismatch"
+        );
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(s.session_stream_offsets([1; 16]).unwrap()["reserved:mc"], 4);
+        assert!(s.session_cut([9; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn cut_publish_reservation_abort_and_stale_end_are_conditional() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        assert_eq!(
+            cut_row(s.abort_session_cut([9; 16]).unwrap()).state,
+            CutState::Aborted
+        );
+        assert!(
+            !cut_row(s.prepare_session_cut([9; 16], true).unwrap()).publish_sent,
+            "aborted cuts must not reserve a PUT"
+        );
+        for state in [CutState::Published, CutState::Failed] {
+            assert_eq!(
+                cut_row(s.resolve_session_cut([9; 16], state, None).unwrap()).state,
+                CutState::Aborted,
+                "late publication must not overwrite abort"
+            );
+        }
+        s.seal_session_cut([8; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        assert!(cut_row(s.prepare_session_cut([8; 16], true).unwrap()).publish_sent);
+        assert_eq!(
+            cut_row(s.abort_session_cut([8; 16]).unwrap()).state,
+            CutState::Pending,
+            "sent cuts require receipt reconciliation"
+        );
+        s.resolve_session_cut([8; 16], CutState::Published, None)
+            .unwrap();
+        let aborted_move = cut_row(s.abort_session_cut([8; 16]).unwrap());
+        assert!(aborted_move.abort_requested && !aborted_move.fenced);
+        s.seal_session_cut([7; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        s.append_session_wal([1; 16], &esr("reserved:mc", b"d")(3).unwrap())
+            .unwrap();
+        s.import_session_stream_offsets([1; 16], &BTreeMap::from([("reserved:mc".into(), 4)]))
+            .unwrap();
+        let stale = cut_row(s.prepare_session_cut([7; 16], true).unwrap());
+        assert_eq!(stale.state, CutState::Failed);
+        assert!(stale.failure.unwrap().contains("cut_end_stale"));
+        assert!(!stale.publish_sent && !stale.fenced);
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.session_cut([9; 16]).unwrap().unwrap().state,
+            CutState::Aborted
+        );
+        assert_eq!(s.session_cut([8; 16]).unwrap().unwrap(), aborted_move);
+        assert_eq!(
+            s.session_cut([7; 16]).unwrap().unwrap().state,
+            CutState::Failed
+        );
+    }
+
+    #[test]
+    fn cut_move_latches_and_progress_survive_restart() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        assert_eq!(cut_code(s.start_cut_handoff([9; 16]).unwrap()), "not_found");
+        s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        assert_eq!(
+            cut_code(s.start_cut_handoff([9; 16]).unwrap()),
+            "cut_not_published"
+        );
+        s.resolve_session_cut([9; 16], CutState::Published, None)
+            .unwrap();
+        s.inner.with_conn(|c|c.execute_batch("CREATE TRIGGER fail_latch BEFORE INSERT ON session_handed_off BEGIN SELECT RAISE(ABORT,'test rollback'); END;")).unwrap();
+        assert!(s.start_cut_handoff([9; 16]).is_err());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(s.session_cut([9; 16]).unwrap().unwrap().handoff.is_empty());
+        assert_eq!(
+            s.session_cut_fence([1; 16]).unwrap(),
+            Some(([9; 16], false))
+        );
+        s.inner
+            .with_conn(|c| c.execute_batch("DROP TRIGGER fail_latch"))
+            .unwrap();
+        s.start_cut_handoff([9; 16]).unwrap();
+        assert_eq!(
+            cut_code(s.abort_session_cut([9; 16]).unwrap()),
+            "cut_handoff_started"
+        );
+        assert_eq!(
+            s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::Fenced {
+                cut_id: [9; 16],
+                handed_off: true
+            }
+        );
+        s.advance_cut_move([9; 16], false, [1; 16], "in_progress", "taken_over")
+            .unwrap();
+        s.advance_cut_move([9; 16], false, [1; 16], "taken_over", "failed:unavailable")
+            .unwrap();
+        assert_eq!(
+            cut_code(
+                s.start_cut_takeover([9; 16], std::slice::from_ref(&item), [2; 16])
+                    .unwrap()
+            ),
+            "invalid_request"
+        );
+        s.start_cut_takeover([8; 16], std::slice::from_ref(&item), [3; 16])
+            .unwrap();
+        s.advance_cut_move([8; 16], true, [1; 16], "in_progress", "taken")
+            .unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.session_cut([9; 16]).unwrap().unwrap().handoff[&cut_hex(&[1; 16])],
+            "taken_over"
+        );
+        assert_eq!(
+            s.session_cut([8; 16]).unwrap().unwrap().takeover[&cut_hex(&[1; 16])],
+            "taken"
+        );
+        assert_eq!(
+            s.accept_cut_containers(std::slice::from_ref(&item))
+                .unwrap(),
+            vec![[1; 16]]
+        );
+        assert!(s.accept_cut_containers(&[item]).unwrap().is_empty());
+        s.start_cut_handoff([9; 16]).unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(
+            s.session_cut_fence([1; 16]).unwrap().is_none(),
+            "an old completed handoff must not re-latch after accept"
+        );
+        assert_eq!(s.session_stream_offsets([1; 16]).unwrap()["reserved:mc"], 3);
+    }
+
+    #[test]
+    fn cut_foreign_loss_and_abort_refusal_survive_restart() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        let lease = LeaseRow {
+            session_ref: [1; 16],
+            state: LeaseState::Active,
+            classification_term: Some(3),
+            classification_token_hash: Some([1; 32]),
+            classification_cloud_durable: Some(true),
+            last_token_hash: Some([1; 32]),
+            acquire_id: None,
+            pub_ok: LeasePubOk::Ok,
+            renewal_deadline_unix_ms: Some(5),
+            ack_through_seq: 0,
+        };
+        s.put_lease_state(&lease).unwrap();
+        s.seal_session_cut([9; 16], &[item], [2; 16]).unwrap();
+        assert!(s.record_cut_lease_loss(&lease, 4, [5; 32], true).unwrap());
+        assert!(!s.record_cut_lease_loss(&lease, 3, [1; 32], false).unwrap());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.get_lease_state([1; 16]).unwrap().unwrap().state,
+            LeaseState::LocalOnly
+        );
+        assert_eq!(
+            s.lease_loss_cause([1; 16]).unwrap(),
+            Some(LeaseLossCause::ForeignHolder)
+        );
+        assert_eq!(
+            cut_code(s.abort_session_cut([9; 16]).unwrap()),
+            "cut_handoff_started"
+        );
+    }
 
     #[test]
     fn sqlite_default_memstatus_is_disabled() {

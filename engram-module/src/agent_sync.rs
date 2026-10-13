@@ -826,10 +826,9 @@ impl CloudTransport<'_> {
 fn cloud_error(error: crate::cloud::CloudError) -> Value {
     if let crate::cloud::CloudError::Rejected(_, body) = error {
         if let Ok(value) = serde_json::from_str::<Value>(&body) {
-            if value["error"]
-                .as_str()
-                .is_some_and(|code| REFUSALS.contains(&code))
-            {
+            if value["error"].as_str().is_some_and(|code| {
+                REFUSALS.contains(&code) || matches!(code, "id_reused" | "not_found")
+            }) {
                 return value;
             }
         }
@@ -899,6 +898,117 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
         local: &state.agent_claims,
     }
     .execute(&transport, method, params)
+}
+
+/// Verify the cut signer in the roster at its signed control head and decrypt
+/// with the envelope's BMK epoch, so later revocation does not erase past cuts.
+pub(crate) fn cut_read(state: &crate::EngramState, cut_id: [u8; 16]) -> Result<wire::CutBody> {
+    cut_cloud(state, |context, transport| {
+        context.read_cut(transport, cut_id)
+    })
+}
+
+pub(crate) fn cut_write(
+    state: &crate::EngramState,
+    cut_id: [u8; 16],
+    kind: wire::CutKind,
+    items: &[engram_core::cut::CutItem],
+    author: [u8; 16],
+) -> Result<Value> {
+    cut_cloud(state, |context, transport| {
+        let envelope = wire::seal_cut(
+            Header::Cut {
+                common: context.common()?,
+                cut_id,
+                kind,
+            },
+            &wire::CutBody {
+                author,
+                items: items.to_vec(),
+            },
+            &context
+                .ks
+                .write_key()
+                .ok_or_else(|| refusal("key_unavailable"))?
+                .1,
+            &ed25519_dalek::SigningKey::from_bytes(&context.ks.device_seed),
+        )
+        .map_err(crypto)?;
+        let digest = if kind == wire::CutKind::Abort {
+            [0; 32]
+        } else {
+            engram_core::cut::items_digest(items).map_err(|_| invalid())?
+        };
+        transport.request(
+            &format!("cut/{}", hex(&cut_id)),
+            Some(wire::CutRequest { digest, envelope }.encode()),
+        )
+    })
+}
+
+fn cut_cloud<T>(
+    state: &crate::EngramState,
+    operation: impl Fn(&Context<'_>, &dyn Transport) -> Result<T>,
+) -> Result<T> {
+    let ks = state.enrollment().ok_or_else(|| refusal("unavailable"))?;
+    let kf = state
+        .keystore
+        .as_ref()
+        .ok_or_else(|| refusal("unavailable"))?;
+    let transport = CloudTransport {
+        params: &Value::Null,
+        ks: &ks,
+        kf,
+        target: std::cell::OnceCell::new(),
+        chain: &state.agent_claims.chain,
+    };
+    let prepared = transport.prepare()?;
+    let context = Context {
+        ks: prepared.as_ref().unwrap_or(&ks),
+        root: &kf.data_dir(),
+        local: &state.agent_claims,
+    };
+    match operation(&context, &transport) {
+        Err(error) if error["error"] == "control_head_stale" => {
+            let fresh = transport.resync()?;
+            operation(
+                &Context {
+                    ks: &fresh,
+                    ..context
+                },
+                &transport,
+            )
+        }
+        result => result,
+    }
+}
+
+impl Context<'_> {
+    fn read_cut(&self, transport: &dyn Transport, id: [u8; 16]) -> Result<wire::CutBody> {
+        let reply = transport.request(&format!("cut/{}", hex(&id)), None)?;
+        let envelope = wire::Envelope::decode_cut(&bytes(&reply, "envelope")?)
+            .map_err(|_| refusal("verify_failed"))?;
+        let chain = transport.chain()?;
+        let heads = BTreeSet::from([self.ks.control_head, envelope.header.common().control_head]);
+        let verified = VerifiedChain::replay(&chain, &heads)?;
+        let signer = self.verify(&envelope, &verified)?;
+        let body = wire::open_cut(&envelope, &id, |e| self.ks.bmk_for_epoch(e))
+            .map_err(|_| refusal("verify_failed"))?;
+        if !matches!(
+            envelope.header,
+            Header::Cut {
+                kind: wire::CutKind::Manifest,
+                ..
+            }
+        ) || body.author != signer
+            || reply["digest"]
+                != engram_core::cut::items_digest_hex(&body.items)
+                    .map_err(|_| refusal("verify_failed"))?
+        {
+            return Err(refusal("verify_failed"));
+        }
+        Ok(body)
+    }
 }
 
 #[derive(Clone)]
@@ -1100,6 +1210,76 @@ mod tests {
         fn chain(&self) -> Result<Vec<ControlRecord>> {
             Ok(self.chain.to_vec())
         }
+    }
+
+    #[test]
+    fn cut_read_verifies_id_roster_author_and_receipt_digest() {
+        let f = Fixture::new();
+        let id = [7; 16];
+        let item = engram_core::cut::CutItem {
+            session_ref: [8; 16],
+            stream: "reserved:mc".into(),
+            end_offset: 3,
+            digest: [9; 32],
+        };
+        let body = wire::CutBody {
+            author: f.ks.device_pseudonym,
+            items: vec![item],
+        };
+        let encode = |body: &wire::CutBody, foreign: bool| {
+            let mut common = f.context().common().unwrap();
+            let signer = ed25519_dalek::SigningKey::from_bytes(if foreign {
+                &[99; 32]
+            } else {
+                &f.ks.device_seed
+            });
+            common.signer = signer.verifying_key().to_bytes();
+            let envelope = wire::seal_cut(
+                Header::Cut {
+                    common,
+                    cut_id: id,
+                    kind: wire::CutKind::Manifest,
+                },
+                body,
+                &[5; 32],
+                &signer,
+            )
+            .unwrap();
+            json!({"envelope":hex(&envelope.encode()),"digest":engram_core::cut::items_digest_hex(&body.items).unwrap()})
+        };
+        let valid = encode(&body, false);
+        let reader = |reply: Value, requested| {
+            f.context().read_cut(
+                &Stub {
+                    chain: &f.chain,
+                    request: Box::new(move |_, _| Ok(reply.clone())),
+                },
+                requested,
+            )
+        };
+        assert_eq!(reader(valid.clone(), id).unwrap(), body);
+        assert_eq!(
+            reader(valid.clone(), [6; 16]).unwrap_err()["error"],
+            "verify_failed"
+        );
+        assert_eq!(
+            reader(encode(&body, true), id).unwrap_err()["error"],
+            "verify_failed"
+        );
+        let mut forged_author = body.clone();
+        forged_author.author = [88; 16];
+        assert_eq!(
+            reader(encode(&forged_author, false), id).unwrap_err()["error"],
+            "verify_failed",
+            "cut author must match its historical roster signer"
+        );
+        let mut bad_digest = valid;
+        bad_digest["digest"] = json!("00".repeat(32));
+        assert_eq!(
+            reader(bad_digest, id).unwrap_err()["error"],
+            "verify_failed",
+            "receipt digest must match authenticated items"
+        );
     }
     struct ResyncStub<'a> {
         inner: Stub<'a>,

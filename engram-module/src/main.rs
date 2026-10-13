@@ -22,6 +22,7 @@ mod agent_sync;
 mod capture_hold;
 mod cloud;
 mod config;
+mod cut_ops;
 mod export;
 mod fleet;
 mod keystore;
@@ -8357,6 +8358,7 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        cut_ops::tick(self, target, &ks);
         let Ok(mut rows) = store.lease_states() else {
             return;
         };

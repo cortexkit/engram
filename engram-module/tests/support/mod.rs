@@ -33,7 +33,15 @@ pub(crate) struct TestDaemon {
     pub(crate) registry: std::sync::Arc<Registry>,
     pub(crate) connection_file_path: PathBuf,
     pub(crate) temp_dir: PathBuf,
+    forwarding: std::sync::Arc<subc_daemon::ForwardingTable>,
     task: tokio::task::JoinHandle<Result<(), subc_daemon::ServerError>>,
+}
+
+impl TestDaemon {
+    /// Share the real router's channel-0 forwarding with supervised health probes.
+    pub(crate) fn forwarding(&self) -> std::sync::Arc<subc_daemon::ForwardingTable> {
+        std::sync::Arc::clone(&self.forwarding)
+    }
 }
 
 impl Drop for TestDaemon {
@@ -108,12 +116,14 @@ async fn start_daemon_with(
         control = control.with_supervisor(supervisor);
     }
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
+    let forwarding = router.forwarding();
     let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
     let task = tokio::spawn(serve_listener(listener, router, auth));
     TestDaemon {
         registry,
         connection_file_path,
         temp_dir,
+        forwarding,
         task,
     }
 }

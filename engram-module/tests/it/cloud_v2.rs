@@ -5747,11 +5747,24 @@ async fn open_supervised_engram_for_door() -> (
 ) {
     let handle = subc_daemon::SupervisorHandle::new();
     let daemon = support::start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let (module, stream, route) = start_supervised_door(&daemon, &handle).await;
+    (daemon, module, stream, route, handle)
+}
+
+async fn start_supervised_door(
+    daemon: &support::TestDaemon,
+    handle: &subc_daemon::SupervisorHandle,
+) -> (
+    subc_daemon::SupervisedModule,
+    tokio::net::TcpStream,
+    (u16, u32),
+) {
     let module = subc_daemon::Supervisor::new(
         daemon.registry.clone(),
         subc_daemon::RestartPolicy::new(0, std::time::Duration::from_millis(50)),
     )
     .with_handle(handle.clone())
+    .with_forwarding(daemon.forwarding())
     .with_connection_file_path(&daemon.connection_file_path)
     .spawn(subc_daemon::ModuleSpec {
         module_id: MODULE_ID.into(),
@@ -5778,7 +5791,7 @@ async fn open_supervised_engram_for_door() -> (
     .await;
     let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
     let route = support::route_open(&mut stream, &daemon.temp_dir, 1).await;
-    (daemon, module, stream, route, handle)
+    (module, stream, route)
 }
 
 #[tokio::test]
@@ -6044,4 +6057,604 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
         assert_eq!(continued["result"]["durableOffset"],expected_mc.len()+2);
         drop((b_mc,b_broca,b_module,mc,broca,a_module));
     });
+}
+
+fn cut_item(session: [u8; 16], stream: &str, payload: &[u8]) -> Value {
+    use sha2::{Digest, Sha256};
+    json!({"sessionRef":hex(&session),"stream":stream,"endOffset":payload.len(),"digest":hex(&Sha256::digest(payload))})
+}
+async fn await_cut(
+    stream: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    id: [u8; 16],
+    field: &str,
+    wanted: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mut corr = 900;
+    loop {
+        let reply = rpc(stream, route, corr, "cut.status", json!({"cutId":hex(&id)})).await;
+        corr += 1;
+        let actual = if field == "state" {
+            &reply["result"]["state"]
+        } else {
+            &reply["result"][field]["state"]
+        };
+        if actual == wanted {
+            return reply["result"].clone();
+        }
+        assert!(
+            actual != "failed" && reply["result"]["state"] != "failed",
+            "cut failed instead of {wanted}: {reply}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cut never reached {field}={wanted}: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+async fn stop_supervised_door(
+    daemon: &support::TestDaemon,
+    module: &subc_daemon::SupervisedModule,
+) {
+    let pid = module.status().unwrap().pid.unwrap();
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while daemon.registry.get_module(MODULE_ID).unwrap().is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "source registration did not clear"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let mut worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xE3; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (a,a_module,mut operator,a_route,a_handle)=open_supervised_engram_for_door().await;
+        let (code,a_keys)=enroll_and_publish_for_recovery(&mut operator,a_route,&a.temp_dir,&url,&jwt).await;
+        configure_door_cloud(&a,&url,&jwt);
+        let (a_mc,mut a_stream,a_stream_route)=open_door_participant(&a,&a_handle,"mc").await;
+        let (a_ent,mut a_cut,a_cut_route)=open_door_participant(&a,&a_handle,"entorhinal").await;
+        let session=[0x71;16];let cut_id=[0x72;16];let mut payload=Vec::new();
+        for turn in 0..3u8 {
+            let mut record=vec![b'a'+turn;2*1024*1024];record[17]=b'\n';
+            rpc(&mut a_stream,a_stream_route,10+turn as u64,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":hex(&record)})).await;
+            payload.extend(record);
+        }
+        let seal=json!({"cutId":hex(&cut_id),"items":[cut_item(session,"reserved:mc",&payload)]});
+        proxy.take_requests();
+        assert_eq!(rpc(&mut a_cut,a_cut_route,20,"cut.seal",seal.clone()).await["result"]["state"],"pending");
+        assert!(proxy.take_requests().iter().all(|r| !(r.method=="GET" && r.path.starts_with("/o/"))),"seal must finish index digests without object reads");
+        assert_eq!(rpc_error(&mut a_stream,a_stream_route,21,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"ff"})).await["code"],"cut_pending_handoff");
+        await_cut(&mut a_cut,a_cut_route,cut_id,"state","published").await;
+        assert_eq!(rpc(&mut a_cut,a_cut_route,22,"cut.seal",seal.clone()).await["result"]["state"],"published");
+        let mut changed=seal.clone();changed["items"][0]["digest"]=json!("00".repeat(32));
+        assert_eq!(rpc_error(&mut a_cut,a_cut_route,23,"cut.seal",changed).await["code"],"id_reused");
+        assert_eq!(rpc_error(&mut a_cut,a_cut_route,24,"cut.takeover",json!({"cutId":hex(&cut_id)})).await["code"],"invalid_request");
+        let b_proxy=tokio::task::block_in_place(||RecordingProxy::start(worker.base_url()).unwrap());let b_url=b_proxy.url();
+        let (b,b_module,mut b_operator,b_route,b_handle)=open_supervised_engram_for_door().await;
+        let _diagnostics=CutModuleDiagnostics(vec![a_module.clone(),b_module.clone()]);
+        recover_on_fresh_machine(&mut b_operator,b_route,&b_url,&jwt,account,&code).await;
+        configure_door_cloud(&b,&b_url,&jwt);
+        let (b_mc,mut b_stream,b_stream_route)=open_door_participant(&b,&b_handle,"mc").await;
+        let (b_ent,mut b_cut,b_cut_route)=open_door_participant(&b,&b_handle,"entorhinal").await;
+        let read=rpc(&mut b_cut,b_cut_route,30,"cut.read",json!({"cutId":hex(&cut_id)})).await;
+        assert_eq!(read["result"]["items"],seal["items"]);assert_eq!(read["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));
+        assert_eq!(rpc(&mut b_cut,b_cut_route,31,"cut.status",json!({"cutId":hex(&cut_id)})).await["result"]["state"],"published");
+        let mut replay=Vec::new();
+        while replay.len()<payload.len() {
+            let reply=rpc(&mut b_stream,b_stream_route,32,"session.read",json!({"sessionRef":hex(&session),"fromOffset":replay.len(),"limit":777777,"cutId":hex(&cut_id)})).await;
+            let encoded=reply["result"]["bytes"].as_str().unwrap();replay.extend((0..encoded.len()).step_by(2).map(|at|u8::from_str_radix(&encoded[at..at+2],16).unwrap()));
+            assert_eq!(reply["result"]["streamEnd"],payload.len());
+        }
+        assert_eq!(replay,payload,"cut-bound cloud reads preserve the exact prefix");
+        // Killing the source preserves its unreleased lease and durable cut row.
+        // The receiver must make progress without any release from the source.
+        drop((operator,a_stream,a_cut));stop_supervised_door(&a,&a_module).await;
+        assert_eq!(rpc(&mut b_cut,b_cut_route,40,"cut.takeover",json!({"cutId":hex(&cut_id)})).await["result"]["takeover"],"in_progress");
+        await_cut(&mut b_cut,b_cut_route,cut_id,"takeover","taken").await;
+        rpc(&mut b_stream,b_stream_route,41,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"00ff"})).await;
+        a_module.restart(Some(0)).await.unwrap();
+        support::wait_for_registration(&a.registry,MODULE_ID,std::time::Duration::from_secs(60)).await;
+        let mut operator=support::connect_consumer(&a.connection_file_path).await;
+        let a_route=support::route_open(&mut operator,&a.temp_dir,1).await;
+        let identity:Value=serde_json::from_slice(&std::fs::read(a.connection_file_path.with_extension("entorhinal.identity")).unwrap()).unwrap();
+        let mut a_cut=support::connect_consumer(&a.connection_file_path).await;let a_cut_route=open_door_route(&mut a_cut,&a.temp_dir,Some(identity)).await;
+        proxy.take_requests();
+        let handoff=rpc(&mut a_cut,a_cut_route,42,"cut.handoff",json!({"cutId":hex(&cut_id)})).await;
+        assert!(matches!(handoff["result"]["state"].as_str(),Some("in_progress"|"taken_over")));
+        await_cut(&mut a_cut,a_cut_route,cut_id,"handoff","taken_over").await;
+        let identity:Value=serde_json::from_slice(&std::fs::read(a.connection_file_path.with_extension("mc.identity")).unwrap()).unwrap();
+        let mut a_stream=support::connect_consumer(&a.connection_file_path).await;let a_stream_route=open_door_route(&mut a_stream,&a.temp_dir,Some(identity)).await;
+        assert_eq!(rpc_error(&mut a_stream,a_stream_route,43,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"ff"})).await["code"],"container_handed_off");
+        assert_eq!(rpc_error(&mut a_cut,a_cut_route,44,"cut.abort",json!({"cutId":hex(&cut_id)})).await["code"],"cut_handoff_started");
+        assert!(proxy.take_requests().iter().all(|r|r.method!="PUT" || r.path.contains("/cut/")),"waking source must not upload container objects after takeover");
+        payload.extend([0,255]);let back=[0x73;16];
+        rpc(&mut b_cut,b_cut_route,50,"cut.seal",json!({"cutId":hex(&back),"items":[cut_item(session,"reserved:mc",&payload)]})).await;
+        await_cut(&mut b_cut,b_cut_route,back,"state","published").await;
+        assert_eq!(rpc(&mut b_cut,b_cut_route,51,"cut.handoff",json!({"cutId":hex(&back)})).await["result"]["state"],"in_progress");
+        await_cut(&mut b_cut,b_cut_route,back,"handoff","released").await;
+        rpc(&mut b_operator,b_route,511,"engram.retention_set",json!({"keepGenerations":1,"workerUrl":url,"accountJwt":jwt})).await;
+        let b_keys:Value=serde_json::from_slice(&std::fs::read(b.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        tokio::task::block_in_place(|| {
+            client.mint_worker_token(account,&SigningKey::from_bytes(&bytes::<32>(&b_keys,"device_seed")),bytes::<32>(&b_keys,"control_head"),b_keys["account_generation"].as_u64().unwrap() as u32).unwrap();
+            let (token,commit,indexes)=session_fixture_state(&client,&b_keys,session);
+            let mut slabs:BTreeSet<_>=token.tails.iter().map(|r|r.object_id).collect();
+            slabs.extend(commit.open_slab.iter().map(|r|r.object_id));
+            for (_,index) in indexes {slabs.extend(index.entries.into_iter().filter(|e|e.kind==engram_core::commit::SessionIndexChildKind::Slab).map(|e|e.obj.object_id));}
+            assert!(!slabs.is_empty(),"deletion safety must inspect real record-bearing objects");
+            let before:Vec<_>=slabs.iter().map(|id|{let reply=client.get_object(&hex(id)).unwrap();assert_eq!(reply.status,200);(*id,reply.body)}).collect();
+            worker.age_account_clock(account,22*24*60*60*1000).unwrap();
+            for _ in 0..3 {assert_eq!(client.post_v2(account,"test-usage",&json!({"op":"account_alarm"}),V2Credential::AccountJwt).unwrap().status,200);}
+            for (id,wire) in before {
+                let refused=client.post_v2(account,"reclamation",&json!({"operation":"delete_claim","object_id":id}),V2Credential::WorkerToken).unwrap();
+                assert_eq!(refused.status,409,"published cut objects must not be reclaimable: {}",refused.text());
+                let code=refused.json().unwrap()["code"].as_str().unwrap().to_owned();
+                assert!(matches!(code.as_str(),"session_root_protected"|"session_settle_held"|"object_not_delete_candidate"|"object_protectively_referenced"),"cut protection must be structural, not merely an unexpired upload claim: {code}");
+                let after=client.get_object(&hex(&id)).unwrap();assert_eq!(after.status,200);assert_eq!(after.body,wire,"published cut bytes survive retention and reclamation passes");
+            }
+        });
+        assert_eq!(rpc(&mut a_cut,a_cut_route,52,"cut.accept",json!({"cutId":hex(&back)})).await["result"]["lifted"],json!([hex(&session)]));
+        assert_eq!(rpc(&mut a_cut,a_cut_route,53,"cut.accept",json!({"cutId":hex(&back)})).await["result"]["lifted"],json!([]));
+        // Acquisition imports the receiver's new prefix in the background.
+        let acquire=rpc_error(&mut a_stream,a_stream_route,54,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len()-2,"bytes":"aa"})).await;
+        assert_eq!(acquire["code"],"lease_acquiring");
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
+        loop {
+            let status=rpc(&mut operator,a_route,55,"session.status",json!({"sessionRef":hex(&session)})).await;
+            if status["result"]["sessions"].as_array().unwrap().iter().any(|r|r["sessionRef"]==hex(&session) && r["leaseState"]=="active") {break}
+            assert!(tokio::time::Instant::now()<deadline,"move-back acquisition did not finish: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(rpc(&mut a_stream,a_stream_route,56,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"aa"})).await["result"]["durableOffset"],payload.len()+1);
+        // B advances this separate session while A retains its old local end.
+        // Verification must fail A's later seal rather than publish a stale cut.
+        let stale_session=[0x74;16];let stale_cut=[0x75;16];let old=b"old";
+        rpc(&mut a_stream,a_stream_route,60,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":0,"bytes":hex(old)})).await;
+        rpc(&mut operator,a_route,61,"session.handoff",json!({"sessionRef":hex(&stale_session),"workerUrl":url,"accountJwt":jwt})).await;
+        rpc(&mut b_cut,b_cut_route,62,"cut.read",json!({"cutId":hex(&cut_id)})).await;
+        // A plain admission on B must download and verify A's cloud prefix
+        // before its next record can continue at the imported stream end.
+        assert_eq!(rpc_error(&mut b_stream,b_stream_route,63,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":0,"bytes":"ff"})).await["code"],"lease_acquiring");
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
+        loop {
+            let status=rpc(&mut b_operator,b_route,64,"session.status",json!({"sessionRef":hex(&stale_session)})).await;
+            if status["result"]["sessions"].as_array().unwrap().iter().any(|r|r["sessionRef"]==hex(&stale_session) && r["leaseState"]=="active") {break}
+            assert!(tokio::time::Instant::now()<deadline,"stale-end fixture acquisition did not finish: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        rpc(&mut b_stream,b_stream_route,65,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":old.len(),"bytes":"ff"})).await;
+        rpc(&mut b_operator,b_route,66,"session.handoff",json!({"sessionRef":hex(&stale_session),"workerUrl":url,"accountJwt":jwt})).await;
+        rpc(&mut a_cut,a_cut_route,67,"cut.seal",json!({"cutId":hex(&stale_cut),"items":[cut_item(stale_session,"reserved:mc",old)]})).await;
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(90);
+        loop {
+            let status=rpc(&mut a_cut,a_cut_route,68,"cut.status",json!({"cutId":hex(&stale_cut)})).await;
+            if status["result"]["state"]=="failed" {assert_eq!(status["result"]["failure"]["code"],"cut_end_stale");break}
+            assert!(tokio::time::Instant::now()<deadline,"seal failed to detect stale imported end: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(rpc_error(&mut b_cut,b_cut_route,69,"cut.read",json!({"cutId":hex(&stale_cut)})).await["code"],"not_found");
+        // Reads authenticate against the roster at sealing time, even after revoke.
+        let current:Value=serde_json::from_slice(&std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+        rpc(&mut b_operator,b_route,70,"engram.revoke",json!({"devicePseudonym":hex(&bytes::<16>(&current,"device_pseudonym")),"confirm":true,"workerUrl":url,"accountJwt":jwt})).await;
+        assert_eq!(rpc(&mut b_cut,b_cut_route,71,"cut.read",json!({"cutId":hex(&cut_id)})).await["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));
+        drop((a_module,b_module,a_mc,a_ent,b_mc,b_ent));
+    });
+}
+
+const ABORT_WIRE_LEN: u64 = (engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP
+    - engram_core::cut::MAX_ITEMS * engram_core::cut::ITEM_LEN) as u64;
+fn cut_wire(keys: &Value, id: [u8; 16], item: Value) -> Vec<u8> {
+    use engram_core::agent_sync::{
+        self as wire, CommonHeader, CutBody, CutKind, CutRequest, Header, KeyId, ENVELOPE_VERSION,
+    };
+    let item = engram_core::cut::CutItem {
+        session_ref: fixed_hex(item["sessionRef"].as_str().unwrap()),
+        stream: item["stream"].as_str().unwrap().into(),
+        end_offset: item["endOffset"].as_u64().unwrap(),
+        digest: fixed_hex(item["digest"].as_str().unwrap()),
+    };
+    let signer = SigningKey::from_bytes(&bytes::<32>(keys, "device_seed"));
+    let mut nonce = [0; 24];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let body = CutBody {
+        author: bytes(keys, "device_pseudonym"),
+        items: vec![item],
+    };
+    let epoch = keys["bmks"].as_array().unwrap().last().unwrap()[0]
+        .as_u64()
+        .unwrap() as u32;
+    let bmk = bytes::<32>(
+        &json!({"bmk":keys["bmks"].as_array().unwrap().last().unwrap()[1]}),
+        "bmk",
+    );
+    let envelope = wire::seal_cut(
+        Header::Cut {
+            common: CommonHeader {
+                envelope_version: ENVELOPE_VERSION,
+                account_id: bytes(keys, "account_id"),
+                signer: signer.verifying_key().to_bytes(),
+                control_head: bytes(keys, "control_head"),
+                control_seq: keys["control_seq"].as_u64().unwrap(),
+                key_id: KeyId { epoch },
+                nonce,
+            },
+            cut_id: id,
+            kind: CutKind::Manifest,
+        },
+        &body,
+        &bmk,
+        &signer,
+    )
+    .unwrap();
+    CutRequest {
+        digest: engram_core::cut::items_digest(&body.items).unwrap(),
+        envelope,
+    }
+    .encode()
+}
+async fn existing_participant(
+    daemon: &support::TestDaemon,
+    id: &str,
+) -> (tokio::net::TcpStream, (u16, u32)) {
+    let identity: Value = serde_json::from_slice(
+        &std::fs::read(
+            daemon
+                .connection_file_path
+                .with_extension(format!("{id}.identity")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+    let route = open_door_route(&mut stream, &daemon.temp_dir, Some(identity)).await;
+    (stream, route)
+}
+
+struct CutModuleDiagnostics(Vec<subc_daemon::SupervisedModule>);
+impl Drop for CutModuleDiagnostics {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for module in &self.0 {
+                eprintln!(
+                    "cut module status: {:?}\nstderr: {:?}",
+                    module.status(),
+                    module.stderr_tail(Some(40), Some(12000))
+                );
+            }
+        }
+    }
+}
+async fn wait_manifest_attempt(proxy: &RecordingProxy, id: [u8; 16]) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if proxy.take_requests().iter().any(|r| {
+            r.method == "PUT"
+                && r.path.ends_with(&format!("/cut/{}", hex(&id)))
+                && r.request_body_bytes > ABORT_WIRE_LEN
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coverage never reserved its manifest PUT"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[test]
+fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xE4; 16];
+    let mut client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (a, a_module, mut operator, a_route, a_handle) =
+                open_supervised_engram_for_door().await;
+            let (code, _) =
+                enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
+                    .await;
+            configure_door_cloud(&a, &url, &jwt);
+            let (a_mc, _, _) = open_door_participant(&a, &a_handle, "mc").await;
+            let (a_ent, mut a_cut, mut a_cut_route) =
+                open_door_participant(&a, &a_handle, "entorhinal").await;
+            let (b, b_module, mut b_operator, b_route, b_handle) =
+                open_supervised_engram_for_door().await;
+            let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
+            recover_on_fresh_machine(
+                &mut b_operator,
+                b_route,
+                &worker.base_url(),
+                &jwt,
+                account,
+                &code,
+            )
+            .await;
+            configure_door_cloud(&b, &worker.base_url(), &jwt);
+            let (b_ent, _, _) = open_door_participant(&b, &b_handle, "entorhinal").await;
+            for scenario in 0..4u8 {
+                let session = [0x80 + scenario; 16];
+                let id = [0x90 + scenario; 16];
+                let payload = vec![b'p' + scenario; 128 * 1024];
+                let (mut stream, stream_route) = existing_participant(&a, "mc").await;
+                rpc(
+                    &mut stream,
+                    stream_route,
+                    100 + scenario as u64,
+                    "session.admit",
+                    json!({"sessionRef":hex(&session),"fromOffset":0,"bytes":hex(&payload)}),
+                )
+                .await;
+                let item = cut_item(session, "reserved:mc", &payload);
+                let seal = json!({"cutId":hex(&id),"items":[item.clone()]});
+                let suffix = format!("/cut/{}", hex(&id));
+                let fault_suffix = suffix.clone();
+                proxy.set_fault(Some(Box::new(move |request| {
+                    if request.method == "PUT"
+                        && request.path.ends_with(&fault_suffix)
+                        && request.request_body_bytes > ABORT_WIRE_LEN
+                    {
+                        Some(if scenario == 2 {
+                            ProxyFault::DropResponse
+                        } else {
+                            ProxyFault::DropRequest
+                        })
+                    } else if scenario == 1
+                        && request.method == "PUT"
+                        && request.path.ends_with(&fault_suffix)
+                    {
+                        Some(ProxyFault::DropResponse)
+                    } else {
+                        None
+                    }
+                })));
+                assert_eq!(
+                    rpc(
+                        &mut a_cut,
+                        a_cut_route,
+                        200 + scenario as u64,
+                        "cut.seal",
+                        seal.clone()
+                    )
+                    .await["result"]["state"],
+                    "pending"
+                );
+                wait_manifest_attempt(&proxy, id).await;
+                let keys: Value = serde_json::from_slice(
+                    &std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
+                )
+                .unwrap();
+                let wire = cut_wire(&keys, id, item.clone());
+                if scenario == 3 {
+                    let mut conflicting = item.clone();
+                    conflicting["digest"] = json!("00".repeat(32));
+                    let conflicting_wire = cut_wire(&keys, id, conflicting);
+                    tokio::task::block_in_place(|| {
+                        client
+                            .mint_worker_token(
+                                account,
+                                &SigningKey::from_bytes(&bytes::<32>(&keys, "device_seed")),
+                                bytes::<32>(&keys, "control_head"),
+                                keys["account_generation"].as_u64().unwrap() as u32,
+                            )
+                            .unwrap();
+                        let reply = reqwest::blocking::Client::builder()
+                            .pool_max_idle_per_host(0)
+                            .build()
+                            .unwrap()
+                            .put(format!(
+                                "{}/a/{}/cut/{}",
+                                worker.base_url(),
+                                hex(&account),
+                                hex(&id)
+                            ))
+                            .bearer_auth(client.worker_token().unwrap())
+                            .body(conflicting_wire)
+                            .send()
+                            .unwrap();
+                        assert_eq!(reply.status().as_u16(), 200);
+                    });
+                }
+                let (mut b_cut, b_cut_route) = existing_participant(&b, "entorhinal").await;
+                if scenario == 2 {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+                    let mut corr = 280;
+                    loop {
+                        let frame = route_request_with(
+                            &mut b_cut,
+                            b_cut_route,
+                            corr,
+                            json!({"method":"cut.read","params":{"cutId":hex(&id)}}),
+                            CLOUD_WORK_TIMEOUT,
+                        )
+                        .await;
+                        corr += 1;
+                        if frame.header.ty == FrameType::Response {
+                            break;
+                        }
+                        let refusal: Value = serde_json::from_slice(&frame.body).unwrap();
+                        assert_eq!(refusal["code"], "not_found");
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "manifest did not commit before crash"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+                if scenario == 1 {
+                    assert_eq!(
+                        rpc_error(
+                            &mut a_cut,
+                            a_cut_route,
+                            300,
+                            "cut.abort",
+                            json!({"cutId":hex(&id)})
+                        )
+                        .await["code"],
+                        "unavailable",
+                        "lost abort response must preserve pending for restart reconciliation"
+                    );
+                }
+                if matches!(scenario, 1 | 2) {
+                    drop(operator);
+                    drop(a_cut);
+                    stop_supervised_door(&a, &a_module).await;
+                    a_module.restart(Some(0)).await.unwrap();
+                    support::wait_for_registration(
+                        &a.registry,
+                        MODULE_ID,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .await;
+                    operator = support::connect_consumer(&a.connection_file_path).await;
+                    let reconnected = existing_participant(&a, "entorhinal").await;
+                    a_cut = reconnected.0;
+                    a_cut_route = reconnected.1;
+                    if scenario == 1 {
+                        proxy.set_fault(None);
+                    }
+                }
+                let abort = rpc(
+                    &mut a_cut,
+                    a_cut_route,
+                    301 + scenario as u64,
+                    "cut.abort",
+                    json!({"cutId":hex(&id)}),
+                )
+                .await;
+                let expected = match scenario {
+                    2 => "published",
+                    3 => "failed",
+                    _ => "aborted",
+                };
+                assert_eq!(abort["result"]["handoff"], "aborted");
+                assert_eq!(
+                    abort["result"]["state"], expected,
+                    "abort must reconcile the immutable receipt: {abort}"
+                );
+                assert_eq!(
+                    rpc(
+                        &mut a_cut,
+                        a_cut_route,
+                        310 + scenario as u64,
+                        "cut.abort",
+                        json!({"cutId":hex(&id)})
+                    )
+                    .await["result"],
+                    abort["result"]
+                );
+                assert_eq!(
+                    rpc(
+                        &mut a_cut,
+                        a_cut_route,
+                        320 + scenario as u64,
+                        "cut.seal",
+                        seal
+                    )
+                    .await["result"]["state"],
+                    expected
+                );
+                assert_eq!(
+                    rpc(
+                        &mut a_cut,
+                        a_cut_route,
+                        330 + scenario as u64,
+                        "cut.status",
+                        json!({"cutId":hex(&id)})
+                    )
+                    .await["result"]["state"],
+                    expected
+                );
+                if scenario == 0 {
+                    // `wire` was prepared before cut.abort but not yet sent. Send
+                    // it only after the abort receipt is acknowledged: the stored
+                    // abort must prevent this manifest from becoming readable.
+                    tokio::task::block_in_place(|| {
+                        client
+                            .mint_worker_token(
+                                account,
+                                &SigningKey::from_bytes(&bytes::<32>(&keys, "device_seed")),
+                                bytes::<32>(&keys, "control_head"),
+                                keys["account_generation"].as_u64().unwrap() as u32,
+                            )
+                            .unwrap();
+                        let reply = reqwest::blocking::Client::builder()
+                            .pool_max_idle_per_host(0)
+                            .build()
+                            .unwrap()
+                            .put(format!(
+                                "{}/a/{}/cut/{}",
+                                worker.base_url(),
+                                hex(&account),
+                                hex(&id)
+                            ))
+                            .bearer_auth(client.worker_token().unwrap())
+                            .body(wire)
+                            .send()
+                            .unwrap();
+                        assert_eq!(reply.status().as_u16(), 409);
+                        let refusal: Value =
+                            serde_json::from_slice(&reply.bytes().unwrap()).unwrap();
+                        assert_eq!(refusal["error"], "id_reused");
+                        assert_eq!(refusal["kind"], "abort");
+                    });
+                    proxy.set_fault(None);
+                }
+                if scenario < 2 {
+                    assert_eq!(
+                        rpc_error(
+                            &mut b_cut,
+                            b_cut_route,
+                            340 + scenario as u64,
+                            "cut.read",
+                            json!({"cutId":hex(&id)})
+                        )
+                        .await["code"],
+                        "not_found"
+                    );
+                }
+                if scenario == 3 {
+                    assert_eq!(
+                        rpc(
+                            &mut a_cut,
+                            a_cut_route,
+                            350,
+                            "cut.status",
+                            json!({"cutId":hex(&id)})
+                        )
+                        .await["result"]["failure"]["code"],
+                        "id_reused"
+                    );
+                }
+            }
+            drop((a_module, b_module, a_mc, a_ent, b_ent));
+        });
 }
