@@ -3152,3 +3152,59 @@ target = "--test it"
 select = "expected"
 expect_red = ["cloud_v2::cut_two_device_publish_takeover_move_back_and_stale_end_real_worker"]
 expect_message = "cut failed instead of taken"
+
+[[control]]
+id = "unenroll-clears-session-door-tables"
+guards = "Unenroll deletes the session record index, cut rows, cut containers and handed-off latches, so a re-enrolment inherits no latch, job or running hash"
+file = "engram-store/src/lib.rs"
+old = 'if table.starts_with(STORE_OWNED_TABLE_PREFIX) {'
+new = 'if table.starts_with(STORE_OWNED_TABLE_PREFIX) || table.starts_with("session_") { // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::unenroll_clears_every_session_door_table_across_restart"]
+expect_message = "session-door state survived an unenrolment"
+
+[[control]]
+id = "purge-clears-cut-coordination"
+guards = "Completing a purge deletes cut rows, cut containers and handed-off latches in the same transaction, while keeping the local session WAL and record index"
+file = "engram-store/src/lib.rs"
+old = 'conn.execute(&format!("DELETE FROM {table}"), [])?;'
+new = 'let _ = table; // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::purge_completion_drops_cut_coordination_and_keeps_local_session_data"]
+expect_message = "survived a completed purge"
+
+[[control]]
+id = "unenroll-removes-session-read-cache"
+guards = "Unenroll deletes the on-disk session read cache, so a later enrolment finds none of the previous account's ciphertext"
+file = "engram-module/src/main.rs"
+old = 'session::read_cache::remove_all(&session_door::read_cache_dir(&kf.data_dir())).map_err('
+new = 'Ok::<(), String>(()).map_err( // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::unenroll_clears_session_door_state_and_read_cache_before_re_enrolment"]
+expect_message = "cached ciphertext survived unenroll"
+
+[[control]]
+id = "purge-removes-session-read-cache"
+guards = "A completed purge deletes the on-disk session read cache holding the purged account's ciphertext"
+file = "engram-module/src/main.rs"
+old = 'session::read_cache::remove_all(&session_door::read_cache_dir(&keystore.data_dir())).map_err('
+new = 'Ok::<(), String>(()).map_err( // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_bytes"]
+expect_message = "cached ciphertext of the purged account survived"

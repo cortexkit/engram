@@ -6396,6 +6396,10 @@ impl EngramState {
         }
 
         let account_id = ks.account_id;
+        // The store clear also abandons any persisted cut coverage or movement
+        // job: the rows are deleted without waiting for the background cut
+        // driver, and each of its store updates stops with not_found once its
+        // row is gone, so no job resumes under a later enrolment.
         store.clear_for_unenroll().map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
         if staging_root.exists() {
@@ -6406,6 +6410,17 @@ impl EngramState {
                 )
             })?;
         }
+        // Deleted after the store transaction commits: a crash in between
+        // leaves at most orphaned ciphertext that no row refers to, never a
+        // store that still names an account whose cache is gone.
+        session::read_cache::remove_all(&session_door::read_cache_dir(&kf.data_dir())).map_err(
+            |error| {
+                (
+                    "local_cleanup_failed".into(),
+                    format!("removing the session read cache: {error}"),
+                )
+            },
+        )?;
         kf.remove()
             .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
 
@@ -6413,7 +6428,7 @@ impl EngramState {
             "unenrolled": true,
             "account": hex16(&account_id),
             "stagedDataRemoved": true,
-            "detail": "deleted the purged account's local enrollment, staged backup data, and account-bound Engram state",
+            "detail": "deleted the purged account's local enrollment, staged backup data, session read cache, and account-bound Engram state",
         }))
     }
 
@@ -9368,6 +9383,21 @@ fn complete_local_purge(
     store
         .complete_pending_purge(account_id)
         .map_err(store_error)?;
+    // The cached session objects are ciphertext of the account the purge just
+    // deleted. They go after the purge is recorded, so a failure here leaves a
+    // finished purge plus files nothing refers to; re-running engram.purge
+    // finds the account absent, records the purge again and retries this.
+    session::read_cache::remove_all(&session_door::read_cache_dir(&keystore.data_dir())).map_err(
+        |error| {
+            (
+                "local_cleanup_failed".into(),
+                format!(
+                    "the cloud purge is recorded, but removing the session read cache failed: \
+                     {error}; re-run engram.purge or engram.unenroll to finish"
+                ),
+            )
+        },
+    )?;
     Ok(
         json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud state deleted; local staged data remains available in local-only mode", "job": result }),
     )
@@ -29179,6 +29209,248 @@ mod tests {
             .expect("refused unenroll must retain a readable keystore");
         assert_eq!(retained.account_id, account_id);
         assert!(retained.genesis_recovery_confirmed);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn enroll_local_only(state: &EngramState) {
+        let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
+    }
+
+    /// Records an Active writer lease for the session in the local store. In
+    /// production that row comes from acquiring the lease from the cloud
+    /// Worker; with it in place the session door accepts admits locally, so
+    /// these tests need no cloud.
+    fn activate_session_lease(state: &EngramState, session_ref: [u8; 16]) {
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Active,
+                pub_ok: engram_store::LeasePubOk::Ok,
+                classification_term: Some(1),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(false),
+                last_token_hash: None,
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
+            })
+            .unwrap();
+    }
+
+    fn door_admit(
+        state: &EngramState,
+        session_ref: [u8; 16],
+        from: u64,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        session_door::execute(
+            state,
+            "reserved:mc",
+            "session.admit",
+            &json!({"sessionRef": hex16(&session_ref), "fromOffset": from, "bytes": hex_bytes(bytes)}),
+        )
+    }
+
+    fn door_seal(
+        state: &EngramState,
+        cut_id: [u8; 16],
+        session_ref: [u8; 16],
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        use sha2::Digest;
+        cut_ops::execute(
+            state,
+            "reserved:entorhinal",
+            "cut.seal",
+            &json!({"cutId": hex16(&cut_id), "items": [{
+                "sessionRef": hex16(&session_ref),
+                "stream": "reserved:mc",
+                "endOffset": bytes.len(),
+                "digest": hex_bytes(&sha2::Sha256::digest(bytes)),
+            }]}),
+        )
+    }
+
+    /// Leaves both sessions refusing admits. Session 1 belongs to a published
+    /// cut that was handed to another device: its `session_handed_off` row (the
+    /// latch) refuses admits with container_handed_off, and the cut row carries
+    /// an outgoing movement job. Session 2 belongs to a sealed cut that is not
+    /// published yet: the pending cut refuses admits with cut_pending_handoff,
+    /// and the cut driver would keep uploading to cover it. The read cache
+    /// also gets one cached object for the account.
+    fn build_session_door_state(state: &EngramState) -> std::path::PathBuf {
+        for session in [[1; 16], [2; 16]] {
+            activate_session_lease(state, session);
+            door_admit(state, session, 0, b"abc").unwrap();
+        }
+        assert_eq!(
+            door_seal(state, [9; 16], [1; 16], b"abc").unwrap()["state"],
+            "pending"
+        );
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .resolve_session_cut([9; 16], engram_store::CutState::Published, None)
+            .unwrap();
+        cut_ops::execute(
+            state,
+            "reserved:entorhinal",
+            "cut.handoff",
+            &json!({"cutId": hex16(&[9; 16])}),
+        )
+        .unwrap();
+        assert_eq!(
+            door_seal(state, [7; 16], [2; 16], b"abc").unwrap()["state"],
+            "pending"
+        );
+        assert_eq!(
+            door_admit(state, [1; 16], 3, b"d").unwrap_err()["error"],
+            "container_handed_off"
+        );
+        assert_eq!(
+            door_admit(state, [2; 16], 3, b"d").unwrap_err()["error"],
+            "cut_pending_handoff"
+        );
+        let ks = state.enrollment().unwrap();
+        session_door::read_cache(state, &ks, [1; 16])
+            .unwrap()
+            .put([5; 16], b"previous account ciphertext")
+            .unwrap();
+        let cache_dir = session_door::read_cache_dir(&state.keystore.as_ref().unwrap().data_dir());
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1);
+        cache_dir
+    }
+
+    fn cache_files(cache_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        match std::fs::read_dir(cache_dir) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("reading the read-cache directory: {error}"),
+        }
+    }
+
+    /// A purge followed by unenroll and a fresh enrolment must not hand the new
+    /// account anything from the old one: no handed-off latch or pending cut
+    /// refusing admits, no persisted cut row for the background cut driver to
+    /// resume, and no cached ciphertext on disk. The test holds
+    /// `cut_ops::JOB_LANE`, the mutex the cut driver holds while it works
+    /// through its jobs, for the whole unenroll. That simulates a job in
+    /// progress and shows unenroll never waits for one.
+    #[test]
+    fn unenroll_clears_session_door_state_and_read_cache_before_re_enrolment() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let old_account = state.enrollment().unwrap().account_id;
+        let cache_dir = build_session_door_state(&state);
+        // Set only the keystore's cloud-purged flag, which is what unenroll
+        // requires, instead of running the purge path. The purge path clears
+        // door state of its own (tested separately), and running it here
+        // would hide whether unenroll clears anything itself.
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .mark_cloud_purged()
+            .unwrap();
+
+        let job = cut_ops::JOB_LANE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unenrolled = std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let state = &state;
+            let worker = scope.spawn(move || {
+                let result = state.unenroll(&json!({
+                    "confirmPhrase": "delete my local engram enrollment",
+                }));
+                done.send(()).unwrap();
+                result
+            });
+            let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
+            drop(job);
+            assert!(outcome.is_ok(), "unenroll waited on the cut driver's lane");
+            worker.join().unwrap()
+        })
+        .unwrap();
+        assert_eq!(unenrolled["unenrolled"], true);
+        assert!(
+            cache_files(&cache_dir).is_empty(),
+            "cached ciphertext survived unenroll: {:?}",
+            cache_files(&cache_dir)
+        );
+
+        enroll_local_only(&state);
+        assert_ne!(state.enrollment().unwrap().account_id, old_account);
+        let store = state.store.as_ref().unwrap();
+        assert!(
+            store.session_cuts().unwrap().is_empty(),
+            "a persisted cut job would resume under the new enrolment"
+        );
+        for session in [[1; 16], [2; 16]] {
+            assert_eq!(store.session_cut_fence(session).unwrap(), None);
+            activate_session_lease(&state, session);
+            assert_eq!(
+                door_admit(&state, session, 0, b"fresh").unwrap()["durableOffset"],
+                5,
+                "the new enrolment's stream must start at offset 0"
+            );
+        }
+        assert_eq!(
+            door_seal(&state, [9; 16], [1; 16], b"fresh").unwrap()["state"],
+            "pending",
+            "a reused cut id must seal anew, not answer with the old account's cut"
+        );
+        assert!(cache_files(&cache_dir).is_empty());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The device stays enrolled in local-only mode after a purge, so the purge
+    /// path drops only what pointed at the deleted cloud account: cut rows,
+    /// latches, and the cached ciphertext. The session's own bytes stay.
+    #[test]
+    fn completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_bytes() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = ceremony_test_state();
+        enroll_local_only(&state);
+        let account_id = state.enrollment().unwrap().account_id;
+        let cache_dir = build_session_door_state(&state);
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_pending_purge(engram_store::PendingPurge { account_id })
+            .unwrap();
+
+        complete_local_purge(
+            state.keystore.as_ref().unwrap(),
+            store,
+            account_id,
+            json!({"ok": "purged"}),
+        )
+        .unwrap();
+
+        assert!(state.enrollment().unwrap().cloud_purged);
+        assert!(
+            cache_files(&cache_dir).is_empty(),
+            "cached ciphertext of the purged account survived: {:?}",
+            cache_files(&cache_dir)
+        );
+        assert!(store.session_cuts().unwrap().is_empty());
+        for session in [[1; 16], [2; 16]] {
+            assert_eq!(
+                door_admit(&state, session, 3, b"d").unwrap()["durableOffset"],
+                4,
+                "a purged cut must not keep refusing local admits"
+            );
+        }
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

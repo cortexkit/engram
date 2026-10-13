@@ -184,6 +184,15 @@ const STORE_OWNED_TABLE_PREFIX: &str = "cortexkit_";
 /// not have.
 const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 
+/// Tables holding session-cut state that is only meaningful while the cloud
+/// account exists, cleared when a purge completes. Listed child-first:
+/// `session_cut_containers` references `session_cuts`.
+const CUT_COORDINATION_TABLES: [&str; 3] = [
+    "session_cut_containers",
+    "session_handed_off",
+    "session_cuts",
+];
+
 // Historical SQL retains redundant comments and singleton UNIQUE constraints so
 // already-applied migrations remain reproducible; schema cleanup is appended.
 // SQLite requires separate INSERT/UPDATE triggers, even when their bodies match.
@@ -5887,6 +5896,19 @@ impl EngramStore {
                 [],
             )?;
             conn.execute("DELETE FROM pending_purge WHERE id=1", [])?;
+            // Cut rows, their container index and the handed-off latches all
+            // describe coordination with the cloud: manifests, abort receipts,
+            // and leases moved to another device. A completed purge deleted
+            // every one of those, so a surviving latch would refuse local
+            // admits forever and a surviving coverage or movement job would
+            // chase a cut that no longer exists. Deleting the rows abandons
+            // such a job: each cut mutation reloads its row and stops with
+            // not_found once the row is gone. The session WAL and its record
+            // index stay, because they are this device's own data and remain
+            // readable in local-only mode.
+            for table in CUT_COORDINATION_TABLES {
+                conn.execute(&format!("DELETE FROM {table}"), [])?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -6474,6 +6496,149 @@ mod tests {
             cut_code(s.abort_session_cut([9; 16]).unwrap()),
             "cut_handoff_started"
         );
+    }
+
+    /// Row counts for the tables the session door added, keyed by table.
+    fn session_door_counts(s: &EngramStore) -> BTreeMap<&'static str, i64> {
+        [
+            "session_record_index",
+            "session_wal_records",
+            "session_stream_offsets",
+            "session_cuts",
+            "session_cut_containers",
+            "session_handed_off",
+        ]
+        .into_iter()
+        .map(|table| {
+            let count = s
+                .inner
+                .with_conn(|conn| {
+                    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                })
+                .unwrap();
+            (table, count)
+        })
+        .collect()
+    }
+
+    /// Builds every kind of session-door row on two sessions: indexed WAL
+    /// records, a published cut with an outgoing handoff (a movement job plus
+    /// the handed-off latch on session 1), a pending cut whose publication was
+    /// reserved (a coverage job on session 2), and an incoming takeover row.
+    fn populate_session_door(
+        s: &EngramStore,
+    ) -> (engram_core::cut::CutItem, engram_core::cut::CutItem) {
+        let first = cut_fixture(s, [1; 16]);
+        let second = cut_fixture(s, [2; 16]);
+        s.seal_session_cut([9; 16], std::slice::from_ref(&first), [3; 16])
+            .unwrap();
+        s.resolve_session_cut([9; 16], CutState::Published, None)
+            .unwrap();
+        s.start_cut_handoff([9; 16]).unwrap();
+        s.seal_session_cut([7; 16], std::slice::from_ref(&second), [3; 16])
+            .unwrap();
+        assert!(cut_row(s.prepare_session_cut([7; 16], true).unwrap()).publish_sent);
+        s.start_cut_takeover([8; 16], std::slice::from_ref(&first), [4; 16])
+            .unwrap();
+        let counts = session_door_counts(s);
+        assert!(
+            counts.values().all(|n| *n > 0),
+            "the fixture must populate every session-door table: {counts:?}"
+        );
+        assert_eq!(s.session_cut_fence([1; 16]).unwrap(), Some(([9; 16], true)));
+        (first, second)
+    }
+
+    /// A re-enrolment, under the same account or another one, must find none
+    /// of the previous account's door state: a stale latch or pending cut
+    /// would refuse admits, a persisted job would resume against the wrong
+    /// account, and a stale record index would let a new stream chain onto an
+    /// old stream's running hash.
+    #[test]
+    fn unenroll_clears_every_session_door_table_across_restart() {
+        let (dir, s) = store();
+        let (item, _) = populate_session_door(&s);
+
+        s.clear_for_unenroll().unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+
+        let counts = session_door_counts(&s);
+        assert!(
+            counts.values().all(|n| *n == 0),
+            "session-door state survived an unenrolment: {counts:?}"
+        );
+        assert!(s.session_cuts().unwrap().is_empty());
+        assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
+        assert_eq!(s.session_cut_fence([2; 16]).unwrap(), None);
+        // The stream starts again at offset 0 and is indexed afresh, so the
+        // same cut id seals as a new cut rather than answering id_reused.
+        assert_eq!(
+            s.append_session_door_record([1; 16], "reserved:mc", 0, 3, esr("reserved:mc", b"abc"))
+                .unwrap(),
+            DoorAppend::Record(SessionRecordAppend::Appended {
+                seq: 1,
+                offset: 0,
+                end_offset: 3
+            })
+        );
+        assert_eq!(
+            cut_row(s.seal_session_cut([9; 16], &[item], [5; 16]).unwrap()).author,
+            [5; 16]
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A completed purge drops the cloud-coordination rows in the same
+    /// transaction that records the purge, and keeps the session WAL and its
+    /// record index, which local-only mode still reads and seals from.
+    #[test]
+    fn purge_completion_drops_cut_coordination_and_keeps_local_session_data() {
+        let (dir, s) = store();
+        let (_, second) = populate_session_door(&s);
+        let before = session_door_counts(&s);
+        s.put_pending_purge(PendingPurge {
+            account_id: [6; 16],
+        })
+        .unwrap();
+
+        s.complete_pending_purge([6; 16]).unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+
+        assert!(s.cloud_purged().unwrap());
+        let after = session_door_counts(&s);
+        for table in CUT_COORDINATION_TABLES {
+            assert_eq!(after[table], 0, "{table} survived a completed purge");
+        }
+        for table in [
+            "session_record_index",
+            "session_wal_records",
+            "session_stream_offsets",
+        ] {
+            assert_eq!(after[table], before[table], "{table} is local data");
+        }
+        assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
+        assert_eq!(
+            s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::Record(SessionRecordAppend::Appended {
+                seq: 2,
+                offset: 3,
+                end_offset: 4
+            })
+        );
+        assert!(s
+            .session_stream_digest([1; 16], "reserved:mc", 3)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            cut_row(s.seal_session_cut([7; 16], &[second], [5; 16]).unwrap()).author,
+            [5; 16]
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

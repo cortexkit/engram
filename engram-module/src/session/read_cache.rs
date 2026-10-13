@@ -99,6 +99,22 @@ impl ReadCache {
     }
 }
 
+/// Delete every cached object under `root`, for all accounts and sessions.
+///
+/// Used when the account the cache was filled for stops existing locally
+/// (unenroll) or in the cloud (purge): the files are that account's
+/// ciphertext, and nothing may serve them to a later enrolment. Takes the
+/// same lane as `put`, so a write that is already running finishes before
+/// the directory goes, rather than recreating a file inside it afterwards.
+pub fn remove_all(root: &std::path::Path) -> Result<(), String> {
+    let _lane = LANE.lock().map_err(|e| e.to_string())?;
+    match fs::remove_dir_all(root) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

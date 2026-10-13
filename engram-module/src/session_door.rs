@@ -58,6 +58,13 @@ fn payload_cap(stream: &str) -> usize {
     session::writer::MAX_RECORD_BYTES - 17 - stream.len()
 }
 
+/// Directory holding the session read cache for a module whose keystore lives
+/// in `data_dir`. Unenroll and purge delete this directory, so it must be the
+/// same path `read_cache` fills.
+pub(crate) fn read_cache_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("session-read-cache")
+}
+
 pub(crate) fn read_cache(
     state: &EngramState,
     ks: &crate::keystore::Keystore,
@@ -77,7 +84,7 @@ pub(crate) fn read_cache(
             std::env::temp_dir().join(format!("engram-cache-{}", std::process::id()))
         });
     Ok(session::read_cache::ReadCache::new(
-        root.join("session-read-cache"),
+        read_cache_dir(&root),
         ks.account_id,
         session_ref,
     ))

@@ -278,8 +278,9 @@ fn fail(store: &EngramStore, row: &CutRow, session: [u8; 16], code: &str) -> Res
 }
 
 // One background driver per process; abort does not take this lane and can
-// commit its receipt while the driver has an in-flight manifest PUT.
-static JOB_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// commit its receipt while the driver has an in-flight manifest PUT. Unenroll
+// does not take it either, so a stuck job never holds up deleting the account.
+pub(crate) static JOB_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) fn tick(
     state: &EngramState,
     target: &crate::cloud::CloudTarget,
