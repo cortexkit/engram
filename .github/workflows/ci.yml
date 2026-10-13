@@ -16,7 +16,7 @@ env:
 
 jobs:
   test:
-    runs-on: sengi-standard-4-ubuntu-2404
+    runs-on: latchkey-large
     defaults:
       run:
         working-directory: engram
@@ -63,8 +63,8 @@ jobs:
         with:
           node-version: 24
 
-      # Saves through the standard Actions cache, which Sengi serves from
-      # its own cache.
+      # Saves through the standard GitHub Actions cache, so it survives the
+      # ephemeral runners.
       - uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: engram
