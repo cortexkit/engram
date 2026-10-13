@@ -8,8 +8,8 @@
 //! the fleet.
 //!
 //! The normative source for every rule implemented here is
-//! `docs/engram-design-v3.md` (frozen 2026-07-11). Requirement IDs in
-//! comments (REQ-*) refer to `docs/requirements.tsv` rows.
+//! `.cortexkit/internal-docs/designs/engram-design-v3.md` (frozen 2026-07-11). Requirement IDs in
+//! comments (REQ-*) refer to `.cortexkit/internal-docs/designs/requirements.tsv` rows.
 
 pub mod account;
 pub mod agent_sync;

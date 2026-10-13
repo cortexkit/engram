@@ -4,10 +4,6 @@
 /engram-worker/.wrangler/tmp
 /engram-worker/.wrangler/cache/cf.json
 
-# Internal design docs are local-only by decision (2026-07-12): the
-# design contract, Oracle review verdicts, and requirements matrix are
-# versioned in the nested repo at docs/.git and never pushed to GitHub.
-/docs
 .dev-secrets/
 # CortexKit layout: see WORKSPACE.md "Where files go"
 /.cortexkit/*

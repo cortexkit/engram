@@ -14,7 +14,7 @@
 //!      health.check) and route-channel management requests.
 //!
 //! All logic lives in engram-core; this binary is wire glue. The
-//! design doc (docs/engram-design-v3.md, frozen) governs every op this
+//! design doc (.cortexkit/internal-docs/designs/engram-design-v3.md, frozen) governs every op this
 //! surface will expose; ops answer honestly from real state or return
 //! typed not-implemented errors — never fabricated results.
 
@@ -3600,7 +3600,7 @@ impl EngramState {
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
-    /// docs/engram-design-v3.md): every field reported from real
+    /// .cortexkit/internal-docs/designs/engram-design-v3.md): every field reported from real
     /// state, never aspirational. Staleness is LOUD (§14/§15): an account
     /// never captured, or stale past the hard bound the loud label names,
     /// reads as an error-class status, not a quiet field.
