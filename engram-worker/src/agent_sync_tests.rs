@@ -7,6 +7,7 @@ pub(super) struct Sqlite {
     db: Mutex<rusqlite::Connection>,
     fail: Mutex<bool>,
     identity_reads: Mutex<usize>,
+    record_reads: Mutex<usize>,
 }
 impl Sqlite {
     fn new() -> Self {
@@ -14,6 +15,7 @@ impl Sqlite {
             db: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
             fail: Mutex::new(false),
             identity_reads: Mutex::new(0),
+            record_reads: Mutex::new(0),
         }
     }
 }
@@ -28,7 +30,10 @@ fn param(p: &SqlParam) -> rusqlite::types::Value {
 }
 impl SqlBackend for Sqlite {
     fn execute(&self, sql: &str, ps: &[SqlParam]) -> Result<u64, String> {
-        if *self.fail.lock().unwrap() && sql.starts_with("INSERT INTO v2_agent_receipts") {
+        if *self.fail.lock().unwrap()
+            && (sql.starts_with("INSERT INTO v2_agent_receipts")
+                || sql.starts_with("DELETE FROM v2_agent_record_receipts"))
+        {
             return Err("effect-batch fault".into());
         }
         self.db
@@ -41,6 +46,14 @@ impl SqlBackend for Sqlite {
     fn query_rows(&self, sql: &str, ps: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
         if sql.contains("FROM v2_identity_entries") {
             *self.identity_reads.lock().unwrap() += 1;
+        }
+        if sql.contains("FROM v2_agent_records") {
+            assert!(
+                sql.contains("WHERE row_key=?"),
+                "record reads must be keyed"
+            );
+            assert_eq!(ps.len(), 1);
+            *self.record_reads.lock().unwrap() += 1;
         }
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(sql).map_err(|e| e.to_string())?;
@@ -618,4 +631,307 @@ fn log_read_uses_one_page_query_and_byte_budget() {
             .len(),
         1
     );
+}
+
+fn record_request(id: u8, version: u64, key: u8) -> engram_core::agent_sync::RecordMutationRequest {
+    use engram_core::agent_sync::{RecordEnvelope, RecordHeader, RecordMutationRequest};
+    let r = request(id, version, false, ClaimKind::Force, 1);
+    RecordMutationRequest {
+        request_id: r.request_id,
+        digest: r.digest,
+        envelope: RecordEnvelope {
+            header: RecordHeader {
+                common: r.envelope.header.common().clone(),
+                row_key: [key; 32],
+                version,
+            },
+            ciphertext: vec![9; 32],
+            signature: [0; 64],
+        },
+    }
+}
+fn record_run(
+    rows: &mut impl AccountRows,
+    r: &engram_core::agent_sync::RecordMutationRequest,
+) -> serde_json::Value {
+    super::agent_sync_routes::mutate_record(rows, r, Some([1; 16]))
+        .unwrap()
+        .1
+}
+fn record_replay_oracle(rows: &mut impl AccountRows) {
+    let a = record_request(1, 1, 8);
+    assert_eq!(
+        record_run(rows, &a),
+        serde_json::json!({"version":1,"replayed":false})
+    );
+    assert_eq!(record_run(rows, &record_request(2, 2, 8))["version"], 2);
+    assert_eq!(
+        record_run(rows, &a),
+        serde_json::json!({"version":1,"replayed":true})
+    );
+    let mut reused = a.clone();
+    reused.envelope.header.row_key = [7; 32];
+    reused.digest = [7; 32];
+    assert_eq!(record_run(rows, &reused)["error"], "id_reused");
+    assert_eq!(
+        super::agent_sync_routes::mutate_record(rows, &a, None)
+            .unwrap()
+            .0,
+        403
+    );
+}
+#[test]
+fn mem_sql_record_receipts_precede_version_and_reuse() {
+    record_replay_oracle(&mut MemRows::new());
+    record_replay_oracle(&mut sql().1);
+}
+fn record_version_oracle(rows: &mut impl AccountRows) {
+    let a = record_request(1, 1, 8);
+    record_run(rows, &a);
+    let stale = record_request(2, 1, 8);
+    assert_eq!(
+        super::agent_sync_routes::mutate_record(rows, &stale, Some([2; 16])).unwrap(),
+        (
+            409,
+            serde_json::json!({"error":"version_moved","current_version":1,"author":crate::hex(&[1;16])})
+        )
+    );
+    assert!(rows
+        .agent_record_receipt(&stale.request_id)
+        .unwrap()
+        .is_none());
+    assert_eq!(rows.agent_record(&[8; 32]).unwrap().unwrap().version, 1);
+}
+#[test]
+fn mem_sql_record_version_moved_has_current_author() {
+    record_version_oracle(&mut MemRows::new());
+    record_version_oracle(&mut sql().1);
+}
+fn record_bound_oracle(rows: &mut impl AccountRows) {
+    record_run(rows, &record_request(200, 1, 7));
+    for version in 1..=65 {
+        assert_eq!(
+            record_run(rows, &record_request(version as u8, version, 8))["version"],
+            version
+        );
+    }
+    assert_eq!(
+        record_run(rows, &record_request(1, 1, 8))["error"],
+        "version_moved"
+    );
+    assert_eq!(
+        record_run(rows, &record_request(2, 2, 8)),
+        serde_json::json!({"version":2,"replayed":true})
+    );
+    assert_eq!(
+        record_run(rows, &record_request(200, 1, 7))["replayed"],
+        true
+    );
+    assert!(rows.agent_record_receipt(&[1; 16]).unwrap().is_none());
+    // Forgotten IDs can be used as a fresh CAS; tombstones still advance versions.
+    assert_eq!(record_run(rows, &record_request(1, 66, 8))["version"], 66);
+}
+#[test]
+fn mem_sql_record_receipts_keep_latest_64_per_subject() {
+    record_bound_oracle(&mut MemRows::new());
+    record_bound_oracle(&mut sql().1);
+}
+#[test]
+fn record_read_many_validates_keys_and_count() {
+    use super::agent_sync_routes::record_keys;
+    for count in [0, 65] {
+        assert!(record_keys(
+            &serde_json::to_vec(&serde_json::json!({"row_keys":vec![crate::hex(&[8;32]); count]}))
+                .unwrap()
+        )
+        .is_none());
+    }
+    for count in [1, 64] {
+        assert_eq!(
+            record_keys(
+                &serde_json::to_vec(
+                    &serde_json::json!({"row_keys":vec![crate::hex(&[8;32]); count]})
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            vec![[8; 32]; count]
+        );
+    }
+    for body in [
+        b"{}".as_slice(),
+        b"not-json",
+        b"{\"row_keys\":[\"abcd\"]}",
+        b"{\"row_keys\":[4]}",
+    ] {
+        assert!(record_keys(body).is_none());
+    }
+}
+#[test]
+fn record_read_many_is_keyed_ordered_and_byte_bounded() {
+    use super::agent_sync_routes::{record_page, record_read};
+    let (backend, mut rows) = sql();
+    rows.apply(
+        &(1..=3)
+            .map(|n| {
+                Effect::UpsertAgentRecord(AgentRecordRow {
+                    row_key: [n; 32],
+                    version: n as u64,
+                    author: [1; 16],
+                    wire: vec![n; 400_000],
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let keys = [[9; 32], [3; 32], [1; 32], [2; 32]];
+    let page = record_page(&rows, &keys).unwrap();
+    assert_eq!(page["next"], 3);
+    assert_eq!(page["rows"][0], serde_json::json!({"version":0}));
+    assert_eq!(page["rows"][1]["version"], 3);
+    assert_eq!(page["rows"][2]["version"], 1);
+    assert_eq!(*backend.record_reads.lock().unwrap(), 4);
+    assert_eq!(
+        record_page(&rows, &keys[3..]).unwrap()["next"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        record_page(&rows, &[[1; 32], [1; 32]]).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    rows.apply(&[Effect::UpsertAgentRecord(AgentRecordRow {
+        row_key: [4; 32],
+        version: 4,
+        author: [1; 16],
+        wire: vec![0; 1024 * 1024 + 1],
+    })])
+    .unwrap();
+    let first = record_page(&rows, &[[4; 32], [9; 32]]).unwrap();
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(first["next"], 1);
+    assert_eq!(
+        record_read(&rows, &[9; 32]).unwrap(),
+        serde_json::json!({"version":0})
+    );
+}
+
+fn record_verified_oracle(rows: &mut impl AccountRows) {
+    use super::agent_sync_routes::verified_mutate_record;
+    use ed25519_dalek::{Signer, SigningKey};
+    rows.apply(&[
+        Effect::InsertChain(ChainRow {
+            seq: 0,
+            wire: vec![1],
+        }),
+        Effect::SetControlHead([3; 32]),
+    ])
+    .unwrap();
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let mut r = record_request(1, 1, 8);
+    r.envelope.header.common.signer = key.verifying_key().to_bytes();
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    let call = |rows: &mut _, r: &_| {
+        verified_mutate_record(rows, r, Some([1; 16]), Some([1; 16])).unwrap()
+    };
+    assert_eq!(call(rows, &r).1["version"], 1);
+    assert_eq!(
+        verified_mutate_record(rows, &r, None, Some([1; 16]))
+            .unwrap()
+            .1["error"],
+        "not_member"
+    );
+    assert_eq!(
+        verified_mutate_record(rows, &r, Some([1; 16]), Some([2; 16]))
+            .unwrap()
+            .1["error"],
+        "verify_failed"
+    );
+    let mut bad = r.clone();
+    bad.envelope.ciphertext[0] ^= 1;
+    assert_eq!(call(rows, &bad).1["error"], "verify_failed");
+    let mut stale = r.clone();
+    stale.envelope.header.common.control_head = [5; 32];
+    stale.envelope.signature = key.sign(&stale.envelope.signing_bytes()).to_bytes();
+    assert_eq!(call(rows, &stale).1["error"], "control_head_stale");
+    stale.envelope.header.common.control_head = [3; 32];
+    stale.envelope.header.common.control_seq = 1;
+    stale.envelope.signature = key.sign(&stale.envelope.signing_bytes()).to_bytes();
+    assert_eq!(call(rows, &stale).1["error"], "control_head_stale");
+    rows.apply(&[Effect::SetControlHead([6; 32])]).unwrap();
+    r.envelope.header.common.control_head = [6; 32];
+    r.envelope.header.common.nonce = [7; 24];
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    assert_eq!(
+        call(rows, &r).1,
+        serde_json::json!({"version":1,"replayed":true})
+    );
+    r.envelope.header.version = 1 << 53;
+    r.envelope.signature = key.sign(&r.envelope.signing_bytes()).to_bytes();
+    assert_eq!(call(rows, &r).1["error"], "verify_failed");
+}
+#[test]
+fn mem_sql_record_verifies_member_signature_account_and_control_before_replay() {
+    record_verified_oracle(&mut MemRows::new());
+    record_verified_oracle(&mut sql().1);
+}
+#[test]
+fn mem_sql_record_claim_and_log_rows_are_independent() {
+    fn check(rows: &mut impl AccountRows) {
+        oracle(rows);
+        let claim = rows.agent_claim(&[8; 32]).unwrap();
+        let log = rows.identity_entries(0, 128).unwrap();
+        record_replay_oracle(rows);
+        assert_eq!(rows.agent_claim(&[8; 32]).unwrap(), claim);
+        assert_eq!(rows.identity_entries(0, 128).unwrap(), log);
+        let record = rows.agent_record(&[8; 32]).unwrap();
+        run(
+            rows,
+            &request(4, 3, true, ClaimKind::Force, 1),
+            Some([1; 16]),
+        );
+        assert_eq!(rows.agent_record(&[8; 32]).unwrap(), record);
+    }
+    check(&mut MemRows::new());
+    check(&mut sql().1);
+}
+#[test]
+fn record_write_receipt_and_prune_fault_roll_back_together() {
+    use super::agent_sync_routes::{mutate_record, transaction_reply};
+    let mut mem = MemRows::new();
+    for v in 1..=64 {
+        record_run(&mut mem, &record_request(v as u8, v, 8));
+    }
+    mem.fail_next_batch = true;
+    assert_eq!(
+        transaction_reply(mutate_record(
+            &mut mem,
+            &record_request(65, 65, 8),
+            Some([1; 16])
+        ))
+        .0,
+        503
+    );
+    assert_eq!(mem.agent_record(&[8; 32]).unwrap().unwrap().version, 64);
+    assert!(mem.agent_record_receipt(&[65; 16]).unwrap().is_none());
+    assert!(mem.agent_record_receipt(&[1; 16]).unwrap().is_some());
+    let (backend, mut rows) = sql();
+    for v in 1..=64 {
+        record_run(&mut rows, &record_request(v as u8, v, 8));
+    }
+    *backend.fail.lock().unwrap() = true;
+    assert_eq!(
+        transaction_reply(mutate_record(
+            &mut rows,
+            &record_request(65, 65, 8),
+            Some([1; 16])
+        ))
+        .0,
+        503
+    );
+    assert_eq!(rows.agent_record(&[8; 32]).unwrap().unwrap().version, 64);
+    assert!(rows.agent_record_receipt(&[65; 16]).unwrap().is_none());
+    assert!(rows.agent_record_receipt(&[1; 16]).unwrap().is_some());
 }

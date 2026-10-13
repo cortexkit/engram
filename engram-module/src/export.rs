@@ -472,6 +472,7 @@ mod transport_tests {
             consecutive_stale_dedup_self_heals: Default::default(),
             session_lane: Default::default(),
             agent_claims: Default::default(),
+            agent_records: Default::default(),
             agent_routes: Default::default(),
         };
         let _kdf_slot = crate::test_support::kdf();

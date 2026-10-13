@@ -558,8 +558,26 @@ expect_message = "worker_token_forbidden"
 id = "stale-control-head-is-typed"
 guards = "An enrolled signer with a valid signature receives the typed control_head_stale refusal"
 file = "engram-worker/src/agent_sync_routes.rs"
-old = 'return Ok((409, json!({"error":"control_head_stale"})));'
-new = 'return Ok((409, json!({"error":"unavailable"}))); // NON-VACUITY BREAK'
+old = '''    if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
+    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));'''
+new = '''    if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
+    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"unavailable"}))); // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/agent_sync_tests.rs"
 runner = "cargo"
 package = "engram-worker"
@@ -2303,6 +2321,601 @@ expect_red = ["agent_sync_vectors::pinned_identity_log_request_decodes_verifies_
 expect_message = "pinned envelope opens"
 
 [[control]]
+id = "record-worker-version-cas"
+guards = "A stale record CAS returns the current version and author without writing"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if current_version.checked_add(1) != Some(header.version) {"
+new = "if false && current_version.checked_add(1) != Some(header.version) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_version_moved_has_current_author"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-receipt-before-version"
+guards = "A lost-reply retry replays its receipt even after a later write lands"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "rows.agent_record_receipt(&request.request_id)?"
+new = "rows.agent_record_receipt(&request.request_id)?.filter(|_| false) /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_precede_version_and_reuse"]
+expect_message = "replayed"
+
+[[control]]
+id = "record-worker-id-reuse"
+guards = "Account-wide write IDs cannot replay a different digest or subject"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "return Ok(if request.digest == receipt.digest {"
+new = "return Ok(if true || request.digest == receipt.digest { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_precede_version_and_reuse"]
+expect_message = "id_reused"
+
+[[control]]
+id = "record-worker-member-before-replay"
+guards = "An unauthorized record writer is refused before receipt replay"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "let Some(author) = signer else {"
+new = "let Some(author) = Some(signer.unwrap_or([0;16])) else { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_precede_version_and_reuse"]
+expect_message = "403"
+
+[[control]]
+id = "record-worker-envelope-verification"
+guards = "Record envelopes verify account, signature and safe SQL integers before replay"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = '''    if crate::bounded_sql_integer(request.envelope.header.version).is_err()
+        || crate::bounded_sql_integer(common.control_seq).is_err()
+        || Some(common.account_id) != account
+        || request.envelope.verify_signature().is_err()'''
+new = '''    if false && (crate::bounded_sql_integer(request.envelope.header.version).is_err() // NON-VACUITY BREAK
+        || crate::bounded_sql_integer(common.control_seq).is_err()
+        || Some(common.account_id) != account
+        || request.envelope.verify_signature().is_err())'''
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_verifies_member_signature_account_and_control_before_replay"]
+expect_message = "verify_failed"
+
+[[control]]
+id = "record-worker-control-head-before-replay"
+guards = "Record receipt replay still requires the current signed control head and sequence"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = '''    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));
+    }
+    mutate_record(rows, request, signer)'''
+new = '''    let tip = rows.chain_page(common.control_seq, None)?;
+    if false && (common.control_head != rows.control_head()? // NON-VACUITY BREAK
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq)
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));
+    }
+    mutate_record(rows, request, signer)'''
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_verifies_member_signature_account_and_control_before_replay"]
+expect_message = "control_head_stale"
+
+[[control]]
+id = "record-worker-retry-bound"
+guards = "Writing version 65 forgets write 1 but keeps write 2 and other subjects"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "header.version.checked_sub(64)"
+new = "header.version.checked_sub(65) /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_keep_latest_64_per_subject"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-sql-prune-effect"
+guards = "SQL receipt pruning is applied in the write batch"
+file = "engram-worker/src/rows_sql.rs"
+old = "DELETE FROM v2_agent_record_receipts WHERE row_key=? AND version<=?"
+new = "DELETE FROM v2_agent_record_receipts WHERE row_key=? AND version<=? AND 0 /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_keep_latest_64_per_subject"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-mem-prune-effect"
+guards = "The memory backend removes expired record receipts by subject and version"
+file = "engram-core/src/cloud/rows.rs"
+old = "self.agent_record_receipts.remove(&id);"
+new = "let _ = &id; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_record_receipts_keep_latest_64_per_subject"]
+expect_message = "version_moved"
+
+[[control]]
+id = "record-worker-read-many-count"
+guards = "A record batch contains one to 64 keys"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if !(1..=64).contains(&request.row_keys.len()) {"
+new = "if false && !(1..=64).contains(&request.row_keys.len()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_validates_keys_and_count"]
+expect_message = "is_none"
+
+[[control]]
+id = "record-worker-read-many-keys"
+guards = "Malformed batch row keys are invalid requests"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "request.row_keys.iter().map(|s| unhex::<32>(s)).collect()"
+new = "request.row_keys.iter().map(|s| Some(unhex::<32>(s).unwrap_or([0;32]))).collect() /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_validates_keys_and_count"]
+expect_message = "is_none"
+
+[[control]]
+id = "record-worker-read-many-byte-budget"
+guards = "Batch responses stop at the envelope wire byte budget"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {"
+new = "if false && !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_is_keyed_ordered_and_byte_bounded"]
+expect_message = "right: 3"
+
+[[control]]
+id = "record-worker-read-many-first-row"
+guards = "The first record is included even when its wire alone exceeds the page cap"
+file = "engram-worker/src/agent_sync_routes.rs"
+old = "if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {"
+new = "if bytes + size > agent_sync::limits::PAGE_DATA_CAP { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/agent_sync_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::agent_sync_tests::record_read_many_is_keyed_ordered_and_byte_bounded"]
+expect_message = "left: 0"
+
+[[control]]
+id = "record-worker-device-token-required"
+guards = "Account JWTs cannot access the record route family"
+file = "engram-worker/src/lib.rs"
+old = '''| "identity-log" | "claim" | "record" | "session-index" | "cut",'''
+new = '''| "identity-log" | "claim" | "session-index" | "cut", // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::agent_sync_route_policy_and_body_caps"]
+expect_message = "device_token_required"
+
+[[control]]
+id = "record-worker-body-cap"
+guards = "Record routes use their smaller body cap rather than the identity log cap"
+file = "engram-worker/src/lib.rs"
+old = "return Some(engram_core::agent_sync::limits::RECORD_BODY_CAP as u64);"
+new = "return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64); // NON-VACUITY BREAK"
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::agent_sync_route_policy_and_body_caps"]
+expect_message = "assertion"
+
+[[control]]
+id = "module-record-caller-only-entorhinal"
+guards = "Record operations use the unscoped daemon-attested Entorhinal principal, never a body assertion"
+file = "engram-module/src/agent_sync.rs"
+old = '''    let Some(principal) = principal else {'''
+new = '''    if method.starts_with("record.") { return true; } // NON-VACUITY BREAK
+    let Some(principal) = principal else {'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_dispatch_refuses_direct_other_and_scoped_bindings"]
+expect_message = "caller_forbidden"
+
+[[control]]
+id = "module-record-version-moved-detail"
+guards = "The Worker version_moved refusal reaches subc with its current_version and author detail"
+file = "engram-module/src/agent_sync.rs"
+old = '    "version_moved",'
+new = '    "nonexistent_version_moved", // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::version_moved_keeps_worker_detail_in_error_body"]
+expect_message = "version_moved"
+
+[[control]]
+id = "module-record-offline-pending-refusal"
+guards = "An unsettled record write refuses an offline read with its pending_write_id across restart"
+file = "engram-module/src/agent_sync/records.rs"
+old = '        if let Some(pending) = stored.pending {'
+new = '        if let Some(pending) = stored.pending.filter(|_| false) { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::pending_record_survives_unavailable_restart_and_version_moved_retry"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-pending-monotonic"
+guards = "A lower expected_version attempt cannot overwrite a newer pending mark"
+file = "engram-module/src/agent_sync/records.rs"
+old = '.is_some_and(|p| p.expected_version > pending.expected_version)'
+new = '.is_some_and(|p| false && p.expected_version > pending.expected_version) // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::refused_record_attempt_restores_prior_mark_and_lower_attempt_cannot_replace_it"]
+expect_message = "01010101010101010101010101010101"
+
+[[control]]
+id = "module-record-refusal-restores-snapshot"
+guards = "A refusal restores the prior mark, including the same write's mark captured on an unavailable retry"
+file = "engram-module/src/agent_sync/records.rs"
+old = '                stored.pending = previous;'
+new = '                stored.pending = None; let _ = previous; // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::pending_record_survives_unavailable_restart_and_version_moved_retry"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-refusal-current-mark"
+guards = "A refusal cannot restore a captured mark over a concurrent cloud-confirmed read"
+file = "engram-module/src/agent_sync/records.rs"
+old = '''            if stored.pending.as_ref() == Some(pending) {
+                stored.pending = previous;'''
+new = '''            if true || stored.pending.as_ref() == Some(pending) { // NON-VACUITY BREAK
+                stored.pending = previous;'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::pending_mark_is_durable_before_send_and_refusal_cannot_restore_over_confirmed_read"]
+expect_message = "pending_write_id"
+
+[[control]]
+id = "module-record-success-current-mark"
+guards = "A CAS receipt clears only its own pending mark, not a newer write's"
+file = "engram-module/src/agent_sync/records.rs"
+old = '''            if stored.pending.as_ref() == Some(pending) {
+                stored.pending = None;'''
+new = '''            if true || stored.pending.as_ref() == Some(pending) { // NON-VACUITY BREAK
+                stored.pending = None;'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::confirmed_cas_replay_keeps_newer_copy_and_only_clears_its_own_mark"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-replay-preserves-higher-copy"
+guards = "An old successful receipt replay never replaces a higher confirmed record copy"
+file = "engram-module/src/agent_sync/records.rs"
+old = '            if copy.version >= stored.floor {'
+new = '            if true || copy.version >= stored.floor { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::confirmed_cas_replay_keeps_newer_copy_and_only_clears_its_own_mark"]
+expect_message = "4"
+
+[[control]]
+id = "module-record-confirmed-floor"
+guards = "Cloud record rollback, including absent, refuses below the persisted floor after restart"
+file = "engram-module/src/agent_sync/records.rs"
+old = '            if version < stored.floor {'
+new = '            if false && version < stored.floor { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::confirmed_record_copy_and_floor_survive_restart_and_chain_failure"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-read-keeps-in-transit-mark"
+guards = "A confirmed read at expected_version cannot settle a write still in transit"
+file = "engram-module/src/agent_sync/records.rs"
+old = '.is_some_and(|p| version > p.expected_version)'
+new = '.is_some_and(|p| version >= p.expected_version) // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::pending_record_survives_unavailable_restart_and_version_moved_retry"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-unavailable-keeps-mark"
+guards = "A lost CAS reply preserves the durable pending mark instead of restoring an unconfirmed copy"
+file = "engram-module/src/agent_sync/records.rs"
+old = '            Err(error) if error["error"] != "unavailable" => {'
+new = '            Err(error) if true || error["error"] != "unavailable" => { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::pending_record_survives_unavailable_restart_and_version_moved_retry"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-cas-success-version"
+guards = "A malformed CAS success version cannot clear the pending mark or raise the confirmed floor"
+file = "engram-module/src/agent_sync/records.rs"
+old = '        if returned != version {'
+new = '        if false && returned != version { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_cas_rejects_wrong_success_version_without_clearing_pending"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-read-many-count"
+guards = "Record read_many rejects zero and over-64 subjects before Worker IO"
+file = "engram-module/src/agent_sync/records.rs"
+old = '            if !(1..=64).contains(&subjects.len()) {'
+new = '            if false && !(1..=64).contains(&subjects.len()) { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_validation_precedes_network_and_requires_epoch_zero"]
+expect_message = "invalid input reached the Worker"
+
+[[control]]
+id = "module-record-worker-page-extra-rows"
+guards = "A Worker batch page cannot return extra rows beyond the request"
+file = "engram-module/src/agent_sync/records.rs"
+old = '            if rows.len() > row_keys.len()'
+new = '            if false && rows.len() > row_keys.len() // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::read_many_validates_worker_prefix_and_next"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-worker-page-prefix-next"
+guards = "A partial Worker page must name the first unanswered row as next"
+file = "engram-module/src/agent_sync/records.rs"
+old = '|| (rows.len() < row_keys.len() && next.as_u64() != Some(rows.len() as u64))'
+new = '|| (false && rows.len() < row_keys.len() && next.as_u64() != Some(rows.len() as u64)) // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::read_many_validates_worker_prefix_and_next"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-worker-page-complete-next"
+guards = "A complete Worker page must have a null next"
+file = "engram-module/src/agent_sync/records.rs"
+old = '|| (rows.len() == row_keys.len() && !next.is_null())'
+new = '|| (false && rows.len() == row_keys.len() && !next.is_null()) // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::read_many_validates_worker_prefix_and_next"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-one-chain-replay"
+guards = "Every record batch shares a single VerifiedChain replay, not a replay per entry"
+file = "engram-module/src/agent_sync/records.rs"
+old = '        let verified = VerifiedChain::replay(&chain, &heads);'
+new = '''        let _ = VerifiedChain::replay(&chain, &heads); // NON-VACUITY BREAK
+        let verified = VerifiedChain::replay(&chain, &heads);'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::read_many_one_request_fetch_and_replay_isolates_tampered_entry"]
+expect_message = "right: 1"
+
+[[control]]
+id = "module-record-cloud-plaintext-page-cap"
+guards = "Confirmed record batches stop at the 1 MiB plaintext budget without confirming skipped rows"
+file = "engram-module/src/agent_sync/records.rs"
+old = '''            if !entries.is_empty() && used + size > limits::PAGE_DATA_CAP {
+                break;
+            }
+            used += size;
+            entries.push(copy.and_then'''
+new = '''            if false && !entries.is_empty() && used + size > limits::PAGE_DATA_CAP { // NON-VACUITY BREAK
+                break;
+            }
+            used += size;
+            entries.push(copy.and_then'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::read_many_pages_plaintext_and_offline_pending_entries"]
+expect_message = "right: 16"
+
+[[control]]
+id = "module-record-cached-plaintext-page-cap"
+guards = "Offline record batches retain the same 1 MiB plaintext page budget"
+file = "engram-module/src/agent_sync/records.rs"
+old = '''            if !entries.is_empty() && used + size > limits::PAGE_DATA_CAP {
+                break;
+            }
+            used += size;
+            entries.push(entry);'''
+new = '''            if false && !entries.is_empty() && used + size > limits::PAGE_DATA_CAP { // NON-VACUITY BREAK
+                break;
+            }
+            used += size;
+            entries.push(entry);'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::read_many_pages_plaintext_and_offline_pending_entries"]
+expect_message = "right: 16"
+
+[[control]]
+id = "module-record-signed-account-and-sequence"
+guards = "Record membership is tied to the signed account and exact sequence at that control head"
+file = "engram-module/src/agent_sync/records.rs"
+old = '                if common.account_id != self.ks.account_id || *seq != common.control_seq {'
+new = '                if false && (common.account_id != self.ks.account_id || *seq != common.control_seq) { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_tamper_membership_and_body_key_refusals"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-roster-membership"
+guards = "A valid record signature by a non-member cannot be read as a roster member"
+file = "engram-module/src/agent_sync/records.rs"
+old = '''                let author = roster
+                    .get(&common.signer)'''
+new = '''                let author = roster.values().next() // NON-VACUITY BREAK'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_tamper_membership_and_body_key_refusals"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-verified-anchor"
+guards = "Even absent record replies require the verified account and persisted control-head sequence"
+file = "engram-module/src/agent_sync/records.rs"
+old = '''                if verified.account_id != self.ks.account_id
+                    || verified.rosters.get(&self.ks.control_head).map(|r| r.0)
+                        != Some(self.ks.control_seq)'''
+new = '''                if false && (verified.account_id != self.ks.account_id
+                    || verified.rosters.get(&self.ks.control_head).map(|r| r.0)
+                        != Some(self.ks.control_seq)) // NON-VACUITY BREAK'''
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_read_checks_account_and_anchor_even_when_absent"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "module-record-prepared-keystore"
+guards = "Token mint control-head recovery reloads the keystore before a record is sealed"
+file = "engram-module/src/agent_sync/records.rs"
+old = '        if !prepared {'
+new = '        if false && !prepared { // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_prepare_reloads_signing_epoch_before_send"]
+expect_message = "right: 1"
+
+[[control]]
+id = "module-record-separate-local-store"
+guards = "Record copies never parse or overwrite claims in the claims directory"
+file = "engram-module/src/agent_sync/records.rs"
+old = '        root.join("records").join(format!("{}.json", hex(row)))'
+new = '        root.join("claims").join(format!("{}.json", hex(row))) // NON-VACUITY BREAK'
+test_file = "engram-module/src/agent_sync/records/tests.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::records::tests::record_and_claim_writes_never_change_each_others_reads"]
+expect_message = "is_dir"
+
+[[control]]
 id = "session-wal-append-writes-index-row"
 guards = "A framed session WAL append, the path verification import takes, writes its per-record index row in the same transaction"
 file = "engram-store/src/lib.rs"
@@ -2664,8 +3277,8 @@ expect_message = "full manifest must fit the cut-specific body cap exactly"
 id = "worker-cut-device-token-policy"
 guards = "Account JWTs cannot reach the cut route"
 file = "engram-worker/src/lib.rs"
-old = '''| "identity-log" | "claim" | "session-index" | "cut",'''
-new = '''| "identity-log" | "claim" | "session-index", // NON-VACUITY BREAK'''
+old = '''| "identity-log" | "claim" | "record" | "session-index" | "cut",'''
+new = '''| "identity-log" | "claim" | "record" | "session-index", // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/lib.rs"
 runner = "cargo"
 package = "engram-worker"

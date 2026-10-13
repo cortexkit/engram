@@ -2062,6 +2062,7 @@ struct EngramState {
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
     session_lane: std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
     agent_claims: agent_sync::LocalClaims,
+    agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
 }
 
@@ -2085,6 +2086,7 @@ impl Default for EngramState {
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
             agent_claims: Default::default(),
+            agent_records: Default::default(),
             agent_routes: Default::default(),
         }
     }
@@ -16151,6 +16153,7 @@ where
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
         agent_claims: Default::default(),
+        agent_records: Default::default(),
         agent_routes: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
     });
@@ -27342,6 +27345,7 @@ mod tests {
                 in_flight_ops: Default::default(),
                 session_lane: Default::default(),
                 agent_claims: Default::default(),
+                agent_records: Default::default(),
                 agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
             },

@@ -1,7 +1,7 @@
-//! Encrypted identity log and checkout claims. Receipts are checked before
-//! compare-and-swap so retries report the recorded outcome, not current ownership.
+//! Encrypted identity log, checkout claims and versioned records. Receipts are
+//! checked before compare-and-swap so retries report their original outcome.
 use super::*;
-use engram_core::agent_sync::{self, ClaimKind, Header, MutationRequest};
+use engram_core::agent_sync::{self, ClaimKind, Header, MutationRequest, RecordMutationRequest};
 use rows_sql::*;
 use serde_json::{json, Value};
 
@@ -170,6 +170,124 @@ pub(super) fn log_page(rows: &impl AccountRows, after: u64, limit: usize) -> R<V
     Ok(entries)
 }
 
+pub(super) fn mutate_record(
+    rows: &mut impl AccountRows,
+    request: &RecordMutationRequest,
+    signer: Option<[u8; 16]>,
+) -> R<(u16, Value)> {
+    let Some(author) = signer else {
+        return Ok((403, json!({"error":"not_member"})));
+    };
+    // A lost reply may be retried after later versions land. Replay the receipt
+    // before examining the current version, using the account-wide write ID.
+    if let Some(receipt) = rows.agent_record_receipt(&request.request_id)? {
+        return Ok(if request.digest == receipt.digest {
+            (200, json!({"version":receipt.version,"replayed":true}))
+        } else {
+            (409, json!({"error":"id_reused"}))
+        });
+    }
+    let header = &request.envelope.header;
+    let current = rows.agent_record(&header.row_key)?;
+    let current_version = current.as_ref().map_or(0, |r| r.version);
+    if current_version.checked_add(1) != Some(header.version) {
+        return Ok((
+            409,
+            json!({"error":"version_moved","current_version":current_version,
+            "author":hex(&current.as_ref().map_or([0;16], |r| r.author))}),
+        ));
+    }
+    let mut effects = vec![
+        Effect::UpsertAgentRecord(AgentRecordRow {
+            row_key: header.row_key,
+            version: header.version,
+            author,
+            wire: request.envelope.encode(),
+        }),
+        Effect::InsertAgentRecordReceipt(AgentRecordReceiptRow {
+            id: request.request_id,
+            row_key: header.row_key,
+            version: header.version,
+            digest: request.digest,
+        }),
+    ];
+    if let Some(through_version) = header.version.checked_sub(64) {
+        effects.push(Effect::PruneAgentRecordReceipts {
+            row_key: header.row_key,
+            through_version,
+        });
+    }
+    rows.apply(&effects)?;
+    Ok((200, json!({"version":header.version,"replayed":false})))
+}
+
+pub(super) fn verified_mutate_record(
+    rows: &mut impl AccountRows,
+    request: &RecordMutationRequest,
+    signer: Option<[u8; 16]>,
+    account: Option<[u8; 16]>,
+) -> R<(u16, Value)> {
+    if signer.is_none() {
+        return mutate_record(rows, request, None);
+    }
+    let common = &request.envelope.header.common;
+    if crate::bounded_sql_integer(request.envelope.header.version).is_err()
+        || crate::bounded_sql_integer(common.control_seq).is_err()
+        || Some(common.account_id) != account
+        || request.envelope.verify_signature().is_err()
+    {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
+    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));
+    }
+    mutate_record(rows, request, signer)
+}
+
+pub(super) fn record_read(rows: &impl AccountRows, key: &[u8; 32]) -> R<Value> {
+    Ok(match rows.agent_record(key)? {
+        None => json!({"version":0}),
+        Some(r) => json!({"version":r.version,"envelope":hex(&r.wire)}),
+    })
+}
+
+pub(super) fn record_keys(body: &[u8]) -> Option<Vec<[u8; 32]>> {
+    #[derive(serde::Deserialize)]
+    struct ReadMany {
+        row_keys: Vec<String>,
+    }
+    let request: ReadMany = serde_json::from_slice(body).ok()?;
+    if !(1..=64).contains(&request.row_keys.len()) {
+        return None;
+    }
+    request.row_keys.iter().map(|s| unhex::<32>(s)).collect()
+}
+
+pub(super) fn record_page(rows: &impl AccountRows, keys: &[[u8; 32]]) -> R<Value> {
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    for key in keys {
+        // Each lookup is keyed, including duplicates and the first omitted row.
+        let row = rows.agent_record(key)?;
+        let size = row.as_ref().map_or(0, |r| r.wire.len());
+        if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {
+            break;
+        }
+        bytes += size;
+        page.push(match row {
+            None => json!({"version":0}),
+            Some(r) => json!({"version":r.version,"envelope":hex(&r.wire)}),
+        });
+    }
+    let next = (page.len() < keys.len()).then_some(page.len());
+    Ok(json!({"rows":page,"next":next}))
+}
+
 pub(super) fn transaction_reply(result: R<(u16, Value)>) -> (u16, Value) {
     result.unwrap_or_else(|error| {
         #[cfg(target_arch = "wasm32")]
@@ -198,7 +316,7 @@ pub async fn dispatch<B: SqlBackend + 'static>(
     let path = req.path();
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let family = *parts.get(2)?;
-    if !matches!(family, "identity-log" | "claim") {
+    if !matches!(family, "identity-log" | "claim" | "record") {
         return None;
     }
     Some(
@@ -213,6 +331,42 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                 .and_then(|s| unhex::<16>(&s));
             if token_device.is_none() {
                 return error(403, "not_member");
+            }
+            if family == "record" && req.method() == Method::Post {
+                let cap = agent_sync::limits::RECORD_BODY_CAP;
+                let Some(body) = crate::read_limited_body(req, cap as u64).await? else {
+                    return response(413, json!({"error":"too_large","field":"body"}));
+                };
+                if parts.get(3) == Some(&"read_many") {
+                    // Read raw bytes rather than Request::json: content type does
+                    // not change the JSON contract of this endpoint.
+                    let Some(keys) = record_keys(&body) else {
+                        return error(422, "invalid_request");
+                    };
+                    let (status, value) =
+                        transaction_reply(record_page(rows, &keys).map(|v| (200, v)));
+                    return response(status, value);
+                }
+                if parts.get(3) != Some(&"cas") {
+                    return error(404, "not_found");
+                }
+                let request = match RecordMutationRequest::decode(&body) {
+                    Ok(r) => r,
+                    Err(agent_sync::Error::TooLarge { field, .. }) => {
+                        return response(413, json!({"error":"too_large","field":field}));
+                    }
+                    Err(_) => return error(422, "verify_failed"),
+                };
+                let account = parts.get(1).and_then(|s| unhex::<16>(s));
+                let result = account_do
+                    .in_row_transaction(rows, move |rows| {
+                        let common = &request.envelope.header.common;
+                        let signer = authorized_signer(rows, &common.signer, token_device)?;
+                        verified_mutate_record(rows, &request, signer, account)
+                    })
+                    .await;
+                let (status, value) = transaction_reply(result);
+                return response(status, value);
             }
             if req.method() == Method::Post
                 && ((family == "identity-log" && parts.get(3) == Some(&"append"))
@@ -243,6 +397,12 @@ pub async fn dispatch<B: SqlBackend + 'static>(
             let read = (|| -> R<(u16, Value)> {
                 if req.method() != Method::Get {
                     return Ok((404, json!({"error":"not_found"})));
+                }
+                if family == "record" {
+                    let Some(key) = parts.get(3).and_then(|s| unhex::<32>(s)) else {
+                        return Ok((422, json!({"error":"invalid_request"})));
+                    };
+                    return Ok((200, record_read(rows, &key)?));
                 }
                 if family == "claim" {
                     let Some(key) = parts.get(3).and_then(|s| unhex::<32>(s)) else {

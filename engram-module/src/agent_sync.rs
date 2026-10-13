@@ -1,5 +1,7 @@
-//! Caller-facing identity log and claims. Receipt replies never establish ownership.
+//! Caller-facing identity log, claims and opaque records. Claim receipts never establish ownership.
+mod records;
 use engram_core::agent_sync::{self as wire, *};
+pub use records::LocalRecords;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +15,9 @@ pub const METHODS: &[&str] = &[
     "claim.read",
     "claim.move",
     "claim.force",
+    "record.read",
+    "record.read_many",
+    "record.cas",
 ];
 pub const REFUSALS: &[&str] = &[
     "invalid_request",
@@ -25,6 +30,7 @@ pub const REFUSALS: &[&str] = &[
     "unavailable",
     "head_moved",
     "epoch_moved",
+    "version_moved",
     "not_holder",
     "invalid_target",
     "id_reused",
@@ -98,7 +104,7 @@ pub fn admit(
     let subc_protocol::Principal::Reserved { module_id } = principal else {
         return false;
     };
-    let expected = if method.starts_with("identity_log.") {
+    let expected = if method.starts_with("identity_log.") || method.starts_with("record.") {
         Some("entorhinal")
     } else if matches!(method, "claim.move" | "claim.force") {
         subject.and_then(|s| {
@@ -230,11 +236,16 @@ struct VerifiedChain {
 /// A head's sequence number and its device key → pseudonym roster.
 type RosterAtHead = (u64, BTreeMap<[u8; 32], [u8; 16]>);
 
+#[cfg(test)]
+thread_local! { static CHAIN_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl VerifiedChain {
     fn replay(
         chain: &[engram_core::control::ControlRecord],
         heads: &BTreeSet<[u8; 32]>,
     ) -> Result<Self> {
+        #[cfg(test)]
+        CHAIN_REPLAYS.with(|count| count.set(count.get() + 1));
         let mut fold = engram_core::control::RosterFold::default();
         let mut rosters = BTreeMap::new();
         for record in chain {
@@ -406,6 +417,7 @@ pub struct Context<'a> {
     pub ks: &'a crate::keystore::Keystore,
     pub root: &'a Path,
     pub local: &'a LocalClaims,
+    pub records: &'a LocalRecords,
 }
 impl Context<'_> {
     fn stable(&self) -> Result<StableKeys> {
@@ -468,6 +480,7 @@ impl Context<'_> {
                     ks: &ks,
                     root: self.root,
                     local: self.local,
+                    records: self.records,
                 }
                 .execute_once(transport, method, params)
             }
@@ -523,6 +536,7 @@ impl Context<'_> {
                             ks: &ks,
                             root: self.root,
                             local: self.local,
+                            records: self.records,
                         }
                         .execute_prepared(transport, method, params, true);
                     }
@@ -644,6 +658,9 @@ impl Context<'_> {
                     e
                 })
             }
+            "record.read" | "record.read_many" | "record.cas" => {
+                self.record(transport, method, params, prepared)
+            }
             _ => Err(invalid()),
         }
     }
@@ -747,6 +764,7 @@ impl Context<'_> {
                     ks: &ks,
                     root: self.root,
                     local: self.local,
+                    records: self.records,
                 }
                 .execute_prepared(transport, method, params, true);
             }
@@ -896,6 +914,7 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
         ks: &ks,
         root: &kf.data_dir(),
         local: &state.agent_claims,
+        records: &state.agent_records,
     }
     .execute(&transport, method, params)
 }
@@ -1094,7 +1113,7 @@ pub async fn serve(
 mod tests {
     use super::*;
     use engram_core::control::{record_hash, sign_record, ControlRecord, RecordBody};
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
@@ -1105,7 +1124,7 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -1115,10 +1134,11 @@ mod tests {
         }
     }
     pub(super) struct Fixture {
-        dir: TempDir,
+        pub(super) dir: TempDir,
         pub(super) ks: crate::keystore::Keystore,
-        chain: Vec<ControlRecord>,
-        local: LocalClaims,
+        pub(super) chain: Vec<ControlRecord>,
+        pub(super) local: LocalClaims,
+        pub(super) records: LocalRecords,
     }
     impl Fixture {
         pub(super) fn new() -> Self {
@@ -1163,13 +1183,15 @@ mod tests {
                 ks,
                 chain: vec![genesis],
                 local: LocalClaims::default(),
+                records: LocalRecords::default(),
             }
         }
-        fn context(&self) -> Context<'_> {
+        pub(super) fn context(&self) -> Context<'_> {
             Context {
                 ks: &self.ks,
                 root: self.dir.path(),
                 local: &self.local,
+                records: &self.records,
             }
         }
         fn row(&self) -> [u8; 32] {
@@ -1178,7 +1200,7 @@ mod tests {
                 .unwrap()
                 .row_key(&Subject::parse("agent:test").unwrap())
         }
-        fn claim(&self, epoch: u64, holder: [u8; 16]) -> Value {
+        pub(super) fn claim(&self, epoch: u64, holder: [u8; 16]) -> Value {
             let envelope = seal_claim(
                 Header::Claim {
                     common: self.context().common().unwrap(),
@@ -1774,6 +1796,7 @@ mod tests {
                     ks: &f.ks,
                     root: f.dir.path(),
                     local: &restarted,
+                    records: &f.records,
                 };
                 assert_eq!(
                     context.execute(&cloud, "claim.read", &read()).unwrap()["held_here"],
@@ -1855,6 +1878,7 @@ mod tests {
             ks: &f.ks,
             root: &root,
             local: &f.local,
+            records: &f.records,
         };
         let cloud = Stub {
             chain: &f.chain,
@@ -1948,6 +1972,7 @@ mod tests {
             ks: &f.ks,
             root: f.dir.path(),
             local: &restarted,
+            records: &f.records,
         };
         let retry = Stub {
             chain: &f.chain,
@@ -2020,7 +2045,8 @@ mod tests {
                     Context {
                         ks: &f.ks,
                         root: f.dir.path(),
-                        local: &restarted
+                        local: &restarted,
+                        records: &f.records,
                     }
                     .execute(&stale, "claim.read", &read())
                     .unwrap_err()["error"],
@@ -2117,13 +2143,116 @@ mod daemon_tests {
             value["route_epoch"].as_u64().unwrap() as u32,
         )
     }
+    async fn record_client_checks(
+        stream: &mut TcpStream,
+        channel: u16,
+        epoch: u32,
+        url: &str,
+        module_id: &str,
+    ) {
+        let request = |method: &str, mut params: Value| {
+            params["workerUrl"] = json!(url);
+            json!({"method":method,"params":params})
+        };
+        let create = json!({"subject":"agent:test","expected_version":0,"write_id":hex(&[1;16]),"body":hex(b"first")});
+        if module_id != "entorhinal" {
+            for (i, method) in ["record.read", "record.read_many", "record.cas"]
+                .iter()
+                .enumerate()
+            {
+                let frame = rpc(
+                    stream,
+                    channel,
+                    epoch,
+                    30 + i as u64,
+                    request(method, create.clone()),
+                )
+                .await;
+                let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(body.code, "caller_forbidden");
+            }
+            return;
+        }
+        write_frame(
+            stream,
+            &Frame::build(
+                FrameType::Request,
+                Flags::new(false, Priority::Interactive, false),
+                channel,
+                epoch,
+                10,
+                serde_json::to_vec(&request("record.cas", create.clone())).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let frame = rpc(
+            stream,
+            channel,
+            epoch,
+            11,
+            request("record.read", json!({"subject":"agent:test"})),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+        assert_eq!(body["result"]["body"], hex(b"first"));
+        assert_eq!(body["result"]["version"], 1);
+        assert_eq!(body["result"]["author"], body["result"]["self_author"]);
+        assert_eq!(body["result"]["stale"], false);
+        let frame = rpc(stream,channel,epoch,12,request("record.cas",json!({"subject":"agent:test","expected_version":1,"write_id":hex(&[2;16]),"body":""}))).await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["result"]["version"], 2, "{body}");
+        let frame = rpc(
+            stream,
+            channel,
+            epoch,
+            13,
+            request("record.cas", create.clone()),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["result"]["version"], 1, "{body}");
+        let mut changed = create.clone();
+        changed["body"] = json!(hex(b"changed"));
+        let frame = rpc(stream, channel, epoch, 14, request("record.cas", changed)).await;
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body.code, "id_reused");
+        let mut moved = create;
+        moved["write_id"] = json!(hex(&[3; 16]));
+        let frame = rpc(stream, channel, epoch, 15, request("record.cas", moved)).await;
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body.code, "version_moved");
+        let detail = body.detail.unwrap();
+        assert_eq!(detail["current_version"], 2);
+        let frame = rpc(
+            stream,
+            channel,
+            epoch,
+            16,
+            request(
+                "record.read_many",
+                json!({"subjects":["agent:test","absent"]}),
+            ),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["result"]["entries"][0]["version"], 2, "{body}");
+        assert_eq!(body["result"]["entries"][0]["body"], "");
+        assert_eq!(body["result"]["entries"][1]["absent"], true);
+        assert_eq!(detail["author"], body["result"]["entries"][0]["author"]);
+        assert_eq!(body["result"]["next"], Value::Null);
+    }
     #[tokio::test]
     #[ignore = "subprocess entry point, exercised by real_daemon_reserved_and_direct_routes"]
     async fn reserved_client_child() {
         let path = PathBuf::from(std::env::var("AGENT_SYNC_TEST_CONNECTION").unwrap());
         let nonce = crate::StartupLaunchNonce::read().unwrap().unwrap();
         let mut stream = connect(&path).await;
-        let mut manifest = crate::manifest("entorhinal");
+        let module_id =
+            std::env::var("AGENT_SYNC_TEST_MODULE").unwrap_or_else(|_| "entorhinal".into());
+        let mut manifest = crate::manifest(&module_id);
         manifest.provenance.as_mut().unwrap().launch_nonce_source = Some(nonce.source.clone());
         let hello = ModuleHelloBody {
             manifest,
@@ -2151,9 +2280,22 @@ mod daemon_tests {
         let (channel, epoch) = open(
             &mut stream,
             &path,
-            Some(json!({"kind":"module","module_id":"entorhinal","launch_nonce":nonce.value})),
+            Some(json!({"kind":"module","module_id":module_id,"launch_nonce":nonce.value})),
         )
         .await;
+        if let Ok(url) = std::env::var("AGENT_SYNC_TEST_WORKER") {
+            record_client_checks(&mut stream, channel, epoch, &url, &module_id).await;
+            std::fs::write(
+                path.with_extension(if module_id == "entorhinal" {
+                    "reserved-ok"
+                } else {
+                    "other-ok"
+                }),
+                b"ok",
+            )
+            .unwrap();
+            return;
+        }
         let reply = rpc(
             &mut stream,
             channel,
@@ -2181,9 +2323,50 @@ mod daemon_tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_daemon_reserved_and_direct_routes() {
+        run_daemon(false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_daemon_records_create_read_cas_batch_and_lost_reply_worker() {
+        run_daemon(true).await;
+    }
+    async fn run_daemon(real_worker: bool) {
         use subc_daemon::{
             serve_listener, ControlHandler, ModuleSpec, Registry, RestartPolicy, Router,
             ServerAuth, Supervisor, SupervisorHandle,
+        };
+        let worker_fixture = if real_worker {
+            let wrangler = match engram_worker_harness::runtime_availability() {
+                engram_worker_harness::RuntimeAvailability::Available(path) => path,
+                engram_worker_harness::RuntimeAvailability::Missing(reason) => {
+                    assert!(
+                        std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").as_deref() != Ok("1"),
+                        "real Worker required: {reason}"
+                    );
+                    eprintln!("SKIP real daemon record Worker test: {reason}");
+                    return;
+                }
+            };
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    use engram_worker_harness::{V2Credential, WorkerHarness};
+                    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+                    let mut fixture = super::tests::Fixture::new();
+                    fixture.ks.account_generation = 1;
+                    let client = worker.client_for_account(fixture.ks.account_id).unwrap();
+                    let created = client.post_v2(fixture.ks.account_id, "lifecycle", &json!({
+                    "operation":"genesis_create", "account_generation":1, "quota_bytes":1_000_000,
+                    "control_head":fixture.ks.control_head,
+                    "control_record":engram_core::control::record_to_bytes(&fixture.chain[0]),
+                    "device":fixture.ks.device_pseudonym,
+                }), V2Credential::AccountJwt).unwrap();
+                    assert_eq!(created.status, 200, "{}", created.text());
+                    (worker, fixture)
+                })
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
         };
         let root = std::env::temp_dir().join(format!(
             "engram-agent-daemon-{}-{}",
@@ -2236,7 +2419,10 @@ mod daemon_tests {
         .await
         .unwrap();
         assert_eq!(receive(&mut module).await.header.ty, FrameType::HelloAck);
-        let fixture = super::tests::Fixture::new();
+        let fallback = super::tests::Fixture::new();
+        let fixture = worker_fixture
+            .as_ref()
+            .map_or(&fallback, |(_, fixture)| fixture);
         let kf = crate::keystore::KeystoreFile::new(&root.join("data"));
         kf.store_recovered(&fixture.ks).unwrap();
         let state = Arc::new(crate::EngramState {
@@ -2244,9 +2430,14 @@ mod daemon_tests {
             ..Default::default()
         });
         let (mut reader, mut writer) = module.into_split();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Frame>(32);
         let writes = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
+                // Drop only the first CAS reply after real execution. The client
+                // advances the row and retries without ever receiving that reply.
+                if real_worker && frame.header.corr == 10 {
+                    continue;
+                }
                 write_frame(&mut writer, &frame).await.unwrap();
             }
         });
@@ -2257,7 +2448,7 @@ mod daemon_tests {
         });
         let executable = std::env::current_exe().unwrap();
         let script = format!("exec '{}' --exact agent_sync::daemon_tests::reserved_client_child --ignored --nocapture",executable.display());
-        let spec = ModuleSpec {
+        let mut spec = ModuleSpec {
             module_id: "entorhinal".into(),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script],
@@ -2284,6 +2475,29 @@ mod daemon_tests {
             protocol: Default::default(),
             overlap: Default::default(),
         };
+        if let Some((worker, _)) = &worker_fixture {
+            spec.env
+                .push(("AGENT_SYNC_TEST_WORKER".into(), worker.base_url()));
+        }
+        let other = if real_worker {
+            let mut other = spec.clone();
+            other.module_id = "plexus".into();
+            other
+                .env
+                .push(("AGENT_SYNC_TEST_MODULE".into(), "plexus".into()));
+            Some(
+                Supervisor::new(
+                    registry.clone(),
+                    RestartPolicy::new(0, Duration::from_millis(50)),
+                )
+                .with_handle(handle.clone())
+                .with_connection_file_path(&path)
+                .spawn(other)
+                .unwrap(),
+            )
+        } else {
+            None
+        };
         let child = Supervisor::new(
             registry.clone(),
             RestartPolicy::new(0, Duration::from_millis(50)),
@@ -2294,7 +2508,9 @@ mod daemon_tests {
         .unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                if path.with_extension("reserved-ok").exists() {
+                if path.with_extension("reserved-ok").exists()
+                    && (!real_worker || path.with_extension("other-ok").exists())
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2323,7 +2539,25 @@ mod daemon_tests {
         )
         .await;
         assert_eq!(frame.header.ty, FrameType::Response);
+        if real_worker {
+            for (i, method) in ["record.read", "record.read_many", "record.cas"]
+                .iter()
+                .enumerate()
+            {
+                let frame = rpc(
+                    &mut direct,
+                    channel,
+                    epoch,
+                    20 + i as u64,
+                    json!({"method":method,"params":{"principal":"reserved:entorhinal"}}),
+                )
+                .await;
+                let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(body.code, "caller_forbidden");
+            }
+        }
         drop(child);
+        drop(other);
         module_task.abort();
         writes.abort();
         daemon.abort();

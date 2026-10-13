@@ -49,6 +49,22 @@ struct CutReceiptSql {
     wire: Vec<u8>,
 }
 #[derive(Deserialize)]
+struct AgentRecordSql {
+    version: i64,
+    #[serde(with = "serde_bytes")]
+    author: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct AgentRecordReceiptSql {
+    #[serde(with = "serde_bytes")]
+    row_key: Vec<u8>,
+    version: i64,
+    #[serde(with = "serde_bytes")]
+    digest: Vec<u8>,
+}
+#[derive(Deserialize)]
 struct RosterBackfillSqlRow {
     #[serde(with = "serde_bytes")]
     control_head: Vec<u8>,
@@ -2453,7 +2469,7 @@ impl<B: SqlBackend> SqlRows<B> {
         if self.agent_sync_schema_ready.load(Ordering::SeqCst) {
             return Ok(());
         }
-        match self.counting.query_typed::<serde_json::Value>("SELECT r.id FROM v2_agent_receipts r,v2_agent_claims,v2_identity_entries,v2_identity_head LIMIT 0",&[]) {
+        match self.counting.query_typed::<serde_json::Value>("SELECT r.id FROM v2_agent_receipts r,v2_agent_claims,v2_identity_entries,v2_identity_head,v2_agent_records,v2_agent_record_receipts LIMIT 0",&[]) {
             Ok(_) => { self.agent_sync_schema_ready.store(true, Ordering::SeqCst); return Ok(()); },
             Err(error) if error.contains("no such table") => {},
             Err(error) => return Err(RowsError::Storage(error)),
@@ -2464,6 +2480,9 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_identity_head (id INTEGER PRIMARY KEY, head INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_agent_claims (row_key BLOB PRIMARY KEY, epoch INTEGER NOT NULL, holder BLOB NOT NULL, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_agent_receipts (claim INTEGER NOT NULL, id BLOB NOT NULL, digest BLOB NOT NULL, outcome INTEGER NOT NULL, PRIMARY KEY(claim,id))",
+            "CREATE TABLE IF NOT EXISTS v2_agent_records (row_key BLOB PRIMARY KEY, version INTEGER NOT NULL, author BLOB NOT NULL, wire BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_agent_record_receipts (id BLOB PRIMARY KEY, row_key BLOB NOT NULL, version INTEGER NOT NULL, digest BLOB NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS v2_agent_record_receipt_versions ON v2_agent_record_receipts(row_key,version)",
         ] { self.counting.exec_direct(sql,&[]).map_err(RowsError::Storage)?; }
         Ok(())
         })?;
@@ -3516,6 +3535,9 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpsertAgentClaim(r) => ("INSERT OR REPLACE INTO v2_agent_claims (row_key,epoch,holder,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.row_key.to_vec()),SqlParam::Integer(sql_i64(r.epoch)?),SqlParam::Blob(r.holder.to_vec()),SqlParam::Blob(r.wire.clone())]),
             Effect::InsertAgentReceipt(r) => ("INSERT INTO v2_agent_receipts (claim,id,digest,outcome) VALUES (?,?,?,?)",vec![SqlParam::Integer(i64::from(r.claim)),SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.digest.to_vec()),SqlParam::Integer(sql_i64(r.outcome)?)]),
             Effect::InsertCutReceipt(r) => ("INSERT OR IGNORE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.cut_id.to_vec()),SqlParam::Integer(r.kind as i64),SqlParam::Blob(r.digest.to_vec()),SqlParam::Blob(r.wire.clone())]),
+            Effect::UpsertAgentRecord(r) => ("INSERT OR REPLACE INTO v2_agent_records (row_key,version,author,wire) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.row_key.to_vec()),SqlParam::Integer(sql_i64(r.version)?),SqlParam::Blob(r.author.to_vec()),SqlParam::Blob(r.wire.clone())]),
+            Effect::InsertAgentRecordReceipt(r) => ("INSERT INTO v2_agent_record_receipts (id,row_key,version,digest) VALUES (?,?,?,?)",vec![SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.row_key.to_vec()),SqlParam::Integer(sql_i64(r.version)?),SqlParam::Blob(r.digest.to_vec())]),
+            Effect::PruneAgentRecordReceipts {row_key,through_version} => ("DELETE FROM v2_agent_record_receipts WHERE row_key=? AND version<=?",vec![SqlParam::Blob(row_key.to_vec()),SqlParam::Integer(sql_i64(*through_version)?)]),
             Effect::InsertPending(row) => (
                 "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
                 vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(sql_i64(row.object_type)?), SqlParam::Integer(sql_i64(row.wire_len)?), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(i64::from(row.in_closure))],
@@ -3707,6 +3729,46 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                     kind,
                     digest: fixed(r.digest.clone(), "digest")?,
                     wire: r.wire.clone(),
+                })
+            })
+            .transpose()
+    }
+    fn agent_record(&self, key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
+        self.prepare_agent_sync_schema()?;
+        let rows = self
+            .counting
+            .query_typed::<AgentRecordSql>(
+                "SELECT version,author,wire FROM v2_agent_records WHERE row_key=?",
+                &[SqlParam::Blob(key.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| {
+                Ok(AgentRecordRow {
+                    row_key: *key,
+                    version: r.version as u64,
+                    author: fixed(r.author.clone(), "author")?,
+                    wire: r.wire.clone(),
+                })
+            })
+            .transpose()
+    }
+    fn agent_record_receipt(&self, id: &[u8; 16]) -> R<Option<AgentRecordReceiptRow>> {
+        self.prepare_agent_sync_schema()?;
+        let rows = self
+            .counting
+            .query_typed::<AgentRecordReceiptSql>(
+                "SELECT row_key,version,digest FROM v2_agent_record_receipts WHERE id=?",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|r| {
+                Ok(AgentRecordReceiptRow {
+                    id: *id,
+                    row_key: fixed(r.row_key.clone(), "row_key")?,
+                    version: r.version as u64,
+                    digest: fixed(r.digest.clone(), "digest")?,
                 })
             })
             .transpose()
@@ -5221,6 +5283,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                     | Effect::SetIdentityHead(_)
                     | Effect::UpsertAgentClaim(_)
                     | Effect::InsertAgentReceipt(_)
+                    | Effect::UpsertAgentRecord(_)
+                    | Effect::InsertAgentRecordReceipt(_)
+                    | Effect::PruneAgentRecordReceipts { .. }
             )
         }) {
             self.prepare_agent_sync_schema()?;
