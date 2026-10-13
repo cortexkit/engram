@@ -240,7 +240,7 @@ fn staged_barrier_covers_exactly_the_sealed_chunk_set() {
 
 #[test]
 fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
-    use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
+    use engram_core::envelope::{open, seal, Encoding, ObjectContext, ObjectType};
     use engram_core::staging::{ChunkRef, Journal, StagedItem};
     use std::collections::BTreeMap;
 
@@ -282,12 +282,8 @@ fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
         complete: true,
         ..Default::default()
     };
-    st.write_journal(&journal, &mut seq_ids(), &[]).unwrap();
-    let framed = fs::read(st.dir.join("journal.bin")).unwrap();
-    assert_eq!(&framed[..4], b"EJ02");
-    let object_id: [u8; 16] = framed[4..20].try_into().unwrap();
-    let wire = &framed[20..];
-    assert!(wire.len() > 5 * 1024 * 1024 + 43);
+    let old_body = serde_json::to_vec(&journal).unwrap();
+    let object_id = [97; 16];
     let ctx = ObjectContext {
         account_id: st.account_id,
         keyset_id: st.keyset_id,
@@ -296,9 +292,23 @@ fn oversized_local_journal_seals_writes_and_resumes_byte_identically() {
         key_epoch: st.key_epoch,
         encoding: Encoding::Zstd,
     };
-    assert_eq!(
-        open(&bmk, &ctx, wire).unwrap(),
-        serde_json::to_vec(&journal).unwrap()
-    );
+    let old_wire = seal(&bmk, &ctx, &[98; 24], &old_body).unwrap();
+    assert!(old_wire.len() > 5 * 1024 * 1024 + 43);
+    let mut old_frame = b"EJ02".to_vec();
+    old_frame.extend(object_id);
+    old_frame.extend(old_wire);
+    fs::write(st.dir.join("journal.bin"), old_frame).unwrap();
+    assert_eq!(st.resume().unwrap(), journal);
+    // Upgrades retain oversized JSON reads but replace them with compact
+    // journals; the decoded generation, not its old encoding, is invariant.
+    st.write_journal(&journal, &mut seq_ids(), &[]).unwrap();
+    let framed = fs::read(st.dir.join("journal.bin")).unwrap();
+    assert_eq!(&framed[..4], b"EJ03");
+    let ctx = ObjectContext {
+        object_id: framed[4..20].try_into().unwrap(),
+        ..ctx
+    };
+    let compact_body = open(&bmk, &ctx, &framed[20..]).unwrap();
+    assert!(compact_body.len() < old_body.len());
     assert_eq!(st.resume().unwrap(), journal);
 }

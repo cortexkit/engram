@@ -135,6 +135,9 @@ pub struct ObjectContext {
     pub encoding: Encoding,
 }
 
+/// Maximum plaintext length of the local, never-uploaded staging journal.
+pub const STAGING_JOURNAL_PLAINTEXT_CAP: u64 = 256 * 1024 * 1024;
+
 /// Per-type plaintext caps (§4.3/§12.3). Anything over cap is rejected
 /// before allocation.
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
@@ -144,10 +147,10 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
         ObjectType::Chunk | ObjectType::Slab => 4 * 1024 * 1024,
         // Manifests and archives may resolve large logical state; the
         // staging journal is a local commit-body mirror of one.
-        ObjectType::Manifest
-        | ObjectType::HeaderArchive
-        | ObjectType::StagingJournal
-        | ObjectType::DedupMap => 256 * 1024 * 1024,
+        ObjectType::Manifest | ObjectType::HeaderArchive | ObjectType::DedupMap => {
+            256 * 1024 * 1024
+        }
+        ObjectType::StagingJournal => STAGING_JOURNAL_PLAINTEXT_CAP,
         ObjectType::PageMap => 16 * 1024 * 1024,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024
@@ -176,7 +179,7 @@ pub const fn wire_cap(object_type: ObjectType) -> u64 {
         // the edge ceiling has no bearing on it. It mirrors the whole
         // generation's commit body, which grows with every file the fleet
         // backs up, so its sealed size is bounded only by its plaintext cap.
-        ObjectType::StagingJournal => 256 * 1024 * 1024 + H,
+        ObjectType::StagingJournal => STAGING_JOURNAL_PLAINTEXT_CAP + H,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024 + H
         }
