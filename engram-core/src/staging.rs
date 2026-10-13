@@ -16,6 +16,12 @@ use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 use crate::private_fs::hex;
 
+#[path = "staging_journal.rs"]
+mod journal_codec;
+#[cfg(test)]
+#[path = "staging_journal_tests.rs"]
+mod journal_format_tests;
+
 /// A filetree member's range inside a pack, or a legacy database slab range.
 /// Current PageDb rows live in page maps and do not use this direct slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -497,8 +503,17 @@ pub struct Journal {
     pub complete: bool,
 }
 
-/// Read-only compatibility for already staged journals. Only `Journal` is
-/// serialized, so replacement journals never write the lossy legacy maps.
+/// Size of the authenticated journal body and sealed envelope, excluding the
+/// local frame's tag and object id. Measured from committed bytes, not estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalSizes {
+    pub plaintext_bytes: u64,
+    pub sealed_bytes: u64,
+}
+
+/// Read-only compatibility for already staged JSON journals. Legacy omission
+/// maps are folded into skip reports; replacement journals never write them.
 #[derive(serde::Deserialize)]
 struct JournalRead {
     module_id: String,
@@ -2125,7 +2140,7 @@ impl Staging<'_> {
         before_publish: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<u64, StageError> {
         self.sync_staged_objects(journal, additional_object_ids)?;
-        let body = serde_json::to_vec(journal).expect("journal serializes");
+        let body = journal_codec::encode(journal)?;
         let object_id = mint_object_id();
         let wire = seal(
             self.bmk,
@@ -2138,7 +2153,7 @@ impl Staging<'_> {
         let jf = self.dir.join("journal.bin");
         let temporary = self.dir.join("journal.tmp");
         let mut fh = crate::private_fs::create_file(&temporary)?;
-        fh.write_all(b"EJ02")?;
+        fh.write_all(b"EJ03")?;
         fh.write_all(&object_id)?;
         fh.write_all(&wire)?;
         fh.sync_all()?;
@@ -2146,6 +2161,12 @@ impl Staging<'_> {
         drop(fh);
         fs::rename(&temporary, &jf)?;
         self.sync_staging_directory()?;
+        eprintln!(
+            "engram: staging journal {} plaintext_bytes={} sealed_bytes={}",
+            journal.module_id,
+            body.len(),
+            wire.len()
+        );
         Ok((wire.len() as u64).saturating_add(20))
     }
 
@@ -2153,6 +2174,12 @@ impl Staging<'_> {
     /// journal (or `complete=false`) is `Incomplete`. Other filesystem errors
     /// remain `Io` so callers can defer destructive cleanup when state is unknown.
     pub fn resume(&self) -> Result<Journal, StageError> {
+        self.resume_with_sizes().map(|(journal, _)| journal)
+    }
+
+    /// Return the same validated journal as `resume`, with its measured sizes.
+    /// This lets status reuse its journal read instead of re-encoding a mirror.
+    pub fn resume_with_sizes(&self) -> Result<(Journal, JournalSizes), StageError> {
         let jf = self.dir.join("journal.bin");
         let idf = self.dir.join("journal.id");
         let read_committed = |path: &Path| {
@@ -2165,7 +2192,8 @@ impl Staging<'_> {
             })
         };
         let framed = read_committed(&jf)?;
-        let (object_id, wire): ([u8; 16], &[u8]) = if framed.starts_with(b"EJ02") {
+        let compact = framed.starts_with(b"EJ03");
+        let (object_id, wire): ([u8; 16], &[u8]) = if compact || framed.starts_with(b"EJ02") {
             (
                 framed
                     .get(4..20)
@@ -2188,16 +2216,26 @@ impl Staging<'_> {
             &self.ctx(object_id, ObjectType::StagingJournal),
             wire,
         )?;
-        let journal: Journal = serde_json::from_slice(&body).map_err(|error| {
-            StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-        })?;
+        let journal: Journal = if compact {
+            journal_codec::decode(&body)?
+        } else {
+            serde_json::from_slice(&body).map_err(|error| {
+                StageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            })?
+        };
         if !journal.complete {
             return Err(StageError::Incomplete);
         }
         for items in journal.entries.values() {
             validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
         }
-        Ok(journal)
+        Ok((
+            journal,
+            JournalSizes {
+                plaintext_bytes: body.len() as u64,
+                sealed_bytes: wire.len() as u64,
+            },
+        ))
     }
 
     /// Read one locally staged payload object back, verifying its complete
@@ -2405,6 +2443,10 @@ fn open_staged_object_for_sync(path: &Path) -> std::io::Result<fs::File> {
 }
 
 fn fresh_nonce() -> [u8; 24] {
+    #[cfg(test)]
+    if let Some(nonce) = journal_format_tests::fixture_nonce() {
+        return nonce;
+    }
     let mut n = [0u8; 24];
     getrandom::getrandom(&mut n).expect("OS CSPRNG");
     n

@@ -1,0 +1,673 @@
+//! Local-only EJ03 representation. Payload and publication wire encoders are unchanged.
+//!
+//! MessagePack stores hashes as bytes and item references as table indices. The
+//! table key includes every object field except the member slice: references to
+//! the same object with different metadata must not silently overwrite each other.
+//! This positional schema belongs to EJ03; incompatible changes need a new frame.
+
+use super::*;
+use crate::client_ops::{
+    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    PublishClaim,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Bytes<const N: usize>([u8; N]);
+
+impl<const N: usize> Serialize for Bytes<N> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&hex(&self.0))
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de, const N: usize> Deserialize<'de> for Bytes<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor<const N: usize>;
+        impl<const N: usize> serde::de::Visitor<'_> for Visitor<N> {
+            type Value = Bytes<N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{N} bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                bytes
+                    .try_into()
+                    .map(Bytes)
+                    .map_err(|_| E::invalid_length(bytes.len(), &self))
+            }
+        }
+        deserializer.deserialize_bytes(Visitor::<N>)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Record {
+    object_type: u8,
+    object_id: Bytes<16>,
+    digest: Bytes<32>,
+    raw_len: u64,
+    encoding_id: u8,
+    key_epoch: u32,
+    wire_len: Option<u64>,
+    wire_b3: Option<Bytes<32>>,
+    staged_locally: bool,
+}
+
+impl From<&ChunkRef> for Record {
+    fn from(r: &ChunkRef) -> Self {
+        Self {
+            object_type: r.object_type as u8,
+            object_id: Bytes(r.object_id),
+            digest: Bytes(r.digest),
+            raw_len: r.raw_len,
+            encoding_id: r.encoding_id,
+            key_epoch: r.key_epoch,
+            wire_len: r.wire_len,
+            wire_b3: r.wire_b3.map(Bytes),
+            staged_locally: r.staged_locally,
+        }
+    }
+}
+
+impl Record {
+    fn expand(&self, slice: Option<StagedSlice>) -> std::io::Result<ChunkRef> {
+        Ok(ChunkRef {
+            object_type: ObjectType::from_u8(self.object_type)
+                .ok_or_else(|| invalid("unknown journal object type"))?,
+            object_id: self.object_id.0,
+            digest: self.digest.0,
+            raw_len: self.raw_len,
+            encoding_id: self.encoding_id,
+            key_epoch: self.key_epoch,
+            slice,
+            wire_len: self.wire_len,
+            wire_b3: self.wire_b3.as_ref().map(|bytes| bytes.0),
+            staged_locally: self.staged_locally,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reference {
+    record: u32,
+    slice: Option<StagedSlice>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Item<R> {
+    path: String,
+    mode: u16,
+    raw_len: u64,
+    digest: Bytes<32>,
+    is_db: bool,
+    chunks: Vec<R>,
+    closure_only: Vec<R>,
+}
+
+// Publication's network serde adapters use hex and tagged enums. Local copies
+// use byte strings and ordinary enum variants without changing the declaration.
+#[derive(Serialize, Deserialize)]
+enum Disposition {
+    Captured,
+    Skipped(String),
+    Excluded(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    pseudonym: Bytes<16>,
+    disposition: Disposition,
+    object_count: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Claim {
+    object_id: Bytes<16>,
+    object_type: u8,
+    wire_len: u64,
+    wire_b3: Bytes<32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Head {
+    object_id: Bytes<16>,
+    commit_hash: Bytes<32>,
+    key_epoch: u32,
+    encoding_id: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Publication {
+    entries: Vec<Entry>,
+    closure: Vec<Claim>,
+    support: Vec<(Bytes<16>, Bytes<16>)>,
+    upload_ids: Vec<Bytes<16>>,
+    pin_ids: Vec<Bytes<16>>,
+    expected_head: Option<Head>,
+}
+
+impl From<&PublicationPlan> for Publication {
+    fn from(plan: &PublicationPlan) -> Self {
+        Self {
+            entries: plan
+                .declaration
+                .entries
+                .iter()
+                .map(|entry| Entry {
+                    pseudonym: Bytes(entry.entry_pseudonym),
+                    disposition: match &entry.disposition {
+                        PublicationDisposition::Captured => Disposition::Captured,
+                        PublicationDisposition::Skipped(reason) => {
+                            Disposition::Skipped(reason.clone())
+                        }
+                        PublicationDisposition::Excluded(reason) => {
+                            Disposition::Excluded(reason.clone())
+                        }
+                    },
+                    object_count: entry.object_count,
+                })
+                .collect(),
+            closure: plan
+                .declaration
+                .closure
+                .iter()
+                .map(|claim| Claim {
+                    object_id: Bytes(claim.object_id),
+                    object_type: claim.object_type,
+                    wire_len: claim.wire_len,
+                    wire_b3: Bytes(claim.wire_b3),
+                })
+                .collect(),
+            support: plan
+                .declaration
+                .support
+                .iter()
+                .map(|edge| (Bytes(edge.entry_pseudonym), Bytes(edge.object_id)))
+                .collect(),
+            upload_ids: plan.upload_ids.iter().copied().map(Bytes).collect(),
+            pin_ids: plan.pin_ids.iter().copied().map(Bytes).collect(),
+            expected_head: plan.expected_head.as_ref().map(|head| Head {
+                object_id: Bytes(head.object_id),
+                commit_hash: Bytes(head.commit_hash),
+                key_epoch: head.key_epoch,
+                encoding_id: head.encoding_id,
+            }),
+        }
+    }
+}
+
+impl From<Publication> for PublicationPlan {
+    fn from(plan: Publication) -> Self {
+        Self {
+            declaration: PublicationDeclaration {
+                entries: plan
+                    .entries
+                    .into_iter()
+                    .map(|entry| PublicationEntry {
+                        entry_pseudonym: entry.pseudonym.0,
+                        disposition: match entry.disposition {
+                            Disposition::Captured => PublicationDisposition::Captured,
+                            Disposition::Skipped(reason) => PublicationDisposition::Skipped(reason),
+                            Disposition::Excluded(reason) => {
+                                PublicationDisposition::Excluded(reason)
+                            }
+                        },
+                        object_count: entry.object_count,
+                    })
+                    .collect(),
+                closure: plan
+                    .closure
+                    .into_iter()
+                    .map(|claim| PublishClaim {
+                        object_id: claim.object_id.0,
+                        object_type: claim.object_type,
+                        wire_len: claim.wire_len,
+                        wire_b3: claim.wire_b3.0,
+                    })
+                    .collect(),
+                support: plan
+                    .support
+                    .into_iter()
+                    .map(|(pseudonym, object_id)| PublicationSupport {
+                        entry_pseudonym: pseudonym.0,
+                        object_id: object_id.0,
+                    })
+                    .collect(),
+            },
+            upload_ids: plan.upload_ids.into_iter().map(|id| id.0).collect(),
+            pin_ids: plan.pin_ids.into_iter().map(|id| id.0).collect(),
+            expected_head: plan.expected_head.map(|head| StagedCommitRef {
+                object_id: head.object_id.0,
+                commit_hash: head.commit_hash.0,
+                key_epoch: head.key_epoch,
+                encoding_id: head.encoding_id,
+            }),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Layout<R> {
+    module_id: String,
+    records: Vec<Record>,
+    entries: BTreeMap<String, Vec<Item<R>>>,
+    skip_reports: BTreeMap<String, Vec<(CaptureSkipCause, String)>>,
+    publication: Option<Publication>,
+    page_db: BTreeMap<String, PageDbStatus>,
+    filetree: BTreeMap<String, FiletreeStatus>,
+    capture_cost: CaptureCost,
+    complete: bool,
+}
+
+impl<R> Layout<R> {
+    fn from_journal(journal: &Journal, mut reference: impl FnMut(&ChunkRef) -> R) -> Self {
+        Self {
+            module_id: journal.module_id.clone(),
+            records: Vec::new(),
+            entries: journal
+                .entries
+                .iter()
+                .map(|(id, items)| {
+                    (
+                        id.clone(),
+                        items
+                            .iter()
+                            .map(|item| Item {
+                                path: item.path.clone(),
+                                mode: item.mode,
+                                raw_len: item.raw_len,
+                                digest: Bytes(item.digest),
+                                is_db: item.is_db,
+                                chunks: item.chunks.iter().map(&mut reference).collect(),
+                                closure_only: item
+                                    .closure_only
+                                    .iter()
+                                    .map(&mut reference)
+                                    .collect(),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            skip_reports: journal.skip_reports.clone(),
+            publication: journal.publication.as_ref().map(Publication::from),
+            page_db: journal.page_db.clone(),
+            filetree: journal.filetree.clone(),
+            capture_cost: journal.capture_cost,
+            complete: journal.complete,
+        }
+    }
+}
+
+fn normalized(journal: &Journal) -> Layout<Reference> {
+    let mut indices = BTreeMap::new();
+    let mut records = Vec::new();
+    let mut layout = Layout::from_journal(journal, |r| {
+        let record = Record::from(r);
+        let index = *indices.entry(record.clone()).or_insert_with(|| {
+            let index = u32::try_from(records.len()).expect("journal record count fits u32");
+            records.push(record);
+            index
+        });
+        Reference {
+            record: index,
+            slice: r.slice,
+        }
+    });
+    layout.records = records;
+    layout
+}
+
+pub(super) fn encode(journal: &Journal) -> std::io::Result<Vec<u8>> {
+    rmp_serde::to_vec(&normalized(journal)).map_err(invalid)
+}
+
+fn invalid(error: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+}
+
+pub(super) fn decode(body: &[u8]) -> std::io::Result<Journal> {
+    let layout: Layout<Reference> = rmp_serde::from_slice(body).map_err(invalid)?;
+    let expand = |r: Reference| {
+        layout
+            .records
+            .get(r.record as usize)
+            .ok_or_else(|| invalid("journal record index out of range"))?
+            .expand(r.slice)
+    };
+    let mut entries = BTreeMap::new();
+    for (id, items) in layout.entries {
+        let mut expanded = Vec::with_capacity(items.len());
+        for item in items {
+            expanded.push(StagedItem {
+                path: item.path,
+                mode: item.mode,
+                raw_len: item.raw_len,
+                digest: item.digest.0,
+                is_db: item.is_db,
+                chunks: item
+                    .chunks
+                    .into_iter()
+                    .map(&expand)
+                    .collect::<Result<_, _>>()?,
+                closure_only: item
+                    .closure_only
+                    .into_iter()
+                    .map(&expand)
+                    .collect::<Result<_, _>>()?,
+            });
+        }
+        entries.insert(id, expanded);
+    }
+    Ok(Journal {
+        module_id: layout.module_id,
+        entries,
+        skip_reports: layout.skip_reports,
+        publication: layout.publication.map(PublicationPlan::from),
+        page_db: layout.page_db,
+        filetree: layout.filetree,
+        capture_cost: layout.capture_cost,
+        complete: layout.complete,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(label: &str, index: usize) -> [u8; 32] {
+        *blake3::hash(format!("{label}/{index}").as_bytes()).as_bytes()
+    }
+
+    fn record(index: usize, object_type: ObjectType) -> ChunkRef {
+        ChunkRef {
+            object_type,
+            object_id: hash("id", index)[..16].try_into().unwrap(),
+            digest: hash("raw", index),
+            raw_len: 2 * 1024 * 1024,
+            encoding_id: Encoding::Zstd as u8,
+            key_epoch: 7,
+            slice: None,
+            wire_len: Some(1024 * 1024),
+            wire_b3: Some(hash("wire", index)),
+            staged_locally: index.is_multiple_of(3),
+        }
+    }
+
+    fn production_shape() -> Journal {
+        let mut journal = Journal {
+            module_id: "broca".into(),
+            complete: true,
+            ..Default::default()
+        };
+        let items = (0..44_279)
+            .map(|index| {
+                let mut chunk = record(index % 2_013, ObjectType::Chunk);
+                chunk.slice = Some(StagedSlice {
+                    offset: (index / 2_013) as u64 * 4096,
+                    len: 4096,
+                });
+                StagedItem {
+                    path: format!(
+                        "session-wals/2026-07-16/{}/events.wal",
+                        hex(&hash("path", index)[..16])
+                    ),
+                    mode: 0o600,
+                    raw_len: 4096,
+                    digest: hash("member", index),
+                    is_db: false,
+                    chunks: vec![chunk],
+                    closure_only: Vec::new(),
+                }
+            })
+            .collect();
+        journal.entries.insert("broca/session-wals".into(), items);
+        for db in 0..5 {
+            let id = format!("broca/db-{db}");
+            let first = 2_013 + db * 8_000;
+            let item = StagedItem {
+                path: format!("db-{db}.sqlite"),
+                mode: 0o600,
+                raw_len: 8 * 1024 * 1024 * 1024,
+                digest: hash("db", db),
+                is_db: true,
+                chunks: vec![record(first, ObjectType::PageMap)],
+                closure_only: (1..8_000)
+                    .map(|i| {
+                        record(
+                            first + i,
+                            if i < 64 {
+                                ObjectType::PageMap
+                            } else {
+                                ObjectType::Slab
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            journal.entries.insert(id.clone(), vec![item]);
+            journal.page_db.insert(
+                id,
+                PageDbStatus {
+                    page_count: 2_097_152,
+                    seq: 63,
+                    is_base: false,
+                    slabs_written: 128,
+                    slabs_reused: 7_808,
+                    repacked_slabs: 4,
+                    head_map_source: Some(HeadMapSource::Cache),
+                    closure_objects: 8_000,
+                    cap_escalation: None,
+                    selected_pages: 65_536,
+                    selected_ranges: 32,
+                    zeroed_pages: 16,
+                    read_transaction_hold: std::time::Duration::from_millis(500),
+                },
+            );
+        }
+        journal.filetree.insert(
+            "broca/session-wals".into(),
+            FiletreeStatus {
+                members_packed: 44_279,
+                packs_written: 2_013,
+                closure_objects: 2_013,
+                ..Default::default()
+            },
+        );
+        journal.record_skip(
+            "broca/socket".into(),
+            CaptureSkipCause::NonRegularFilesystemEntry,
+            "socket omitted".into(),
+        );
+        let mut declaration = PublicationDeclaration {
+            entries: Vec::new(),
+            closure: Vec::new(),
+            support: Vec::new(),
+        };
+        let mut objects = BTreeMap::new();
+        for (entry_index, items) in journal.entries.values().enumerate() {
+            let pseudonym = hash("entry", entry_index)[..16].try_into().unwrap();
+            let refs: BTreeMap<_, _> = entry_closure(items).map(|r| (r.object_id, r)).collect();
+            declaration.entries.push(PublicationEntry {
+                entry_pseudonym: pseudonym,
+                disposition: PublicationDisposition::Captured,
+                object_count: refs.len() as u64,
+            });
+            for (object_id, r) in refs {
+                objects.insert(
+                    object_id,
+                    PublishClaim {
+                        object_id,
+                        object_type: r.object_type as u8,
+                        wire_len: r.wire_len.unwrap(),
+                        wire_b3: r.wire_b3.unwrap(),
+                    },
+                );
+                declaration.support.push(PublicationSupport {
+                    entry_pseudonym: pseudonym,
+                    object_id,
+                });
+            }
+        }
+        declaration.entries.push(PublicationEntry {
+            entry_pseudonym: [255; 16],
+            disposition: PublicationDisposition::Skipped("socket omitted".into()),
+            object_count: 0,
+        });
+        declaration.closure = objects.into_values().collect();
+        declaration.normalize();
+        let ids: Vec<_> = declaration.closure.iter().map(|r| r.object_id).collect();
+        journal.publication = Some(PublicationPlan {
+            declaration,
+            upload_ids: ids.clone(),
+            pin_ids: ids,
+            expected_head: Some(StagedCommitRef {
+                object_id: [22; 16],
+                commit_hash: hash("head", 0),
+                key_epoch: 6,
+                encoding_id: 1,
+            }),
+        });
+        journal
+    }
+
+    fn json_hex(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (name, value) in fields {
+                    if matches!(
+                        name.as_str(),
+                        "digest" | "object_id" | "wire_b3" | "commit_hash"
+                    ) && value.is_array()
+                    {
+                        let bytes: Vec<u8> = serde_json::from_value(value.clone()).unwrap();
+                        *value = hex(&bytes).into();
+                    } else if matches!(name.as_str(), "upload_ids" | "pin_ids") {
+                        for id in value.as_array_mut().unwrap() {
+                            let bytes: Vec<u8> = serde_json::from_value(id.clone()).unwrap();
+                            *id = hex(&bytes).into();
+                        }
+                    } else {
+                        json_hex(value);
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    json_hex(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[derive(Serialize)]
+    struct InlineReference {
+        record: Record,
+        slice: Option<StagedSlice>,
+    }
+
+    #[test]
+    fn production_scale_roundtrip_and_candidate_sizes() {
+        let journal = production_shape();
+        let json = serde_json::to_vec(&journal).unwrap();
+        let mut value = serde_json::to_value(&journal).unwrap();
+        json_hex(&mut value);
+        let hex_json = serde_json::to_vec(&value).unwrap();
+        drop(value);
+        let inline = Layout::from_journal(&journal, |r| InlineReference {
+            record: Record::from(r),
+            slice: r.slice,
+        });
+        let binary = rmp_serde::to_vec(&inline).unwrap();
+        drop(inline);
+        let normalized_json = serde_json::to_vec(&normalized(&journal)).unwrap();
+        let compact = encode(&journal).unwrap();
+        for (name, body) in [
+            ("current-json", &json),
+            ("hex-json", &hex_json),
+            ("binary-inline", &binary),
+            ("normalized-hex-json", &normalized_json),
+            ("normalized-binary", &compact),
+        ] {
+            let zstd = zstd::stream::encode_all(body.as_slice(), 12).unwrap();
+            println!(
+                "journal candidate {name}: plaintext={} zstd-12={}",
+                body.len(),
+                zstd.len()
+            );
+        }
+        assert_eq!(decode(&compact).unwrap(), journal);
+        assert!(
+            compact.len() * 4 < json.len(),
+            "compact journal must shrink plaintext by at least fourfold"
+        );
+        assert_eq!(normalized(&journal).records.len(), 42_013);
+    }
+
+    #[test]
+    fn pack_record_normalization_preserves_every_field() {
+        let mut first = record(123, ObjectType::Chunk);
+        first.slice = Some(StagedSlice {
+            offset: 0,
+            len: 100,
+        });
+        let mut second = first.clone();
+        second.slice = Some(StagedSlice {
+            offset: 100,
+            len: 200,
+        });
+        let mut different_metadata = first.clone();
+        different_metadata.key_epoch += 1;
+        different_metadata.staged_locally = !first.staged_locally;
+        let item = StagedItem {
+            path: "member".into(),
+            mode: 0o755,
+            raw_len: 100,
+            digest: hash("member", 0),
+            is_db: false,
+            chunks: vec![first, second, different_metadata],
+            closure_only: vec![record(124, ObjectType::PageMap)],
+        };
+        let journal = Journal {
+            entries: BTreeMap::from([("m/tree".into(), vec![item])]),
+            complete: true,
+            ..Default::default()
+        };
+        assert_eq!(normalized(&journal).records.len(), 3);
+        assert_eq!(
+            decode(&encode(&journal).unwrap()).unwrap(),
+            journal,
+            "pack record fields must survive normalization"
+        );
+    }
+
+    #[test]
+    fn malformed_record_indices_and_types_are_rejected() {
+        let mut layout = normalized(&production_shape());
+        layout.entries.values_mut().next().unwrap()[0].chunks[0].record = u32::MAX;
+        assert!(decode(&rmp_serde::to_vec(&layout).unwrap()).is_err());
+        let mut layout = normalized(&Journal {
+            entries: BTreeMap::from([(
+                "m/tree".into(),
+                vec![StagedItem {
+                    path: "x".into(),
+                    mode: 0o644,
+                    raw_len: 100,
+                    digest: [0; 32],
+                    is_db: false,
+                    chunks: vec![record(1, ObjectType::Chunk)],
+                    closure_only: Vec::new(),
+                }],
+            )]),
+            complete: true,
+            ..Default::default()
+        });
+        layout.records[0].object_type = 255;
+        assert!(decode(&rmp_serde::to_vec(&layout).unwrap()).is_err());
+    }
+}

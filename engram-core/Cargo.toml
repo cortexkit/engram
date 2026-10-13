@@ -13,7 +13,7 @@ repository.workspace = true
 # client-side machinery. "client" gates everything that compresses or
 # touches disk (zstd), "capture-db" additionally links bundled SQLite.
 default = ["client", "capture-db"]
-client = ["dep:zstd"]
+client = ["dep:zstd", "dep:rmp-serde"]
 capture-db = ["client", "dep:rusqlite"]
 # Test-only hooks other crates' tests need (for example, sealing page-db slabs
 # Raw to reproduce heads written before slabs were compressed). Enabled only
@@ -34,6 +34,7 @@ getrandom = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+rmp-serde = { version = "1.3", optional = true }
 zstd = { workspace = true, optional = true }
 thiserror = { workspace = true }
 subtle = "2"

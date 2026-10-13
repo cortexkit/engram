@@ -1176,6 +1176,7 @@ struct PublishHealth {
 /// after every run, and on scheduler ticks — all off the probe path.
 #[derive(Default, Clone)]
 struct HealthSnapshot {
+    last_journal: Option<LastJournal>,
     session_history_errors: std::collections::BTreeMap<[u8; 16], String>,
     enrolled: bool,
     /// Set when a keystore file exists but could not be read at the last
@@ -1215,6 +1216,36 @@ struct HealthSnapshot {
     last_verify: Option<engram_store::ScheduledVerifyRow>,
     /// The newest scheduled check that actually ran (not skipped).
     last_verify_run: Option<engram_store::ScheduledVerifyRow>,
+}
+
+#[derive(Clone)]
+struct LastJournal {
+    generation: u64,
+    pub_id: [u8; 16],
+    sizes: Option<engram_core::staging::JournalSizes>,
+    error: Option<String>,
+}
+
+fn journal_size_warning(sizes: Option<engram_core::staging::JournalSizes>) -> bool {
+    sizes.is_some_and(|sizes| {
+        sizes.plaintext_bytes > engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP / 2
+    })
+}
+
+fn last_journal_json(observation: Option<&LastJournal>) -> serde_json::Value {
+    observation
+        .map(|last| {
+            json!({
+                "generation": last.generation,
+                "state": if last.sizes.is_some() { "observed" } else { "unknown" },
+                "plaintextBytes": last.sizes.map(|sizes| sizes.plaintext_bytes),
+                "sealedBytes": last.sizes.map(|sizes| sizes.sealed_bytes),
+                "plaintextCapBytes": engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP,
+                "warning": last.sizes.map(|sizes| journal_size_warning(Some(sizes))),
+                "error": last.error,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
 }
 
 /// The scheduler stops starting new captures once three staged generations
@@ -3203,11 +3234,30 @@ impl EngramState {
         // An unreadable keystore stops every backup, so it degrades health
         // rather than reading as an account that was never enrolled.
         let keystore_unreadable = snap.keystore_error.is_some();
+        let journal_large =
+            journal_size_warning(snap.last_journal.as_ref().and_then(|last| last.sizes));
+        let journal_detail = match snap.last_journal.as_ref() {
+            Some(LastJournal {
+                sizes: Some(sizes), ..
+            }) => format!(
+                " journal={} journal_plaintext_bytes={} journal_sealed_bytes={}",
+                if journal_large {
+                    "journal_plaintext_above_half_cap"
+                } else {
+                    "ok"
+                },
+                sizes.plaintext_bytes,
+                sizes.sealed_bytes,
+            ),
+            Some(_) => " journal=UNKNOWN".into(),
+            None => String::new(),
+        };
         let status = if halt_reasons.is_empty()
             && !gate_unknown
             && !publish_loud
             && !verify_degraded
             && !keystore_unreadable
+            && !journal_large
             && snap.session_history_errors.is_empty()
         {
             HealthStatus::Ok
@@ -3261,7 +3311,7 @@ impl EngramState {
             )
         };
         let detail = format!(
-            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}",
+            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3272,6 +3322,8 @@ impl EngramState {
             capture_failure_halted
         };
         let mut metrics = json!({
+            "lastJournal": last_journal_json(snap.last_journal.as_ref()),
+            "journalWarningReason": if journal_large { Some("journal_plaintext_above_half_cap") } else { None },
             // Null, not false, when the keystore could not be read: whether
             // this device is enrolled is then unknown.
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
@@ -3576,7 +3628,46 @@ impl EngramState {
                 }
             },
         };
+        let prior_journal = self
+            .health_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.last_journal.clone());
+        let last_journal = match self.store.as_ref().map(|store| store.generation(None)) {
+            Some(Ok(Some(row))) => {
+                // Committed generation journals are immutable. Reuse their measured
+                // sizes on ticks instead of decrypting a large journal repeatedly.
+                if prior_journal
+                    .as_ref()
+                    .is_some_and(|last| last.pub_id == row.pub_id && last.sizes.is_some())
+                {
+                    prior_journal
+                } else {
+                    let read = self
+                        .enrollment_checked()
+                        .map_err(|(_, error)| error)
+                        .and_then(|ks| ks.ok_or_else(|| "not enrolled".to_string()))
+                        .and_then(|ks| self.resume_generation_journal(&row, &ks));
+                    let (sizes, error) = match read {
+                        Ok((_, sizes)) => (Some(sizes), None),
+                        Err(error) => (None, Some(error)),
+                    };
+                    Some(LastJournal {
+                        generation: row.device_seq,
+                        pub_id: row.pub_id,
+                        sizes,
+                        error,
+                    })
+                }
+            }
+            Some(Err(error)) => {
+                eprintln!("engram: health refresh kept prior journal sizes: {error}");
+                prior_journal
+            }
+            _ => None,
+        };
         let snapshot = HealthSnapshot {
+            last_journal,
             session_history_errors: self.session_history_errors(),
             enrolled,
             keystore_error,
@@ -3597,6 +3688,38 @@ impl EngramState {
             last_verify_run,
         };
         install_health_refresh(&self.health_cache, prior_publish, snapshot);
+    }
+
+    fn resume_generation_journal(
+        &self,
+        row: &engram_store::GenerationRow,
+        ks: &keystore::Keystore,
+    ) -> Result<
+        (
+            engram_core::staging::Journal,
+            engram_core::staging::JournalSizes,
+        ),
+        String,
+    > {
+        let bmk = ks
+            .bmk_for_epoch(row.key_epoch)
+            .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| "keystore is unavailable".to_string())?;
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            // Resume does not chunk, so it never consults the chunker key.
+            chunker_bmk_epoch0: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: row.key_epoch,
+            dir: kf.data_dir().join("staging").join(hex16(&row.pub_id)),
+        };
+        staging
+            .resume_with_sizes()
+            .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -3647,44 +3770,38 @@ impl EngramState {
                 (row, Some(ever))
             }
         };
+        let mut last_journal_sizes = None;
         let page_db_fragmentation = match (
             latest_row.as_ref(),
             self.keystore.as_ref(),
             enrollment.as_ref(),
         ) {
             (Some(row), Some(kf), Some(ks)) => match ks.bmk_for_epoch(row.key_epoch) {
-                Some(bmk) => {
-                    let staging = engram_core::staging::Staging {
-                        bmk: &bmk,
-                        // Only `resume` runs on this staging, which reads the journal and
-                        // never chunks, so the chunker key is not consulted.
-                        chunker_bmk_epoch0: &bmk,
-                        account_id: ks.account_id,
-                        keyset_id: ks.keyset_id,
-                        key_epoch: row.key_epoch,
-                        dir: kf.data_dir().join("staging").join(hex16(&row.pub_id)),
-                    };
-                    match staging.resume() {
-                        Ok(journal) => json!({
-                            "state": "observed",
-                            "generation": row.device_seq,
-                            "entries": journal.page_db.into_iter().map(|(entry_id, status)| json!({
-                                "entryId": entry_id,
-                                "pageCount": status.page_count,
-                                "mapSeq": status.seq,
-                                "isBase": status.is_base,
-                                "slabsWritten": status.slabs_written,
-                                "slabsReused": status.slabs_reused,
-                                "repackedSlabs": status.repacked_slabs,
-                                "closureObjects": status.closure_objects,
-                                "capEscalation": cap_escalation_json(status.cap_escalation),
-                                // A Base on every capture is a full re-upload of
-                                // the database each day; name it plainly.
-                                "capture": if status.is_base { "base" } else { "patch" },
-                                "headMapSource": status.head_map_source.map(|source| source.as_str()),
-                                "pageMapCache": page_map_cache_write_status(kf, &entry_id),
-                            })).collect::<Vec<_>>(),
-                        }),
+                Some(_) => {
+                    match self.resume_generation_journal(row, ks) {
+                        Ok((journal, sizes)) => {
+                            last_journal_sizes = Some(sizes);
+                            json!({
+                                "state": "observed",
+                                "generation": row.device_seq,
+                                "entries": journal.page_db.into_iter().map(|(entry_id, status)| json!({
+                                    "entryId": entry_id,
+                                    "pageCount": status.page_count,
+                                    "mapSeq": status.seq,
+                                    "isBase": status.is_base,
+                                    "slabsWritten": status.slabs_written,
+                                    "slabsReused": status.slabs_reused,
+                                    "repackedSlabs": status.repacked_slabs,
+                                    "closureObjects": status.closure_objects,
+                                    "capEscalation": cap_escalation_json(status.cap_escalation),
+                                    // A Base on every capture is a full re-upload of
+                                    // the database each day; name it plainly.
+                                    "capture": if status.is_base { "base" } else { "patch" },
+                                    "headMapSource": status.head_map_source.map(|source| source.as_str()),
+                                    "pageMapCache": page_map_cache_write_status(kf, &entry_id),
+                                })).collect::<Vec<_>>(),
+                            })
+                        }
                         Err(error) => json!({
                             "state": "unknown",
                             "error": format!("latest staging journal is unavailable: {error:?}"),
@@ -4396,6 +4513,11 @@ impl EngramState {
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
             "roster": enrollment.as_ref().map(roster_status),
             "lastGeneration": last_generation,
+            "lastJournal": last_journal_json(latest_row.as_ref().map(|row| LastJournal {
+                generation: row.device_seq, pub_id: row.pub_id,
+                sizes: last_journal_sizes,
+                error: page_db_fragmentation.get("error").and_then(|error| error.as_str()).map(str::to_owned),
+            }).as_ref()),
             "staleness": staleness,
             "lastPublishUnix": last_publish_unix,
             "publishAgeSeconds": publish_age_secs,
@@ -18995,6 +19117,60 @@ mod tests {
     }
 
     #[test]
+    fn journal_half_cap_warning_degrades_health_above_threshold_only() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state) = ceremony_test_state();
+        state.record_capture_failure_gate_evaluation(false);
+        state.refresh_health_cache();
+        let threshold = engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP / 2;
+        for plaintext_bytes in [threshold - 1, threshold, threshold + 1] {
+            state.health_cache.write().unwrap().last_journal = Some(LastJournal {
+                generation: 42,
+                pub_id: [42; 16],
+                sizes: Some(engram_core::staging::JournalSizes {
+                    plaintext_bytes,
+                    sealed_bytes: 1_000_000,
+                }),
+                error: None,
+            });
+            let (status, detail, metrics) = state.health_report();
+            let warning = plaintext_bytes > threshold;
+            assert_eq!(
+                status,
+                if warning {
+                    HealthStatus::Degraded
+                } else {
+                    HealthStatus::Ok
+                },
+                "journal half-cap warning must degrade health: {detail}"
+            );
+            assert_eq!(
+                metrics["lastJournal"]["plaintextBytes"],
+                json!(plaintext_bytes)
+            );
+            assert_eq!(metrics["lastJournal"]["sealedBytes"], json!(1_000_000));
+            assert_eq!(metrics["lastJournal"]["warning"], json!(warning));
+            assert_eq!(
+                metrics["journalWarningReason"],
+                if warning {
+                    json!("journal_plaintext_above_half_cap")
+                } else {
+                    json!(null)
+                }
+            );
+            assert_eq!(detail.contains("journal_plaintext_above_half_cap"), warning);
+        }
+        std::fs::remove_dir_all(path).unwrap();
+        // The probe still serves the cached measurement after files disappear.
+        let (status, _, metrics) = state.health_report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(
+            metrics["lastJournal"]["plaintextBytes"],
+            json!(threshold + 1)
+        );
+    }
+
+    #[test]
     fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
         let _kdf_slot = crate::test_support::kdf();
         let (path, state) = ceremony_test_state();
@@ -25736,6 +25912,69 @@ mod tests {
         assert_eq!(status["lastGeneration"]["skippedEntries"], json!(0));
         assert_eq!(status["lastGeneration"]["skips"], json!([]));
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn capture_status_and_health_report_authenticated_journal_sizes() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+            }))
+            .expect("capture for journal measurement");
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .unwrap();
+        let ks = state.enrollment_checked().unwrap().unwrap();
+        let (_, sizes) = state.resume_generation_journal(&row, &ks).unwrap();
+        assert!(sizes.plaintext_bytes > 0 && sizes.sealed_bytes > 0);
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["lastJournal"]["plaintextBytes"],
+            json!(sizes.plaintext_bytes)
+        );
+        assert_eq!(
+            status["lastJournal"]["sealedBytes"],
+            json!(sizes.sealed_bytes)
+        );
+        assert_eq!(status["lastJournal"]["state"], json!("observed"));
+        assert_eq!(
+            state.health_report().2["lastJournal"],
+            status["lastJournal"]
+        );
+        // A fresh cache recovers the measurement from disk, as startup does.
+        state.health_cache.write().unwrap().last_journal = None;
+        state.refresh_health_cache();
+        assert_eq!(
+            state.health_report().2["lastJournal"],
+            status["lastJournal"]
+        );
+        std::fs::remove_file(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&row.pub_id))
+                .join("journal.bin"),
+        )
+        .unwrap();
+        let missing = state.status(&json!({}));
+        assert_eq!(missing["lastJournal"]["state"], json!("unknown"));
+        assert_eq!(missing["lastJournal"]["plaintextBytes"], json!(null));
+        assert!(missing["lastJournal"]["error"].is_string());
+        assert_eq!(
+            state.health_report().2["lastJournal"],
+            status["lastJournal"]
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }

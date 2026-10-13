@@ -2995,3 +2995,48 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::workspace_unreadable_sources_do_not_block_module_publication"]
 expect_message = "workspace I/O must not block module publication"
+
+[[control]]
+id = "staging-journal-ej02-resume-compatible"
+guards = "Already staged EJ02 JSON journals resume with their original publication inputs"
+file = "engram-core/src/staging.rs"
+old = '''        let journal: Journal = if compact {'''
+new = '''        // NON-VACUITY BREAK
+        let journal: Journal = if compact || framed.starts_with(b"EJ02") {'''
+test_file = "engram-core/src/staging_journal_tests.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["staging::journal_format_tests::ej02_old_encoder_resumes_and_publishes"]
+expect_message = "EJ02 JSON journals must resume"
+
+[[control]]
+id = "staging-journal-pack-record-fields-preserved"
+guards = "Pack normalization preserves authenticated object metadata, including wire digest"
+file = "engram-core/src/staging_journal.rs"
+old = '''            wire_b3: r.wire_b3.map(Bytes),'''
+new = '''            // NON-VACUITY BREAK
+            wire_b3: None,'''
+test_file = "engram-core/src/staging_journal.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["staging::journal_codec::tests::pack_record_normalization_preserves_every_field"]
+expect_message = "pack record fields must survive normalization"
+
+[[control]]
+id = "staging-journal-half-cap-health-warning"
+guards = "Journal plaintext above half of its cap degrades health before capture reaches the cap"
+file = "engram-module/src/main.rs"
+old = '''        sizes.plaintext_bytes > engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP / 2'''
+new = '''        // NON-VACUITY BREAK
+        sizes.plaintext_bytes > engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::journal_half_cap_warning_degrades_health_above_threshold_only"]
+expect_message = "journal half-cap warning must degrade health"
