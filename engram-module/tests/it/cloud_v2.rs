@@ -5735,9 +5735,9 @@ fn session_claim_entry_maximum_fields_fit_the_512_byte_allowance() {
     );
 }
 
-// The regular management fixtures are unsupervised. This variant uses the
-// same daemon storage and cloud recovery helpers, with a supervisor so caller
-// identities on the participant door are authenticated by their launch nonces.
+// The regular management fixtures launch modules without a supervisor. This
+// variant adds supervisor-issued launch nonces to authenticate module callers
+// opening the session-door route, while reusing daemon storage and recovery.
 async fn open_supervised_engram_for_door() -> (
     support::TestDaemon,
     subc_daemon::SupervisedModule,
@@ -6224,8 +6224,9 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
             assert!(tokio::time::Instant::now()<deadline,"move-back acquisition did not finish: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert_eq!(rpc(&mut a_stream,a_stream_route,56,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":"aa"})).await["result"]["durableOffset"],payload.len()+1);
-        // B advances this separate session while A retains its old local end.
-        // Verification must fail A's later seal rather than publish a stale cut.
+        // B imports and advances stale_session's reserved:mc stream by one
+        // byte, while A retains its earlier three-byte local end. A's later
+        // seal must fail verification rather than publish that stale end.
         let stale_session=[0x74;16];let stale_cut=[0x75;16];let old=b"old";
         rpc(&mut a_stream,a_stream_route,60,"session.admit",json!({"sessionRef":hex(&stale_session),"fromOffset":0,"bytes":hex(old)})).await;
         rpc(&mut operator,a_route,61,"session.handoff",json!({"sessionRef":hex(&stale_session),"workerUrl":url,"accountJwt":jwt})).await;
@@ -6249,7 +6250,9 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
             assert!(tokio::time::Instant::now()<deadline,"seal failed to detect stale imported end: {status}");tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert_eq!(rpc_error(&mut b_cut,b_cut_route,69,"cut.read",json!({"cutId":hex(&stale_cut)})).await["code"],"not_found");
-        // Reads authenticate against the roster at sealing time, even after revoke.
+        // Cut reads verify the author against the identity-log roster at the
+        // cut's signed control head, not today's roster. Revoking A later does
+        // not change that historical roster or invalidate the sealed cut.
         let current:Value=serde_json::from_slice(&std::fs::read(a.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
         rpc(&mut b_operator,b_route,70,"engram.revoke",json!({"devicePseudonym":hex(&bytes::<16>(&current,"device_pseudonym")),"confirm":true,"workerUrl":url,"accountJwt":jwt})).await;
         assert_eq!(rpc(&mut b_cut,b_cut_route,71,"cut.read",json!({"cutId":hex(&cut_id)})).await["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));

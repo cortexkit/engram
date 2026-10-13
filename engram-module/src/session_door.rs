@@ -1,5 +1,7 @@
-//! Participant byte streams named from the caller module identity supplied by
-//! the daemon's route binding, never from a request's stream parameter.
+//! A participant stream is a module's opaque bytes within a session container,
+//! formed by concatenating its admitted records. The daemon-attested caller
+//! module ID names it (`reserved:<module_id>`), so a request cannot choose
+//! another module's stream.
 
 use crate::{session, EngramState};
 use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
@@ -110,8 +112,10 @@ fn offsets(state: &EngramState, session_ref: [u8; 16], stream: &str) -> Result<V
     Ok(json!({"durableOffset":end,"cloudOffset":cloud}))
 }
 
-/// Resolve only acquisition states. Active/uncertain holders remain locally
-/// writable offline; a token-bearing acquisition is imported by the scheduler.
+/// Acquire or resume `Inactive`, `LocalOnly` and `AcquireAmbiguous` leases;
+/// `Active` and `Uncertain` holders remain locally writable offline. When an
+/// acquired session has a cloud token, the scheduler verifies and imports its
+/// records before allowing new appends.
 pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()> {
     let store = state
         .store
@@ -148,7 +152,10 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
     } else {
         driver.acquire(false)
     };
-    // A higher released/expired term is free, not evidence of a takeover.
+    // A higher term in a signed cloud read supersedes our locally recorded
+    // lease term, but a released or expired lease still leaves the container
+    // free. The driver records foreign_holder only for another device's
+    // unexpired lease, so retry once when no such loss was recorded.
     if acquired.is_err()
         && driver.state().lease == engram_core::cloud::session_lease::LeaseState::LocalOnly
         && store
@@ -367,7 +374,9 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             if let Some(bound) = cut_end {
                 end = bound;
             }
-            // Local records can extend the confirmed cloud prefix offline.
+            // The verified cloud token confirms a prefix of this stream's bytes.
+            // Add local WAL records beyond it, including bytes admitted offline
+            // that have not yet been uploaded.
             for seq in 1..=local_end {
                 let raw = store
                     .read_session_wal(session_ref, seq, seq)

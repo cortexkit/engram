@@ -1,4 +1,6 @@
-//! Durable cut publication and container movement over the existing session plane.
+//! Publish cut manifests that record session-stream ends, and move the named
+//! session containers between devices using engram's session upload and lease
+//! machinery.
 
 use crate::{agent_sync, session, EngramState};
 use engram_core::{
@@ -64,7 +66,8 @@ fn parse_items(params: &Value) -> Result<Vec<CutItem>> {
                 .strip_prefix("reserved:")
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| refusal("invalid_request"))?;
-            // Principals are module identities, not arbitrary stream labels.
+            // Cut items name reserved streams belonging to module identities, so
+            // their labels must use module-ID syntax rather than arbitrary stream names.
             if !module
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -218,7 +221,8 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
     }
 }
 
-/// A receipt names the cloud's immutable outcome, not a generic PUT failure.
+/// A receipt records whether the cloud committed an abort or a cut manifest.
+/// A failed PUT alone cannot distinguish an uncommitted write from a lost reply.
 fn abort_with(
     store: &EngramStore,
     id: [u8; 16],
@@ -237,7 +241,8 @@ fn abort_with(
             }
             Err(_) => return Err(refusal("unavailable")),
         }
-        // A matching committed manifest aborts the move, not the publication.
+        // A committed manifest with this cut's digest preserves publication.
+        // Abort only the associated container move; the cloud outcome is immutable.
         if current.state == CutState::Published {
             current = row(store.abort_session_cut(id).map_err(storage)?)?;
         }
@@ -367,8 +372,10 @@ fn cover<T: session::lease_driver::LeaseTransport>(
                 }
                 return Ok(());
             }
-            // Coverage needs a confirmed writer lease, unlike offline local
-            // admission. Resolve an in-flight renewal before driving uploads.
+            // Coverage uploads the bytes named by the cut and confirms their cloud
+            // heads; local admission only appends records and can work offline.
+            // Resolve an in-flight renewal first, since uploads require a
+            // confirmed active writer lease.
             let confirmed = state
                 .session_writer_lease_row_in_store(target, ks, session, true, store)
                 .map_err(route)?;
@@ -660,7 +667,8 @@ mod tests {
         );
         drop(store);
         let store = EngramStore::open(&descriptor(&dir.0)).unwrap();
-        // Resumed coverage meets the abort's committed receipt first.
+        // Simulate resumed coverage after the cloud committed an abort but its
+        // reply was lost; reconciliation must recognize the cut as aborted.
         let resolved = reconcile(&store, ID, &current, &receipt).unwrap();
         assert_eq!(
             resolved.state,

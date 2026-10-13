@@ -272,7 +272,8 @@ pub(super) fn record_page(rows: &impl AccountRows, keys: &[[u8; 32]]) -> R<Value
     let mut page = Vec::new();
     let mut bytes = 0;
     for key in keys {
-        // Each lookup is keyed, including duplicates and the first omitted row.
+        // Look up each key before checking the page-size limit, so duplicates
+        // and the first row that does not fit in the remaining page are queried.
         let row = rows.agent_record(key)?;
         let size = row.as_ref().map_or(0, |r| r.wire.len());
         if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {

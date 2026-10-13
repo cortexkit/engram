@@ -38,7 +38,8 @@ pub(crate) struct TestDaemon {
 }
 
 impl TestDaemon {
-    /// Share the real router's channel-0 forwarding with supervised health probes.
+    /// Share the router's control-channel (channel 0) request forwarding table.
+    /// Supervised health probes need it to route RPCs to the modules they check.
     pub(crate) fn forwarding(&self) -> std::sync::Arc<subc_daemon::ForwardingTable> {
         std::sync::Arc::clone(&self.forwarding)
     }

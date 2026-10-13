@@ -1,4 +1,6 @@
-//! Caller-facing identity log, claims and opaque records. Claim receipts never establish ownership.
+//! Caller-facing identity log, claims and opaque records. A claim-mutation receipt
+//! records the mutation's outcome, not who holds the claim; ownership comes from
+//! the verified claim state.
 mod records;
 use engram_core::agent_sync::{self as wire, *};
 pub use records::LocalRecords;
@@ -919,8 +921,12 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
     .execute(&transport, method, params)
 }
 
-/// Verify the cut signer in the roster at its signed control head and decrypt
-/// with the envelope's BMK epoch, so later revocation does not erase past cuts.
+/// A cut is a manifest of session-stream ends. Verify its signer against the
+/// device roster at its control head, the identity-log position it records,
+/// then decrypt with its backup master key (BMK) epoch, the key version used to
+/// encrypt the envelope.
+/// Later revocation does not invalidate that historical roster or past cuts,
+/// provided the key for that epoch is still available.
 pub(crate) fn cut_read(state: &crate::EngramState, cut_id: [u8; 16]) -> Result<wire::CutBody> {
     cut_cloud(state, |context, transport| {
         context.read_cut(transport, cut_id)

@@ -29510,8 +29510,10 @@ mod tests {
                 if self.pause_on_acquire {
                     self.pause();
                 }
-                // Stop before cloud-head verification if a missing fence lets
-                // the old job register a lease under the new enrolment.
+                // This simulated refusal keeps the old job from reaching cloud-head
+                // verification even if the lease-write enrolment-generation check
+                // is missing. That check must prevent old jobs from installing
+                // leases under a new enrolment.
                 Err(TransportError::Rejected("old account purged".into()))
             }
             fn renew(&mut self, _: [u8; 16], _: u64) -> Result<RenewReply, TransportError> {

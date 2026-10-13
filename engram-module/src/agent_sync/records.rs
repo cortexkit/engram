@@ -1,4 +1,6 @@
-//! Opaque records have their own durable copies and never read claim state.
+//! Opaque records store caller-provided values encrypted in the cloud. Their
+//! durable local copies, version floors and pending-write marks are separate
+//! from the state that records who holds a claim.
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,8 +121,9 @@ impl LocalRecords {
         previous: Option<Pending>,
     ) -> Result<()> {
         self.update(root, row, |stored| {
-            // A refusal must not roll back a newer in-flight attempt. A retry
-            // captures its own mark, so a refusal after a lost reply keeps it.
+            // Restore the previous pending-write mark only if this attempt's mark
+            // is still current, so a refusal cannot undo a newer attempt.
+            // A retry after a lost reply keeps its own pending-write mark.
             if stored.pending.as_ref() == Some(pending) {
                 stored.pending = previous;
             }
@@ -132,7 +135,8 @@ impl LocalRecords {
             if stored.pending.as_ref() == Some(pending) {
                 stored.pending = None;
             }
-            // An old receipt replay confirms that write, not the latest row.
+            // Replaying an old receipt confirms that particular record write;
+            // it must not overwrite a newer version of the locally cached row.
             if copy.version >= stored.floor {
                 stored.floor = copy.version;
                 stored.copy = Some(copy);

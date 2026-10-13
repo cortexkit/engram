@@ -1247,7 +1247,9 @@ pub enum CutState {
     Failed,
 }
 
-/// Non-secret cut bookkeeping. Items use the shared canonical byte encoding.
+/// Non-secret cut metadata: encoded stream ends and publication/move progress.
+/// The `fenced` flag blocks local appends while those ends must stay fixed;
+/// items use the shared canonical byte encoding.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CutRow {
     pub cut_id: [u8; 16],
@@ -4179,7 +4181,10 @@ impl EngramStore {
         })
     }
 
-    /// The fence lookup and WAL/index/cursor writes are indivisible with seal.
+    /// Check whether a cut or earlier handoff blocks writes, and append the WAL
+    /// record with its index and stream end updates in one transaction. Cut
+    /// sealing cannot interleave these steps, so an append cannot slip past the
+    /// end fixed by a cut.
     pub fn append_session_door_record(
         &self,
         session_ref: [u8; 16],
@@ -4219,8 +4224,9 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Record an authenticated loss together with the fenced lease downgrade.
-    /// A newer renewal/acquisition snapshot must win over this observation.
+    /// Record lease loss established by a verified cloud read (expired or held
+    /// by another device), and downgrade the matching lease row to local-only
+    /// in one transaction. A newer renewal or acquisition must remain unchanged.
     pub fn record_cut_lease_loss(
         &self,
         expected: &LeaseRow,
@@ -4253,8 +4259,10 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Idempotency precedes end/digest checks; insert and stream checks share
-    /// the same writer transaction as participant admission.
+    /// Resolve reused cut IDs before checking current stream ends and digests;
+    /// insert a new cut and perform those checks in one writer transaction.
+    /// Serializing this transaction with record admission fixes the named ends
+    /// and blocks further container appends.
     pub fn seal_session_cut(
         &self,
         id: [u8; 16],
@@ -4284,7 +4292,9 @@ impl EngramStore {
         })
     }
 
-    /// Recheck imported ends before writing, and again when reserving publication.
+    /// Recheck local stream ends, including ends imported from cloud during lease
+    /// acquisition, before upload and when reserving the manifest write; an
+    /// advanced stream end makes the sealed cut stale.
     pub fn prepare_session_cut(
         &self,
         id: [u8; 16],
@@ -4306,7 +4316,8 @@ impl EngramStore {
         })
     }
 
-    /// Terminal outcomes never overwrite one another, including a late PUT reply.
+    /// The cut states published, aborted and failed cannot replace one another,
+    /// so a late manifest PUT reply cannot undo an abort.
     pub fn resolve_session_cut(
         &self,
         id: [u8; 16],
@@ -4329,7 +4340,9 @@ impl EngramStore {
         })
     }
 
-    /// A sent publication needs a Worker receipt; unsent aborts commit locally.
+    /// Aborting a cut whose manifest write was reserved requires a cloud worker
+    /// receipt, since the write may already have committed. A cut aborted before
+    /// that reservation needs no cloud write.
     pub fn abort_session_cut(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
         self.with_conn_fenced(|conn| {
             let Some(mut row) = cut_load(conn, id)? else {
@@ -4394,7 +4407,9 @@ impl EngramStore {
         })
     }
 
-    /// Persist the verified incoming manifest and the takeover reason before I/O.
+    /// Persist the incoming manifest, already signature-verified by the caller,
+    /// and each container's takeover job before network I/O. The saved jobs let
+    /// lease acquisition and cloud-record import resume after restart.
     pub fn start_cut_takeover(
         &self,
         id: [u8; 16],
@@ -4467,7 +4482,9 @@ impl EngramStore {
         })
     }
 
-    /// Only a signature-verified incoming cut may lift these container latches.
+    /// Only a signature-verified incoming cut may clear the per-container handoff
+    /// latches, which reject local appends after handoff. Clearing them allows
+    /// the containers to be written here again after a move back.
     pub fn accept_cut_containers(
         &self,
         items: &[engram_core::cut::CutItem],
@@ -6600,7 +6617,8 @@ mod tests {
         );
     }
 
-    /// Row counts for the tables the session door added, keyed by table.
+    /// Row counts for the participant byte-stream, cut and per-container handoff
+    /// tables, keyed by table.
     fn session_door_counts(s: &EngramStore) -> BTreeMap<&'static str, i64> {
         [
             "session_record_index",
@@ -6623,10 +6641,11 @@ mod tests {
         .collect()
     }
 
-    /// Builds every kind of session-door row on two sessions: indexed WAL
-    /// records, a published cut with an outgoing handoff (a movement job plus
-    /// the handed-off latch on session 1), a pending cut whose publication was
-    /// reserved (a coverage job on session 2), and an incoming takeover row.
+    /// Populate participant byte-stream and cut coordination tables for two
+    /// sessions: indexed WAL records; a published cut with an outgoing handoff
+    /// job and a per-container latch blocking appends on session 1; a pending
+    /// cut with its manifest write reserved on session 2; and an incoming
+    /// takeover job.
     fn populate_session_door(
         s: &EngramStore,
     ) -> (engram_core::cut::CutItem, engram_core::cut::CutItem) {
@@ -6651,11 +6670,11 @@ mod tests {
         (first, second)
     }
 
-    /// A re-enrolment, under the same account or another one, must find none
-    /// of the previous account's door state: a stale latch or pending cut
-    /// would refuse admits, a persisted job would resume against the wrong
-    /// account, and a stale record index would let a new stream chain onto an
-    /// old stream's running hash.
+    /// Re-enrolment under the same account or another one must not reuse the
+    /// previous account's participant records, stream indexes/offsets, cut jobs
+    /// or per-container handoff latches. Stale cuts or latches would reject new
+    /// appends, jobs could resume under the wrong account, and an old stream hash
+    /// could attach new bytes to old history.
     #[test]
     fn unenroll_clears_every_session_door_table_across_restart() {
         let (dir, s) = store();
