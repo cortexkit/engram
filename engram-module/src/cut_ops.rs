@@ -289,7 +289,19 @@ pub(crate) fn tick(
     let Ok(_lane) = JOB_LANE.try_lock() else {
         return;
     };
+    tick_in_lane(state, target, ks, lease_transport);
+}
+
+pub(crate) fn tick_in_lane<T: session::lease_driver::LeaseTransport>(
+    state: &EngramState,
+    target: &crate::cloud::CloudTarget,
+    ks: &crate::keystore::Keystore,
+    mut transport: impl FnMut(&crate::cloud::CloudTarget, &crate::keystore::Keystore, [u8; 16]) -> T,
+) {
     let Ok(store) = store(state) else {
+        return;
+    };
+    let Ok(store) = store.enrollment_scope() else {
         return;
     };
     let Ok(rows) = store.session_cuts() else {
@@ -297,11 +309,11 @@ pub(crate) fn tick(
     };
     for row in rows {
         let result = if row.state == CutState::Pending {
-            cover(state, target, ks, store, &row)
+            cover(state, target, ks, &store, &row, &mut transport)
         } else if !row.handoff.is_empty() {
-            move_containers(state, target, ks, store, &row, false)
+            move_containers(state, target, ks, &store, &row, false, &mut transport)
         } else if !row.takeover.is_empty() {
-            move_containers(state, target, ks, store, &row, true)
+            move_containers(state, target, ks, &store, &row, true, &mut transport)
         } else {
             Ok(())
         };
@@ -310,12 +322,13 @@ pub(crate) fn tick(
         }
     }
 }
-fn cover(
+fn cover<T: session::lease_driver::LeaseTransport>(
     state: &EngramState,
     target: &crate::cloud::CloudTarget,
     ks: &crate::keystore::Keystore,
     store: &EngramStore,
     current: &CutRow,
+    transport: &mut impl FnMut(&crate::cloud::CloudTarget, &crate::keystore::Keystore, [u8; 16]) -> T,
 ) -> Result<()> {
     if !current.publish_sent {
         let named = items(current)?;
@@ -338,8 +351,7 @@ fn cover(
                     )
                 })
             {
-                use session::lease_driver::LeaseTransport;
-                let signed = match lease_transport(target, ks, session).signed_read(session) {
+                let signed = match transport(target, ks, session).signed_read(session) {
                     Ok(read) => read,
                     Err(_) => return Ok(()),
                 };
@@ -358,7 +370,7 @@ fn cover(
             // Coverage needs a confirmed writer lease, unlike offline local
             // admission. Resolve an in-flight renewal before driving uploads.
             let confirmed = state
-                .session_writer_lease_row(target, ks, session, true)
+                .session_writer_lease_row_in_store(target, ks, session, true, store)
                 .map_err(route)?;
             if confirmed.state != LeaseState::Active {
                 return Ok(());
@@ -377,7 +389,7 @@ fn cover(
                 return fail(store, current, session, "publication_blocked");
             }
             match state
-                .drive_session_writer(target, ks, session, false)
+                .drive_session_writer_in_store(target, ks, session, false, store)
                 .map_err(route)?
                 .require_upload()
             {
@@ -489,15 +501,15 @@ fn observe_lease(
     }
     Ok(())
 }
-fn move_containers(
+fn move_containers<T: session::lease_driver::LeaseTransport>(
     state: &EngramState,
     target: &crate::cloud::CloudTarget,
     ks: &crate::keystore::Keystore,
     store: &EngramStore,
     current: &CutRow,
     takeover: bool,
+    transport: &mut impl FnMut(&crate::cloud::CloudTarget, &crate::keystore::Keystore, [u8; 16]) -> T,
 ) -> Result<()> {
-    use session::lease_driver::LeaseTransport;
     let progress = if takeover {
         &current.takeover
     } else {
@@ -519,7 +531,7 @@ fn move_containers(
             continue;
         };
         let result = (|| -> Result<&str> {
-            let mut transport = lease_transport(target, ks, session);
+            let mut transport = transport(target, ks, session);
             let signed = transport
                 .signed_read(session)
                 .map_err(|e| storage(format!("{e:?}")))?;
@@ -531,7 +543,7 @@ fn move_containers(
                 if !signed.unexpired {
                     return Ok("released");
                 }
-                state.session_handoff(&json!({"sessionRef":crate::hex16(&session),"workerUrl":target.base_url,"accountJwt":target.jwt})).map_err(route)?;
+                state.session_handoff_in_store(&json!({"sessionRef":crate::hex16(&session),"workerUrl":target.base_url,"accountJwt":target.jwt}),store).map_err(route)?;
                 return Ok("released");
             }
             let lease = store.get_lease_state(session).map_err(storage)?;
@@ -546,7 +558,7 @@ fn move_containers(
                     driver.resume_acquire().map_err(storage)?;
                 }
                 state
-                    .complete_takeover_verify(target, ks, session)
+                    .complete_takeover_verify_in_store(target, ks, session, store)
                     .map_err(route)?;
             } else if !(signed.unexpired
                 && signed.holder == ks.device_pseudonym
@@ -567,7 +579,7 @@ fn move_containers(
                 }
                 // Verification stays on the background job, never on the RPC.
                 state
-                    .complete_takeover_verify(target, ks, session)
+                    .complete_takeover_verify_in_store(target, ks, session, store)
                     .map_err(route)?;
             }
             let ends = store.session_stream_offsets(session).map_err(storage)?;

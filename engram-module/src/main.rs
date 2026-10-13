@@ -6400,8 +6400,8 @@ impl EngramState {
         let account_id = ks.account_id;
         // The store clear also abandons any persisted cut coverage or movement
         // job: the rows are deleted without waiting for the background cut
-        // driver, and each of its store updates stops with not_found once its
-        // row is gone, so no job resumes under a later enrolment.
+        // driver. Its enrolment-scoped store handle refuses subsequent writes
+        // in their transactions, including lease registration after this clear.
         store.clear_for_unenroll().map_err(store_error)?;
         let staging_root = kf.data_dir().join("staging");
         if staging_root.exists() {
@@ -6709,17 +6709,14 @@ impl EngramState {
         )
     }
 
-    fn session_writer_lease_row(
+    fn session_writer_lease_row_in_store(
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
         session_ref: [u8; 16],
         resolve_uncertain: bool,
+        store: &engram_store::EngramStore,
     ) -> Result<engram_store::LeaseRow, (String, String)> {
-        let store = self.store.as_ref().ok_or((
-            "no_storage".into(),
-            "session writer requires the module store".into(),
-        ))?;
         let mut row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -6767,9 +6764,21 @@ impl EngramState {
             "no_storage".into(),
             "session writer requires the module store".into(),
         ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.drive_session_writer_in_store(target, ks, session_ref, force_fold, &store)
+    }
+
+    fn drive_session_writer_in_store(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+        store: &engram_store::EngramStore,
+    ) -> Result<session::WriterOutcome, (String, String)> {
         let attempt = || {
             retry_session_claim_cursor(store, session_ref, || {
-                self.drive_session_writer_once(target, ks, session_ref, force_fold)
+                self.drive_session_writer_once_in_store(target, ks, session_ref, force_fold, store)
             })
         };
         if let Some(message) = read_fold_journal(store, session_ref)
@@ -6871,6 +6880,7 @@ impl EngramState {
         errors
     }
 
+    #[cfg(test)]
     fn drive_session_writer_once(
         &self,
         target: &cloud::CloudTarget,
@@ -6882,9 +6892,22 @@ impl EngramState {
             "no_storage".into(),
             "session writer requires the module store".into(),
         ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.drive_session_writer_once_in_store(target, ks, session_ref, force_fold, &store)
+    }
+
+    fn drive_session_writer_once_in_store(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        force_fold: bool,
+        store: &engram_store::EngramStore,
+    ) -> Result<session::WriterOutcome, (String, String)> {
         // Final folds must finish before handoff; ordinary admission and timer
         // uploads can defer until the independent renewal job resolves doubt.
-        let row = self.session_writer_lease_row(target, ks, session_ref, force_fold)?;
+        let row =
+            self.session_writer_lease_row_in_store(target, ks, session_ref, force_fold, store)?;
         if let Some((retry_at, _)) = store.writer_schedule(session_ref).map_err(store_error)? {
             let now = session_wall_now_ms();
             if now < retry_at {
@@ -7521,11 +7544,20 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let session_ref = Self::session_ref(params)?;
         let store = self.store.as_ref().ok_or((
             "no_storage".into(),
             "session handoff requires the module store".into(),
         ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.session_handoff_in_store(params, &store)
+    }
+
+    fn session_handoff_in_store(
+        &self,
+        params: &serde_json::Value,
+        store: &engram_store::EngramStore,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
         let row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -7555,7 +7587,7 @@ impl EngramState {
                 ))
             }
         };
-        let row = self.session_writer_lease_row(&target, &ks, session_ref, true)?;
+        let row = self.session_writer_lease_row_in_store(&target, &ks, session_ref, true, store)?;
         if !matches!(
             row.state,
             engram_store::LeaseState::Active
@@ -7582,7 +7614,7 @@ impl EngramState {
                 // one caller allowed to fold on demand (§16.4 requires the
                 // released head to carry a fold so the successor seeds from a
                 // complete archive index).
-                self.drive_session_writer(&target, &ks, session_ref, true)?
+                self.drive_session_writer_in_store(&target, &ks, session_ref, true, store)?
                     .require_upload()?;
                 let refreshed = target
                     .session_status(ks.account_id, session_ref)
@@ -7915,6 +7947,17 @@ impl EngramState {
             "no_storage".into(),
             "takeover verification requires the module store".into(),
         ))?;
+        let store = store.enrollment_scope().map_err(store_error)?;
+        self.complete_takeover_verify_in_store(target, ks, session_ref, &store)
+    }
+
+    fn complete_takeover_verify_in_store(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+        store: &engram_store::EngramStore,
+    ) -> Result<(), (String, String)> {
         let cache = session_door::read_cache(self, ks, session_ref)?;
         let verified =
             match read_current_session_token_cached(target, ks, session_ref, Some(&cache)) {
@@ -29416,6 +29459,168 @@ mod tests {
         assert!(cache_files(&cache_dir).is_empty());
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn unenroll_fences_inflight_cut_lease_writes_before_fresh_enrolment() {
+        use session::lease_driver::{
+            AcquireReply, LeaseRead, LeaseTransport, RenewReply, TransportError,
+        };
+        use sha2::Digest;
+
+        struct PausedLease {
+            holder: [u8; 16],
+            pause_on_acquire: bool,
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl PausedLease {
+            fn pause(&mut self) {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                    self.resume.recv().unwrap();
+                }
+            }
+        }
+        impl LeaseTransport for PausedLease {
+            fn holder(&self) -> [u8; 16] {
+                self.holder
+            }
+            fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
+                if !self.pause_on_acquire {
+                    self.pause();
+                }
+                Ok(LeaseRead {
+                    term: 1,
+                    acquire_id: None,
+                    holder: [8; 16],
+                    unexpired: false,
+                    expiry_do_ms: 0,
+                    now_do_ms: 1,
+                    token_seq: 0,
+                    token_hash: [0; 32],
+                })
+            }
+            fn acquire(
+                &mut self,
+                _: [u8; 16],
+                _: [u8; 16],
+                _: bool,
+            ) -> Result<AcquireReply, TransportError> {
+                if self.pause_on_acquire {
+                    self.pause();
+                }
+                // Stop before cloud-head verification if a missing fence lets
+                // the old job register a lease under the new enrolment.
+                Err(TransportError::Rejected("old account purged".into()))
+            }
+            fn renew(&mut self, _: [u8; 16], _: u64) -> Result<RenewReply, TransportError> {
+                unreachable!()
+            }
+            fn release(&mut self, _: [u8; 16], _: u64) -> Result<(), TransportError> {
+                unreachable!()
+            }
+        }
+
+        let _kdf_slot = crate::test_support::kdf();
+        // Cover both a job that has not loaded a lease yet and one whose
+        // acquisition was durably recorded before its network call stalled.
+        for pause_on_acquire in [false, true] {
+            let (path, state) = ceremony_test_state();
+            enroll_local_only(&state);
+            let ks = state.enrollment().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let old_scope = store.enrollment_scope().unwrap();
+            activate_session_lease(&state, [2; 16]);
+            let old_lease = store.get_lease_state([2; 16]).unwrap().unwrap();
+            store
+                .start_cut_takeover(
+                    [9; 16],
+                    &[engram_core::cut::CutItem {
+                        session_ref: [1; 16],
+                        stream: "reserved:mc".into(),
+                        end_offset: 0,
+                        digest: sha2::Sha256::digest(b"").into(),
+                    }],
+                    [8; 16],
+                )
+                .unwrap();
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .mark_cloud_purged()
+                .unwrap();
+            let target =
+                cloud::CloudTarget::new("http://unused.invalid".into(), "unused".into(), None);
+            let (entered, paused) = std::sync::mpsc::channel();
+            let (resume, continued) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let state = &state;
+                let ks = &ks;
+                let target = &target;
+                let worker = scope.spawn(move || {
+                    let _job = cut_ops::JOB_LANE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut transport = Some(PausedLease {
+                        holder: ks.device_pseudonym,
+                        pause_on_acquire,
+                        entered: Some(entered),
+                        resume: continued,
+                    });
+                    cut_ops::tick_in_lane(state, target, ks, |_, _, _| transport.take().unwrap());
+                });
+                paused
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .unwrap();
+                let (done, finished) = std::sync::mpsc::channel();
+                let unenroll = scope.spawn(move || {
+                    let result = state
+                        .unenroll(&json!({"confirmPhrase":"delete my local engram enrollment"}));
+                    done.send(()).unwrap();
+                    result
+                });
+                let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
+                if outcome.is_err() {
+                    resume.send(()).unwrap();
+                    panic!("unenroll waited for an in-flight cut driver");
+                }
+                assert_eq!(unenroll.join().unwrap().unwrap()["unenrolled"], true);
+                enroll_local_only(state);
+                assert_ne!(state.enrollment().unwrap().account_id, ks.account_id);
+                resume.send(()).unwrap();
+                worker.join().unwrap();
+            });
+            assert!(
+                store.get_lease_state([1; 16]).unwrap().is_none(),
+                "a stale cut driver recreated a lease after unenroll"
+            );
+            assert!(store.session_cuts().unwrap().is_empty());
+            // A fresh lease can have exactly the same snapshot as the old one.
+            // Row CAS alone cannot reject a delayed authenticated observation.
+            activate_session_lease(&state, [2; 16]);
+            assert!(
+                old_scope
+                    .record_cut_lease_loss(&old_lease, 2, [3; 32], true)
+                    .is_err(),
+                "old enrolment lease loss modified the fresh lease"
+            );
+            assert!(
+                old_scope
+                    .compare_lease_state(&old_lease, &old_lease)
+                    .is_err(),
+                "old enrolment lease CAS matched the fresh lease"
+            );
+            let fresh = store.enrollment_scope().unwrap();
+            assert!(fresh.compare_lease_state(&old_lease, &old_lease).unwrap());
+            assert_eq!(
+                store.get_lease_state([2; 16]).unwrap().unwrap().state,
+                engram_store::LeaseState::Active
+            );
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     /// The device stays enrolled in local-only mode after a purge, so the purge

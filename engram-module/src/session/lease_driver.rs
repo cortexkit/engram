@@ -92,8 +92,8 @@ use engram_core::cloud::session_lease::LEASE_TTL_MS;
 /// server-reported lifetime has run out. That lifetime is saved as a local
 /// deadline, so a process restart still knows when the lease must have
 /// expired instead of staying `Uncertain` forever.
-pub struct LeaseDriver<'a, T> {
-    store: &'a EngramStore,
+pub struct LeaseDriver<T> {
+    store: EngramStore,
     transport: T,
     session_ref: [u8; 16],
     state: ClientState,
@@ -103,12 +103,13 @@ pub struct LeaseDriver<'a, T> {
     observed_expiry_do_ms: Option<u64>,
 }
 
-impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
+impl<T: LeaseTransport> LeaseDriver<T> {
     pub fn load(
-        store: &'a EngramStore,
+        store: &EngramStore,
         session_ref: [u8; 16],
         transport: T,
     ) -> Result<Self, DriverError> {
+        let store = store.enrollment_scope()?;
         let row = store.get_lease_state(session_ref)?;
         let (state, acquire_id, renewal_deadline_unix_ms, persisted) = match row {
             Some(row) => (
@@ -130,7 +131,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 let state = ClientState::default();
                 let row = to_row(session_ref, state, None, 0, None);
                 store.initialize_lease_state(&row)?;
-                return Self::load(store, session_ref, transport);
+                return Self::load(&store, session_ref, transport);
             }
         };
         Ok(Self {
@@ -1331,7 +1332,7 @@ mod tests {
         }
     }
 
-    fn make_active<T: LeaseTransport>(driver: &mut LeaseDriver<'_, T>, term: u64) {
+    fn make_active<T: LeaseTransport>(driver: &mut LeaseDriver<T>, term: u64) {
         driver.state.lease = LeaseState::Active;
         driver.state.term = term;
         driver.persist().unwrap();

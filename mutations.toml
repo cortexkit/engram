@@ -3821,3 +3821,17 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_bytes"]
 expect_message = "cached ciphertext of the purged account survived"
+
+[[control]]
+id = "unenroll-fences-inflight-cut-lease-writes"
+guards = "A cut job begun under an old enrolment cannot register or mutate leases after unenroll, even when the session id and lease snapshot are reused"
+file = "engram-store/src/lib.rs"
+old = 'if current != expected {'
+new = 'if false && current != expected { // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::unenroll_fences_inflight_cut_lease_writes_before_fresh_enrolment"]
+expect_message = "a stale cut driver recreated a lease after unenroll"

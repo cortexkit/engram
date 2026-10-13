@@ -1189,6 +1189,13 @@ const MIGRATIONS: &[Migration] = &[
         CREATE TABLE session_handed_off (session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16), cut_id BLOB NOT NULL CHECK(length(cut_id)=16)) STRICT;
         "#,
     },
+    Migration {
+        version: 51,
+        // Unlike account sequence numbers, the enrolment fence advances on clear.
+        statements: r#"
+        ALTER TABLE generation_seq_watermark ADD COLUMN enrollment_generation INTEGER NOT NULL DEFAULT 0 CHECK(enrollment_generation >= 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -2263,7 +2270,8 @@ pub struct PublishedHistory {
 }
 
 pub struct EngramStore {
-    inner: SqliteStore,
+    inner: std::sync::Arc<SqliteStore>,
+    enrollment_generation: Option<i64>,
 }
 
 /// A persisted dedup map read back from its chunk rows: the object id it was
@@ -2336,7 +2344,19 @@ impl EngramStore {
         let mut conflict = None;
         let inner = &self.inner;
         let result = inner.with_conn_fenced(|conn| {
-            let result = f(conn);
+            let result = (|| {
+                if let Some(expected) = self.enrollment_generation {
+                    let current: i64 = conn.query_row(
+                        "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if current != expected {
+                        return Err(store_conflict("enrollment_changed"));
+                    }
+                }
+                f(conn)
+            })();
             if let Err(error) = &result {
                 conflict = find_conflict(error);
             }
@@ -2371,7 +2391,32 @@ impl EngramStore {
                 outcome.recorded, outcome.chain_max
             );
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
+            enrollment_generation: None,
+        })
+    }
+
+    /// Bind background work to the current enrolment without holding a lock
+    /// across network calls. Every mutation through this handle checks the
+    /// captured generation inside its transaction, so a clear wins even when
+    /// the work has not loaded its first lease row yet. Re-scoping preserves
+    /// the original fence rather than adopting a later enrolment.
+    pub fn enrollment_scope(&self) -> Result<Self, EngramStoreError> {
+        let generation = match self.enrollment_generation {
+            Some(generation) => generation,
+            None => self.inner.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+            })?,
+        };
+        Ok(Self {
+            inner: std::sync::Arc::clone(&self.inner),
+            enrollment_generation: Some(generation),
+        })
     }
 
     /// Highest schema version carried by this binary, derived from the migration
@@ -5805,6 +5850,13 @@ impl EngramStore {
     /// must survive has to satisfy `STORE_OWNED_TABLE_PREFIX` explicitly.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
+            let generation: i64 = conn.query_row(
+                "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let next_generation = generation.checked_add(1)
+                .ok_or_else(|| store_conflict("enrollment_generation_exhausted"))?;
             let mut tables = Vec::new();
             {
                 let mut statement = conn.prepare(
@@ -5829,10 +5881,10 @@ impl EngramStore {
             // account does not have.
             conn.execute(
                 &format!(
-                    "INSERT INTO {UNENROLL_FLOORED_TABLE}(id,reserved_through) VALUES(1,0)
-                     ON CONFLICT(id) DO UPDATE SET reserved_through=0"
+                    "INSERT INTO {UNENROLL_FLOORED_TABLE}(id,reserved_through,enrollment_generation) VALUES(1,0,?1)
+                     ON CONFLICT(id) DO UPDATE SET reserved_through=0,enrollment_generation=excluded.enrollment_generation"
                 ),
-                [],
+                params![next_generation],
             )?;
             conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
             Ok(())
@@ -6495,6 +6547,56 @@ mod tests {
         assert_eq!(
             cut_code(s.abort_session_cut([9; 16]).unwrap()),
             "cut_handoff_started"
+        );
+    }
+
+    #[test]
+    fn unenroll_generation_is_transactional_and_survives_restart() {
+        let (dir, s) = store();
+        let old = s.enrollment_scope().unwrap();
+        let lease = LeaseRow {
+            session_ref: [1; 16],
+            state: LeaseState::LocalOnly,
+            classification_term: None,
+            classification_token_hash: None,
+            classification_cloud_durable: None,
+            last_token_hash: None,
+            acquire_id: None,
+            pub_ok: LeasePubOk::Ok,
+            renewal_deadline_unix_ms: None,
+            ack_through_seq: 0,
+        };
+        s.inner.with_conn(|conn| conn.execute_batch(
+            "CREATE TRIGGER refuse_clear BEFORE DELETE ON generation_seq_watermark BEGIN SELECT RAISE(ABORT,'injected clear failure'); END;"
+        )).unwrap();
+        assert!(s.clear_for_unenroll().is_err());
+        old.initialize_lease_state(&lease).unwrap();
+        s.inner
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_clear"))
+            .unwrap();
+        s.clear_for_unenroll().unwrap();
+        assert!(matches!(
+            old.initialize_lease_state(&lease),
+            Err(EngramStoreError::Conflict(StoreConflict {
+                reason: "enrollment_changed"
+            }))
+        ));
+        assert!(s.get_lease_state(lease.session_ref).unwrap().is_none());
+        let fresh = s.enrollment_scope().unwrap();
+        fresh.initialize_lease_state(&lease).unwrap();
+        let generation = fresh.enrollment_generation.unwrap();
+        assert_eq!(generation, old.enrollment_generation.unwrap() + 1);
+        drop(fresh);
+        drop(old);
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.enrollment_scope().unwrap().enrollment_generation,
+            Some(generation)
+        );
+        assert_eq!(
+            s.get_lease_state(lease.session_ref).unwrap().unwrap(),
+            lease
         );
     }
 
