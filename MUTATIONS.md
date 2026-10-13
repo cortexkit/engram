@@ -7,9 +7,9 @@ release gate use the same 0.12.0 runner as the build server:
 cargo install --locked --git https://github.com/cortexkit/commons --rev 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad cortexkit-mutate
 npm ci --prefix engram-worker --ignore-scripts
 mkdir -p target/mutations
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate check
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate run --all --report target/mutations/full.json
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate run --all --broad --report target/mutations/broad.json
+ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate check
+ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate run --all --report target/mutations/full.json
+ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate run --all --broad --report target/mutations/broad.json
 ```
 
 Rust, the wasm32 target, Node/Wrangler, and `worker-build` are prerequisites for

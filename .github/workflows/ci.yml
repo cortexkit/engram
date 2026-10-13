@@ -93,7 +93,6 @@ jobs:
 
       - name: Tests
         env:
-          ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
           ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
         run: cargo test --workspace --locked
 
@@ -113,7 +112,6 @@ jobs:
 
       - name: Replay touched mutation controls
         env:
-          ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
           ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
         run: |
           mkdir -p target/mutations

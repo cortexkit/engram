@@ -38,7 +38,7 @@ fi
 mkdir -p target/mutations
 for control in publish-readback reclaim-recheck-before-delete declaration-commitment \
   r2-head-before-admit restore-symlink-refusal retention-keeps-newest control-head-sync; do
-  if ! ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 CARGO_TARGET_DIR="$PWD/target/mutations" \
+  if ! ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 CARGO_TARGET_DIR="$PWD/target/mutations" \
     ckdev-mutate run --only "$control" --report "target/mutations/stage-$control.json"; then
     echo "stage-binary: refusing: mutation control $control did not report CAUGHT" >&2
     exit 1

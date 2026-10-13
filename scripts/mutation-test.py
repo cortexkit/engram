@@ -32,7 +32,6 @@ def main():
         raise ValueError("mutation integration tests select an explicit Cargo test target")
     env = dict(
         os.environ,
-        ENGRAM_REQUIRE_WORKER_RUNTIME="1",
         ENGRAM_ALLOW_WORKER_RUNTIME_SKIP="0",
         CARGO_TERM_COLOR="never",
     )

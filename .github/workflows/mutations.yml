@@ -15,7 +15,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
   ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
 
 jobs:
