@@ -19,7 +19,7 @@ env:
 
 jobs:
   replay:
-    runs-on: sengi-standard-4-ubuntu-2404
+    runs-on: latchkey-large
     defaults:
       run:
         working-directory: engram
