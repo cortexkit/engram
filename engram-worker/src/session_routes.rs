@@ -2096,8 +2096,9 @@ mod tests {
     fn real_worker_index_registration_device_fences_and_chunk_retry() {
         use ed25519_dalek::Signer;
         use engram_worker_harness::{V2Credential, WorkerHarness};
-        let runtime =
-            engram_worker_harness::runtime_or_skip().expect("local Worker runtime required");
+        let Some(runtime) = engram_worker_harness::runtime_or_skip() else {
+            return;
+        };
         let harness = WorkerHarness::start(runtime, &[]).unwrap();
         let account = [0x81; 16];
         let device = ed25519_dalek::SigningKey::from_bytes(&[0x82; 32]);
