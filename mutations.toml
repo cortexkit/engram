@@ -2371,8 +2371,14 @@ expect_message = "a stream whose bytes predate the index must still admit"
 id = "session-record-frame-matches-admission"
 guards = "Admission refuses a frame whose stream, offset or payload length differs from the cursor it was assigned"
 file = "engram-store/src/lib.rs"
-old = "if record.stream != stream || record.offset != offset || record.payload.len() as u64 != payload_len {"
-new = "if false /* NON-VACUITY BREAK */ && (record.stream != stream || record.offset != offset || record.payload.len() as u64 != payload_len) {"
+old = '''if record.stream != stream
+        || record.offset != offset
+        || record.payload.len() as u64 != payload_len
+    {'''
+new = '''if false /* NON-VACUITY BREAK */ && (record.stream != stream
+        || record.offset != offset
+        || record.payload.len() as u64 != payload_len)
+    {'''
 test_file = "engram-store/src/lib.rs"
 runner = "cargo"
 package = "engram-store"
@@ -2991,7 +2997,7 @@ package = "engram-store"
 target = "--lib"
 select = "expected"
 expect_red = ["tests::cut_seal_checks_and_insert_survive_restart_atomically"]
-expect_message = "assertion"
+expect_message = "unwrap"
 
 [[control]]
 id = "cut-seal-index-digest-check"
