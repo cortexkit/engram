@@ -1729,7 +1729,8 @@ impl CloudTarget {
         Ok(target)
     }
 
-    /// Send an identity-log or claim request using the shared binary mutation format.
+    /// Send an agent-sync request. Cuts use PUT for first-write-wins receipts;
+    /// identity-log and claim mutations retain their POST transport.
     pub fn agent_sync_request(
         &self,
         account_id: [u8; 16],
@@ -1738,11 +1739,13 @@ impl CloudTarget {
     ) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/{}", self.base_url, hex(&account_id), path);
         let request = match body {
-            Some(body) => self
-                .client()
-                .post(url)
-                .header("content-type", "application/octet-stream")
-                .body(body),
+            Some(body) => (if path.starts_with("cut/") {
+                self.client().put(url)
+            } else {
+                self.client().post(url)
+            })
+            .header("content-type", "application/octet-stream")
+            .body(body),
             None => self.client().get(url),
         };
         let reply = exchange(

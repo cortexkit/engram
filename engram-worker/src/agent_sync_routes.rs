@@ -22,6 +22,12 @@ pub(super) fn mutate(
     let Some(signer) = signer else {
         return Ok((403, json!({"error":"not_member"})));
     };
+    // This handler writes identity-log and claim rows only. A cut manifest
+    // or abort envelope is refused here; cut envelopes are stored by a
+    // separate cut manifest route.
+    if matches!(request.envelope.header, Header::Cut { .. }) {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
     let claim = matches!(request.envelope.header, Header::Claim { .. });
     if let Some(receipt) = rows.agent_receipt(claim, &request.request_id)? {
         return Ok(if receipt.digest == request.digest {
@@ -95,6 +101,7 @@ pub(super) fn mutate(
                 })],
             )
         }
+        Header::Cut { .. } => return Ok((422, json!({"error":"verify_failed"}))),
     };
     effects.push(Effect::InsertAgentReceipt(AgentReceiptRow {
         claim,
@@ -128,6 +135,7 @@ pub(super) fn verified_mutate(
     let integer = match &request.envelope.header {
         Header::Log { position, .. } => *position,
         Header::Claim { epoch, .. } => *epoch,
+        Header::Cut { .. } => return Ok((422, json!({"error":"verify_failed"}))),
     };
     if crate::bounded_sql_integer(integer).is_err()
         || crate::bounded_sql_integer(common.control_seq).is_err()
@@ -264,7 +272,8 @@ pub(super) fn record_page(rows: &impl AccountRows, keys: &[[u8; 32]]) -> R<Value
     let mut page = Vec::new();
     let mut bytes = 0;
     for key in keys {
-        // Each lookup is keyed, including duplicates and the first omitted row.
+        // Look up each key before checking the page-size limit, so duplicates
+        // and the first row that does not fit in the remaining page are queried.
         let row = rows.agent_record(key)?;
         let size = row.as_ref().map_or(0, |r| r.wire.len());
         if !page.is_empty() && bytes + size > agent_sync::limits::PAGE_DATA_CAP {

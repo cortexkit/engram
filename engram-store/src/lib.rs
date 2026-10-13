@@ -184,6 +184,15 @@ const STORE_OWNED_TABLE_PREFIX: &str = "cortexkit_";
 /// not have.
 const UNENROLL_FLOORED_TABLE: &str = "generation_seq_watermark";
 
+/// Tables holding session-cut state that is only meaningful while the cloud
+/// account exists, cleared when a purge completes. Listed child-first:
+/// `session_cut_containers` references `session_cuts`.
+const CUT_COORDINATION_TABLES: [&str; 3] = [
+    "session_cut_containers",
+    "session_handed_off",
+    "session_cuts",
+];
+
 // Historical SQL retains redundant comments and singleton UNIQUE constraints so
 // already-applied migrations remain reproducible; schema cleanup is appended.
 // SQLite requires separate INSERT/UPDATE triggers, even when their bodies match.
@@ -1148,6 +1157,45 @@ const MIGRATIONS: &[Migration] = &[
         UPDATE lease_state SET renewal_deadline_unix_ms=NULL;
         "#,
     },
+    Migration {
+        version: 49,
+        // One row per indexed session WAL record: its stream byte range and
+        // the stream's SHA-256 running state at the record's end. Rows outlive
+        // uploaded WAL payload pruning, so a stream's prefix digest is finished
+        // from the stored state without reading payloads. A stream is indexed
+        // only from offset 0, so the hashed byte count equals end_offset.
+        statements: r#"
+        CREATE TABLE session_record_index (
+            session_ref BLOB NOT NULL CHECK(length(session_ref) = 16),
+            seq INTEGER NOT NULL CHECK(seq > 0),
+            stream TEXT NOT NULL CHECK(length(CAST(stream AS BLOB)) BETWEEN 1 AND 64),
+            start_offset INTEGER NOT NULL CHECK(start_offset >= 0),
+            end_offset INTEGER NOT NULL CHECK(end_offset >= start_offset),
+            sha_chaining BLOB NOT NULL CHECK(length(sha_chaining) = 32),
+            sha_tail BLOB NOT NULL CHECK(length(sha_tail) = end_offset % 64),
+            PRIMARY KEY(session_ref, seq)
+        ) STRICT;
+        CREATE INDEX session_record_index_stream
+            ON session_record_index(session_ref, stream, end_offset, seq);
+        "#,
+    },
+    Migration {
+        version: 50,
+        // Cut decisions share the WAL admission transaction and survive restart.
+        statements: r#"
+        CREATE TABLE session_cuts (cut_id BLOB PRIMARY KEY CHECK(length(cut_id)=16), data BLOB NOT NULL) STRICT;
+        CREATE TABLE session_cut_containers (cut_id BLOB NOT NULL REFERENCES session_cuts(cut_id), session_ref BLOB NOT NULL CHECK(length(session_ref)=16), PRIMARY KEY(cut_id,session_ref)) STRICT;
+        CREATE INDEX session_cut_container_lookup ON session_cut_containers(session_ref);
+        CREATE TABLE session_handed_off (session_ref BLOB PRIMARY KEY CHECK(length(session_ref)=16), cut_id BLOB NOT NULL CHECK(length(cut_id)=16)) STRICT;
+        "#,
+    },
+    Migration {
+        version: 51,
+        // Unlike account sequence numbers, the enrolment fence advances on clear.
+        statements: r#"
+        ALTER TABLE generation_seq_watermark ADD COLUMN enrollment_generation INTEGER NOT NULL DEFAULT 0 CHECK(enrollment_generation >= 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1178,6 +1226,249 @@ impl From<rusqlite::Error> for EngramStoreError {
             .map(Self::Conflict)
             .unwrap_or(Self::Db(error))
     }
+}
+
+/// SHA-256 over a stream's bytes from offset 0 up to an end offset, finished
+/// from the running state stored in the per-record index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionStreamDigest {
+    /// WAL sequence number of the first record of the stream that ends at the
+    /// digest's end offset.
+    pub seq: u64,
+    pub digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutState {
+    Pending,
+    Published,
+    Aborted,
+    Failed,
+}
+
+/// Non-secret cut metadata: encoded stream ends and publication/move progress.
+/// The `fenced` flag blocks local appends while those ends must stay fixed;
+/// items use the shared canonical byte encoding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CutRow {
+    pub cut_id: [u8; 16],
+    pub items: Vec<u8>,
+    pub digest: [u8; 32],
+    pub author: [u8; 16],
+    pub local: bool,
+    pub state: CutState,
+    pub publish_sent: bool,
+    pub fenced: bool,
+    pub abort_requested: bool,
+    pub failure: Option<String>,
+    pub handoff: BTreeMap<String, String>,
+    pub takeover: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CutOutcome {
+    Row(CutRow),
+    Refused {
+        code: String,
+        session_ref: Option<[u8; 16]>,
+        stream: Option<String>,
+        end: Option<u64>,
+    },
+}
+impl CutOutcome {
+    fn refused(code: &str) -> Self {
+        Self::Refused {
+            code: code.into(),
+            session_ref: None,
+            stream: None,
+            end: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoorAppend {
+    Record(SessionRecordAppend),
+    Fenced { cut_id: [u8; 16], handed_off: bool },
+}
+
+fn append_record_conn(
+    conn: &rusqlite::Connection,
+    session_ref: [u8; 16],
+    stream: &str,
+    from_offset: Option<u64>,
+    payload_len: u64,
+    frame: &impl Fn(u64) -> Result<Vec<u8>, String>,
+) -> rusqlite::Result<SessionRecordAppend> {
+    let offset = conn
+        .query_row(
+            "SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2",
+            params![session_ref, stream],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0) as u64;
+    if from_offset.is_some_and(|from| from != offset) {
+        return Ok(SessionRecordAppend::OffsetMismatch {
+            expected_offset: offset,
+        });
+    }
+    let end = offset
+        .checked_add(payload_len)
+        .ok_or_else(|| index_error("session stream offset overflow"))?;
+    let bytes = frame(offset).map_err(|e| index_error(&e))?;
+    let record = engram_core::session_index::parse_record_frame(&bytes)
+        .map_err(|e| index_error(&e.to_string()))?;
+    if record.stream != stream
+        || record.offset != offset
+        || record.payload.len() as u64 != payload_len
+    {
+        return Err(index_error(
+            "session record frame disagrees with its admission",
+        ));
+    }
+    let previous: i64 = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |r| r.get(0))?;
+    let seq = previous
+        .checked_add(1)
+        .ok_or_else(|| index_error("session sequence overflow"))?;
+    conn.execute(
+        "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+        params![session_ref, seq, bytes],
+    )?;
+    index_session_record(conn, session_ref, seq as u64, &record)?;
+    conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, sql_u64(end)?])?;
+    Ok(SessionRecordAppend::Appended {
+        seq: seq as u64,
+        offset,
+        end_offset: end,
+    })
+}
+
+fn cut_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cut_load(conn: &rusqlite::Connection, id: [u8; 16]) -> rusqlite::Result<Option<CutRow>> {
+    let data: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT data FROM session_cuts WHERE cut_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    data.map(|v| serde_json::from_slice(&v).map_err(|e| index_error(&e.to_string())))
+        .transpose()
+}
+fn cut_save(conn: &rusqlite::Connection, row: &CutRow) -> rusqlite::Result<()> {
+    let data = serde_json::to_vec(row).map_err(|e| index_error(&e.to_string()))?;
+    conn.execute("INSERT INTO session_cuts(cut_id,data) VALUES(?1,?2) ON CONFLICT(cut_id) DO UPDATE SET data=excluded.data", params![row.cut_id, data])?;
+    Ok(())
+}
+fn cut_items(row: &CutRow) -> rusqlite::Result<Vec<engram_core::cut::CutItem>> {
+    engram_core::cut::decode_items(&row.items).map_err(|e| index_error(&e.to_string()))
+}
+fn cut_fence(
+    conn: &rusqlite::Connection,
+    session: [u8; 16],
+) -> rusqlite::Result<Option<([u8; 16], bool)>> {
+    let latch: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT cut_id FROM session_handed_off WHERE session_ref=?1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = latch {
+        return Ok(Some((
+            id.try_into().map_err(|_| index_error("bad cut latch"))?,
+            true,
+        )));
+    }
+    let mut q = conn.prepare("SELECT c.data FROM session_cuts c JOIN session_cut_containers i ON i.cut_id=c.cut_id WHERE i.session_ref=?1 ORDER BY c.cut_id")?;
+    for data in q.query_map(params![session], |r| r.get::<_, Vec<u8>>(0))? {
+        let row: CutRow =
+            serde_json::from_slice(&data?).map_err(|e| index_error(&e.to_string()))?;
+        if row.fenced && matches!(row.state, CutState::Pending | CutState::Published) {
+            return Ok(Some((row.cut_id, false)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+thread_local! { static CUT_ADMISSION_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
+fn cut_admission_interleave() {
+    #[cfg(test)]
+    CUT_ADMISSION_INTERLEAVE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+fn index_error(message: &str) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(message.to_owned())))
+}
+
+/// Write one WAL record's index row inside the caller's transaction, carrying
+/// the stream's running SHA-256 state forward from its previous row.
+///
+/// A stream is indexed only from offset 0. A record that does not continue
+/// the stream's last indexed end (a stream whose earlier records predate the
+/// index, or whose earlier records were never stored here) gets no row, and
+/// no later record of that stream can chain onto a stale state, because a
+/// stream's offsets only grow. A digest lookup then finds no row and reports
+/// the digest as unknown rather than wrong.
+fn index_session_record(
+    conn: &rusqlite::Connection,
+    session_ref: [u8; 16],
+    seq: u64,
+    frame: &engram_core::session_index::RecordFrame<'_>,
+) -> Result<(), rusqlite::Error> {
+    let previous = conn
+        .query_row(
+            "SELECT end_offset,sha_chaining,sha_tail FROM session_record_index
+             WHERE session_ref=?1 AND stream=?2 ORDER BY seq DESC LIMIT 1",
+            params![session_ref, frame.stream],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let mut running = match previous {
+        None if frame.offset == 0 => engram_core::session_index::RunningSha256::new(),
+        None => return Ok(()),
+        Some((end, _, _)) if end != frame.offset => return Ok(()),
+        Some((end, chaining, tail)) => {
+            let chaining: [u8; 32] = chaining
+                .try_into()
+                .map_err(|_| index_error("session index chaining value is malformed"))?;
+            engram_core::session_index::RunningSha256::from_parts(chaining, &tail, end)
+                .ok_or_else(|| index_error("session index running state is malformed"))?
+        }
+    };
+    running.update(frame.payload);
+    let end_offset =
+        i64::try_from(running.len()).map_err(|_| index_error("session stream offset overflow"))?;
+    conn.execute(
+        "INSERT INTO session_record_index(session_ref,seq,stream,start_offset,end_offset,sha_chaining,sha_tail)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            session_ref,
+            sql_u64(seq)?,
+            frame.stream,
+            sql_u64(frame.offset)?,
+            end_offset,
+            running.chaining_value(),
+            running.tail()
+        ],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1993,7 +2284,8 @@ pub struct PublishedHistory {
 }
 
 pub struct EngramStore {
-    inner: SqliteStore,
+    inner: std::sync::Arc<SqliteStore>,
+    enrollment_generation: Option<i64>,
 }
 
 /// A persisted dedup map read back from its chunk rows: the object id it was
@@ -2066,7 +2358,19 @@ impl EngramStore {
         let mut conflict = None;
         let inner = &self.inner;
         let result = inner.with_conn_fenced(|conn| {
-            let result = f(conn);
+            let result = (|| {
+                if let Some(expected) = self.enrollment_generation {
+                    let current: i64 = conn.query_row(
+                        "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if current != expected {
+                        return Err(store_conflict("enrollment_changed"));
+                    }
+                }
+                f(conn)
+            })();
             if let Err(error) = &result {
                 conflict = find_conflict(error);
             }
@@ -2101,7 +2405,32 @@ impl EngramStore {
                 outcome.recorded, outcome.chain_max
             );
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
+            enrollment_generation: None,
+        })
+    }
+
+    /// Bind background work to the current enrolment without holding a lock
+    /// across network calls. Every mutation through this handle checks the
+    /// captured generation inside its transaction, so a clear wins even when
+    /// the work has not loaded its first lease row yet. Re-scoping preserves
+    /// the original fence rather than adopting a later enrolment.
+    pub fn enrollment_scope(&self) -> Result<Self, EngramStoreError> {
+        let generation = match self.enrollment_generation {
+            Some(generation) => generation,
+            None => self.inner.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+            })?,
+        };
+        Ok(Self {
+            inner: std::sync::Arc::clone(&self.inner),
+            enrollment_generation: Some(generation),
+        })
     }
 
     /// Highest schema version carried by this binary, derived from the migration
@@ -3801,11 +4130,25 @@ impl EngramStore {
     /// Append one already-fsynced WAL record for a session. The SQLite
     /// writer lease serializes sequence allocation, so each accepted record
     /// receives the next contiguous sequence number.
+    ///
+    /// Bytes that start with the session record magic must be exactly one
+    /// record frame, and that record's index row is written in the same
+    /// transaction. Takeover verification appends records decoded from the
+    /// cloud through this method, so imported records are indexed too. Bytes
+    /// without the magic are not stream records and get no index row.
     pub fn append_session_wal(
         &self,
         session_ref: [u8; 16],
         bytes: &[u8],
     ) -> Result<u64, EngramStoreError> {
+        let frame = if bytes.starts_with(engram_core::session_index::RECORD_MAGIC) {
+            Some(
+                engram_core::session_index::parse_record_frame(bytes)
+                    .map_err(|error| EngramStoreError::InvalidData(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         self.with_conn_fenced(|conn| {
             let previous = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |row| {
                 row.get::<_, i64>(0)
@@ -3819,13 +4162,19 @@ impl EngramStore {
                 "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
                 params![session_ref, sql_u64(seq)?, bytes],
             )?;
+            if let Some(frame) = &frame {
+                index_session_record(conn, session_ref, seq, frame)?;
+            }
             Ok(seq)
         })
     }
 
-    /// Atomically compare a producer's byte cursor, append one framed record,
-    /// and advance its stream end. The callback frames the assigned offset;
-    /// pruning uploaded WAL payloads never changes these durable stream ends.
+    /// Atomically check that `from_offset` equals the stream's current end
+    /// (when given), append one framed record,
+    /// write its index row, and advance its stream end. The callback frames
+    /// the assigned offset; the frame must name this stream, that offset and
+    /// `payload_len` bytes. Pruning uploaded WAL payloads never changes these
+    /// durable stream ends or index rows.
     pub fn append_session_record(
         &self,
         session_ref: [u8; 16],
@@ -3840,16 +4189,393 @@ impl EngramStore {
             ));
         }
         self.with_conn_fenced(|conn| {
-            let offset = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![session_ref, stream], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
-            if from_offset.is_some_and(|from| from != offset) { return Ok(SessionRecordAppend::OffsetMismatch { expected_offset: offset }); }
-            let end_offset = offset.checked_add(payload_len).and_then(|end| i64::try_from(end).ok()).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session stream offset overflow"))))?;
-            let bytes = frame(offset).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error))))?;
-            let previous = conn.query_row(SESSION_WAL_HEAD_SQL, params![session_ref], |row| row.get::<_, i64>(0))?;
-            let seq = previous.checked_add(1).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session sequence overflow"))))?;
-            conn.execute("INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)", params![session_ref, seq, bytes])?;
-            conn.execute("INSERT INTO session_stream_offsets(session_ref,stream,end_offset) VALUES(?1,?2,?3) ON CONFLICT(session_ref,stream) DO UPDATE SET end_offset=excluded.end_offset", params![session_ref, stream, end_offset])?;
-            Ok(SessionRecordAppend::Appended { seq: seq as u64, offset, end_offset: end_offset as u64 })
+            append_record_conn(conn, session_ref, stream, from_offset, payload_len, &frame)
         })
+    }
+
+    /// Check whether a cut or earlier handoff blocks writes, and append the WAL
+    /// record with its index and stream end updates in one transaction. Cut
+    /// sealing cannot interleave these steps, so an append cannot slip past the
+    /// end fixed by a cut.
+    pub fn append_session_door_record(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        from_offset: u64,
+        payload_len: u64,
+        frame: impl Fn(u64) -> Result<Vec<u8>, String>,
+    ) -> Result<DoorAppend, EngramStoreError> {
+        if stream.is_empty() || stream.len() > 64 {
+            return Err(EngramStoreError::InvalidData(
+                "invalid session stream label".into(),
+            ));
+        }
+        cut_admission_interleave();
+        self.with_conn_fenced(|conn| {
+            if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {
+                return Ok(DoorAppend::Fenced { cut_id, handed_off });
+            }
+            append_record_conn(
+                conn,
+                session_ref,
+                stream,
+                Some(from_offset),
+                payload_len,
+                &frame,
+            )
+            .map(DoorAppend::Record)
+        })
+    }
+
+    pub fn session_cut_fence(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<([u8; 16], bool)>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| cut_fence(conn, session_ref))
+            .map_err(Into::into)
+    }
+
+    /// Record lease loss established by a verified cloud read (expired or held
+    /// by another device), and downgrade the matching lease row to local-only
+    /// in one transaction. A newer renewal or acquisition must remain unchanged.
+    pub fn record_cut_lease_loss(
+        &self,
+        expected: &LeaseRow,
+        term: u64,
+        token_hash: [u8; 32],
+        foreign: bool,
+    ) -> Result<bool, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            Ok(conn.execute("UPDATE lease_state SET state='local_only',classification_term=?2,classification_token_hash=?3,classification_cloud_durable=NULL,acquire_id=NULL,renewal_deadline_unix_ms=NULL,loss_cause=?4 WHERE session_ref=?1 AND state=?5 AND classification_term IS ?6 AND acquire_id IS ?7 AND renewal_deadline_unix_ms IS ?8 AND last_token_hash IS ?9 AND pub_ok=?10",params![expected.session_ref,sql_u64(term)?,token_hash,if foreign {"foreign_holder"} else {"expired"},expected.state.as_str(),expected.classification_term.map(sql_u64).transpose()?,expected.acquire_id,expected.renewal_deadline_unix_ms.map(sql_u64).transpose()?,expected.last_token_hash,expected.pub_ok.as_str()])?==1)
+        })
+    }
+
+    pub fn session_cut(&self, id: [u8; 16]) -> Result<Option<CutRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| cut_load(conn, id))
+            .map_err(Into::into)
+    }
+    pub fn session_cuts(&self) -> Result<Vec<CutRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut q = conn.prepare("SELECT data FROM session_cuts ORDER BY cut_id")?;
+                let rows = q
+                    .query_map([], |r| {
+                        let data: Vec<u8> = r.get(0)?;
+                        serde_json::from_slice(&data).map_err(|e| index_error(&e.to_string()))
+                    })?
+                    .collect();
+                rows
+            })
+            .map_err(Into::into)
+    }
+
+    /// Resolve reused cut IDs before checking current stream ends and digests;
+    /// insert a new cut and perform those checks in one writer transaction.
+    /// Serializing this transaction with record admission fixes the named ends
+    /// and blocks further container appends.
+    pub fn seal_session_cut(
+        &self,
+        id: [u8; 16],
+        items: &[engram_core::cut::CutItem],
+        author: [u8; 16],
+    ) -> Result<CutOutcome, EngramStoreError> {
+        let encoded = engram_core::cut::encode_items(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            if let Some(row) = cut_load(conn, id)? { return Ok(if row.digest == digest && row.local { CutOutcome::Row(row) } else { CutOutcome::refused("id_reused") }); }
+            for item in items {
+                let end: Option<i64> = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref, item.stream], |r| r.get(0)).optional()?;
+                let fail = |code: &str| CutOutcome::Refused { code: code.into(), session_ref: Some(item.session_ref), stream: Some(item.stream.clone()), end: end.map(|v| v as u64) };
+                let Some(end) = end else { return Ok(fail("cut_item_unknown")); };
+                if end as u64 != item.end_offset { return Ok(fail("cut_end_mismatch")); }
+                let state: Option<(Vec<u8>,Vec<u8>)> = conn.query_row("SELECT sha_chaining,sha_tail FROM session_record_index WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1", params![item.session_ref, item.stream, end], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let Some((chaining,tail)) = state else { return Ok(fail("cut_item_unknown")); };
+                let running = engram_core::session_index::RunningSha256::from_parts(chaining.try_into().map_err(|_| index_error("bad chaining"))?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
+                if running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); }
+            }
+            let row = CutRow { cut_id: id, items: encoded.clone(), digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new() };
+            cut_save(conn, &row)?;
+            for item in items { conn.execute("INSERT OR IGNORE INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,item.session_ref])?; }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Recheck local stream ends, including ends imported from cloud during lease
+    /// acquisition, before upload and when reserving the manifest write; an
+    /// advanced stream end makes the sealed cut stale.
+    pub fn prepare_session_cut(
+        &self,
+        id: [u8; 16],
+        publish: bool,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn,id)? else { return Ok(CutOutcome::refused("not_found")); };
+            if row.state != CutState::Pending { return Ok(CutOutcome::Row(row)); }
+            for item in cut_items(&row)? {
+                let end: i64 = conn.query_row("SELECT end_offset FROM session_stream_offsets WHERE session_ref=?1 AND stream=?2", params![item.session_ref,item.stream], |r| r.get(0))?;
+                if end as u64 != item.end_offset {
+                    row.state = CutState::Failed; row.fenced = false;
+                    row.failure = Some(serde_json::json!({"sessionRef":cut_hex(&item.session_ref),"code":"cut_end_stale","stream":item.stream,"endOffset":end}).to_string());
+                    cut_save(conn,&row)?; return Ok(CutOutcome::Row(row));
+                }
+            }
+            if publish { row.publish_sent = true; cut_save(conn,&row)?; }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// The cut states published, aborted and failed cannot replace one another,
+    /// so a late manifest PUT reply cannot undo an abort.
+    pub fn resolve_session_cut(
+        &self,
+        id: [u8; 16],
+        state: CutState,
+        failure: Option<String>,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if row.state == CutState::Pending && state != CutState::Pending {
+                row.state = state;
+                row.failure = failure.clone();
+                if matches!(state, CutState::Aborted | CutState::Failed) {
+                    row.fenced = false;
+                }
+                cut_save(conn, &row)?;
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Aborting a cut whose manifest write was reserved requires a cloud worker
+    /// receipt, since the write may already have committed. A cut aborted before
+    /// that reservation needs no cloud write.
+    pub fn abort_session_cut(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            if !row.local {
+                return Ok(CutOutcome::refused("not_found"));
+            }
+            if !row.handoff.is_empty() {
+                return Ok(CutOutcome::refused("cut_handoff_started"));
+            }
+            for item in cut_items(&row)? {
+                let loss: Option<String> = conn
+                    .query_row(
+                        "SELECT loss_cause FROM lease_state WHERE session_ref=?1",
+                        params![item.session_ref],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let latch: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_handed_off WHERE session_ref=?1)",
+                    params![item.session_ref],
+                    |r| r.get(0),
+                )?;
+                if latch || loss.as_deref() == Some("foreign_holder") {
+                    return Ok(CutOutcome::refused("cut_handoff_started"));
+                }
+            }
+            if row.state == CutState::Pending && row.publish_sent {
+                return Ok(CutOutcome::Row(row));
+            }
+            if row.state != CutState::Failed {
+                if row.state == CutState::Pending {
+                    row.state = CutState::Aborted;
+                }
+                row.abort_requested = true;
+                row.fenced = false;
+                cut_save(conn, &row)?;
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    pub fn start_cut_handoff(&self, id: [u8; 16]) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn,id)? else { return Ok(CutOutcome::refused("not_found")); };
+            if !row.local { return Ok(CutOutcome::refused("not_found")); }
+            if row.state != CutState::Published { return Ok(CutOutcome::refused("cut_not_published")); }
+            if row.abort_requested { return Ok(CutOutcome::refused("cut_handoff_started")); }
+            for item in cut_items(&row)? {
+                let session = cut_hex(&item.session_ref);
+                if let Some(status) = row.handoff.get_mut(&session) {
+                    if status.starts_with("failed:") { *status = "in_progress".into(); }
+                } else {
+                    row.handoff.insert(session,"in_progress".into());
+                    conn.execute("INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",params![item.session_ref,id])?;
+                }
+            }
+            row.fenced = false; cut_save(conn,&row)?;
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Persist the incoming manifest, already signature-verified by the caller,
+    /// and each container's takeover job before network I/O. The saved jobs let
+    /// lease acquisition and cloud-record import resume after restart.
+    pub fn start_cut_takeover(
+        &self,
+        id: [u8; 16],
+        items: &[engram_core::cut::CutItem],
+        author: [u8; 16],
+    ) -> Result<CutOutcome, EngramStoreError> {
+        let encoded = engram_core::cut::encode_items(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        let digest = engram_core::cut::items_digest(items)
+            .map_err(|e| EngramStoreError::InvalidData(e.to_string()))?;
+        self.with_conn_fenced(|conn| {
+            if let Some(row) = cut_load(conn, id)? {
+                return Ok(if row.local {
+                    CutOutcome::refused("invalid_request")
+                } else if row.digest != digest {
+                    CutOutcome::refused("id_reused")
+                } else {
+                    CutOutcome::Row(row)
+                });
+            }
+            let takeover = items
+                .iter()
+                .map(|i| (cut_hex(&i.session_ref), "in_progress".into()))
+                .collect();
+            let row = CutRow {
+                cut_id: id,
+                items: encoded.clone(),
+                digest,
+                author,
+                local: false,
+                state: CutState::Published,
+                publish_sent: false,
+                fenced: false,
+                abort_requested: false,
+                failure: None,
+                handoff: BTreeMap::new(),
+                takeover,
+            };
+            cut_save(conn, &row)?;
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Compare the previous per-container result so late retries cannot rewind it.
+    pub fn advance_cut_move(
+        &self,
+        id: [u8; 16],
+        takeover: bool,
+        session: [u8; 16],
+        previous: &str,
+        next: &str,
+    ) -> Result<CutOutcome, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let Some(mut row) = cut_load(conn, id)? else {
+                return Ok(CutOutcome::refused("not_found"));
+            };
+            let key = cut_hex(&session);
+            let progress = if takeover {
+                &mut row.takeover
+            } else {
+                &mut row.handoff
+            };
+            if progress.get(&key).is_some_and(|v| v == previous)
+                && !matches!(previous, "taken" | "released" | "taken_over")
+            {
+                progress.insert(key, next.into());
+                cut_save(conn, &row)?;
+            }
+            Ok(CutOutcome::Row(row))
+        })
+    }
+
+    /// Only a signature-verified incoming cut may clear the per-container handoff
+    /// latches, which reject local appends after handoff. Clearing them allows
+    /// the containers to be written here again after a move back.
+    pub fn accept_cut_containers(
+        &self,
+        items: &[engram_core::cut::CutItem],
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.with_conn_fenced(|conn| {
+            let mut lifted = Vec::new();
+            for item in items {
+                if conn.execute(
+                    "DELETE FROM session_handed_off WHERE session_ref=?1",
+                    params![item.session_ref],
+                )? != 0
+                {
+                    lifted.push(item.session_ref);
+                }
+            }
+            Ok(lifted)
+        })
+    }
+
+    /// SHA-256 over `stream`'s bytes `[0, end_offset)`, finished from the
+    /// running state stored with the first record that ends at `end_offset`.
+    /// Reads no WAL payload, so it answers after payloads are pruned. `None`
+    /// means the index has no record ending exactly there.
+    pub fn session_stream_digest(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        end_offset: u64,
+    ) -> Result<Option<SessionStreamDigest>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT seq,sha_chaining,sha_tail FROM session_record_index
+                 WHERE session_ref=?1 AND stream=?2 AND end_offset=?3 ORDER BY seq LIMIT 1",
+                params![session_ref, stream, sql_u64(end_offset)?],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        let Some((seq, chaining, tail)) = row else {
+            return Ok(None);
+        };
+        let chaining: [u8; 32] = chaining.try_into().map_err(|_| {
+            EngramStoreError::InvalidData("session index chaining value is malformed".into())
+        })?;
+        let running =
+            engram_core::session_index::RunningSha256::from_parts(chaining, &tail, end_offset)
+                .ok_or_else(|| {
+                    EngramStoreError::InvalidData("session index running state is malformed".into())
+                })?;
+        Ok(Some(SessionStreamDigest {
+            seq,
+            digest: running.finish(),
+        }))
+    }
+
+    /// Last indexed stream end covered by the confirmed token's WAL sequence.
+    /// A missing or broken index chain (including records written before the
+    /// per-record index was introduced in migration 49)
+    /// yields `None` or the last indexed end, possibly below true coverage.
+    /// This never infers coverage from pruned payloads or another stream.
+    pub fn session_stream_covered_offset(
+        &self,
+        session_ref: [u8; 16],
+        stream: &str,
+        last_seq: u64,
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3",
+                params![session_ref, stream, sql_u64(last_seq)?],
+                |row| Ok(row.get::<_, Option<i64>>(0)?.map(|end| end as u64)),
+            )
+        }).map_err(Into::into)
     }
 
     pub fn session_stream_offsets(
@@ -5153,6 +5879,13 @@ impl EngramStore {
     /// must survive has to satisfy `STORE_OWNED_TABLE_PREFIX` explicitly.
     pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
         self.with_conn_fenced(|conn| {
+            let generation: i64 = conn.query_row(
+                "SELECT enrollment_generation FROM generation_seq_watermark WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let next_generation = generation.checked_add(1)
+                .ok_or_else(|| store_conflict("enrollment_generation_exhausted"))?;
             let mut tables = Vec::new();
             {
                 let mut statement = conn.prepare(
@@ -5177,10 +5910,10 @@ impl EngramStore {
             // account does not have.
             conn.execute(
                 &format!(
-                    "INSERT INTO {UNENROLL_FLOORED_TABLE}(id,reserved_through) VALUES(1,0)
-                     ON CONFLICT(id) DO UPDATE SET reserved_through=0"
+                    "INSERT INTO {UNENROLL_FLOORED_TABLE}(id,reserved_through,enrollment_generation) VALUES(1,0,?1)
+                     ON CONFLICT(id) DO UPDATE SET reserved_through=0,enrollment_generation=excluded.enrollment_generation"
                 ),
-                [],
+                params![next_generation],
             )?;
             conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
             Ok(())
@@ -5244,6 +5977,19 @@ impl EngramStore {
                 [],
             )?;
             conn.execute("DELETE FROM pending_purge WHERE id=1", [])?;
+            // Cut rows, their container index and the handed-off latches all
+            // describe coordination with the cloud: manifests, abort receipts,
+            // and leases moved to another device. A completed purge deleted
+            // every one of those, so a surviving latch would refuse local
+            // admits forever and a surviving coverage or movement job would
+            // chase a cut that no longer exists. Deleting the rows abandons
+            // such a job: each cut mutation reloads its row and stops with
+            // not_found once the row is gone. The session WAL and its record
+            // index stay, because they are this device's own data and remain
+            // readable in local-only mode.
+            for table in CUT_COORDINATION_TABLES {
+                conn.execute(&format!("DELETE FROM {table}"), [])?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -5499,6 +6245,534 @@ impl EngramStore {
 mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend};
+
+    fn cut_fixture(s: &EngramStore, session: [u8; 16]) -> engram_core::cut::CutItem {
+        s.append_session_record(
+            session,
+            "reserved:mc",
+            Some(0),
+            3,
+            esr("reserved:mc", b"abc"),
+        )
+        .unwrap();
+        engram_core::cut::CutItem {
+            session_ref: session,
+            stream: "reserved:mc".into(),
+            end_offset: 3,
+            digest: one_pass_sha256(b"abc"),
+        }
+    }
+    fn cut_row(outcome: CutOutcome) -> CutRow {
+        let CutOutcome::Row(row) = outcome else {
+            panic!("expected cut row: {outcome:?}")
+        };
+        row
+    }
+    fn cut_code(outcome: CutOutcome) -> String {
+        let CutOutcome::Refused { code, .. } = outcome else {
+            panic!("expected refusal")
+        };
+        code
+    }
+
+    #[test]
+    fn cut_seal_checks_and_insert_survive_restart_atomically() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        let mut wrong = item.clone();
+        wrong.digest = [0; 32];
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[wrong], [2; 16]).unwrap()),
+            "cut_digest_mismatch"
+        );
+        let mut wrong = item.clone();
+        wrong.end_offset = 2;
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[wrong], [2; 16]).unwrap()),
+            "cut_end_mismatch"
+        );
+        let mut wrong = item.clone();
+        wrong.stream = "reserved:missing".into();
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[wrong], [2; 16]).unwrap()),
+            "cut_item_unknown"
+        );
+        s.inner.with_conn(|c|c.execute_batch("CREATE TRIGGER fail_cut_container BEFORE INSERT ON session_cut_containers BEGIN SELECT RAISE(ABORT,'test rollback'); END;")).unwrap();
+        assert!(s
+            .seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+            .is_err());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(s.session_cut([9; 16]).unwrap().is_none());
+        assert!(s.session_cut_fence(item.session_ref).unwrap().is_none());
+        s.inner
+            .with_conn(|c| c.execute_batch("DROP TRIGGER fail_cut_container"))
+            .unwrap();
+        let sealed = cut_row(
+            s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+                .unwrap(),
+        );
+        assert_eq!(sealed.state, CutState::Pending);
+        s.append_session_wal(item.session_ref, &esr("reserved:mc", b"d")(3).unwrap())
+            .unwrap();
+        s.import_session_stream_offsets(
+            item.session_ref,
+            &BTreeMap::from([("reserved:mc".into(), 4)]),
+        )
+        .unwrap();
+        assert_eq!(
+            cut_row(
+                s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+                    .unwrap()
+            ),
+            sealed,
+            "reseal must check idempotency before current ends"
+        );
+        let mut different = item;
+        different.end_offset = 4;
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[different], [2; 16]).unwrap()),
+            "id_reused"
+        );
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(s.session_cut([9; 16]).unwrap(), Some(sealed));
+        assert_eq!(
+            s.session_cut_fence([1; 16]).unwrap(),
+            Some(([9; 16], false))
+        );
+    }
+
+    #[test]
+    fn cut_pending_handoff_lookup_and_append_are_fenced() {
+        for turn in 0..32u8 {
+            let (dir, s) = store();
+            let session = [turn; 16];
+            let item = cut_fixture(&s, session);
+            let s = std::sync::Arc::new(s);
+            let (paused, wait) = std::sync::mpsc::channel();
+            let (resume, continued) = std::sync::mpsc::channel();
+            let admitting = std::sync::Arc::clone(&s);
+            let thread = std::thread::spawn(move || {
+                CUT_ADMISSION_INTERLEAVE.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        paused.send(()).unwrap();
+                        continued.recv().unwrap();
+                    }))
+                });
+                admitting
+                    .append_session_door_record(
+                        session,
+                        "reserved:mc",
+                        3,
+                        1,
+                        esr("reserved:mc", b"d"),
+                    )
+                    .unwrap()
+            });
+            wait.recv().unwrap();
+            assert_eq!(
+                cut_row(s.seal_session_cut([99; 16], &[item], [2; 16]).unwrap()).state,
+                CutState::Pending
+            );
+            resume.send(()).unwrap();
+            assert_eq!(
+                thread.join().unwrap(),
+                DoorAppend::Fenced {
+                    cut_id: [99; 16],
+                    handed_off: false
+                },
+                "seal pending must never coexist with an appended record"
+            );
+            drop(s);
+            let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+            assert_eq!(s.session_stream_offsets(session).unwrap()["reserved:mc"], 3);
+            assert_eq!(s.session_wal_watermark(session).unwrap(), 1);
+            assert_eq!(index_rows(&s, session).len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        assert!(matches!(
+            s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::Record(SessionRecordAppend::Appended { .. })
+        ));
+        assert_eq!(
+            cut_code(s.seal_session_cut([9; 16], &[item], [2; 16]).unwrap()),
+            "cut_end_mismatch"
+        );
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(s.session_stream_offsets([1; 16]).unwrap()["reserved:mc"], 4);
+        assert!(s.session_cut([9; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn cut_publish_reservation_abort_and_stale_end_are_conditional() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        assert_eq!(
+            cut_row(s.abort_session_cut([9; 16]).unwrap()).state,
+            CutState::Aborted
+        );
+        assert!(
+            !cut_row(s.prepare_session_cut([9; 16], true).unwrap()).publish_sent,
+            "aborted cuts must not reserve a PUT"
+        );
+        for state in [CutState::Published, CutState::Failed] {
+            assert_eq!(
+                cut_row(s.resolve_session_cut([9; 16], state, None).unwrap()).state,
+                CutState::Aborted,
+                "late publication must not overwrite abort"
+            );
+        }
+        s.seal_session_cut([8; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        assert!(cut_row(s.prepare_session_cut([8; 16], true).unwrap()).publish_sent);
+        assert_eq!(
+            cut_row(s.abort_session_cut([8; 16]).unwrap()).state,
+            CutState::Pending,
+            "sent cuts require receipt reconciliation"
+        );
+        s.resolve_session_cut([8; 16], CutState::Published, None)
+            .unwrap();
+        let aborted_move = cut_row(s.abort_session_cut([8; 16]).unwrap());
+        assert!(aborted_move.abort_requested && !aborted_move.fenced);
+        s.seal_session_cut([7; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        s.append_session_wal([1; 16], &esr("reserved:mc", b"d")(3).unwrap())
+            .unwrap();
+        s.import_session_stream_offsets([1; 16], &BTreeMap::from([("reserved:mc".into(), 4)]))
+            .unwrap();
+        let stale = cut_row(s.prepare_session_cut([7; 16], true).unwrap());
+        assert_eq!(stale.state, CutState::Failed);
+        assert!(stale.failure.unwrap().contains("cut_end_stale"));
+        assert!(!stale.publish_sent && !stale.fenced);
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.session_cut([9; 16]).unwrap().unwrap().state,
+            CutState::Aborted
+        );
+        assert_eq!(s.session_cut([8; 16]).unwrap().unwrap(), aborted_move);
+        assert_eq!(
+            s.session_cut([7; 16]).unwrap().unwrap().state,
+            CutState::Failed
+        );
+    }
+
+    #[test]
+    fn cut_move_latches_and_progress_survive_restart() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        assert_eq!(cut_code(s.start_cut_handoff([9; 16]).unwrap()), "not_found");
+        s.seal_session_cut([9; 16], std::slice::from_ref(&item), [2; 16])
+            .unwrap();
+        assert_eq!(
+            cut_code(s.start_cut_handoff([9; 16]).unwrap()),
+            "cut_not_published"
+        );
+        s.resolve_session_cut([9; 16], CutState::Published, None)
+            .unwrap();
+        s.inner.with_conn(|c|c.execute_batch("CREATE TRIGGER fail_latch BEFORE INSERT ON session_handed_off BEGIN SELECT RAISE(ABORT,'test rollback'); END;")).unwrap();
+        assert!(s.start_cut_handoff([9; 16]).is_err());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(s.session_cut([9; 16]).unwrap().unwrap().handoff.is_empty());
+        assert_eq!(
+            s.session_cut_fence([1; 16]).unwrap(),
+            Some(([9; 16], false))
+        );
+        s.inner
+            .with_conn(|c| c.execute_batch("DROP TRIGGER fail_latch"))
+            .unwrap();
+        s.start_cut_handoff([9; 16]).unwrap();
+        assert_eq!(
+            cut_code(s.abort_session_cut([9; 16]).unwrap()),
+            "cut_handoff_started"
+        );
+        assert_eq!(
+            s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::Fenced {
+                cut_id: [9; 16],
+                handed_off: true
+            }
+        );
+        s.advance_cut_move([9; 16], false, [1; 16], "in_progress", "taken_over")
+            .unwrap();
+        s.advance_cut_move([9; 16], false, [1; 16], "taken_over", "failed:unavailable")
+            .unwrap();
+        assert_eq!(
+            cut_code(
+                s.start_cut_takeover([9; 16], std::slice::from_ref(&item), [2; 16])
+                    .unwrap()
+            ),
+            "invalid_request"
+        );
+        s.start_cut_takeover([8; 16], std::slice::from_ref(&item), [3; 16])
+            .unwrap();
+        s.advance_cut_move([8; 16], true, [1; 16], "in_progress", "taken")
+            .unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.session_cut([9; 16]).unwrap().unwrap().handoff[&cut_hex(&[1; 16])],
+            "taken_over"
+        );
+        assert_eq!(
+            s.session_cut([8; 16]).unwrap().unwrap().takeover[&cut_hex(&[1; 16])],
+            "taken"
+        );
+        assert_eq!(
+            s.accept_cut_containers(std::slice::from_ref(&item))
+                .unwrap(),
+            vec![[1; 16]]
+        );
+        assert!(s.accept_cut_containers(&[item]).unwrap().is_empty());
+        s.start_cut_handoff([9; 16]).unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert!(
+            s.session_cut_fence([1; 16]).unwrap().is_none(),
+            "an old completed handoff must not re-latch after accept"
+        );
+        assert_eq!(s.session_stream_offsets([1; 16]).unwrap()["reserved:mc"], 3);
+    }
+
+    #[test]
+    fn cut_foreign_loss_and_abort_refusal_survive_restart() {
+        let (dir, s) = store();
+        let item = cut_fixture(&s, [1; 16]);
+        let lease = LeaseRow {
+            session_ref: [1; 16],
+            state: LeaseState::Active,
+            classification_term: Some(3),
+            classification_token_hash: Some([1; 32]),
+            classification_cloud_durable: Some(true),
+            last_token_hash: Some([1; 32]),
+            acquire_id: None,
+            pub_ok: LeasePubOk::Ok,
+            renewal_deadline_unix_ms: Some(5),
+            ack_through_seq: 0,
+        };
+        s.put_lease_state(&lease).unwrap();
+        s.seal_session_cut([9; 16], &[item], [2; 16]).unwrap();
+        assert!(s.record_cut_lease_loss(&lease, 4, [5; 32], true).unwrap());
+        assert!(!s.record_cut_lease_loss(&lease, 3, [1; 32], false).unwrap());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.get_lease_state([1; 16]).unwrap().unwrap().state,
+            LeaseState::LocalOnly
+        );
+        assert_eq!(
+            s.lease_loss_cause([1; 16]).unwrap(),
+            Some(LeaseLossCause::ForeignHolder)
+        );
+        assert_eq!(
+            cut_code(s.abort_session_cut([9; 16]).unwrap()),
+            "cut_handoff_started"
+        );
+    }
+
+    #[test]
+    fn unenroll_generation_is_transactional_and_survives_restart() {
+        let (dir, s) = store();
+        let old = s.enrollment_scope().unwrap();
+        let lease = LeaseRow {
+            session_ref: [1; 16],
+            state: LeaseState::LocalOnly,
+            classification_term: None,
+            classification_token_hash: None,
+            classification_cloud_durable: None,
+            last_token_hash: None,
+            acquire_id: None,
+            pub_ok: LeasePubOk::Ok,
+            renewal_deadline_unix_ms: None,
+            ack_through_seq: 0,
+        };
+        s.inner.with_conn(|conn| conn.execute_batch(
+            "CREATE TRIGGER refuse_clear BEFORE DELETE ON generation_seq_watermark BEGIN SELECT RAISE(ABORT,'injected clear failure'); END;"
+        )).unwrap();
+        assert!(s.clear_for_unenroll().is_err());
+        old.initialize_lease_state(&lease).unwrap();
+        s.inner
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_clear"))
+            .unwrap();
+        s.clear_for_unenroll().unwrap();
+        assert!(matches!(
+            old.initialize_lease_state(&lease),
+            Err(EngramStoreError::Conflict(StoreConflict {
+                reason: "enrollment_changed"
+            }))
+        ));
+        assert!(s.get_lease_state(lease.session_ref).unwrap().is_none());
+        let fresh = s.enrollment_scope().unwrap();
+        fresh.initialize_lease_state(&lease).unwrap();
+        let generation = fresh.enrollment_generation.unwrap();
+        assert_eq!(generation, old.enrollment_generation.unwrap() + 1);
+        drop(fresh);
+        drop(old);
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(
+            s.enrollment_scope().unwrap().enrollment_generation,
+            Some(generation)
+        );
+        assert_eq!(
+            s.get_lease_state(lease.session_ref).unwrap().unwrap(),
+            lease
+        );
+    }
+
+    /// Row counts for the participant byte-stream, cut and per-container handoff
+    /// tables, keyed by table.
+    fn session_door_counts(s: &EngramStore) -> BTreeMap<&'static str, i64> {
+        [
+            "session_record_index",
+            "session_wal_records",
+            "session_stream_offsets",
+            "session_cuts",
+            "session_cut_containers",
+            "session_handed_off",
+        ]
+        .into_iter()
+        .map(|table| {
+            let count = s
+                .inner
+                .with_conn(|conn| {
+                    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                })
+                .unwrap();
+            (table, count)
+        })
+        .collect()
+    }
+
+    /// Populate participant byte-stream and cut coordination tables for two
+    /// sessions: indexed WAL records; a published cut with an outgoing handoff
+    /// job and a per-container latch blocking appends on session 1; a pending
+    /// cut with its manifest write reserved on session 2; and an incoming
+    /// takeover job.
+    fn populate_session_door(
+        s: &EngramStore,
+    ) -> (engram_core::cut::CutItem, engram_core::cut::CutItem) {
+        let first = cut_fixture(s, [1; 16]);
+        let second = cut_fixture(s, [2; 16]);
+        s.seal_session_cut([9; 16], std::slice::from_ref(&first), [3; 16])
+            .unwrap();
+        s.resolve_session_cut([9; 16], CutState::Published, None)
+            .unwrap();
+        s.start_cut_handoff([9; 16]).unwrap();
+        s.seal_session_cut([7; 16], std::slice::from_ref(&second), [3; 16])
+            .unwrap();
+        assert!(cut_row(s.prepare_session_cut([7; 16], true).unwrap()).publish_sent);
+        s.start_cut_takeover([8; 16], std::slice::from_ref(&first), [4; 16])
+            .unwrap();
+        let counts = session_door_counts(s);
+        assert!(
+            counts.values().all(|n| *n > 0),
+            "the fixture must populate every session-door table: {counts:?}"
+        );
+        assert_eq!(s.session_cut_fence([1; 16]).unwrap(), Some(([9; 16], true)));
+        (first, second)
+    }
+
+    /// Re-enrolment under the same account or another one must not reuse the
+    /// previous account's participant records, stream indexes/offsets, cut jobs
+    /// or per-container handoff latches. Stale cuts or latches would reject new
+    /// appends, jobs could resume under the wrong account, and an old stream hash
+    /// could attach new bytes to old history.
+    #[test]
+    fn unenroll_clears_every_session_door_table_across_restart() {
+        let (dir, s) = store();
+        let (item, _) = populate_session_door(&s);
+
+        s.clear_for_unenroll().unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+
+        let counts = session_door_counts(&s);
+        assert!(
+            counts.values().all(|n| *n == 0),
+            "session-door state survived an unenrolment: {counts:?}"
+        );
+        assert!(s.session_cuts().unwrap().is_empty());
+        assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
+        assert_eq!(s.session_cut_fence([2; 16]).unwrap(), None);
+        // The stream starts again at offset 0 and is indexed afresh, so the
+        // same cut id seals as a new cut rather than answering id_reused.
+        assert_eq!(
+            s.append_session_door_record([1; 16], "reserved:mc", 0, 3, esr("reserved:mc", b"abc"))
+                .unwrap(),
+            DoorAppend::Record(SessionRecordAppend::Appended {
+                seq: 1,
+                offset: 0,
+                end_offset: 3
+            })
+        );
+        assert_eq!(
+            cut_row(s.seal_session_cut([9; 16], &[item], [5; 16]).unwrap()).author,
+            [5; 16]
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A completed purge drops the cloud-coordination rows in the same
+    /// transaction that records the purge, and keeps the session WAL and its
+    /// record index, which local-only mode still reads and seals from.
+    #[test]
+    fn purge_completion_drops_cut_coordination_and_keeps_local_session_data() {
+        let (dir, s) = store();
+        let (_, second) = populate_session_door(&s);
+        let before = session_door_counts(&s);
+        s.put_pending_purge(PendingPurge {
+            account_id: [6; 16],
+        })
+        .unwrap();
+
+        s.complete_pending_purge([6; 16]).unwrap();
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+
+        assert!(s.cloud_purged().unwrap());
+        let after = session_door_counts(&s);
+        for table in CUT_COORDINATION_TABLES {
+            assert_eq!(after[table], 0, "{table} survived a completed purge");
+        }
+        for table in [
+            "session_record_index",
+            "session_wal_records",
+            "session_stream_offsets",
+        ] {
+            assert_eq!(after[table], before[table], "{table} is local data");
+        }
+        assert_eq!(s.session_cut_fence([1; 16]).unwrap(), None);
+        assert_eq!(
+            s.append_session_door_record([1; 16], "reserved:mc", 3, 1, esr("reserved:mc", b"d"))
+                .unwrap(),
+            DoorAppend::Record(SessionRecordAppend::Appended {
+                seq: 2,
+                offset: 3,
+                end_offset: 4
+            })
+        );
+        assert!(s
+            .session_stream_digest([1; 16], "reserved:mc", 3)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            cut_row(s.seal_session_cut([7; 16], &[second], [5; 16]).unwrap()).author,
+            [5; 16]
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sqlite_default_memstatus_is_disabled() {
@@ -7277,7 +8551,7 @@ mod tests {
         let (dir, s) = store();
         let session = [0xA8; 16];
         assert_eq!(
-            s.append_session_record(session, "host", Some(0), 3, |_| Ok(b"one".to_vec()))
+            s.append_session_record(session, "host", Some(0), 3, esr("host", b"one"))
                 .unwrap(),
             SessionRecordAppend::Appended {
                 seq: 1,
@@ -7292,9 +8566,9 @@ mod tests {
             3,
             "the local append survives without an upload"
         );
-        s.append_session_record(session, "mc", Some(0), 4, |_| Ok(b"snap".to_vec()))
+        s.append_session_record(session, "mc", Some(0), 4, esr("mc", b"snap"))
             .unwrap();
-        s.append_session_record(session, "host", Some(3), 3, |_| Ok(b"two".to_vec()))
+        s.append_session_record(session, "host", Some(3), 3, esr("host", b"two"))
             .unwrap();
         s.put_writer_uploaded_through(session, 3).unwrap();
         let mut plan = sample_fold_plan();
@@ -7317,7 +8591,7 @@ mod tests {
             std::collections::BTreeMap::from([("host".into(), 6), ("mc".into(), 4)])
         );
         assert_eq!(
-            s.append_session_record(session, "host", Some(6), 1, |_| Ok(b"x".to_vec()))
+            s.append_session_record(session, "host", Some(6), 1, esr("host", b"x"))
                 .unwrap(),
             SessionRecordAppend::Appended {
                 seq: 4,
@@ -7333,12 +8607,368 @@ mod tests {
         let session = [0xA9; 16];
         s.inner.with_conn_fenced(|conn| conn.execute_batch("CREATE TRIGGER refuse_stream_offset BEFORE INSERT ON session_stream_offsets BEGIN SELECT RAISE(ABORT, 'injected stream offset failure'); END")).unwrap();
         assert!(s
-            .append_session_record(session, "host", Some(0), 3, |_| Ok(b"one".to_vec()))
+            .append_session_record(session, "host", Some(0), 3, esr("host", b"one"))
             .is_err());
         assert!(s.session_stream_offsets(session).unwrap().is_empty());
         assert!(
             session_wal_rows(&s, session).is_empty(),
             "failure writing the offset must roll back the record too"
+        );
+    }
+
+    /// Frame a payload the way the module's session record encoder does.
+    fn esr(stream: &str, payload: &[u8]) -> impl Fn(u64) -> Result<Vec<u8>, String> {
+        let (stream, payload) = (stream.to_owned(), payload.to_vec());
+        move |offset| {
+            engram_core::session_index::encode_record_frame(&stream, offset, &payload)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn index_rows(s: &EngramStore, session_ref: [u8; 16]) -> Vec<(u64, String, u64, u64)> {
+        s.inner
+            .with_conn(|conn| {
+                conn.prepare(
+                    "SELECT seq,stream,start_offset,end_offset FROM session_record_index
+                     WHERE session_ref=?1 ORDER BY seq",
+                )?
+                .query_map(params![session_ref], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, i64>(3)? as u64,
+                    ))
+                })?
+                .collect()
+            })
+            .unwrap()
+    }
+
+    /// The digest the index must reproduce, hashed in one pass over the
+    /// original bytes. engram-core's own tests check this one-pass hash
+    /// against the `sha2` crate, so here it serves as the reference.
+    fn one_pass_sha256(bytes: &[u8]) -> [u8; 32] {
+        let mut running = engram_core::session_index::RunningSha256::new();
+        running.update(bytes);
+        running.finish()
+    }
+
+    fn prune_all_uploaded(s: &EngramStore, session: [u8; 16], through: u64) {
+        s.put_writer_uploaded_through(session, through).unwrap();
+        let mut plan = sample_fold_plan();
+        plan.covered_through = through;
+        plan.last_seq = through;
+        plan.retention_floor = through + 1;
+        s.put_writer_fold_plan(session, &plan, &[]).unwrap();
+        s.complete_writer_fold_plan(session, plan.token_header_hash)
+            .unwrap();
+        assert!(session_wal_rows(s, session).is_empty(), "payloads pruned");
+    }
+
+    #[test]
+    fn covered_stream_end_survives_pruning_and_is_isolated() {
+        let (_dir, s) = store();
+        let session = [0xC8; 16];
+        s.append_session_record(session, "reserved:a", Some(0), 3, esr("reserved:a", b"abc"))
+            .unwrap();
+        s.append_session_record(
+            session,
+            "reserved:b",
+            Some(0),
+            6,
+            esr("reserved:b", b"abcdef"),
+        )
+        .unwrap();
+        s.append_session_record(session, "reserved:a", Some(3), 2, esr("reserved:a", b"de"))
+            .unwrap();
+        prune_all_uploaded(&s, session, 3);
+        assert_eq!(
+            s.session_stream_covered_offset(session, "reserved:a", 2)
+                .unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            s.session_stream_covered_offset(session, "reserved:a", 3)
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            s.session_stream_covered_offset(session, "reserved:b", 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            s.session_stream_covered_offset(session, "absent", 3)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            s.session_stream_covered_offset([0xC9; 16], "reserved:a", 3)
+                .unwrap(),
+            None
+        );
+        let plan: String = s.inner.with_conn(|conn| conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT MAX(end_offset) FROM session_record_index INDEXED BY session_record_index_stream WHERE session_ref=?1 AND stream=?2 AND seq<=?3",
+            params![session, "reserved:a", 3], |row| row.get(3))).unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("session_record_index_stream"),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn stream_digests_from_the_index_match_the_original_bytes_after_pruning() {
+        let (dir, s) = store();
+        let session = [0xB1; 16];
+        const LONG: &str = "reserved:ooooooooooooooooooooooooooooooooooooooooooooooooooooooo";
+        assert_eq!(LONG.len(), 64);
+        let big: Vec<u8> = (0..150u32).map(|i| (i % 251) as u8).collect();
+        // Two streams interleave. Record boundaries fall mid-line and
+        // mid-block, and one record is empty.
+        let records: [(&str, &[u8]); 6] = [
+            ("reserved:mc", b"{\"a\":1}\n{\"b\""),
+            (LONG, &[b'x'; 64]),
+            ("reserved:mc", b":2}\n"),
+            ("reserved:mc", b""),
+            (LONG, b"y"),
+            ("reserved:mc", &big),
+        ];
+        let mut ends = Vec::new();
+        let mut a_bytes = Vec::new();
+        let mut b_bytes = Vec::new();
+        for (stream, payload) in records {
+            let bytes = if stream == LONG {
+                &mut b_bytes
+            } else {
+                &mut a_bytes
+            };
+            let offset = bytes.len() as u64;
+            let appended = s
+                .append_session_record(
+                    session,
+                    stream,
+                    Some(offset),
+                    payload.len() as u64,
+                    esr(stream, payload),
+                )
+                .unwrap();
+            let SessionRecordAppend::Appended { seq, .. } = appended else {
+                panic!("offset mismatch");
+            };
+            bytes.extend_from_slice(payload);
+            ends.push((stream, seq, bytes.len() as u64, one_pass_sha256(bytes)));
+        }
+        assert_eq!(
+            index_rows(&s, session)
+                .iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6],
+            "every admitted record has an index row"
+        );
+        prune_all_uploaded(&s, session, 6);
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        for (stream, seq, end, digest) in &ends {
+            let found = s
+                .session_stream_digest(session, stream, *end)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                found.digest, *digest,
+                "the index digest of {stream} at {end} must match the original bytes"
+            );
+            // The empty record ends where its predecessor did; the first
+            // record reaching that end is reported.
+            if *seq != 4 {
+                assert_eq!(found.seq, *seq);
+            } else {
+                assert_eq!(found.seq, 3);
+            }
+        }
+        // Digests computed outside this crate (Python hashlib) over the
+        // concatenated payloads.
+        assert_eq!(a_bytes.len(), 166);
+        assert_eq!(
+            s.session_stream_digest(session, "reserved:mc", 166)
+                .unwrap()
+                .unwrap()
+                .digest,
+            hex_array::<32>("b46e5f1ef569b71c33dae399bbfb2c5dc1db4f938843d0e26a99483ccf94a803")
+        );
+        assert_eq!(
+            s.session_stream_digest(session, LONG, 65)
+                .unwrap()
+                .unwrap()
+                .digest,
+            hex_array::<32>("96a61e9b7c14acffb7416037498d0eb7087fa0d54a481b661e65529a98e1eb54")
+        );
+        // An offset no record ends at has no stored state.
+        assert_eq!(
+            s.session_stream_digest(session, "reserved:mc", 5).unwrap(),
+            None
+        );
+        assert_eq!(
+            s.session_stream_digest(session, "reserved:none", 0)
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verification_import_appends_index_rows_and_admission_continues_the_chain() {
+        let (_dir, s) = store();
+        let session = [0xB2; 16];
+        // Verification imports decoded cloud records one framed WAL record at
+        // a time and then merges the stream ends.
+        let mut ends = std::collections::BTreeMap::new();
+        for (offset, payload) in [(0u64, b"abc".as_slice()), (3, b"defg".as_slice())] {
+            let frame =
+                engram_core::session_index::encode_record_frame("reserved:mc", offset, payload)
+                    .unwrap();
+            s.append_session_wal(session, &frame).unwrap();
+            ends.insert("reserved:mc".to_string(), offset + payload.len() as u64);
+        }
+        s.import_session_stream_offsets(session, &ends).unwrap();
+        assert_eq!(
+            index_rows(&s, session),
+            vec![
+                (1, "reserved:mc".into(), 0, 3),
+                (2, "reserved:mc".into(), 3, 7)
+            ],
+            "verification import must write each record's index row"
+        );
+        assert_eq!(
+            s.session_stream_digest(session, "reserved:mc", 7)
+                .unwrap()
+                .unwrap(),
+            SessionStreamDigest {
+                seq: 2,
+                digest: one_pass_sha256(b"abcdefg")
+            },
+            "the digest finished from imported running state must match the bytes"
+        );
+        // The next local admission continues the imported running state.
+        s.append_session_record(
+            session,
+            "reserved:mc",
+            Some(7),
+            70,
+            esr("reserved:mc", &[b'h'; 70]),
+        )
+        .unwrap();
+        prune_all_uploaded(&s, session, 3);
+        assert_eq!(
+            s.session_stream_digest(session, "reserved:mc", 77)
+                .unwrap()
+                .expect("admission must continue the imported running state")
+                .digest,
+            hex_array::<32>("7307ee3a44539d5d87e27bbf904e028ebe727ae9f91e138e332cfb4e4fce7bb1"),
+            "admission must continue the imported running state"
+        );
+    }
+
+    #[test]
+    fn index_row_commits_atomically_with_the_wal_append() {
+        let (_dir, s) = store();
+        let session = [0xB3; 16];
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_index BEFORE INSERT ON session_record_index
+                     BEGIN SELECT RAISE(ABORT, 'injected index failure'); END",
+                )
+            })
+            .unwrap();
+        assert!(
+            s.append_session_record(session, "host", Some(0), 3, esr("host", b"one"))
+                .is_err(),
+            "admission must fail when its index row fails"
+        );
+        let frame = engram_core::session_index::encode_record_frame("host", 0, b"one").unwrap();
+        assert!(
+            s.append_session_wal(session, &frame).is_err(),
+            "a framed WAL append must fail when its index row fails"
+        );
+        assert!(session_wal_rows(&s, session).is_empty());
+        assert!(s.session_stream_offsets(session).unwrap().is_empty());
+        assert_eq!(s.session_wal_watermark(session).unwrap(), 0);
+    }
+
+    #[test]
+    fn admission_refuses_a_frame_that_disagrees_with_its_cursor() {
+        let (_dir, s) = store();
+        let session = [0xB4; 16];
+        type Framer = Box<dyn Fn(u64) -> Result<Vec<u8>, String>>;
+        let framers: Vec<(u64, Framer)> = vec![
+            // Another stream's label.
+            (3, Box::new(esr("mc", b"one"))),
+            // A payload length other than the admitted one.
+            (4, Box::new(esr("host", b"one"))),
+            // Raw payload bytes instead of an encoded record frame.
+            (3, Box::new(|_| Ok(b"one".to_vec()))),
+            // A frame naming offset 9, not the offset 0 the cursor assigned.
+            (3, Box::new(|_| esr("host", b"one")(9))),
+        ];
+        for (len, framer) in framers {
+            assert!(
+                s.append_session_record(session, "host", Some(0), len, framer)
+                    .is_err(),
+                "a frame that disagrees with its admission must be refused"
+            );
+        }
+        assert!(session_wal_rows(&s, session).is_empty());
+        assert!(index_rows(&s, session).is_empty());
+        assert!(s.session_stream_offsets(session).unwrap().is_empty());
+        // A record-magic WAL append must be exactly one well-formed frame.
+        let mut two = engram_core::session_index::encode_record_frame("host", 0, b"a").unwrap();
+        two.extend(engram_core::session_index::encode_record_frame("host", 1, b"b").unwrap());
+        assert!(s.append_session_wal(session, &two).is_err());
+        assert!(s.append_session_wal(session, b"ESR1\x00").is_err());
+        assert!(session_wal_rows(&s, session).is_empty());
+        // Bytes without the record magic are not stream records.
+        assert_eq!(s.append_session_wal(session, b"opaque").unwrap(), 1);
+        assert!(index_rows(&s, session).is_empty());
+    }
+
+    #[test]
+    fn streams_not_indexed_from_offset_zero_report_no_digest() {
+        let (_dir, s) = store();
+        let session = [0xB5; 16];
+        // A stream that already holds 5 bytes with no index rows, as after
+        // upgrading a store whose records were appended before the index.
+        s.import_session_stream_offsets(
+            session,
+            &std::collections::BTreeMap::from([("old".to_string(), 5)]),
+        )
+        .unwrap();
+        s.append_session_record(session, "old", Some(5), 2, esr("old", b"xy"))
+            .expect("a stream whose bytes predate the index must still admit");
+        assert_eq!(s.session_stream_digest(session, "old", 7).unwrap(), None);
+        // A record that skips past the stream's last indexed end gets no row,
+        // and neither does any later record of that stream.
+        s.append_session_record(session, "new", Some(0), 3, esr("new", b"abc"))
+            .unwrap();
+        let gap = engram_core::session_index::encode_record_frame("new", 10, b"de").unwrap();
+        s.append_session_wal(session, &gap)
+            .expect("a gap in an indexed stream must not fail the append");
+        let after = engram_core::session_index::encode_record_frame("new", 12, b"f").unwrap();
+        s.append_session_wal(session, &after).unwrap();
+        assert_eq!(
+            index_rows(&s, session),
+            vec![(2, "new".into(), 0, 3)],
+            "only the record chained from offset 0 is indexed"
+        );
+        assert_eq!(s.session_stream_digest(session, "new", 12).unwrap(), None);
+        assert_eq!(s.session_stream_digest(session, "new", 13).unwrap(), None);
+        assert_eq!(
+            s.session_stream_digest(session, "new", 3)
+                .unwrap()
+                .unwrap()
+                .digest,
+            one_pass_sha256(b"abc")
         );
     }
 

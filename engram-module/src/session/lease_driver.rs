@@ -74,6 +74,8 @@ pub enum DriverError {
     AdmissionRefused,
     #[error("lease reconciliation remains ambiguous")]
     Ambiguous,
+    #[error("signed readback proves a live foreign holder")]
+    ForeignHolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +92,8 @@ use engram_core::cloud::session_lease::LEASE_TTL_MS;
 /// server-reported lifetime has run out. That lifetime is saved as a local
 /// deadline, so a process restart still knows when the lease must have
 /// expired instead of staying `Uncertain` forever.
-pub struct LeaseDriver<'a, T> {
-    store: &'a EngramStore,
+pub struct LeaseDriver<T> {
+    store: EngramStore,
     transport: T,
     session_ref: [u8; 16],
     state: ClientState,
@@ -101,12 +103,13 @@ pub struct LeaseDriver<'a, T> {
     observed_expiry_do_ms: Option<u64>,
 }
 
-impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
+impl<T: LeaseTransport> LeaseDriver<T> {
     pub fn load(
-        store: &'a EngramStore,
+        store: &EngramStore,
         session_ref: [u8; 16],
         transport: T,
     ) -> Result<Self, DriverError> {
+        let store = store.enrollment_scope()?;
         let row = store.get_lease_state(session_ref)?;
         let (state, acquire_id, renewal_deadline_unix_ms, persisted) = match row {
             Some(row) => (
@@ -128,7 +131,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 let state = ClientState::default();
                 let row = to_row(session_ref, state, None, 0, None);
                 store.initialize_lease_state(&row)?;
-                return Self::load(store, session_ref, transport);
+                return Self::load(&store, session_ref, transport);
             }
         };
         Ok(Self {
@@ -194,8 +197,8 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     }
 
     /// Automatically reacquire only after authenticated readback showed this
-    /// device's lease expired. A different holder or fencing term means another
-    /// acquisition occurred, so automatic recovery must stop.
+    /// device's lease expired. Only a live different holder proves a takeover;
+    /// a released or expired lease, even at a higher term, is free to acquire.
     pub fn recover_expired(&mut self) -> Result<AcquireReply, DriverError> {
         if self.store.lease_loss_cause(self.session_ref)?
             != Some(engram_store::LeaseLossCause::Expired)
@@ -219,7 +222,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             .transport
             .signed_read(self.session_ref)
             .map_err(DriverError::Transport)?;
-        if read.term != self.state.term || read.holder != self.transport.holder() {
+        if read.unexpired && read.holder != self.transport.holder() {
             self.store.put_lease_loss_cause(
                 self.session_ref,
                 Some(engram_store::LeaseLossCause::ForeignHolder),
@@ -310,14 +313,22 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 }
             }
             AcquireDecision::Superseded => {
+                let read = readback.ok_or(DriverError::Ambiguous)?;
+                let foreign = read.unexpired && read.holder != self.transport.holder();
                 self.store.put_lease_loss_cause(
                     self.session_ref,
-                    Some(engram_store::LeaseLossCause::ForeignHolder),
+                    foreign.then_some(engram_store::LeaseLossCause::ForeignHolder),
                 )?;
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireSuperseded).state;
+                self.state.term = read.term;
+                self.acquire_id = None;
                 self.persist()?;
-                Err(DriverError::Ambiguous)
+                Err(if foreign {
+                    DriverError::ForeignHolder
+                } else {
+                    DriverError::Ambiguous
+                })
             }
             AcquireDecision::ReadUnknown => {
                 self.persist()?;
@@ -1043,6 +1054,12 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 ))),
             };
         }
+        crate::confirm_session_coverage(
+            self.store,
+            self.session_ref,
+            request.ancestry_header.body.last_seq,
+        )
+        .map_err(UploadError::Rejected)?;
         // Record which objects this token protects only after its head is
         // confirmed. When the cloud refuses an update for arriving too soon
         // after the previous one, the retry builds a fresh token at the same
@@ -1112,8 +1129,8 @@ enum RenewalReadback {
     Lost(engram_store::LeaseLossCause),
 }
 
-fn loss_cause(read: LeaseRead, holder: [u8; 16], term: u64) -> engram_store::LeaseLossCause {
-    if read.term != term || read.holder != holder {
+fn loss_cause(read: LeaseRead, holder: [u8; 16], _term: u64) -> engram_store::LeaseLossCause {
+    if read.unexpired && read.holder != holder {
         engram_store::LeaseLossCause::ForeignHolder
     } else {
         engram_store::LeaseLossCause::Expired
@@ -1140,11 +1157,8 @@ fn classify_renewal_readback(
     } else if read.expiry_do_ms == renewal_deadline_unix_ms {
         RenewalReadback::Retryable
     } else {
-        // Our holder and term, but an expiry earlier than one the server
-        // already signed to us: the server's state went backwards. That is
-        // not a plain expiry, so it is recorded as foreign_holder to stop
-        // automatic re-acquisition until a person looks.
-        RenewalReadback::Lost(engram_store::LeaseLossCause::ForeignHolder)
+        // A regressed expiry loses authority, but does not prove a takeover.
+        RenewalReadback::Lost(engram_store::LeaseLossCause::Expired)
     }
 }
 
@@ -1318,7 +1332,7 @@ mod tests {
         }
     }
 
-    fn make_active<T: LeaseTransport>(driver: &mut LeaseDriver<'_, T>, term: u64) {
+    fn make_active<T: LeaseTransport>(driver: &mut LeaseDriver<T>, term: u64) {
         driver.state.lease = LeaseState::Active;
         driver.state.term = term;
         driver.persist().unwrap();
@@ -1498,6 +1512,60 @@ mod tests {
         driver.state.lease = LeaseState::AcquireAmbiguous;
         driver.persist().unwrap();
         let _ = driver.resume_acquire();
+    }
+
+    #[test]
+    fn superseded_acquire_requires_a_live_foreign_holder() {
+        for (holder, unexpired, foreign) in [
+            ([9; 16], false, false),
+            ([1; 16], true, false),
+            ([9; 16], true, true),
+        ] {
+            let (_dir, store) = store();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let read = LeaseRead {
+                unexpired,
+                ..read_at(7, holder)
+            };
+            let transport = RecordingTransport {
+                store: calls.clone(),
+                holder: [1; 16],
+                read_results: VecDeque::from([Ok(read)]),
+                acquire_results: vec![Err(TransportError::Timeout)],
+                renew_results: VecDeque::new(),
+                release_results: VecDeque::new(),
+            };
+            let mut driver = LeaseDriver::load(&store, [8; 16], transport).unwrap();
+            assert!(driver.acquire(false).is_err());
+            assert_eq!(driver.state().lease, LeaseState::LocalOnly);
+            assert_eq!(driver.state().term, 7);
+            assert_eq!(
+                store.lease_loss_cause([8; 16]).unwrap(),
+                foreign.then_some(engram_store::LeaseLossCause::ForeignHolder),
+                "holder={holder:?} unexpired={unexpired}"
+            );
+            if !foreign {
+                driver.transport.acquire_results.push(Ok(AcquireReply {
+                    term: 8,
+                    expiry_do_ms: 60_000,
+                    now_do_ms: 0,
+                }));
+                driver.acquire(false).unwrap();
+                driver.takeover_verified().unwrap();
+                assert_eq!(driver.state().lease, LeaseState::Active);
+            }
+        }
+        assert_eq!(
+            loss_cause(
+                LeaseRead {
+                    unexpired: false,
+                    ..read_at(9, [2; 16])
+                },
+                [1; 16],
+                1
+            ),
+            engram_store::LeaseLossCause::Expired
+        );
     }
 
     #[test]

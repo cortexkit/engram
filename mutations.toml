@@ -2529,8 +2529,8 @@ expect_message = "left: 0"
 id = "record-worker-device-token-required"
 guards = "Account JWTs cannot access the record route family"
 file = "engram-worker/src/lib.rs"
-old = '''| "identity-log" | "claim" | "record" | "session-index",'''
-new = '''| "identity-log" | "claim" | "session-index", // NON-VACUITY BREAK'''
+old = '''| "identity-log" | "claim" | "record" | "session-index" | "cut",'''
+new = '''| "identity-log" | "claim" | "session-index" | "cut", // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/lib.rs"
 runner = "cargo"
 package = "engram-worker"
@@ -2915,6 +2915,938 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["agent_sync::records::tests::record_and_claim_writes_never_change_each_others_reads"]
 expect_message = "is_dir"
+
+[[control]]
+id = "session-wal-append-writes-index-row"
+guards = "A framed session WAL append, the path verification import takes, writes its per-record index row in the same transaction"
+file = "engram-store/src/lib.rs"
+old = "index_session_record(conn, session_ref, seq, frame)?;"
+new = "let _ = frame; // NON-VACUITY BREAK: imported records get no index row"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::verification_import_appends_index_rows_and_admission_continues_the_chain", "tests::index_row_commits_atomically_with_the_wal_append"]
+expect_message = "/verification import must write each record's index row|a framed WAL append must fail when its index row fails/"
+
+[[control]]
+id = "session-record-admission-writes-index-row"
+guards = "Admitting a session record writes its per-record index row in the same transaction as the append"
+file = "engram-store/src/lib.rs"
+old = "index_session_record(conn, session_ref, seq as u64, &record)?;"
+new = "let _ = &record; // NON-VACUITY BREAK: admitted records get no index row"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::stream_digests_from_the_index_match_the_original_bytes_after_pruning", "tests::index_row_commits_atomically_with_the_wal_append", "tests::verification_import_appends_index_rows_and_admission_continues_the_chain", "tests::streams_not_indexed_from_offset_zero_report_no_digest"]
+expect_message = "/every admitted record has an index row|admission must fail when its index row fails|admission must continue the imported running state|only the record chained from offset 0 is indexed/"
+
+[[control]]
+id = "session-index-carries-running-state-forward"
+guards = "Each index row resumes the stream's SHA-256 from the previous row's stored chaining value"
+file = "engram-store/src/lib.rs"
+old = "engram_core::session_index::RunningSha256::from_parts(chaining, &tail, end)"
+new = "engram_core::session_index::RunningSha256::from_parts({ let _ = chaining; [0x6a; 32] }, &tail, end) // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::stream_digests_from_the_index_match_the_original_bytes_after_pruning", "tests::verification_import_appends_index_rows_and_admission_continues_the_chain"]
+expect_message = "/must match the original bytes|the digest finished from imported running state must match the bytes/"
+
+[[control]]
+id = "session-index-skips-a-gap"
+guards = "A record that does not continue its stream's last indexed end gets no row instead of failing the append"
+file = "engram-store/src/lib.rs"
+old = "Some((end, _, _)) if end != frame.offset => return Ok(()),"
+new = "Some((end, _, _)) if false && end != frame.offset => return Ok(()), // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::streams_not_indexed_from_offset_zero_report_no_digest"]
+expect_message = "a gap in an indexed stream must not fail the append"
+
+[[control]]
+id = "session-index-starts-only-at-offset-zero"
+guards = "A stream whose earlier bytes predate the index gets no rows instead of failing admission"
+file = "engram-store/src/lib.rs"
+old = "None if frame.offset == 0 => engram_core::session_index::RunningSha256::new(),"
+new = "None if true => engram_core::session_index::RunningSha256::new(), // NON-VACUITY BREAK"
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::streams_not_indexed_from_offset_zero_report_no_digest"]
+expect_message = "a stream whose bytes predate the index must still admit"
+
+[[control]]
+id = "session-record-frame-matches-admission"
+guards = "Admission refuses a frame whose stream, offset or payload length differs from the cursor it was assigned"
+file = "engram-store/src/lib.rs"
+old = '''if record.stream != stream
+        || record.offset != offset
+        || record.payload.len() as u64 != payload_len
+    {'''
+new = '''if false /* NON-VACUITY BREAK */ && (record.stream != stream
+        || record.offset != offset
+        || record.payload.len() as u64 != payload_len)
+    {'''
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+expect_red = ["tests::admission_refuses_a_frame_that_disagrees_with_its_cursor"]
+expect_message = "a frame that disagrees with its admission must be refused"
+
+[[control]]
+id = "cut-open-refuses-another-cuts-id"
+guards = "A valid cut manifest served for another cut id is refused verify_failed"
+file = "engram-core/src/agent_sync.rs"
+old = "if cut_id != requested_cut_id {"
+new = "if false && cut_id != requested_cut_id { // NON-VACUITY BREAK"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_envelope_binds_cut_id_and_kind_and_refuses_another_cuts_manifest"]
+expect_message = "a manifest for another cut must be refused verify_failed"
+
+[[control]]
+id = "cut-body-item-count-by-kind"
+guards = "A cut manifest names at least one item and an abort receipt names none"
+file = "engram-core/src/agent_sync.rs"
+old = '''        CutKind::Manifest if count == 0 => Err(Error::InvalidEncoding),
+        CutKind::Abort if count != 0 => Err(Error::InvalidEncoding),'''
+new = '''        // NON-VACUITY BREAK: any item count for either kind
+        CutKind::Manifest if false && count == 0 => Err(Error::InvalidEncoding),
+        CutKind::Abort if false && count != 0 => Err(Error::InvalidEncoding),'''
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_abort_receipts_name_no_items_and_manifests_name_some"]
+expect_message = "a manifest must name at least one item"
+
+[[control]]
+id = "cut-manifest-content-length-cap"
+guards = "A cut request larger than a sealed 1,024-item manifest is refused by content length before parsing"
+file = "engram-core/src/agent_sync.rs"
+old = '''cap(wire.len(), limits::CUT_MANIFEST_BODY_CAP, "body")?;'''
+new = "// NON-VACUITY BREAK: no cut content-length cap"
+test_file = "engram-core/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_manifest_body_cap_admits_1024_items_and_refuses_1025"]
+expect_message = "a 1,025-item manifest must be refused by content length"
+
+[[control]]
+id = "cut-items-encoder-item-cap"
+guards = "The canonical item encoder refuses more than 1,024 items"
+file = "engram-core/src/cut.rs"
+old = "if items.len() > MAX_ITEMS {"
+new = "if false && items.len() > MAX_ITEMS { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap", "agent_sync::tests::cut_manifest_body_cap_admits_1024_items_and_refuses_1025"]
+expect_message = "/more than 1,024 items must be refused|a 1,025-item manifest must not seal/"
+
+[[control]]
+id = "cut-items-decoder-item-cap"
+guards = "Decoding refuses an item encoding longer than 1,024 items"
+file = "engram-core/src/cut.rs"
+old = "if bytes.len() / ITEM_LEN > MAX_ITEMS {"
+new = "if false && bytes.len() / ITEM_LEN > MAX_ITEMS { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap"]
+expect_message = "decoding more than 1,024 items must be refused"
+
+[[control]]
+id = "cut-items-encoder-refuses-duplicates"
+guards = "The canonical item encoder refuses two items naming the same session and stream"
+file = "engram-core/src/cut.rs"
+old = "(pair[0].session_ref, &pair[0].stream) == (pair[1].session_ref, &pair[1].stream)"
+new = "false && (pair[0].session_ref, &pair[0].stream) == (pair[1].session_ref, &pair[1].stream) // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap"]
+expect_message = "duplicate items must be refused"
+
+[[control]]
+id = "cut-items-label-refuses-nul"
+guards = "A stream label containing NUL is refused, since NUL padding would make it encode like a shorter label"
+file = "engram-core/src/cut.rs"
+old = "|| stream.as_bytes().contains(&0)"
+new = "/* NON-VACUITY BREAK: NUL allowed */"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap"]
+expect_message = "invalid labels must be refused"
+
+[[control]]
+id = "cut-items-decoder-canonical-order"
+guards = "Decoding refuses items that are out of (sessionRef, stream) order or repeated"
+file = "engram-core/src/cut.rs"
+old = "(pair[0].session_ref, &pair[0].stream) >= (pair[1].session_ref, &pair[1].stream)"
+new = "false && (pair[0].session_ref, &pair[0].stream) >= (pair[1].session_ref, &pair[1].stream) // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::decoder_accepts_only_the_canonical_encoding"]
+expect_message = "out-of-order items must be refused"
+
+[[control]]
+id = "cut-items-decoder-zero-padding"
+guards = "Decoding refuses a stream label field whose padding is not all zero"
+file = "engram-core/src/cut.rs"
+old = "if label[used..].iter().any(|byte| *byte != 0) {"
+new = "if false && label[used..].iter().any(|byte| *byte != 0) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cut.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cut::tests::decoder_accepts_only_the_canonical_encoding"]
+expect_message = "label padding must be all zero"
+
+[[control]]
+id = "worker-cut-route-id-binding"
+guards = "A signed cut envelope cannot be written or replayed under another cut id"
+file = "engram-worker/src/cut_routes.rs"
+old = "if *header_id != cut_id {"
+new = "if false && *header_id != cut_id { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_header_route_binding_mem_sql"]
+expect_message = "header cut id must match route before receipt lookup"
+
+[[control]]
+id = "worker-cut-receipt-digest-match"
+guards = "A reused cut id reports the stored manifest digest rather than replaying different items"
+file = "engram-worker/src/cut_routes.rs"
+old = "let matching = receipt.kind == *kind && receipt.digest == request.digest;"
+new = "let matching = receipt.kind == *kind; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::manifest_first_write_and_matching_reseal_mem_sql"]
+expect_message = "digest reuse must name the stored manifest digest"
+
+[[control]]
+id = "worker-cut-receipt-kind-match"
+guards = "An abort and manifest are never matching writes even with equal digest fields"
+file = "engram-worker/src/cut_routes.rs"
+old = "let matching = receipt.kind == *kind && receipt.digest == request.digest;"
+new = "let matching = receipt.digest == request.digest; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::abort_fences_delayed_manifest_mem_sql"]
+expect_message = "receipt matching must compare kind even if digests match"
+
+[[control]]
+id = "worker-cut-abort-fences-delayed-manifest"
+guards = "A delayed manifest cannot pass a committed abort receipt"
+file = "engram-worker/src/cut_routes.rs"
+old = "if let Some(receipt) = rows.cut_receipt(&cut_id)? {"
+new = "if let Some(receipt) = rows.cut_receipt(&cut_id)?.filter(|r| !(r.kind == CutKind::Abort && *kind == CutKind::Manifest)) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::abort_fences_delayed_manifest_mem_sql"]
+expect_message = "delayed manifest must lose to the abort receipt"
+
+[[control]]
+id = "worker-cut-authentication-before-replay"
+guards = "Unauthorized signers cannot learn or replay cut receipts"
+file = "engram-worker/src/cut_routes.rs"
+old = "if signer.is_none() {"
+new = "if false && signer.is_none() { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "unauthorized signers cannot replay"
+
+[[control]]
+id = "worker-cut-signature-and-account-binding"
+guards = "A receipt replay still requires a valid signature and matching account"
+file = "engram-worker/src/cut_routes.rs"
+old = "if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {"
+new = "if false && (Some(common.account_id) != account || request.envelope.verify_signature().is_err()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "account binding precedes replay"
+
+[[control]]
+id = "worker-cut-abort-zero-digest"
+guards = "Abort receipts use the canonical zero digest"
+file = "engram-worker/src/cut_routes.rs"
+old = "if *kind == CutKind::Abort && request.digest != [0; 32] {"
+new = "if false && *kind == CutKind::Abort && request.digest != [0; 32] { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "abort digest must be zero"
+
+[[control]]
+id = "worker-cut-read-current-members-only"
+guards = "Manifest readback is refused to a token device outside the current roster"
+file = "engram-worker/src/cut_routes.rs"
+old = "if !rows.roster()?.devices.contains(&device) {"
+new = "if false && !rows.roster()?.devices.contains(&device) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_reads_require_current_member_mem_sql"]
+expect_message = "cut reads require an enrolled device"
+
+[[control]]
+id = "worker-cut-abort-is-not-readable"
+guards = "An abort receipt is hidden from manifest readers"
+file = "engram-worker/src/cut_routes.rs"
+old = "Some(r) if r.kind == CutKind::Manifest => Ok(("
+new = "Some(r) => Ok(( // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::abort_fences_delayed_manifest_mem_sql"]
+expect_message = "abort must never be readable as a manifest"
+
+[[control]]
+id = "worker-cut-body-cap"
+guards = "The cut-specific edge cap admits 1024 maximum-sized items and rejects 1025"
+file = "engram-worker/src/lib.rs"
+old = '''    if route == "cut" {
+        return Some(engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP as u64);
+    }'''
+new = '''    // NON-VACUITY BREAK
+    if route == "cut" {
+        return Some(engram_core::agent_sync::limits::WORKER_BODY_CAP as u64);
+    }'''
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::cut_route_bounds_a_full_1024_item_manifest"]
+expect_message = "full manifest must fit the cut-specific body cap exactly"
+
+[[control]]
+id = "worker-cut-device-token-policy"
+guards = "Account JWTs cannot reach the cut route"
+file = "engram-worker/src/lib.rs"
+old = '''| "identity-log" | "claim" | "record" | "session-index" | "cut",'''
+new = '''| "identity-log" | "claim" | "record" | "session-index", // NON-VACUITY BREAK'''
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::cut_route_requires_worker_token"]
+expect_message = "cut route must reject account JWTs"
+
+[[control]]
+id = "worker-cut-mem-receipt-immutable"
+guards = "The in-memory receipt effect preserves the first write"
+file = "engram-core/src/cloud/rows.rs"
+old = '''                Effect::InsertCutReceipt(row) => {
+                    self.cut_receipts
+                        .entry(row.cut_id)
+                        .or_insert_with(|| row.clone());
+                }'''
+new = '''                Effect::InsertCutReceipt(row) => {
+                    // NON-VACUITY BREAK
+                    self.cut_receipts.insert(row.cut_id, row.clone());
+                }'''
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_receipt_effect_is_first_write_wins_mem_sql"]
+expect_message = "receipt storage must preserve its first write"
+
+[[control]]
+id = "worker-cut-sql-receipt-immutable"
+guards = "The SQL receipt effect preserves the first write"
+file = "engram-worker/src/rows_sql.rs"
+old = "INSERT OR IGNORE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?)"
+new = "INSERT OR REPLACE INTO v2_cut_receipts (cut_id,kind,digest,wire) VALUES (?,?,?,?) -- NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_receipt_effect_is_first_write_wins_mem_sql"]
+expect_message = "receipt storage must preserve its first write"
+
+[[control]]
+id = "worker-cut-stale-control-head"
+guards = "Signed cut writes require the current control head before receipt replay"
+file = "engram-worker/src/cut_routes.rs"
+old = "if common.control_head != rows.control_head()?"
+new = "if false && common.control_head != rows.control_head()? // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "control head must be current"
+
+[[control]]
+id = "worker-cut-sql-integer-bound"
+guards = "Cut control sequence numbers must fit the worker SQL integer precision bound"
+file = "engram-worker/src/cut_routes.rs"
+old = "if crate::bounded_sql_integer(common.control_seq).is_err() {"
+new = "if false && crate::bounded_sql_integer(common.control_seq).is_err() { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/cut_tests.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::routes_v2::cut_tests::cut_verification_precedes_receipt_replay_mem_sql"]
+expect_message = "sql_integer_precision_overflow"
+
+[[control]]
+id = "worker-cut-route-classification"
+guards = "Canonical keyed cut GET and PUT requests reach the account object"
+file = "engram-worker/src/lib.rs"
+old = "if canonical_account_id(cut_id) =>"
+new = "if false && canonical_account_id(cut_id) => // NON-VACUITY BREAK"
+test_file = "engram-worker/src/lib.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["guard_tests::cut_route_classifies_only_keyed_put_and_get"]
+expect_message = "cut manifest PUT and GET must reach the account DO"
+
+[[control]]
+id = "session-door-scoped-caller-refused"
+guards = "Only unscoped daemon-attested module callers may use the participant door"
+file = "engram-module/src/session_door.rs"
+old = "principal.filter(|_| !scoped)"
+new = "principal.filter(|_| true) /* NON-VACUITY BREAK */"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::principal_label_and_scope_are_checked_before_storage"]
+
+[[control]]
+id = "session-door-label-cap-before-storage"
+guards = "Principal stream labels longer than 64 bytes are refused before writing rows"
+file = "engram-module/src/session_door.rs"
+old = "if label.len() > 64 {"
+new = "if false && label.len() > 64 { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::principal_label_and_scope_are_checked_before_storage"]
+
+[[control]]
+id = "session-door-record-cap-before-acquire"
+guards = "Oversized records are refused before lease acquisition or network I/O"
+file = "engram-module/src/session_door.rs"
+old = "if encoded.len() > payload_cap(stream) * 2 {"
+new = "if false && encoded.len() > payload_cap(stream) * 2 { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::oversized_admission_does_not_acquire_or_append"]
+
+[[control]]
+id = "session-door-read-is-principal-isolated"
+guards = "Byte-range reads never return another principal's records"
+file = "engram-module/src/session_door.rs"
+old = "if record.stream != stream || out.len() == limit {"
+new = "if out.len() == limit { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::byte_ranges_ignore_record_boundaries_and_other_principals"]
+
+[[control]]
+id = "session-operator-reserved-label-refused"
+guards = "The operator route cannot append to principal-named participant streams"
+file = "engram-module/src/main.rs"
+old = "if stream.starts_with(\"reserved:\") {"
+new = "if false && stream.starts_with(\"reserved:\") { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::operator_admission_refuses_reserved_labels_without_advancing_end"]
+
+[[control]]
+id = "session-superseded-acquire-live-foreign-evidence"
+guards = "A higher released or expired term is free, not a foreign takeover"
+file = "engram-module/src/session/lease_driver.rs"
+old = "let foreign = read.unexpired && read.holder != self.transport.holder();"
+new = "let foreign = true; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/lease_driver.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::lease_driver::tests::superseded_acquire_requires_a_live_foreign_holder"]
+
+[[control]]
+id = "session-read-cache-lru-bound"
+guards = "The ciphertext read cache evicts least-recently-used objects at its byte cap"
+file = "engram-module/src/session/read_cache.rs"
+old = "if total + bytes.len() as u64 <= self.cap {"
+new = "if true { // NON-VACUITY BREAK"
+test_file = "engram-module/src/session/read_cache.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session::read_cache::tests::disk_cache_is_bounded_lru_and_container_scoped"]
+
+[[control]]
+id = "session-read-cache-objects-fetched-once"
+guards = "Chunked participant reads and verification import reuse authenticated ciphertext objects"
+file = "engram-module/src/session/read_cache.rs"
+old = "match fs::read(self.path(id)) {"
+new = "match Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::NotFound)) { // NON-VACUITY BREAK"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_door_two_principals_replay_and_cache_from_real_worker"]
+
+[[control]]
+id = "session-read-cache-cleared-after-verification"
+guards = "Verified records live in indexed WAL, not a second retained read-cache copy"
+file = "engram-module/src/session/read_cache.rs"
+old = ".starts_with(&self.prefix)"
+new = ".starts_with(\"NON-VACUITY BREAK impossible prefix\")"
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::session_door_two_principals_replay_and_cache_from_real_worker"]
+
+[[control]]
+id = "session-door-direct-caller-refused"
+guards = "Direct connections cannot use the participant session service"
+file = "engram-module/src/session_door.rs"
+old = "return Err(refusal(\"caller_forbidden\"));"
+new = "return Ok(\"reserved:direct\".into()); // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::direct_route_is_refused_caller_forbidden"]
+
+[[control]]
+id = "session-door-confirmed-coverage-never-rewinds"
+guards = "The door's cloud offset uses monotonically confirmed WAL coverage"
+file = "engram-module/src/main.rs"
+old = "journal.confirmed_last_seq = journal.confirmed_last_seq.max(last_seq);"
+new = "journal.confirmed_last_seq = last_seq; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::byte_ranges_ignore_record_boundaries_and_other_principals"]
+
+[[control]]
+id = "cut-abort-receipt-reconciles-aborted"
+guards = "The stored abort receipt resolves a sent pending seal to aborted"
+file = "engram-module/src/cut_ops.rs"
+old = 'Some("abort") => (CutState::Aborted, None),'
+new = 'Some("abort") => (CutState::Published, None), // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::lost_abort_response_restart_reconciles_aborted"]
+expect_message = "abort receipt must reconcile to aborted"
+
+[[control]]
+id = "cut-matching-manifest-receipt-reconciles-published"
+guards = "A matching committed manifest resolves a lost response to published"
+file = "engram-module/src/cut_ops.rs"
+old = 'Some("manifest") if receipt["digest"] == crate::hex_bytes(&current.digest) => {'
+new = 'Some("manifest") if false && receipt["digest"] == crate::hex_bytes(&current.digest) => { // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::lost_manifest_response_restart_reconciles_published"]
+expect_message = "matching manifest receipt must reconcile to published"
+
+[[control]]
+id = "cut-conflicting-manifest-receipt-never-publishes"
+guards = "A different stored manifest digest fails id_reused rather than publishing"
+file = "engram-module/src/cut_ops.rs"
+old = 'Some("manifest") if receipt["digest"] == crate::hex_bytes(&current.digest) => {'
+new = 'Some("manifest") if true || receipt["digest"] == crate::hex_bytes(&current.digest) => { // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::conflicting_manifest_receipt_fails_without_publication"]
+expect_message = "different manifest digest must fail, never publish"
+
+[[control]]
+id = "cut-terminal-outcomes-are-conditional"
+guards = "Late publication and receipt results cannot overwrite aborted"
+file = "engram-store/src/lib.rs"
+old = 'if row.state == CutState::Pending && state != CutState::Pending {'
+new = 'if state != CutState::Pending { // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::delayed_manifest_after_abort_never_overwrites_state"]
+expect_message = "late receipt must not overwrite aborted"
+
+[[control]]
+id = "cut-pending-handoff-lookup-is-in-admission-transaction"
+guards = "A seal cannot commit between the cut lookup and stream append"
+file = "engram-store/src/lib.rs"
+old = '''        cut_admission_interleave();
+        self.with_conn_fenced(|conn| {
+            if let Some((cut_id, handed_off)) = cut_fence(conn, session_ref)? {'''
+new = '''        let outside = self.session_cut_fence(session_ref)?; // NON-VACUITY BREAK
+        cut_admission_interleave();
+        self.with_conn_fenced(|conn| {
+            if let Some((cut_id, handed_off)) = outside {'''
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_pending_handoff_lookup_and_append_are_fenced"]
+expect_message = "seal pending must never coexist with an appended record"
+
+[[control]]
+id = "cut-coverage-rechecks-imported-end"
+guards = "A verification import advancing a stream fails the seal before publication reservation"
+file = "engram-store/src/lib.rs"
+old = '''if end as u64 != item.end_offset {
+                    row.state = CutState::Failed; row.fenced = false;'''
+new = '''if false && end as u64 != item.end_offset { // NON-VACUITY BREAK
+                    row.state = CutState::Failed; row.fenced = false;'''
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_publish_reservation_abort_and_stale_end_are_conditional"]
+expect_message = "assertion"
+
+[[control]]
+id = "cut-seal-durable-end-check"
+guards = "Seal only inserts when every named end is the current durable stream end"
+file = "engram-store/src/lib.rs"
+old = 'if end as u64 != item.end_offset { return Ok(fail("cut_end_mismatch")); }'
+new = 'if false && end as u64 != item.end_offset { return Ok(fail("cut_end_mismatch")); } // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_seal_checks_and_insert_survive_restart_atomically"]
+expect_message = "unwrap"
+
+[[control]]
+id = "cut-seal-index-digest-check"
+guards = "The participant digest is compared with the stored running SHA state"
+file = "engram-store/src/lib.rs"
+old = 'if running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); }'
+new = 'if false && running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); } // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_seal_checks_and_insert_survive_restart_atomically"]
+expect_message = "expected refusal"
+
+[[control]]
+id = "cut-seal-id-reuse-check"
+guards = "Reseal returns state only for the same canonical item digest"
+file = "engram-store/src/lib.rs"
+old = 'if row.digest == digest && row.local { CutOutcome::Row(row) }'
+new = 'if row.local { CutOutcome::Row(row) } /* NON-VACUITY BREAK */'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_seal_checks_and_insert_survive_restart_atomically"]
+expect_message = "expected refusal"
+
+[[control]]
+id = "cut-ops-entorhinal-only"
+guards = "Cut operations are reserved for the attested Entorhinal principal"
+file = "engram-module/src/cut_ops.rs"
+old = 'if stream != "reserved:entorhinal" {'
+new = 'if false && stream != "reserved:entorhinal" { // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_caller_item_validation_and_terminal_progress"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "cut-read-authenticated-author"
+guards = "The manifest author must be the pseudonym of the historical roster signer"
+file = "engram-module/src/agent_sync.rs"
+old = ') || body.author != signer'
+new = ') || (false && body.author != signer) /* NON-VACUITY BREAK */'
+test_file = "engram-module/src/agent_sync.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["agent_sync::tests::cut_read_verifies_id_roster_author_and_receipt_digest"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "cut-read-never-extends-live-prefix"
+guards = "A cut-bound read limits payload bytes to the authenticated cut end"
+file = "engram-module/src/session_door.rs"
+old = 'let limit = cut_end.map_or(limit, |end| limit.min(end.saturating_sub(from) as usize));'
+new = 'let limit = limit; // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_bound_reads_never_extend_to_the_live_end"]
+expect_message = "unwrap"
+
+[[control]]
+id = "cut-abort-refuses-foreign-takeover"
+guards = "A recorded foreign lease loss on a named container proves handoff started"
+file = "engram-store/src/lib.rs"
+old = 'if latch || loss.as_deref() == Some("foreign_holder") {'
+new = 'if latch || (false && loss.as_deref() == Some("foreign_holder")) { // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_foreign_loss_and_abort_refusal_survive_restart"]
+expect_message = "expected refusal"
+
+[[control]]
+id = "cut-move-terminal-progress-is-not-rewound"
+guards = "A late handoff failure cannot rewind taken_over or released"
+file = "engram-store/src/lib.rs"
+old = '&& !matches!(previous, "taken" | "released" | "taken_over")'
+new = '&& true // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_move_latches_and_progress_survive_restart"]
+expect_message = "assertion"
+
+[[control]]
+id = "cut-item-cap-before-sealing"
+guards = "More than 1024 items refuse too_large before a seal row or cloud request"
+file = "engram-module/src/cut_ops.rs"
+old = 'return Err(refusal("too_large"));'
+new = 'return Ok(Vec::new()); // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_caller_item_validation_and_terminal_progress"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "cut-abort-sent-publication-needs-receipt"
+guards = "A sent pending manifest cannot be aborted locally without the worker receipt"
+file = "engram-store/src/lib.rs"
+old = 'if row.state == CutState::Pending && row.publish_sent {'
+new = 'if false && row.state == CutState::Pending && row.publish_sent { // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_publish_reservation_abort_and_stale_end_are_conditional"]
+expect_message = "sent cuts require receipt reconciliation"
+
+[[control]]
+id = "cut-handoff-requires-publication"
+guards = "Container latches are only installed after the cut is published"
+file = "engram-store/src/lib.rs"
+old = 'if row.state != CutState::Published { return Ok(CutOutcome::refused("cut_not_published")); }'
+new = 'if false && row.state != CutState::Published { return Ok(CutOutcome::refused("cut_not_published")); } // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::cut_move_latches_and_progress_survive_restart"]
+expect_message = "expected refusal"
+
+[[control]]
+id = "cut-receiver-forced-acquire"
+guards = "A receiver can take the source's still-live lease after activation without a source release"
+file = "engram-module/src/cut_ops.rs"
+old = 'driver.acquire(true).map_err(storage)?;'
+new = 'driver.acquire(false).map_err(storage)?; // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::cut_two_device_publish_takeover_move_back_and_stale_end_real_worker"]
+expect_message = "cut failed instead of taken"
+
+[[control]]
+id = "unenroll-clears-session-door-tables"
+guards = "Unenroll deletes the session record index, cut rows, cut containers and handed-off latches, so a re-enrolment inherits no latch, job or running hash"
+file = "engram-store/src/lib.rs"
+old = 'if table.starts_with(STORE_OWNED_TABLE_PREFIX) {'
+new = 'if table.starts_with(STORE_OWNED_TABLE_PREFIX) || table.starts_with("session_") { // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::unenroll_clears_every_session_door_table_across_restart"]
+expect_message = "session-door state survived an unenrolment"
+
+[[control]]
+id = "purge-clears-cut-coordination"
+guards = "Completing a purge deletes cut rows, cut containers and handed-off latches in the same transaction, while keeping the local session WAL and record index"
+file = "engram-store/src/lib.rs"
+old = 'conn.execute(&format!("DELETE FROM {table}"), [])?;'
+new = 'let _ = table; // NON-VACUITY BREAK'
+test_file = "engram-store/src/lib.rs"
+runner = "cargo"
+package = "engram-store"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::purge_completion_drops_cut_coordination_and_keeps_local_session_data"]
+expect_message = "survived a completed purge"
+
+[[control]]
+id = "unenroll-removes-session-read-cache"
+guards = "Unenroll deletes the on-disk session read cache, so a later enrolment finds none of the previous account's ciphertext"
+file = "engram-module/src/main.rs"
+old = 'session::read_cache::remove_all(&session_door::read_cache_dir(&kf.data_dir())).map_err('
+new = 'Ok::<(), String>(()).map_err( // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::unenroll_clears_session_door_state_and_read_cache_before_re_enrolment"]
+expect_message = "cached ciphertext survived unenroll"
+
+[[control]]
+id = "purge-removes-session-read-cache"
+guards = "A completed purge deletes the on-disk session read cache holding the purged account's ciphertext"
+file = "engram-module/src/main.rs"
+old = 'session::read_cache::remove_all(&session_door::read_cache_dir(&keystore.data_dir())).map_err('
+new = 'Ok::<(), String>(()).map_err( // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::completed_purge_clears_cut_coordination_and_read_cache_but_keeps_session_bytes"]
+expect_message = "cached ciphertext of the purged account survived"
+
+[[control]]
+id = "unenroll-fences-inflight-cut-lease-writes"
+guards = "A cut job begun under an old enrolment cannot register or mutate leases after unenroll, even when the session id and lease snapshot are reused"
+file = "engram-store/src/lib.rs"
+old = 'if current != expected {'
+new = 'if false && current != expected { // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::unenroll_fences_inflight_cut_lease_writes_before_fresh_enrolment"]
+expect_message = "a stale cut driver recreated a lease after unenroll"
+
+[[control]]
+id = "cut-bound-read-carries-sealed-digest"
+guards = "A session.read bound to a cut returns the stream's sealed digest from the verified manifest, so an importer can check its bytes"
+file = "engram-module/src/session_door.rs"
+old = 'reply["digest"] = json!(crate::hex_bytes(&digest));'
+new = 'let _ = digest; // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_bound_reads_never_extend_to_the_live_end"]
+expect_message = "cut-bound reads must carry the sealed stream digest"
 
 [[control]]
 id = "workspace-skips-linked-worktrees"

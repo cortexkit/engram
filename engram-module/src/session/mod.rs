@@ -1,6 +1,7 @@
 //! Session-plane drivers.  The module owns persistence and scheduling; the
 //! core crate owns the lease transition and token wire rules.
 pub mod lease_driver;
+pub mod read_cache;
 pub mod records;
 pub(crate) mod renewal;
 pub mod state;

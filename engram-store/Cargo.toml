@@ -8,6 +8,9 @@ repository.workspace = true
 
 [dependencies]
 cortexkit-store = { workspace = true }
+# engram-core supplies session-record framing and resumable SHA-256 helpers
+# for the per-record stream index; its client and SQLite-capture features are off.
+engram-core = { workspace = true }
 cortexkit-store-types = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

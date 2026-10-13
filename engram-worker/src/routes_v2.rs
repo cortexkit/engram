@@ -86,6 +86,11 @@ mod agent_sync_routes;
 mod agent_sync_tests;
 #[path = "auth_routes.rs"]
 mod auth_routes;
+#[path = "cut_routes.rs"]
+mod cut_routes;
+#[cfg(test)]
+#[path = "cut_tests.rs"]
+mod cut_tests;
 #[path = "lifecycle_routes.rs"]
 mod lifecycle_routes;
 #[path = "purge_routes.rs"]
@@ -390,6 +395,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
     }
     if let Some(response) = agent_sync_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = cut_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {

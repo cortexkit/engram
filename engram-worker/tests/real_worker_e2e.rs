@@ -8152,11 +8152,12 @@ fn agent_sync_tampered_mutations_commit_nothing(
                 2 => match &mut request.envelope.header {
                     Header::Log { position, .. } => *position += 1,
                     Header::Claim { row_key, .. } => row_key[0] ^= 1,
+                    Header::Cut { cut_id, .. } => cut_id[0] ^= 1,
                 },
                 _ => match &mut request.envelope.header {
-                    Header::Log { common, .. } | Header::Claim { common, .. } => {
-                        common.control_head[0] ^= 1
-                    }
+                    Header::Log { common, .. }
+                    | Header::Claim { common, .. }
+                    | Header::Cut { common, .. } => common.control_head[0] ^= 1,
                 },
             }
             if change == 3 {

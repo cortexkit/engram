@@ -3,7 +3,7 @@ use super::rows_sql::*;
 use engram_core::agent_sync::{ClaimKind, CommonHeader, Envelope, Header, KeyId, MutationRequest};
 use std::sync::{Arc, Mutex};
 
-struct Sqlite {
+pub(super) struct Sqlite {
     db: Mutex<rusqlite::Connection>,
     fail: Mutex<bool>,
     identity_reads: Mutex<usize>,
@@ -97,7 +97,7 @@ impl SqlBackend for Sqlite {
         ))
     }
 }
-fn sql() -> (Arc<Sqlite>, SqlRows<Sqlite>) {
+pub(super) fn sql() -> (Arc<Sqlite>, SqlRows<Sqlite>) {
     let b = Arc::new(Sqlite::new());
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("agent-sync".into())));
     let rows = SqlRows::new(CountingSql::new(b.clone(), counters));

@@ -1014,6 +1014,7 @@ pub enum Effect {
     SetIdentityHead(u64),
     UpsertAgentClaim(AgentClaimRow),
     InsertAgentReceipt(AgentReceiptRow),
+    InsertCutReceipt(CutReceiptRow),
     UpsertAgentRecord(AgentRecordRow),
     InsertAgentRecordReceipt(AgentRecordReceiptRow),
     PruneAgentRecordReceipts {
@@ -1207,6 +1208,15 @@ pub struct AgentReceiptRow {
     pub outcome: u64,
 }
 
+/// One immutable first-write receipt and its signed envelope per cut id.
+/// Abort receipts retain their envelope but are not readable as manifests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutReceiptRow {
+    pub cut_id: [u8; 16],
+    pub kind: crate::agent_sync::CutKind,
+    pub digest: [u8; 32],
+    pub wire: Vec<u8>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRecordRow {
     pub row_key: [u8; 32],
@@ -1649,6 +1659,9 @@ pub trait AccountRows {
     fn agent_receipt(&self, _claim: bool, _id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
         Err(RowsError::Unimplemented("agent_receipt"))
     }
+    fn cut_receipt(&self, _cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
+        Err(RowsError::Unimplemented("cut_receipt"))
+    }
     fn set_request_time(&mut self, now: u64);
     fn agent_record(&self, _key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
         Err(RowsError::Unimplemented("agent_record"))
@@ -1831,6 +1844,7 @@ pub struct MemRows {
     pub identity_entries: BTreeMap<u64, IdentityEntryRow>,
     pub agent_claims: BTreeMap<[u8; 32], AgentClaimRow>,
     pub agent_receipts: BTreeMap<(bool, [u8; 16]), AgentReceiptRow>,
+    pub cut_receipts: BTreeMap<[u8; 16], CutReceiptRow>,
     pub agent_records: BTreeMap<[u8; 32], AgentRecordRow>,
     pub agent_record_receipts: BTreeMap<[u8; 16], AgentRecordReceiptRow>,
     pub agent_record_receipt_versions: BTreeMap<([u8; 32], u64), [u8; 16]>,
@@ -1998,6 +2012,9 @@ impl AccountRows for MemRows {
     }
     fn agent_receipt(&self, claim: bool, id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
         Ok(self.agent_receipts.get(&(claim, *id)).cloned())
+    }
+    fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
+        Ok(self.cut_receipts.get(cut_id).cloned())
     }
     fn set_request_time(&mut self, now: u64) {
         self.request_now = now;
@@ -2604,6 +2621,11 @@ impl MemRows {
                 Effect::InsertAgentReceipt(row) => {
                     self.agent_receipts
                         .entry((row.claim, row.id))
+                        .or_insert_with(|| row.clone());
+                }
+                Effect::InsertCutReceipt(row) => {
+                    self.cut_receipts
+                        .entry(row.cut_id)
                         .or_insert_with(|| row.clone());
                 }
                 Effect::InsertObject(obj) => {

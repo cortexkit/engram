@@ -1,12 +1,13 @@
-//! Shared identity-log, typed-claim and generic-record wire format. The Worker
-//! can verify and store envelopes without receiving plaintext. Membership and
-//! freshness are policy checks performed by callers against their verified
-//! control chain.
+//! Shared identity-log, typed-claim, cut-manifest and generic-record wire
+//! format. The Worker can verify and store envelopes without receiving
+//! plaintext. Membership and freshness are policy checks performed by callers
+//! against their verified control chain.
 //!
 //! Records are opaque, versioned bodies keyed by a blinded subject. They have
 //! their own envelope type rather than a `Header` variant, so the identity-log
-//! and claim wire formats, and every existing match over `Header`, are
-//! unchanged by their addition.
+//! and claim wire formats are unchanged by their addition. Cut manifests and
+//! abort receipts are the `Header::Cut` variant under their own domain label;
+//! they leave the identity-log and claim bytes unchanged too.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -61,16 +62,36 @@ pub mod limits {
         + CIPHERTEXT_LENGTH_LEN
         + RECORD_CIPHERTEXT_CAP
         + SIGNATURE_LEN;
+
+    // A cut manifest's plaintext is the sealing device's roster pseudonym and
+    // the canonical item encoding, at most `cut::MAX_ITEMS` items.
+    pub const CUT_AUTHOR_LEN: usize = 16;
+    pub const CUT_MANIFEST_PLAINTEXT_CAP: usize =
+        CUT_AUTHOR_LEN + crate::cut::MAX_ITEMS * crate::cut::ITEM_LEN;
+    pub const CUT_MANIFEST_CIPHERTEXT_CAP: usize = CUT_MANIFEST_PLAINTEXT_CAP + AEAD_TAG_LEN;
+    // Version, account, cut id, kind, signer, control hash/seq, key family/epoch, nonce.
+    pub const CUT_HEADER_LEN: usize = 1 + 16 + 16 + 1 + 32 + 32 + 8 + 1 + 4 + 24;
+    // The cut request carries the canonical item digest before the envelope.
+    pub const CUT_REQUEST_OVERHEAD: usize = 32;
+    /// Content-length limit for the cut manifest route: the sealed request of
+    /// a manifest naming the maximum number of items.
+    pub const CUT_MANIFEST_BODY_CAP: usize = CUT_REQUEST_OVERHEAD
+        + CUT_HEADER_LEN
+        + CIPHERTEXT_LENGTH_LEN
+        + CUT_MANIFEST_CIPHERTEXT_CAP
+        + SIGNATURE_LEN;
 }
 
 pub const LOG_DOMAIN: &[u8] = b"engram/identity-log/v1";
 pub const CLAIM_DOMAIN: &[u8] = b"engram/agent-claim/v1";
+pub const CUT_DOMAIN: &[u8] = b"engram/cut-manifest/v1";
 pub const RECORD_DOMAIN: &[u8] = b"engram/record/v1";
 pub const ENVELOPE_VERSION: u8 = 1;
 // Separate HKDF labels prevent encryption and keyed hashes from sharing a key.
 // Signature and associated-data prefixes identify record types, not key purposes.
 const LOG_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v1/seal";
 const CLAIM_SEAL_KEY_INFO: &[u8] = b"engram/agent-claim/v1/seal";
+const CUT_SEAL_KEY_INFO: &[u8] = b"engram/cut-manifest/v1/seal";
 const CLAIM_ROW_KEY_INFO: &[u8] = b"engram/agent-claim/v1/row-key";
 const RECORD_SEAL_KEY_INFO: &[u8] = b"engram/record/v1/seal";
 const RECORD_ROW_KEY_INFO: &[u8] = b"engram/record/v1/row-key";
@@ -114,6 +135,15 @@ pub enum EntryKind {
 pub enum ClaimKind {
     Move = 0,
     Force = 1,
+}
+
+/// What a cut envelope records: the sealed manifest, or the abort receipt
+/// that keeps any later manifest for the same cut from being stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CutKind {
+    Manifest = 0,
+    Abort = 1,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,29 +221,40 @@ pub enum Header {
         epoch: u64,
         holder: [u8; 16],
     },
+    /// A cut manifest or abort receipt, stored under `cut_id`.
+    Cut {
+        common: CommonHeader,
+        cut_id: [u8; 16],
+        kind: CutKind,
+    },
 }
 impl Header {
     pub fn common(&self) -> &CommonHeader {
         match self {
-            Self::Log { common, .. } | Self::Claim { common, .. } => common,
+            Self::Log { common, .. } | Self::Claim { common, .. } | Self::Cut { common, .. } => {
+                common
+            }
         }
     }
     pub fn domain(&self) -> &'static [u8] {
         match self {
             Self::Log { .. } => LOG_DOMAIN,
             Self::Claim { .. } => CLAIM_DOMAIN,
+            Self::Cut { .. } => CUT_DOMAIN,
         }
     }
     fn seal_key_info(&self) -> &'static [u8] {
         match self {
             Self::Log { .. } => LOG_SEAL_KEY_INFO,
             Self::Claim { .. } => CLAIM_SEAL_KEY_INFO,
+            Self::Cut { .. } => CUT_SEAL_KEY_INFO,
         }
     }
     pub fn ciphertext_cap(&self) -> usize {
         match self {
             Self::Log { .. } => limits::LOG_CIPHERTEXT_CAP,
             Self::Claim { .. } => limits::CLAIM_CIPHERTEXT_CAP,
+            Self::Cut { .. } => limits::CUT_MANIFEST_CIPHERTEXT_CAP,
         }
     }
     /// Fixed-order little-endian header; the domain is prepended for both AEAD and signatures.
@@ -240,6 +281,10 @@ impl Header {
                 out.push(*kind as u8);
                 out.extend_from_slice(&epoch.to_le_bytes());
                 out.extend_from_slice(holder);
+            }
+            Self::Cut { cut_id, kind, .. } => {
+                out.extend_from_slice(cut_id);
+                out.push(*kind as u8);
             }
         }
         put_common_tail(&mut out, c);
@@ -283,32 +328,53 @@ impl Envelope {
     pub fn decode_claim(wire: &[u8]) -> Result<Self, Error> {
         Self::decode(wire, true)
     }
+    pub fn decode_cut(wire: &[u8]) -> Result<Self, Error> {
+        Self::decode_as(wire, WireKind::Cut)
+    }
     fn decode(wire: &[u8], claim: bool) -> Result<Self, Error> {
+        Self::decode_as(
+            wire,
+            if claim {
+                WireKind::Claim
+            } else {
+                WireKind::Log
+            },
+        )
+    }
+    fn decode_as(wire: &[u8], kind: WireKind) -> Result<Self, Error> {
+        enum Fields {
+            Log([u8; 16], u64),
+            Claim([u8; 32], ClaimKind, u64, [u8; 16]),
+            Cut([u8; 16], CutKind),
+        }
         let mut r = Reader(wire);
         let envelope_version = r.byte()?;
         let account_id = r.array()?;
-        let (entry_id, position, claim_fields) = if claim {
-            (
-                [0; 16],
-                0,
-                Some((r.array()?, claim_kind(r.byte()?)?, r.u64()?, r.array()?)),
-            )
-        } else {
-            (r.array()?, r.u64()?, None)
+        let fields = match kind {
+            WireKind::Log => Fields::Log(r.array()?, r.u64()?),
+            WireKind::Claim => {
+                Fields::Claim(r.array()?, claim_kind(r.byte()?)?, r.u64()?, r.array()?)
+            }
+            WireKind::Cut => Fields::Cut(r.array()?, cut_kind(r.byte()?)?),
         };
         let common = read_common_tail(&mut r, envelope_version, account_id)?;
-        let header = match claim_fields {
-            Some((row_key, kind, epoch, holder)) => Header::Claim {
+        let header = match fields {
+            Fields::Claim(row_key, kind, epoch, holder) => Header::Claim {
                 common,
                 row_key,
                 kind,
                 epoch,
                 holder,
             },
-            None => Header::Log {
+            Fields::Log(entry_id, position) => Header::Log {
                 common,
                 entry_id,
                 position,
+            },
+            Fields::Cut(cut_id, kind) => Header::Cut {
+                common,
+                cut_id,
+                kind,
             },
         };
         header.validate()?;
@@ -379,6 +445,13 @@ impl Envelope {
             &self.ciphertext,
         )
     }
+}
+
+#[derive(Clone, Copy)]
+enum WireKind {
+    Log,
+    Claim,
+    Cut,
 }
 
 /// Generate a fresh nonce for each sealing attempt, including retries.
@@ -468,6 +541,100 @@ fn validate_payload(kind: ClaimKind, payload: &ClaimPayload) -> Result<(), Error
         return Err(Error::InvalidEncoding);
     }
     Ok(())
+}
+
+/// The plaintext of a cut envelope. A manifest names 1..=`cut::MAX_ITEMS`
+/// items; an abort receipt names none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutBody {
+    /// Roster pseudonym of the device that sealed the cut.
+    pub author: [u8; 16],
+    pub items: Vec<crate::cut::CutItem>,
+}
+
+fn check_cut_items(kind: CutKind, count: usize) -> Result<(), Error> {
+    match kind {
+        CutKind::Manifest if count == 0 => Err(Error::InvalidEncoding),
+        CutKind::Abort if count != 0 => Err(Error::InvalidEncoding),
+        _ => Ok(()),
+    }
+}
+
+fn cut_item_error(error: crate::cut::CutItemError) -> Error {
+    match error {
+        crate::cut::CutItemError::TooLarge => Error::TooLarge {
+            field: "cut.items",
+            cap: crate::cut::MAX_ITEMS,
+        },
+        _ => Error::InvalidEncoding,
+    }
+}
+
+pub fn seal_cut(
+    header: Header,
+    body: &CutBody,
+    bmk: &[u8; 32],
+    signer: &SigningKey,
+) -> Result<Envelope, Error> {
+    let Header::Cut { kind, .. } = &header else {
+        return Err(Error::InvalidEncoding);
+    };
+    check_cut_items(*kind, body.items.len())?;
+    let items = crate::cut::encode_items(&body.items).map_err(cut_item_error)?;
+    let mut plaintext = Zeroizing::new(body.author.to_vec());
+    plaintext.extend_from_slice(&items);
+    Envelope::seal(header, &plaintext, bmk, signer)
+}
+
+/// Open a cut envelope fetched for `requested_cut_id`. An envelope whose
+/// authenticated cut id is another cut's is refused `VerifyFailed`, so a valid
+/// manifest served for a different cut never reads back. Callers still check
+/// the signer against the roster at the envelope's control head.
+pub fn open_cut(
+    envelope: &Envelope,
+    requested_cut_id: &[u8; 16],
+    key_for_epoch: impl FnOnce(u32) -> Option<[u8; 32]>,
+) -> Result<CutBody, Error> {
+    let Header::Cut { cut_id, kind, .. } = &envelope.header else {
+        return Err(Error::VerifyFailed);
+    };
+    if cut_id != requested_cut_id {
+        return Err(Error::VerifyFailed);
+    }
+    let plaintext = envelope.open(key_for_epoch)?;
+    let (author, items) = plaintext
+        .split_first_chunk::<{ limits::CUT_AUTHOR_LEN }>()
+        .ok_or(Error::InvalidEncoding)?;
+    let items = crate::cut::decode_items(items).map_err(cut_item_error)?;
+    check_cut_items(*kind, items.len())?;
+    Ok(CutBody {
+        author: *author,
+        items,
+    })
+}
+
+/// Binary body of a cut manifest or abort write. `digest` is the canonical
+/// item digest (`cut::items_digest`) for a manifest and all zero for an
+/// abort, so the worker can name a stored receipt without decrypting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutRequest {
+    pub digest: [u8; 32],
+    pub envelope: Envelope,
+}
+impl CutRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.digest.to_vec();
+        out.extend_from_slice(&self.envelope.encode());
+        out
+    }
+    /// The content-length cap is checked before any parsing.
+    pub fn decode(wire: &[u8]) -> Result<Self, Error> {
+        cap(wire.len(), limits::CUT_MANIFEST_BODY_CAP, "body")?;
+        let mut r = Reader(wire);
+        let digest = r.array()?;
+        let envelope = Envelope::decode_cut(r.0)?;
+        Ok(Self { digest, envelope })
+    }
 }
 
 /// Header of one version of a generic record. `row_key` and `version` are in
@@ -888,6 +1055,13 @@ fn entry_kind(value: u8) -> Result<EntryKind, Error> {
         _ => Err(Error::InvalidEncoding),
     }
 }
+fn cut_kind(value: u8) -> Result<CutKind, Error> {
+    match value {
+        0 => Ok(CutKind::Manifest),
+        1 => Ok(CutKind::Abort),
+        _ => Err(Error::InvalidEncoding),
+    }
+}
 fn claim_kind(value: u8) -> Result<ClaimKind, Error> {
     match value {
         0 => Ok(ClaimKind::Move),
@@ -961,6 +1135,28 @@ mod tests {
             kind,
             epoch: 1,
             holder: [8; 16],
+        }
+    }
+    fn cut_header(cut_id: [u8; 16], kind: CutKind) -> Header {
+        Header::Cut {
+            common: common(0),
+            cut_id,
+            kind,
+        }
+    }
+    fn cut_body(count: usize) -> CutBody {
+        CutBody {
+            author: [10; 16],
+            items: (0..count)
+                .map(|i| crate::cut::CutItem {
+                    // Already in canonical order, so an opened body compares equal.
+                    session_ref: [(i / 200) as u8; 16],
+                    // Full-width labels: every item uses all 64 label bytes.
+                    stream: format!("reserved:{i:055}"),
+                    end_offset: i as u64,
+                    digest: [(i % 251) as u8; 32],
+                })
+                .collect(),
         }
     }
     fn entry() -> Entry {
@@ -1288,10 +1484,12 @@ mod tests {
         let log = derive(&bmk, log_header(0).seal_key_info());
         let claim = derive(&bmk, claim_header(0, ClaimKind::Force).seal_key_info());
         let record = derive(&bmk, RECORD_SEAL_KEY_INFO);
+        let cut = derive(&bmk, cut_header([3; 16], CutKind::Manifest).seal_key_info());
         let keys = [
             &*log,
             &*claim,
             &*record,
+            &*cut,
             &*stable.claim,
             &*stable.record,
             &*stable.digest,
@@ -1308,9 +1506,11 @@ mod tests {
             RECORD_SEAL_KEY_INFO,
             RECORD_ROW_KEY_INFO,
             REQUEST_DIGEST_KEY_INFO,
+            CUT_SEAL_KEY_INFO,
         ] {
             assert_ne!(info, LOG_DOMAIN);
             assert_ne!(info, CLAIM_DOMAIN);
+            assert_ne!(info, CUT_DOMAIN);
             assert_ne!(info, RECORD_DOMAIN);
         }
     }
@@ -1431,6 +1631,89 @@ mod tests {
             Err(Error::VerifyFailed)
         );
         assert_ne!(fresh_nonce().unwrap(), fresh_nonce().unwrap());
+    }
+
+    #[test]
+    fn cut_envelope_binds_cut_id_and_kind_and_refuses_another_cuts_manifest() {
+        let x = [0x58; 16];
+        let y = [0x59; 16];
+        let body = cut_body(3);
+        let sealed = seal_cut(
+            cut_header(x, CutKind::Manifest),
+            &body,
+            &[11; 32],
+            &signer(),
+        )
+        .unwrap();
+        // The cut id and kind follow the domain label, version and account.
+        let ad = sealed.header.associated_data();
+        assert!(ad.starts_with(b"engram/cut-manifest/v1"));
+        let at = CUT_DOMAIN.len() + 1 + 16;
+        assert_eq!(&ad[at..at + 16], &x);
+        assert_eq!(ad[at + 16], CutKind::Manifest as u8);
+
+        let wire = sealed.encode();
+        assert_eq!(
+            wire.len(),
+            limits::CUT_HEADER_LEN + 4 + sealed.ciphertext.len() + 64
+        );
+        let parsed = Envelope::decode_cut(&wire).unwrap();
+        assert_eq!(parsed, sealed);
+        assert_eq!(open_cut(&parsed, &x, |_| Some([11; 32])).unwrap(), body);
+
+        // A valid manifest for cut X, from the same member and account, served
+        // for cut Y is refused.
+        assert_eq!(
+            open_cut(&parsed, &y, |_| Some([11; 32])),
+            Err(Error::VerifyFailed),
+            "a manifest for another cut must be refused verify_failed"
+        );
+        // Relabelling the cut id or the kind on the wire breaks the signature.
+        for at in [1 + 16, 1 + 16 + 16] {
+            let mut changed = wire.clone();
+            changed[at] ^= 1;
+            match Envelope::decode_cut(&changed) {
+                Ok(forged) => {
+                    assert_eq!(forged.verify_signature(), Err(Error::VerifyFailed));
+                    let id = match &forged.header {
+                        Header::Cut { cut_id, .. } => *cut_id,
+                        _ => unreachable!(),
+                    };
+                    assert!(open_cut(&forged, &id, |_| Some([11; 32])).is_err());
+                }
+                Err(error) => assert_eq!(error, Error::InvalidEncoding),
+            }
+        }
+        // Re-signing a relabelled header still cannot decrypt: the cut id is
+        // part of the AEAD associated data.
+        let mut relabelled = parsed.clone();
+        if let Header::Cut { cut_id, .. } = &mut relabelled.header {
+            *cut_id = y;
+        }
+        relabelled.signature = signer().sign(&relabelled.signing_bytes()).to_bytes();
+        assert_eq!(
+            open_cut(&relabelled, &y, |_| Some([11; 32])),
+            Err(Error::DecryptFailed)
+        );
+        let mut rekinded = parsed.clone();
+        if let Header::Cut { kind, .. } = &mut rekinded.header {
+            *kind = CutKind::Abort;
+        }
+        rekinded.signature = signer().sign(&rekinded.signing_bytes()).to_bytes();
+        assert_eq!(
+            open_cut(&rekinded, &x, |_| Some([11; 32])),
+            Err(Error::DecryptFailed)
+        );
+        // The cut wire is not a log or claim envelope, and a log or claim
+        // envelope is not a cut.
+        assert!(Envelope::decode_log(&wire).map_or(true, |e| e.verify_signature().is_err()));
+        assert!(Envelope::decode_claim(&wire).map_or(true, |e| e.verify_signature().is_err()));
+        let log = seal_log(log_header(0), &entry(), &[11; 32], &signer()).unwrap();
+        assert!(Envelope::decode_cut(&log.encode()).map_or(true, |e| e.verify_signature().is_err()));
+        assert_eq!(
+            open_cut(&log, &x, |_| Some([11; 32])),
+            Err(Error::VerifyFailed)
+        );
     }
 
     const ROW_A: [u8; 32] = [0xA0; 32];
@@ -1580,6 +1863,42 @@ mod tests {
     }
 
     #[test]
+    fn cut_abort_receipts_name_no_items_and_manifests_name_some() {
+        let id = [0x41; 16];
+        let abort = CutBody {
+            author: [10; 16],
+            items: vec![],
+        };
+        let sealed =
+            seal_cut(cut_header(id, CutKind::Abort), &abort, &[11; 32], &signer()).unwrap();
+        assert_eq!(open_cut(&sealed, &id, |_| Some([11; 32])).unwrap(), abort);
+        assert_eq!(
+            seal_cut(
+                cut_header(id, CutKind::Manifest),
+                &abort,
+                &[11; 32],
+                &signer()
+            ),
+            Err(Error::InvalidEncoding),
+            "a manifest must name at least one item"
+        );
+        assert_eq!(
+            seal_cut(
+                cut_header(id, CutKind::Abort),
+                &cut_body(1),
+                &[11; 32],
+                &signer()
+            ),
+            Err(Error::InvalidEncoding),
+            "an abort receipt must name no items"
+        );
+        assert_eq!(
+            seal_cut(log_header(0), &cut_body(1), &[11; 32], &signer()),
+            Err(Error::InvalidEncoding)
+        );
+    }
+
+    #[test]
     fn record_and_claim_row_keys_are_separate() {
         let bmk = [11; 32];
         let keys = StableKeys::from_epoch_zero(Some(&bmk)).unwrap();
@@ -1699,6 +2018,85 @@ mod tests {
             keys.request_digest(&request).unwrap(),
             again.request_digest(&request).unwrap()
         );
+    }
+
+    #[test]
+    fn cut_manifest_body_cap_admits_1024_items_and_refuses_1025() {
+        assert_eq!(crate::cut::MAX_ITEMS, 1024);
+        let id = [0x42; 16];
+        let body = cut_body(1024);
+        assert!(body.items.iter().all(|item| item.stream.len() == 64));
+        let envelope = seal_cut(
+            cut_header(id, CutKind::Manifest),
+            &body,
+            &[11; 32],
+            &signer(),
+        )
+        .unwrap();
+        assert_eq!(
+            envelope.ciphertext.len(),
+            limits::CUT_MANIFEST_CIPHERTEXT_CAP
+        );
+        let request = CutRequest {
+            digest: crate::cut::items_digest(&body.items).unwrap(),
+            envelope,
+        };
+        let wire = request.encode();
+        // 1,024 items of 120 bytes plus the author, sealed and framed.
+        assert_eq!(
+            limits::CUT_MANIFEST_BODY_CAP,
+            32 + limits::CUT_HEADER_LEN + 4 + (16 + 1024 * 120 + 16) + 64
+        );
+        assert_eq!(wire.len(), limits::CUT_MANIFEST_BODY_CAP);
+        let decoded = CutRequest::decode(&wire).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(
+            open_cut(&decoded.envelope, &id, |_| Some([11; 32])).unwrap(),
+            body
+        );
+
+        // A 1,025-item manifest cannot be sealed, and its wire, signed by hand,
+        // is refused by content length before parsing.
+        let over = cut_body(1025);
+        assert_eq!(
+            seal_cut(
+                cut_header(id, CutKind::Manifest),
+                &over,
+                &[11; 32],
+                &signer()
+            ),
+            Err(Error::TooLarge {
+                field: "cut.items",
+                cap: 1024
+            }),
+            "a 1,025-item manifest must not seal"
+        );
+        let mut envelope = request.envelope.clone();
+        envelope
+            .ciphertext
+            .extend_from_slice(&[0; crate::cut::ITEM_LEN]);
+        envelope.signature = signer().sign(&envelope.signing_bytes()).to_bytes();
+        let wire = CutRequest {
+            digest: request.digest,
+            envelope,
+        }
+        .encode();
+        assert_eq!(wire.len(), limits::CUT_MANIFEST_BODY_CAP + 120);
+        assert_eq!(
+            CutRequest::decode(&wire),
+            Err(Error::TooLarge {
+                field: "body",
+                cap: limits::CUT_MANIFEST_BODY_CAP
+            }),
+            "a 1,025-item manifest must be refused by content length"
+        );
+        // One byte over is refused too.
+        let mut one_over = request.encode();
+        one_over.push(0);
+        assert!(matches!(
+            CutRequest::decode(&one_over),
+            Err(Error::TooLarge { field: "body", .. })
+        ));
     }
 
     #[test]
