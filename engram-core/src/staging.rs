@@ -653,6 +653,7 @@ pub struct Staging<'a> {
 pub struct CaptureRoots<'a> {
     data: &'a Path,
     config_home: Option<&'a Path>,
+    workspaces: &'a [PathBuf],
 }
 
 // The generation closure limit, projection and typed refusal live in
@@ -666,7 +667,16 @@ pub use crate::reference_budget::{
 
 impl<'a> CaptureRoots<'a> {
     pub fn new(data: &'a Path, config_home: Option<&'a Path>) -> Self {
-        Self { data, config_home }
+        Self {
+            data,
+            config_home,
+            workspaces: &[],
+        }
+    }
+
+    pub fn with_workspaces(mut self, workspaces: &'a [PathBuf]) -> Self {
+        self.workspaces = workspaces;
+        self
     }
 
     /// Build a resolver for plans that use only the default data root.
@@ -679,6 +689,11 @@ impl<'a> CaptureRoots<'a> {
         match root {
             EntryRoot::Data => Ok(self.data),
             EntryRoot::ConfigHome => self.config_home.ok_or(StageError::RootUnavailable(root)),
+            EntryRoot::Workspace(index) => self
+                .workspaces
+                .get(index)
+                .map(PathBuf::as_path)
+                .ok_or(StageError::RootUnavailable(root)),
         }
     }
 
