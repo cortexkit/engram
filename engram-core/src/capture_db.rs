@@ -2394,11 +2394,14 @@ impl Staging<'_> {
                 return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
             }
 
+            // Both clocks start together so the wall-clock bounds and the
+            // measured hold describe the same interval, whatever the scheduler
+            // does between these lines and BEGIN.
             let hold_started = Instant::now();
+            let read_began = SystemTime::now();
             let transaction = connection.transaction().map_err(|error| {
                 DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}"))
             })?;
-            let read_began = SystemTime::now();
             let (page_count, page_size) = read_page_geometry(&transaction)?;
             let page_count = usize::try_from(page_count)
                 .map_err(|_| DbCaptureError::PageSweep("page_count overflows host size".into()))?;
@@ -2489,8 +2492,8 @@ impl Staging<'_> {
             transaction.commit().map_err(|error| {
                 DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
             })?;
-            let read_ended = SystemTime::now();
             let read_transaction_hold = hold_started.elapsed();
+            let read_ended = SystemTime::now();
 
             let mut digest_index: HashMap<[u8; 32], (Arc<SlabRef>, u16)> = HashMap::new();
             if let Some(head) = head_map {
