@@ -9,7 +9,11 @@
 # versioned in the nested repo at docs/.git and never pushed to GitHub.
 /docs
 .dev-secrets/
-.cortexkit/
+# CortexKit layout: see WORKSPACE.md "Where files go"
+/.cortexkit/*
+!/.cortexkit/release-notes/
+!/.cortexkit/skills/
+!/.cortexkit/rules/
 .DS_Store
 staging/
 
