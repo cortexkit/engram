@@ -170,9 +170,13 @@ pub const fn wire_cap(object_type: ObjectType) -> u64 {
         ObjectType::Chunk | ObjectType::Slab => EDGE_OBJECT_WIRE_LIMIT,
         ObjectType::Manifest
         | ObjectType::HeaderArchive
-        | ObjectType::StagingJournal
         | ObjectType::DedupMap
         | ObjectType::PageMap => 16 * 1024 * 1024 + H,
+        // The staging journal is a local-only file: it is never uploaded, so
+        // the edge ceiling has no bearing on it. It mirrors the whole
+        // generation's commit body, which grows with every file the fleet
+        // backs up, so its sealed size is bounded only by its plaintext cap.
+        ObjectType::StagingJournal => 256 * 1024 * 1024 + H,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024 + H
         }
@@ -746,10 +750,44 @@ mod tests {
                 Some(16 * 1024 * 1024)
             );
         }
+        // The local journal is not held to the 16 MiB index ceiling: a
+        // generation's journal reached 15.99 MiB compressed and grows daily.
+        assert_eq!(
+            bucket_ct_len_for(ObjectType::StagingJournal, 16 * 1024 * 1024 + 1),
+            Some(17 * 1024 * 1024)
+        );
+        assert_eq!(
+            bucket_ct_len_for(ObjectType::DedupMap, 16 * 1024 * 1024 + 1),
+            None
+        );
         assert_eq!(
             bucket_ct_len_for(ObjectType::PageMap, 5 * 1024 * 1024),
             Some(5 * 1024 * 1024)
         );
+    }
+
+    /// A staging journal whose compressed body exceeds the 16 MiB index
+    /// ceiling still seals and opens: the journal is local-only, and a live
+    /// generation's journal crossed that ceiling and halted every capture.
+    #[cfg(feature = "client")]
+    #[test]
+    fn staging_journal_over_sixteen_mib_compressed_seals_and_opens() {
+        // Incompressible content, so the zstd body stays above 16 MiB.
+        let mut content = vec![0u8; 20 * 1024 * 1024];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut content {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        let journal = ctx(ObjectType::StagingJournal, Encoding::Zstd);
+        let wire = seal(&BMK, &journal, &NONCE, &content).expect("journal seals");
+        assert!(wire.len() as u64 > 16 * 1024 * 1024 + fmt::OBJECT_HEADER_LEN as u64);
+        assert_eq!(open(&BMK, &journal, &wire).expect("journal opens"), content);
+        // The dedup map keeps the 16 MiB ceiling.
+        let dedup = ctx(ObjectType::DedupMap, Encoding::Zstd);
+        assert!(seal(&BMK, &dedup, &NONCE, &content).is_err());
     }
 
     #[test]

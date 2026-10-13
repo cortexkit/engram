@@ -9,7 +9,7 @@ the rows and the protective set this section references, §5.8 the quota ledger)
 `HeadCas` carries, signed, the generation's ENTRY ROSTER: every entry the
 device's catalog declared at capture time, as `(entry_pseudonym, disposition)`
 with `disposition ∈ {Captured, Skipped(reason), Excluded(class)}` — the
-coverage format (`docs/backup-coverage-format.md`) made wire-real. The server
+coverage format (`.cortexkit/internal-docs/designs/backup-coverage-format.md`) made wire-real. The server
 stores it in `generation_entries`. A generation is **complete for entry X**
 iff X's disposition is `Captured` and its closure members are all Live at
 commit. Completeness is now defined against what the device DECLARED, and

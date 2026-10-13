@@ -106,6 +106,10 @@ pub enum EntryRoot {
     /// The fleet config home (the engram-owned cortexkit/config-home
     /// entry only — modules are config consumers, not owners).
     ConfigHome,
+    /// An engram-discovered workspace root. The index is capture-local; stable
+    /// root names live in entry IDs, never absolute paths in manifests.
+    #[serde(skip)]
+    Workspace(usize),
 }
 
 /// A module-op contract reference: `{ "op": "engram.export", "version": 1 }`.

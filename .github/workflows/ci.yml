@@ -35,6 +35,9 @@ jobs:
       - name: Train-branch preconditions still hold
         run: scripts/check-train-preconditions.sh
 
+      - name: No internal files tracked under .cortexkit
+        run: scripts/check-cortexkit-layout.sh
+
       - name: External Cargo path dependency self-test
         run: scripts/check-no-external-path-deps.selftest.sh
 

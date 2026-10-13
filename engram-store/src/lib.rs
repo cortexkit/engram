@@ -1656,6 +1656,12 @@ pub enum GenerationCaptureSkipCause {
     NonRegularFilesystemEntry,
     UnrepresentableItemPath,
     UnimplementedMechanism,
+    WorkspaceLinkedWorktree,
+    WorkspaceNotGitCheckout,
+    WorkspaceSymlink,
+    WorkspaceUnavailable,
+    WorkspaceUnreadable,
+    WorkspaceInvalidName,
 }
 
 impl GenerationCaptureSkipCause {
@@ -1666,6 +1672,12 @@ impl GenerationCaptureSkipCause {
             Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
             Self::UnrepresentableItemPath => "unrepresentable_item_path",
             Self::UnimplementedMechanism => "unimplemented_mechanism",
+            Self::WorkspaceLinkedWorktree => "workspace_linked_worktree",
+            Self::WorkspaceNotGitCheckout => "workspace_not_git_checkout",
+            Self::WorkspaceSymlink => "workspace_symlink",
+            Self::WorkspaceUnavailable => "workspace_unavailable",
+            Self::WorkspaceUnreadable => "workspace_unreadable",
+            Self::WorkspaceInvalidName => "workspace_invalid_name",
         }
     }
 }
