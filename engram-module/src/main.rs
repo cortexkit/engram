@@ -1754,13 +1754,24 @@ fn cap_escalation_json(
 fn page_db_capture_log_line(entry_id: &str, status: &engram_core::staging::PageDbStatus) -> String {
     format!(
         "engram: page-db capture {entry_id} pages={} copied={} ranges={} zeroed={} \
-         read_hold_ms={:.3}",
+         read_began={} read_ended={} read_hold_ms={:.3}",
         status.page_count,
         status.selected_pages,
         status.selected_ranges,
         status.zeroed_pages,
+        page_db_timestamp(status.read_began),
+        page_db_timestamp(status.read_ended),
         status.read_transaction_hold.as_secs_f64() * 1000.0,
     )
+}
+
+fn page_db_timestamp(timestamp: Option<std::time::SystemTime>) -> String {
+    timestamp
+        .map(|timestamp| {
+            chrono::DateTime::<chrono::Utc>::from(timestamp)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Count the same full object support that publication resolves from the journal.
@@ -18026,11 +18037,14 @@ mod tests {
             selected_ranges: 42,
             zeroed_pages: 14_523,
             read_transaction_hold: std::time::Duration::from_micros(18_250),
+            read_began: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(123)),
+            read_ended: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(18_373)),
         };
         assert_eq!(
             page_db_capture_log_line("astrocyte/store", &status),
             "engram: page-db capture astrocyte/store pages=2418432 copied=517 ranges=42 \
-             zeroed=14523 read_hold_ms=18.250"
+             zeroed=14523 read_began=1970-01-01T00:00:00.123Z \
+             read_ended=1970-01-01T00:00:18.373Z read_hold_ms=18.250"
         );
     }
 

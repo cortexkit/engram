@@ -11,6 +11,7 @@ name = "ck-engram"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
 cortexkit-store-types = { workspace = true }

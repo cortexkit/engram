@@ -562,6 +562,7 @@ name = "engram-module"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "chrono",
  "cortexkit-store-types",
  "cortexkit-test-support",
  "ed25519-dalek",

@@ -15,6 +15,8 @@ license = "UNLICENSED"
 repository = "https://github.com/cortexkit/engram"
 
 [workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
 # default-features = false HERE so members can opt IN per crate —
 # workspace inheritance cannot turn defaults off, only on (the
 # engram-worker wasm build depends on this).

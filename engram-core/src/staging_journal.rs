@@ -466,6 +466,8 @@ mod tests {
                     selected_ranges: 32,
                     zeroed_pages: 16,
                     read_transaction_hold: std::time::Duration::from_millis(500),
+                    read_began: None,
+                    read_ended: None,
                 },
             );
         }

@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
@@ -2398,6 +2398,7 @@ impl Staging<'_> {
             let transaction = connection.transaction().map_err(|error| {
                 DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}"))
             })?;
+            let read_began = SystemTime::now();
             let (page_count, page_size) = read_page_geometry(&transaction)?;
             let page_count = usize::try_from(page_count)
                 .map_err(|_| DbCaptureError::PageSweep("page_count overflows host size".into()))?;
@@ -2488,6 +2489,7 @@ impl Staging<'_> {
             transaction.commit().map_err(|error| {
                 DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
             })?;
+            let read_ended = SystemTime::now();
             let read_transaction_hold = hold_started.elapsed();
 
             let mut digest_index: HashMap<[u8; 32], (Arc<SlabRef>, u16)> = HashMap::new();
@@ -2834,6 +2836,8 @@ impl Staging<'_> {
                 selected_ranges: contiguous_ranges(&pages_to_copy) as u32,
                 zeroed_pages: free_leaves.len() as u32,
                 read_transaction_hold,
+                read_began: Some(read_began),
+                read_ended: Some(read_ended),
             };
 
             Ok(PageDbCapture {
@@ -3478,7 +3482,10 @@ mod tests {
         let base_image = fs::read(&db).unwrap();
         let total_pages = (base_image.len() / 4096) as u32;
         assert!(total_pages >= 8, "fixture too small: {total_pages} pages");
+        let base_capture_started = SystemTime::now();
         let base = st.capture_page_db("db", &db, &mut ids, None).unwrap();
+        let base_capture_finished = SystemTime::now();
+        assert_page_db_read_times(base.status, base_capture_started, base_capture_finished);
         assert_eq!(base.status.page_count, total_pages);
         // A Base copies every page, which is one run.
         assert_eq!(base.status.selected_pages, total_pages);
@@ -3488,6 +3495,15 @@ mod tests {
             base.status.read_transaction_hold,
             base.read_transaction_hold
         );
+
+        // Statuses saved before the timestamp fields existed leave them absent.
+        let mut old_status = serde_json::to_value(base.status).unwrap();
+        let old_fields = old_status.as_object_mut().unwrap();
+        assert!(old_fields.remove("read_began").is_some());
+        assert!(old_fields.remove("read_ended").is_some());
+        let old_status: PageDbStatus = serde_json::from_value(old_status).unwrap();
+        assert_eq!(old_status.read_began, None);
+        assert_eq!(old_status.read_ended, None);
 
         // Rewrite two rows far apart so the changed pages are not adjacent.
         let head = materialize_page_map(&base.map_tip, &|obj| fetch_staged_map(&st, obj)).unwrap();
@@ -3504,9 +3520,12 @@ mod tests {
             "updates must touch separate pages: {expected:?}"
         );
 
+        let patch_capture_started = SystemTime::now();
         let patch = st
             .capture_page_db("db", &db, &mut ids, Some(&head))
             .unwrap();
+        let patch_capture_finished = SystemTime::now();
+        assert_page_db_read_times(patch.status, patch_capture_started, patch_capture_finished);
         assert!(!patch.status.is_base);
         assert_eq!(
             patch.status.repacked_slabs, 0,
@@ -3521,6 +3540,26 @@ mod tests {
             patch.read_transaction_hold
         );
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    fn assert_page_db_read_times(
+        status: PageDbStatus,
+        capture_started: SystemTime,
+        capture_finished: SystemTime,
+    ) {
+        let read_began = status.read_began.expect("capture records read BEGIN time");
+        let read_ended = status.read_ended.expect("capture records read COMMIT time");
+        assert!(capture_started <= read_began);
+        assert!(read_began <= read_ended);
+        assert!(read_ended <= capture_finished);
+
+        let wall_hold = read_ended.duration_since(read_began).unwrap();
+        let recorded_hold = status.read_transaction_hold;
+        let difference = wall_hold.abs_diff(recorded_hold);
+        assert!(
+            difference <= Duration::from_millis(2),
+            "read timestamps must match read transaction hold: wall={wall_hold:?}, hold={recorded_hold:?}"
+        );
     }
 
     /// What a full slab of 256 pages of 4 KiB costs on the wire when sealed

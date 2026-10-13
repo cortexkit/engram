@@ -3040,3 +3040,17 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::journal_half_cap_warning_degrades_health_above_threshold_only"]
 expect_message = "journal half-cap warning must degrade health"
+
+[[control]]
+id = "page-db-read-end-recorded-at-commit"
+guards = "The PageDb read end is recorded at COMMIT, before the later packing and sealing work"
+file = "engram-core/src/capture_db.rs"
+old = "read_ended: Some(read_ended),"
+new = "read_ended: Some(SystemTime::now()), // NON-VACUITY BREAK: record after sealing"
+test_file = "engram-core/src/capture_db.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["capture_db::tests::page_db_status_reports_selected_pages_ranges_and_read_hold"]
+expect_message = "read timestamps must match read transaction hold"

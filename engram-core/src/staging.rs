@@ -273,6 +273,14 @@ pub struct PageDbStatus {
     /// through COMMIT. Zero in journals written before the field existed.
     #[serde(default)]
     pub read_transaction_hold: std::time::Duration,
+    /// UTC wall-clock instant immediately after BEGIN. SQLite fixes the read
+    /// snapshot on the transaction's first read, so this is a lower bound for
+    /// the snapshot instant.
+    #[serde(default)]
+    pub read_began: Option<std::time::SystemTime>,
+    /// UTC wall-clock instant immediately after COMMIT. Absent from older journals.
+    #[serde(default)]
+    pub read_ended: Option<std::time::SystemTime>,
 }
 
 /// What packing did for one filetree capture (`FILETREE_PACKING.md`).
