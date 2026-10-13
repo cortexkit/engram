@@ -986,6 +986,7 @@ fn cut_cloud<T>(
         ks: prepared.as_ref().unwrap_or(&ks),
         root: &kf.data_dir(),
         local: &state.agent_claims,
+        records: &state.agent_records,
     };
     match operation(&context, &transport) {
         Err(error) if error["error"] == "control_head_stale" => {
