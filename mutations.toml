@@ -3462,10 +3462,9 @@ file = "engram-module/src/session/read_cache.rs"
 old = "match fs::read(self.path(id)) {"
 new = "match Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::NotFound)) { // NON-VACUITY BREAK"
 test_file = "engram-module/tests/it/cloud_v2.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--test it"
-select = "expected"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::session_door_two_principals_replay_and_cache_from_real_worker"]
 
 [[control]]
@@ -3475,10 +3474,9 @@ file = "engram-module/src/session/read_cache.rs"
 old = ".starts_with(&self.prefix)"
 new = ".starts_with(\"NON-VACUITY BREAK impossible prefix\")"
 test_file = "engram-module/tests/it/cloud_v2.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--test it"
-select = "expected"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::session_door_two_principals_replay_and_cache_from_real_worker"]
 
 [[control]]
@@ -3759,10 +3757,9 @@ file = "engram-module/src/cut_ops.rs"
 old = 'driver.acquire(true).map_err(storage)?;'
 new = 'driver.acquire(false).map_err(storage)?; // NON-VACUITY BREAK'
 test_file = "engram-module/tests/it/cloud_v2.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--test it"
-select = "expected"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::cut_two_device_publish_takeover_move_back_and_stale_end_real_worker"]
 expect_message = "cut failed instead of taken"
 
