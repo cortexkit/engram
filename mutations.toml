@@ -2925,7 +2925,7 @@ old = '''Ok(meta) if meta.is_file() => skip(
                     Cause::WorkspaceLinkedWorktree,
                     "linked worktree (.git file) skipped",
                 ),'''
-new = 'Ok(meta) if meta.is_file() => folders(root, key, &repo, index, &mut entries, &mut indexes, &mut skips), // NON-VACUITY BREAK'
+new = 'Ok(meta) if meta.is_file() => folders(root, key, &repo, index, &mut entries, &mut skips), // NON-VACUITY BREAK'
 test_file = "engram-module/src/workspace.rs"
 runner = "cargo"
 package = "engram-module"
@@ -2961,3 +2961,37 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::workspace_capture_restores_bytes_modes_and_discovers_new_repos"]
 expect_message = "new repository folders must be discovered on every capture"
+
+[[control]]
+id = "workspace-discovery-io-is-nonfatal"
+guards = "Unreadable workspace roots and children cannot prevent discovery of healthy checkouts"
+file = "engram-module/src/workspace.rs"
+old = '''                skip(
+                    &mut skips,
+                    &root_id,
+                    Cause::WorkspaceUnreadable,
+                    format!("reading workspace {}: {error}", root.display()),
+                );
+                continue;'''
+new = '''                return Err(error.to_string()); // NON-VACUITY BREAK'''
+test_file = "engram-module/src/workspace.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["workspace::tests::discovery_ignores_vanished_children_and_reports_unreadable_children"]
+expect_message = "workspace I/O must not abort discovery"
+
+[[control]]
+id = "workspace-source-io-does-not-block-publication"
+guards = "Unreadable workspace source folders and files are skips, not module publication failures"
+file = "engram-core/src/staging.rs"
+old = 'Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {'
+new = 'Err(error) if false && matches!(entry.root, EntryRoot::Workspace(_)) => { // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::workspace_unreadable_sources_do_not_block_module_publication"]
+expect_message = "workspace I/O must not block module publication"

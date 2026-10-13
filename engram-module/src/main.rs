@@ -12582,7 +12582,9 @@ impl EngramState {
         let cfg = config::load_default()
             .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?;
         let workspace_discovery = workspace::discover(&cfg.workspace_roots)
-            .map_err(|error| ("workspace_discovery_failed".into(), error))?;
+            // Config loading already validates roots. Discovery can return only
+            // those configuration errors; checkout I/O failures produce skips.
+            .map_err(|error| ("config_invalid".into(), error))?;
         if !workspace_discovery.plan.include.is_empty() {
             capture_set.push((
                 "engram".into(),
@@ -13080,6 +13082,18 @@ impl EngramState {
                     }
                     engram_core::staging::CaptureSkipCause::UnimplementedMechanism => {
                         engram_store::GenerationCaptureSkipCause::UnimplementedMechanism
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceUnavailable => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceUnavailable
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceUnreadable => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceUnreadable
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceSymlink => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceSymlink
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceInvalidName => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceInvalidName
                     }
                 };
                 Ok(engram_store::GenerationCaptureSkip {
@@ -21855,14 +21869,14 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
-    struct UnreadablePathGuard {
+    pub(super) struct UnreadablePathGuard {
         path: std::path::PathBuf,
         permissions: Option<std::fs::Permissions>,
     }
 
     #[cfg(unix)]
     impl UnreadablePathGuard {
-        fn new(path: &std::path::Path) -> Self {
+        pub(super) fn new(path: &std::path::Path) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             assert!(
@@ -24447,6 +24461,95 @@ mod tests {
         assert_eq!(module["discoverySkips"].as_array().unwrap().len(), 3);
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_unreadable_sources_do_not_block_module_publication() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, _, mut params)) = session_fix_worker([0xcc; 16]) else {
+            return;
+        };
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
+        params["sourceRoot"] = json!(path.join("critical"));
+        let root = path.join("Projects");
+        for repo in [
+            "healthy",
+            "unreadable-child",
+            "unreadable-folder",
+            "unreadable-file",
+        ] {
+            std::fs::create_dir_all(root.join(repo).join(".git")).unwrap();
+            let docs = root.join(repo).join(".cortexkit/internal-docs");
+            std::fs::create_dir_all(&docs).unwrap();
+            std::fs::write(docs.join("note"), b"optional workspace bytes").unwrap();
+        }
+        let _config = WorkspaceConfigGuard::set(std::slice::from_ref(&root));
+        let unreadable_child = UnreadablePathGuard::new(&root.join("unreadable-child"));
+        let unreadable_folder =
+            UnreadablePathGuard::new(&root.join("unreadable-folder/.cortexkit/internal-docs"));
+        let unreadable_file =
+            UnreadablePathGuard::new(&root.join("unreadable-file/.cortexkit/internal-docs/note"));
+        assert_eq!(
+            std::fs::read_dir(root.join("unreadable-child"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            std::fs::read(root.join("unreadable-file/.cortexkit/internal-docs/note"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let response = state
+            .backup_run_management(&params)
+            .expect("workspace I/O must not block module publication");
+        assert_eq!(response["published"], true);
+        let journal = run_journal(&state, &response);
+        assert_eq!(
+            journal
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["critical/state", "workspace/Projects/healthy/internal-docs"]
+        );
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(response["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(generation.published);
+        let skips = generation.capture_skips.unwrap();
+        for id in [
+            "workspace/Projects/unreadable-child",
+            "workspace/Projects/unreadable-folder/internal-docs",
+            "workspace/Projects/unreadable-file/internal-docs",
+        ] {
+            assert!(
+                skips.iter().any(|skip| skip.entry_id == id
+                    && skip.cause == engram_store::GenerationCaptureSkipCause::WorkspaceUnreadable),
+                "workspace omission must be visible: {id}"
+            );
+        }
+        let target = path.join("restored-critical-state");
+        state.restore_run(&json!({"generation": response["generation"], "entry": "critical/state", "targetRoot": target, "workerUrl": worker.base_url(), "accountJwt": params["accountJwt"]})).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("critical_state/data.bin")).unwrap(),
+            vec![0x42; 96_000]
+        );
+        drop(unreadable_file);
+        drop(unreadable_folder);
+        drop(unreadable_child);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     fn write_fleet_module(data_home: &std::path::Path, module_id: &str, entry_id: &str, byte: u8) {

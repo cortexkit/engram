@@ -2,7 +2,7 @@
 //! paths outside their data/config roots. Only portable IDs survive capture;
 //! absolute workspace locations remain machine-local configuration.
 
-use engram_core::catalog::{CapturePlan, EntryRoot};
+use engram_core::catalog::{CaptureMechanism, CapturePlan, EntryRoot, PlannedEntry};
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause as Cause};
 use std::{
     fs,
@@ -84,7 +84,7 @@ fn directory(base: &Path, rel: &Path) -> Result<bool, (Cause, String)> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => {
                 return Err((
-                    Cause::WorkspaceUnavailable,
+                    Cause::WorkspaceUnreadable,
                     format!("{}: {error}", path.display()),
                 ))
             }
@@ -98,8 +98,7 @@ fn folders(
     root_key: &str,
     repo: &str,
     index: usize,
-    entries: &mut Vec<serde_json::Value>,
-    indexes: &mut Vec<usize>,
+    entries: &mut Vec<PlannedEntry>,
     skips: &mut Vec<GenerationCaptureSkip>,
 ) {
     for folder in FOLDERS {
@@ -113,8 +112,31 @@ fn folders(
         let id = format!("workspace/{root_key}/{repo}/{folder}");
         match directory(root, &rel) {
             Ok(true) => {
-                entries.push(serde_json::json!({"entry_id": id, "class": "portable", "mechanism": "filetree", "path": rel.to_str().expect("portable components")}));
-                indexes.push(index);
+                if let Err(error) = engram_core::restore::validate_restore_entry_ids(
+                    entries
+                        .iter()
+                        .map(|entry| entry.entry_id.as_str())
+                        .chain(std::iter::once(id.as_str())),
+                ) {
+                    skip(
+                        skips,
+                        &id,
+                        Cause::WorkspaceInvalidName,
+                        format!("workspace entry ID refused: {error:?}"),
+                    );
+                    continue;
+                }
+                entries.push(PlannedEntry {
+                    entry_id: id,
+                    mechanism: CaptureMechanism::Filetree,
+                    reason: None,
+                    rel_path: rel,
+                    root: EntryRoot::Workspace(index),
+                    cursor_authority: Default::default(),
+                    writer_interaction: Default::default(),
+                    export_contract: None,
+                    validate_hook: None,
+                });
             }
             Ok(false) => {}
             Err((cause, reason)) => skip(skips, &id, cause, reason),
@@ -123,9 +145,15 @@ fn folders(
 }
 
 pub fn discover(roots: &[PathBuf]) -> Result<Discovery, String> {
+    discover_with_handoff(roots, |_| {})
+}
+
+fn discover_with_handoff(
+    roots: &[PathBuf],
+    mut after_listing: impl FnMut(&Path),
+) -> Result<Discovery, String> {
     validate_roots(roots)?;
     let mut entries = Vec::new();
-    let mut indexes = Vec::new();
     let mut skips = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         let key = root_name(root)?;
@@ -146,26 +174,51 @@ pub fn discover(roots: &[PathBuf]) -> Result<Discovery, String> {
                 continue;
             }
         }
-        folders(
-            root,
-            key,
-            ".root",
-            index,
-            &mut entries,
-            &mut indexes,
-            &mut skips,
-        );
-        let children = fs::read_dir(root)
-            .map_err(|error| format!("reading workspace {}: {error}", root.display()))?;
-        let mut children = children
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
+        folders(root, key, ".root", index, &mut entries, &mut skips);
+        let children = match fs::read_dir(root) {
+            Ok(children) => children,
+            Err(error) => {
+                skip(
+                    &mut skips,
+                    &root_id,
+                    Cause::WorkspaceUnreadable,
+                    format!("reading workspace {}: {error}", root.display()),
+                );
+                continue;
+            }
+        };
+        let mut listed = Vec::new();
+        for child_result in children {
+            match child_result {
+                Ok(child) => listed.push(child),
+                Err(error) => skip(
+                    &mut skips,
+                    &root_id,
+                    Cause::WorkspaceUnreadable,
+                    format!("listing workspace {}: {error}", root.display()),
+                ),
+            }
+        }
+        let mut children = listed;
         children.sort_by_key(|child| child.file_name());
+        after_listing(root);
         for child in children {
             let name = child.file_name();
             let repo = name.to_string_lossy();
             let id = format!("workspace/{key}/{repo}");
-            let meta = fs::symlink_metadata(child.path()).map_err(|error| error.to_string())?;
+            let meta = match fs::symlink_metadata(child.path()) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    skip(
+                        &mut skips,
+                        &id,
+                        Cause::WorkspaceUnreadable,
+                        format!("reading child {}: {error}", child.path().display()),
+                    );
+                    continue;
+                }
+            };
             if meta.file_type().is_symlink() {
                 skip(
                     &mut skips,
@@ -203,15 +256,9 @@ pub fn discover(roots: &[PathBuf]) -> Result<Discovery, String> {
                     Cause::WorkspaceLinkedWorktree,
                     "linked worktree (.git file) skipped",
                 ),
-                Ok(meta) if meta.is_dir() => folders(
-                    root,
-                    key,
-                    &repo,
-                    index,
-                    &mut entries,
-                    &mut indexes,
-                    &mut skips,
-                ),
+                Ok(meta) if meta.is_dir() => {
+                    folders(root, key, &repo, index, &mut entries, &mut skips)
+                }
                 Ok(_) => skip(
                     &mut skips,
                     &id,
@@ -227,21 +274,18 @@ pub fn discover(roots: &[PathBuf]) -> Result<Discovery, String> {
                 Err(error) => skip(
                     &mut skips,
                     &id,
-                    Cause::WorkspaceUnavailable,
+                    Cause::WorkspaceUnreadable,
                     format!("reading .git: {error}"),
                 ),
             }
         }
     }
-    // Use catalog validation, including filesystem-folded ID collision checks,
-    // before assigning the capture-local typed root to engram's own entries.
-    let descriptor =
-        serde_json::json!({"schema_version": 1, "module_id": "engram", "entries": entries});
-    let mut plan = engram_core::catalog::plan(&descriptor.to_string())
-        .map_err(|error| format!("workspace catalog: {error:?}"))?;
-    for (entry, index) in plan.include.iter_mut().zip(indexes) {
-        entry.root = EntryRoot::Workspace(index);
-    }
+    let plan = CapturePlan {
+        module_id: "engram".into(),
+        include: entries,
+        excluded: Default::default(),
+        excluded_filetrees: Vec::new(),
+    };
     Ok(Discovery { plan, skips })
 }
 
@@ -313,6 +357,64 @@ mod tests {
         fs::create_dir_all(root.join(repo).join(".git")).unwrap();
         for folder in FOLDERS {
             fs::create_dir_all(root.join(repo).join(".cortexkit").join(folder)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_ignores_vanished_children_and_reports_unreadable_children() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        checkout(&root, "main");
+        checkout(&root, "removed");
+        fs::create_dir_all(root.join("plain")).unwrap();
+        let discovery = discover_with_handoff(std::slice::from_ref(&root), |root| {
+            fs::remove_dir_all(root.join("removed")).unwrap();
+        })
+        .expect("workspace I/O must not abort discovery");
+        assert_eq!(discovery.plan.include.len(), 2);
+        assert!(discovery
+            .plan
+            .include
+            .iter()
+            .all(|entry| entry.entry_id.starts_with("workspace/Projects/main/")));
+        assert_eq!(discovery.skips.len(), 1);
+        assert_eq!(discovery.skips[0].cause, Cause::WorkspaceNotGitCheckout);
+        let other = fixture.0.join("Other");
+        checkout(&other, "healthy");
+        let blocked = fixture.0.join("Blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        let blocked_guard = crate::tests::UnreadablePathGuard::new(&blocked);
+        assert_eq!(
+            fs::read_dir(&blocked).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let mut listed_guard = None;
+        let discovery = discover_with_handoff(&[root.clone(), blocked, other], |listed| {
+            if listed == root {
+                listed_guard = Some(crate::tests::UnreadablePathGuard::new(listed));
+            }
+        })
+        .expect("workspace I/O must not abort discovery");
+        drop(listed_guard);
+        drop(blocked_guard);
+        assert_eq!(discovery.plan.include.len(), 2);
+        assert!(discovery
+            .plan
+            .include
+            .iter()
+            .all(|entry| entry.entry_id.starts_with("workspace/Other/healthy/")));
+        for id in [
+            "workspace/Projects/main",
+            "workspace/Projects/plain",
+            "workspace/Blocked/.root",
+        ] {
+            assert!(
+                discovery.skips.iter().any(|skip| skip.entry_id == id
+                    && skip.cause == Cause::WorkspaceUnreadable
+                    && skip.reason.contains("Permission denied")),
+                "unreadable workspace source must be named: {id}"
+            );
         }
     }
 

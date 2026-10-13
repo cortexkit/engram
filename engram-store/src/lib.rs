@@ -1369,6 +1369,7 @@ pub enum GenerationCaptureSkipCause {
     WorkspaceNotGitCheckout,
     WorkspaceSymlink,
     WorkspaceUnavailable,
+    WorkspaceUnreadable,
     WorkspaceInvalidName,
 }
 
@@ -1384,6 +1385,7 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceNotGitCheckout => "workspace_not_git_checkout",
             Self::WorkspaceSymlink => "workspace_symlink",
             Self::WorkspaceUnavailable => "workspace_unavailable",
+            Self::WorkspaceUnreadable => "workspace_unreadable",
             Self::WorkspaceInvalidName => "workspace_invalid_name",
         }
     }
