@@ -561,6 +561,10 @@ pub enum CaptureSkipCause {
     NonRegularFilesystemEntry,
     UnrepresentableItemPath,
     UnimplementedMechanism,
+    WorkspaceUnavailable,
+    WorkspaceUnreadable,
+    WorkspaceSymlink,
+    WorkspaceInvalidName,
 }
 
 /// How long capture waits for a writer to get out of the way — an owner
@@ -653,6 +657,7 @@ pub struct Staging<'a> {
 pub struct CaptureRoots<'a> {
     data: &'a Path,
     config_home: Option<&'a Path>,
+    workspaces: &'a [PathBuf],
 }
 
 // The generation closure limit, projection and typed refusal live in
@@ -666,7 +671,16 @@ pub use crate::reference_budget::{
 
 impl<'a> CaptureRoots<'a> {
     pub fn new(data: &'a Path, config_home: Option<&'a Path>) -> Self {
-        Self { data, config_home }
+        Self {
+            data,
+            config_home,
+            workspaces: &[],
+        }
+    }
+
+    pub fn with_workspaces(mut self, workspaces: &'a [PathBuf]) -> Self {
+        self.workspaces = workspaces;
+        self
     }
 
     /// Build a resolver for plans that use only the default data root.
@@ -679,6 +693,11 @@ impl<'a> CaptureRoots<'a> {
         match root {
             EntryRoot::Data => Ok(self.data),
             EntryRoot::ConfigHome => self.config_home.ok_or(StageError::RootUnavailable(root)),
+            EntryRoot::Workspace(index) => self
+                .workspaces
+                .get(index)
+                .map(PathBuf::as_path)
+                .ok_or(StageError::RootUnavailable(root)),
         }
     }
 
@@ -693,6 +712,12 @@ impl<'a> CaptureRoots<'a> {
     ) -> Result<Vec<(String, PathBuf)>, StageError> {
         let mut absent = Vec::new();
         for entry in &plan.include {
+            // Checkout-local documents are additive, not module completeness
+            // promises. Filetree capture reports unavailable workspace sources
+            // separately for each entry instead of refusing the fleet here.
+            if matches!(entry.root, EntryRoot::Workspace(_)) {
+                continue;
+            }
             let path = self.resolve(entry.root)?.join(&entry.rel_path);
             match fs::symlink_metadata(&path) {
                 Ok(_) => {}
@@ -753,7 +778,6 @@ impl<'a> CaptureRoots<'a> {
         self,
         plan: &CapturePlan,
     ) -> Result<BTreeMap<String, PageDbClosureNeed>, StageError> {
-        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
         let now = std::time::SystemTime::now();
         let mut reserves = BTreeMap::new();
         for entry in plan
@@ -761,35 +785,58 @@ impl<'a> CaptureRoots<'a> {
             .iter()
             .filter(|entry| entry.mechanism == CaptureMechanism::Filetree)
         {
-            let root = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
-            let mut bytes = [0u64; 2];
-            let basename = declared_filetree_basename(&entry.rel_path)?;
-            for file in walk_files(&root)?.regular {
-                if !filetree_item_path(&root, &file, &basename)
-                    .is_some_and(|path| crate::restore::validate_restore_path(&path))
+            let need = self.filetree_pack_reserve(entry, now);
+            let need = match need {
+                Ok(need) => need,
+                Err(StageError::Io(_) | StageError::SymlinkRoot(_))
+                    if matches!(entry.root, EntryRoot::Workspace(_)) =>
                 {
-                    continue;
+                    // This pass only reads sources, so no staging-output error
+                    // can be hidden here. Unreadable workspaces reserve no object
+                    // capacity ahead of module data; filetree capture retries the
+                    // source and either budgets its bytes or reports an entry skip.
+                    PageDbClosureNeed {
+                        minimum: 0,
+                        weight: 0,
+                    }
                 }
-                let metadata = match fs::metadata(&file) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
-                    let class = Temperature::of(metadata.modified().ok(), now);
-                    bytes[class.index()] += metadata.len();
-                }
-            }
-            let packs = pack_bound(bytes);
-            reserves.insert(
-                entry.entry_id.clone(),
-                PageDbClosureNeed {
-                    minimum: packs,
-                    weight: packs,
-                },
-            );
+                Err(error) => return Err(error),
+            };
+            reserves.insert(entry.entry_id.clone(), need);
         }
         Ok(reserves)
+    }
+
+    fn filetree_pack_reserve(
+        self,
+        entry: &crate::catalog::PlannedEntry,
+        now: std::time::SystemTime,
+    ) -> Result<PageDbClosureNeed, StageError> {
+        use crate::filetree_pack::{pack_bound, Temperature, PACK_MEMBER_MAX};
+        let root = refuse_symlink_root(self.resolve(entry.root)?, &entry.rel_path)?;
+        let mut bytes = [0u64; 2];
+        let basename = declared_filetree_basename(&entry.rel_path)?;
+        for file in walk_files(&root)?.regular {
+            if !filetree_item_path(&root, &file, &basename)
+                .is_some_and(|path| crate::restore::validate_restore_path(&path))
+            {
+                continue;
+            }
+            let metadata = match fs::metadata(&file) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if (1..=PACK_MEMBER_MAX).contains(&metadata.len()) {
+                let class = Temperature::of(metadata.modified().ok(), now);
+                bytes[class.index()] += metadata.len();
+            }
+        }
+        let packs = pack_bound(bytes);
+        Ok(PageDbClosureNeed {
+            minimum: packs,
+            weight: packs,
+        })
     }
 
     /// Missing paths deliberately excluded from capture. Unlike a missing
@@ -833,6 +880,11 @@ pub enum StageError {
         error: Box<crate::capture_db::DbCaptureError>,
     },
     Io(std::io::Error),
+    /// A filetree source read/stat failed, distinct from staging-output I/O.
+    FiletreeSourceIo {
+        path: PathBuf,
+        error: std::io::Error,
+    },
     Envelope(EnvelopeError),
     /// A portable filetree's capture path contains a symlink component.
     SymlinkRoot(PathBuf),
@@ -860,6 +912,35 @@ pub enum StageError {
         entry_id: String,
         error: crate::capture_db::PageMapError,
     },
+}
+
+impl StageError {
+    fn at_source(self, path: &Path) -> Self {
+        match self {
+            Self::Io(error) => Self::FiletreeSourceIo {
+                path: path.to_path_buf(),
+                error,
+            },
+            other => other,
+        }
+    }
+
+    fn workspace_skip(&self) -> Option<(CaptureSkipCause, String)> {
+        let cause = match self {
+            Self::FiletreeSourceIo { error, .. }
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                CaptureSkipCause::WorkspaceUnavailable
+            }
+            Self::FiletreeSourceIo { .. } => CaptureSkipCause::WorkspaceUnreadable,
+            Self::SymlinkRoot(_) => CaptureSkipCause::WorkspaceSymlink,
+            Self::InvalidItemPath(_) | Self::ItemPathCollision { .. } => {
+                CaptureSkipCause::WorkspaceInvalidName
+            }
+            _ => return None,
+        };
+        Some((cause, format!("workspace source skipped: {self:?}")))
+    }
 }
 
 impl From<std::io::Error> for StageError {
@@ -1089,7 +1170,22 @@ impl Staging<'_> {
             if let Some(hold_id) = held {
                 hold.release(&plan.module_id, &hold_id);
             }
-            walked?;
+            match walked {
+                Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {
+                    if let Some((cause, reason)) = error.workspace_skip() {
+                        journal.record_skip(entry.entry_id.clone(), cause, reason);
+                        head_maps.record_closure(&entry.entry_id, 0);
+                    } else {
+                        return Err(error);
+                    }
+                }
+                // Module sources still fail the generation with the existing
+                // I/O error variant; only workspace sources become entry skips.
+                Err(StageError::FiletreeSourceIo { error, .. }) => {
+                    return Err(StageError::Io(error))
+                }
+                other => other?,
+            }
         }
         Ok(journal)
     }
@@ -1157,8 +1253,14 @@ impl Staging<'_> {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
-                    let root = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
-                    let walked = walk_files(&root)?;
+                    let base = roots.resolve(entry.root)?;
+                    let root = refuse_symlink_root(base, &entry.rel_path)
+                        .map_err(|error| error.at_source(&base.join(&entry.rel_path)))?;
+                    let walked =
+                        walk_files(&root).map_err(|error| StageError::FiletreeSourceIo {
+                            path: root.clone(),
+                            error,
+                        })?;
                     if !walked.non_regular.is_empty() {
                         let paths = walked
                             .non_regular
@@ -1218,6 +1320,12 @@ impl Staging<'_> {
                         dedup,
                         cap,
                     )?;
+                    if matches!(entry.root, EntryRoot::Workspace(_)) {
+                        // A vanished root must not become an empty restorable
+                        // entry, even when the walker tolerates disappearing files.
+                        refuse_symlink_root(base, &entry.rel_path)
+                            .map_err(|error| error.at_source(&root))?;
+                    }
                     head_maps.record_closure(&entry.entry_id, status.closure_objects);
                     journal
                         .capture_cost
@@ -1410,7 +1518,12 @@ impl Staging<'_> {
             let metadata = match fs::metadata(&file) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    return Err(StageError::FiletreeSourceIo {
+                        path: file.clone(),
+                        error,
+                    })
+                }
             };
             modes.insert(item_path.clone(), captured_mode(&metadata));
             let class = Temperature::of(metadata.modified().ok(), now);
@@ -1472,6 +1585,7 @@ impl Staging<'_> {
                     items.push(self.stage_large_file(
                         prefix,
                         file,
+                        &member.file,
                         member.item_path,
                         mint_object_id,
                         gear,
@@ -1589,6 +1703,7 @@ impl Staging<'_> {
                             items.push(self.stage_large_file(
                                 prefix,
                                 file,
+                                &member.file,
                                 member.item_path,
                                 mint_object_id,
                                 gear,
@@ -1661,6 +1776,7 @@ impl Staging<'_> {
         &self,
         prefix: Vec<u8>,
         file: fs::File,
+        source_path: &Path,
         item_path: String,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
@@ -1671,8 +1787,14 @@ impl Staging<'_> {
         let mut reader = std::io::Cursor::new(prefix).chain(file);
         // Use content-defined boundaries so an insertion changes only nearby
         // filetree chunks instead of shifting every later chunk boundary.
-        let mut item =
-            self.stage_stream_with_local(&mut reader, mint_object_id, gear, dedup, local)?;
+        let mut item = self.stage_stream_with_local(
+            &mut reader,
+            mint_object_id,
+            gear,
+            dedup,
+            local,
+            Some(source_path),
+        )?;
         item.path = item_path;
         Ok(item)
     }
@@ -1834,7 +1956,14 @@ impl Staging<'_> {
         gear: &Gear,
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
-        self.stage_stream_with_local(reader, mint_object_id, gear, dedup, &mut Default::default())
+        self.stage_stream_with_local(
+            reader,
+            mint_object_id,
+            gear,
+            dedup,
+            &mut Default::default(),
+            None,
+        )
     }
 
     fn stage_stream_with_local(
@@ -1844,6 +1973,7 @@ impl Staging<'_> {
         gear: &Gear,
         dedup: Option<&DedupMap>,
         local: &mut std::collections::HashMap<[u8; 32], ChunkRef>,
+        source_path: Option<&Path>,
     ) -> Result<StagedItem, StageError> {
         let mut stream = gear.stream();
         let mut hasher = blake3::Hasher::new();
@@ -1851,7 +1981,13 @@ impl Staging<'_> {
         let mut raw_len = 0u64;
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
-            let n = reader.read(&mut buf)?;
+            let n = reader.read(&mut buf).map_err(|error| match source_path {
+                Some(path) => StageError::FiletreeSourceIo {
+                    path: path.to_path_buf(),
+                    error,
+                },
+                None => StageError::Io(error),
+            })?;
             if n == 0 {
                 break;
             }
@@ -2467,6 +2603,119 @@ mod two_pass_tests {
     }
 
     #[test]
+    fn workspace_folder_removed_during_capture_skips_only_that_entry() {
+        let root = tempdir("vanished-workspace");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("module-tree")).unwrap();
+        fs::write(root.join("docs/note"), b"optional document").unwrap();
+        fs::write(root.join("module-tree/state"), b"critical module bytes").unwrap();
+        let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"engram","entries":[
+            {"entry_id":"workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"},
+            {"entry_id":"module/state","class":"portable","mechanism":"filetree","path":"module-tree"}
+        ]}"#).unwrap();
+        plan.include[0].root = EntryRoot::Workspace(0);
+        let workspaces = [root.clone()];
+        let roots = CaptureRoots::data(&root).with_workspaces(&workspaces);
+        assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
+        let needs = roots.filetree_pack_reserves(&plan).unwrap();
+        let mut head = NoPublishedHead;
+        let mut budgeted = BudgetedHeadMaps {
+            head_maps: &mut head,
+            budget: PageDbClosureBudget::new(8, &BTreeMap::new(), needs).unwrap(),
+        };
+        let staging = Staging {
+            bmk: &[7; 32],
+            chunker_bmk_epoch0: &[7; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: root.join("stage"),
+        };
+        let removed = root.join("docs");
+        let mut once = false;
+        between_filetree_passes::set(move || {
+            if !once {
+                fs::remove_dir_all(&removed).unwrap();
+                once = true;
+            }
+        });
+        let mut n = 0u128;
+        let result = staging.capture_pass_uncommitted(
+            &plan,
+            roots,
+            &mut || {
+                n += 1;
+                n.to_le_bytes()
+            },
+            None,
+            CaptureHoldContext {
+                hold: &mut NoCaptureHold,
+                capture_id: "workspace-race",
+            },
+            &mut budgeted,
+            CapturePass::All,
+        );
+        between_filetree_passes::clear();
+        let journal = result.expect("vanished workspace folders must not refuse module capture");
+        assert_eq!(
+            journal
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["module/state"]
+        );
+        assert_eq!(
+            staging
+                .read_item(&journal.entries["module/state"][0])
+                .unwrap(),
+            b"critical module bytes"
+        );
+        assert_eq!(
+            journal.skip_reports["workspace/Projects/repo/internal-docs"][0].0,
+            CaptureSkipCause::WorkspaceUnavailable
+        );
+        assert!(roots.absent_portable_sources(&plan).unwrap().is_empty());
+        assert_eq!(
+            roots.filetree_pack_reserves(&plan).unwrap()["workspace/Projects/repo/internal-docs"]
+                .minimum,
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_capture_does_not_hide_staging_output_errors() {
+        let root = tempdir("workspace-output-error");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/note"), b"optional document").unwrap();
+        let mut plan = crate::catalog::plan(r#"{"schema_version":1,"module_id":"engram","entries":[
+            {"entry_id":"workspace/Projects/repo/internal-docs","class":"portable","mechanism":"filetree","path":"docs"}
+        ]}"#).unwrap();
+        plan.include[0].root = EntryRoot::Workspace(0);
+        let workspaces = [root.clone()];
+        let staging = Staging {
+            bmk: &[7; 32],
+            chunker_bmk_epoch0: &[7; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: root.join("stage"),
+        };
+        fs::create_dir_all(staging.dir.join(hex(&[1; 16]))).unwrap();
+        let error = staging
+            .capture_filetrees_uncommitted(
+                &plan,
+                CaptureRoots::data(&root).with_workspaces(&workspaces),
+                &mut || [1; 16],
+                None,
+            )
+            .expect_err("staging-output errors must remain fatal");
+        assert!(matches!(error, StageError::Io(_)), "{error:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_file_appended_between_the_passes_is_captured_with_its_sealing_read() {
         let (journal, staging, tree) = capture(
             "appended",
@@ -2659,12 +2908,21 @@ fn read_for_sealing(file: &Path) -> Result<SealRead, StageError> {
         // Left out, as if the walk had not seen it: a tree whose owner deletes
         // files while a capture runs must still capture.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(SealRead::Gone),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(StageError::FiletreeSourceIo {
+                path: file.to_path_buf(),
+                error,
+            })
+        }
     };
     let mut prefix = Vec::new();
     (&mut handle)
         .take(crate::filetree_pack::PACK_MEMBER_MAX + 1)
-        .read_to_end(&mut prefix)?;
+        .read_to_end(&mut prefix)
+        .map_err(|error| StageError::FiletreeSourceIo {
+            path: file.to_path_buf(),
+            error,
+        })?;
     if prefix.len() as u64 > crate::filetree_pack::PACK_MEMBER_MAX {
         Ok(SealRead::Large(prefix, handle))
     } else {

@@ -29,6 +29,7 @@ mod private_data;
 mod restore_unit;
 mod session;
 mod signals;
+mod workspace;
 
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
 
@@ -97,6 +98,25 @@ struct RestoreJournalDetail {
     consented_plan: Vec<engram_core::restore::PlannedChange>,
     #[serde(default)]
     scratch_dirs: std::collections::BTreeMap<String, PathBuf>,
+    /// Original-path restores span multiple workspaces. Persist their resolved
+    /// destinations locally so boot recovery does not depend on current config.
+    #[serde(default)]
+    targets: std::collections::BTreeMap<String, PathBuf>,
+}
+
+impl RestoreJournalDetail {
+    fn target(&self, entry_id: &str) -> Result<PathBuf, String> {
+        if self.targets.is_empty() {
+            return engram_core::restore::restore_entry_key(entry_id)
+                .map(|key| self.target_root.join(key))
+                .map_err(|error| format!("{error:?}"));
+        }
+        self.targets
+            .get(entry_id)
+            .filter(|path| path.is_absolute())
+            .cloned()
+            .ok_or_else(|| format!("journal lacks an absolute target for {entry_id}"))
+    }
 }
 
 /// Store-backed §9 restore journal: every state lands durably in the
@@ -205,10 +225,8 @@ fn restore_row_work_dir(
     if detail.scratch_dirs.is_empty() {
         return Ok(legacy.to_path_buf());
     }
-    let key = engram_core::restore::restore_entry_key(&row.entry_id)
-        .map_err(|error| format!("{error:?}"))?;
     let expected = engram_core::restore::target_scratch_dir(
-        &detail.target_root.join(key),
+        &detail.target(&row.entry_id)?,
         &hex16(&row.restore_id),
     )
     .map_err(|error| format!("{error:?}"))?;
@@ -4004,6 +4022,42 @@ impl EngramState {
                     }
                 }
             }
+        }
+
+        match config::load_default() {
+            Ok(cfg) if !cfg.workspace_roots.is_empty() => {
+                match workspace::discover(&cfg.workspace_roots) {
+                    Ok(discovery) => {
+                        let planned = discovery.plan.include.iter().map(|entry| {
+                        let engram_core::catalog::EntryRoot::Workspace(index) = entry.root else { unreachable!() };
+                        let empty = std::fs::read_dir(cfg.workspace_roots[index].join(&entry.rel_path))
+                            .ok().map(|mut files| files.next().is_none());
+                        json!({"entryId": entry.entry_id, "mechanism": "Filetree", "capturable": true, "empty": empty})
+                    }).collect::<Vec<_>>();
+                        let skips = discovery.skips.iter().map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})).collect::<Vec<_>>();
+                        if let Some(module) = fleet.iter_mut().find(|module| {
+                            module["module"] == "engram" && module["status"] == "enrolled"
+                        }) {
+                            module["entries"] = json!(
+                                module["entries"].as_u64().unwrap_or(0) + planned.len() as u64
+                            );
+                            module["capturable"] = json!(
+                                module["capturable"].as_u64().unwrap_or(0) + planned.len() as u64
+                            );
+                            module["plannedEntries"]
+                                .as_array_mut()
+                                .expect("enrolled module entries")
+                                .extend(planned);
+                            module["discoverySkips"] = json!(skips);
+                        } else {
+                            fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
+                        }
+                    }
+                    Err(error) => read_errors.push(format!("workspace discovery: {error}")),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => read_errors.push(format!("workspace config: {error:?}")),
         }
 
         // The capture gauge an operator reads at a glance. Three honest states
@@ -12515,12 +12569,6 @@ impl EngramState {
                         ),
                     ));
                 }
-                if capture_set.is_empty() {
-                    return Err((
-                        "nothing_to_capture".to_string(),
-                        format!("no enrolled module descriptors found: {fleet_status:?}"),
-                    ));
-                }
             }
             _ => {
                 return Err((
@@ -12529,6 +12577,23 @@ impl EngramState {
                         .to_string(),
                 ));
             }
+        }
+
+        let cfg = config::load_default()
+            .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?;
+        let workspace_discovery = workspace::discover(&cfg.workspace_roots)
+            // Config loading already validates roots. Discovery can return only
+            // those configuration errors; checkout I/O failures produce skips.
+            .map_err(|error| ("config_invalid".into(), error))?;
+        if !workspace_discovery.plan.include.is_empty() {
+            capture_set.push((
+                "engram".into(),
+                workspace_discovery.plan,
+                kf.data_dir().to_path_buf(),
+            ));
+        }
+        if capture_set.is_empty() {
+            return Err(("nothing_to_capture".into(), format!("no enrolled module descriptors or workspace folders found: {fleet_status:?}; workspace skips: {:?}", workspace_discovery.skips)));
         }
 
         // Per-catalog planning cannot see cross-module collisions. Discovery has
@@ -12704,7 +12769,8 @@ impl EngramState {
         let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
-                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
+                    .with_workspaces(&cfg.workspace_roots);
             let absent = roots.absent_portable_sources(plan).map_err(|error| {
                 (
                     "capture_failed".to_string(),
@@ -12739,7 +12805,8 @@ impl EngramState {
         let mut budget_needs = std::collections::BTreeMap::new();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
-                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
+                    .with_workspaces(&cfg.workspace_roots);
             let preflight_failed = |error| {
                 (
                     "capture_failed".to_string(),
@@ -12889,7 +12956,8 @@ impl EngramState {
          -> Result<(), (String, String)> {
             for (module_id, plan, source_root) in &capture_set {
                 let roots =
-                    engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+                    engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
+                        .with_workspaces(&cfg.workspace_roots);
                 let one = staging
                     .capture_pass_uncommitted(
                         plan,
@@ -12984,7 +13052,7 @@ impl EngramState {
         } else {
             *capture_cost = Some(journal.capture_cost);
         }
-        let capture_skips = journal
+        let mut capture_skips = journal
             .skip_reports
             .iter()
             .flat_map(|(entry_id, reports)| {
@@ -13015,6 +13083,18 @@ impl EngramState {
                     engram_core::staging::CaptureSkipCause::UnimplementedMechanism => {
                         engram_store::GenerationCaptureSkipCause::UnimplementedMechanism
                     }
+                    engram_core::staging::CaptureSkipCause::WorkspaceUnavailable => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceUnavailable
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceUnreadable => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceUnreadable
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceSymlink => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceSymlink
+                    }
+                    engram_core::staging::CaptureSkipCause::WorkspaceInvalidName => {
+                        engram_store::GenerationCaptureSkipCause::WorkspaceInvalidName
+                    }
                 };
                 Ok(engram_store::GenerationCaptureSkip {
                     entry_id: entry_id.clone(),
@@ -13023,6 +13103,7 @@ impl EngramState {
                 })
             })
             .collect::<Result<Vec<_>, (String, String)>>()?;
+        capture_skips.extend(workspace_discovery.skips);
         note_capture_phase(store, "sealing_manifest");
         // Generation closure: every object this generation will name. The sum
         // across entries is bounded by what the cloud can accept: the
@@ -14179,15 +14260,12 @@ impl EngramState {
             let targets = rows
                 .iter()
                 .map(|row| {
-                    (
-                        row.entry_id.clone(),
-                        detail.target_root.join(
-                            engram_core::restore::restore_entry_key(&row.entry_id)
-                                .expect("journal entry IDs were validated"),
-                        ),
-                    )
+                    detail
+                        .target(&row.entry_id)
+                        .map(|target| (row.entry_id.clone(), target))
+                        .map_err(ModuleError::Message)
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             let backup_dir = data_dir.join("restore-backups").join(hex16(&restore_id));
             let run = engram_core::restore::RestoreRun {
                 scratch_dirs: detail.scratch_dirs.clone(),
@@ -15054,7 +15132,9 @@ impl EngramState {
     /// Params: { "generation": u64 (optional, default latest),
     /// "device": "<32 hex>" (optional; the device whose generation
     /// `generation` numbers — omitted means THIS device),
-    /// "targetRoot": "...", "paths": ["..."] (optional exact entry filter),
+    /// "targetRoot": "..." (optional for workspace-only selections, whose
+    /// destinations resolve through configured workspace names),
+    /// "paths": ["..."] (optional exact entry filter),
     /// "entry": "..." (legacy optional filter) }.
     ///
     /// Generation numbers are per device, so the device is fixed before the
@@ -15077,10 +15157,13 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
-        let target_root = params["targetRoot"].as_str().ok_or((
-            "invalid_request".to_string(),
-            "targetRoot required".to_string(),
-        ))?;
+        let target_root = match params.get("targetRoot") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or((
+                "invalid_request".into(),
+                "targetRoot must be a string".into(),
+            ))?),
+        };
         let requested_paths = parse_restore_paths(params)?;
         let seq = params["generation"].as_u64();
         let requested_device = requested_generation_device(params)?;
@@ -15387,6 +15470,26 @@ impl EngramState {
             )),
         };
         let mut targets = std::collections::BTreeMap::new();
+        let cfg = if target_root.is_none() {
+            let need_target = entries
+                .iter()
+                .filter(|entry| !entry.entry_id.starts_with("workspace/"))
+                .map(|entry| entry.entry_id.as_str())
+                .collect::<Vec<_>>();
+            if !need_target.is_empty() {
+                return Err((
+                    "invalid_request".into(),
+                    format!(
+                        "targetRoot required for entries: {}",
+                        need_target.join(", ")
+                    ),
+                ));
+            }
+            config::load_default()
+                .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
+        } else {
+            config::EngramConfig::default()
+        };
         for entry in &entries {
             let key =
                 engram_core::restore::restore_entry_key(&entry.entry_id).map_err(|error| {
@@ -15397,7 +15500,10 @@ impl EngramState {
                 })?;
             targets.insert(
                 entry.entry_id.clone(),
-                std::path::Path::new(target_root).join(key),
+                match target_root {
+                    Some(root) => std::path::Path::new(root).join(key),
+                    None => workspace::original_target(&entry.entry_id, &cfg.workspace_roots)?,
+                },
             );
         }
         // SAFETY GUARDS (all default-on):
@@ -15445,7 +15551,7 @@ impl EngramState {
             .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
         let run = engram_core::restore::RestoreRun {
             scratch_dirs: scratch_dirs.clone(),
-            targets,
+            targets: targets.clone(),
             work_dir: kf.data_dir().join("restore").join(&restore_hex),
             source: &source,
             retain_backup_dir: keep_backup.then(|| backup_dir.clone()),
@@ -15453,7 +15559,7 @@ impl EngramState {
                 kf.data_dir().join("restore-unconsented").join(&restore_hex),
             ),
         };
-        let _parent_cleanup = RestoreParentCleanup(matches!(std::fs::symlink_metadata(target_root), Err(error) if error.kind() == std::io::ErrorKind::NotFound).then(|| PathBuf::from(target_root)));
+        let _parent_cleanup = RestoreParentCleanup(target_root.filter(|root| matches!(std::fs::symlink_metadata(root), Err(error) if error.kind() == std::io::ErrorKind::NotFound)).map(PathBuf::from));
         let mut scratch_cleanup: std::collections::BTreeMap<_, _> = run
             .scratch_dirs
             .iter()
@@ -15465,10 +15571,15 @@ impl EngramState {
             restore_id,
             detail: RestoreJournalDetail {
                 paths: requested_paths.clone(),
-                target_root: target_root.into(),
+                target_root: target_root.map(PathBuf::from).unwrap_or_default(),
                 keep_backup,
                 consented_plan: Vec::new(),
                 scratch_dirs,
+                targets: if target_root.is_none() {
+                    targets
+                } else {
+                    Default::default()
+                },
             },
         };
 
@@ -16214,6 +16325,7 @@ fn hash_capture_plan_environment(
         let root = match entry.root {
             engram_core::catalog::EntryRoot::Data => Some(data_root.to_path_buf()),
             engram_core::catalog::EntryRoot::ConfigHome => config::config_home(),
+            engram_core::catalog::EntryRoot::Workspace(_) => None,
         };
         match root {
             Some(root) => hash_capture_path_identity(hasher, &root.join(&entry.rel_path)),
@@ -16247,6 +16359,33 @@ fn capture_environment_token(state: &EngramState, params: &serde_json::Value) ->
         Ok(executable) => hash_capture_path_identity(&mut hasher, &executable),
         Err(error) => {
             hasher.update(format!("executable-unavailable:{error:?}").as_bytes());
+        }
+    }
+
+    // Workspace discovery is not cached: a new checkout or repaired symlink is
+    // an environment change that can reopen a halted capture circuit.
+    match config::load_default() {
+        Ok(cfg) => {
+            hasher.update(format!("{:?}", cfg.workspace_roots).as_bytes());
+            match workspace::discover(&cfg.workspace_roots) {
+                Ok(discovery) => {
+                    hasher.update(format!("{:?}{:?}", discovery.plan, discovery.skips).as_bytes());
+                    for entry in discovery.plan.include {
+                        if let engram_core::catalog::EntryRoot::Workspace(index) = entry.root {
+                            hash_capture_path_identity(
+                                &mut hasher,
+                                &cfg.workspace_roots[index].join(entry.rel_path),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    hasher.update(error.as_bytes());
+                }
+            }
+        }
+        Err(error) => {
+            hasher.update(format!("{error:?}").as_bytes());
         }
     }
 
@@ -21730,14 +21869,14 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
-    struct UnreadablePathGuard {
+    pub(super) struct UnreadablePathGuard {
         path: std::path::PathBuf,
         permissions: Option<std::fs::Permissions>,
     }
 
     #[cfg(unix)]
     impl UnreadablePathGuard {
-        fn new(path: &std::path::Path) -> Self {
+        pub(super) fn new(path: &std::path::Path) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             assert!(
@@ -22826,6 +22965,7 @@ mod tests {
                     keep_backup: true,
                     consented_plan: Vec::new(),
                     scratch_dirs: Default::default(),
+                    targets: Default::default(),
                 })
                 .unwrap(),
             )
@@ -23241,6 +23381,62 @@ mod tests {
 
     async fn drive_production_startup(descriptor: &cortexkit_store_types::StorageDescriptor) {
         production_startup_result(descriptor).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_workspace_targets_without_current_workspace_config() {
+        let _kdf_slot = crate::test_support::kdf();
+        let restore_id = [0xC9; 16];
+        let (path, descriptor, legacy_live) =
+            startup_restore_fixture(restore_id, "installed", true, true);
+        let live = path.join("Projects/repo/.cortexkit/internal-docs");
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        std::fs::rename(&legacy_live, &live).unwrap();
+        let id = "workspace/Projects/repo/internal-docs";
+        let key = "workspace_Projects_repo_internal-docs";
+        let scratch = engram_core::restore::target_scratch_dir(&live, &hex16(&restore_id)).unwrap();
+        std::fs::create_dir_all(scratch.join("undo")).unwrap();
+        std::fs::rename(
+            path.join("restore")
+                .join(hex16(&restore_id))
+                .join("undo/configs_tree"),
+            scratch.join("undo").join(key),
+        )
+        .unwrap();
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        store.delete_restore_run(restore_id).unwrap();
+        let detail = RestoreJournalDetail {
+            paths: None,
+            target_root: path.join("wrong-legacy-destination"),
+            keep_backup: true,
+            consented_plan: Vec::new(),
+            scratch_dirs: std::collections::BTreeMap::from([(id.into(), scratch.clone())]),
+            targets: std::collections::BTreeMap::from([(id.into(), live.clone())]),
+        };
+        store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id,
+                entry_id: id.into(),
+                state: "installed".into(),
+                detail_blob: Some(serde_json::to_vec(&detail).unwrap()),
+            })
+            .unwrap();
+        drop(store);
+        let _config = WorkspaceConfigGuard::set(&[]);
+        drive_production_startup(&descriptor).await;
+        assert_eq!(
+            std::fs::read(live.join("data.bin")).unwrap(),
+            b"pre-restore data",
+            "boot recovery must roll back the journaled workspace target"
+        );
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            store.restore_rows(restore_id).unwrap()[0].state,
+            "rolled_back"
+        );
+        assert!(!path.join("wrong-legacy-destination").exists());
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[cfg(unix)]
@@ -23953,6 +24149,407 @@ mod tests {
         let (_, state) = ceremony_test_state_at(data_home.join("engram"));
         state.enroll(&json!({"localOnly": true})).unwrap();
         (data_home, state)
+    }
+
+    struct WorkspaceConfigGuard {
+        path: PathBuf,
+        prior: Option<Vec<u8>>,
+    }
+
+    impl WorkspaceConfigGuard {
+        fn set(roots: &[PathBuf]) -> Self {
+            let path = config::default_path().unwrap();
+            let prior = std::fs::read(&path).ok();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, json!({"workspaceRoots": roots}).to_string()).unwrap();
+            Self { path, prior }
+        }
+    }
+
+    impl Drop for WorkspaceConfigGuard {
+        fn drop(&mut self) {
+            if let Some(bytes) = &self.prior {
+                std::fs::write(&self.path, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&self.path).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_capture_restores_bytes_modes_and_discovers_new_repos() {
+        use std::os::unix::fs::PermissionsExt;
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let root = data_home.join("Projects");
+        let docs = root.join("main/.cortexkit/internal-docs");
+        let scripts = root.join("main/.cortexkit/scripts");
+        std::fs::create_dir_all(root.join("main/.git")).unwrap();
+        std::fs::create_dir_all(docs.join("nested")).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        let document = b"private runbook\0with binary bytes\xff";
+        let script = b"#!/bin/sh\nprintf 'operator helper\\n'\n";
+        std::fs::write(docs.join("nested/runbook"), document).unwrap();
+        std::fs::write(scripts.join("helper.sh"), script).unwrap();
+        std::fs::set_permissions(
+            scripts.join("helper.sh"),
+            std::fs::Permissions::from_mode(0o751),
+        )
+        .unwrap();
+        let _config = WorkspaceConfigGuard::set(std::slice::from_ref(&root));
+        let first = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        assert_eq!(first["entries"], 2);
+        assert!(first["filetree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["membersPacked"] == 1
+                && entry["packsWritten"] == 1
+                && entry["closureObjects"] == 1));
+        let journal = run_journal(&state, &first);
+        assert_eq!(
+            journal
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "workspace/Projects/main/internal-docs",
+                "workspace/Projects/main/scripts"
+            ]
+        );
+        assert!(journal
+            .entries
+            .values()
+            .flatten()
+            .all(|item| !std::path::Path::new(&item.path).is_absolute()));
+        let status = state.status(&json!({}));
+        let planned = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == "engram" && module["status"] == "enrolled")
+            .unwrap();
+        assert_eq!(planned["plannedEntries"].as_array().unwrap().len(), 2);
+
+        std::fs::remove_dir_all(&docs).unwrap();
+        std::fs::remove_dir_all(&scripts).unwrap();
+        let restore = state
+            .restore_run(&json!({"generation": first["generation"], "captureOnly": true}))
+            .unwrap();
+        assert_eq!(restore["restored"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read(docs.join("nested/runbook")).unwrap(),
+            document
+        );
+        assert_eq!(std::fs::read(scripts.join("helper.sh")).unwrap(), script);
+        assert_eq!(
+            std::fs::metadata(scripts.join("helper.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751
+        );
+
+        std::fs::create_dir_all(root.join("new-repo/.git")).unwrap();
+        let new_docs = root.join("new-repo/.cortexkit/internal-docs");
+        std::fs::create_dir_all(&new_docs).unwrap();
+        std::fs::write(new_docs.join("new-note"), b"discovered on next capture").unwrap();
+        let second = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let journal = run_journal(&state, &second);
+        assert!(
+            journal
+                .entries
+                .contains_key("workspace/Projects/new-repo/internal-docs"),
+            "new repository folders must be discovered on every capture"
+        );
+        assert_eq!(second["entries"], 3);
+        assert_eq!(
+            second["filetree"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["membersReused"].as_u64().unwrap())
+                .sum::<u64>(),
+            2
+        );
+
+        let alternate = data_home.join("alternate-restore");
+        state.restore_run(&json!({"generation": first["generation"], "targetRoot": alternate, "captureOnly": true})).unwrap();
+        assert_eq!(
+            std::fs::read(alternate.join("workspace_Projects_main_scripts/helper.sh")).unwrap(),
+            script
+        );
+
+        std::fs::write(docs.join("nested/runbook"), b"modified original").unwrap();
+        std::fs::write(docs.join("live-only"), b"new local data").unwrap();
+        let refused = state
+            .restore_run(&json!({"generation": first["generation"], "captureOnly": true}))
+            .unwrap_err();
+        assert_eq!(refused.0, "would_overwrite");
+        assert_eq!(
+            std::fs::read(docs.join("nested/runbook")).unwrap(),
+            b"modified original"
+        );
+        let overwrite = state
+            .restore_run(
+                &json!({"generation": first["generation"], "captureOnly": true, "overwrite": true}),
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read(docs.join("nested/runbook")).unwrap(),
+            document
+        );
+        assert!(!docs.join("live-only").exists());
+        let copy = PathBuf::from(
+            overwrite["preRestoreBackups"]["workspace/Projects/main/internal-docs"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            std::fs::read(copy.join("workspace_Projects_main_internal-docs/nested/runbook"))
+                .unwrap(),
+            b"modified original"
+        );
+        assert_eq!(
+            std::fs::read(copy.join("workspace_Projects_main_internal-docs/live-only")).unwrap(),
+            b"new local data"
+        );
+
+        // Recovery must use the journaled destinations, even if configuration
+        // changes before the next process starts.
+        let store = state.store.as_ref().unwrap();
+        let rows = store
+            .restore_run_summaries()
+            .unwrap()
+            .into_iter()
+            .flat_map(|run| store.restore_rows(run.restore_id).unwrap())
+            .collect::<Vec<_>>();
+        let row = rows
+            .iter()
+            .find(|row| {
+                row.entry_id == "workspace/Projects/main/internal-docs"
+                    && !serde_json::from_slice::<RestoreJournalDetail>(
+                        row.detail_blob.as_ref().unwrap(),
+                    )
+                    .unwrap()
+                    .targets
+                    .is_empty()
+            })
+            .unwrap();
+        let detail: RestoreJournalDetail =
+            serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
+        assert_eq!(detail.target(&row.entry_id).unwrap(), docs);
+        assert!(restore_row_work_dir(row, &data_home.join("unused-legacy"))
+            .unwrap()
+            .starts_with(docs.parent().unwrap()));
+
+        std::fs::write(&_config.path, "{}").unwrap();
+        let unconfigured = state
+            .restore_run(&json!({"generation": first["generation"], "captureOnly": true}))
+            .unwrap_err();
+        assert_eq!(unconfigured.0, "workspace_root_unconfigured");
+        write_fleet_module(&data_home, "other", "other/tree", 0x12);
+        std::fs::write(&_config.path, json!({"workspaceRoots": [root]}).to_string()).unwrap();
+        let mixed = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let refused = state
+            .restore_run(&json!({"generation": mixed["generation"], "captureOnly": true}))
+            .unwrap_err();
+        assert_eq!(refused.0, "invalid_request");
+        assert!(refused.1.contains("other/tree"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn unset_workspace_config_preserves_existing_capture_entries_and_skips() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let root = data_home.join("Projects");
+        std::fs::create_dir_all(root.join("main/.git")).unwrap();
+        std::fs::create_dir_all(root.join("main/.cortexkit/internal-docs")).unwrap();
+        std::fs::write(
+            root.join("main/.cortexkit/internal-docs/ignored"),
+            b"not opted in",
+        )
+        .unwrap();
+        write_fleet_module(&data_home, "existing", "existing/tree", 0x34);
+        let _config = WorkspaceConfigGuard::set(&[]);
+        std::fs::write(&_config.path, "{}").unwrap();
+        let unset = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        std::fs::write(&_config.path, r#"{"workspaceRoots":[]}"#).unwrap();
+        let empty = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        for run in [&unset, &empty] {
+            assert_eq!(run["entries"], 1);
+            assert_eq!(run["skipped"], json!([]));
+            assert_eq!(
+                run_journal(&state, run)
+                    .entries
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["existing/tree"]
+            );
+        }
+        assert_eq!(unset["fleet"], empty["fleet"]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_discovery_skips_are_durable_and_visible_in_status() {
+        use std::os::unix::fs::symlink;
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        let root = data_home.join("Projects");
+        std::fs::create_dir_all(root.join("main/.git")).unwrap();
+        std::fs::create_dir_all(root.join("main/.cortexkit/scripts")).unwrap();
+        std::fs::write(root.join("main/.cortexkit/scripts/tool"), b"backup me").unwrap();
+        std::fs::create_dir_all(root.join("worktree/.cortexkit/internal-docs")).unwrap();
+        std::fs::write(root.join("worktree/.git"), "gitdir: elsewhere").unwrap();
+        std::fs::create_dir_all(root.join("plain")).unwrap();
+        symlink(data_home.join("engram"), root.join("symlink")).unwrap();
+        let _config = WorkspaceConfigGuard::set(&[root]);
+        let run = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        let causes = generation
+            .capture_skips
+            .unwrap()
+            .into_iter()
+            .map(|skip| skip.cause)
+            .collect::<Vec<_>>();
+        assert_eq!(causes.len(), 3);
+        for cause in [
+            engram_store::GenerationCaptureSkipCause::WorkspaceNotGitCheckout,
+            engram_store::GenerationCaptureSkipCause::WorkspaceLinkedWorktree,
+            engram_store::GenerationCaptureSkipCause::WorkspaceSymlink,
+        ] {
+            assert!(causes.contains(&cause));
+        }
+        let status = state.status(&json!({}));
+        let module = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == "engram" && module["status"] == "enrolled")
+            .unwrap();
+        assert_eq!(
+            module["plannedEntries"][0]["entryId"],
+            "workspace/Projects/main/scripts"
+        );
+        assert_eq!(module["discoverySkips"].as_array().unwrap().len(), 3);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_unreadable_sources_do_not_block_module_publication() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, _, mut params)) = session_fix_worker([0xcc; 16]) else {
+            return;
+        };
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
+        params["sourceRoot"] = json!(path.join("critical"));
+        let root = path.join("Projects");
+        for repo in [
+            "healthy",
+            "unreadable-child",
+            "unreadable-folder",
+            "unreadable-file",
+        ] {
+            std::fs::create_dir_all(root.join(repo).join(".git")).unwrap();
+            let docs = root.join(repo).join(".cortexkit/internal-docs");
+            std::fs::create_dir_all(&docs).unwrap();
+            std::fs::write(docs.join("note"), b"optional workspace bytes").unwrap();
+        }
+        let _config = WorkspaceConfigGuard::set(std::slice::from_ref(&root));
+        let unreadable_child = UnreadablePathGuard::new(&root.join("unreadable-child"));
+        let unreadable_folder =
+            UnreadablePathGuard::new(&root.join("unreadable-folder/.cortexkit/internal-docs"));
+        let unreadable_file =
+            UnreadablePathGuard::new(&root.join("unreadable-file/.cortexkit/internal-docs/note"));
+        assert_eq!(
+            std::fs::read_dir(root.join("unreadable-child"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            std::fs::read(root.join("unreadable-file/.cortexkit/internal-docs/note"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let response = state
+            .backup_run_management(&params)
+            .expect("workspace I/O must not block module publication");
+        assert_eq!(response["published"], true);
+        let journal = run_journal(&state, &response);
+        assert_eq!(
+            journal
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["critical/state", "workspace/Projects/healthy/internal-docs"]
+        );
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(response["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(generation.published);
+        let skips = generation.capture_skips.unwrap();
+        for id in [
+            "workspace/Projects/unreadable-child",
+            "workspace/Projects/unreadable-folder/internal-docs",
+            "workspace/Projects/unreadable-file/internal-docs",
+        ] {
+            assert!(
+                skips.iter().any(|skip| skip.entry_id == id
+                    && skip.cause == engram_store::GenerationCaptureSkipCause::WorkspaceUnreadable),
+                "workspace omission must be visible: {id}"
+            );
+        }
+        let target = path.join("restored-critical-state");
+        state.restore_run(&json!({"generation": response["generation"], "entry": "critical/state", "targetRoot": target, "workerUrl": worker.base_url(), "accountJwt": params["accountJwt"]})).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("critical_state/data.bin")).unwrap(),
+            vec![0x42; 96_000]
+        );
+        drop(unreadable_file);
+        drop(unreadable_folder);
+        drop(unreadable_child);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     fn write_fleet_module(data_home: &std::path::Path, module_id: &str, entry_id: &str, byte: u8) {

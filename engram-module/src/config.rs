@@ -15,6 +15,12 @@
 //!   signals are the primary truth; this only loosens, never tightens.
 //! - restoreKinds: ordered owner participants and artifact path templates for
 //!   cross-module `restore.unit` operations.
+//! - workspaceRoots: optional array of absolute workspace directories. Each
+//!   root and its immediate main git checkouts contribute `.cortexkit/internal-docs`
+//!   and `.cortexkit/scripts` on every capture. Entry IDs use the root's final
+//!   component, so names must be portable and distinct even under filesystem
+//!   folding; moving a root preserves identity only when its name stays the same.
+//!   Omitted or empty means no workspace capture. Symlinks are reported, not followed.
 
 use std::{
     collections::BTreeMap,
@@ -27,6 +33,7 @@ pub struct EngramConfig {
     pub jwt_path: Option<PathBuf>,
     pub metered_upload_optin: bool,
     pub restore_kinds: BTreeMap<String, Vec<RestoreParticipant>>,
+    pub workspace_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,10 +120,33 @@ pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
             "restoreKinds" => {
                 cfg.restore_kinds = parse_restore_kinds(val)?;
             }
+            "workspaceRoots" => {
+                let roots = val.as_array().ok_or_else(|| {
+                    ConfigError::Malformed("workspaceRoots must be an array".into())
+                })?;
+                cfg.workspace_roots = roots
+                    .iter()
+                    .map(|root| {
+                        root.as_str().map(PathBuf::from).ok_or_else(|| {
+                            ConfigError::Malformed("workspaceRoots entries must be strings".into())
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                crate::workspace::validate_roots(&cfg.workspace_roots)
+                    .map_err(ConfigError::Malformed)?;
+            }
             other => return Err(ConfigError::UnknownKey(other.to_string())),
         }
     }
     Ok(Some(cfg))
+}
+
+pub fn load_default() -> Result<EngramConfig, ConfigError> {
+    Ok(default_path()
+        .map(|path| load(&path))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default())
 }
 
 fn parse_restore_kinds(
@@ -625,6 +655,44 @@ mod tests {
         ] {
             let p = tmp("restore-hostile.jsonc", template);
             assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
+        }
+    }
+    #[test]
+    fn workspace_roots_are_opt_in_absolute_and_have_distinct_portable_names() {
+        for body in ["{}", r#"{"workspaceRoots":[]}"#] {
+            let path = tmp("workspace-default", body);
+            assert!(load(&path).unwrap().unwrap().workspace_roots.is_empty());
+            std::fs::remove_file(path).unwrap();
+        }
+        let root = std::env::temp_dir().join("Projects");
+        let other = std::env::temp_dir().join("Other");
+        let body = serde_json::json!({"workspaceRoots": [root, other]}).to_string();
+        let path = tmp("workspace-valid", &body);
+        assert_eq!(
+            load(&path).unwrap().unwrap().workspace_roots,
+            vec![root.clone(), other]
+        );
+        std::fs::remove_file(path).unwrap();
+        for roots in [
+            serde_json::json!("not-an-array"),
+            serde_json::json!([1]),
+            serde_json::json!(["relative"]),
+            serde_json::json!([root.join(".."), root]),
+            serde_json::json!([
+                std::env::temp_dir().join("one/Projects"),
+                std::env::temp_dir().join("two/projects")
+            ]),
+            serde_json::json!([std::env::temp_dir().join("bad\\name")]),
+        ] {
+            let path = tmp(
+                "workspace-invalid",
+                &serde_json::json!({"workspaceRoots": roots}).to_string(),
+            );
+            assert!(
+                load(&path).is_err(),
+                "invalid workspace roots accepted: {roots}"
+            );
+            std::fs::remove_file(path).unwrap();
         }
     }
 }
