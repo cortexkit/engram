@@ -558,8 +558,26 @@ expect_message = "worker_token_forbidden"
 id = "stale-control-head-is-typed"
 guards = "An enrolled signer with a valid signature receives the typed control_head_stale refusal"
 file = "engram-worker/src/agent_sync_routes.rs"
-old = 'return Ok((409, json!({"error":"control_head_stale"})));'
-new = 'return Ok((409, json!({"error":"unavailable"}))); // NON-VACUITY BREAK'
+old = '''    if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
+    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"control_head_stale"})));'''
+new = '''    if Some(common.account_id) != account || request.envelope.verify_signature().is_err() {
+        return Ok((422, json!({"error":"verify_failed"})));
+    }
+    let tip = rows.chain_page(common.control_seq, None)?;
+    if common.control_head != rows.control_head()?
+        || tip.rows.len() != 1
+        || tip.next.is_some()
+        || tip.rows[0].seq != common.control_seq
+    {
+        return Ok((409, json!({"error":"unavailable"}))); // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/agent_sync_tests.rs"
 runner = "cargo"
 package = "engram-worker"
