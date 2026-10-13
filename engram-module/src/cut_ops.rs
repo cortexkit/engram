@@ -856,6 +856,27 @@ mod tests {
             bound["streamEnd"], 3,
             "cut-bound reads must stop at the manifest end"
         );
+        let sealed = items(&current)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.session_ref == [1; 16] && i.stream == "reserved:mc")
+            .unwrap();
+        assert_eq!(
+            bound["digest"],
+            crate::hex_bytes(&sealed.digest),
+            "cut-bound reads must carry the sealed stream digest"
+        );
+        let unbound = crate::session_door::execute(
+            &state,
+            "reserved:mc",
+            "session.read",
+            &json!({"sessionRef":crate::hex16(&[1;16]),"fromOffset":1,"limit":4}),
+        )
+        .unwrap();
+        assert!(
+            unbound.get("digest").is_none(),
+            "only cut-bound reads carry a digest: {unbound}"
+        );
         assert_eq!(crate::session_door::execute(&state,"reserved:mc","session.read",&json!({"sessionRef":crate::hex16(&[1;16]),"fromOffset":4,"limit":1,"cutId":crate::hex16(&ID)})).unwrap_err()["error"],"offset_out_of_range");
         assert_eq!(read(&state, ID).unwrap().items, items(&current).unwrap());
     }

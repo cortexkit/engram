@@ -3835,3 +3835,17 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["tests::unenroll_fences_inflight_cut_lease_writes_before_fresh_enrolment"]
 expect_message = "a stale cut driver recreated a lease after unenroll"
+
+[[control]]
+id = "cut-bound-read-carries-sealed-digest"
+guards = "A session.read bound to a cut returns the stream's sealed digest from the verified manifest, so an importer can check its bytes"
+file = "engram-module/src/session_door.rs"
+old = 'reply["digest"] = json!(crate::hex_bytes(&digest));'
+new = 'let _ = digest; // NON-VACUITY BREAK'
+test_file = "engram-module/src/cut_ops.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["cut_ops::tests::cut_bound_reads_never_extend_to_the_live_end"]
+expect_message = "cut-bound reads must carry the sealed stream digest"

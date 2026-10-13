@@ -302,17 +302,22 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
             .as_str()
             .and_then(engram_core::wire_hex::decode)
             .ok_or_else(|| refusal("invalid_request"))?;
+        // `cut_ops::read` returns only a published manifest that verified
+        // against its signature, the roster at its own control head and the
+        // cutId binding, so the digest returned below is one the participant
+        // can trust; a pending or unknown cut is refused before this point.
         let cut = crate::cut_ops::read(state, id)?;
-        Some(
-            cut.items
-                .iter()
-                .find(|i| i.session_ref == session_ref && i.stream == stream)
-                .ok_or_else(|| refusal("cut_item_missing"))?
-                .end_offset,
-        )
+        let item = cut
+            .items
+            .iter()
+            .find(|i| i.session_ref == session_ref && i.stream == stream)
+            .ok_or_else(|| refusal("cut_item_missing"))?;
+        Some((item.end_offset, item.digest))
     } else {
         None
     };
+    let cut_digest = cut_end.map(|(_, digest)| digest);
+    let cut_end = cut_end.map(|(end, _)| end);
     if let Some(end) = cut_end {
         if from > end {
             return Err(json!({"error":"offset_out_of_range","streamEnd":end}));
@@ -397,9 +402,13 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     if bytes.len() as u64 != end.saturating_sub(from).min(limit as u64) {
         return Err(refusal("unavailable"));
     }
-    Ok(
-        json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end}),
-    )
+    let mut reply = json!({"bytes":crate::hex_bytes(&bytes),"fromOffset":from,"endOffset":from+bytes.len() as u64,"streamEnd":end});
+    // A cut-bound read also carries the stream's sealed SHA-256 over
+    // [0, streamEnd), so an importer can check what it read against it.
+    if let Some(digest) = cut_digest {
+        reply["digest"] = json!(crate::hex_bytes(&digest));
+    }
+    Ok(reply)
 }
 
 pub async fn serve(
