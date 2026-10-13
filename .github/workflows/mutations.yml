@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
+  ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
 
 jobs:
   replay:
@@ -41,7 +42,7 @@ jobs:
       - name: Install runtime and pinned mutation runner
         run: |
           npm ci --prefix engram-worker --ignore-scripts
-          cargo install --locked --git https://github.com/cortexkit/commons --rev 73c7e66145e131eadffdd874c82d93548868b668 cortexkit-mutate
+          cargo install --locked --git https://github.com/cortexkit/commons --rev 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad cortexkit-mutate
       - name: Full replay (broad on the nightly audit)
         run: |
           mkdir -p target/mutations

@@ -1529,8 +1529,8 @@ fn agent_sync_daemon_scenario(require_mutation_resync: bool) {
         RuntimeAvailability::Available(path) => path,
         RuntimeAvailability::Missing(reason) => {
             assert!(
-                std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").unwrap_or_default() != "1",
-                "{reason}"
+                !engram_worker_harness::worker_runtime_required(),
+                "real-Worker runtime is required: {reason}; install it with `npm ci --prefix engram-worker --ignore-scripts`, or set `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` to explicitly allow this test to skip"
             );
             eprintln!("SKIP agent-sync daemon Worker E2E: {reason}");
             return;

@@ -16,8 +16,8 @@ use engram_core::client_ops::{
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
 use real_worker::{
-    assert_response, hex, in_scenario, runtime_availability, RuntimeAvailability, ScenarioMutex,
-    V2Credential, WorkerHarness,
+    assert_response, hex, in_scenario, runtime_availability, worker_runtime_required,
+    RuntimeAvailability, ScenarioMutex, V2Credential, WorkerHarness,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -614,10 +614,8 @@ enum SuiteFixture {
     Failed(String),
 }
 
-pub const REQUIRED_RUNTIME_ENV: &str = "ENGRAM_REQUIRE_WORKER_RUNTIME";
-
 pub fn is_required_runtime_active() -> bool {
-    std::env::var(REQUIRED_RUNTIME_ENV).is_ok_and(|value| !value.is_empty() && value != "0")
+    worker_runtime_required()
 }
 
 pub fn evaluate_runtime_entry(
@@ -636,8 +634,14 @@ fn main() -> ExitCode {
     let arguments = Arguments::from_args();
     let availability = runtime_availability();
     if let Err(reason) = evaluate_runtime_entry(is_required_runtime_active(), &availability) {
-        eprintln!("{reason}");
+        eprintln!(
+            "real Worker runtime is required; {reason}. Install it with `npm ci --prefix engram-worker --ignore-scripts`, or set `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` to explicitly allow these tests to skip."
+        );
         return ExitCode::FAILURE;
+    }
+    if let RuntimeAvailability::Missing(reason) = &availability {
+        eprintln!("SKIP real-Worker suite: {reason}");
+        return ExitCode::SUCCESS;
     }
     let fixture = Arc::new(match availability {
         RuntimeAvailability::Missing(reason) => SuiteFixture::Missing(reason),

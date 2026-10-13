@@ -21,6 +21,8 @@
 # across otherwise independent connections. Keep DBPAGE for WAL-safe capture.
 [env]
 LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0"
+# Real-Worker tests require Wrangler unless the caller explicitly opts out.
+ENGRAM_REQUIRE_WORKER_RUNTIME = "1"
 
 # `cargo gate` is the typed test command. A bare `cargo test` re-resolves
 # against whatever version a sibling crate has on disk and REWRITES Cargo.lock

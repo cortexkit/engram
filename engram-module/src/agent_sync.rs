@@ -2157,8 +2157,8 @@ mod daemon_tests {
                 engram_worker_harness::RuntimeAvailability::Available(path) => path,
                 engram_worker_harness::RuntimeAvailability::Missing(reason) => {
                     assert!(
-                        std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").as_deref() != Ok("1"),
-                        "real Worker required: {reason}"
+                        !engram_worker_harness::worker_runtime_required(),
+                        "real Worker runtime is required: {reason}; install it with `npm ci --prefix engram-worker --ignore-scripts`, or set `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` to explicitly allow this test to skip"
                     );
                     eprintln!("SKIP real daemon record Worker test: {reason}");
                     return;

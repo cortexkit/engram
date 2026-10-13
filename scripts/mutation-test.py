@@ -30,7 +30,12 @@ def main():
     package, selector, target, test = sys.argv[1:]
     if selector != "--test":
         raise ValueError("mutation integration tests select an explicit Cargo test target")
-    env = dict(os.environ, ENGRAM_REQUIRE_WORKER_RUNTIME="1", CARGO_TERM_COLOR="never")
+    env = dict(
+        os.environ,
+        ENGRAM_REQUIRE_WORKER_RUNTIME="1",
+        ENGRAM_ALLOW_WORKER_RUNTIME_SKIP="0",
+        CARGO_TERM_COLOR="never",
+    )
     command = [
         "cargo", "test", "--locked", "-p", package, selector, target,
         "--", "--exact", test, "--test-threads=1",

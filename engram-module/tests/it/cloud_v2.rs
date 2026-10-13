@@ -52,11 +52,8 @@ fn required_runtime() -> Option<std::path::PathBuf> {
             // The same variable the Worker suites and CI use; a second name here
             // meant CI's required-runtime setting never reached this suite, so a
             // missing runtime would have skipped it green.
-            let required = std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME")
-                .ok()
-                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-            if required {
-                panic!("A0 required real-Worker runtime is absent: {reason}");
+            if engram_worker_harness::worker_runtime_required() {
+                panic!("real-Worker runtime is required: {reason}; install it with `npm ci --prefix engram-worker --ignore-scripts`, or set `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` to explicitly allow this test to skip");
             }
             eprintln!("SKIP cloud_v2: real-Worker runtime is absent: {reason}");
             None

@@ -31,14 +31,14 @@ fi
 # clean fixture before returning, so no mutant can reach the release below.
 # The runner is pinned in CI; refuse another local version rather than silently
 # running a different proof protocol before a release.
-if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.9.5" ]; then
+if [ "$(ckdev-mutate --version)" != "ckdev-mutate 0.12.0" ]; then
   echo "stage-binary: refusing: install the pinned ckdev-mutate from MUTATIONS.md" >&2
   exit 1
 fi
 mkdir -p target/mutations
 for control in publish-readback reclaim-recheck-before-delete declaration-commitment \
   r2-head-before-admit restore-symlink-refusal retention-keeps-newest control-head-sync; do
-  if ! ENGRAM_REQUIRE_WORKER_RUNTIME=1 CARGO_TARGET_DIR="$PWD/target/mutations" \
+  if ! ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 CARGO_TARGET_DIR="$PWD/target/mutations" \
     ckdev-mutate run --only "$control" --report "target/mutations/stage-$control.json"; then
     echo "stage-binary: refusing: mutation control $control did not report CAUGHT" >&2
     exit 1

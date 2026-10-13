@@ -1,17 +1,18 @@
-# Replay with ckdev-mutate 0.9.5 from cortexkit/commons at
-# 73c7e66145e131eadffdd874c82d93548868b668. See MUTATIONS.md for setup and evidence.
-# Each row's replacement deliberately breaks one safety guard in a scratch copy, to
-# prove the named test fails without it; none of them is a change to ship.
-# Keep runner defaults: time budgets are set only from measurements on clean CI
-# runners, never on a loaded desk Mac.
-# Real-Worker tests fail rather than skip if their runtime is absent.
-# A whole-target serial baseline of the engram-module bin (--test-threads=1,
-# about 437 tests) exceeded the default deadline on this Mac. Module rows run exact guards
-# without changing budgets or splitting the intentionally consolidated binaries.
-# A clean-runner measurement may let inline guards return to Cargo rows later.
-# Store/Worker unit Cargo rows retain nightly package breadth observation.
-# Core restore rows select the guard, not unrelated large capture fixtures.
-# Integration command rows isolate libtest-mimic stdout from runtime diagnostics.
+# Replay with ckdev-mutate 0.12.0 from cortexkit/commons at
+# 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad. See MUTATIONS.md for setup and evidence.
+# Each row breaks one safety rule in a scratch copy; its named test must catch the break.
+# Keep the default deadlines: only clean CI-runner measurements justify changing them.
+# Real-Worker tests fail unless the caller explicitly allows runtime-backed tests to skip.
+# The full engram-module test target has about 437 tests and exceeded the default
+# deadline when run serially on the development Mac. Module rows select exact guard
+# tests so unrelated tests do not consume that budget or split the test binaries.
+# Store and Worker unit rows keep package-wide baselines, while nightly --broad runs
+# can reveal collateral failures beyond each row's named guard.
+# Core restore rows select their exact guard tests rather than rerun unrelated,
+# expensive capture fixtures.
+# The real_worker_e2e binary uses libtest-mimic, which writes test verdicts to stdout;
+# command rows capture stdout and stderr separately so runtime diagnostics cannot
+# obscure whether the named test actually ran.
 prebuild = [
   { name = "module-fixture", command = ["bash", "scripts/mutation-fixtures.sh"] },
 ]

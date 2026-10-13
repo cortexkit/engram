@@ -30521,12 +30521,9 @@ mod tests {
         let runtime = match runtime_availability() {
             RuntimeAvailability::Available(path) => path,
             RuntimeAvailability::Missing(reason) => {
-                assert_ne!(
-                    std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME")
-                        .ok()
-                        .as_deref(),
-                    Some("1"),
-                    "required Worker: {reason}"
+                assert!(
+                    !engram_worker_harness::worker_runtime_required(),
+                    "real Worker runtime is required: {reason}; install it with `npm ci --prefix engram-worker --ignore-scripts`, or set `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` to explicitly allow this test to skip"
                 );
                 eprintln!("SKIP session fix Worker: {reason}");
                 return None;

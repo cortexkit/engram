@@ -38,7 +38,7 @@ class ToolingTests(unittest.TestCase):
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
                        CARGO_TARGET_DIR=str(target))
             executable(tools / "git", '#!/bin/sh\ncase "$1" in status) ;; rev-parse) echo cafef00d ;; *) exit 1 ;; esac\n')
-            executable(tools / "ckdev-mutate", '#!/bin/sh\nif [ "$1" = --version ]; then echo "ckdev-mutate 0.9.5"; fi\n')
+            executable(tools / "ckdev-mutate", '#!/bin/sh\nif [ "$1" = --version ]; then echo "ckdev-mutate 0.12.0"; fi\n')
             executable(tools / "cargo", f'''#!{sys.executable}
 import json,os,pathlib,sys
 p=pathlib.Path(os.environ["CARGO_TARGET_DIR"])

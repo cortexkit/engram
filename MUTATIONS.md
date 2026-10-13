@@ -1,18 +1,22 @@
 # Standing mutation proofs
 
-Install the reviewed fleet runner, not a floating branch:
+Install the reviewed fleet runner, not a floating branch. The catalogue and
+release gate use the same 0.12.0 runner as the build server:
 
 ```sh
-cargo install --locked --git https://github.com/cortexkit/commons --rev 73c7e66145e131eadffdd874c82d93548868b668 cortexkit-mutate
+cargo install --locked --git https://github.com/cortexkit/commons --rev 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad cortexkit-mutate
 npm ci --prefix engram-worker --ignore-scripts
 mkdir -p target/mutations
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate check
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate run --all --report target/mutations/full.json
-ENGRAM_REQUIRE_WORKER_RUNTIME=1 ckdev-mutate run --all --broad --report target/mutations/broad.json
+ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate check
+ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate run --all --report target/mutations/full.json
+ENGRAM_REQUIRE_WORKER_RUNTIME=1 ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=0 ckdev-mutate run --all --broad --report target/mutations/broad.json
 ```
 
 Rust, the wasm32 target, Node/Wrangler, and `worker-build` are prerequisites for
-the real Worker. Missing runtime support is a failure, not a green skip.
+the real Worker. Missing runtime support is a failure by default, not a green
+skip. On a machine without npm runtime support, set
+`ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` only for runs where skipping real-Worker
+tests is intentional; CI and release gates explicitly disable that opt-out.
 The catalogue uses the runner's default deadlines. Set performance budgets only
 from clean Sengi runs; shared-machine compile queues and desk timings are not
 measurements of CI cost.
@@ -25,7 +29,7 @@ nonzero Cargo exit. The original seven IDs and their original expected tests and
 messages are retained. `scripts/stage-binary.sh` explicitly replays only those
 seven before building and signing a release, in a separate target directory.
 
-The pinned 0.9.5 Cargo runner provides strict named-test and executed-count
+The pinned 0.12.0 Cargo runner provides strict named-test and executed-count
 accounting. A whole-target serial baseline of the engram-module bin
 (--test-threads=1, about 437 tests) exceeded the default deadline on this Mac.
 Its inline guards use `select = "expected"`: only the exact `expect_red` names run

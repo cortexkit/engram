@@ -577,22 +577,29 @@ fn worker_manifest_dir() -> PathBuf {
         .join("engram-worker")
 }
 
+/// Whether a missing local Worker runtime may be skipped for this run.
+///
+/// Real-Worker tests require the runtime unless a caller explicitly sets the
+/// opt-out, so a green test run cannot hide an unexecuted integration test.
+pub fn worker_runtime_required() -> bool {
+    !std::env::var("ENGRAM_ALLOW_WORKER_RUNTIME_SKIP").is_ok_and(|value| value == "1")
+}
+
 /// The local Worker runtime for a test that can skip when it is absent.
 ///
-/// Returns `None` only when the runtime is missing AND the run did not demand
-/// it. With `ENGRAM_REQUIRE_WORKER_RUNTIME` set (CI and the merge gate), a
-/// missing runtime panics, because a real-Worker test that silently returns
-/// early reports a pass it never earned and hides that it did not run.
+/// Returns `None` only when the runtime is missing and the caller explicitly
+/// opted out. Otherwise, a missing runtime panics with the installation command
+/// and the opt-out needed on machines that cannot run npm.
 pub fn runtime_or_skip() -> Option<PathBuf> {
     match runtime_availability() {
         RuntimeAvailability::Available(wrangler) => Some(wrangler),
         RuntimeAvailability::Missing(reason) => {
-            if std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME")
-                .is_ok_and(|value| !value.is_empty() && value != "0")
-            {
-                panic!("ENGRAM_REQUIRE_WORKER_RUNTIME is set but {reason}");
+            if worker_runtime_required() {
+                panic!(
+                    "real Worker runtime is required; {reason}. Install it with `npm ci --prefix engram-worker --ignore-scripts`, or set `ENGRAM_ALLOW_WORKER_RUNTIME_SKIP=1` to explicitly allow these tests to skip."
+                );
             }
-            eprintln!("{reason}");
+            eprintln!("SKIP real-Worker test: {reason}");
             None
         }
     }
@@ -607,7 +614,7 @@ pub fn runtime_availability() -> RuntimeAvailability {
     };
     if !binary.is_file() {
         return RuntimeAvailability::Missing(format!(
-            "SKIPPED: {} is missing; run `npm ci --prefix engram-worker`",
+            "{} is missing; run `npm ci --prefix engram-worker --ignore-scripts`",
             binary.display()
         ));
     }
@@ -615,7 +622,7 @@ pub fn runtime_availability() -> RuntimeAvailability {
         Ok(output) => output,
         Err(error) => {
             return RuntimeAvailability::Missing(format!(
-                "SKIPPED: cannot execute {}: {error}",
+                "cannot execute {}: {error}; run `npm ci --prefix engram-worker --ignore-scripts`",
                 binary.display()
             ));
         }
@@ -623,7 +630,7 @@ pub fn runtime_availability() -> RuntimeAvailability {
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || version != WRANGLER_VERSION {
         return RuntimeAvailability::Missing(format!(
-            "SKIPPED: Wrangler {WRANGLER_VERSION} is required, but {} reported `{version}`",
+            "Wrangler {WRANGLER_VERSION} is required, but {} reported `{version}`; run `npm ci --prefix engram-worker --ignore-scripts`",
             binary.display()
         ));
     }
@@ -4584,7 +4591,7 @@ mod cascade_tests {
     #[test]
     fn exited_runtime_request_names_scenario_and_logs() {
         let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
-            if std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").is_ok() {
+            if worker_runtime_required() {
                 panic!("required runtime missing");
             }
             return;
@@ -4623,7 +4630,7 @@ mod cascade_tests {
     #[test]
     fn killed_workerd_keeps_its_own_output_and_names_the_kept_dir() {
         let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
-            if std::env::var("ENGRAM_REQUIRE_WORKER_RUNTIME").is_ok() {
+            if worker_runtime_required() {
                 panic!("required runtime missing");
             }
             return;
