@@ -34,7 +34,7 @@ zeroize = { workspace = true }
 [dev-dependencies]
 engram-core = { workspace = true, features = ["client", "capture-db", "test-support"] }
 engram-worker-harness = { path = "../engram-worker-harness" }
-cortexkit-test-support = "0.1.2"
+cortexkit-test-support = "0.1.7"
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 rustix = { version = "1", features = ["process"] }
