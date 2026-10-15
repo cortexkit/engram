@@ -3849,75 +3849,108 @@ expect_red = ["cut_ops::tests::cut_bound_reads_never_extend_to_the_live_end"]
 expect_message = "cut-bound reads must carry the sealed stream digest"
 
 [[control]]
-id = "workspace-skips-linked-worktrees"
-guards = "Only immediate main checkouts, not linked worktrees, contribute workspace folders"
-file = "engram-module/src/workspace.rs"
-old = '''Ok(meta) if meta.is_file() => skip(
-                    &mut skips,
-                    &id,
-                    Cause::WorkspaceLinkedWorktree,
-                    "linked worktree (.git file) skipped",
-                ),'''
-new = 'Ok(meta) if meta.is_file() => folders(root, key, &repo, index, &mut entries, &mut skips), // NON-VACUITY BREAK'
-test_file = "engram-module/src/workspace.rs"
+id = "repo-parser-refusals"
+guards = "Unsupported include forms refuse by name rather than narrowing backup silently"
+file = "engram-core/src/repo_backup.rs"
+old = 'if let Some(reason) = reason {'
+new = 'if let Some(reason) = None::<Refusal> { // NON-VACUITY BREAK'
+test_file = "engram-core/src/repo_backup.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["repo_backup::tests::parser_refuses_every_unsupported_form_by_name"]
+expect_message = "unsupported form must be refused by name"
+
+[[control]]
+id = "repo-parser-directory-intent"
+guards = "Include parsing preserves directory markers alongside files, comments and blank lines"
+file = "engram-core/src/repo_backup.rs"
+old = "let directory = path.ends_with('/');"
+new = "let directory = false; // NON-VACUITY BREAK"
+test_file = "engram-core/src/repo_backup.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["repo_backup::tests::parser_handles_comments_blanks_files_and_directories"]
+expect_message = "include list must preserve file/directory intent and ignore comments"
+
+[[control]]
+id = "repo-discovery-bound-roots"
+guards = "Only bound project roots contribute declared paths; workspace roots and unbound checkouts do not"
+file = "engram-module/src/repos.rs"
+old = 'if record.identity == "bound" {'
+new = 'if true { // NON-VACUITY BREAK'
+test_file = "engram-module/src/repos.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
-expect_red = ["workspace::tests::discovery_covers_only_root_and_immediate_main_checkouts"]
-expect_message = "only main checkout folders may be captured"
+expect_red = ["repos::tests::discovery_uses_only_bound_project_roots_with_tracked_declarations"]
+expect_message = "only bound declared project paths may be captured"
 
 [[control]]
-id = "workspace-refuses-symlinked-folders"
-guards = "Workspace discovery does not follow symlinked roots, children, parents or folders"
-file = "engram-module/src/workspace.rs"
-old = 'match fs::symlink_metadata(&path) {'
-new = 'match fs::metadata(&path) { // NON-VACUITY BREAK'
-test_file = "engram-module/src/workspace.rs"
+id = "repo-refuses-symlinked-paths"
+guards = "A linked listed component or root rejects the whole repo"
+file = "engram-module/src/repos.rs"
+old = 'match fs::symlink_metadata(&current) {'
+new = 'match fs::metadata(&current) { // NON-VACUITY BREAK'
+test_file = "engram-module/src/repos.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
-expect_red = ["workspace::tests::discovery_refuses_symlinked_folders_parents_children_and_roots"]
-expect_message = "symlinked folders must not become workspace entries"
+expect_red = ["repos::tests::discovery_refuses_symlinked_listed_paths_and_roots"]
+expect_message = "linked listed paths must reject the whole repo"
 
 [[control]]
-id = "workspace-discovers-new-repositories"
-guards = "Each capture enumerates all current workspace checkouts, including newly created repositories"
-file = "engram-module/src/workspace.rs"
-old = 'for child in children {'
-new = 'for child in children.into_iter().take(1) { // NON-VACUITY BREAK'
+id = "repo-entorhinal-outage-visible"
+guards = "Entorhinal outage skips repo backup visibly while module data still publishes"
+file = "engram-module/src/repos.rs"
+old = 'skip(&mut discovery.skips, "repo", cause, reason);'
+new = 'let _ = (cause, reason); // NON-VACUITY BREAK'
 test_file = "engram-module/src/main.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
-expect_red = ["tests::workspace_capture_restores_bytes_modes_and_discovers_new_repos"]
-expect_message = "new repository folders must be discovered on every capture"
+expect_red = ["tests::entorhinal_down_skips_repos_but_module_data_still_publishes"]
+expect_message = "Entorhinal outage must have its named skip"
 
 [[control]]
-id = "workspace-discovery-io-is-nonfatal"
-guards = "Unreadable workspace roots and children cannot prevent discovery of healthy checkouts"
-file = "engram-module/src/workspace.rs"
-old = '''                skip(
-                    &mut skips,
-                    &root_id,
-                    Cause::WorkspaceUnreadable,
-                    format!("reading workspace {}: {error}", root.display()),
-                );
-                continue;'''
-new = '''                return Err(error.to_string()); // NON-VACUITY BREAK'''
-test_file = "engram-module/src/workspace.rs"
+id = "repo-restore-exact-bound-root"
+guards = "Original-path restore refuses a checkout that is no longer a bound registered root"
+file = "engram-module/src/repos.rs"
+old = 'if !roots.contains(&root) {'
+new = 'if false && !roots.contains(&root) { // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
-expect_red = ["workspace::tests::discovery_ignores_vanished_children_and_reports_unreadable_children"]
-expect_message = "workspace I/O must not abort discovery"
+expect_red = ["tests::repo_capture_original_restore_retains_modified_data_and_requires_bound_root"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
 
 [[control]]
-id = "workspace-source-io-does-not-block-publication"
-guards = "Unreadable workspace source folders and files are skips, not module publication failures"
+id = "repo-config-refuses-workspace-roots"
+guards = "Removed workspaceRoots refuses loading and names the .engram declaration migration"
+file = "engram-module/src/config.rs"
+old = '''return Err(ConfigError::Malformed(
+                    "workspaceRoots removed: repos now declare backups in .engram files".into(),
+                ));'''
+new = 'continue; // NON-VACUITY BREAK'
+test_file = "engram-module/src/config.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["config::tests::workspace_roots_refuses_with_declaration_migration_message"]
+expect_message = "workspaceRoots must refuse loading"
+
+[[control]]
+id = "repo-source-io-does-not-block-publication"
+guards = "Unreadable repo files are skips, not module publication failures"
 file = "engram-core/src/staging.rs"
 old = 'Err(error) if matches!(entry.root, EntryRoot::Workspace(_)) => {'
 new = 'Err(error) if false && matches!(entry.root, EntryRoot::Workspace(_)) => { // NON-VACUITY BREAK'
@@ -3926,8 +3959,23 @@ runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
-expect_red = ["tests::workspace_unreadable_sources_do_not_block_module_publication"]
-expect_message = "workspace I/O must not block module publication"
+expect_red = ["tests::repo_unreadable_sources_do_not_block_module_publication"]
+expect_message = "repo I/O must not block module publication"
+
+[[control]]
+id = "repo-enumerate-management-envelope"
+guards = "Every capture sends enumerate with exactly empty params over the reserved engram management route"
+file = "engram-module/src/repos.rs"
+old = '''            "enumerate",
+            json!({}),'''
+new = '''            "enumerate",
+            json!({"bad": true}), // NON-VACUITY BREAK'''
+test_file = "engram-module/tests/it/launch_nonce_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+only = true
+expect_red = ["launch_nonce_e2e::repo_enumeration_is_fresh_and_attested_as_reserved_engram"]
+expect_message = "repo enumeration must send exactly empty params"
 
 [[control]]
 id = "staging-journal-ej02-resume-compatible"
@@ -3987,3 +4035,45 @@ target = "--lib"
 select = "expected"
 expect_red = ["capture_db::tests::page_db_status_reports_selected_pages_ranges_and_read_hold"]
 expect_message = "read timestamps must match read transaction hold"
+
+[[control]]
+id = "repo-file-root-journaled-install"
+guards = "Repo file roots prepare as a leaf and retain file-shaped undo and recovery without changing module wrappers"
+file = "engram-core/src/restore.rs"
+old = 'let file_root = crate::repo_backup::file_basename(&entry.entry_id).is_some();'
+new = 'let file_root = false; // NON-VACUITY BREAK'
+test_file = "engram-core/src/restore.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["restore::tests::repo_file_root_swaps_as_file_retains_original_and_recovers"]
+expect_message = "repo file root must prepare as a file, not a wrapper"
+
+[[control]]
+id = "repo-malformed-enumeration-refused"
+guards = "An empty enumeration incarnation is a malformed reply, not an empty successful root list"
+file = "engram-module/src/repos.rs"
+old = 'if enumeration.incarnation.is_empty() {'
+new = 'if false && enumeration.incarnation.is_empty() { // NON-VACUITY BREAK'
+test_file = "engram-module/src/repos.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["repos::tests::malformed_enumeration_never_becomes_an_empty_success"]
+expect_message = "index out of bounds"
+
+[[control]]
+id = "repo-declaration-must-be-tracked"
+guards = "An untracked .engram declaration cannot opt a checkout into repo backup"
+file = "engram-module/src/repos.rs"
+old = 'if !tracked.status.success() {'
+new = 'if false && !tracked.status.success() { // NON-VACUITY BREAK'
+test_file = "engram-module/src/repos.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["repos::tests::untracked_or_invalid_declarations_reject_only_the_repo"]
+expect_message = "RepoUntrackedInclude"

@@ -1133,7 +1133,7 @@ async fn fleet_discovery_backup() {
             "pathPresent": false
         })));
     assert_eq!(
-        status["result"]["lastGeneration"]["skippedEntries"], 1,
+        status["result"]["lastGeneration"]["skippedEntries"], 2,
         "{status}"
     );
     assert_eq!(
@@ -1143,6 +1143,14 @@ async fn fleet_discovery_backup() {
     assert_eq!(
         status["result"]["lastGeneration"]["skips"][0]["cause"],
         "excluded_path_absent"
+    );
+    assert_eq!(
+        status["result"]["lastGeneration"]["skips"][1]["entryId"],
+        "repo"
+    );
+    assert_eq!(
+        status["result"]["lastGeneration"]["skips"][1]["cause"],
+        "entorhinal_unavailable"
     );
 
     // Restore alpha's entry into a fresh root.

@@ -38,6 +38,7 @@ pub mod private_fs;
 #[cfg(feature = "client")]
 pub mod publish;
 pub mod reference_budget;
+pub mod repo_backup;
 #[cfg(feature = "client")]
 pub mod restore;
 pub mod roots;

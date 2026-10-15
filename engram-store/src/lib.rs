@@ -1651,6 +1651,13 @@ impl GenerationReservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationCaptureSkipCause {
+    EntorhinalUnavailable,
+    EntorhinalRefused,
+    EntorhinalMalformed,
+    RepoRootMissing,
+    RepoPathMissing,
+    RepoInvalidInclude,
+    RepoUntrackedInclude,
     ExcludedRootSymlink,
     ExcludedPathAbsent,
     NonRegularFilesystemEntry,
@@ -1667,6 +1674,13 @@ pub enum GenerationCaptureSkipCause {
 impl GenerationCaptureSkipCause {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::EntorhinalUnavailable => "entorhinal_unavailable",
+            Self::EntorhinalRefused => "entorhinal_refused",
+            Self::EntorhinalMalformed => "entorhinal_malformed",
+            Self::RepoRootMissing => "repo_root_missing",
+            Self::RepoPathMissing => "repo_path_missing",
+            Self::RepoInvalidInclude => "repo_invalid_include",
+            Self::RepoUntrackedInclude => "repo_untracked_include",
             Self::ExcludedRootSymlink => "excluded_root_symlink",
             Self::ExcludedPathAbsent => "excluded_path_absent",
             Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",

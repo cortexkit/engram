@@ -27,11 +27,11 @@ mod export;
 mod fleet;
 mod keystore;
 mod private_data;
+mod repos;
 mod restore_unit;
 mod session;
 mod session_door;
 mod signals;
-mod workspace;
 
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
 
@@ -2085,6 +2085,8 @@ struct EngramState {
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
+    #[cfg(test)]
+    repo_roots_override: std::sync::Mutex<Option<repos::RootReply>>,
     run_slot: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
     #[cfg(test)]
@@ -2133,6 +2135,7 @@ impl Default for EngramState {
             store: None,
             keystore: None,
             connection_file_path: PathBuf::new(),
+            repo_roots_override: Default::default(),
             run_slot: std::sync::Mutex::new(None),
             active_run: std::sync::atomic::AtomicU8::new(0),
             run_acquisitions: std::sync::Mutex::new(Vec::new()),
@@ -3740,6 +3743,21 @@ impl EngramState {
     /// state, never aspirational. Staleness is LOUD (§14/§15): an account
     /// never captured, or stale past the hard bound the loud label names,
     /// reads as an error-class status, not a quiet field.
+    fn repo_roots(
+        &self,
+    ) -> Result<Vec<PathBuf>, (engram_store::GenerationCaptureSkipCause, String)> {
+        #[cfg(test)]
+        if let Some(reply) = self.repo_roots_override.lock().unwrap().clone() {
+            return reply;
+        }
+        let bind_root = self
+            .keystore
+            .as_ref()
+            .map(|kf| kf.data_dir())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        repos::enumerate(&self.connection_file_path, &bind_root)
+    }
+
     fn status(&self, params: &serde_json::Value) -> serde_json::Value {
         // Every store or keystore read that fails is named in `readErrors`, and
         // the field it would have filled reads as unknown (null), never as the
@@ -4154,40 +4172,26 @@ impl EngramState {
             }
         }
 
-        match config::load_default() {
-            Ok(cfg) if !cfg.workspace_roots.is_empty() => {
-                match workspace::discover(&cfg.workspace_roots) {
-                    Ok(discovery) => {
-                        let planned = discovery.plan.include.iter().map(|entry| {
-                        let engram_core::catalog::EntryRoot::Workspace(index) = entry.root else { unreachable!() };
-                        let empty = std::fs::read_dir(cfg.workspace_roots[index].join(&entry.rel_path))
-                            .ok().map(|mut files| files.next().is_none());
-                        json!({"entryId": entry.entry_id, "mechanism": "Filetree", "capturable": true, "empty": empty})
-                    }).collect::<Vec<_>>();
-                        let skips = discovery.skips.iter().map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})).collect::<Vec<_>>();
-                        if let Some(module) = fleet.iter_mut().find(|module| {
-                            module["module"] == "engram" && module["status"] == "enrolled"
-                        }) {
-                            module["entries"] = json!(
-                                module["entries"].as_u64().unwrap_or(0) + planned.len() as u64
-                            );
-                            module["capturable"] = json!(
-                                module["capturable"].as_u64().unwrap_or(0) + planned.len() as u64
-                            );
-                            module["plannedEntries"]
-                                .as_array_mut()
-                                .expect("enrolled module entries")
-                                .extend(planned);
-                            module["discoverySkips"] = json!(skips);
-                        } else {
-                            fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
-                        }
-                    }
-                    Err(error) => read_errors.push(format!("workspace discovery: {error}")),
-                }
-            }
-            Ok(_) => {}
-            Err(error) => read_errors.push(format!("workspace config: {error:?}")),
+        let discovery = repos::discover(self.repo_roots());
+        let planned = discovery.plan.include.iter().map(|entry| {
+            json!({"entryId": entry.entry_id, "mechanism": "Filetree", "capturable": true})
+        }).collect::<Vec<_>>();
+        let skips = discovery.skips.iter().map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})).collect::<Vec<_>>();
+        if let Some(module) = fleet
+            .iter_mut()
+            .find(|module| module["module"] == "engram" && module["status"] == "enrolled")
+        {
+            module["entries"] =
+                json!(module["entries"].as_u64().unwrap_or(0) + planned.len() as u64);
+            module["capturable"] =
+                json!(module["capturable"].as_u64().unwrap_or(0) + planned.len() as u64);
+            module["plannedEntries"]
+                .as_array_mut()
+                .expect("enrolled module entries")
+                .extend(planned);
+            module["discoverySkips"] = json!(skips);
+        } else if !planned.is_empty() {
+            fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
         }
 
         // The capture gauge an operator reads at a glance. Three honest states
@@ -4559,6 +4563,7 @@ impl EngramState {
             "invalidDescriptors": invalid_descriptor_count,
             "skippedDescriptorCopies": skipped_descriptor_copies,
             "fleet": fleet,
+            "repoBackup": {"skips": skips},
             "excludedEntries": excluded,
             "gc": gc,
             "saturationAlarm": saturation_alarm,
@@ -12994,21 +12999,17 @@ impl EngramState {
             }
         }
 
-        let cfg = config::load_default()
-            .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?;
-        let workspace_discovery = workspace::discover(&cfg.workspace_roots)
-            // Config loading already validates roots. Discovery can return only
-            // those configuration errors; checkout I/O failures produce skips.
-            .map_err(|error| ("config_invalid".into(), error))?;
-        if !workspace_discovery.plan.include.is_empty() {
+        config::load_default().map_err(|error| ("config_invalid".into(), format!("{error:?}")))?;
+        let repo_discovery = repos::discover(self.repo_roots());
+        if !repo_discovery.plan.include.is_empty() {
             capture_set.push((
                 "engram".into(),
-                workspace_discovery.plan,
+                repo_discovery.plan,
                 kf.data_dir().to_path_buf(),
             ));
         }
         if capture_set.is_empty() {
-            return Err(("nothing_to_capture".into(), format!("no enrolled module descriptors or workspace folders found: {fleet_status:?}; workspace skips: {:?}", workspace_discovery.skips)));
+            return Err(("nothing_to_capture".into(), format!("no enrolled module descriptors or declared repo paths found: {fleet_status:?}; repo skips: {:?}", repo_discovery.skips)));
         }
 
         // Per-catalog planning cannot see cross-module collisions. Discovery has
@@ -13185,7 +13186,7 @@ impl EngramState {
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
-                    .with_workspaces(&cfg.workspace_roots);
+                    .with_workspaces(&repo_discovery.roots);
             let absent = roots.absent_portable_sources(plan).map_err(|error| {
                 (
                     "capture_failed".to_string(),
@@ -13221,7 +13222,7 @@ impl EngramState {
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
-                    .with_workspaces(&cfg.workspace_roots);
+                    .with_workspaces(&repo_discovery.roots);
             let preflight_failed = |error| {
                 (
                     "capture_failed".to_string(),
@@ -13372,7 +13373,7 @@ impl EngramState {
             for (module_id, plan, source_root) in &capture_set {
                 let roots =
                     engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
-                        .with_workspaces(&cfg.workspace_roots);
+                        .with_workspaces(&repo_discovery.roots);
                 let one = staging
                     .capture_pass_uncommitted(
                         plan,
@@ -13518,7 +13519,7 @@ impl EngramState {
                 })
             })
             .collect::<Result<Vec<_>, (String, String)>>()?;
-        capture_skips.extend(workspace_discovery.skips);
+        capture_skips.extend(repo_discovery.skips);
         note_capture_phase(store, "sealing_manifest");
         // Generation closure: every object this generation will name. The sum
         // across entries is bounded by what the cloud can accept: the
@@ -15547,8 +15548,8 @@ impl EngramState {
     /// Params: { "generation": u64 (optional, default latest),
     /// "device": "<32 hex>" (optional; the device whose generation
     /// `generation` numbers — omitted means THIS device),
-    /// "targetRoot": "..." (optional for workspace-only selections, whose
-    /// destinations resolve through configured workspace names),
+    /// "targetRoot": "..." (optional for repo-only selections, whose
+    /// exact checkout paths must still be bound roots in Entorhinal),
     /// "paths": ["..."] (optional exact entry filter),
     /// "entry": "..." (legacy optional filter) }.
     ///
@@ -15885,10 +15886,10 @@ impl EngramState {
             )),
         };
         let mut targets = std::collections::BTreeMap::new();
-        let cfg = if target_root.is_none() {
+        let bound_roots = if target_root.is_none() {
             let need_target = entries
                 .iter()
-                .filter(|entry| !entry.entry_id.starts_with("workspace/"))
+                .filter(|entry| !entry.entry_id.starts_with("repo/"))
                 .map(|entry| entry.entry_id.as_str())
                 .collect::<Vec<_>>();
             if !need_target.is_empty() {
@@ -15900,10 +15901,10 @@ impl EngramState {
                     ),
                 ));
             }
-            config::load_default()
-                .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
+            self.repo_roots()
+                .map_err(|(cause, reason)| (cause.as_str().into(), reason))?
         } else {
-            config::EngramConfig::default()
+            Vec::new()
         };
         for entry in &entries {
             let key =
@@ -15917,7 +15918,7 @@ impl EngramState {
                 entry.entry_id.clone(),
                 match target_root {
                     Some(root) => std::path::Path::new(root).join(key),
-                    None => workspace::original_target(&entry.entry_id, &cfg.workspace_roots)?,
+                    None => repos::original_target(&entry.entry_id, &bound_roots)?,
                 },
             );
         }
@@ -16427,6 +16428,8 @@ where
         store,
         keystore,
         connection_file_path: config.connection_file_path.clone(),
+        #[cfg(test)]
+        repo_roots_override: Default::default(),
         run_slot: Default::default(),
         active_run: Default::default(),
         #[cfg(test)]
@@ -16777,27 +16780,11 @@ fn capture_environment_token(state: &EngramState, params: &serde_json::Value) ->
         }
     }
 
-    // Workspace discovery is not cached: a new checkout or repaired symlink is
-    // an environment change that can reopen a halted capture circuit.
+    // Repo discovery failures never trip the capture circuit. Config changes
+    // still matter because invalid module config refuses the capture itself.
     match config::load_default() {
         Ok(cfg) => {
-            hasher.update(format!("{:?}", cfg.workspace_roots).as_bytes());
-            match workspace::discover(&cfg.workspace_roots) {
-                Ok(discovery) => {
-                    hasher.update(format!("{:?}{:?}", discovery.plan, discovery.skips).as_bytes());
-                    for entry in discovery.plan.include {
-                        if let engram_core::catalog::EntryRoot::Workspace(index) = entry.root {
-                            hash_capture_path_identity(
-                                &mut hasher,
-                                &cfg.workspace_roots[index].join(entry.rel_path),
-                            );
-                        }
-                    }
-                }
-                Err(error) => {
-                    hasher.update(error.as_bytes());
-                }
-            }
+            hasher.update(format!("{cfg:?}").as_bytes());
         }
         Err(error) => {
             hasher.update(format!("{error:?}").as_bytes());
@@ -23914,7 +23901,6 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let _config = WorkspaceConfigGuard::set(&[]);
         drive_production_startup(&descriptor).await;
         assert_eq!(
             std::fs::read(live.join("data.bin")).unwrap(),
@@ -24643,179 +24629,77 @@ mod tests {
         (data_home, state)
     }
 
-    struct WorkspaceConfigGuard {
-        path: PathBuf,
-        prior: Option<Vec<u8>>,
-    }
-
-    impl WorkspaceConfigGuard {
-        fn set(roots: &[PathBuf]) -> Self {
-            let path = config::default_path().unwrap();
-            let prior = std::fs::read(&path).ok();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, json!({"workspaceRoots": roots}).to_string()).unwrap();
-            Self { path, prior }
-        }
-    }
-
-    impl Drop for WorkspaceConfigGuard {
-        fn drop(&mut self) {
-            if let Some(bytes) = &self.prior {
-                std::fs::write(&self.path, bytes).unwrap();
-            } else {
-                std::fs::remove_file(&self.path).unwrap();
-            }
-        }
+    fn register_test_roots(state: &EngramState, roots: Vec<PathBuf>) {
+        *state.repo_roots_override.lock().unwrap() = Some(Ok(roots));
     }
 
     #[cfg(unix)]
     #[test]
-    fn workspace_capture_restores_bytes_modes_and_discovers_new_repos() {
+    fn repo_capture_original_restore_retains_modified_data_and_requires_bound_root() {
         use std::os::unix::fs::PermissionsExt;
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
-        let root = data_home.join("Projects");
-        let docs = root.join("main/.cortexkit/internal-docs");
-        let scripts = root.join("main/.cortexkit/scripts");
-        std::fs::create_dir_all(root.join("main/.git")).unwrap();
-        std::fs::create_dir_all(docs.join("nested")).unwrap();
-        std::fs::create_dir_all(&scripts).unwrap();
-        let document = b"private runbook\0with binary bytes\xff";
-        let script = b"#!/bin/sh\nprintf 'operator helper\\n'\n";
-        std::fs::write(docs.join("nested/runbook"), document).unwrap();
-        std::fs::write(scripts.join("helper.sh"), script).unwrap();
-        std::fs::set_permissions(
-            scripts.join("helper.sh"),
-            std::fs::Permissions::from_mode(0o751),
-        )
-        .unwrap();
-        let _config = WorkspaceConfigGuard::set(std::slice::from_ref(&root));
+        let root = data_home.join("checkout");
+        repos::tests::init_repo(&root, "docs/\ntool.sh\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/runbook"), b"original bytes").unwrap();
+        std::fs::write(root.join("tool.sh"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(root.join("tool.sh"), std::fs::Permissions::from_mode(0o751))
+            .unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let docs_id = repos::entry_id(&root, "docs");
+        let tool_id = repos::file_entry_id(&root, "tool.sh");
         let first = state
             .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
         assert_eq!(first["entries"], 2);
-        assert!(first["filetree"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|entry| entry["membersPacked"] == 1
-                && entry["packsWritten"] == 1
-                && entry["closureObjects"] == 1));
         let journal = run_journal(&state, &first);
-        assert_eq!(
-            journal
-                .entries
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            [
-                "workspace/Projects/main/internal-docs",
-                "workspace/Projects/main/scripts"
-            ]
-        );
-        assert!(journal
-            .entries
-            .values()
-            .flatten()
-            .all(|item| !std::path::Path::new(&item.path).is_absolute()));
-        let status = state.status(&json!({}));
-        let planned = status["fleet"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|module| module["module"] == "engram" && module["status"] == "enrolled")
-            .unwrap();
-        assert_eq!(planned["plannedEntries"].as_array().unwrap().len(), 2);
-
-        std::fs::remove_dir_all(&docs).unwrap();
-        std::fs::remove_dir_all(&scripts).unwrap();
-        let restore = state
+        assert!(journal.entries.contains_key(&docs_id));
+        assert!(journal.entries.contains_key(&tool_id));
+        std::fs::remove_file(root.join("tool.sh")).unwrap();
+        std::fs::remove_dir_all(root.join("docs")).unwrap();
+        state
             .restore_run(&json!({"generation": first["generation"], "captureOnly": true}))
             .unwrap();
-        assert_eq!(restore["restored"].as_array().unwrap().len(), 2);
         assert_eq!(
-            std::fs::read(docs.join("nested/runbook")).unwrap(),
-            document
+            std::fs::read(root.join("docs/runbook")).unwrap(),
+            b"original bytes"
         );
-        assert_eq!(std::fs::read(scripts.join("helper.sh")).unwrap(), script);
+        assert_eq!(std::fs::read(root.join("tool.sh")).unwrap(), b"#!/bin/sh\n");
         assert_eq!(
-            std::fs::metadata(scripts.join("helper.sh"))
+            std::fs::metadata(root.join("tool.sh"))
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777,
             0o751
         );
-
-        std::fs::create_dir_all(root.join("new-repo/.git")).unwrap();
-        let new_docs = root.join("new-repo/.cortexkit/internal-docs");
-        std::fs::create_dir_all(&new_docs).unwrap();
-        std::fs::write(new_docs.join("new-note"), b"discovered on next capture").unwrap();
-        let second = state
-            .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap();
-        let journal = run_journal(&state, &second);
-        assert!(
-            journal
-                .entries
-                .contains_key("workspace/Projects/new-repo/internal-docs"),
-            "new repository folders must be discovered on every capture"
-        );
-        assert_eq!(second["entries"], 3);
-        assert_eq!(
-            second["filetree"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|entry| entry["membersReused"].as_u64().unwrap())
-                .sum::<u64>(),
-            2
-        );
-
-        let alternate = data_home.join("alternate-restore");
-        state.restore_run(&json!({"generation": first["generation"], "targetRoot": alternate, "captureOnly": true})).unwrap();
-        assert_eq!(
-            std::fs::read(alternate.join("workspace_Projects_main_scripts/helper.sh")).unwrap(),
-            script
-        );
-
-        std::fs::write(docs.join("nested/runbook"), b"modified original").unwrap();
-        std::fs::write(docs.join("live-only"), b"new local data").unwrap();
+        std::fs::write(root.join("docs/runbook"), b"modified original").unwrap();
+        std::fs::write(root.join("docs/live-only"), b"new local data").unwrap();
         let refused = state
             .restore_run(&json!({"generation": first["generation"], "captureOnly": true}))
             .unwrap_err();
         assert_eq!(refused.0, "would_overwrite");
-        assert_eq!(
-            std::fs::read(docs.join("nested/runbook")).unwrap(),
-            b"modified original"
-        );
         let overwrite = state
             .restore_run(
                 &json!({"generation": first["generation"], "captureOnly": true, "overwrite": true}),
             )
             .unwrap();
         assert_eq!(
-            std::fs::read(docs.join("nested/runbook")).unwrap(),
-            document
+            std::fs::read(root.join("docs/runbook")).unwrap(),
+            b"original bytes"
         );
-        assert!(!docs.join("live-only").exists());
-        let copy = PathBuf::from(
-            overwrite["preRestoreBackups"]["workspace/Projects/main/internal-docs"]
-                .as_str()
-                .unwrap(),
+        let copy = PathBuf::from(overwrite["preRestoreBackups"][&docs_id].as_str().unwrap());
+        let key = engram_core::restore::restore_entry_key(&docs_id).unwrap();
+        assert_eq!(
+            std::fs::read(copy.join(&key).join("runbook")).unwrap(),
+            b"modified original",
+            "modified original must remain recoverable"
         );
         assert_eq!(
-            std::fs::read(copy.join("workspace_Projects_main_internal-docs/nested/runbook"))
-                .unwrap(),
-            b"modified original"
-        );
-        assert_eq!(
-            std::fs::read(copy.join("workspace_Projects_main_internal-docs/live-only")).unwrap(),
+            std::fs::read(copy.join(&key).join("live-only")).unwrap(),
             b"new local data"
         );
-
-        // Recovery must use the journaled destinations, even if configuration
-        // changes before the next process starts.
         let store = state.store.as_ref().unwrap();
         let rows = store
             .restore_run_summaries()
@@ -24823,141 +24707,42 @@ mod tests {
             .into_iter()
             .flat_map(|run| store.restore_rows(run.restore_id).unwrap())
             .collect::<Vec<_>>();
-        let row = rows
-            .iter()
-            .find(|row| {
-                row.entry_id == "workspace/Projects/main/internal-docs"
-                    && !serde_json::from_slice::<RestoreJournalDetail>(
-                        row.detail_blob.as_ref().unwrap(),
-                    )
-                    .unwrap()
-                    .targets
-                    .is_empty()
-            })
-            .unwrap();
+        let row = rows.iter().find(|row| row.entry_id == docs_id).unwrap();
         let detail: RestoreJournalDetail =
             serde_json::from_slice(row.detail_blob.as_ref().unwrap()).unwrap();
-        assert_eq!(detail.target(&row.entry_id).unwrap(), docs);
-        assert!(restore_row_work_dir(row, &data_home.join("unused-legacy"))
-            .unwrap()
-            .starts_with(docs.parent().unwrap()));
-
-        std::fs::write(&_config.path, "{}").unwrap();
-        let unconfigured = state
+        assert_eq!(detail.target(&docs_id).unwrap(), root.join("docs"));
+        register_test_roots(&state, vec![data_home.join("different/checkout")]);
+        let unbound = state
             .restore_run(&json!({"generation": first["generation"], "captureOnly": true}))
             .unwrap_err();
-        assert_eq!(unconfigured.0, "workspace_root_unconfigured");
+        assert_eq!(
+            unbound.0, "repo_root_not_bound",
+            "unbound original checkout must refuse restore"
+        );
+        let alternate = data_home.join("alternate");
+        state.restore_run(&json!({"generation": first["generation"], "targetRoot": alternate, "captureOnly": true})).unwrap();
+        assert_eq!(
+            std::fs::read(alternate.join(&key).join("runbook")).unwrap(),
+            b"original bytes"
+        );
+        register_test_roots(&state, vec![root]);
         write_fleet_module(&data_home, "other", "other/tree", 0x12);
-        std::fs::write(&_config.path, json!({"workspaceRoots": [root]}).to_string()).unwrap();
         let mixed = state
             .backup_run_management(&json!({"captureOnly": true}))
             .unwrap();
-        let refused = state
-            .restore_run(&json!({"generation": mixed["generation"], "captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(refused.0, "invalid_request");
-        assert!(refused.1.contains("other/tree"));
-        drop(state);
-        let _ = std::fs::remove_dir_all(data_home);
-    }
-
-    #[test]
-    fn unset_workspace_config_preserves_existing_capture_entries_and_skips() {
-        let _kdf_slot = crate::test_support::kdf();
-        let (data_home, state) = fleet_backup_test_fixture();
-        let root = data_home.join("Projects");
-        std::fs::create_dir_all(root.join("main/.git")).unwrap();
-        std::fs::create_dir_all(root.join("main/.cortexkit/internal-docs")).unwrap();
-        std::fs::write(
-            root.join("main/.cortexkit/internal-docs/ignored"),
-            b"not opted in",
-        )
-        .unwrap();
-        write_fleet_module(&data_home, "existing", "existing/tree", 0x34);
-        let _config = WorkspaceConfigGuard::set(&[]);
-        std::fs::write(&_config.path, "{}").unwrap();
-        let unset = state
-            .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap();
-        std::fs::write(&_config.path, r#"{"workspaceRoots":[]}"#).unwrap();
-        let empty = state
-            .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap();
-        for run in [&unset, &empty] {
-            assert_eq!(run["entries"], 1);
-            assert_eq!(run["skipped"], json!([]));
-            assert_eq!(
-                run_journal(&state, run)
-                    .entries
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                ["existing/tree"]
-            );
-        }
-        assert_eq!(unset["fleet"], empty["fleet"]);
-        drop(state);
-        let _ = std::fs::remove_dir_all(data_home);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workspace_discovery_skips_are_durable_and_visible_in_status() {
-        use std::os::unix::fs::symlink;
-        let _kdf_slot = crate::test_support::kdf();
-        let (data_home, state) = fleet_backup_test_fixture();
-        let root = data_home.join("Projects");
-        std::fs::create_dir_all(root.join("main/.git")).unwrap();
-        std::fs::create_dir_all(root.join("main/.cortexkit/scripts")).unwrap();
-        std::fs::write(root.join("main/.cortexkit/scripts/tool"), b"backup me").unwrap();
-        std::fs::create_dir_all(root.join("worktree/.cortexkit/internal-docs")).unwrap();
-        std::fs::write(root.join("worktree/.git"), "gitdir: elsewhere").unwrap();
-        std::fs::create_dir_all(root.join("plain")).unwrap();
-        symlink(data_home.join("engram"), root.join("symlink")).unwrap();
-        let _config = WorkspaceConfigGuard::set(&[root]);
-        let run = state
-            .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap();
-        let generation = state
-            .store
-            .as_ref()
-            .unwrap()
-            .generation(Some(run["generation"].as_u64().unwrap()))
-            .unwrap()
-            .unwrap();
-        let causes = generation
-            .capture_skips
-            .unwrap()
-            .into_iter()
-            .map(|skip| skip.cause)
-            .collect::<Vec<_>>();
-        assert_eq!(causes.len(), 3);
-        for cause in [
-            engram_store::GenerationCaptureSkipCause::WorkspaceNotGitCheckout,
-            engram_store::GenerationCaptureSkipCause::WorkspaceLinkedWorktree,
-            engram_store::GenerationCaptureSkipCause::WorkspaceSymlink,
-        ] {
-            assert!(causes.contains(&cause));
-        }
-        let status = state.status(&json!({}));
-        let module = status["fleet"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|module| module["module"] == "engram" && module["status"] == "enrolled")
-            .unwrap();
         assert_eq!(
-            module["plannedEntries"][0]["entryId"],
-            "workspace/Projects/main/scripts"
+            state
+                .restore_run(&json!({"generation": mixed["generation"], "captureOnly": true}))
+                .unwrap_err()
+                .0,
+            "invalid_request"
         );
-        assert_eq!(module["discoverySkips"].as_array().unwrap().len(), 3);
         drop(state);
-        let _ = std::fs::remove_dir_all(data_home);
+        std::fs::remove_dir_all(data_home).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
-    fn workspace_unreadable_sources_do_not_block_module_publication() {
+    fn entorhinal_down_skips_repos_but_module_data_still_publishes() {
         let _kdf_slot = crate::test_support::kdf();
         let _serial = SESSION_FIX_TESTS
             .lock()
@@ -24968,48 +24753,20 @@ mod tests {
         write_fleet_module(&path, "critical", "critical/state", 0x42);
         params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
         params["sourceRoot"] = json!(path.join("critical"));
-        let root = path.join("Projects");
-        for repo in [
-            "healthy",
-            "unreadable-child",
-            "unreadable-folder",
-            "unreadable-file",
-        ] {
-            std::fs::create_dir_all(root.join(repo).join(".git")).unwrap();
-            let docs = root.join(repo).join(".cortexkit/internal-docs");
-            std::fs::create_dir_all(&docs).unwrap();
-            std::fs::write(docs.join("note"), b"optional workspace bytes").unwrap();
-        }
-        let _config = WorkspaceConfigGuard::set(std::slice::from_ref(&root));
-        let unreadable_child = UnreadablePathGuard::new(&root.join("unreadable-child"));
-        let unreadable_folder =
-            UnreadablePathGuard::new(&root.join("unreadable-folder/.cortexkit/internal-docs"));
-        let unreadable_file =
-            UnreadablePathGuard::new(&root.join("unreadable-file/.cortexkit/internal-docs/note"));
-        assert_eq!(
-            std::fs::read_dir(root.join("unreadable-child"))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            std::fs::read(root.join("unreadable-file/.cortexkit/internal-docs/note"))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
+        // This fixture has no subc connection file, so the real management
+        // client cannot reach Entorhinal. Module publication must still work.
+        *state.repo_roots_override.lock().unwrap() = None;
         let response = state
             .backup_run_management(&params)
-            .expect("workspace I/O must not block module publication");
+            .expect("Entorhinal outage must not block module publication");
         assert_eq!(response["published"], true);
-        let journal = run_journal(&state, &response);
         assert_eq!(
-            journal
+            run_journal(&state, &response)
                 .entries
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["critical/state", "workspace/Projects/healthy/internal-docs"]
+            ["critical/state"]
         );
         let generation = state
             .store
@@ -25019,29 +24776,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(generation.published);
-        let skips = generation.capture_skips.unwrap();
-        for id in [
-            "workspace/Projects/unreadable-child",
-            "workspace/Projects/unreadable-folder/internal-docs",
-            "workspace/Projects/unreadable-file/internal-docs",
-        ] {
-            assert!(
-                skips.iter().any(|skip| skip.entry_id == id
-                    && skip.cause == engram_store::GenerationCaptureSkipCause::WorkspaceUnreadable),
-                "workspace omission must be visible: {id}"
-            );
-        }
+        assert!(generation.capture_skips.unwrap().iter().any(|s| s.cause == engram_store::GenerationCaptureSkipCause::EntorhinalUnavailable), "Entorhinal outage must have its named skip");
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["repoBackup"]["skips"][0]["cause"],
+            "entorhinal_unavailable"
+        );
         let target = path.join("restored-critical-state");
         state.restore_run(&json!({"generation": response["generation"], "entry": "critical/state", "targetRoot": target, "workerUrl": worker.base_url(), "accountJwt": params["accountJwt"]})).unwrap();
         assert_eq!(
             std::fs::read(target.join("critical_state/data.bin")).unwrap(),
             vec![0x42; 96_000]
         );
-        drop(unreadable_file);
-        drop(unreadable_folder);
-        drop(unreadable_child);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_unreadable_sources_do_not_block_module_publication() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, _, mut params)) = session_fix_worker([0xcd; 16]) else {
+            return;
+        };
+        write_fleet_module(&path, "critical", "critical/state", 0x42);
+        params["descriptorPath"] = json!(path.join("critical/engram-catalog.json"));
+        params["sourceRoot"] = json!(path.join("critical"));
+        let root = path.join("repo");
+        repos::tests::init_repo(&root, "docs\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/note"), b"optional repo bytes").unwrap();
+        register_test_roots(&state, vec![root.clone()]);
+        let unreadable = UnreadablePathGuard::new(&root.join("docs/note"));
+        let response = state
+            .backup_run_management(&params)
+            .expect("repo I/O must not block module publication");
+        assert_eq!(response["published"], true);
+        assert_eq!(
+            run_journal(&state, &response)
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["critical/state"]
+        );
+        assert!(response["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["entry"] == repos::entry_id(&root, "docs")));
+        drop(unreadable);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
     }
 
     fn write_fleet_module(data_home: &std::path::Path, module_id: &str, entry_id: &str, byte: u8) {
@@ -28228,6 +28018,7 @@ mod tests {
                 store: Some(store),
                 keystore: Some(keystore),
                 connection_file_path,
+                repo_roots_override: std::sync::Mutex::new(Some(Ok(Vec::new()))),
                 run_slot: Default::default(),
                 active_run: Default::default(),
                 run_acquisitions: Default::default(),

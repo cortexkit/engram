@@ -222,9 +222,11 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         .expect("backup.status.lastGeneration.entries[]");
     assert_eq!(entries.len(), 2, "{status}");
     assert_eq!(status["result"]["lastGeneration"]["published"], true, "{status}");
-    assert_eq!(status["result"]["lastGeneration"]["skippedEntries"], 1, "{status}");
+    assert_eq!(status["result"]["lastGeneration"]["skippedEntries"], 2, "{status}");
     assert_eq!(status["result"]["lastGeneration"]["skips"][0]["entryId"], "configs/omitted");
     assert_eq!(status["result"]["lastGeneration"]["skips"][0]["cause"], "excluded_path_absent");
+    assert_eq!(status["result"]["lastGeneration"]["skips"][1]["entryId"], "repo");
+    assert_eq!(status["result"]["lastGeneration"]["skips"][1]["cause"], "entorhinal_unavailable");
     let capture_keys: Value = serde_json::from_slice(&std::fs::read(
         daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
     let bmk = bytes::<32>(&serde_json::json!({"bmk": capture_keys["bmks"][0][1]}), "bmk");

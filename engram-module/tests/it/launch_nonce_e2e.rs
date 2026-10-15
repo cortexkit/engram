@@ -310,16 +310,20 @@ impl StubOwner {
 }
 
 fn stub_manifest() -> ModuleManifest {
+    stub_manifest_for(OWNER_ID, &[HOLD_METHOD, RELEASE_METHOD])
+}
+
+fn stub_manifest_for(module_id: &str, methods: &[&str]) -> ModuleManifest {
     let operation = |name: &str| ManagementOperation {
         name: name.to_string(),
         kind: ManagementOperationKind::Mutate,
         description: None,
     };
-    ModuleManifest::builder(OWNER_ID, "0.0.0")
+    ModuleManifest::builder(module_id, "0.0.0")
         .protocol_ver(PROTOCOL_VERSION)
         .provides(vec![ProviderRole::ManagementSurface {
             concurrency: Concurrency::ModuleManaged,
-            operations: vec![operation(HOLD_METHOD), operation(RELEASE_METHOD)],
+            operations: methods.iter().map(|name| operation(name)).collect(),
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project],
@@ -341,9 +345,17 @@ fn reply(frame: &Frame, channel: u16, epoch: u32, body: &impl serde::Serialize) 
 }
 
 async fn start_stub_owner(daemon: &TestDaemon) -> StubOwner {
+    start_stub_module(daemon, stub_manifest(), None).await
+}
+
+async fn start_stub_module(
+    daemon: &TestDaemon,
+    manifest: ModuleManifest,
+    enumeration: Option<Value>,
+) -> StubOwner {
     let mut stream = connect_consumer(&daemon.connection_file_path).await;
     let hello = ModuleHelloBody {
-        manifest: stub_manifest(),
+        manifest,
         protocol_ver: PROTOCOL_VERSION,
         control_ops: None,
         launch_nonce: None,
@@ -367,11 +379,15 @@ async fn start_stub_owner(daemon: &TestDaemon) -> StubOwner {
     );
 
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let task = tokio::spawn(serve_stub_owner(stream, Arc::clone(&calls)));
+    let task = tokio::spawn(serve_stub_owner(stream, Arc::clone(&calls), enumeration));
     StubOwner { calls, task }
 }
 
-async fn serve_stub_owner(mut stream: TcpStream, calls: Arc<Mutex<Vec<OwnerCall>>>) {
+async fn serve_stub_owner(
+    mut stream: TcpStream,
+    calls: Arc<Mutex<Vec<OwnerCall>>>,
+    enumeration: Option<Value>,
+) {
     // The principal of each bound route, by the module-side channel the
     // daemon assigned it; requests on that route arrive on that channel.
     let mut principals = std::collections::HashMap::<u16, Option<Principal>>::new();
@@ -413,7 +429,9 @@ async fn serve_stub_owner(mut stream: TcpStream, calls: Arc<Mutex<Vec<OwnerCall>
                 let request: Value = serde_json::from_slice(&frame.body).unwrap();
                 let method = request["method"].as_str().unwrap_or_default().to_string();
                 let params = request["params"].clone();
-                let body = if method == HOLD_METHOD {
+                let body = if let Some(enumeration) = &enumeration {
+                    enumeration.clone()
+                } else if method == HOLD_METHOD {
                     json!({ "held": true, "holdId": STUB_HOLD_ID, "captureId": params["captureId"] })
                 } else {
                     json!({ "released": true })
@@ -649,4 +667,92 @@ async fn without_any_nonce_engram_never_reaches_the_owner() {
         "the module should report the daemon's reserved-module refusal: {stderr}"
     );
     assert!(owner.calls().is_empty(), "{:?}", owner.calls());
+}
+
+/// Repo enumeration uses the same authenticated management transport as owner
+/// calls, including the supervised launch nonce's reserved caller attestation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
+    let _kdf_slot = crate::support::kdf();
+    warm_the_binary().await;
+    let handle = SupervisorHandle::new();
+    let daemon = start_daemon_with_storage_and_supervisor(handle.clone()).await;
+    let owner = start_stub_owner(&daemon).await;
+    wait_for_registration(&daemon.registry, OWNER_ID, REGISTRATION_WAIT).await;
+    let root = daemon.temp_dir.join("checkout");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/note"), b"repo payload").unwrap();
+    std::fs::write(root.join(".engram"), "docs\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["add", "--", ".engram"])
+        .status()
+        .unwrap()
+        .success());
+    let enumeration = json!({"generation": 1, "incarnation": "stub", "projects": [
+        {"projectId":"repo", "name":"Repo", "workspaceId":null, "implicit":false, "roots":[root], "rootRecords":[{"root":root, "identity":"bound"}]}
+    ], "workspaces":[]});
+    let entorhinal = start_stub_module(
+        &daemon,
+        stub_manifest_for("entorhinal", &["enumerate"]),
+        Some(enumeration),
+    )
+    .await;
+    wait_for_registration(&daemon.registry, "entorhinal", REGISTRATION_WAIT).await;
+    let module = spawn_supervised(&daemon, &handle, &[LAUNCH_NONCE_ENV]);
+    wait_for_registration(&daemon.registry, MODULE_ID, REGISTRATION_WAIT).await;
+    let (mut consumer, route) = enrolled_engram_route(&daemon).await;
+    let (descriptor, source) = write_quiesce_required_catalog(&daemon);
+    for corr in [5, 6] {
+        let frame = route_request(
+            &mut consumer,
+            route,
+            corr,
+            json!({"method":"backup.run", "params":{
+                "descriptorPath": descriptor, "sourceRoot": source, "captureOnly":true
+            }}),
+        )
+        .await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "repo capture should succeed: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(
+            body["result"]["entries"], 2,
+            "registered repo payload must join the module capture: {body}"
+        );
+    }
+    let calls = entorhinal.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "each capture must enumerate current repo roots"
+    );
+    for call in calls {
+        assert_eq!(call.method, "enumerate");
+        assert_eq!(
+            call.params,
+            json!({}),
+            "repo enumeration must send exactly empty params"
+        );
+        assert_eq!(
+            call.principal,
+            Some(Principal::Reserved {
+                module_id: MODULE_ID.into()
+            }),
+            "repo enumeration must arrive as reserved engram"
+        );
+    }
+    assert_eq!(owner.calls().len(), 4);
+    module.stop().await.expect("stop the module");
 }

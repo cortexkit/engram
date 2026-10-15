@@ -81,6 +81,25 @@ settlement outbox.
 ## Flows
 
 **Capture.** `fleet.rs` walks `<data_home>/cortexkit/*/engram-catalog.json`.
+Repo capture separately calls Entorhinal's management `enumerate {}` as the
+daemon-attested `reserved:engram` on every capture. Only projects' currently
+`bound` root records qualify, never workspace roots or worker worktrees. No
+cached/configured list is used. An unavailable, refusing or malformed reply
+skips repo backup with a named log/status reason; module backup still proceeds.
+Each checkout opts in with a tracked root `.engram` file. Its v1 format is the
+UTF-8 include list documented in `engram-core/src/repo_backup.rs`: one relative
+file or recursive directory per line, optional trailing `/`, `#` comments and
+blank lines. Globs (`*`, `?`, `[`), negation (`!`), absolute paths, `..` segments,
+`.git` components and `.engram` itself are refused by name. Invalid lines or
+linked roots/listed path components reject only that repo; links inside trees
+are skipped and reported. Missing listed paths are per-line notes; missing
+registered checkouts are skips, not deletion of prior backups. There is no
+`workspaceRoots` config key: old configs refuse with the migration message.
+Repo entry IDs encode the absolute checkout path and included relative path.
+Journaled original-path restore requires that exact checkout to be a bound root
+in a fresh enumeration. Otherwise the caller must give `targetRoot`; mixed
+module/repo selections also require it. Undo trees, pre-restore copies and boot
+recovery retain their existing safety contract.
 `scheduler.rs` decides cadence from power and network class. `staging.rs`
 captures each entry by its `CaptureMechanism`:
 - *Filetree*: walks regular files (refusing symlinked roots and reporting

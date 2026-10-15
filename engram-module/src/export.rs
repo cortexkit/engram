@@ -461,6 +461,7 @@ mod transport_tests {
             store: Some(store),
             keystore: Some(keystore::KeystoreFile::new(&path)),
             connection_file_path: path.join("connection.json"),
+            repo_roots_override: std::sync::Mutex::new(Some(Ok(Vec::new()))),
             run_slot: Default::default(),
             active_run: Default::default(),
             run_acquisitions: Default::default(),

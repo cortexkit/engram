@@ -168,11 +168,19 @@ pub fn validate_restore_path(path: &str) -> bool {
     path_ok(path)
 }
 
-/// Derive the legacy per-entry filesystem key after validating its portable ID.
-/// Recovery must keep this spelling because journal rows contain only the ID.
+/// Derive a per-entry filesystem key after validating its portable ID.
+/// Module entries retain their legacy spelling for recovery of journal rows.
 pub fn restore_entry_key(entry_id: &str) -> Result<String, RestoreError> {
     if !path_ok(entry_id) {
         return Err(RestoreError::InvalidEntryId(entry_id.to_string()));
+    }
+    // Repo IDs encode absolute checkout paths. Hash the scratch key so a long
+    // checkout path cannot exceed the filesystem's single-component limit.
+    if entry_id.starts_with("repo/") {
+        return Ok(format!(
+            "repo_{}",
+            blake3::hash(entry_id.as_bytes()).to_hex()
+        ));
     }
     Ok(entry_id.replace('/', "_"))
 }
@@ -1184,7 +1192,7 @@ pub fn reclaim_prepared_temp_root(
         |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{error:?}"));
     let temp = entry_temp_root(work_dir, entry_id).map_err(invalid)?;
     refuse_symlinks_beneath(work_dir, &temp).map_err(invalid)?;
-    match fs::remove_dir_all(&temp) {
+    match remove_entry_path(&temp) {
         Ok(()) => Ok(Some(temp)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -1631,6 +1639,49 @@ fn fingerprint_tree(root: &Path) -> Result<BTreeMap<String, PathFingerprint>, Re
     Ok(nodes)
 }
 
+fn fingerprint_entry(
+    entry_id: &str,
+    root: &Path,
+) -> Result<BTreeMap<String, PathFingerprint>, RestoreError> {
+    if let Some(basename) = crate::repo_backup::file_basename(entry_id) {
+        match fs::symlink_metadata(root) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(RestoreError::ValidationFailed(format!(
+                    "{entry_id}: repo file target is not a regular file"
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(source) => {
+                return Err(RestoreError::TargetRead {
+                    path: root.into(),
+                    source,
+                })
+            }
+            _ => {}
+        }
+        return fingerprint_path(root)
+            .map(|fingerprint| {
+                fingerprint
+                    .into_iter()
+                    .map(|f| (basename.clone(), f))
+                    .collect()
+            })
+            .map_err(|source| RestoreError::TargetRead {
+                path: root.into(),
+                source,
+            });
+    }
+    fingerprint_tree(root)
+}
+
+fn remove_entry_path(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 fn preimage_mismatches(
     entry_id: &str,
     root: &Path,
@@ -1646,27 +1697,42 @@ fn preimage_mismatches(
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
+        let file_basename = crate::repo_backup::file_basename(entry_id);
+        let paths = if file_basename.is_some() && dir == root {
+            vec![root.to_path_buf()]
+        } else {
+            fs::read_dir(&dir)?
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for path in paths {
             let metadata = fs::symlink_metadata(&path)?;
+            if file_basename.is_some() && !metadata.is_file() {
+                return Err(RestoreError::ValidationFailed(format!(
+                    "{entry_id}: parked repo file is not a regular file"
+                )));
+            }
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
                 stack.push(path.clone());
             }
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|_| {
-                    RestoreError::ValidationFailed(format!(
-                        "{entry_id}: parked preimage escaped its entry root"
-                    ))
-                })?
-                .to_str()
-                .ok_or_else(|| {
-                    RestoreError::HostilePath(format!(
-                        "unrepresentable filesystem path: {}",
-                        path.display()
-                    ))
-                })?
-                .to_owned();
+            let rel = if let Some(basename) = &file_basename {
+                basename.clone()
+            } else {
+                path.strip_prefix(root)
+                    .map_err(|_| {
+                        RestoreError::ValidationFailed(format!(
+                            "{entry_id}: parked preimage escaped its entry root"
+                        ))
+                    })?
+                    .to_str()
+                    .ok_or_else(|| {
+                        RestoreError::HostilePath(format!(
+                            "unrepresentable filesystem path: {}",
+                            path.display()
+                        ))
+                    })?
+                    .to_owned()
+            };
             let Some(fingerprint) =
                 fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
                     path: path.clone(),
@@ -1725,6 +1791,17 @@ impl RestoreRun<'_> {
                 &entry.entry_id,
                 entry.items.iter().map(|item| item.path.as_str()),
             )?;
+            if let Some(basename) = crate::repo_backup::file_basename(&entry.entry_id) {
+                if entry.items.len() != 1
+                    || entry.items[0].path != basename
+                    || entry.items[0].kind != crate::commit::ItemKind::File
+                {
+                    return Err(RestoreError::ValidationFailed(format!(
+                        "{}: repo file entry must contain exactly its declared file",
+                        entry.entry_id
+                    )));
+                }
+            }
         }
 
         let mut report = Vec::new();
@@ -1732,19 +1809,30 @@ impl RestoreRun<'_> {
             let tmp = self.temp_root(&entry.entry_id)?;
             refuse_symlinks_beneath(self.scratch_dir(&entry.entry_id), &tmp)?;
             let mut changed = ChangedDirectories::default();
-            changed.create_dir_all(&tmp)?;
+            let file_root = crate::repo_backup::file_basename(&entry.entry_id).is_some();
+            changed.create_dir_all(if file_root {
+                tmp.parent().expect("temp entry has a parent")
+            } else {
+                &tmp
+            })?;
             if self.scratch_dirs.contains_key(&entry.entry_id) {
                 set_private_dir(self.scratch_dir(&entry.entry_id))?;
             }
             // This private root prevents access to decrypted content while the
             // files beneath it receive the modes they will have after install.
-            set_private_dir(&tmp)?;
+            if !file_root {
+                set_private_dir(&tmp)?;
+            }
             let mut slabs = SlabCache::default();
             for index in pack_grouped_order(&entry.items) {
                 let item = &entry.items[index];
                 // Checked per item, not once up front: an earlier symlink item of
                 // this same manifest may have just created a link on this path.
-                let dest = prepare_item_destination(&tmp, &item.path)?;
+                let dest = if file_root {
+                    tmp.clone()
+                } else {
+                    prepare_item_destination(&tmp, &item.path)?
+                };
                 if item.kind == crate::commit::ItemKind::Symlink {
                     let target = &item.symlink_target;
                     let escapes = target.starts_with('/')
@@ -1839,7 +1927,14 @@ impl RestoreRun<'_> {
                 }
                 incomplete.complete = true;
             }
-            sync_prepared_directories(&tmp, &mut changed)?;
+            sync_prepared_directories(
+                if file_root {
+                    tmp.parent().expect("temp entry has a parent")
+                } else {
+                    &tmp
+                },
+                &mut changed,
+            )?;
             journal.record(&entry.entry_id, RestoreState::Prepared)?;
         }
         Ok(report)
@@ -1928,7 +2023,13 @@ impl RestoreRun<'_> {
                 changed.create_dir_all(parent)?;
             }
             let original_was_absent = match fs::metadata(&live) {
-                Ok(metadata) if metadata.is_dir() => {
+                Ok(metadata)
+                    if (if crate::repo_backup::file_basename(entry_id).is_some() {
+                        metadata.is_file()
+                    } else {
+                        metadata.is_dir()
+                    }) =>
+                {
                     fs::rename(&live, &undo)?;
                     changed.renamed(&live, &undo);
                     // Persist the parked original before replacing live: a power
@@ -2131,7 +2232,7 @@ impl RestoreRun<'_> {
             if fs::read_dir(&undo)?.next().transpose()?.is_some() {
                 return Err(RestoreError::ValidationFailed("absence metadata contradicts a nonempty parked tree; preserved for operator inspection".into()));
             }
-            fs::remove_dir_all(&undo)?;
+            remove_entry_path(&undo)?;
             sync_directory(undo.parent().expect("undo has a parent"))?;
             self.clear_absence_marker(entry_id)?;
             return Ok(None);
@@ -2161,7 +2262,7 @@ impl RestoreRun<'_> {
         let unconsented_paths =
             self.unconsented_undo_paths(entry_id, consented_plan, original_was_absent)?;
         if unconsented_paths.is_empty() {
-            fs::remove_dir_all(&undo)?;
+            remove_entry_path(&undo)?;
             changed.parent(&undo);
             changed.flush()?;
             return Ok(None);
@@ -2219,10 +2320,10 @@ impl RestoreRun<'_> {
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
         refuse_symlinks_beneath(live, live)?;
         refuse_symlinks_beneath(self.scratch_dir(entry_id), &tmp)?;
-        let target_nodes = fingerprint_tree(live)?;
+        let target_nodes = fingerprint_entry(entry_id, live)?;
         // Prepared plaintext can change after prepare returns, so planning
         // compares current disk bytes rather than trusting an old digest.
-        let prepared_nodes = fingerprint_tree(&tmp)?;
+        let prepared_nodes = fingerprint_entry(entry_id, &tmp)?;
         let mut plan = Vec::new();
         for (path, staged) in &prepared_nodes {
             let target = target_nodes.get(path);
@@ -2334,7 +2435,7 @@ impl RestoreRun<'_> {
         // The marker or a plan-bound parked tree proves which pre-swap state to
         // restore. Only after that proof may rollback remove installed content.
         match fs::metadata(live) {
-            Ok(_) => fs::remove_dir_all(live)?,
+            Ok(_) => remove_entry_path(live)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(RestoreError::TargetRead {
@@ -2654,6 +2755,76 @@ mod tests {
         let (item, (oid, bytes)) = item_for("a.toml", b"alpha = 2\n", [1; 16]);
         let source = MemSource(HashMap::from([(oid, bytes)]));
         (work, live, source, vec![entry("configs/tree", vec![item])])
+    }
+
+    #[test]
+    fn repo_file_root_swaps_as_file_retains_original_and_recovers() {
+        let base = tempdir("repo-file");
+        let live = base.join("tool.sh");
+        let id = "repo/2f7265706f/file/746f6f6c2e7368";
+        fs::write(&live, b"modified original").unwrap();
+        let (item, (oid, bytes)) = item_for("tool.sh", b"backup bytes", [7; 16]);
+        let source = MemSource(HashMap::from([(oid, bytes)]));
+        let run = RestoreRun {
+            targets: BTreeMap::from([(id.into(), live.clone())]),
+            scratch_dirs: BTreeMap::new(),
+            work_dir: base.join("scratch"),
+            source: &source,
+            retain_backup_dir: Some(base.join("copies")),
+            unconsented_backup_dir: Some(base.join("safety")),
+        };
+        let entries = vec![entry(id, vec![item])];
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        assert!(
+            run.temp_root(id).unwrap().is_file(),
+            "repo file root must prepare as a file, not a wrapper"
+        );
+        let plan = run.plan_entry(id).unwrap();
+        assert_eq!(plan[0].action, PlannedAction::Replace);
+        run.install_entry(id, &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"backup bytes");
+        let kept = entry_child_root(&base.join("copies"), id).unwrap();
+        assert_eq!(fs::read(kept).unwrap(), b"modified original");
+
+        // An interrupted file swap uses the same durable undo path as a tree.
+        let run = RestoreRun {
+            work_dir: base.join("recovery"),
+            ..run
+        };
+        run.prepare(&entries, &mut journal).unwrap();
+        let undo = run.undo_root(id).unwrap();
+        let plan = run.plan_entry(id).unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        fs::rename(&live, &undo).unwrap();
+        fs::rename(run.temp_root(id).unwrap(), &live).unwrap();
+        fs::write(&live, b"installed after crash").unwrap();
+        journal.record(id, RestoreState::Installed).unwrap();
+        run.recover(&plan, &mut journal).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"backup bytes");
+
+        fs::remove_file(&live).unwrap();
+        let run = RestoreRun {
+            work_dir: base.join("absent"),
+            retain_backup_dir: None,
+            ..run
+        };
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry(id).unwrap();
+        run.install_entry(id, &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"backup bytes");
+        let run = RestoreRun {
+            work_dir: base.join("without-copy"),
+            ..run
+        };
+        run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry(id).unwrap();
+        run.install_entry(id, &plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert!(!run.undo_root(id).unwrap().exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
