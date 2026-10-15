@@ -2628,6 +2628,15 @@ fn decode_chain_body(body: &[u8]) -> Vec<Vec<u8>> {
 /// `total_loss_recovery_on_a_fresh_machine_restores_from_the_real_worker`.
 #[test]
 fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
+    second_device_enrollment(false);
+}
+
+#[test]
+fn worker_url_only_second_device_enrollment_completes_and_retries_chain_read() {
+    second_device_enrollment(true);
+}
+
+fn second_device_enrollment(complete: bool) {
     let _kdf_slot = crate::support::kdf();
     let _serial = serial();
     let Some(wrangler) = required_runtime() else {
@@ -2639,6 +2648,7 @@ fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
         .client_for_account(account_id)
         .expect("account client");
     let worker_url = worker.base_url();
+    let proxy = RecordingProxy::start(worker_url.clone()).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -2697,8 +2707,31 @@ fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
         let approver_pseudonym = bytes::<16>(&before, "device_pseudonym");
         assert_eq!(before["control_seq"], 0, "{before}");
 
+        if complete {
+            let config_dir = daemon.temp_dir.join("config/cortexkit");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::write(
+                config_dir.join("engram.jsonc"),
+                serde_json::to_vec(&json!({
+                    "workerUrl": worker_url.replace("127.0.0.1", "localhost")
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
         // The new device asks; the enrolled device challenges and approves.
-        let (_daemon2, _module2, mut consumer2, route2) = open_engram_route_with_storage().await;
+        let (daemon2, _module2, mut consumer2, route2) = open_engram_route_with_storage().await;
+        let config_dir = daemon2.temp_dir.join("config/cortexkit");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("engram.jsonc"),
+            serde_json::to_vec(&json!({
+                "workerUrl": proxy.url().replace("127.0.0.1", "localhost")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let requested = rpc(
             &mut consumer2,
             route2,
@@ -2720,12 +2753,19 @@ fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
             route,
             22,
             "engram.enroll_approve",
-            serde_json::json!({
-                "challengeId": challenged["result"]["challengeId"],
-                "confirm": true,
-                "workerUrl": worker_url,
-                "accountJwt": worker_client.account_jwt(),
-            }),
+            if complete {
+                json!({
+                    "challengeId": challenged["result"]["challengeId"],
+                    "confirm": true,
+                })
+            } else {
+                json!({
+                    "challengeId": challenged["result"]["challengeId"],
+                    "confirm": true,
+                    "workerUrl": worker_url,
+                    "accountJwt": worker_client.account_jwt(),
+                })
+            },
         )
         .await;
         let new_pseudonym: [u8; 16] =
@@ -2789,6 +2829,65 @@ fn approving_a_second_device_lands_its_roster_add_on_the_real_worker_chain() {
         let mut expected = vec![hex(&approver_pseudonym), hex(&new_pseudonym)];
         expected.sort();
         assert_eq!(roster, expected, "{state}");
+
+        if complete {
+            let blobs = json!({
+                "challengeBlob": challenged["result"]["challengeBlob"],
+                "approveBlob": approved["result"]["approveBlob"],
+            });
+            // A failed cloud read must leave the original pending request usable:
+            // the approval is already on the roster and need not be reissued.
+            proxy.set_refusal(Some(Box::new(|request| {
+                request.method == "GET" && request.path.contains("/chain?")
+            })));
+            let failed = rpc_error(
+                &mut consumer2, route2, 23, "engram.enroll_complete", blobs.clone(),
+            )
+            .await;
+            assert!(
+                failed.to_string().contains("recording proxy refused"),
+                "{failed}"
+            );
+            assert!(!daemon2
+                .temp_dir
+                .join("data/cortexkit/engram/keystore.json")
+                .exists());
+            assert!(proxy
+                .take_requests()
+                .iter()
+                .any(|request| request.refused && request.path.contains("/chain?")));
+            proxy.set_refusal(None);
+            let completed = rpc(&mut consumer2, route2, 24, "engram.enroll_complete", blobs).await;
+            assert_eq!(completed["result"]["enrolled"], true, "{completed}");
+            assert_eq!(completed["result"]["devicePseudonym"], hex(&new_pseudonym));
+            let requests = proxy.take_requests();
+            for suffix in ["/sync-challenge", "/sync", "/auth", "/chain?from=0"] {
+                assert!(
+                    requests.iter().any(|request| request.path.ends_with(suffix)),
+                    "missing {suffix}: {requests:?}"
+                );
+            }
+            let new_keys = read_keystore(&daemon2.temp_dir);
+            assert_eq!(bytes::<32>(&new_keys, "control_head"), worker_head);
+            assert_eq!(bytes::<16>(&new_keys, "device_pseudonym"), new_pseudonym);
+            tokio::task::block_in_place(|| {
+                let mut reader = worker.client_for_account(account_id).unwrap();
+                reader
+                    .mint_worker_token(
+                        account_id,
+                        &SigningKey::from_bytes(&bytes::<32>(&new_keys, "device_seed")),
+                        bytes::<32>(&new_keys, "control_head"),
+                        new_keys["account_generation"].as_u64().unwrap() as u32,
+                    )
+                    .expect("new device mints its own worker token");
+                let state = reader
+                    .get_v2(account_id, "state", V2Credential::WorkerToken)
+                    .unwrap();
+                assert_eq!(state.status, 200, "{}", state.text());
+            });
+            let status = rpc(&mut consumer2, route2, 25, "backup.status", json!({})).await;
+            assert_eq!(status["result"]["enrolled"], true, "{status}");
+        }
     });
 }
 

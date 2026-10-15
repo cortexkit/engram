@@ -18,6 +18,21 @@ prebuild = [
 ]
 
 [[control]]
+id = "enrollment-completion-device-token"
+guards = "A newly approved device reads the cloud chain with its own worker token, never an account JWT"
+file = "engram-module/src/main.rs"
+old = '''        let cloud_wires = target
+            .get_chain(&pending.account_id, 0)'''
+new = '''        let cloud_wires = target // NON-VACUITY BREAK
+            .get_chain_with_account_jwt(&pending.account_id, 0)'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["cloud_v2::worker_url_only_second_device_enrollment_completes_and_retries_chain_read"]
+expect_message = "gateway rejected operation (401): missing bearer token"
+
+[[control]]
 id = "page-db-scattered-copy-linear-vm-work"
 guards = "Scattered PageDb copying seeks selected pages instead of rescanning the database for each dirty range"
 file = "engram-core/src/capture_db.rs"

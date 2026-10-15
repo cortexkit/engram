@@ -5428,6 +5428,37 @@ impl EngramState {
             ));
         }
 
+        // Approval already enrolled this key in the cloud. Use its possession
+        // proof, not an account JWT, to learn the live head and mint a read token.
+        // This candidate stays in memory until every cloud/transfer check passes;
+        // a failed read must leave the pending request usable with the same blobs.
+        let mut ks = keystore::Keystore {
+            unknown: Default::default(),
+            account_id: transfer.account_id,
+            keyset_id: transfer.keyset_id,
+            device_pseudonym: transferred_roster
+                .devices
+                .get(&device_key.verifying_key().to_bytes())
+                .copied()
+                .ok_or((
+                    "enrollment_rejected".into(),
+                    "the transferred control chain does not contain this device".into(),
+                ))?,
+            device_seed: pending.device_seed,
+            pending_device_seed: None,
+            bmks: transfer.bmks.clone(),
+            wrapper_locator: transferred_roster.wrapper_locator,
+            control_head: transferred_roster.head,
+            control_seq: transferred_roster.head_seq,
+            genesis_wire,
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+            cloud_purged: false,
+            genesis_recovery_confirmed: true,
+            account_generation: 0,
+            cloud_quota_bytes: None,
+        };
+
         // The approver is not a trust anchor for the control chain.  Fetch the
         // account chain from the cloud and require the transferred chain to be
         // its exact prefix; a valid-looking shadow/forked chain is rejected.
@@ -5435,6 +5466,22 @@ impl EngramState {
             "cloud_required".into(),
             "enrollment completion requires the cloud control plane".into(),
         ))?;
+        let synced = target.sync_state(&ks).map_err(cloud_route_error)?;
+        if synced.chain_tail.last().map(Vec::as_slice) != Some(synced.current_head.as_slice()) {
+            return Err((
+                "chain_invalid".into(),
+                "sealed sync reply did not end at its declared control head".into(),
+            ));
+        }
+        let synced_generation = u32::try_from(synced.account_generation).map_err(|_| {
+            (
+                "cloud_sync_failed".into(),
+                "sealed sync account generation exceeds the client range".into(),
+            )
+        })?;
+        target
+            .mint_with_synced_head(&ks, synced.current_head, synced_generation)
+            .map_err(cloud_route_error)?;
         let cloud_wires = target
             .get_chain(&pending.account_id, 0)
             .map_err(cloud_route_error)?;
@@ -5455,6 +5502,12 @@ impl EngramState {
         }
         let cloud_roster = engram_core::control::verify_chain(&cloud_chain)
             .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        if cloud_roster.head != synced.current_head {
+            return Err((
+                "chain_equivocation_detected".into(),
+                "paged chain head disagrees with the sealed sync response".into(),
+            ));
+        }
         if cloud_roster.account_id != pending.account_id
             || cloud_roster.keyset_id != transfer.keyset_id
         {
@@ -5479,29 +5532,16 @@ impl EngramState {
                 format!("transferred data roots: {e:?}"),
             )
         })?;
-        let ks = keystore::Keystore {
-            unknown: Default::default(),
-            account_id: transfer.account_id,
-            keyset_id: transfer.keyset_id,
-            device_pseudonym,
-            device_seed: pending.device_seed,
-            pending_device_seed: None,
-            bmks: transfer.bmks.clone(),
-            wrapper_locator: cloud_roster.wrapper_locator,
-            control_head: cloud_roster.head,
-            control_seq: cloud_roster.head_seq,
-            genesis_wire,
-            wrapper_wire: Vec::new(),
-            roster_devices: cloud_roster
-                .devices
-                .iter()
-                .map(|(pk, ps)| (*pk, *ps))
-                .collect(),
-            cloud_purged: false,
-            genesis_recovery_confirmed: true,
-            account_generation: 0,
-            cloud_quota_bytes: None,
-        };
+        ks.device_pseudonym = device_pseudonym;
+        ks.wrapper_locator = cloud_roster.wrapper_locator;
+        ks.control_head = cloud_roster.head;
+        ks.control_seq = cloud_roster.head_seq;
+        ks.roster_devices = cloud_roster
+            .devices
+            .iter()
+            .map(|(pk, ps)| (*pk, *ps))
+            .collect();
+        ks.account_generation = synced_generation;
         kf.store_recovered(&ks)
             .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
         store
