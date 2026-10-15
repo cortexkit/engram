@@ -669,8 +669,10 @@ async fn without_any_nonce_engram_never_reaches_the_owner() {
     assert!(owner.calls().is_empty(), "{:?}", owner.calls());
 }
 
-/// Repo enumeration uses the same authenticated management transport as owner
-/// calls, including the supervised launch nonce's reserved caller attestation.
+/// Engram learns which repos to back up by calling the Entorhinal module's
+/// `enumerate` over the daemon's management routing, like any module-to-module
+/// call. The daemon stamps the caller's identity (`reserved:engram`) from the
+/// launch nonce, so Entorhinal sees a verified module, not a claimed name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repo_enumeration_is_fresh_and_attested_as_reserved_engram() {
     let _kdf_slot = crate::support::kdf();

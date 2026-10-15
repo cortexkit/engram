@@ -16780,8 +16780,9 @@ fn capture_environment_token(state: &EngramState, params: &serde_json::Value) ->
         }
     }
 
-    // Repo discovery failures never trip the capture circuit. Config changes
-    // still matter because invalid module config refuses the capture itself.
+    // A repo discovery failure only skips repo entries and never halts capture,
+    // so it is not part of this witness. The config is: an invalid config
+    // refuses the whole capture, and editing it should re-arm the scheduler.
     match config::load_default() {
         Ok(cfg) => {
             hasher.update(format!("{cfg:?}").as_bytes());

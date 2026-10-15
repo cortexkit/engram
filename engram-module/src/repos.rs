@@ -1,6 +1,9 @@
-//! Checkout discovery has one authority: a fresh Entorhinal enumeration.
-//! Invalid declarations or unsafe listed paths reject the whole repo; absent
-//! listed paths only produce notes. No cached root list can authorize restore.
+//! Which repos engram backs up comes from one source: a fresh answer from the
+//! Entorhinal module's `enumerate` call, which lists this machine's registered
+//! project checkouts. Engram never keeps its own copy of that list, so a path
+//! that is no longer a registered checkout can't be captured or restored into.
+//! An invalid `.engram` declaration or an unsafe listed path rejects that
+//! repo's whole list; a listed path that doesn't exist only produces a note.
 
 use engram_core::catalog::{CaptureMechanism, CapturePlan, EntryRoot, PlannedEntry};
 use engram_store::{GenerationCaptureSkip, GenerationCaptureSkipCause as Cause};
