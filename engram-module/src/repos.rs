@@ -478,7 +478,7 @@ pub(crate) mod tests {
             .env_clear()
             .arg("-C")
             .arg(&root)
-            .args(["rm", "--cached", "--force", ".engram"])
+            .args(["rm", "--quiet", "--cached", "--force", ".engram"])
             .status()
             .unwrap()
             .success());
