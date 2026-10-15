@@ -6083,13 +6083,17 @@ fn session_door_two_principals_replay_and_cache_from_real_worker() {
         let operator_refusal = rpc_error(&mut operator,a_route,3,"session.admit",json!({"sessionRef":id,"stream":"reserved:mc","fromOffset":0,"walBytes":"aa"})).await;
         assert_eq!(operator_refusal["code"],"invalid_request");
         proxy.take_requests();
-        let too_large = rpc_error(&mut mc_stream,mc_route,3,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"aa".repeat(3*1024*1024)})).await;
+        let too_large = rpc_error(&mut mc_stream,mc_route,3,"session.admit",json!({"sessionRef":id,"fromOffset":0,"bytes":"aa".repeat(1_048_577)})).await;
         assert_eq!(too_large["code"],"record_too_large");
+        assert_eq!(too_large["detail"]["cap"],1_048_576);
         assert!(proxy.take_requests().is_empty(),"oversized admission must precede any network call");
         for turn in 0..3u64 {
             let mut raw = vec![b'a'+turn as u8;2*1024*1024]; raw[9] = b'\n'; let last = raw.len()-1; raw[last] = b'p';
-            let reply = rpc(&mut mc_stream,mc_route,10+turn,"session.admit",json!({"sessionRef":id,"fromOffset":expected_mc.len(),"bytes":hex(&raw),"stream":"reserved:broca"})).await;
-            expected_mc.extend(raw); assert_eq!(reply["result"]["durableOffset"],expected_mc.len());
+            // Keep the multi-slab fixture while each hex JSON call fits the door.
+            for chunk in raw.chunks(1_048_576) {
+                let reply = rpc(&mut mc_stream,mc_route,10+turn,"session.admit",json!({"sessionRef":id,"fromOffset":expected_mc.len(),"bytes":hex(chunk),"stream":"reserved:broca"})).await;
+                expected_mc.extend_from_slice(chunk); assert_eq!(reply["result"]["durableOffset"],expected_mc.len());
+            }
             let raw = format!("artial-line-{turn}\n").into_bytes();
             let reply = rpc(&mut broca_stream,broca_route,20+turn,"session.admit",json!({"sessionRef":id,"fromOffset":expected_broca.len(),"bytes":hex(&raw)})).await;
             expected_broca.extend(raw); assert_eq!(reply["result"]["durableOffset"],expected_broca.len());
@@ -6234,8 +6238,11 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
         let session=[0x71;16];let cut_id=[0x72;16];let mut payload=Vec::new();
         for turn in 0..3u8 {
             let mut record=vec![b'a'+turn;2*1024*1024];record[17]=b'\n';
-            rpc(&mut a_stream,a_stream_route,10+turn as u64,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":hex(&record)})).await;
-            payload.extend(record);
+            // Preserve the full cut prefix using frame-sized admission chunks.
+            for chunk in record.chunks(1_048_576) {
+                rpc(&mut a_stream,a_stream_route,10+turn as u64,"session.admit",json!({"sessionRef":hex(&session),"fromOffset":payload.len(),"bytes":hex(chunk)})).await;
+                payload.extend_from_slice(chunk);
+            }
         }
         let seal=json!({"cutId":hex(&cut_id),"items":[cut_item(session,"reserved:mc",&payload)]});
         proxy.take_requests();

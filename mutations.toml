@@ -3410,14 +3410,28 @@ expect_red = ["session_door::tests::principal_label_and_scope_are_checked_before
 id = "session-door-record-cap-before-acquire"
 guards = "Oversized records are refused before lease acquisition or network I/O"
 file = "engram-module/src/session_door.rs"
-old = "if encoded.len() > payload_cap(stream) * 2 {"
-new = "if false && encoded.len() > payload_cap(stream) * 2 { // NON-VACUITY BREAK"
+old = "if encoded.len() > MAX_CALL_BYTES * 2 {"
+new = "if false && encoded.len() > MAX_CALL_BYTES * 2 { // NON-VACUITY BREAK"
 test_file = "engram-module/src/session_door.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
 expect_red = ["session_door::tests::oversized_admission_does_not_acquire_or_append"]
+
+[[control]]
+id = "session-door-wire-byte-cap"
+guards = "Hex-encoded maximum door calls fit the daemon frame in both directions"
+file = "engram-module/src/session_door.rs"
+old = "const MAX_CALL_BYTES: usize = 1_048_576;"
+new = "const MAX_CALL_BYTES: usize = 3 * 1024 * 1024; // NON-VACUITY BREAK"
+test_file = "engram-module/src/session_door.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["session_door::tests::largest_door_calls_fit_daemon_json_body"]
+expect_message = "admit JSON exceeds daemon body limit"
 
 [[control]]
 id = "session-door-read-is-principal-isolated"

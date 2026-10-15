@@ -331,10 +331,13 @@ longer than 64 bytes is refused `stream_label_too_long` (`cap: 64`) before any
 row is written. Door refusals carry their extra fields in the error's `detail`.
 
 Door `session.admit {sessionRef, fromOffset, bytes}` appends one record of
-opaque hexadecimal `bytes` and returns `{durableOffset, cloudOffset}`. A
-record's payload may be at most the 3 MiB record ceiling minus engram's
-framing (17 bytes plus the label's length); a larger one is refused
-`record_too_large` with that `cap`, before any lease work or network I/O.
+opaque hexadecimal `bytes` and returns `{durableOffset, cloudOffset}`. Each
+call admits at most **1,048,576 raw bytes (1 MiB)**, independent of stream label.
+Hex encoding doubles the bytes in JSON; this cap leaves room for fields within
+the daemon's 4 MiB frame (4,194,283 JSON body bytes). A larger payload is refused
+`record_too_large` with `cap: 1048576`, before decoding, lease work or network I/O.
+The independent stored-record ceiling remains 3 MiB including engram's framing
+(17 bytes plus the label's length); it does not set the door's wire budget.
 `fromOffset` must equal the stream's durable end; otherwise the admission is
 refused `offset_mismatch` with the current end as `expectedOffset`, and nothing
 is appended.
@@ -343,9 +346,10 @@ Door `session.read {sessionRef, fromOffset, limit, cutId?}` returns
 `{bytes, fromOffset, endOffset, streamEnd}`: a flat byte range of the caller's
 own stream, not a list of records. A read may start or stop inside a record,
 record boundaries are not reproduced, and other streams in the container are
-never returned. `limit` counts payload bytes; its ceiling is the admission
-payload ceiling above, so a reply fits the same frame as an admission, and a
-larger `limit` is refused `record_too_large`. `fromOffset` equal to
+never returned. `limit` counts raw payload bytes; its ceiling is also
+**1,048,576 (1 MiB)** for every stream, so a hex reply fits the same frame as an
+admission. A larger `limit` is refused `record_too_large` with `cap: 1048576`.
+`fromOffset` equal to
 `streamEnd` returns empty `bytes`; a `fromOffset` past it is refused
 `offset_out_of_range` with `streamEnd`. With `cutId`, `streamEnd` is that
 cut's `endOffset` for the caller's stream and the read never returns bytes past

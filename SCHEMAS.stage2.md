@@ -16,6 +16,16 @@ Response:
 "durableWatermark": u64|null, "tokenSeq": u64 }`.
 The classification is committed to the store before the response is sent.
 
+The separate `session-door` internal service uses
+`session.admit {sessionRef, fromOffset, bytes}` (hex payload) and
+`session.read {sessionRef, fromOffset, limit, cutId?}` (raw-byte limit).
+Both are capped at **1,048,576 raw bytes (1 MiB)** per call, independent of
+the caller's stream label. Oversized calls return `record_too_large` with
+`detail.cap: 1048576`; admission checks before decoding. This wire cap leaves
+room for doubled hex bytes and JSON fields in the daemon's 4 MiB frame,
+separately from the writer's 3 MiB stored-record ceiling including framing.
+See `SESSION_WRITER_CONTRACT.md`, "Participant door", for the full contract.
+
 ### `session.stop_eval`
 
 Request: `{ "sessionRef": "<32 hex>" }`

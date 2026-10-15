@@ -9,6 +9,12 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 pub const SERVICE_ID: &str = "session-door";
+// Hex doubles opaque bytes in JSON. Leave room for fields and routing metadata
+// within the daemon's 4 MiB frame in either direction, for every stream label.
+const MAX_CALL_BYTES: usize = 1_048_576;
+// ESR1 framing adds magic, label length, offset and payload length to the label
+// and bytes. The writer's MAX_RECORD_BYTES independently bounds stored records.
+const STORED_RECORD_OVERHEAD_BYTES: usize = 17;
 // Serialize the verifier's short lease-row updates with the independent
 // timer's re-acquire, so a newer fencing term is never overwritten.
 pub(crate) static VERIFY_LEASE_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -56,8 +62,8 @@ pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
     value["kind"] == "internal_service" && value["service_id"] == SERVICE_ID
 }
 
-fn payload_cap(stream: &str) -> usize {
-    session::writer::MAX_RECORD_BYTES - 17 - stream.len()
+fn stored_payload_cap(stream: &str) -> usize {
+    session::writer::MAX_RECORD_BYTES - STORED_RECORD_OVERHEAD_BYTES - stream.len()
 }
 
 /// Directory holding the session read cache for a module whose keystore lives
@@ -204,8 +210,11 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             let encoded = params["bytes"]
                 .as_str()
                 .ok_or_else(|| refusal("invalid_request"))?;
-            if encoded.len() > payload_cap(stream) * 2 {
-                return Err(json!({"error":"record_too_large","cap":payload_cap(stream)}));
+            if encoded.len() > MAX_CALL_BYTES * 2 {
+                return Err(json!({"error":"record_too_large","cap":MAX_CALL_BYTES}));
+            }
+            if encoded.len() > stored_payload_cap(stream) * 2 {
+                return Err(json!({"error":"record_too_large","cap":stored_payload_cap(stream)}));
             }
             let bytes = crate::hex_decode(encoded).ok_or_else(|| refusal("invalid_request"))?;
             let lane = state.session_lane_for(session_ref);
@@ -294,8 +303,8 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
     let from = number(params, "fromOffset")?;
     let limit =
         usize::try_from(number(params, "limit")?).map_err(|_| refusal("invalid_request"))?;
-    if limit > payload_cap(stream) {
-        return Err(json!({"error":"record_too_large","cap":payload_cap(stream)}));
+    if limit > MAX_CALL_BYTES {
+        return Err(json!({"error":"record_too_large","cap":MAX_CALL_BYTES}));
     }
     let cut_end = if let Some(id) = params.get("cutId") {
         let id = id
@@ -537,10 +546,11 @@ mod tests {
             &state,
             "reserved:mc",
             "session.admit",
-            &params(id, 0, &vec![0; payload_cap("reserved:mc") + 1]),
+            &params(id, 0, &vec![0; MAX_CALL_BYTES + 1]),
         )
         .unwrap_err();
         assert_eq!(error["error"], "record_too_large");
+        assert_eq!(error["cap"], 1_048_576);
         assert!(state
             .store
             .as_ref()
@@ -557,6 +567,67 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn largest_door_calls_fit_daemon_json_body() {
+        const MAX_JSON_BODY_BYTES: usize = 4_194_283;
+        let (_dir, state) = fixture();
+        let id = [9; 16];
+        active(&state, id);
+        let label = format!("reserved:{}", "x".repeat(55));
+        assert_eq!(label.len(), 64);
+        let mut admission = params(id, 0, &vec![0xff; MAX_CALL_BYTES]);
+        // A supplied stream is ignored in favor of the attested caller label,
+        // but still occupies space if a producer includes it on the wire.
+        admission["stream"] = json!(label);
+        let mut request = json!({"method":"session.admit","params":admission});
+        request["params"]["fromOffset"] = json!(u64::MAX);
+        let wire = serde_json::to_vec(&request).unwrap();
+        assert!(
+            wire.len() < MAX_JSON_BODY_BYTES,
+            "admit JSON exceeds daemon body limit: {}",
+            wire.len()
+        );
+        request["params"]["fromOffset"] = json!(0);
+        let request: crate::ManagementRequest = serde_json::from_value(request).unwrap();
+        execute(&state, &label, &request.method, &request.params).unwrap();
+        let mut reply = execute(
+            &state,
+            &label,
+            "session.read",
+            &json!({"sessionRef":crate::hex16(&id),"fromOffset":0,"limit":MAX_CALL_BYTES}),
+        )
+        .unwrap();
+        assert_eq!(reply["bytes"].as_str().unwrap().len(), MAX_CALL_BYTES * 2);
+        // Include the optional cut digest and maximum-width numeric fields.
+        reply["digest"] = json!("f".repeat(64));
+        for field in ["fromOffset", "endOffset", "streamEnd"] {
+            reply[field] = json!(u64::MAX);
+        }
+        let wire = serde_json::to_vec(&json!({"result":reply})).unwrap();
+        assert!(
+            wire.len() < MAX_JSON_BODY_BYTES,
+            "read JSON exceeds daemon body limit: {}",
+            wire.len()
+        );
+    }
+
+    #[test]
+    fn oversized_read_is_refused_before_storage_for_every_stream() {
+        let state = EngramState::default();
+        for label in ["reserved:mc".to_owned(), "x".repeat(64)] {
+            let error = execute(
+                &state,
+                &label,
+                "session.read",
+                &json!({
+                    "sessionRef":crate::hex16(&[0; 16]), "fromOffset":0, "limit":1_048_577
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(error, json!({"error":"record_too_large","cap":1_048_576}));
+        }
     }
 
     #[test]
