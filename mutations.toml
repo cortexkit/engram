@@ -4067,17 +4067,30 @@ expect_message = "repo file root must prepare as a file, not a wrapper"
 
 [[control]]
 id = "repo-malformed-enumeration-refused"
-guards = "An empty enumeration incarnation is a malformed reply, not an empty successful root list"
+guards = "A relative project root in Entorhinal's reply is malformed, not a checkout to read"
 file = "engram-module/src/repos.rs"
-old = 'if enumeration.incarnation.is_empty() {'
-new = 'if false && enumeration.incarnation.is_empty() { // NON-VACUITY BREAK'
+old = 'if !record.root.is_absolute()'
+new = 'if false && !record.root.is_absolute() // NON-VACUITY BREAK'
 test_file = "engram-module/src/repos.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
 expect_red = ["repos::tests::malformed_enumeration_never_becomes_an_empty_success"]
-expect_message = "index out of bounds"
+expect_message = "left == right"
+
+[[control]]
+id = "owner-reply-result-envelope"
+guards = "Module management replies are read through their result envelope, so a real Entorhinal reply parses"
+file = "engram-module/src/restore_unit.rs"
+old = '.get_mut("result")'
+new = '.pointer_mut("") // NON-VACUITY BREAK'
+test_file = "engram-module/tests/it/launch_nonce_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["launch_nonce_e2e::repo_enumeration_is_fresh_and_attested_as_reserved_engram"]
+expect_message = "registered repo payload must join the module capture"
 
 [[control]]
 id = "repo-declaration-must-be-tracked"

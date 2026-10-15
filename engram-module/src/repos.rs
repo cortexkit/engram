@@ -18,23 +18,17 @@ use std::{
 
 pub type RootReply = Result<Vec<PathBuf>, (Cause, String)>;
 
+// Only the fields engram acts on are read; every other key in Entorhinal's
+// reply is ignored, so a field it adds or drops elsewhere can't stop repo
+// backup. A missing `projects` or `rootRecords` is still refused by name.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Enumeration {
-    generation: u64,
-    incarnation: String,
     projects: Vec<Project>,
-    workspaces: Vec<Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Project {
-    project_id: String,
-    name: String,
-    workspace_id: Option<String>,
-    implicit: bool,
-    roots: Vec<String>,
     root_records: Vec<RootRecord>,
 }
 
@@ -46,16 +40,8 @@ struct RootRecord {
 
 pub fn bound_roots(reply: Value) -> Result<Vec<PathBuf>, String> {
     let enumeration: Enumeration = serde_json::from_value(reply).map_err(|e| e.to_string())?;
-    if enumeration.incarnation.is_empty() {
-        return Err("empty incarnation".into());
-    }
-    let _ = (enumeration.generation, enumeration.workspaces);
     let mut roots = Vec::new();
     for project in enumeration.projects {
-        if project.project_id.is_empty() || project.name.is_empty() {
-            return Err("empty project identity".into());
-        }
-        let _ = (project.workspace_id, project.implicit, project.roots);
         for record in project.root_records {
             if !record.root.is_absolute()
                 || record.root.components().any(|p| {
@@ -455,11 +441,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_enumerate_shape_yields_only_bound_roots() {
+        // Same keys and nesting as Entorhinal 0.1.27's real `enumerate` reply
+        // (after the `result` envelope is removed), with invented paths.
+        let reply = json!({
+            "generation": 333,
+            "incarnation": "inc-1",
+            "workspaces": [{"root": "/w"}],
+            "projects": [{
+                "projectId": "pj-1", "name": "one", "workspaceId": null, "implicit": false,
+                "refKind": "root", "lastRouteActivityMs": 5, "roots": ["/w/one", "/w/odd"],
+                "rootRecords": [
+                    {"root": "/w/one", "identity": "bound", "approval": {}, "incarnation": "i",
+                     "registrationEpoch": "e", "remotes": [], "rootKey": {}, "rootKeyMismatch": false},
+                    {"root": "/w/odd", "identity": "unverifiable", "approval": {}, "incarnation": "i",
+                     "registrationEpoch": "e", "remotes": [], "rootKey": {}, "rootKeyMismatch": false}
+                ]
+            }]
+        });
+        assert_eq!(bound_roots(reply).unwrap(), vec![PathBuf::from("/w/one")]);
+    }
+
+    #[test]
     fn malformed_enumeration_never_becomes_an_empty_success() {
         for reply in [
             json!({}),
-            json!({"generation": 1, "incarnation":"x", "projects":[{"rootRecords":[]}], "workspaces":[]}),
-            json!({"generation": 1, "incarnation":"", "projects":[], "workspaces":[]}),
+            json!({"projects":[{}]}),
+            json!({"projects":[{"rootRecords":[{"root":"relative/path","identity":"bound"}]}]}),
+            json!({"projects":[{"rootRecords":[{"root":"/a/../b","identity":"bound"}]}]}),
         ] {
             let result = bound_roots(reply).map_err(|e| (Cause::EntorhinalMalformed, e));
             let discovery = discover(result);

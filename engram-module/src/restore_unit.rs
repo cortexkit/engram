@@ -630,10 +630,17 @@ pub(crate) async fn call_owner_method(
         })?;
         return Ok(Err(error));
     }
-    let body: Value = serde_json::from_slice(&response.body).map_err(|error| {
+    let mut body: Value = serde_json::from_slice(&response.body).map_err(|error| {
         OwnerWireError::Transport(format!("owner response is malformed: {error}"))
     })?;
-    Ok(Ok(body))
+    // Modules answer a management request with `{"result": <value>}`, the same
+    // envelope engram's own management replies use. Callers want the value, and
+    // a body without the envelope is refused rather than read as the value.
+    let result = body
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or_else(|| OwnerWireError::Transport("owner response has no result envelope".into()))?;
+    Ok(Ok(result))
 }
 
 /// Execute a unit restore after the caller has verified and opened the

@@ -443,7 +443,13 @@ async fn serve_stub_owner(
                 });
                 // The route's epoch must echo on the reply, or the daemon
                 // drops it as belonging to a stale binding of the channel.
-                reply(&frame, frame.header.channel, frame.header.epoch, &body)
+                // A real module wraps every management reply in `result`.
+                reply(
+                    &frame,
+                    frame.header.channel,
+                    frame.header.epoch,
+                    &json!({ "result": body }),
+                )
             }
             _ => continue,
         };
