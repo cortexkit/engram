@@ -4081,7 +4081,7 @@ expect_message = "left == right"
 
 [[control]]
 id = "owner-reply-result-envelope"
-guards = "Module management replies are read through their result envelope, so a real Entorhinal reply parses"
+guards = "Module management replies are read through their result envelope, so real owner and Entorhinal replies parse"
 file = "engram-module/src/restore_unit.rs"
 old = '.get_mut("result")'
 new = '.pointer_mut("") // NON-VACUITY BREAK'
@@ -4090,7 +4090,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["launch_nonce_e2e::repo_enumeration_is_fresh_and_attested_as_reserved_engram"]
-expect_message = "registered repo payload must join the module capture"
+expect_message = "repo capture should succeed"
 
 [[control]]
 id = "repo-declaration-must-be-tracked"
