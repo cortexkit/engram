@@ -1,0 +1,4 @@
+# Paths engram backs up for this repo that git does not hold.
+# One repo-relative file or folder per line; folders are backed up recursively.
+.cortexkit/internal-docs/
+.cortexkit/scripts/
