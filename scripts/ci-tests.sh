@@ -22,7 +22,9 @@ case "$suite" in
     [ "$out" = 'ck-engram 0.1.0' ] || { echo 'version probe contract violated' >&2; exit 1; }
     args=()
     if [ "$mode" = fast ]; then args=(--skip tests::fold_scale_worker::); fi
-    cargo test -p engram-module --bin ck-engram --locked -- "${args[@]}"
+    # The +-expansion keeps an empty array legal under set -u on bash 3.2
+    # (macOS), where a bare "${args[@]}" counts as unbound.
+    cargo test -p engram-module --bin ck-engram --locked -- ${args[@]+"${args[@]}"}
     ;;
   module-it)
     cargo build -p engram-module --locked
