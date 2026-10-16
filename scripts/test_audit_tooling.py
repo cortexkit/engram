@@ -108,15 +108,22 @@ else: sys.exit(1)
     def test_ci_cheap_gates_precede_build_and_cache_names_inputs(self):
         import yaml
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-        steps = workflow["jobs"]["test"]["steps"]
-        build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
+        steps = workflow["jobs"]["preflight"]["steps"]
+        setup = next(i for i, step in enumerate(steps) if step.get("uses") == "./engram/.github/actions/setup-ci")
         for name in ["Formatting", "No external Cargo path dependencies",
-                     "Train-branch preconditions still hold"]:
-            self.assertLess(next(i for i, step in enumerate(steps) if step.get("name") == name), build)
-        cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+                      "Train-branch preconditions still hold"]:
+            self.assertIn(name, [step.get("name") for step in steps])
+        for name in ["No external Cargo path dependencies", "Train-branch preconditions still hold"]:
+            self.assertLess(next(i for i, step in enumerate(steps) if step.get("name") == name), setup)
+        for job in ["tests", "lint"]:
+            self.assertEqual(workflow["jobs"][job]["needs"], "preflight")
+        action = yaml.safe_load((ROOT / ".github/actions/setup-ci/action.yml").read_text())
+        setup_steps = action["runs"]["steps"]
+        cache = next(step for step in setup_steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
         self.assertIn("hashFiles('engram/Cargo.lock')", cache["with"]["key"])
         self.assertIn("steps.toolchain.outputs.version", cache["with"]["key"])
-        probe = next(step for step in steps if step.get("id") == "toolchain")
+        self.assertIn("inputs.cache-key", cache["with"]["shared-key"])
+        probe = next(step for step in setup_steps if step.get("id") == "toolchain")
         self.assertIn("rustc --version", probe["run"])
 
     def test_traceability_references_are_executable_tests(self):

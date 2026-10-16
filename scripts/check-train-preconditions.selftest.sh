@@ -38,8 +38,8 @@ mutation = sys.argv[2]
 text = path.read_text()
 
 replacements = {
-    "m1": ("    branches: [master, 'train/**']", "    branches: [master]"),
-    "m2": ("    branches: [master, 'train/**']", "    branches: ['train/**']"),
+    "m1": ("    branches: [master, 'train/**', '**']", "    branches: [master]"),
+    "m2": ("    branches: [master, 'train/**', '**']", "    branches: ['train/**']"),
     # Anchored on the step name only, so bumping the checkout action's
     # version does not break this arm.
     "m3": (

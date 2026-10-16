@@ -1,25 +1,30 @@
-name: Mutation catalogue
+name: Mutation catalogue (non-gating)
 
-# Full replay on master is separate from the identical train/master touched
-# gate in ci.yml. The nightly broad pass observes every target in each package.
 on:
   push:
-    branches: [master]
+    branches: [master, 'train/**', '**']
+  pull_request:
   schedule:
     - cron: '37 3 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: mutations-${{ github.ref }}
-  cancel-in-progress: false
+  group: mutations-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
+  ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: '0'
 
 jobs:
   replay:
-    runs-on: latchkey-large
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [latchkey-large]
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: engram
@@ -28,30 +33,30 @@ jobs:
         with:
           path: engram
           fetch-depth: 0
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup target add wasm32-unknown-unknown
-      - uses: actions/setup-node@v7
+      - uses: ./engram/.github/actions/setup-ci
         with:
-          node-version: 24
-      - uses: Swatinem/rust-cache@v2.9.2
-        with:
-          workspaces: engram
-      - name: Install runtime and pinned mutation runner
-        run: |
-          npm ci --prefix engram-worker --ignore-scripts
-          cargo install --locked --git https://github.com/cortexkit/commons --rev 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad cortexkit-mutate
-      - name: Full replay (broad on the nightly audit)
+          cache-key: mutations-${{ matrix.shard }}
+          runtime: 'true'
+      - name: Install pinned mutation runner
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad cortexkit-mutate
+      - name: Replay selected controls
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p target/mutations
-          case "${{ github.event_name }}" in
-            schedule) ckdev-mutate run --all --broad --report target/mutations/full.json ;;
-            *) ckdev-mutate run --all --report target/mutations/full.json ;;
+          set +e
+          base=$(python3 scripts/ci-mutation-base.py)
+          status=$?
+          set -e
+          case "$status" in
+            0) args=(--diff "$base") ;;
+            3) args=(--all --broad) ;;
+            *) exit "$status" ;;
           esac
+          ckdev-mutate run "${args[@]}" --shard "$SHARD/4" --report "target/mutations/shard-$SHARD.json"
       - name: Mutation evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: full-mutations
-          path: engram/target/mutations/full.json
+          name: mutations-${{ matrix.shard }}
+          path: engram/target/mutations/shard-${{ matrix.shard }}.json

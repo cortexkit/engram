@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    # train/** so a train branch gets a CI run BEFORE it fast-forwards
-    # master. Without it the first train lands on a check that never ran.
-    branches: [master, 'train/**']
+    # Keep master and train/** explicit so check-train-preconditions.sh can
+    # verify that both the train branch and the branch it advances get a run.
+    branches: [master, 'train/**', '**']
   pull_request:
 
 concurrency:
@@ -13,10 +13,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: '0'
 
 jobs:
-  test:
-    runs-on: latchkey-large
+  preflight:
+    strategy:
+      matrix:
+        runner: [latchkey-large]
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      runner: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: engram
@@ -25,101 +31,87 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: engram
-          fetch-depth: 0
-
-      # Runs before anything is built so drift in this file fails in
-      # seconds, not after nine minutes of the real gate.
       - name: Train preconditions self-test
         run: scripts/check-train-preconditions.selftest.sh
-
       - name: Train-branch preconditions still hold
         run: scripts/check-train-preconditions.sh
-
       - name: No internal files tracked under .cortexkit
         run: scripts/check-cortexkit-layout.sh
-
       - name: External Cargo path dependency self-test
         run: scripts/check-no-external-path-deps.selftest.sh
-
       - name: No external Cargo path dependencies
         run: scripts/check-no-external-path-deps.sh
-
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup target add wasm32-unknown-unknown
-
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: preflight
       - name: Formatting
-        run: |
-          rustup component add rustfmt
-          cargo fmt --all -- --check
-
+        run: cargo fmt --all -- --check
       - name: Tooling regression tests
-        run: python3 -m unittest scripts/test_audit_tooling.py -v
-
-      - name: Toolchain cache identity
-        id: toolchain
-        run: echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
-
-      - name: Node runtime for Wrangler
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      # Saves through the standard GitHub Actions cache, so it survives the
-      # ephemeral runners.
-      - uses: Swatinem/rust-cache@v2.9.2
-        with:
-          workspaces: engram
-          key: ${{ steps.toolchain.outputs.version }}-${{ hashFiles('engram/Cargo.lock') }}
-
-      # A lock that does not match Cargo.toml passes every local build that
-      # quietly rewrites it, while origin stays unbuildable for everyone
-      # else. Checking before the build names that failure in seconds.
+        run: python3 -m unittest scripts/test_audit_tooling.py scripts/test_ci.py -v
       - name: Lock file matches the manifests
         run: cargo metadata --locked --format-version 1 > /dev/null
 
-      - name: Build
-        run: cargo build --workspace --all-targets --locked
-
-      - name: Version probe contract
+  lint:
+    needs: preflight
+    runs-on: ${{ needs.preflight.outputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [native, wasm]
+    defaults:
+      run:
+        working-directory: engram
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: lint-${{ matrix.target }}
+      - name: Build and lint
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          out="$(cargo run -q -p engram-module --locked -- --version)"
-          echo "probe: $out"
-          [ "$out" = "ck-engram 0.1.0" ] || { echo "version probe contract violated"; exit 1; }
+          if [ "$TARGET" = wasm ]; then
+            cargo build -p engram-worker --target wasm32-unknown-unknown --locked
+            cargo clippy -p engram-worker --target wasm32-unknown-unknown --locked -- -D warnings
+          else
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+          fi
 
-      - name: Install real-worker test runtime
-        run: npm ci --prefix engram-worker --ignore-scripts
-
+  tests:
+    needs: preflight
+    runs-on: ${{ needs.preflight.outputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: core
+            runtime: 'false'
+          - suite: store
+            runtime: 'false'
+          - suite: module-unit
+            runtime: 'true'
+          - suite: module-it
+            runtime: 'true'
+          - suite: worker-unit
+            runtime: 'false'
+          - suite: worker-real
+            runtime: 'true'
+          - suite: harness
+            runtime: 'true'
+    defaults:
+      run:
+        working-directory: engram
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: tests-${{ matrix.suite }}
+          runtime: ${{ matrix.runtime }}
       - name: Tests
         env:
-          ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
-        run: cargo test --workspace --locked
-
-      - name: Clippy
-        run: |
-          rustup component add clippy
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Worker (wasm32)
-        run: |
-          cargo build -p engram-worker --target wasm32-unknown-unknown --locked
-          cargo clippy -p engram-worker --target wasm32-unknown-unknown --locked -- -D warnings
-
-      # Deliberately unconditional: train and master execute identical gates.
-      - name: Install pinned mutation runner
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev 81f532a07acb2dea29bcd1f8c4f0b9431b8f7cad cortexkit-mutate
-
-      - name: Replay touched mutation controls
-        env:
-          ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: "0"
-        run: |
-          mkdir -p target/mutations
-          ckdev-mutate run --diff origin/master --report target/mutations/touched.json
-
-      - name: Mutation evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: touched-mutations
-          path: engram/target/mutations/touched.json
+          SUITE: ${{ matrix.suite }}
+        run: bash scripts/ci-tests.sh "$SUITE"

@@ -62,11 +62,25 @@ under ignored `target/`, not in the source tree.
 
 ## CI
 
-CI unconditionally runs `ckdev-mutate run --diff origin/master` on every change,
-including train and master. The full catalogue runs on master in `mutations.yml`,
-and its scheduled run adds `--broad`. All runners are
-`sengi-standard-4-ubuntu-2404`. Full checkout history preserves diff selection;
-the train-precondition self-test still checks the identical train/master gates.
+The fast, gating `ci.yml` runs no mutation replay. The independent, non-gating
+`mutations.yml` replays touched rows on pushes and pull requests, in four shards
+on `latchkey-large`. The pinned runner selects rows whose edit or guarding-test
+files changed, whose definitions changed, or whose prebuild changed. It does not
+infer transitive dependencies; nightly breadth is still necessary.
+
+Push selection compares the event's immutable `before` SHA with HEAD, including
+on master. For a new branch, the base is its common ancestor with `origin/master`;
+the diff still ends at HEAD. Pull requests compare the checked-out merge with
+the event's base SHA. Comparing master with
+`origin/master` after checkout would select nothing. A missing diff base fails
+the replay instead of silently selecting no controls. Full checkout history
+preserves these bases, including the train's commits on a new branch.
+
+Scheduled and manual runs replay `--all --broad`. Their concurrency groups are
+separate from push replays so a push cannot cancel the nightly audit. Neither
+workflow is watched by `scripts/train.sh` or required before deploy. The seven
+release data-safety controls in `scripts/stage-binary.sh` are unchanged. See
+`CI.md` for the fast/full test split and measured costs.
 
 ## Test gaps closed
 

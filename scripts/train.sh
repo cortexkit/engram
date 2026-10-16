@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# The gating workflow here is ci.yml. train-push.sh reads WATCH_CI_WORKFLOW at
-# its line 93, before it sources scripts/train-push.local.sh, so an export
-# inside the hook arrives too late for the workflow existence check -- the
-# variable must come from the caller. This wrapper is the caller, and it is
-# shorter to type than the spelling that forgets the variable.
+# Only the fast ci.yml workflow gates a landing. Full tests and mutation replay
+# run independently; neither delays a train or a deploy. Set the workflow before
+# train-push.sh starts so its precondition probe and watcher use the same gate.
 #
 # The layout check runs here too, so a force-added internal file under
 # .cortexkit/ is refused before anything is pushed, not only once CI runs.

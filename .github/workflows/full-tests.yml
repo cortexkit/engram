@@ -1,0 +1,50 @@
+name: Full tests (non-gating)
+
+# scripts/train.sh waits only for ci.yml before advancing master. Run scale
+# tests independently so their results are visible without delaying a landing.
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: full-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ENGRAM_ALLOW_WORKER_RUNTIME_SKIP: '0'
+
+jobs:
+  tests:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [latchkey-large]
+        suite: [core, store, module-unit, module-it, worker-unit, worker-real, harness]
+        include:
+          - suite: module-unit
+            runtime: 'true'
+          - suite: module-it
+            runtime: 'true'
+          - suite: worker-real
+            runtime: 'true'
+          - suite: harness
+            runtime: 'true'
+    defaults:
+      run:
+        working-directory: engram
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: engram
+      - uses: ./engram/.github/actions/setup-ci
+        with:
+          cache-key: tests-${{ matrix.suite }}
+          runtime: ${{ matrix.runtime || 'false' }}
+      - name: Full suite, including scale tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: bash scripts/ci-tests.sh "$SUITE" full
