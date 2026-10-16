@@ -661,26 +661,24 @@ expect_message = "Error"
 
 [[control]]
 id = "agent-sync-direct-caller-forbidden"
-guards = "A direct caller cannot append identity entries or move claims, through the service's real dispatch"
+guards = "A direct caller cannot append identity entries through the service's real dispatch"
 file = "engram-module/src/agent_sync.rs"
 old = '''                && admit(
                     binding.principal.as_ref(),
                     binding.scoped,
                     &request.method,
-                    request.params["subject"].as_str(),
                 ) =>'''
 new = '''                && (true || admit( // NON-VACUITY BREAK
                     binding.principal.as_ref(),
                     binding.scoped,
                     &request.method,
-                    request.params["subject"].as_str(),
                 )) =>'''
 test_file = "engram-module/src/agent_sync.rs"
 runner = "cargo"
 package = "engram-module"
 target = "--bin ck-engram"
 select = "expected"
-expect_red = ["agent_sync::tests::direct_caller_cannot_append_or_move"]
+expect_red = ["agent_sync::tests::direct_caller_is_denied_and_removed_claim_method_is_unknown"]
 expect_message = "caller_forbidden"
 
 [[control]]
@@ -708,20 +706,6 @@ package = "engram-worker"
 target = "--lib"
 expect_red = ["account_do::routes_v2::agent_sync_tests::mem_sql_agent_sync_equivalence"]
 expect_message = "id_reused"
-
-[[control]]
-id = "claim-held-elsewhere"
-guards = "An absent claim is not held elsewhere, but another holder's claim is"
-file = "engram-module/src/agent_sync.rs"
-old = 'view["held_elsewhere"] = json!(claimed && !here);'
-new = 'view["held_elsewhere"] = json!(!here); let _ = claimed; // NON-VACUITY BREAK'
-test_file = "engram-module/src/agent_sync.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
-select = "expected"
-expect_red = ["agent_sync::tests::held_elsewhere_is_false_for_absent_and_here_true_only_when_another_holds"]
-expect_message = "false"
 
 [[control]]
 id = "identity-signed-by-self-pseudonym"
@@ -2062,7 +2046,7 @@ expect_message = "rollback writes must keep pending reads equal to the memory or
 
 [[control]]
 id = "record-row-key-label"
-guards = "Record row keys derive under engram/record/v1/row-key, so a record never shares a cloud row with a claim of equal subject text"
+guards = "Record row keys derive under engram/record/v1/row-key from epoch zero"
 file = "engram-core/src/agent_sync.rs"
 old = 'const RECORD_ROW_KEY_INFO: &[u8] = b"engram/record/v1/row-key";'
 new = 'const RECORD_ROW_KEY_INFO: &[u8] = b"engram/agent-claim/v1/row-key"; // NON-VACUITY BREAK'
@@ -2071,15 +2055,15 @@ runner = "cargo"
 package = "engram-core"
 target = "--lib"
 select = "expected"
-expect_red = ["agent_sync::tests::record_and_claim_row_keys_are_separate"]
+expect_red = ["agent_sync::tests::record_row_key_uses_the_pinned_domain_label"]
 expect_message = "record row keys must use the engram/record/v1/row-key label"
 
 [[control]]
 id = "record-seal-key-label"
-guards = "Record bodies are sealed under a key separate from the identity-log and claim seal keys"
+guards = "Record bodies are sealed under a key separate from the identity-log seal key"
 file = "engram-core/src/agent_sync.rs"
 old = 'const RECORD_SEAL_KEY_INFO: &[u8] = b"engram/record/v1/seal";'
-new = 'const RECORD_SEAL_KEY_INFO: &[u8] = b"engram/agent-claim/v1/seal"; // NON-VACUITY BREAK'
+new = 'const RECORD_SEAL_KEY_INFO: &[u8] = b"engram/identity-log/v1/seal"; // NON-VACUITY BREAK'
 test_file = "engram-core/src/agent_sync.rs"
 runner = "cargo"
 package = "engram-core"
@@ -2090,7 +2074,7 @@ expect_message = "share a purpose"
 
 [[control]]
 id = "record-signature-domain"
-guards = "A record signature covers the engram/record/v1 label and never verifies as an identity-log entry, claim, control record or signed request"
+guards = "A record signature covers engram/record/v1 and does not verify as identity-log, control-record or signed-request data"
 file = "engram-core/src/agent_sync.rs"
 old = 'pub const RECORD_DOMAIN: &[u8] = b"engram/record/v1";'
 new = 'pub const RECORD_DOMAIN: &[u8] = b"engram/agent-claim/v1"; // NON-VACUITY BREAK'
@@ -2104,7 +2088,7 @@ expect_message = "a record signature verified under"
 
 [[control]]
 id = "record-digest-discriminator"
-guards = "Record request digests start with discriminator 3, apart from Append (0) and the claim kinds (1, 2)"
+guards = "Record request digests retain discriminator 3; 1 and 2 remain reserved for retired checkout claims"
 file = "engram-core/src/agent_sync.rs"
 old = '''                out.push(3);'''
 new = '''                out.push(0); // NON-VACUITY BREAK'''
@@ -2544,8 +2528,8 @@ expect_message = "left: 0"
 id = "record-worker-device-token-required"
 guards = "Account JWTs cannot access the record route family"
 file = "engram-worker/src/lib.rs"
-old = '''| "identity-log" | "claim" | "record" | "session-index" | "cut",'''
-new = '''| "identity-log" | "claim" | "session-index" | "cut", // NON-VACUITY BREAK'''
+old = '''| "identity-log" | "record" | "session-index" | "cut",'''
+new = '''| "identity-log" | "session-index" | "cut", // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/lib.rs"
 runner = "cargo"
 package = "engram-worker"
@@ -2918,20 +2902,6 @@ expect_red = ["agent_sync::records::tests::record_prepare_reloads_signing_epoch_
 expect_message = "right: 1"
 
 [[control]]
-id = "module-record-separate-local-store"
-guards = "Record copies never parse or overwrite claims in the claims directory"
-file = "engram-module/src/agent_sync/records.rs"
-old = '        root.join("records").join(format!("{}.json", hex(row)))'
-new = '        root.join("claims").join(format!("{}.json", hex(row))) // NON-VACUITY BREAK'
-test_file = "engram-module/src/agent_sync/records/tests.rs"
-runner = "cargo"
-package = "engram-module"
-target = "--bin ck-engram"
-select = "expected"
-expect_red = ["agent_sync::records::tests::record_and_claim_writes_never_change_each_others_reads"]
-expect_message = "is_dir"
-
-[[control]]
 id = "session-wal-append-writes-index-row"
 guards = "A framed session WAL append, the path verification import takes, writes its per-record index row in the same transaction"
 file = "engram-store/src/lib.rs"
@@ -3293,8 +3263,8 @@ expect_message = "full manifest must fit the cut-specific body cap exactly"
 id = "worker-cut-device-token-policy"
 guards = "Account JWTs cannot reach the cut route"
 file = "engram-worker/src/lib.rs"
-old = '''| "identity-log" | "claim" | "record" | "session-index" | "cut",'''
-new = '''| "identity-log" | "claim" | "record" | "session-index", // NON-VACUITY BREAK'''
+old = '''| "identity-log" | "record" | "session-index" | "cut",'''
+new = '''| "identity-log" | "record" | "session-index", // NON-VACUITY BREAK'''
 test_file = "engram-worker/src/lib.rs"
 runner = "cargo"
 package = "engram-worker"

@@ -1,7 +1,9 @@
 //! Opaque records store caller-provided values encrypted in the cloud. Their
 //! durable local copies, version floors and pending-write marks are separate
-//! from the state that records who holds a claim.
+//! from the identity log.
 use super::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Pending {
@@ -216,7 +218,6 @@ impl Context<'_> {
                 return Context {
                     ks: &ks,
                     root: self.root,
-                    local: self.local,
                     records: self.records,
                 }
                 .execute_prepared(transport, method, params, true);

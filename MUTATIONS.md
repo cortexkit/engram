@@ -79,9 +79,9 @@ the train-precondition self-test still checks the identical train/master gates.
   at directory fsync and requires both changed parents to have been flushed while
   live is absent, before replacement. The earlier test counted flushes before
   `Installed`, which alone did not prove they preceded replacement.
-- **Agent-sync dispatch authorization:** a direct caller's append and move are
-  exercised through `serve`, not just the `admit` helper, and must return
-  `caller_forbidden` before enrollment or network work.
+- **Agent-sync dispatch authorization:** a direct caller's identity-log append
+  is exercised through `serve`, not just the `admit` helper, and must return
+  `caller_forbidden`. A removed `claim.read` method is refused as `invalid_request`.
 - **Unenroll store ledger:** the existing test checked that *some* store-owned
   table remained populated, so an erased migration ledger could hide behind the
   surviving fence row. It now compares every store-owned table's row count before

@@ -72,7 +72,7 @@ fn pinned(name: &str) -> Vec<u8> {
 #[test]
 fn pinned_identity_log_request_decodes_verifies_and_opens() {
     let wire = pinned("request");
-    let request = MutationRequest::decode(&wire, false).expect("pinned request decodes");
+    let request = MutationRequest::decode(&wire).expect("pinned request decodes");
     assert_eq!(
         request.encode(),
         wire,
@@ -111,6 +111,6 @@ fn pinned_append_digest_is_unchanged() {
         "identity-log Append digest moved"
     );
     let wire = pinned("request");
-    let request = MutationRequest::decode(&wire, false).unwrap();
+    let request = MutationRequest::decode(&wire).unwrap();
     assert_eq!(request.digest.as_slice(), digest.as_slice());
 }

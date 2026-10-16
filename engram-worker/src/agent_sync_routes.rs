@@ -1,7 +1,7 @@
-//! Encrypted identity log, checkout claims and versioned records. Receipts are
-//! checked before compare-and-swap so retries report their original outcome.
+//! Encrypted identity log and versioned records. Receipts are checked before
+//! compare-and-swap so retries report their original outcome.
 use super::*;
-use engram_core::agent_sync::{self, ClaimKind, Header, MutationRequest, RecordMutationRequest};
+use engram_core::agent_sync::{self, Header, MutationRequest, RecordMutationRequest};
 use rows_sql::*;
 use serde_json::{json, Value};
 
@@ -19,26 +19,16 @@ pub(super) fn mutate(
     request: &MutationRequest,
     signer: Option<[u8; 16]>,
 ) -> R<(u16, Value)> {
-    let Some(signer) = signer else {
+    if signer.is_none() {
         return Ok((403, json!({"error":"not_member"})));
-    };
-    // This handler writes identity-log and claim rows only. A cut manifest
-    // or abort envelope is refused here; cut envelopes are stored by a
-    // separate cut manifest route.
+    }
+    // Cut envelopes are stored by a separate cut manifest route.
     if matches!(request.envelope.header, Header::Cut { .. }) {
         return Ok((422, json!({"error":"verify_failed"})));
     }
-    let claim = matches!(request.envelope.header, Header::Claim { .. });
-    if let Some(receipt) = rows.agent_receipt(claim, &request.request_id)? {
+    if let Some(receipt) = rows.identity_receipt(&request.request_id)? {
         return Ok(if receipt.digest == request.digest {
-            (
-                200,
-                if claim {
-                    json!({"epoch":receipt.outcome,"replayed":true})
-                } else {
-                    json!({"position":receipt.outcome,"replayed":true})
-                },
-            )
+            (200, json!({"position":receipt.position,"replayed":true}))
         } else {
             (409, json!({"error":"id_reused"}))
         });
@@ -66,58 +56,15 @@ pub(super) fn mutate(
                 ],
             )
         }
-        Header::Claim {
-            row_key,
-            epoch,
-            holder,
-            kind,
-            ..
-        } => {
-            let current = rows.agent_claim(row_key)?;
-            let old_epoch = current.as_ref().map_or(0, |r| r.epoch);
-            let old_holder = current.as_ref().map_or([0; 16], |r| r.holder);
-            if old_epoch.checked_add(1) != Some(*epoch) {
-                return Ok((
-                    409,
-                    json!({"error":"epoch_moved","epoch":old_epoch,"holder":hex(&old_holder)}),
-                ));
-            }
-            if *kind == ClaimKind::Move && (current.is_none() || old_holder != signer) {
-                return Ok((
-                    409,
-                    json!({"error":"not_holder","epoch":old_epoch,"holder":hex(&old_holder)}),
-                ));
-            }
-            if !rows.roster()?.devices.contains(holder) {
-                return Ok((422, json!({"error":"invalid_target"})));
-            }
-            (
-                *epoch,
-                vec![Effect::UpsertAgentClaim(AgentClaimRow {
-                    row_key: *row_key,
-                    epoch: *epoch,
-                    holder: *holder,
-                    wire,
-                })],
-            )
-        }
         Header::Cut { .. } => return Ok((422, json!({"error":"verify_failed"}))),
     };
-    effects.push(Effect::InsertAgentReceipt(AgentReceiptRow {
-        claim,
+    effects.push(Effect::InsertIdentityReceipt(IdentityReceiptRow {
         id: request.request_id,
         digest: request.digest,
-        outcome,
+        position: outcome,
     }));
     rows.apply(&effects)?;
-    Ok((
-        200,
-        if claim {
-            json!({"epoch":outcome,"replayed":false})
-        } else {
-            json!({"position":outcome,"replayed":false})
-        },
-    ))
+    Ok((200, json!({"position":outcome,"replayed":false})))
 }
 
 // Only current members may learn that their signed control head is stale.
@@ -134,7 +81,6 @@ pub(super) fn verified_mutate(
     let common = request.envelope.header.common();
     let integer = match &request.envelope.header {
         Header::Log { position, .. } => *position,
-        Header::Claim { epoch, .. } => *epoch,
         Header::Cut { .. } => return Ok((422, json!({"error":"verify_failed"}))),
     };
     if crate::bounded_sql_integer(integer).is_err()
@@ -317,7 +263,7 @@ pub async fn dispatch<B: SqlBackend + 'static>(
     let path = req.path();
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let family = *parts.get(2)?;
-    if !matches!(family, "identity-log" | "claim" | "record") {
+    if !matches!(family, "identity-log" | "record") {
         return None;
     }
     Some(
@@ -370,14 +316,14 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                 return response(status, value);
             }
             if req.method() == Method::Post
-                && ((family == "identity-log" && parts.get(3) == Some(&"append"))
-                    || (family == "claim" && parts.get(3) == Some(&"change")))
+                && family == "identity-log"
+                && parts.get(3) == Some(&"append")
             {
                 let cap = agent_sync::limits::WORKER_BODY_CAP;
                 let Some(body) = crate::read_limited_body(req, cap as u64).await? else {
                     return response(413, json!({"error":"too_large","field":"body"}));
                 };
-                let request = match MutationRequest::decode(&body, family == "claim") {
+                let request = match MutationRequest::decode(&body) {
                     Ok(r) => r,
                     Err(agent_sync::Error::TooLarge { field, .. }) => {
                         return response(413, json!({"error":"too_large","field":field}))
@@ -404,18 +350,6 @@ pub async fn dispatch<B: SqlBackend + 'static>(
                         return Ok((422, json!({"error":"invalid_request"})));
                     };
                     return Ok((200, record_read(rows, &key)?));
-                }
-                if family == "claim" {
-                    let Some(key) = parts.get(3).and_then(|s| unhex::<32>(s)) else {
-                        return Ok((422, json!({"error":"invalid_request"})));
-                    };
-                    return Ok((
-                        200,
-                        match rows.agent_claim(&key)? {
-                            None => json!({"epoch":0}),
-                            Some(r) => json!({"epoch":r.epoch,"envelope":hex(&r.wire)}),
-                        },
-                    ));
                 }
                 let url = req.url().map_err(|e| RowsError::Storage(e.to_string()))?;
                 let mut after = 0;

@@ -1730,7 +1730,7 @@ impl CloudTarget {
     }
 
     /// Send an agent-sync request. Cuts use PUT for first-write-wins receipts;
-    /// identity-log and claim mutations retain their POST transport.
+    /// identity-log and record mutations use POST.
     pub fn agent_sync_request(
         &self,
         account_id: [u8; 16],
@@ -4653,7 +4653,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_sync_http_contract_binary_mutations_and_json_refusals() {
+    fn agent_sync_http_contract_binary_mutations_and_reads() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -4674,12 +4674,12 @@ mod tests {
                 ),
                 (
                     "POST",
-                    "claim/change",
-                    Some(vec![3, 0, 255]),
-                    "409 Conflict",
-                    r#"{"error":"epoch_moved","holder":"03030303030303030303030303030303","epoch":2}"#,
+                    "record/cas",
+                    Some(vec![4, 0, 255]),
+                    "200 OK",
+                    r#"{"version":1,"replayed":false}"#,
                 ),
-                ("GET", "claim/abcd", None, "200 OK", r#"{"epoch":0}"#),
+                ("GET", "record/abcd", None, "200 OK", r#"{"version":0}"#),
             ] {
                 let mut stream = accept_test_connection(&listener);
                 stream
@@ -4742,19 +4742,16 @@ mod tests {
                 .unwrap()["head"],
             0
         );
-        let CloudError::Rejected(409, body) = target
-            .agent_sync_request([2; 16], "claim/change", Some(vec![3, 0, 255]))
-            .unwrap_err()
-        else {
-            panic!("expected typed Worker refusal");
-        };
-        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(body["error"], "epoch_moved");
-        assert_eq!(body["epoch"], 2);
         assert_eq!(
             target
-                .agent_sync_request([2; 16], "claim/abcd", None)
-                .unwrap()["epoch"],
+                .agent_sync_request([2; 16], "record/cas", Some(vec![4, 0, 255]))
+                .unwrap()["version"],
+            1
+        );
+        assert_eq!(
+            target
+                .agent_sync_request([2; 16], "record/abcd", None)
+                .unwrap()["version"],
             0
         );
         engram_worker_harness::join_test_thread(server).unwrap();

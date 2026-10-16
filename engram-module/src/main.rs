@@ -2124,7 +2124,7 @@ struct EngramState {
     /// lock discipline: insert/remove/scan only, never held across work.
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
     session_lane: std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
-    agent_claims: agent_sync::LocalClaims,
+    agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
 }
@@ -2149,7 +2149,7 @@ impl Default for EngramState {
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
-            agent_claims: Default::default(),
+            agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
         }
@@ -16320,6 +16320,24 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // The caller holds the run guard and no scheduler has started, so no
     // capture, publish or restore can run while pending journal entries are
     // reconciled with the filesystem.
+    if let Some(kf) = state.keystore.as_ref() {
+        // Remove the retired `claims/` directory at startup so its private files do not linger.
+        // Entorhinal's opaque checkout records now use engram's `records/` cache.
+        let retired_claim_cache = kf.data_dir().join("claims");
+        match std::fs::remove_dir_all(&retired_claim_cache) {
+            Ok(()) => eprintln!(
+                "engram: boot removed retired claim cache {}",
+                retired_claim_cache.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ModuleError::Message(format!(
+                    "remove retired claim cache {}: {error}",
+                    retired_claim_cache.display()
+                )))
+            }
+        }
+    }
     for path in state.reclaim_preinstall_restore_work_dirs() {
         eprintln!(
             "engram: boot reclaim removed pre-install restore work {}",
@@ -16483,7 +16501,7 @@ where
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
-        agent_claims: Default::default(),
+        agent_sync_chain: Default::default(),
         agent_records: Default::default(),
         agent_routes: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
@@ -28071,7 +28089,7 @@ mod tests {
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
                 session_lane: Default::default(),
-                agent_claims: Default::default(),
+                agent_sync_chain: Default::default(),
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
