@@ -1670,6 +1670,11 @@ pub enum GenerationCaptureSkipCause {
     WorkspaceUnavailable,
     WorkspaceUnreadable,
     WorkspaceInvalidName,
+    /// A cause written by a newer build. Skips are stored inside each
+    /// generation row, so without this an older build (after a rollback)
+    /// would fail to read the whole generation over one unknown word.
+    #[serde(other)]
+    Unrecognized,
 }
 
 impl GenerationCaptureSkipCause {
@@ -1694,6 +1699,7 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceUnavailable => "workspace_unavailable",
             Self::WorkspaceUnreadable => "workspace_unreadable",
             Self::WorkspaceInvalidName => "workspace_invalid_name",
+            Self::Unrecognized => "unrecognized",
         }
     }
 }
@@ -7406,6 +7412,16 @@ mod tests {
                 None,
             )
             .is_err());
+    }
+
+    #[test]
+    fn capture_skip_with_a_cause_from_a_newer_build_still_decodes() {
+        // A rollback must still read generations a newer build captured: one
+        // unknown cause word must not make the whole generation row unreadable.
+        let row = br#"[{"entry_id":"repo/aa/tree/bb","cause":"some_future_cause","reason":"r"}]"#;
+        let skips = super::decode_capture_skips(row.to_vec()).unwrap();
+        assert_eq!(skips[0].cause, GenerationCaptureSkipCause::Unrecognized);
+        assert_eq!(skips[0].entry_id, "repo/aa/tree/bb");
     }
 
     #[test]
