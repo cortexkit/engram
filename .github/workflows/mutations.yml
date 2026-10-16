@@ -1,9 +1,10 @@
 name: Mutation catalogue (non-gating)
 
 on:
+  # Master only: train branches carry the same commits, so replaying both would
+  # run every changed control twice for one landing.
   push:
-    branches: [master, 'train/**', '**']
-  pull_request:
+    branches: [master]
   schedule:
     - cron: '37 3 * * *'
   workflow_dispatch:
