@@ -34,7 +34,13 @@ mod session;
 mod session_door;
 mod signals;
 
-use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
+use std::{
+    error::Error,
+    ffi::OsString,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -16321,22 +16327,7 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // capture, publish or restore can run while pending journal entries are
     // reconciled with the filesystem.
     if let Some(kf) = state.keystore.as_ref() {
-        // Remove the retired `claims/` directory at startup so its private files do not linger.
-        // Entorhinal's opaque checkout records now use engram's `records/` cache.
-        let retired_claim_cache = kf.data_dir().join("claims");
-        match std::fs::remove_dir_all(&retired_claim_cache) {
-            Ok(()) => eprintln!(
-                "engram: boot removed retired claim cache {}",
-                retired_claim_cache.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(ModuleError::Message(format!(
-                    "remove retired claim cache {}: {error}",
-                    retired_claim_cache.display()
-                )))
-            }
-        }
+        remove_retired_claim_cache(&kf.data_dir())?;
     }
     for path in state.reclaim_preinstall_restore_work_dirs() {
         eprintln!(
@@ -16442,6 +16433,26 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // never-published account nothing is swept (fail-safe).
     if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
         state.sweep_stale_generations(store, kf);
+    }
+    Ok(())
+}
+
+fn remove_retired_claim_cache(data_dir: &Path) -> Result<(), ModuleError> {
+    // Checkout state now lives in opaque versioned records cached under
+    // `records/`, so remove the old private `claims/` files to avoid stale state.
+    let path = data_dir.join("claims");
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => eprintln!(
+            "engram: boot removed retired claim cache {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ModuleError::Message(format!(
+                "remove retired claim cache {}: {error}",
+                path.display()
+            )))
+        }
     }
     Ok(())
 }
@@ -18370,6 +18381,23 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_removes_retired_claim_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "engram-retired-claims-{}-{}",
+            std::process::id(),
+            hex_bytes(&engram_core::agent_sync::fresh_nonce().unwrap())
+        ));
+        let cache = root.join("claims");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("old-private-row.json"), b"private").unwrap();
+
+        remove_retired_claim_cache(&root).unwrap();
+        assert!(!cache.exists(), "retired private rows must be removed");
+        remove_retired_claim_cache(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_hold() {
