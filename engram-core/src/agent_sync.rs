@@ -677,6 +677,8 @@ impl StableKeys {
                 out.push(entry.kind as u8);
                 put_bytes(&mut out, &entry.data);
             }
+            // Append uses 0 and records use 3; retired checkout-claim
+            // operations used 1 and 2, which remain reserved.
             DigestRequest::Record {
                 id,
                 signer,
@@ -685,8 +687,6 @@ impl StableKeys {
                 body,
             } => {
                 cap(body.len(), limits::RECORD_DATA_CAP, "body")?;
-                // This byte identifies the request kind: 3 is Record and 0 is
-                // Append. Values 1 and 2 stay reserved for removed Move/Force claims.
                 out.push(3);
                 out.extend_from_slice(*id);
                 out.extend_from_slice(*signer);

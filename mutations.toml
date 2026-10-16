@@ -663,16 +663,8 @@ expect_message = "Error"
 id = "agent-sync-direct-caller-forbidden"
 guards = "A direct caller cannot append identity entries through the service's real dispatch"
 file = "engram-module/src/agent_sync.rs"
-old = '''                && admit(
-                    binding.principal.as_ref(),
-                    binding.scoped,
-                    &request.method,
-                ) =>'''
-new = '''                && (true || admit( // NON-VACUITY BREAK
-                    binding.principal.as_ref(),
-                    binding.scoped,
-                    &request.method,
-                )) =>'''
+old = "&& admit(binding.principal.as_ref(), binding.scoped, &request.method) =>"
+new = "&& (true /* NON-VACUITY BREAK */ || admit(binding.principal.as_ref(), binding.scoped, &request.method)) =>"
 test_file = "engram-module/src/agent_sync.rs"
 runner = "cargo"
 package = "engram-module"
