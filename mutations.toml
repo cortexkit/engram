@@ -3434,6 +3434,34 @@ expect_red = ["session_door::tests::largest_door_calls_fit_daemon_json_body"]
 expect_message = "admit JSON exceeds daemon body limit"
 
 [[control]]
+id = "reply-serialized-body-budget"
+guards = "Reply JSON including wrappers and escaping is refused above the daemon body budget"
+file = "engram-module/src/reply.rs"
+old = "if body.len() <= MAX_BODY_BYTES {"
+new = "if true || body.len() <= MAX_BODY_BYTES { // NON-VACUITY BREAK"
+test_file = "engram-module/src/reply.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["reply::tests::serialized_replies_obey_daemon_frame_budget"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "reply-egress-frame-budget"
+guards = "The final egress check covers replies outside management and internal services"
+file = "engram-module/src/reply.rs"
+old = "if frame.body.len() <= MAX_BODY_BYTES {"
+new = "if true || frame.body.len() <= MAX_BODY_BYTES { // NON-VACUITY BREAK"
+test_file = "engram-module/src/reply.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["reply::tests::egress_refuses_large_replies_and_preserves_routing"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
 id = "session-door-read-is-principal-isolated"
 guards = "Byte-range reads never return another principal's records"
 file = "engram-module/src/session_door.rs"

@@ -454,6 +454,7 @@ pub async fn serve(
             crate::agent_sync::error_body(error),
         ),
     };
+    let (ty, body) = crate::reply::body(ty, &body)?;
     let reply = subc_protocol::Frame::build_with_version(
         frame.header.ver,
         ty,
@@ -461,7 +462,7 @@ pub async fn serve(
         frame.header.channel,
         frame.header.epoch,
         frame.header.corr,
-        serde_json::to_vec(&body).map_err(crate::ModuleError::Json)?,
+        body,
     )
     .map_err(|e| crate::ModuleError::Message(e.to_string()))?;
     crate::send(writer, reply).await

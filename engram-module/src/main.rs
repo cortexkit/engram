@@ -27,6 +27,7 @@ mod export;
 mod fleet;
 mod keystore;
 mod private_data;
+mod reply;
 mod repos;
 mod restore_unit;
 mod session;
@@ -17948,10 +17949,10 @@ async fn send_route_result(
             return send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
         }
     };
-    let body = serde_json::to_vec(&json!({ "result": value })).map_err(ModuleError::Json)?;
+    let (ty, body) = reply::body(FrameType::Response, &json!({ "result": value }))?;
     match Frame::build_with_version(
         ver,
-        FrameType::Response,
+        ty,
         Flags::new(false, Priority::Interactive, false),
         channel,
         epoch,
@@ -17991,10 +17992,10 @@ async fn send_route_error(
             error["stream"] = offset["stream"].clone();
         }
     }
-    let body = serde_json::to_vec(&error).map_err(ModuleError::Json)?;
+    let (ty, body) = reply::body(FrameType::Error, &error)?;
     let frame = Frame::build_with_version(
         ver,
-        FrameType::Error,
+        ty,
         Flags::new(false, Priority::Interactive, false),
         channel,
         epoch,
@@ -18006,6 +18007,7 @@ async fn send_route_error(
 }
 
 async fn send(writer: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), ModuleError> {
+    let frame = reply::bound_frame(frame)?;
     writer
         .send(frame)
         .await

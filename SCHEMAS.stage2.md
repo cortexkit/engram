@@ -4,6 +4,15 @@ All requests are `{ "method": string, "params": object }` on the module
 management route. Responses are `{ "result": object }`; a rejected request
 is a typed route error. Hex strings are lowercase and fixed-width.
 
+All management, `agent-sync`, and `session-door` replies are capped at
+**4,194,283 serialized JSON body bytes**, including `result` wrappers and JSON
+escaping, to fit a 4 MiB daemon frame with its 21-byte header. An oversized
+success or error is replaced with the typed error `response_too_large`, with
+`detail.cap` and `detail.serializedBytes`. No lists or payloads are silently
+truncated. This is a reply refusal, not rollback: a mutating operation may
+already have completed. Narrow a query (for example by session or generation,
+or a smaller page) before retrying; do not blindly repeat a mutation.
+
 ## Session lifecycle
 
 ### `session.admit`
