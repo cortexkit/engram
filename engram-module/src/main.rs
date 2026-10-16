@@ -20,6 +20,7 @@
 
 mod agent_sync;
 mod capture_hold;
+mod capture_manifest;
 mod cloud;
 mod config;
 mod cut_ops;
@@ -4177,7 +4178,7 @@ impl EngramState {
         let planned = discovery.plan.include.iter().map(|entry| {
             json!({"entryId": entry.entry_id, "mechanism": "Filetree", "capturable": true})
         }).collect::<Vec<_>>();
-        let skips = discovery.skips.iter().map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})).collect::<Vec<_>>();
+        let mut skips = discovery.skips.iter().map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})).collect::<Vec<_>>();
         if let Some(module) = fleet
             .iter_mut()
             .find(|module| module["module"] == "engram" && module["status"] == "enrolled")
@@ -4193,6 +4194,14 @@ impl EngramState {
             module["discoverySkips"] = json!(skips);
         } else if !planned.is_empty() {
             fleet.push(json!({"module": "engram", "status": "enrolled", "entries": planned.len(), "capturable": planned.len(), "plannedEntries": planned, "discoverySkips": skips}));
+        }
+        // Discovery cannot see omissions decided after capture. Keep the latest
+        // generation's manifest-size skips visible until another capture replaces it.
+        if let Some(captured) = latest_row
+            .as_ref()
+            .and_then(|row| row.capture_skips.as_ref())
+        {
+            skips.extend(captured.iter().filter(|skip| skip.cause == engram_store::GenerationCaptureSkipCause::ManifestUploadLimit).map(|skip| json!({"entryId": skip.entry_id, "cause": skip.cause.as_str(), "reason": skip.reason})));
         }
 
         // The capture gauge an operator reads at a glance. Three honest states
@@ -12897,6 +12906,19 @@ impl EngramState {
         params: &serde_json::Value,
         capture_cost: &mut Option<engram_core::staging::CaptureCost>,
     ) -> Result<serde_json::Value, (String, String)> {
+        self.backup_run_inner_with_manifest_limit(
+            params,
+            capture_cost,
+            capture_manifest::UPLOAD_LIMIT,
+        )
+    }
+
+    fn backup_run_inner_with_manifest_limit(
+        &self,
+        params: &serde_json::Value,
+        capture_cost: &mut Option<engram_core::staging::CaptureCost>,
+        manifest_upload_limit: u64,
+    ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment_checked()?.is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         }
@@ -13562,48 +13584,14 @@ impl EngramState {
             .collect::<Result<Vec<_>, (String, String)>>()?;
         capture_skips.extend(repo_discovery.skips);
         note_capture_phase(store, "sealing_manifest");
-        // Generation closure: every object this generation will name. The sum
-        // across entries is bounded by what the cloud can accept: the
-        // declaration's 65,536-object cap. An over-cap generation is refused
-        // here, before sealing and before any upload.
-        let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
-        let closure_projection =
-            engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
-                .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
-        // Wire lengths for every distinct payload object, including dedup hits.
-        // PageDb can publish many logical runs into one slab; object accounting
-        // must count that slab once rather than once per manifest DataRef.
-        let mut payload_objects = std::collections::BTreeMap::new();
-        for items in journal.entries.values() {
-            for reference in engram_core::staging::entry_closure(items) {
-                payload_objects
-                    .entry(reference.object_id)
-                    .or_insert(reference);
-            }
-        }
-        let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
-        let mut staged_lengths = Vec::new();
-        let mut staged_bytes = 0u64;
-        let mut staged_accounting_complete = true;
-        for (object_id, reference) in payload_objects {
-            let len = if reference.staged_locally {
-                std::fs::metadata(staging_dir.join(hex16(&object_id)))
-                    .ok()
-                    .map(|metadata| metadata.len())
-            } else {
-                reference.wire_len
-            };
-            match len {
-                Some(len) => staged_lengths.push(len),
-                None => staged_accounting_complete = false,
-            }
-            staged_wire.push((object_id, len.unwrap_or(0)));
-        }
-
-        if staged_accounting_complete {
-            staged_bytes = engram_core::saturation::sum_wire_lengths(&staged_lengths);
-        }
-
+        // Refuse a generation with too many referenced objects before consuming
+        // a sequence number, as before. If manifest size later forces repo entries
+        // out, count the retained objects again for the generation ledger.
+        engram_core::staging::generation_closure_within(
+            &generation_closure_by_entry(&journal, &dedup),
+            closure_limit,
+        )
+        .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         // Reserve the signed identity before building the commit. The same
         // fenced read snapshots the newest surviving parent, while the durable
         // watermark retains sequences of swept generations. A swept manifest
@@ -13674,18 +13662,68 @@ impl EngramState {
                 key_epoch: 0,
                 encoding_id: 1,
             });
-        let (commit, split, _) = engram_core::publish::build_publication(
-            &journal,
-            &dedup,
-            &staged_wire,
-            manifest_object_id,
-            header,
-            &device_key,
-            staging.key_epoch,
-            ts,
-            expected_head,
-        )
-        .map_err(|error| ("publication_invalid".to_string(), error))?;
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: staging.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        // Repo backup is optional. Decide which entries can be published before
+        // deriving durable accounting or a resume plan, so every downstream
+        // inventory describes the same generation as the signed manifest.
+        let (
+            commit,
+            split,
+            manifest_wire,
+            staged_wire,
+            staged_accounting_complete,
+            mut staged_bytes,
+        ) = loop {
+            let (staged_wire, complete, bytes) =
+                capture_manifest::wire_inventory(&journal, &staging_dir);
+            let (commit, split, _) = engram_core::publish::build_publication(
+                &journal,
+                &dedup,
+                &staged_wire,
+                manifest_object_id,
+                header.clone(),
+                &device_key,
+                staging.key_epoch,
+                ts,
+                expected_head.clone(),
+            )
+            .map_err(|error| ("publication_invalid".to_string(), error))?;
+            let plaintext = commit
+                .to_manifest_plaintext(&split.entries)
+                .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
+            let mut nonce = [0u8; 24];
+            fill_random(&mut nonce)?;
+            match capture_manifest::seal(
+                &write_bmk,
+                &manifest_ctx,
+                &nonce,
+                &plaintext,
+                manifest_upload_limit,
+            ) {
+                Ok(wire) => break (commit, split, wire, staged_wire, complete, bytes),
+                Err(engram_core::envelope::EnvelopeError::ManifestExceedsUploadLimit {
+                    sealed_size,
+                    limit,
+                }) if journal.entries.keys().any(|id| id.starts_with("repo/")) => {
+                    let omitted = capture_manifest::drop_repos(&mut journal, &staging_dir);
+                    let dropped = omitted.len();
+                    capture_skips.extend(omitted);
+                    eprintln!("engram: manifest sealed_size={sealed_size} limit={limit}; dropped {dropped} repo entries");
+                }
+                Err(error) => return Err(manifest_seal_refusal(error)),
+            }
+        };
+        let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
+        let closure_projection =
+            engram_core::staging::generation_closure_within(&closure_by_entry, closure_limit)
+                .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         let bmk_epoch0 = ks.bmk_for_epoch(0).ok_or((
             "keystore_corrupt".into(),
             "epoch-zero BMK required for stable entry pseudonyms".into(),
@@ -13752,27 +13790,6 @@ impl EngramState {
             new_bytes: Some(total_new_bytes),
         };
 
-        // Seal the manifest into staging alongside the chunks — it IS
-        // one of the publication's upload objects, and the restore
-        // path reads it back from here until cloud GETs exist.
-        let manifest_plaintext = commit
-            .to_manifest_plaintext(&split.entries)
-            .map_err(|error| ("capture_failed".to_string(), error.to_string()))?;
-        let manifest_ctx = engram_core::envelope::ObjectContext {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            object_id: manifest_object_id,
-            object_type: engram_core::envelope::ObjectType::Manifest,
-            key_epoch: staging.key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        let mut nonce = [0u8; 24];
-        fill_random(&mut nonce)?;
-        // Manifest rides the write epoch (matches manifest_ctx.key_epoch
-        // = staging.key_epoch = write_epoch).
-        let manifest_wire =
-            engram_core::envelope::seal(&write_bmk, &manifest_ctx, &nonce, &manifest_plaintext)
-                .map_err(manifest_seal_refusal)?;
         let manifest_name: String = manifest_object_id
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -13966,7 +13983,11 @@ impl EngramState {
                     "engram: stale dedup plan; recapturing (attempt {attempt}/{}): {message}",
                     MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS
                 );
-                return self.backup_run_inner(&retry_params, capture_cost);
+                return self.backup_run_inner_with_manifest_limit(
+                    &retry_params,
+                    capture_cost,
+                    manifest_upload_limit,
+                );
             }
             Err(error) => return Err(publish_phase_error(error)),
         };
@@ -24674,6 +24695,315 @@ mod tests {
 
     fn register_test_roots(state: &EngramState, roots: Vec<PathBuf>) {
         *state.repo_roots_override.lock().unwrap() = Some(Ok(roots));
+    }
+
+    const SMALL_MANIFEST_LIMIT: u64 = 4 * 1024 + 43;
+
+    fn add_manifest_pressure_repos(path: &std::path::Path, state: &EngramState) -> Vec<String> {
+        let root = path.join("checkout");
+        repos::tests::init_repo(&root, "docs/\nsettings\n");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        // Distinct member digests make the compressed manifest exceed a small
+        // bucket without needing a production-sized fleet or large payloads.
+        for index in 0..400u32 {
+            std::fs::write(root.join(format!("docs/{index}")), index.to_le_bytes()).unwrap();
+        }
+        std::fs::write(root.join("settings"), b"optional repo settings").unwrap();
+        register_test_roots(state, vec![root.clone()]);
+        vec![
+            repos::entry_id(&root, "docs"),
+            repos::file_entry_id(&root, "settings"),
+        ]
+    }
+
+    #[test]
+    fn manifest_limit_fallback_publishes_modules_with_consistent_inventory() {
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((worker, path, state, params)) = upload_retry_fixture([0xc1; 16]) else {
+            return;
+        };
+        let repo_ids = add_manifest_pressure_repos(&path, &state);
+        let run = state
+            .backup_run_inner_with_manifest_limit(&params, &mut None, SMALL_MANIFEST_LIMIT)
+            .expect("repo manifest pressure must not stop module publication");
+        assert_eq!(run["published"], true);
+        assert_eq!(run["entries"], 1);
+        let journal = run_journal(&state, &run);
+        assert_eq!(
+            journal
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["configs/tree"]
+        );
+        assert_eq!(
+            journal
+                .filetree
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["configs/tree"]
+        );
+        let store = state.store.as_ref().unwrap();
+        let row = store
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(row.published);
+        assert_eq!(row.entry_count, 1);
+        let skips = row.capture_skips.as_ref().unwrap();
+        assert_eq!(
+            skips.len(),
+            repo_ids.len(),
+            "every dropped repo needs a manifest_upload_limit skip"
+        );
+        for id in &repo_ids {
+            assert!(
+                skips
+                    .iter()
+                    .any(|skip| &skip.entry_id == id
+                        && skip.cause.as_str() == "manifest_upload_limit"),
+                "every dropped repo needs a manifest_upload_limit skip"
+            );
+        }
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["repoBackup"]["skips"].as_array().unwrap().len(),
+            repo_ids.len()
+        );
+        assert!(status["repoBackup"]["skips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|skip| skip["cause"] == "manifest_upload_limit"));
+        let ks = state.enrollment().unwrap();
+        let dir = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&row.pub_id));
+        let wire = std::fs::read(dir.join(hex16(&row.manifest_object_id))).unwrap();
+        assert!(wire.len() as u64 <= SMALL_MANIFEST_LIMIT);
+        let entries = decode_generation_manifest(&row, &ks, &wire).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.entry_id.as_str())
+                .collect::<Vec<_>>(),
+            ["configs/tree"]
+        );
+        let commit = staged_manifest_commit(&state, &row);
+        let split = engram_core::publish::journal_to_entries(
+            &journal,
+            &engram_core::dedup::DedupMap::default(),
+            row.key_epoch,
+            0,
+        )
+        .unwrap();
+        let plan = journal.publication.as_ref().unwrap();
+        engram_core::publish::validate_reference_inventory(
+            &commit,
+            &entries,
+            &plan.upload_ids,
+            &plan.pin_ids,
+            &split.closure,
+        )
+        .unwrap();
+        assert_eq!(plan.declaration.entries.len(), 1);
+        assert_eq!(
+            plan.declaration,
+            engram_core::publish::publication_declaration(&split, &ks.bmk_for_epoch(0).unwrap())
+                .unwrap()
+        );
+        let by_entry =
+            generation_closure_by_entry(&journal, &engram_core::dedup::DedupMap::default());
+        assert_eq!(row.generation_closure_entries.as_ref().unwrap(), &by_entry);
+        assert_eq!(
+            row.entry_new
+                .as_ref()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["configs/tree"]
+        );
+        let payload_ids = split
+            .closure
+            .values()
+            .flatten()
+            .map(|reference| reference.object_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let map = load_dedup_map(store, &ks).unwrap();
+        assert!(map
+            .rows
+            .values()
+            .all(|value| payload_ids.contains(&value.object_id)));
+        // Rebuild the reuse truth from the published head, including pack members,
+        // rather than trusting only the persisted whole-object cache.
+        let DedupRebuildOutcome::Resolved(rebuilt) = state.rebuild_dedup_map_from_published(
+            store,
+            state.keystore.as_ref().unwrap(),
+            &ks,
+            &row,
+            None,
+            false,
+        ) else {
+            panic!("published module head must rebuild");
+        };
+        assert!(rebuilt
+            .members
+            .keys()
+            .all(|(entry, _)| entry == "configs/tree"));
+        assert!(rebuilt
+            .rows
+            .values()
+            .all(|value| payload_ids.contains(&value.object_id)));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
+    }
+
+    #[test]
+    fn manifest_limit_without_repos_still_refuses_oversized_modules() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let params =
+            json!({"descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true});
+        add_manifest_pressure_repos(&path, &state);
+        let error = state
+            .backup_run_inner_with_manifest_limit(&params, &mut None, 1)
+            .unwrap_err();
+        assert_eq!(
+            error.0, "manifest_exceeds_upload_limit",
+            "oversized modules must still refuse"
+        );
+        assert!(error.1.contains("limit=1"));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
+        assert!(
+            std::fs::read_dir(state.keystore.as_ref().unwrap().data_dir().join("staging"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn manifest_limit_capture_without_repos_is_unchanged() {
+        assert_eq!(
+            capture_manifest::UPLOAD_LIMIT,
+            engram_core::envelope::EDGE_OBJECT_WIRE_LIMIT,
+            "production capture must use the edge upload limit"
+        );
+        assert_eq!(capture_manifest::UPLOAD_LIMIT, 5_242_923);
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let mut params =
+            json!({"descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true});
+        params["testManifestUploadLimit"] = json!(1);
+        let run = state
+            .backup_run_management(&params)
+            .expect("request parameters cannot lower the production manifest limit");
+        let journal = run_journal(&state, &run);
+        assert_eq!(
+            journal
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["configs/tree"]
+        );
+        assert!(run["skipped"].as_array().unwrap().is_empty());
+        assert_eq!(run["uploadObjects"], 2);
+        assert_eq!(run["pinnedObjects"], 0);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn manifest_limit_dropped_repo_objects_are_neither_uploaded_nor_claimed() {
+        use engram_worker_harness::proxy::RecordingProxy;
+        let _kdf_slot = crate::test_support::kdf();
+        let _serial = SESSION_FIX_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((mut worker, path, state, mut params)) = upload_retry_fixture([0xc2; 16]) else {
+            return;
+        };
+        add_manifest_pressure_repos(&path, &state);
+        let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+        params["workerUrl"] = json!(proxy.url());
+        let run = state
+            .backup_run_inner_with_manifest_limit(&params, &mut None, SMALL_MANIFEST_LIMIT)
+            .expect("repo manifest pressure must not stop module publication");
+        assert_eq!(run["published"], true);
+        let journal = run_journal(&state, &run);
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(run["generation"].as_u64().unwrap()))
+            .unwrap()
+            .unwrap();
+        // Derive the allowed payloads from the module entry alone, not from the
+        // publication's upload inventory, which is the behavior under test.
+        let mut allowed = engram_core::staging::entry_closure(&journal.entries["configs/tree"])
+            .map(|reference| hex16(&reference.object_id))
+            .collect::<std::collections::BTreeSet<_>>();
+        allowed.insert(hex16(&row.manifest_object_id));
+        let requests = proxy.take_requests();
+        let received = requests
+            .iter()
+            .filter(|request| request.method == "PUT" && request.path.starts_with("/o/"))
+            .map(|request| request.path.trim_start_matches("/o/").to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(received, allowed, "repo-only object was uploaded");
+        assert_eq!(
+            run["cloud"]["reservedBytes"], run["stagedBytes"],
+            "reservation must charge only the published module generation"
+        );
+        drop(proxy);
+        // Claiming a fresh object creates its v2_objects row even before PUT.
+        // Inspect all such rows, so a claimed-but-never-uploaded repo object
+        // cannot hide behind a clean list of received PUT requests.
+        let ks = state.enrollment().unwrap();
+        let objects = worker
+            .account_rows(
+                ks.account_id,
+                "SELECT lower(hex(object_id)) FROM v2_objects ORDER BY object_id",
+            )
+            .unwrap();
+        let claimed = objects
+            .into_iter()
+            .map(|row| row[0].clone().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(claimed, allowed, "repo-only object was claimed");
+        let reservations = worker
+            .account_rows(
+                ks.account_id,
+                &format!(
+                    "SELECT bytes FROM v2_reservations WHERE pub_id = X'{}'",
+                    hex16(&row.pub_id)
+                ),
+            )
+            .unwrap();
+        assert_eq!(reservations, vec![vec![Some(row.staged_bytes.to_string())]]);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(worker);
     }
 
     #[cfg(unix)]

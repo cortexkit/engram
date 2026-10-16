@@ -4147,3 +4147,73 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["repos::tests::untracked_or_invalid_declarations_reject_only_the_repo"]
 expect_message = "RepoUntrackedInclude"
+
+[[control]]
+id = "manifest-repo-fallback"
+guards = "An oversized manifest drops optional repo entries and publishes the module generation"
+file = "engram-module/src/main.rs"
+old = '''if journal.entries.keys().any(|id| id.starts_with("repo/")) =>'''
+new = '''if false /* NON-VACUITY BREAK */ && journal.entries.keys().any(|id| id.starts_with("repo/")) =>'''
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::manifest_limit_fallback_publishes_modules_with_consistent_inventory"]
+expect_message = "repo manifest pressure must not stop module publication"
+
+[[control]]
+id = "manifest-repo-omission-skips"
+guards = "Every repo entry omitted for manifest size has a durable manifest_upload_limit skip"
+file = "engram-module/src/main.rs"
+old = "                    capture_skips.extend(omitted);"
+new = "                    let _ = omitted; // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::manifest_limit_fallback_publishes_modules_with_consistent_inventory"]
+expect_message = "every dropped repo needs a manifest_upload_limit skip"
+
+[[control]]
+id = "manifest-module-size-refusal"
+guards = "A module manifest still over the limit after dropping repos refuses as before"
+file = "engram-module/src/capture_manifest.rs"
+old = "    if wire.len() as u64 > limit {"
+new = "    if wire.len() as u64 > limit && limit != 1 { // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::manifest_limit_without_repos_still_refuses_oversized_modules"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "manifest-production-edge-limit"
+guards = "A repo-free production capture retains the fixed edge upload limit and ignores request knobs"
+file = "engram-module/src/capture_manifest.rs"
+old = "pub(crate) const UPLOAD_LIMIT: u64 = envelope::EDGE_OBJECT_WIRE_LIMIT;"
+new = "pub(crate) const UPLOAD_LIMIT: u64 = 0; // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::manifest_limit_capture_without_repos_is_unchanged"]
+expect_message = "production capture must use the edge upload limit"
+
+[[control]]
+id = "manifest-repo-no-objects"
+guards = "Repo-only objects cannot appear in the real Worker's uploads or claims after manifest fallback"
+file = "engram-module/src/capture_manifest.rs"
+old = "    if wire.len() as u64 > limit {"
+new = "    if false && wire.len() as u64 > limit { // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::manifest_limit_dropped_repo_objects_are_neither_uploaded_nor_claimed"]
+expect_message = "repo-only object was uploaded"
