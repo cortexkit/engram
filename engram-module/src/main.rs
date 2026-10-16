@@ -35,7 +35,13 @@ mod session;
 mod session_door;
 mod signals;
 
-use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
+use std::{
+    error::Error,
+    ffi::OsString,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -2125,7 +2131,7 @@ struct EngramState {
     /// lock discipline: insert/remove/scan only, never held across work.
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
     session_lane: std::sync::Mutex<std::collections::HashMap<[u8; 16], Arc<std::sync::Mutex<()>>>>,
-    agent_claims: agent_sync::LocalClaims,
+    agent_sync_chain: agent_sync::ChainCache,
     agent_records: agent_sync::LocalRecords,
     agent_routes: std::sync::Mutex<std::collections::HashMap<u16, agent_sync::Binding>>,
 }
@@ -2150,7 +2156,7 @@ impl Default for EngramState {
             consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32::new(0),
             in_flight_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_lane: Default::default(),
-            agent_claims: Default::default(),
+            agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
         }
@@ -16341,6 +16347,9 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     // The caller holds the run guard and no scheduler has started, so no
     // capture, publish or restore can run while pending journal entries are
     // reconciled with the filesystem.
+    if let Some(kf) = state.keystore.as_ref() {
+        remove_retired_claim_cache(&kf.data_dir())?;
+    }
     for path in state.reclaim_preinstall_restore_work_dirs() {
         eprintln!(
             "engram: boot reclaim removed pre-install restore work {}",
@@ -16449,6 +16458,26 @@ fn boot_recovery(state: &EngramState) -> Result<(), ModuleError> {
     Ok(())
 }
 
+fn remove_retired_claim_cache(data_dir: &Path) -> Result<(), ModuleError> {
+    // Checkout state now lives in opaque versioned records cached under
+    // `records/`, so remove the old private `claims/` files to avoid stale state.
+    let path = data_dir.join("claims");
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => eprintln!(
+            "engram: boot removed retired claim cache {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ModuleError::Message(format!(
+                "remove retired claim cache {}: {error}",
+                path.display()
+            )))
+        }
+    }
+    Ok(())
+}
+
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
@@ -16504,7 +16533,7 @@ where
         capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         session_lane: Default::default(),
-        agent_claims: Default::default(),
+        agent_sync_chain: Default::default(),
         agent_records: Default::default(),
         agent_routes: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
@@ -18373,6 +18402,23 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_removes_retired_claim_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "engram-retired-claims-{}-{}",
+            std::process::id(),
+            hex_bytes(&engram_core::agent_sync::fresh_nonce().unwrap())
+        ));
+        let cache = root.join("claims");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("old-private-row.json"), b"private").unwrap();
+
+        remove_retired_claim_cache(&root).unwrap();
+        assert!(!cache.exists(), "retired private rows must be removed");
+        remove_retired_claim_cache(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn page_db_capture_log_line_names_the_entry_pages_copied_ranges_zeroed_and_read_hold() {
@@ -28401,7 +28447,7 @@ mod tests {
                 capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
                 session_lane: Default::default(),
-                agent_claims: Default::default(),
+                agent_sync_chain: Default::default(),
                 agent_records: Default::default(),
                 agent_routes: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),

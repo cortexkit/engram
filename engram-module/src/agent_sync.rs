@@ -1,22 +1,16 @@
-//! Caller-facing identity log, claims and opaque records. A claim-mutation receipt
-//! records the mutation's outcome, not who holds the claim; ownership comes from
-//! the verified claim state.
+//! Caller-facing identity log and opaque records.
 mod records;
 use engram_core::agent_sync::{self as wire, *};
 pub use records::LocalRecords;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 pub const SERVICE_ID: &str = "agent-sync";
 pub const METHODS: &[&str] = &[
     "identity_log.append",
     "identity_log.read",
-    "claim.read",
-    "claim.move",
-    "claim.force",
     "record.read",
     "record.read_many",
     "record.cas",
@@ -31,10 +25,7 @@ pub const REFUSALS: &[&str] = &[
     "not_member",
     "unavailable",
     "head_moved",
-    "epoch_moved",
     "version_moved",
-    "not_holder",
-    "invalid_target",
     "id_reused",
     "control_head_stale",
 ];
@@ -83,23 +74,10 @@ fn capped(v: &Value, field: &str, cap: usize) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Principals come only from the daemon's route binding, never from params.
-const CLAIM_CALLERS: &[(&str, &str)] = &[
-    ("agent:", "prefrontal-core"),
-    ("role:connector_home", "plexus"),
-];
-pub fn admit(
-    principal: Option<&subc_protocol::Principal>,
-    scoped: bool,
-    method: &str,
-    subject: Option<&str>,
-) -> bool {
+pub fn admit(principal: Option<&subc_protocol::Principal>, scoped: bool, method: &str) -> bool {
     let Some(principal) = principal else {
         return false;
     };
-    if method == "claim.read" {
-        return true;
-    }
     if scoped {
         return false;
     }
@@ -108,72 +86,13 @@ pub fn admit(
     };
     let expected = if method.starts_with("identity_log.") || method.starts_with("record.") {
         Some("entorhinal")
-    } else if matches!(method, "claim.move" | "claim.force") {
-        subject.and_then(|s| {
-            CLAIM_CALLERS.iter().find_map(|(pattern, principal)| {
-                let matches = if pattern.ends_with(':') {
-                    s.strip_prefix(pattern).is_some_and(|id| !id.is_empty())
-                } else {
-                    s == *pattern
-                };
-                matches.then_some(*principal)
-            })
-        })
     } else {
         None
     };
     expected == Some(module_id.as_str())
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Ownership {
-    Held {
-        epoch: u64,
-    },
-    Released {
-        epoch: u64,
-    },
-    ReleasePending {
-        epoch: u64,
-        request_id: [u8; 16],
-    },
-    #[default]
-    NotHeld,
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Record {
-    ownership: Ownership,
-    floor: u64,
-    confirmed_at: Option<u64>,
-    view: Option<Value>,
-}
-impl Record {
-    fn held(&self) -> bool {
-        matches!(self.ownership, Ownership::Held { .. })
-    }
-}
-
-/// The one verdict a fence needs, derived here so no caller re-derives it:
-/// an absent claim (epoch 0) has `held_here: false` too, so a caller keying on
-/// `held_here` alone would stop every agent that was never claimed. A move this
-/// machine has dispatched also reads as held elsewhere, which is the safe side.
-fn mark_held_elsewhere(view: &mut Value) {
-    let claimed = view["epoch"].as_u64().unwrap_or(0) >= 1;
-    let here = view["held_here"].as_bool().unwrap_or(false);
-    view["held_elsewhere"] = json!(claimed && !here);
-}
-
-/// A short lock protects local read/modify/durable-write, never a network call.
-#[derive(Default)]
-pub struct LocalClaims {
-    lane: Mutex<()>,
-    /// The account's control chain as last read from the cloud. Every read
-    /// and claim verifies against the whole chain, which only ever grows, so
-    /// each call fetches just the records past the cached tail.
-    chain: ChainCache,
-}
-
+/// The verified control-chain tail shared by identity-log and record calls.
 #[derive(Default)]
 pub struct ChainCache(Mutex<Option<CachedChain>>);
 
@@ -264,147 +183,6 @@ impl VerifiedChain {
         })
     }
 }
-impl LocalClaims {
-    fn path(root: &Path, row: &[u8; 32]) -> PathBuf {
-        root.join("claims").join(format!("{}.json", hex(row)))
-    }
-    fn load(root: &Path, row: &[u8; 32]) -> Result<Record> {
-        match std::fs::read(Self::path(root, row)) {
-            Ok(data) => serde_json::from_slice(&data).map_err(|_| refusal("unavailable")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
-            Err(_) => Err(refusal("unavailable")),
-        }
-    }
-    fn update<T>(
-        &self,
-        root: &Path,
-        row: &[u8; 32],
-        epoch: u64,
-        change: impl FnOnce(&mut Record) -> Result<T>,
-    ) -> Result<T> {
-        let _guard = self.lane.lock().map_err(|_| refusal("unavailable"))?;
-        let mut record = Self::load(root, row)?;
-        let result = change(&mut record)?;
-        record.floor = record.floor.max(epoch);
-        let path = Self::path(root, row);
-        let dir = path.parent().ok_or_else(|| refusal("unavailable"))?;
-        let persist = || -> std::io::Result<()> {
-            use std::io::Write;
-            // Every directory created on the way is owner-only, not just the
-            // last one; the claim records name which device holds an agent.
-            engram_core::private_fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            }
-            // A fresh temporary name per write: a fixed one is shared by any
-            // other writer of the same row, and one writer's rename would then
-            // publish the other's half-written file.
-            let mut nonce = [0u8; 8];
-            getrandom::getrandom(&mut nonce)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), hex(&nonce)));
-            let written = (|| {
-                let mut file = engram_core::private_fs::open_options()
-                    .create_new(true)
-                    .open(&temp)?;
-                file.write_all(&serde_json::to_vec(&record)?)?;
-                file.sync_all()?;
-                std::fs::rename(&temp, &path)
-            })();
-            if written.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            written?;
-            #[cfg(unix)]
-            std::fs::File::open(dir)?.sync_all()?;
-            Ok(())
-        };
-        persist().map_err(|_| refusal("unavailable"))?;
-        Ok(result)
-    }
-    fn cached(&self, root: &Path, row: &[u8; 32]) -> Result<Value> {
-        let _guard = self.lane.lock().map_err(|_| refusal("unavailable"))?;
-        let record = Self::load(root, row)?;
-        let mut view = record
-            .view
-            .clone()
-            .unwrap_or(json!({"absent":true,"epoch":0}));
-        view["held_here"] = json!(record.held());
-        mark_held_elsewhere(&mut view);
-        view["source"] = json!("cached");
-        view["confirmed_at"] = json!(record.confirmed_at);
-        Ok(view)
-    }
-    /// Mark a move away from this device as in flight, and return what the
-    /// record held before, for `refused` to put back.
-    fn pending(
-        &self,
-        root: &Path,
-        row: &[u8; 32],
-        epoch: u64,
-        request_id: [u8; 16],
-    ) -> Result<Ownership> {
-        self.update(root, row, epoch, |r| {
-            let previous = r.ownership.clone();
-            // A stale attempt must not replace a newer unresolved release.
-            if !matches!(r.ownership, Ownership::ReleasePending { epoch: n, .. } if n > epoch) {
-                r.ownership = Ownership::ReleasePending { epoch, request_id };
-            }
-            Ok(previous)
-        })
-    }
-    /// The cloud answered this move with a refusal, so it did not apply: put
-    /// back what the record held before it, unless a later attempt has since
-    /// replaced the pending mark. Left in place, the mark would read as "held
-    /// elsewhere" for a claim this device still holds.
-    fn refused(
-        &self,
-        root: &Path,
-        row: &[u8; 32],
-        request_id: [u8; 16],
-        previous: Ownership,
-    ) -> Result<()> {
-        self.update(root, row, 0, |r| {
-            if matches!(r.ownership, Ownership::ReleasePending { request_id: pending, .. } if pending == request_id)
-            {
-                r.ownership = previous;
-            }
-            Ok(())
-        })
-    }
-    fn outcome(&self, root: &Path, row: &[u8; 32], epoch: u64, request_id: [u8; 16]) -> Result<()> {
-        self.update(root,row,epoch,|r| {
-            if !matches!(r.ownership, Ownership::ReleasePending { request_id: pending, .. } if pending != request_id) {
-                r.ownership = Ownership::Released { epoch };
-            }
-            Ok(())
-        })
-    }
-    fn confirmed(
-        &self,
-        root: &Path,
-        row: &[u8; 32],
-        epoch: u64,
-        here: bool,
-        mut view: Value,
-    ) -> Result<Value> {
-        self.update(root,row,epoch,|r| {
-            if epoch < r.floor { return Err(refusal("verify_failed")); }
-            let pending = matches!(r.ownership, Ownership::ReleasePending { epoch: n, .. } if epoch <= n && here);
-            if !pending { r.ownership = if here { Ownership::Held { epoch } } else { Ownership::NotHeld }; }
-            r.confirmed_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
-            view["held_here"] = json!(r.held());
-            mark_held_elsewhere(&mut view);
-            view["source"] = json!("cloud");
-            view["confirmed_at"] = json!(r.confirmed_at);
-            r.view = Some(view.clone());
-            Ok(view)
-        })
-    }
-}
-
 pub trait Transport {
     fn request(&self, path: &str, body: Option<Vec<u8>>) -> Result<Value>;
     fn chain(&self) -> Result<Vec<engram_core::control::ControlRecord>>;
@@ -418,7 +196,6 @@ pub trait Transport {
 pub struct Context<'a> {
     pub ks: &'a crate::keystore::Keystore,
     pub root: &'a Path,
-    pub local: &'a LocalClaims,
     pub records: &'a LocalRecords,
 }
 impl Context<'_> {
@@ -481,7 +258,6 @@ impl Context<'_> {
                 Context {
                     ks: &ks,
                     root: self.root,
-                    local: self.local,
                     records: self.records,
                 }
                 .execute_once(transport, method, params)
@@ -537,7 +313,6 @@ impl Context<'_> {
                         return Context {
                             ks: &ks,
                             root: self.root,
-                            local: self.local,
                             records: self.records,
                         }
                         .execute_prepared(transport, method, params, true);
@@ -651,176 +426,11 @@ impl Context<'_> {
                 }
                 Ok(json!({"head":head,"entries":entries}))
             }
-            "claim.read" | "claim.move" | "claim.force" => {
-                let subject = Subject::parse(text(params, "subject")?).map_err(|_| invalid())?;
-                let row_key = self.stable()?.row_key(&subject);
-                let result = self.claim(transport, method, params, &row_key, prepared);
-                result.map_err(|mut e| {
-                    e["subject"] = json!(subject.as_str());
-                    e
-                })
-            }
             "record.read" | "record.read_many" | "record.cas" => {
                 self.record(transport, method, params, prepared)
             }
             _ => Err(invalid()),
         }
-    }
-    fn claim(
-        &self,
-        transport: &dyn Transport,
-        method: &str,
-        params: &Value,
-        row_key: &[u8; 32],
-        prepared: bool,
-    ) -> Result<Value> {
-        if method == "claim.read" {
-            let reply = match transport.request(&format!("claim/{}", hex(row_key)), None) {
-                Err(e) if e["error"] == "unavailable" => {
-                    return self.local.cached(self.root, row_key)
-                }
-                other => other?,
-            };
-            let epoch = number(&reply, "epoch")?;
-            if epoch == 0 {
-                return self.local.confirmed(
-                    self.root,
-                    row_key,
-                    0,
-                    false,
-                    json!({"absent":true,"epoch":0}),
-                );
-            }
-            let envelope = Envelope::decode_claim(&bytes(&reply, "envelope")?).map_err(crypto)?;
-            let chain = match transport.chain() {
-                Err(e) if e["error"] == "unavailable" => {
-                    return self.local.cached(self.root, row_key)
-                }
-                other => other?,
-            };
-            let common = envelope.header.common();
-            let heads = BTreeSet::from([self.ks.control_head, common.control_head]);
-            self.verify(&envelope, &VerifiedChain::replay(&chain, &heads)?)?;
-            let Header::Claim {
-                common,
-                row_key: signed_row,
-                kind,
-                epoch: signed_epoch,
-                holder,
-            } = &envelope.header
-            else {
-                return Err(refusal("verify_failed"));
-            };
-            if signed_row != row_key || *signed_epoch != epoch {
-                return Err(refusal("verify_failed"));
-            }
-            let payload = open_claim(&envelope, |e| self.ks.bmk_for_epoch(e)).map_err(crypto)?;
-            let mut view = json!({"epoch":epoch,"holder":hex(holder),"signer":hex(&common.signer),"kind":match kind { ClaimKind::Move => "move", ClaimKind::Force => "force" },"cut":hex(&payload.cut),"key_id":{"family":"bmk","epoch":common.key_id.epoch}});
-            if let Some(reason) = payload.reason {
-                view["reason"] = json!(reason);
-            }
-            return self.local.confirmed(
-                self.root,
-                row_key,
-                epoch,
-                *holder == self.ks.device_pseudonym,
-                view,
-            );
-        }
-        let request_id = id(params, "request_id")?;
-        // "self" names this member, so a caller taking a claim for itself never
-        // has to learn, store or copy its own device pseudonym.
-        let holder = if params["to_device"] == "self" {
-            self.ks.device_pseudonym
-        } else {
-            id(params, "to_device")?
-        };
-        let expected_epoch = number(params, "expected_epoch")?;
-        let kind = if method == "claim.move" {
-            ClaimKind::Move
-        } else {
-            ClaimKind::Force
-        };
-        let cut = capped(params, "cut", limits::CUT_CAP)?;
-        let reason = if kind == ClaimKind::Force {
-            Some(text(params, "reason")?.to_owned())
-        } else {
-            None
-        };
-        let payload = ClaimPayload { cut, reason };
-        let digest = self
-            .stable()?
-            .request_digest(&DigestRequest::Claim {
-                id: &request_id,
-                signer: &self.ks.device_pseudonym,
-                expected_epoch,
-                row_key,
-                holder: &holder,
-                kind,
-                payload: &payload,
-            })
-            .map_err(crypto)?;
-        if !prepared {
-            if let Some(ks) = transport.prepare()? {
-                return Context {
-                    ks: &ks,
-                    root: self.root,
-                    local: self.local,
-                    records: self.records,
-                }
-                .execute_prepared(transport, method, params, true);
-            }
-        }
-        let envelope = seal_claim(
-            Header::Claim {
-                common: self.common()?,
-                row_key: *row_key,
-                kind,
-                epoch: expected_epoch.checked_add(1).ok_or_else(invalid)?,
-                holder,
-            },
-            &payload,
-            &self
-                .ks
-                .write_key()
-                .ok_or_else(|| refusal("key_unavailable"))?
-                .1,
-            &ed25519_dalek::SigningKey::from_bytes(&self.ks.device_seed),
-        )
-        .map_err(crypto)?;
-        let previous = if kind == ClaimKind::Move && holder != self.ks.device_pseudonym {
-            Some(
-                self.local
-                    .pending(self.root, row_key, expected_epoch, request_id)?,
-            )
-        } else {
-            None
-        };
-        let reply = transport.request(
-            "claim/change",
-            Some(
-                MutationRequest {
-                    request_id,
-                    digest,
-                    envelope,
-                }
-                .encode(),
-            ),
-        );
-        let reply = match (reply, previous) {
-            // `unavailable` is the one answer that leaves the outcome unknown
-            // (a lost reply), so only it keeps the pending mark; every other
-            // refusal is the cloud's verdict that the move did not apply.
-            (Err(error), Some(previous)) if error["error"] != "unavailable" => {
-                self.local
-                    .refused(self.root, row_key, request_id, previous)?;
-                return Err(error);
-            }
-            (reply, _) => reply?,
-        };
-        let epoch = number(&reply, "epoch")?;
-        self.local.outcome(self.root, row_key, epoch, request_id)?;
-        Ok(json!({"epoch":epoch}))
     }
 }
 
@@ -910,12 +520,11 @@ pub fn execute(state: &crate::EngramState, method: &str, params: &Value) -> Resu
         ks: &ks,
         kf,
         target: std::cell::OnceCell::new(),
-        chain: &state.agent_claims.chain,
+        chain: &state.agent_sync_chain,
     };
     Context {
         ks: &ks,
         root: &kf.data_dir(),
-        local: &state.agent_claims,
         records: &state.agent_records,
     }
     .execute(&transport, method, params)
@@ -985,13 +594,12 @@ fn cut_cloud<T>(
         ks: &ks,
         kf,
         target: std::cell::OnceCell::new(),
-        chain: &state.agent_claims.chain,
+        chain: &state.agent_sync_chain,
     };
     let prepared = transport.prepare()?;
     let context = Context {
         ks: prepared.as_ref().unwrap_or(&ks),
         root: &kf.data_dir(),
-        local: &state.agent_claims,
         records: &state.agent_records,
     };
     match operation(&context, &transport) {
@@ -1084,13 +692,13 @@ pub async fn serve(
     let result = match (binding, request) {
         (Some(binding), Some(request))
             if binding.epoch == frame.header.epoch
-                && METHODS.contains(&request.method.as_str())
-                && admit(
-                    binding.principal.as_ref(),
-                    binding.scoped,
-                    &request.method,
-                    request.params["subject"].as_str(),
-                ) =>
+                && !METHODS.contains(&request.method.as_str()) =>
+        {
+            Err(invalid())
+        }
+        (Some(binding), Some(request))
+            if binding.epoch == frame.header.epoch
+                && admit(binding.principal.as_ref(), binding.scoped, &request.method) =>
         {
             let state = std::sync::Arc::clone(state);
             tokio::task::spawn_blocking(move || execute(&state, &request.method, &request.params))
@@ -1121,6 +729,7 @@ pub async fn serve(
 mod tests {
     use super::*;
     use engram_core::control::{record_hash, sign_record, ControlRecord, RecordBody};
+    use std::path::PathBuf;
     pub(super) struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
@@ -1145,7 +754,6 @@ mod tests {
         pub(super) dir: TempDir,
         pub(super) ks: crate::keystore::Keystore,
         pub(super) chain: Vec<ControlRecord>,
-        pub(super) local: LocalClaims,
         pub(super) records: LocalRecords,
     }
     impl Fixture {
@@ -1190,7 +798,6 @@ mod tests {
                 dir: TempDir::new(),
                 ks,
                 chain: vec![genesis],
-                local: LocalClaims::default(),
                 records: LocalRecords::default(),
             }
         }
@@ -1198,34 +805,8 @@ mod tests {
             Context {
                 ks: &self.ks,
                 root: self.dir.path(),
-                local: &self.local,
                 records: &self.records,
             }
-        }
-        fn row(&self) -> [u8; 32] {
-            self.context()
-                .stable()
-                .unwrap()
-                .row_key(&Subject::parse("agent:test").unwrap())
-        }
-        pub(super) fn claim(&self, epoch: u64, holder: [u8; 16]) -> Value {
-            let envelope = seal_claim(
-                Header::Claim {
-                    common: self.context().common().unwrap(),
-                    row_key: self.row(),
-                    kind: ClaimKind::Force,
-                    epoch,
-                    holder,
-                },
-                &ClaimPayload {
-                    cut: vec![8],
-                    reason: Some("take".into()),
-                },
-                &[5; 32],
-                &ed25519_dalek::SigningKey::from_bytes(&[4; 32]),
-            )
-            .unwrap();
-            json!({"epoch":epoch,"envelope":hex(&envelope.encode())})
         }
     }
     type RequestHook<'a> = dyn Fn(&str, Option<Vec<u8>>) -> Result<Value> + 'a;
@@ -1331,50 +912,43 @@ mod tests {
     }
     #[test]
     fn stale_control_head_resyncs_and_rebuilds_once() {
-        for method in ["identity_log.append", "claim.force", "claim.move"] {
-            let f = Fixture::new();
-            let kf = crate::keystore::KeystoreFile::new(f.dir.path());
-            kf.store_recovered(&f.ks).unwrap();
-            let calls = std::cell::Cell::new(0);
-            let first_digest = std::cell::Cell::new([0; 32]);
-            let transport = ResyncStub {
-                kf,
-                resyncs: std::cell::Cell::new(0),
-                inner: Stub {
-                    chain: &f.chain,
-                    request: Box::new(|_, body| {
-                        let request = MutationRequest::decode(
-                            &body.unwrap(),
-                            method != "identity_log.append",
-                        )
-                        .unwrap();
-                        request.envelope.verify_signature().unwrap();
-                        calls.set(calls.get() + 1);
-                        if calls.get() == 1 {
-                            assert_eq!(
-                                request.envelope.header.common().control_head,
-                                f.ks.control_head
-                            );
-                            first_digest.set(request.digest);
-                            Err(refusal("control_head_stale"))
-                        } else {
-                            assert_eq!(request.envelope.header.common().control_head, [8; 32]);
-                            assert_eq!(request.envelope.header.common().control_seq, 1);
-                            assert_eq!(request.digest, first_digest.get());
-                            Ok(json!({"position":1,"epoch":1}))
-                        }
-                    }),
-                },
-            };
-            let params = if method == "identity_log.append" {
-                json!({"expected_head":0,"entry_id":hex(&[9;16]),"entry":{"kind":"change","data":"07"}})
-            } else {
-                change(method, 0, 9, [2; 16])
-            };
-            assert!(f.context().execute(&transport, method, &params).is_ok());
-            assert_eq!(calls.get(), 2);
-            assert_eq!(transport.resyncs.get(), 1);
-        }
+        let f = Fixture::new();
+        let kf = crate::keystore::KeystoreFile::new(f.dir.path());
+        kf.store_recovered(&f.ks).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let first_digest = std::cell::Cell::new([0; 32]);
+        let transport = ResyncStub {
+            kf,
+            resyncs: std::cell::Cell::new(0),
+            inner: Stub {
+                chain: &f.chain,
+                request: Box::new(|_, body| {
+                    let request = MutationRequest::decode(&body.unwrap()).unwrap();
+                    request.envelope.verify_signature().unwrap();
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        assert_eq!(
+                            request.envelope.header.common().control_head,
+                            f.ks.control_head
+                        );
+                        first_digest.set(request.digest);
+                        Err(refusal("control_head_stale"))
+                    } else {
+                        assert_eq!(request.envelope.header.common().control_head, [8; 32]);
+                        assert_eq!(request.envelope.header.common().control_seq, 1);
+                        assert_eq!(request.digest, first_digest.get());
+                        Ok(json!({"position":1}))
+                    }
+                }),
+            },
+        };
+        let params = json!({"expected_head":0,"entry_id":hex(&[9;16]),"entry":{"kind":"change","data":"07"}});
+        assert!(f
+            .context()
+            .execute(&transport, "identity_log.append", &params)
+            .is_ok());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(transport.resyncs.get(), 1);
     }
     #[test]
     fn token_mint_resync_is_used_before_sealing() {
@@ -1387,7 +961,7 @@ mod tests {
                 Ok(kf.load().unwrap())
             }
             fn request(&self, _: &str, body: Option<Vec<u8>>) -> Result<Value> {
-                let request = MutationRequest::decode(&body.unwrap(), false).unwrap();
+                let request = MutationRequest::decode(&body.unwrap()).unwrap();
                 assert_eq!(request.envelope.header.common().control_head, [8; 32]);
                 assert_eq!(request.envelope.header.common().control_seq, 1);
                 Ok(json!({"position":1}))
@@ -1408,7 +982,7 @@ mod tests {
         );
     }
     #[test]
-    fn second_stale_control_head_is_surfaced() {
+    fn second_stale_identity_head_is_surfaced() {
         let f = Fixture::new();
         let kf = crate::keystore::KeystoreFile::new(f.dir.path());
         kf.store_recovered(&f.ks).unwrap();
@@ -1428,24 +1002,14 @@ mod tests {
             f.context()
                 .execute(
                     &transport,
-                    "claim.force",
-                    &change("claim.force", 0, 9, [2; 16])
+                    "identity_log.append",
+                    &json!({"expected_head":0,"entry_id":hex(&[9;16]),"entry":{"kind":"change","data":"07"}})
                 )
                 .unwrap_err()["error"],
             "control_head_stale"
         );
         assert_eq!(calls.get(), 2);
         assert_eq!(transport.resyncs.get(), 1);
-    }
-    fn read() -> Value {
-        json!({"subject":"agent:test"})
-    }
-    fn change(method: &str, expected_epoch: u64, request: u8, holder: [u8; 16]) -> Value {
-        let mut p = json!({"subject":"agent:test","expected_epoch":expected_epoch,"request_id":hex(&[request;16]),"to_device":hex(&holder),"cut":"08"});
-        if method == "claim.force" {
-            p["reason"] = json!("take");
-        }
-        p
     }
     #[test]
     fn caller_check_uniform_policy() {
@@ -1455,58 +1019,28 @@ mod tests {
         let direct: subc_protocol::Principal =
             serde_json::from_value(json!({"kind":"direct"})).unwrap();
         for method in METHODS {
-            assert!(!admit(None, false, method, Some("agent:test")));
-            assert_eq!(
-                admit(Some(&direct), false, method, Some("agent:test")),
-                *method == "claim.read"
-            );
+            assert!(!admit(None, false, method));
+            assert!(!admit(Some(&direct), false, method));
         }
         assert!(admit(
             Some(&reserved("entorhinal")),
             false,
             "identity_log.append",
-            None
         ));
         assert!(!admit(
             Some(&reserved("prefrontal-core")),
             false,
             "identity_log.append",
-            None
-        ));
-        assert!(admit(
-            Some(&reserved("prefrontal-core")),
-            false,
-            "claim.move",
-            Some("agent:test")
-        ));
-        assert!(!admit(
-            Some(&reserved("entorhinal")),
-            false,
-            "claim.move",
-            Some("agent:test")
-        ));
-        assert!(admit(
-            Some(&reserved("plexus")),
-            false,
-            "claim.force",
-            Some("role:connector_home")
-        ));
-        assert!(!admit(
-            Some(&reserved("prefrontal-core")),
-            false,
-            "claim.force",
-            Some("role:connector_home")
         ));
         assert!(!admit(
             Some(&reserved("entorhinal")),
             true,
-            "identity_log.read",
-            None
+            "identity_log.read"
         ));
-        assert!(admit(Some(&direct), true, "claim.read", None));
+        assert!(!admit(Some(&reserved("entorhinal")), false, "claim.read"));
     }
     #[tokio::test]
-    async fn direct_caller_cannot_append_or_move() {
+    async fn direct_caller_is_denied_and_removed_claim_method_is_unknown() {
         let state = std::sync::Arc::new(crate::EngramState::default());
         state.agent_routes.lock().unwrap().insert(
             9,
@@ -1517,31 +1051,41 @@ mod tests {
                 scoped: false,
             },
         );
-        for method in ["identity_log.append", "claim.move"] {
-            let frame = subc_protocol::Frame::build(
-                subc_protocol::FrameType::Request,
-                subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
-                9,
-                1,
-                42,
-                serde_json::to_vec(&json!({"method":method,"params":{"subject":"agent:test"}}))
-                    .unwrap(),
-            )
-            .unwrap();
-            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-            serve(frame, &tx, &state).await.unwrap();
-            let reply = rx.try_recv().expect("direct caller receives a refusal");
-            assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
-            let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-            assert_eq!(
-                error.code, "caller_forbidden",
-                "direct {method} must stop at caller authorization"
-            );
-            assert!(
-                rx.try_recv().is_err(),
-                "refusal cannot also produce a result"
-            );
-        }
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+            9,
+            1,
+            42,
+            serde_json::to_vec(&json!({"method":"identity_log.append","params":{}})).unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        serve(frame, &tx, &state).await.unwrap();
+        let reply = rx.try_recv().expect("direct caller receives a refusal");
+        assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "caller_forbidden");
+
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+            9,
+            1,
+            43,
+            serde_json::to_vec(&json!({"method":"claim.read","params":{"subject":"agent:test"}}))
+                .unwrap(),
+        )
+        .unwrap();
+        serve(frame, &tx, &state).await.unwrap();
+        let reply = rx.try_recv().expect("removed method receives a refusal");
+        assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "invalid_request");
+        assert!(
+            rx.try_recv().is_err(),
+            "refusal cannot also produce a result"
+        );
     }
     #[test]
     fn decoded_caps_before_network_io() {
@@ -1550,23 +1094,11 @@ mod tests {
             chain: &f.chain,
             request: Box::new(|_, _| panic!("over-cap request reached network")),
         };
-        let mut p = json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"snapshot","data":hex(&vec![7;limits::ENTRY_DATA_CAP+1])}});
+        let p = json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"snapshot","data":hex(&vec![7;limits::ENTRY_DATA_CAP+1])}});
         assert_eq!(
             f.context()
                 .execute(&stub, "identity_log.append", &p)
                 .unwrap_err()["error"],
-            "too_large"
-        );
-        p = change("claim.force", 0, 1, [3; 16]);
-        p["cut"] = json!(hex(&vec![0; limits::CUT_CAP + 1]));
-        assert_eq!(
-            f.context().execute(&stub, "claim.force", &p).unwrap_err()["error"],
-            "too_large"
-        );
-        p["cut"] = json!("");
-        p["reason"] = json!("x".repeat(limits::REASON_CAP + 1));
-        assert_eq!(
-            f.context().execute(&stub, "claim.force", &p).unwrap_err()["error"],
             "too_large"
         );
     }
@@ -1579,7 +1111,7 @@ mod tests {
                 chain: &f.chain,
                 request: Box::new(|path, body| {
                     if path == "identity-log/append" {
-                        let request = MutationRequest::decode(&body.unwrap(), false).unwrap();
+                        let request = MutationRequest::decode(&body.unwrap()).unwrap();
                         *saved.borrow_mut() = Some(request.envelope);
                         Ok(json!({"position":1,"replayed":false}))
                     } else {
@@ -1611,7 +1143,7 @@ mod tests {
             chain: &f.chain.clone(),
             request: Box::new(|path, body| {
                 if path == "identity-log/append" {
-                    let request = MutationRequest::decode(&body.unwrap(), false).unwrap();
+                    let request = MutationRequest::decode(&body.unwrap()).unwrap();
                     *saved.borrow_mut() = Some(request.envelope);
                     Ok(json!({"position":1,"replayed":false}))
                 } else {
@@ -1639,281 +1171,6 @@ mod tests {
         assert_eq!(other["entries"][0]["signed_by_self"], false);
         // The author is the entry's, not the reader's.
         assert_eq!(other["entries"][0]["author"], hex(&[3; 16]));
-    }
-    #[test]
-    fn self_target_resolves_to_this_device_inside_engram() {
-        let f = Fixture::new();
-        let sent = std::cell::RefCell::new(Vec::new());
-        let stub = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, body| {
-                let request = MutationRequest::decode(&body.unwrap(), true).unwrap();
-                sent.borrow_mut().push(request.envelope);
-                Ok(json!({"epoch":1,"replayed":false}))
-            }),
-        };
-        // A bootstrap take carries no state, so its cut is empty.
-        let mut p = change("claim.force", 0, 1, [9; 16]);
-        p["to_device"] = json!("self");
-        p["cut"] = json!("");
-        f.context().execute(&stub, "claim.force", &p).unwrap();
-        let holders: Vec<[u8; 16]> = sent
-            .borrow()
-            .iter()
-            .map(|envelope| match &envelope.header {
-                Header::Claim { holder, .. } => *holder,
-                _ => panic!("claim change must carry a claim envelope"),
-            })
-            .collect();
-        assert_eq!(holders, vec![f.ks.device_pseudonym]);
-        // Only the exact literal is special; anything else must be a pseudonym.
-        p["to_device"] = json!("SELF");
-        assert_eq!(
-            f.context().execute(&stub, "claim.force", &p).unwrap_err()["error"],
-            "invalid_request"
-        );
-        assert_eq!(sent.borrow().len(), 1);
-    }
-    #[test]
-    fn held_elsewhere_is_false_for_absent_and_here_true_only_when_another_holds() {
-        let f = Fixture::new();
-        let saved = std::cell::RefCell::new(None::<Envelope>);
-        let stub = Stub {
-            chain: &f.chain,
-            request: Box::new(|path, body| {
-                if path == "claim/change" {
-                    let request = MutationRequest::decode(&body.unwrap(), true).unwrap();
-                    let epoch = match &request.envelope.header {
-                        Header::Claim { epoch, .. } => *epoch,
-                        _ => unreachable!(),
-                    };
-                    *saved.borrow_mut() = Some(request.envelope);
-                    Ok(json!({"epoch":epoch,"replayed":false}))
-                } else {
-                    Ok(match saved.borrow().as_ref() {
-                        None => json!({"epoch":0}),
-                        Some(envelope) => match &envelope.header {
-                            Header::Claim { epoch, .. } => {
-                                json!({"epoch":epoch,"envelope":hex(&envelope.encode())})
-                            }
-                            _ => unreachable!(),
-                        },
-                    })
-                }
-            }),
-        };
-        let read_flags = || {
-            let v = f.context().execute(&stub, "claim.read", &read()).unwrap();
-            (v["held_here"].clone(), v["held_elsewhere"].clone())
-        };
-        // Never claimed: not here, and not elsewhere either, so a fence continues.
-        assert_eq!(read_flags(), (json!(false), json!(false)));
-        f.context()
-            .execute(&stub, "claim.force", &change("claim.force", 0, 1, [9; 16]))
-            .unwrap();
-        assert_eq!(read_flags(), (json!(false), json!(true)));
-        let mut p = change("claim.force", 1, 2, [0; 16]);
-        p["to_device"] = json!("self");
-        f.context().execute(&stub, "claim.force", &p).unwrap();
-        assert_eq!(read_flags(), (json!(true), json!(false)));
-    }
-    #[test]
-    fn claim_caps_round_trip_and_row_binding_is_verified() {
-        let f = Fixture::new();
-        let saved = std::cell::RefCell::new(None);
-        let stub = Stub {
-            chain: &f.chain,
-            request: Box::new(|path, body| {
-                if path == "claim/change" {
-                    let request = MutationRequest::decode(&body.unwrap(), true).unwrap();
-                    *saved.borrow_mut() = Some(request.envelope);
-                    Ok(json!({"epoch":1,"replayed":false}))
-                } else {
-                    Ok(
-                        json!({"epoch":1,"envelope":hex(&saved.borrow().as_ref().unwrap().encode())}),
-                    )
-                }
-            }),
-        };
-        let mut p = change("claim.force", 0, 1, [3; 16]);
-        p["cut"] = json!(hex(&vec![7; limits::CUT_CAP]));
-        p["reason"] = json!("x".repeat(limits::REASON_CAP));
-        f.context().execute(&stub, "claim.force", &p).unwrap();
-        assert_eq!(
-            f.local.cached(f.dir.path(), &f.row()).unwrap()["held_here"],
-            false
-        );
-        let result = f.context().execute(&stub, "claim.read", &read()).unwrap();
-        assert_eq!(result["cut"], p["cut"]);
-        assert_eq!(result["reason"], p["reason"]);
-        assert_eq!(result["held_here"], true);
-        let error = f
-            .context()
-            .execute(&stub, "claim.read", &json!({"subject":"agent:another"}))
-            .unwrap_err();
-        assert_eq!(error["error"], "verify_failed");
-        assert_eq!(error["subject"], "agent:another");
-        saved.borrow_mut().as_mut().unwrap().ciphertext[0] ^= 1;
-        assert_eq!(
-            f.context()
-                .execute(&stub, "claim.read", &read())
-                .unwrap_err()["error"],
-            "verify_failed"
-        );
-    }
-    #[test]
-    fn cached_hold_after_confirmed_read() {
-        let f = Fixture::new();
-        let stub = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
-        };
-        assert_eq!(
-            f.context().execute(&stub, "claim.read", &read()).unwrap()["held_here"],
-            true
-        );
-        let offline = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Err(refusal("unavailable"))),
-        };
-        let result = f
-            .context()
-            .execute(&offline, "claim.read", &read())
-            .unwrap();
-        assert_eq!(result["held_here"], true);
-        assert_eq!(result["source"], "cached");
-    }
-    #[test]
-    fn release_pending_in_flight_probe_and_restart() {
-        let f = Fixture::new();
-        let cloud = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
-        };
-        f.context().execute(&cloud, "claim.read", &read()).unwrap();
-        let in_flight = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| {
-                // This probe runs inside send, before a reply or transport error exists.
-                assert_eq!(
-                    f.context().execute(&cloud, "claim.read", &read()).unwrap()["held_here"],
-                    false
-                );
-                let restarted = LocalClaims::default();
-                let context = Context {
-                    ks: &f.ks,
-                    root: f.dir.path(),
-                    local: &restarted,
-                    records: &f.records,
-                };
-                assert_eq!(
-                    context.execute(&cloud, "claim.read", &read()).unwrap()["held_here"],
-                    false
-                );
-                Err(refusal("unavailable"))
-            }),
-        };
-        assert!(f
-            .context()
-            .execute(
-                &in_flight,
-                "claim.move",
-                &change("claim.move", 1, 2, [9; 16])
-            )
-            .is_err());
-        let retry = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(json!({"epoch":2,"replayed":true}))),
-        };
-        f.context()
-            .execute(&retry, "claim.move", &change("claim.move", 1, 2, [9; 16]))
-            .unwrap();
-        assert!(matches!(
-            LocalClaims::load(f.dir.path(), &f.row()).unwrap().ownership,
-            Ownership::Released { epoch: 2 }
-        ));
-    }
-    /// A move the cloud refused did not apply, so the claim goes back to
-    /// what it was rather than staying marked as moving away (which reads as
-    /// held elsewhere). A lost reply is not a refusal and keeps the mark.
-    #[test]
-    fn a_refused_move_puts_the_claim_back() {
-        let f = Fixture::new();
-        let cloud = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
-        };
-        f.context().execute(&cloud, "claim.read", &read()).unwrap();
-        let refusing = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Err(refusal("not_holder"))),
-        };
-        assert_eq!(
-            f.context()
-                .execute(
-                    &refusing,
-                    "claim.move",
-                    &change("claim.move", 1, 2, [9; 16])
-                )
-                .unwrap_err()["error"],
-            "not_holder"
-        );
-        assert!(matches!(
-            LocalClaims::load(f.dir.path(), &f.row()).unwrap().ownership,
-            Ownership::Held { epoch: 1 }
-        ));
-        let offline = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Err(refusal("unavailable"))),
-        };
-        assert_eq!(
-            f.context()
-                .execute(&offline, "claim.read", &read())
-                .unwrap()["held_here"],
-            true
-        );
-    }
-
-    /// Claim records and every directory created to hold them are
-    /// owner-only, including parents that did not exist yet.
-    #[cfg(unix)]
-    #[test]
-    fn claim_record_directories_are_private_from_the_first_one_created() {
-        use std::os::unix::fs::PermissionsExt;
-        let f = Fixture::new();
-        let root = f.dir.path().join("fresh/data");
-        let context = Context {
-            ks: &f.ks,
-            root: &root,
-            local: &f.local,
-            records: &f.records,
-        };
-        let cloud = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(f.claim(1, [3; 16]))),
-        };
-        context.execute(&cloud, "claim.read", &read()).unwrap();
-        for dir in [
-            f.dir.path().join("fresh"),
-            root.clone(),
-            root.join("claims"),
-        ] {
-            assert_eq!(
-                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-                0o700,
-                "{}",
-                dir.display()
-            );
-        }
-        let names: Vec<_> = std::fs::read_dir(root.join("claims"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(
-            names.len(),
-            1,
-            "no temporary file is left behind: {names:?}"
-        );
     }
 
     /// The cached chain is extended by its tail on each call, and a tail that
@@ -1960,114 +1217,12 @@ mod tests {
         cache.read([2; 16], serve(vec![forked])).unwrap();
         assert_eq!(*asked.borrow(), vec![0]);
     }
-
-    #[test]
-    fn lost_reply_force_never_establishes_cached_hold() {
-        let f = Fixture::new();
-        let lost = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, body| {
-                assert!(body.is_some());
-                Err(refusal("unavailable"))
-            }),
-        };
-        assert!(f
-            .context()
-            .execute(&lost, "claim.force", &change("claim.force", 0, 1, [3; 16]))
-            .is_err());
-        let restarted = LocalClaims::default();
-        let context = Context {
-            ks: &f.ks,
-            root: f.dir.path(),
-            local: &restarted,
-            records: &f.records,
-        };
-        let retry = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(json!({"epoch":1,"replayed":true}))),
-        };
-        context
-            .execute(&retry, "claim.force", &change("claim.force", 0, 1, [3; 16]))
-            .unwrap();
-        let offline = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Err(refusal("unavailable"))),
-        };
-        assert_eq!(
-            context.execute(&offline, "claim.read", &read()).unwrap()["held_here"],
-            false
-        );
-    }
-    #[test]
-    fn floor_kept_across_stale_writes_and_restart() {
-        let f = Fixture::new();
-        let receipt = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(json!({"epoch":1,"replayed":true}))),
-        };
-        f.context()
-            .execute(
-                &receipt,
-                "claim.force",
-                &change("claim.force", 0, 1, [3; 16]),
-            )
-            .unwrap();
-        let newer = Stub {
-            chain: &f.chain,
-            request: Box::new(|_, _| Ok(f.claim(2, [9; 16]))),
-        };
-        f.context().execute(&newer, "claim.read", &read()).unwrap();
-        f.context()
-            .execute(
-                &receipt,
-                "claim.force",
-                &change("claim.force", 0, 1, [3; 16]),
-            )
-            .unwrap();
-        for stale_move in [false, true] {
-            if stale_move {
-                let refused = Stub {
-                    chain: &f.chain,
-                    request: Box::new(|_, _| {
-                        Err(json!({"error":"epoch_moved","epoch":2,"holder":hex(&[9;16])}))
-                    }),
-                };
-                assert!(f
-                    .context()
-                    .execute(&refused, "claim.move", &change("claim.move", 1, 2, [9; 16]))
-                    .is_err());
-            }
-            for response in [f.claim(1, [3; 16]), json!({"epoch":0})] {
-                let stale = Stub {
-                    chain: &f.chain,
-                    request: Box::new(|_, _| Ok(response.clone())),
-                };
-                assert_eq!(
-                    f.context()
-                        .execute(&stale, "claim.read", &read())
-                        .unwrap_err()["error"],
-                    "verify_failed"
-                );
-                let restarted = LocalClaims::default();
-                assert_eq!(
-                    Context {
-                        ks: &f.ks,
-                        root: f.dir.path(),
-                        local: &restarted,
-                        records: &f.records,
-                    }
-                    .execute(&stale, "claim.read", &read())
-                    .unwrap_err()["error"],
-                    "verify_failed"
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod daemon_tests {
     use super::*;
+    use std::path::PathBuf;
     use std::{sync::Arc, time::Duration};
     use subc_protocol::{
         BindIdentity, Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION,
@@ -2309,17 +1464,12 @@ mod daemon_tests {
             channel,
             epoch,
             3,
-            json!({"method":"claim.read","params":{"subject":"agent:test","captureOnly":true}}),
+            json!({"method":"claim.read","params":{"subject":"agent:test"}}),
         )
         .await;
-        assert_eq!(
-            reply.header.ty,
-            FrameType::Response,
-            "{}",
-            String::from_utf8_lossy(&reply.body)
-        );
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(body["result"]["held_here"], false);
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body.code, "invalid_request");
         let reply = rpc(&mut stream,channel,epoch,4,json!({"method":"identity_log.append","params":{"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"change","data":hex(&vec![0;limits::ENTRY_DATA_CAP+1])}}})).await;
         // Decode as the subc client does, so a field outside `detail` would be lost here too.
         let body: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
@@ -2543,10 +1693,12 @@ mod daemon_tests {
             channel,
             epoch,
             4,
-            json!({"method":"claim.read","params":{"subject":"agent:test","captureOnly":true}}),
+            json!({"method":"claim.read","params":{"subject":"agent:test"}}),
         )
         .await;
-        assert_eq!(frame.header.ty, FrameType::Response);
+        assert_eq!(frame.header.ty, FrameType::Error);
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(error.code, "invalid_request");
         if real_worker {
             for (i, method) in ["record.read", "record.read_many", "record.cas"]
                 .iter()

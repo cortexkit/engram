@@ -1,6 +1,6 @@
 use super::agent_sync_routes::mutate;
 use super::rows_sql::*;
-use engram_core::agent_sync::{ClaimKind, CommonHeader, Envelope, Header, KeyId, MutationRequest};
+use engram_core::agent_sync::{CommonHeader, Envelope, Header, KeyId, MutationRequest};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct Sqlite {
@@ -104,7 +104,64 @@ pub(super) fn sql() -> (Arc<Sqlite>, SqlRows<Sqlite>) {
     rows.prepare_publish_schema().unwrap();
     (b, rows)
 }
-fn request(id: u8, epoch: u64, claim: bool, kind: ClaimKind, holder: u8) -> MutationRequest {
+
+#[test]
+fn agent_sync_schema_leaves_retired_claim_tables_inert() {
+    let (backend, rows) = sql();
+    let claim_table_count = || {
+        backend
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='v2_agent_claims'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(claim_table_count(), 0, "new SQL storage has no claim table");
+    rows.prepare_agent_sync_schema().unwrap();
+    assert_eq!(
+        claim_table_count(),
+        0,
+        "schema preparation must not create it"
+    );
+
+    backend
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "CREATE TABLE v2_agent_claims (row_key BLOB PRIMARY KEY, epoch INTEGER NOT NULL, holder BLOB NOT NULL, wire BLOB NOT NULL)",
+            [],
+        )
+        .unwrap();
+    backend
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO v2_agent_claims (row_key,epoch,holder,wire) VALUES (?1,1,?2,?3)",
+            rusqlite::params![vec![8u8; 32], vec![9u8; 16], vec![7u8]],
+        )
+        .unwrap();
+    rows.prepare_agent_sync_schema().unwrap();
+    let legacy_rows = backend
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM v2_agent_claims", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(
+        legacy_rows, 1,
+        "pre-existing cloud rows stay until account purge"
+    );
+}
+
+fn request(id: u8, position: u64) -> MutationRequest {
     let common = CommonHeader {
         envelope_version: 1,
         account_id: [1; 16],
@@ -114,20 +171,10 @@ fn request(id: u8, epoch: u64, claim: bool, kind: ClaimKind, holder: u8) -> Muta
         key_id: KeyId { epoch: 0 },
         nonce: [4; 24],
     };
-    let header = if claim {
-        Header::Claim {
-            common,
-            row_key: [8; 32],
-            kind,
-            epoch,
-            holder: [holder; 16],
-        }
-    } else {
-        Header::Log {
-            common,
-            entry_id: [id; 16],
-            position: epoch,
-        }
+    let header = Header::Log {
+        common,
+        entry_id: [id; 16],
+        position,
     };
     MutationRequest {
         request_id: [id; 16],
@@ -154,47 +201,20 @@ fn seed(rows: &mut impl AccountRows) {
 }
 fn oracle(rows: &mut impl AccountRows) {
     seed(rows);
-    let a = request(1, 1, false, ClaimKind::Force, 1);
+    let a = request(1, 1);
     assert_eq!(run(rows, &a, Some([1; 16]))["position"], 1);
-    let b = request(2, 2, false, ClaimKind::Force, 2);
+    let b = request(2, 2);
     run(rows, &b, Some([2; 16]));
     assert_eq!(run(rows, &a, Some([1; 16]))["replayed"], true);
     let mut reused = a.clone();
     reused.digest = [7; 32];
     assert_eq!(run(rows, &reused, Some([1; 16]))["error"], "id_reused");
     assert_eq!(run(rows, &a, None)["error"], "not_member");
-    let stale = request(3, 1, false, ClaimKind::Force, 1);
+    let stale = request(3, 1);
     assert_eq!(run(rows, &stale, Some([1; 16]))["error"], "head_moved");
-    assert!(rows
-        .agent_receipt(false, &stale.request_id)
-        .unwrap()
-        .is_none());
+    assert!(rows.identity_receipt(&stale.request_id).unwrap().is_none());
     assert_eq!(rows.identity_head().unwrap(), 2);
     assert_eq!(rows.identity_entries(0, 128).unwrap().len(), 2);
-    let absent_move = request(1, 1, true, ClaimKind::Move, 1);
-    assert_eq!(
-        run(rows, &absent_move, Some([1; 16]))["error"],
-        "not_holder"
-    );
-    let take = request(1, 1, true, ClaimKind::Force, 1);
-    assert_eq!(run(rows, &take, Some([1; 16]))["epoch"], 1);
-    let denied = request(2, 2, true, ClaimKind::Move, 2);
-    assert_eq!(run(rows, &denied, Some([2; 16]))["error"], "not_holder");
-    let invalid = request(2, 2, true, ClaimKind::Move, 7);
-    assert_eq!(
-        run(rows, &invalid, Some([1; 16]))["error"],
-        "invalid_target"
-    );
-    let movement = request(2, 2, true, ClaimKind::Move, 2);
-    assert_eq!(run(rows, &movement, Some([1; 16]))["epoch"], 2);
-    assert_eq!(run(rows, &take, Some([1; 16]))["replayed"], true);
-    rows.apply(&[Effect::UpdateRoster(RosterState {
-        devices: vec![[1; 16]].into_iter().collect(),
-    })])
-    .unwrap();
-    assert_eq!(run(rows, &denied, Some([1; 16]))["replayed"], true);
-    let old = request(3, 2, true, ClaimKind::Move, 1);
-    assert_eq!(run(rows, &old, Some([1; 16]))["error"], "epoch_moved");
 }
 #[test]
 fn mem_sql_agent_sync_equivalence() {
@@ -210,25 +230,14 @@ fn mem_effect_batch_fault_is_atomic() {
     assert_eq!(
         super::agent_sync_routes::transaction_reply(mutate(
             &mut rows,
-            &request(1, 1, false, ClaimKind::Force, 1),
+            &request(1, 1),
             Some([1; 16])
         )),
         (503, serde_json::json!({"error":"unavailable"}))
     );
     assert_eq!(rows.identity_head().unwrap(), 0);
     assert!(rows.identity_entries(0, 128).unwrap().is_empty());
-    assert!(rows.agent_receipt(false, &[1; 16]).unwrap().is_none());
-    rows.fail_next_batch = true;
-    assert_eq!(
-        super::agent_sync_routes::transaction_reply(mutate(
-            &mut rows,
-            &request(1, 1, true, ClaimKind::Force, 1),
-            Some([1; 16])
-        )),
-        (503, serde_json::json!({"error":"unavailable"}))
-    );
-    assert!(rows.agent_claim(&[8; 32]).unwrap().is_none());
-    assert!(rows.agent_receipt(true, &[1; 16]).unwrap().is_none());
+    assert!(rows.identity_receipt(&[1; 16]).unwrap().is_none());
 }
 #[test]
 fn sql_effect_batch_fault_is_atomic() {
@@ -238,24 +247,14 @@ fn sql_effect_batch_fault_is_atomic() {
     assert_eq!(
         super::agent_sync_routes::transaction_reply(mutate(
             &mut rows,
-            &request(1, 1, false, ClaimKind::Force, 1),
+            &request(1, 1),
             Some([1; 16])
         )),
         (503, serde_json::json!({"error":"unavailable"}))
     );
     assert_eq!(rows.identity_head().unwrap(), 0);
     assert!(rows.identity_entries(0, 128).unwrap().is_empty());
-    assert!(rows.agent_receipt(false, &[1; 16]).unwrap().is_none());
-    assert_eq!(
-        super::agent_sync_routes::transaction_reply(mutate(
-            &mut rows,
-            &request(1, 1, true, ClaimKind::Force, 1),
-            Some([1; 16])
-        )),
-        (503, serde_json::json!({"error":"unavailable"}))
-    );
-    assert!(rows.agent_claim(&[8; 32]).unwrap().is_none());
-    assert!(rows.agent_receipt(true, &[1; 16]).unwrap().is_none());
+    assert!(rows.identity_receipt(&[1; 16]).unwrap().is_none());
 }
 
 #[test]
@@ -287,7 +286,7 @@ fn roster_authorization_rejects_revoked_and_mismatched_tokens() {
 }
 
 #[test]
-fn account_purge_removes_identity_claims_and_receipts() {
+fn account_purge_removes_identity_log_rows_and_receipts() {
     let (_, mut rows) = sql();
     oracle(&mut rows);
     let mut progress = purge_rows::WipeProgress::default();
@@ -296,9 +295,7 @@ fn account_purge_removes_identity_claims_and_receipts() {
     }
     assert_eq!(rows.identity_head().unwrap(), 0);
     assert!(rows.identity_entries(0, 128).unwrap().is_empty());
-    assert!(rows.agent_claim(&[8; 32]).unwrap().is_none());
-    assert!(rows.agent_receipt(false, &[1; 16]).unwrap().is_none());
-    assert!(rows.agent_receipt(true, &[1; 16]).unwrap().is_none());
+    assert!(rows.identity_receipt(&[1; 16]).unwrap().is_none());
 }
 
 #[test]
@@ -331,7 +328,7 @@ fn real_worker_agent_sync_routes_and_caps() {
     let created=client.post_v2(id,"lifecycle",&serde_json::json!({"operation":"genesis_create","account_generation":1,"quota_bytes":1000000,"control_head":head,"control_record":engram_core::control::record_to_bytes(&genesis),"device":pseudonym}),V2Credential::AccountJwt).unwrap();
     assert_eq!(created.status, 200);
     client.mint_worker_token(id, &device, head, 1).unwrap();
-    let mut r = request(1, 1, false, ClaimKind::Force, 1);
+    let mut r = request(1, 1);
     if let Header::Log { common, .. } = &mut r.envelope.header {
         common.account_id = id;
         common.signer = device.verifying_key().to_bytes();
@@ -402,49 +399,6 @@ fn real_worker_agent_sync_routes_and_caps() {
         serde_json::from_str::<serde_json::Value>(&replay.text().unwrap()).unwrap()["replayed"],
         true
     );
-    let mut claim = request(1, 1, true, ClaimKind::Force, 1);
-    if let Header::Claim { common, holder, .. } = &mut claim.envelope.header {
-        common.account_id = id;
-        common.signer = device.verifying_key().to_bytes();
-        common.control_head = head;
-        *holder = pseudonym;
-    }
-    claim.envelope.signature = device.sign(&claim.envelope.signing_bytes()).to_bytes();
-    let claim_url = format!("{}/a/{hex_id}/claim/change", harness.base_url());
-    let claim_wire = claim.encode();
-    for replayed in [false, true] {
-        let reply = http
-            .post(&claim_url)
-            .bearer_auth(token)
-            .body(claim_wire.clone())
-            .send()
-            .unwrap();
-        assert_eq!(reply.status().as_u16(), 200);
-        let reply = serde_json::from_str::<serde_json::Value>(&reply.text().unwrap()).unwrap();
-        assert_eq!(reply["epoch"], 1);
-        assert_eq!(reply["replayed"], replayed);
-    }
-    let read = http
-        .get(format!(
-            "{}/a/{hex_id}/claim/{}",
-            harness.base_url(),
-            "08".repeat(32)
-        ))
-        .bearer_auth(token)
-        .send()
-        .unwrap();
-    assert_eq!(read.status().as_u16(), 200);
-    let value = serde_json::from_str::<serde_json::Value>(&read.text().unwrap()).unwrap();
-    assert_eq!(value["epoch"], 1);
-    assert_eq!(
-        value["envelope"],
-        claim
-            .envelope
-            .encode()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
 }
 
 fn verified_oracle(rows: &mut impl AccountRows) {
@@ -476,7 +430,7 @@ fn verified_oracle(rows: &mut impl AccountRows) {
         Effect::SetControlHead(head),
     ])
     .unwrap();
-    let mut r = request(9, 1, false, ClaimKind::Force, 1);
+    let mut r = request(9, 1);
     let Header::Log { common, .. } = &mut r.envelope.header else {
         unreachable!()
     };
@@ -551,45 +505,6 @@ fn verified_oracle(rows: &mut impl AccountRows) {
         replay,
         (200, serde_json::json!({"position":1,"replayed":true}))
     );
-    let mut claim = request(10, 1, true, ClaimKind::Force, 1);
-    let Header::Claim { common, .. } = &mut claim.envelope.header else {
-        unreachable!()
-    };
-    common.signer = key.verifying_key().to_bytes();
-    common.control_head = new_head;
-    let payload = engram_core::agent_sync::ClaimPayload {
-        cut: vec![7],
-        reason: Some("take".into()),
-    };
-    let claim_digest = engram_core::agent_sync::DigestRequest::Claim {
-        id: &claim.request_id,
-        signer: &[1; 16],
-        expected_epoch: 0,
-        row_key: &[8; 32],
-        holder: &[1; 16],
-        kind: ClaimKind::Force,
-        payload: &payload,
-    };
-    claim.digest = stable.request_digest(&claim_digest).unwrap();
-    claim.envelope.signature = key.sign(&claim.envelope.signing_bytes()).to_bytes();
-    assert_eq!(
-        verified_mutate(rows, &claim, Some([1; 16]), Some([1; 16]))
-            .unwrap()
-            .1["epoch"],
-        1
-    );
-    rows.apply(&[Effect::SetControlHead([6; 32])]).unwrap();
-    let Header::Claim { common, .. } = &mut claim.envelope.header else {
-        unreachable!()
-    };
-    common.control_head = [6; 32];
-    common.nonce = [7; 24];
-    claim.digest = stable.request_digest(&claim_digest).unwrap();
-    claim.envelope.signature = key.sign(&claim.envelope.signing_bytes()).to_bytes();
-    assert_eq!(
-        verified_mutate(rows, &claim, Some([1; 16]), Some([1; 16])).unwrap(),
-        (200, serde_json::json!({"epoch":1,"replayed":true}))
-    );
 }
 
 #[test]
@@ -635,7 +550,7 @@ fn log_read_uses_one_page_query_and_byte_budget() {
 
 fn record_request(id: u8, version: u64, key: u8) -> engram_core::agent_sync::RecordMutationRequest {
     use engram_core::agent_sync::{RecordEnvelope, RecordHeader, RecordMutationRequest};
-    let r = request(id, version, false, ClaimKind::Force, 1);
+    let r = request(id, version);
     RecordMutationRequest {
         request_id: r.request_id,
         digest: r.digest,
@@ -878,20 +793,14 @@ fn mem_sql_record_verifies_member_signature_account_and_control_before_replay() 
     record_verified_oracle(&mut sql().1);
 }
 #[test]
-fn mem_sql_record_claim_and_log_rows_are_independent() {
+fn mem_sql_record_and_identity_log_rows_are_independent() {
     fn check(rows: &mut impl AccountRows) {
         oracle(rows);
-        let claim = rows.agent_claim(&[8; 32]).unwrap();
         let log = rows.identity_entries(0, 128).unwrap();
         record_replay_oracle(rows);
-        assert_eq!(rows.agent_claim(&[8; 32]).unwrap(), claim);
         assert_eq!(rows.identity_entries(0, 128).unwrap(), log);
         let record = rows.agent_record(&[8; 32]).unwrap();
-        run(
-            rows,
-            &request(4, 3, true, ClaimKind::Force, 1),
-            Some([1; 16]),
-        );
+        run(rows, &request(4, 3), Some([1; 16]));
         assert_eq!(rows.agent_record(&[8; 32]).unwrap(), record);
     }
     check(&mut MemRows::new());

@@ -121,3 +121,10 @@ cannot supply or replace it. Its canonical 48-byte form is the 32-byte
 header hash, eight zero bytes, and the terminal sequence as a big-endian u64.
 A regression or continuation past a retired root returns
 `root_equivocation`.
+
+
+## Agent-sync internal service
+
+The internal `agent-sync` service exposes `identity_log.append`, `identity_log.read`, `record.read`, `record.read_many` and `record.cas`. Entorhinal, the module that owns agent identities and moves, keeps checkout and move semantics in opaque `record.*` bodies; the service does not expose `claim.read`, `claim.move` or `claim.force`. A request using one of those retired method names is refused with `invalid_request` like any other unknown method.
+
+The Worker has no checkout-claim HTTP routes. Rows already stored in existing accounts remain so this release does not rewrite or delete customer data; no route reads or changes them, and account purge removes them with the other account rows. New accounts do not create the retired claim table.

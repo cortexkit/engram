@@ -1012,8 +1012,7 @@ pub enum Effect {
     },
     InsertIdentityEntry(IdentityEntryRow),
     SetIdentityHead(u64),
-    UpsertAgentClaim(AgentClaimRow),
-    InsertAgentReceipt(AgentReceiptRow),
+    InsertIdentityReceipt(IdentityReceiptRow),
     InsertCutReceipt(CutReceiptRow),
     UpsertAgentRecord(AgentRecordRow),
     InsertAgentRecordReceipt(AgentRecordReceiptRow),
@@ -1194,18 +1193,10 @@ pub struct IdentityEntryRow {
     pub wire: Vec<u8>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentClaimRow {
-    pub row_key: [u8; 32],
-    pub epoch: u64,
-    pub holder: [u8; 16],
-    pub wire: Vec<u8>,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentReceiptRow {
-    pub claim: bool,
+pub struct IdentityReceiptRow {
     pub id: [u8; 16],
     pub digest: [u8; 32],
-    pub outcome: u64,
+    pub position: u64,
 }
 
 /// One immutable first-write receipt and its signed envelope per cut id.
@@ -1653,11 +1644,8 @@ pub trait AccountRows {
     fn identity_entries(&self, _after: u64, _limit: usize) -> R<Vec<IdentityEntryRow>> {
         Err(RowsError::Unimplemented("identity_entries"))
     }
-    fn agent_claim(&self, _key: &[u8; 32]) -> R<Option<AgentClaimRow>> {
-        Err(RowsError::Unimplemented("agent_claim"))
-    }
-    fn agent_receipt(&self, _claim: bool, _id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
-        Err(RowsError::Unimplemented("agent_receipt"))
+    fn identity_receipt(&self, _id: &[u8; 16]) -> R<Option<IdentityReceiptRow>> {
+        Err(RowsError::Unimplemented("identity_receipt"))
     }
     fn cut_receipt(&self, _cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
         Err(RowsError::Unimplemented("cut_receipt"))
@@ -1842,8 +1830,7 @@ pub struct MemRows {
     pub fail_next_batch: bool,
     pub identity_head: u64,
     pub identity_entries: BTreeMap<u64, IdentityEntryRow>,
-    pub agent_claims: BTreeMap<[u8; 32], AgentClaimRow>,
-    pub agent_receipts: BTreeMap<(bool, [u8; 16]), AgentReceiptRow>,
+    pub identity_receipts: BTreeMap<[u8; 16], IdentityReceiptRow>,
     pub cut_receipts: BTreeMap<[u8; 16], CutReceiptRow>,
     pub agent_records: BTreeMap<[u8; 32], AgentRecordRow>,
     pub agent_record_receipts: BTreeMap<[u8; 16], AgentRecordReceiptRow>,
@@ -2001,17 +1988,14 @@ impl AccountRows for MemRows {
             .map(|(_, r)| r.clone())
             .collect())
     }
-    fn agent_claim(&self, key: &[u8; 32]) -> R<Option<AgentClaimRow>> {
-        Ok(self.agent_claims.get(key).cloned())
-    }
     fn agent_record(&self, key: &[u8; 32]) -> R<Option<AgentRecordRow>> {
         Ok(self.agent_records.get(key).cloned())
     }
     fn agent_record_receipt(&self, id: &[u8; 16]) -> R<Option<AgentRecordReceiptRow>> {
         Ok(self.agent_record_receipts.get(id).cloned())
     }
-    fn agent_receipt(&self, claim: bool, id: &[u8; 16]) -> R<Option<AgentReceiptRow>> {
-        Ok(self.agent_receipts.get(&(claim, *id)).cloned())
+    fn identity_receipt(&self, id: &[u8; 16]) -> R<Option<IdentityReceiptRow>> {
+        Ok(self.identity_receipts.get(id).cloned())
     }
     fn cut_receipt(&self, cut_id: &[u8; 16]) -> R<Option<CutReceiptRow>> {
         Ok(self.cut_receipts.get(cut_id).cloned())
@@ -2615,12 +2599,9 @@ impl MemRows {
                 Effect::SetIdentityHead(head) => {
                     self.identity_head = *head;
                 }
-                Effect::UpsertAgentClaim(row) => {
-                    self.agent_claims.insert(row.row_key, row.clone());
-                }
-                Effect::InsertAgentReceipt(row) => {
-                    self.agent_receipts
-                        .entry((row.claim, row.id))
+                Effect::InsertIdentityReceipt(row) => {
+                    self.identity_receipts
+                        .entry(row.id)
                         .or_insert_with(|| row.clone());
                 }
                 Effect::InsertCutReceipt(row) => {

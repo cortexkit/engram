@@ -71,7 +71,6 @@ fn restart<'a>(f: &'a Fixture, records: &'a LocalRecords) -> Context<'a> {
     Context {
         ks: &f.ks,
         root: f.dir.path(),
-        local: &f.local,
         records,
     }
 }
@@ -88,16 +87,11 @@ fn record_callers_and_service_methods_are_closed() {
     let direct: Principal = serde_json::from_value(json!({"kind":"direct"})).unwrap();
     for method in ["record.read", "record.read_many", "record.cas"] {
         assert!(METHODS.contains(&method));
-        assert!(admit(Some(&entorhinal), false, method, None));
+        assert!(admit(Some(&entorhinal), false, method));
         for principal in [None, Some(&direct), Some(&plexus)] {
-            assert!(!admit(
-                principal,
-                false,
-                method,
-                Some("role:connector_home")
-            ));
+            assert!(!admit(principal, false, method));
         }
-        assert!(!admit(Some(&entorhinal), true, method, None));
+        assert!(!admit(Some(&entorhinal), true, method));
     }
 }
 
@@ -605,56 +599,54 @@ fn record_tamper_membership_and_body_key_refusals() {
 }
 
 #[test]
-fn record_and_claim_writes_never_change_each_others_reads() {
+fn record_writes_only_change_the_target_record() {
     let f = Fixture::new();
-    let record = RefCell::new(json!({"version":0}));
-    let claim = RefCell::new(json!({"epoch":0}));
+    let rows = RefCell::new(BTreeMap::<[u8; 32], Value>::new());
+    let target = row(&f, "agent:test");
+    let other = row(&f, "agent:other");
     let cloud = Stub::new(&f, |path, body| {
         if path == "record/cas" {
             let request = RecordMutationRequest::decode(&body.unwrap()).unwrap();
             let version = request.envelope.header.version;
-            *record.borrow_mut() = reply(&request.envelope);
+            rows.borrow_mut()
+                .insert(request.envelope.header.row_key, reply(&request.envelope));
             Ok(json!({"version":version}))
-        } else if path == "claim/change" {
-            *claim.borrow_mut() = f.claim(1, f.ks.device_pseudonym);
-            Ok(json!({"epoch":1}))
-        } else if path.starts_with("record/") {
-            Ok(record.borrow().clone())
+        } else if path == format!("record/{}", hex(&target)) {
+            Ok(rows
+                .borrow()
+                .get(&target)
+                .cloned()
+                .unwrap_or(json!({"version":0})))
+        } else if path == format!("record/{}", hex(&other)) {
+            Ok(rows
+                .borrow()
+                .get(&other)
+                .cloned()
+                .unwrap_or(json!({"version":0})))
         } else {
-            Ok(claim.borrow().clone())
+            panic!("unexpected record route: {path}")
         }
     });
-    let claim_before = f
+    let other_before = f
         .context()
-        .execute(&cloud, "claim.read", &read("agent:test"))
+        .execute(&cloud, "record.read", &read("agent:other"))
         .unwrap();
     f.context()
         .execute(&cloud, "record.cas", &cas("agent:test", 0, 1, b"opaque"))
         .unwrap();
-    let claim_after = f
-        .context()
-        .execute(&cloud, "claim.read", &read("agent:test"))
-        .unwrap();
-    assert_eq!(claim_before, claim_after);
-    let record_before = f
-        .context()
-        .execute(&cloud, "record.read", &read("agent:test"))
-        .unwrap();
-    f.context().execute(&cloud,"claim.force",&json!({"subject":"agent:test","expected_epoch":0,"request_id":hex(&[1;16]),"to_device":"self","cut":"","reason":"take"})).unwrap();
+    assert_eq!(
+        f.context()
+            .execute(&cloud, "record.read", &read("agent:other"))
+            .unwrap(),
+        other_before
+    );
     assert_eq!(
         f.context()
             .execute(&cloud, "record.read", &read("agent:test"))
-            .unwrap(),
-        record_before
+            .unwrap()["body"],
+        hex(b"opaque")
     );
-    assert_ne!(
-        row(&f, "agent:test"),
-        f.context()
-            .stable()
-            .unwrap()
-            .row_key(&Subject::parse("agent:test").unwrap())
-    );
-    assert!(f.dir.path().join("claims").is_dir());
+    assert!(!f.dir.path().join("claims").exists());
     assert!(f.dir.path().join("records").is_dir());
 }
 

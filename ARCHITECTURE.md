@@ -28,12 +28,17 @@ restore journal. Lease and migration mechanics come from `cortexkit-store`.
 **engram-module**: the daemon. It speaks subc and registers the management
 surface (`backup.*`, `restore.*`, `engram.*`, `session.*`). It discovers
 catalogs, schedules capture, drives the cloud client, and runs the session
-writer, unit restore and the keystore.
+writer, unit restore and the keystore. Its separate `agent-sync` internal
+service exposes identity-log and opaque record operations; Entorhinal owns
+checkout-claim semantics in `record.*` bodies, not engram.
 
 **engram-worker**: the cloud plane (wasm). The edge authenticates, classifies
 routes, and serves object and wrapper PUT/GET itself. Everything else goes to
 the account Durable Object, which dispatches by route family over `SqlRows`.
-The session Durable Object owns session leases, token heads and the
+The agent-sync route families are identity-log and record; there are no
+checkout-claim HTTP routes. Existing claim rows in older accounts are preserved
+but inert until account purge, and new accounts do not create the retired claim
+table. The session Durable Object owns session leases, token heads and the
 settlement outbox.
 
 **engram-worker-harness**: runs the real Worker under local `wrangler` for
@@ -241,8 +246,7 @@ Paths are relative to each crate's `src/` (core, module, worker).
 | Cloud client, publish driver; session writer | module `cloud.rs`; `session/` |
 | Edge routing, credentials, size caps | worker `lib.rs`, `auth.rs` |
 | Object PUT/GET | worker `objects.rs` |
-| Account DO, alarm, routes | worker `account_do.rs`, `routes_v2.rs`, `*_routes.rs` |
-| SQL rows, publish, sweeps | worker `rows_sql.rs` |
+| Account DO, agent-sync and other route families; SQL rows, publish, sweeps | worker `account_do.rs`, `routes_v2.rs`, `*_routes.rs`, `rows_sql.rs` |
 | Session DO | worker `session_do.rs`, `session_sql_state.rs` |
 
 ## Deeper documents

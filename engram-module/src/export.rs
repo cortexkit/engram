@@ -472,7 +472,7 @@ mod transport_tests {
             in_flight_ops: Default::default(),
             consecutive_stale_dedup_self_heals: Default::default(),
             session_lane: Default::default(),
-            agent_claims: Default::default(),
+            agent_sync_chain: Default::default(),
             agent_records: Default::default(),
             agent_routes: Default::default(),
         };
