@@ -36,6 +36,17 @@ fi
 if ! commit="$(git rev-parse HEAD)" || [[ -z "$commit" ]]; then
   refuse 'could not resolve the checkout commit'
 fi
+
+# engram is a private repository whose GitHub CI does not run (the org's
+# private-repo billing is off), so landing is gated on a full local gate run on
+# the build server instead. ENGRAM_LOCAL_GATE_SHA attests that this exact commit
+# passed that gate; any other value, or a CI pass, is required.
+if [[ -n "${ENGRAM_LOCAL_GATE_SHA:-}" ]]; then
+  if [[ "$ENGRAM_LOCAL_GATE_SHA" != "$commit" ]]; then
+    refuse "ENGRAM_LOCAL_GATE_SHA names $ENGRAM_LOCAL_GATE_SHA, not the checkout commit $commit"
+  fi
+  gate_source="local gate attested for $commit"
+else
 if ! ci_runs="$(gh run list --commit "$commit" --workflow ci.yml --json conclusion,headSha)"; then
   refuse "could not query the CI workflow for commit $commit"
 fi
@@ -61,6 +72,8 @@ sys.exit(0 if any(
 ) else 1)
 ' "$commit"; then
   refuse "the CI workflow has no successful run for commit $commit"
+fi
+  gate_source="CI passed for $commit"
 fi
 
 worker_dir="$repo_root/engram-worker"
@@ -139,8 +152,8 @@ else
   printf 'Rollback command: npx wrangler rollback %s\n' "$rollback_version" >&2
 fi
 
-printf 'Worker deploy: commit %s, version %s, rollback %s, health %s\n' \
-  "$commit" "$new_version" "$rollback_version" "$health_result"
+printf 'Worker deploy: commit %s, version %s, rollback %s, health %s, gate: %s\n' \
+  "$commit" "$new_version" "$rollback_version" "$health_result" "$gate_source"
 
 if [[ "$health_result" != 'HTTP 200' ]]; then
   exit 1

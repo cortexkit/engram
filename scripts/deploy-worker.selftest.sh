@@ -114,6 +114,7 @@ run_deploy() {
     TEST_HEALTH_CODE="${4:-200}" \
     TEST_CI_SHA_MATCH="${5:-1}" \
     TEST_SPLIT_TRAFFIC="${6:-0}" \
+    ENGRAM_LOCAL_GATE_SHA="${LOCAL_GATE_SHA:-}" \
     NPX_LOG="$npx_log" \
     "$deploy_script"
 }
@@ -211,3 +212,20 @@ if [[ "$(< "$npx_log")" != "$expected_calls" ]]; then
   fail 'failed health check invoked an automatic Wrangler rollback'
 fi
 printf 'selftest: failed-health=rollback-command-printed-only\n'
+
+# With CI unavailable, a local-gate attestation for exactly this commit stands
+# in for the CI pass; one naming another commit is refused before Wrangler.
+LOCAL_GATE_SHA='fedcba9876543210fedcba9876543210fedcba98' assert_refused \
+  'local-gate-wrong-commit' \
+  'ENGRAM_LOCAL_GATE_SHA names fedcba9876543210fedcba9876543210fedcba98, not the checkout commit' \
+  0 1 0
+: > "$npx_log"
+if gate_output="$(LOCAL_GATE_SHA='0123456789abcdef0123456789abcdef01234567' run_deploy 0 1 0 200 1 2>&1)"; then
+  :
+else
+  printf '%s\n' "$gate_output" >&2
+  fail 'a local-gate attestation for the checkout commit did not deploy with CI red'
+fi
+assert_contains 'local-gate' "$gate_output" \
+  'gate: local gate attested for 0123456789abcdef0123456789abcdef01234567'
+printf 'selftest: local-gate=deployed-without-ci\n'
