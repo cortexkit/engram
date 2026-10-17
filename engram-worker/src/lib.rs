@@ -250,9 +250,22 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 pub(crate) fn is_agent_sync_path(path: &str) -> bool {
     matches!(
         path.trim_matches('/').split('/').nth(2),
-        Some("identity-log" | "record" | "cut")
+        Some("identity-log" | "record" | "cut" | "stream" | "stream-heads")
     )
 }
+/// Edge cap for a binary stream-heads request: 64 writers fit well inside it.
+const STREAM_HEADS_BODY_CAP: u64 = 4096;
+
+/// Routes whose oversize bodies get the typed agent-sync refusal, a 413
+/// `{"error":"too_large","field":"body"}` the module can map, rather than a
+/// plain-text 413.
+fn account_route_typed_too_large(route: &str) -> bool {
+    matches!(
+        route,
+        "identity-log" | "record" | "cut" | "stream" | "stream-heads"
+    )
+}
+
 pub(crate) fn agent_sync_unavailable() -> Result<Response> {
     Ok(Response::from_json(&serde_json::json!({"error":"unavailable"}))?.with_status(503))
 }
@@ -269,6 +282,12 @@ fn account_route_content_length_limit(route: &str) -> Option<u64> {
     }
     if route == "cut" {
         return Some(engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP as u64);
+    }
+    if route == "stream" {
+        return Some(engram_core::device_stream::STREAM_APPEND_BODY_CAP as u64);
+    }
+    if route == "stream-heads" {
+        return Some(STREAM_HEADS_BODY_CAP);
     }
     matches!(
         route,
@@ -487,6 +506,86 @@ mod guard_tests {
             r,
             Err(engram_core::agent_sync::Error::TooLarge { field: "body", .. })
         ));
+
+        // Device streams: device-token only, their own body caps, typed 413s,
+        // and no current-roster gate ahead of the stream route.
+        let writer = "0a".repeat(16);
+        for (method, path, route, trailing_segment) in [
+            (
+                Method::Post,
+                vec!["a", "id", "stream", "append"],
+                "stream",
+                Some("append"),
+            ),
+            (
+                Method::Get,
+                vec!["a", "id", "stream", writer.as_str()],
+                "stream",
+                Some(writer.as_str()),
+            ),
+            (
+                Method::Post,
+                vec!["a", "id", "stream-heads"],
+                "stream-heads",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                classify_edge_route(&method, &path),
+                EdgeRoute::AccountDo {
+                    account_id: "id",
+                    route,
+                    trailing_segment
+                },
+                "{method:?} {path:?} must reach the account DO"
+            );
+        }
+        for (method, path) in [
+            (Method::Post, vec!["a", "id", "stream", "append", "extra"]),
+            (
+                Method::Get,
+                vec!["a", "id", "stream", writer.as_str(), "extra"],
+            ),
+            (Method::Post, vec!["a", "id", "stream", writer.as_str()]),
+            (Method::Get, vec!["a", "id", "stream"]),
+            (Method::Post, vec!["a", "id", "stream-heads", "extra"]),
+            (Method::Get, vec!["a", "id", "stream-heads"]),
+        ] {
+            assert_eq!(
+                classify_edge_route(&method, &path),
+                EdgeRoute::NotFound,
+                "{method:?} {path:?} must not route"
+            );
+        }
+        let append_cap = engram_core::device_stream::STREAM_APPEND_BODY_CAP as u64;
+        for (route, expected_cap) in [("stream", append_cap), ("stream-heads", 4096)] {
+            assert_eq!(
+                account_route_content_length_limit(route),
+                Some(expected_cap),
+                "{route} body cap"
+            );
+            assert!(super::account_route_typed_too_large(route), "{route} 413");
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::AccountJwt, route),
+                Some("device_token_required"),
+                "{route} must reject account JWTs"
+            );
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::WorkerToken, route),
+                None
+            );
+        }
+        for path in [
+            "/a/id/stream/append".to_owned(),
+            format!("/a/id/stream/{writer}"),
+            "/a/id/stream-heads".to_owned(),
+        ] {
+            assert!(super::is_agent_sync_path(&path), "{path}");
+        }
+        for route in ["identity-log", "record", "cut"] {
+            assert!(super::account_route_typed_too_large(route), "{route} 413");
+        }
+        assert!(!super::account_route_typed_too_large("publish"));
     }
 
     #[test]
@@ -1003,6 +1102,24 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
                 trailing_segment: Some(operation),
             }
         }
+        // The account object validates the writer pseudonym and answers a
+        // non-canonical one with 422 invalid_request, so the edge forwards any
+        // single trailing segment.
+        (Method::Post, ["a", account_id, "stream", "append"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "stream",
+            trailing_segment: Some("append"),
+        },
+        (Method::Get, ["a", account_id, "stream", writer]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "stream",
+            trailing_segment: Some(writer),
+        },
+        (Method::Post, ["a", account_id, "stream-heads"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "stream-heads",
+            trailing_segment: None,
+        },
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (
@@ -1016,7 +1133,8 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Post,
             ["a", account_id, route @ ("lifecycle" | "roster" | "recovery" | "publish" | "restore" | "session"
-            | "sync" | "reclamation" | "test-retain-row" | "test-usage")],
+            | "sync" | "reclamation" | "test-retain-row" | "test-usage"
+            | "test-stream-row")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -1161,6 +1279,11 @@ pub(crate) fn account_route_credential_denial(
             "publish" | "roster" | "restore" | "session" | "reclamation" | "generations" | "purge"
             | "identity-log" | "record" | "session-index" | "cut",
         ) => Some("device_token_required"),
+        // Device streams are namespaced by the device token's pseudonym, so an
+        // account JWT has no writer to act as.
+        (auth::CredentialProfile::AccountJwt, "stream" | "stream-heads") => {
+            Some("device_token_required")
+        }
         _ => None,
     }
 }
@@ -1456,7 +1579,7 @@ async fn forward_to_account_do(
     }
     if let Some(limit) = account_route_content_length_limit(route) {
         if let Some(response) = precheck_content_length(&req, limit) {
-            if matches!(route, "identity-log" | "record" | "cut") {
+            if account_route_typed_too_large(route) {
                 return Ok(Response::from_json(
                     &serde_json::json!({"error":"too_large","field":"body"}),
                 )?
@@ -1485,7 +1608,7 @@ async fn forward_to_account_do(
     {
         let limit = account_route_content_length_limit(route).unwrap_or(MAX_SIGNED_OP_BYTES);
         let Some(body) = read_limited_body(&mut req, limit).await? else {
-            if matches!(route, "identity-log" | "record" | "cut") {
+            if account_route_typed_too_large(route) {
                 return Ok(Response::from_json(
                     &serde_json::json!({"error":"too_large","field":"body"}),
                 )?

@@ -625,9 +625,10 @@ impl EngramAccountDo {
             }
             return self.attach_test_counters(response, &counters);
         }
-        if (req.path().ends_with("/test-usage") || req.path().ends_with("/test-retain-row"))
-            && self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_err()
-        {
+        if refuses_test_route(
+            &req.path(),
+            self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok(),
+        ) {
             return Response::error("not found", 404);
         }
         // The checkpoint survives restarts and the row wipe. Admission must
@@ -762,6 +763,9 @@ impl EngramAccountDo {
             let path = req.path();
             if path.ends_with("/test-usage") {
                 test_response = Some(self.test_usage_route(&mut req, &rows).await);
+            }
+            if path.ends_with("/test-stream-row") {
+                test_response = Some(test_stream_row_route(&mut req, &rows).await);
             }
             let query = req
                 .url()
@@ -2140,3 +2144,423 @@ impl PurgeBackend for EngramAccountDo {
 }
 
 use crate::{decode_hex as hex_to_array, hex};
+
+/// Whether a runtime-test control must be refused. Each control answers 404,
+/// as an unknown route would, unless the Worker runs with the
+/// `TEST_ROW_COUNTERS` binding, which a production deployment never sets.
+fn refuses_test_route(path: &str, test_binding: bool) -> bool {
+    !test_binding
+        && (path.ends_with("/test-usage")
+            || path.ends_with("/test-retain-row")
+            || path.ends_with("/test-stream-row"))
+}
+
+/// Test-only access to stored device-stream rows, so runtime tests can store
+/// entries a real device would never send and prove how reads report them.
+/// Served only with the `TEST_ROW_COUNTERS` binding (see `refuses_test_route`).
+async fn test_stream_row_route<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+) -> Result<Response> {
+    let body = req.json::<serde_json::Value>().await?;
+    let (status, reply) =
+        stream_row_seam(rows, &body).map_err(|error| Error::RustError(error.to_string()))?;
+    Ok(Response::from_json(&reply)?.with_status(status))
+}
+
+/// One `/test-stream-row` operation. Body `{"op": ...}`:
+/// - `tables`: report whether `v2_stream_entries` and `v2_stream_heads` exist.
+///   This never creates either table.
+/// - `overwrite` with `writer`, `module_tag`, `seq` and `wire` (hex): replace
+///   the stored wire of one row. Its stored digest stays unchanged.
+/// - `delete` with `writer`, `module_tag` and `seq`: delete one row.
+/// - `move` with `writer`, `module_tag`, `from` and `to`: store the row at
+///   `from` (its wire and digest) at `to`, replacing any row there, and delete
+///   the row at `from` unless `keep_source` is true.
+///
+/// `writer` is 32 hex digits and `module_tag` 64. None of these operations
+/// changes the stream head or `used_bytes`, so a test can leave a stored row
+/// that disagrees with the head or the quota accounting on purpose.
+/// Bad input is 400 `invalid_request` naming the field, a missing source row
+/// is 404 `row_not_found`, and absent stream tables are 409
+/// `stream_tables_absent`.
+fn stream_row_seam<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    body: &serde_json::Value,
+) -> rows_sql::R<(u16, serde_json::Value)> {
+    use rows_sql::SqlParam;
+    use serde_json::json;
+    let invalid = |field: &str| -> rows_sql::R<(u16, serde_json::Value)> {
+        Ok((400, json!({"error":"invalid_request","field":field})))
+    };
+    let entries = stream_table_exists(rows, "v2_stream_entries")?;
+    let op = body["op"].as_str();
+    if op == Some("tables") {
+        return Ok((
+            200,
+            json!({
+                "v2_stream_entries": entries,
+                "v2_stream_heads": stream_table_exists(rows, "v2_stream_heads")?,
+            }),
+        ));
+    }
+    if !matches!(op, Some("overwrite" | "delete" | "move")) {
+        return invalid("op");
+    }
+    let Some(writer) = body["writer"].as_str().and_then(hex_to_array::<16>) else {
+        return invalid("writer");
+    };
+    let Some(tag) = body["module_tag"].as_str().and_then(hex_to_array::<32>) else {
+        return invalid("module_tag");
+    };
+    let seq_field = |name: &str| {
+        body[name]
+            .as_u64()
+            .filter(|seq| *seq >= 1 && crate::bounded_sql_integer(*seq).is_ok())
+            .map(|seq| seq as i64)
+    };
+    let source = if op == Some("move") { "from" } else { "seq" };
+    let Some(seq) = seq_field(source) else {
+        return invalid(source);
+    };
+    let target = match op {
+        Some("move") => match seq_field("to") {
+            Some(to) if to != seq => Some(to),
+            _ => return invalid("to"),
+        },
+        _ => None,
+    };
+    let wire = match op {
+        Some("overwrite") => match body["wire"].as_str().and_then(decode_hex_bytes) {
+            Some(wire) => Some(wire),
+            None => return invalid("wire"),
+        },
+        _ => None,
+    };
+    if !entries {
+        return Ok((409, json!({"error":"stream_tables_absent"})));
+    }
+    let key = |seq: i64| {
+        vec![
+            SqlParam::Blob(writer.to_vec()),
+            SqlParam::Blob(tag.to_vec()),
+            SqlParam::Integer(seq),
+        ]
+    };
+    let storage = rows_sql::RowsError::Storage;
+    rows.atomic(|| {
+        // Look the row up first: a statement's write count is not a reliable
+        // row count on the runtime backend, which also counts index writes.
+        let present = !rows
+            .counting()
+            .query_typed::<serde_json::Value>(
+                "SELECT seq FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq=?",
+                &key(seq),
+            )
+            .map_err(storage)?
+            .is_empty();
+        if !present {
+            return Ok((404, json!({"error":"row_not_found"})));
+        }
+        let status = if let Some(wire) = wire {
+            let mut params = vec![SqlParam::Blob(wire)];
+            params.extend(key(seq));
+            rows.counting()
+                .exec_direct(
+                    "UPDATE v2_stream_entries SET wire=? WHERE writer=? AND module_tag=? AND seq=?",
+                    &params,
+                )
+                .map_err(storage)?;
+            "overwritten"
+        } else if let Some(to) = target {
+            let mut params = vec![SqlParam::Integer(to)];
+            params.extend(key(seq));
+            rows.counting()
+                .exec_direct(
+                    "INSERT INTO v2_stream_entries(writer,module_tag,seq,digest,wire) SELECT writer,module_tag,?,digest,wire FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq=? ON CONFLICT(writer,module_tag,seq) DO UPDATE SET digest=excluded.digest,wire=excluded.wire",
+                    &params,
+                )
+                .map_err(storage)?;
+            if body["keep_source"].as_bool() != Some(true) {
+                rows.counting()
+                    .exec_direct(
+                        "DELETE FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq=?",
+                        &key(seq),
+                    )
+                    .map_err(storage)?;
+            }
+            "moved"
+        } else {
+            rows.counting()
+                .exec_direct(
+                    "DELETE FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq=?",
+                    &key(seq),
+                )
+                .map_err(storage)?;
+            "deleted"
+        };
+        Ok((200, json!({"status": status})))
+    })
+}
+
+/// Probe one stream table without creating it. The probe reads no rows; an
+/// absent table is the "no such table" error rather than an empty result.
+fn stream_table_exists<B: rows_sql::SqlBackend>(
+    rows: &rows_sql::SqlRows<B>,
+    table: &str,
+) -> rows_sql::R<bool> {
+    match rows
+        .counting()
+        .query_typed::<serde_json::Value>(&format!("SELECT writer FROM {table} LIMIT 0"), &[])
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.contains("no such table") => Ok(false),
+        Err(error) => Err(rows_sql::RowsError::Storage(error)),
+    }
+}
+
+/// Lowercase hex of any even length, including empty.
+fn decode_hex_bytes(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    value
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(((high << 4) | low) as u8)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod stream_row_seam_tests {
+    use super::{refuses_test_route, rows_sql, stream_row_seam};
+    use rows_sql::{AccountRows, Effect, Registers, SqlRows, StreamEntryRow};
+    use serde_json::{json, Value};
+
+    type Sqlite = crate::session_sql_state::sql_fact_row_tests::Sqlite;
+
+    const WRITER: [u8; 16] = [2; 16];
+    const TAG: [u8; 32] = [4; 32];
+
+    fn rows() -> SqlRows<Sqlite> {
+        let (backend, _) = crate::session_sql_state::sql_fact_row_tests::sql_rows();
+        let counters = rows_sql::RequestCounters::new(std::sync::Arc::new(
+            rows_sql::InstanceGauge::new("stream-row-seam".into()),
+        ));
+        let rows = SqlRows::new(rows_sql::CountingSql::new(backend, counters)).with_request_time(1);
+        rows.prepare_publish_schema().unwrap();
+        rows
+    }
+
+    /// Rows 1..=4 of one stream, head 4, each wire three bytes of its seq.
+    fn seeded() -> SqlRows<Sqlite> {
+        let mut rows = rows();
+        rows.prepare_stream_schema().unwrap();
+        let mut effects: Vec<_> = (1..=4u8)
+            .map(|seq| {
+                Effect::InsertStreamEntry(StreamEntryRow {
+                    writer: WRITER,
+                    module_tag: TAG,
+                    seq: seq.into(),
+                    digest: [seq; 32],
+                    wire: vec![seq; 3],
+                })
+            })
+            .collect();
+        effects.push(Effect::SetStreamHead {
+            writer: WRITER,
+            module_tag: TAG,
+            head: 4,
+        });
+        effects.push(Effect::UpdateRegisters(Registers {
+            used_bytes: 12,
+            ..Default::default()
+        }));
+        rows.apply(&effects).unwrap();
+        rows
+    }
+
+    fn call(rows: &SqlRows<Sqlite>, body: Value) -> (u16, Value) {
+        stream_row_seam(rows, &body).unwrap()
+    }
+
+    fn row_body(op: &str) -> Value {
+        json!({"op": op, "writer": "02".repeat(16), "module_tag": "04".repeat(32)})
+    }
+
+    fn with(mut body: Value, field: &str, value: Value) -> Value {
+        body[field] = value;
+        body
+    }
+
+    /// Every stored (seq, digest, wire), read through the production row API.
+    fn stored(rows: &SqlRows<Sqlite>) -> Vec<(u64, [u8; 32], Vec<u8>)> {
+        let digests = rows.stream_digests(&WRITER, &TAG, 1, 8).unwrap();
+        let entries = rows.stream_entries(&WRITER, &TAG, 1, 8, 8).unwrap();
+        assert_eq!(digests.len(), entries.len());
+        digests
+            .into_iter()
+            .zip(entries)
+            .map(|((seq, digest), entry)| {
+                assert_eq!(seq, entry.seq);
+                (seq, digest, entry.wire)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_controls_are_refused_without_the_test_binding() {
+        for route in ["test-stream-row", "test-usage", "test-retain-row"] {
+            let path = format!("/a/id/{route}");
+            assert!(refuses_test_route(&path, false), "{route} must be refused");
+            assert!(!refuses_test_route(&path, true), "{route} must be served");
+        }
+        for path in [
+            "/a/id/stream/append",
+            "/a/id/stream-heads",
+            "/a/id/record/cas",
+        ] {
+            assert!(!refuses_test_route(path, false));
+        }
+    }
+
+    #[test]
+    fn tables_reports_each_stream_table_without_creating_it() {
+        let rows = rows();
+        let absent = json!({"v2_stream_entries": false, "v2_stream_heads": false});
+        assert_eq!(call(&rows, json!({"op": "tables"})), (200, absent.clone()));
+        assert_eq!(call(&rows, json!({"op": "tables"})), (200, absent));
+        assert_eq!(
+            call(&rows, with(row_body("delete"), "seq", json!(1))),
+            (409, json!({"error": "stream_tables_absent"}))
+        );
+        rows.prepare_stream_schema().unwrap();
+        assert_eq!(
+            call(&rows, json!({"op": "tables"})),
+            (
+                200,
+                json!({"v2_stream_entries": true, "v2_stream_heads": true})
+            )
+        );
+    }
+
+    #[test]
+    fn overwrite_delete_and_move_change_only_the_named_rows() {
+        let rows = seeded();
+        assert_eq!(
+            call(
+                &rows,
+                with(
+                    with(row_body("overwrite"), "seq", json!(2)),
+                    "wire",
+                    json!("ff00")
+                )
+            ),
+            (200, json!({"status": "overwritten"}))
+        );
+        assert_eq!(
+            stored(&rows),
+            vec![
+                (1, [1; 32], vec![1; 3]),
+                (2, [2; 32], vec![0xff, 0]),
+                (3, [3; 32], vec![3; 3]),
+                (4, [4; 32], vec![4; 3]),
+            ]
+        );
+        assert_eq!(
+            call(&rows, with(row_body("delete"), "seq", json!(3))),
+            (200, json!({"status": "deleted"}))
+        );
+        assert_eq!(
+            call(
+                &rows,
+                with(with(row_body("move"), "from", json!(4)), "to", json!(3))
+            ),
+            (200, json!({"status": "moved"}))
+        );
+        assert_eq!(
+            stored(&rows),
+            vec![
+                (1, [1; 32], vec![1; 3]),
+                (2, [2; 32], vec![0xff, 0]),
+                (3, [4; 32], vec![4; 3]),
+            ]
+        );
+        let copy = with(with(row_body("move"), "from", json!(1)), "to", json!(2));
+        assert_eq!(
+            call(&rows, with(copy, "keep_source", json!(true))),
+            (200, json!({"status": "moved"}))
+        );
+        assert_eq!(
+            stored(&rows),
+            vec![
+                (1, [1; 32], vec![1; 3]),
+                (2, [1; 32], vec![1; 3]),
+                (3, [4; 32], vec![4; 3]),
+            ]
+        );
+        assert_eq!(rows.stream_head(&WRITER, &TAG).unwrap(), 4);
+        assert_eq!(rows.registers().unwrap().used_bytes, 12);
+    }
+
+    #[test]
+    fn bad_input_and_missing_rows_change_nothing() {
+        let rows = seeded();
+        let before = stored(&rows);
+        let invalid = |field: &str| (400, json!({"error": "invalid_request", "field": field}));
+        for (body, expected) in [
+            (json!({"op": "rewrite"}), invalid("op")),
+            (
+                with(row_body("delete"), "writer", json!("02")),
+                invalid("writer"),
+            ),
+            (
+                with(row_body("delete"), "module_tag", json!("zz".repeat(32))),
+                invalid("module_tag"),
+            ),
+            (with(row_body("delete"), "seq", json!(0)), invalid("seq")),
+            (with(row_body("delete"), "seq", json!(1.5)), invalid("seq")),
+            (
+                with(
+                    with(row_body("overwrite"), "seq", json!(1)),
+                    "wire",
+                    json!("f"),
+                ),
+                invalid("wire"),
+            ),
+            (
+                with(
+                    with(row_body("overwrite"), "seq", json!(1)),
+                    "wire",
+                    json!("FF"),
+                ),
+                invalid("wire"),
+            ),
+            (
+                with(with(row_body("move"), "from", json!(1)), "to", json!(1)),
+                invalid("to"),
+            ),
+            (
+                with(row_body("delete"), "seq", json!(5)),
+                (404, json!({"error": "row_not_found"})),
+            ),
+            (
+                with(with(row_body("move"), "from", json!(5)), "to", json!(1)),
+                (404, json!({"error": "row_not_found"})),
+            ),
+        ] {
+            assert_eq!(call(&rows, body.clone()), expected, "{body}");
+        }
+        assert_eq!(stored(&rows), before);
+    }
+}
