@@ -8,7 +8,7 @@ use engram_core::device_stream::{
 use rows_sql::{RowsError, SqlBackend, SqlRows, R};
 use serde_json::{json, Value};
 
-const HEADS_BODY_CAP: usize = 4096;
+const HEADS_BODY_CAP: usize = crate::STREAM_HEADS_BODY_CAP as usize;
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Reply {

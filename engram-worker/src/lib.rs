@@ -253,9 +253,10 @@ pub(crate) fn is_agent_sync_path(path: &str) -> bool {
         Some("identity-log" | "record" | "cut" | "stream" | "stream-heads")
     )
 }
-/// Edge cap for a binary stream-heads request. The largest valid request, a
-/// 32-byte module tag and 64 writer pseudonyms of 16 bytes, is about 1 KiB.
-const STREAM_HEADS_BODY_CAP: u64 = 4096;
+/// Cap for a binary stream-heads request, shared by the edge and the account
+/// object's route. The largest valid request, a 32-byte module tag and 64 writer
+/// pseudonyms of 16 bytes, is about 1 KiB.
+pub(crate) const STREAM_HEADS_BODY_CAP: u64 = 4096;
 
 /// Routes whose oversize bodies get a typed 413
 /// `{"error":"too_large","field":"body"}` that the module maps to its own
