@@ -5935,6 +5935,39 @@ async fn session_door_participant_child() {
             .ty,
         FrameType::HelloAck
     );
+    // A participant asked to own a scope registers it before announcing its
+    // identity, so the test can open a route under that scope as soon as the
+    // identity file exists.
+    if let Ok(scope_ref) = std::env::var("DOOR_SCOPE_REF") {
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":scope_ref,"scope_epoch":1,"kind":"head"}]});
+        write_frame(
+            &mut connection,
+            &Frame::build(
+                FrameType::Request,
+                Flags::new(false, Priority::Passive, false),
+                0,
+                0,
+                2,
+                serde_json::to_vec(&sync).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        loop {
+            let frame = read_frame(&mut connection).await.unwrap().unwrap();
+            if frame.header.corr != 2 {
+                continue;
+            }
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "scope.sync refused: {}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            break;
+        }
+    }
     std::fs::write(
         path.with_extension(format!("{id}.identity")),
         serde_json::to_vec(&json!({"kind":"module","module_id":id,"launch_nonce":nonce.value()}))
@@ -5972,6 +6005,32 @@ async fn open_door_participant(
     tokio::net::TcpStream,
     (u16, u32),
 ) {
+    let (child, identity) = spawn_participant(daemon, handle, id, None).await;
+    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+    let route = open_door_route(&mut stream, &daemon.temp_dir, Some(identity)).await;
+    (child, stream, route)
+}
+
+/// Launch a supervised participant module `id` and wait until it has
+/// registered. With `scope_ref`, the participant first registers that scope
+/// (epoch 1) as its owner. Returns the child and the consumer identity a
+/// route opened on its behalf presents.
+async fn spawn_participant(
+    daemon: &support::TestDaemon,
+    handle: &subc_daemon::SupervisorHandle,
+    id: &str,
+    scope_ref: Option<&str>,
+) -> (subc_daemon::SupervisedModule, Value) {
+    let mut env = vec![
+        (
+            "DOOR_CONNECTION".into(),
+            daemon.connection_file_path.display().to_string(),
+        ),
+        ("DOOR_PARTICIPANT_ID".into(), id.into()),
+    ];
+    if let Some(scope_ref) = scope_ref {
+        env.push(("DOOR_SCOPE_REF".into(), scope_ref.into()));
+    }
     let child = subc_daemon::Supervisor::new(
         daemon.registry.clone(),
         subc_daemon::RestartPolicy::new(0, std::time::Duration::from_millis(50)),
@@ -5988,13 +6047,7 @@ async fn open_door_participant(
                 std::env::current_exe().unwrap().display()
             ),
         ],
-        env: vec![
-            (
-                "DOOR_CONNECTION".into(),
-                daemon.connection_file_path.display().to_string(),
-            ),
-            ("DOOR_PARTICIPANT_ID".into(), id.into()),
-        ],
+        env,
         reserved: true,
         reserved_prefixes: vec![],
         protocol: Default::default(),
@@ -6013,9 +6066,7 @@ async fn open_door_participant(
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let identity: Value = serde_json::from_slice(&std::fs::read(identity_path).unwrap()).unwrap();
-    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
-    let route = open_door_route(&mut stream, &daemon.temp_dir, Some(identity)).await;
-    (child, stream, route)
+    (child, identity)
 }
 
 async fn open_door_route(
@@ -6023,9 +6074,24 @@ async fn open_door_route(
     root: &std::path::Path,
     consumer: Option<Value>,
 ) -> (u16, u32) {
-    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":"session-door"},"identity":subc_protocol::BindIdentity::new(root,"door-test","session-1")});
+    open_service_route(stream, root, consumer, "session-door", None).await
+}
+
+/// Open a route to engram's internal service `service`, as `consumer` (none
+/// for a direct caller) and, with `scope`, under that scope selector.
+async fn open_service_route(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    consumer: Option<Value>,
+    service: &str,
+    scope: Option<Value>,
+) -> (u16, u32) {
+    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":service},"identity":subc_protocol::BindIdentity::new(root,"door-test","session-1")});
     if let Some(consumer) = consumer {
         request["consumer_identity"] = consumer;
+    }
+    if let Some(scope) = scope {
+        request["scope"] = scope;
     }
     let frame = control_rpc(stream, 1, request).await;
     assert_eq!(
@@ -6765,4 +6831,647 @@ fn cut_abort_delayed_put_and_lost_receipts_restart_real_worker() {
             }
             drop((a_module, b_module, a_mc, a_ent, b_ent));
         });
+}
+
+// Device streams through the module and a real Worker. The module serves
+// `stream.*` on its `device-streams` internal service to the supervised
+// `magic-context` participant only; every entry is sealed, signed, stored and
+// read back through the real cloud routes.
+const STREAM_MODULE: &str = "magic-context";
+const DEVICE_STREAMS: &str = "device-streams";
+
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+/// The backup master key a module keystore holds for `epoch`.
+fn keystore_bmk(keys: &Value, epoch: u64) -> [u8; 32] {
+    let entry = keys["bmks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry[0].as_u64() == Some(epoch))
+        .unwrap_or_else(|| panic!("keystore holds no key for epoch {epoch}"));
+    bytes::<32>(&json!({ "bmk": entry[1] }), "bmk")
+}
+
+/// The cloud tag of the Magic Context stream, derived from the epoch-zero key.
+fn magic_context_tag(bmk0: &[u8; 32]) -> [u8; 32] {
+    engram_core::device_stream::StreamStableKeys::from_epoch_zero(Some(bmk0))
+        .unwrap()
+        .module_tag(STREAM_MODULE)
+}
+
+/// One stream entry sealed and signed the way the module seals it, but with
+/// every header field and the signer chosen by the test, so a test can store
+/// entries an honest device would never send.
+#[allow(clippy::too_many_arguments)]
+fn craft_stream_entry(
+    bmk0: &[u8; 32],
+    account: [u8; 16],
+    writer: [u8; 16],
+    signer: &SigningKey,
+    control: ([u8; 32], u64),
+    epoch: u32,
+    bmk: &[u8; 32],
+    seq: u64,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    use engram_core::device_stream::*;
+    let stable = StreamStableKeys::from_epoch_zero(Some(bmk0)).unwrap();
+    let tag = stable.module_tag(STREAM_MODULE);
+    let header = StreamHeader {
+        common: CommonHeader {
+            envelope_version: STREAM_VERSION,
+            account_id: account,
+            signer: signer.verifying_key().to_bytes(),
+            control_head: control.0,
+            control_seq: control.1,
+            key_id: KeyId { epoch },
+            nonce: fresh_nonce().unwrap(),
+        },
+        writer,
+        module_tag: tag,
+        seq,
+        entry_digest: stable.entry_digest(&writer, &tag, seq, plaintext).unwrap(),
+    };
+    seal_stream(header, plaintext, bmk, signer)
+        .unwrap()
+        .encode()
+}
+
+/// Land one control record signed by `signer` on the Worker's chain through
+/// the roster compare-and-swap, under a worker token minted for `signer` at
+/// the Worker's head. Returns the landed record.
+fn land_roster_record(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    signer: &SigningKey,
+    body: engram_core::control::RecordBody,
+) -> engram_core::control::ControlRecord {
+    use engram_core::control::{record_hash, record_to_bytes, sign_record, verify_chain};
+    let mut client = worker.client_for_account(account).unwrap();
+    let (_, mut chain) = worker_chain(&client, account);
+    let parent = record_hash(chain.last().unwrap());
+    client
+        .mint_worker_token(account, signer, parent, cloud_generation(worker, account))
+        .unwrap();
+    let record = sign_record(parent, chain.len() as u64, signer, body);
+    chain.push(record.clone());
+    let devices: Vec<[u8; 16]> = verify_chain(&chain)
+        .expect("the landed record extends the verified chain")
+        .devices
+        .values()
+        .copied()
+        .collect();
+    let reply = client
+        .post_v2(
+            account,
+            "roster",
+            &json!({
+                "operation": "control_head_cas",
+                "expected_head": record.parent,
+                "new_head": record_hash(&record),
+                "seq": record.seq,
+                "record": record_to_bytes(&record),
+                "devices": devices,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 200, "roster record: {}", reply.text());
+    record
+}
+
+/// `writer`'s stored stream page, read straight from the Worker under a token
+/// minted for `reader` (a current roster key) at the Worker's head.
+fn cloud_stream_page(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    reader: &SigningKey,
+    writer: [u8; 16],
+    tag: [u8; 32],
+    after: u64,
+    limit: u64,
+) -> engram_core::device_stream::StreamPage {
+    let mut client = worker.client_for_account(account).unwrap();
+    let head = worker_head(&client, account);
+    client
+        .mint_worker_token(account, reader, head, cloud_generation(worker, account))
+        .unwrap();
+    let path = format!(
+        "stream/{}?tag={}&after={after}&limit={limit}",
+        hex(&writer),
+        hex(&tag)
+    );
+    let reply = client
+        .get_v2(account, &path, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(reply.status, 200, "{path}: {}", reply.text());
+    engram_core::device_stream::StreamPage::decode(&reply.body).unwrap()
+}
+
+/// The account's `/state`, read with the account JWT.
+fn cloud_state(worker: &WorkerHarness, account: [u8; 16]) -> Value {
+    let client = worker.client_for_account(account).unwrap();
+    let state = client.state(account).unwrap();
+    assert_eq!(state.status, 200, "{}", state.text());
+    state.json().unwrap()
+}
+
+fn cloud_used_bytes(worker: &WorkerHarness, account: [u8; 16]) -> u64 {
+    cloud_state(worker, account)["used_bytes"].as_u64().unwrap()
+}
+
+/// The account generation a worker-token mint must name.
+fn cloud_generation(worker: &WorkerHarness, account: [u8; 16]) -> u32 {
+    cloud_state(worker, account)["account_generation"]
+        .as_u64()
+        .unwrap() as u32
+}
+
+/// One `/test-stream-row` operation on `writer`'s Magic Context stream.
+fn stream_row_seam(
+    worker: &WorkerHarness,
+    account: [u8; 16],
+    writer: [u8; 16],
+    tag: [u8; 32],
+    mut body: Value,
+) {
+    body["writer"] = json!(hex(&writer));
+    body["module_tag"] = json!(hex(&tag));
+    let client = worker.client_for_account(account).unwrap();
+    let reply = client
+        .post_v2(account, "test-stream-row", &body, V2Credential::AccountJwt)
+        .unwrap();
+    assert_eq!(
+        reply.status,
+        200,
+        "test-stream-row {body}: {}",
+        reply.text()
+    );
+}
+
+/// Row counts of every table in the module's local store.
+fn store_row_counts(daemon_dir: &std::path::Path) -> std::collections::BTreeMap<String, i64> {
+    let store =
+        rusqlite::Connection::open(daemon_dir.join("data/cortexkit/engram/store.db")).unwrap();
+    let names: Vec<String> = store
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    names
+        .into_iter()
+        .map(|name| {
+            let count = store
+                .query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            (name, count)
+        })
+        .collect()
+}
+
+/// A route to the device-streams service on `daemon`'s engram, opened as
+/// `consumer` (none for a direct caller) and, with `scope`, under that scope.
+async fn device_streams_route(
+    daemon: &support::TestDaemon,
+    consumer: Option<Value>,
+    service: &str,
+    scope: Option<Value>,
+) -> (tokio::net::TcpStream, (u16, u32)) {
+    let mut stream = support::connect_consumer(&daemon.connection_file_path).await;
+    let route = open_service_route(&mut stream, &daemon.temp_dir, consumer, service, scope).await;
+    (stream, route)
+}
+
+/// The `stream.read` reply for `entries` stored from seq `first`, with
+/// `head` and, when given, the first invalid entry.
+fn stream_page_reply(
+    first: u64,
+    entries: &[Vec<u8>],
+    head: u64,
+    invalid: Option<(u64, &str)>,
+) -> Value {
+    let mut reply = json!({
+        "entries": entries
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| json!({"seq": first + index as u64, "bytes": hex(bytes)}))
+            .collect::<Vec<_>>(),
+        "head": head,
+    });
+    if let Some((seq, reason)) = invalid {
+        reply["invalid"] = json!({"seq": seq, "reason": reason});
+    }
+    reply
+}
+
+/// The `stream.heads` reply `me` gets for `heads`, in ascending hex.
+fn stream_heads_reply(heads: &[([u8; 16], u64)], me: [u8; 16]) -> Value {
+    let mut heads = heads.to_vec();
+    heads.sort_by_key(|(device, _)| hex(device));
+    json!({"devices": heads
+        .iter()
+        .map(|(device, head)| json!({"device": hex(device), "head": head, "self": *device == me}))
+        .collect::<Vec<_>>()})
+}
+
+async fn stream_read(
+    stream: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    device: [u8; 16],
+    after: u64,
+) -> Value {
+    rpc(
+        stream,
+        route,
+        corr,
+        "stream.read",
+        json!({"device": hex(&device), "after": after, "limit": 256}),
+    )
+    .await["result"]
+        .clone()
+}
+
+/// Two enrolled devices exchange Magic Context stream entries through their
+/// modules and a real Worker. Entries are non-UTF-8 bytes, appended in
+/// batches from seq 1 and read back in seq order by the other device.
+/// `stream.heads` lists every pseudonym the roster ever held: both devices, a
+/// roster device that never appended (head 0) and a removed device. Then:
+/// locally invalid positions make no cloud call; an overlap with one changed
+/// byte is `seq_reused`; a gap or an identical overlap past the head is
+/// `seq_moved` at the unchanged head; an append whose reply was lost, resent
+/// after a module restart, returns its original `seq_end` with no new row or
+/// debit; entries signed before and after the writer's ROSTER_REKEY both
+/// verify; and after the writer is revoked the other device still reads all
+/// of its entries and still sees its head.
+#[test]
+fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker() {
+    use engram_core::control::{record_hash, verify_chain, RecordBody};
+    use engram_core::device_stream::{StreamAppendRequest, StreamEnvelope};
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let mut worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account = [0x5D; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    // One proxy per device, so each spy sees only its own module's calls.
+    let a_proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let b_proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let (a_url, b_url) = (a_proxy.url(), b_proxy.url());
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (a, a_module, mut a_operator, a_route, a_handle) = open_supervised_engram_for_door().await;
+        let (code, a_keys) = enroll_and_publish_for_recovery(&mut a_operator, a_route, &a.temp_dir, &a_url, &jwt).await;
+        configure_door_cloud(&a, &a_url, &jwt);
+        let (b, b_module, mut b_operator, b_route, b_handle) = open_supervised_engram_for_door().await;
+        let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
+        recover_on_fresh_machine(&mut b_operator, b_route, &b_url, &jwt, account, &code).await;
+        configure_door_cloud(&b, &b_url, &jwt);
+        let (a_mc, a_identity) = spawn_participant(&a, &a_handle, STREAM_MODULE, None).await;
+        let (b_mc, b_identity) = spawn_participant(&b, &b_handle, STREAM_MODULE, None).await;
+        let (mut a_streams, a_streams_route) = device_streams_route(&a, Some(a_identity.clone()), DEVICE_STREAMS, None).await;
+        let (mut b_streams, b_streams_route) = device_streams_route(&b, Some(b_identity), DEVICE_STREAMS, None).await;
+
+        let a_device = bytes::<16>(&a_keys, "device_pseudonym");
+        let b_device = bytes::<16>(&read_keystore(&b.temp_dir), "device_pseudonym");
+        let a_key = SigningKey::from_bytes(&bytes::<32>(&a_keys, "device_seed"));
+        let bmk0 = keystore_bmk(&a_keys, 0);
+        let tag = magic_context_tag(&bmk0);
+        let pseudonym = |key: &SigningKey| engram_core::cloud::sync::device_pseudonym(&key.verifying_key().to_bytes());
+        // C joins the roster and never appends. D joins, appends one entry
+        // itself (sealed as a module would) and is then removed.
+        let c_key = SigningKey::from_bytes(&[0xC7; 32]);
+        let d_key = SigningKey::from_bytes(&[0xD7; 32]);
+        let (c_device, d_device) = (pseudonym(&c_key), pseudonym(&d_key));
+        let d_entry = vec![0xd0, 0xff, 0x00];
+        tokio::task::block_in_place(|| {
+            land_roster_record(&worker, account, &a_key, RecordBody::RosterAdd { new_pubkey: c_key.verifying_key().to_bytes(), device_pseudonym: c_device, ts: now_micros() });
+            let added = land_roster_record(&worker, account, &a_key, RecordBody::RosterAdd { new_pubkey: d_key.verifying_key().to_bytes(), device_pseudonym: d_device, ts: now_micros() });
+            let mut d_client = worker.client_for_account(account).unwrap();
+            d_client.mint_worker_token(account, &d_key, record_hash(&added), cloud_generation(&worker, account)).unwrap();
+            let wire = craft_stream_entry(&bmk0, account, d_device, &d_key, (record_hash(&added), added.seq), 0, &bmk0, 1, &d_entry);
+            let body = StreamAppendRequest { module_tag: tag, seq: 1, fence: None, entries: vec![wire] }.encode().unwrap();
+            let reply = d_client.post_v2_bytes(account, "stream/append", body, V2Credential::WorkerToken).unwrap();
+            assert_eq!(reply.status, 200, "D's own append: {}", reply.text());
+            land_roster_record(&worker, account, &a_key, RecordBody::RosterRevoke { revoked_pubkey: d_key.verifying_key().to_bytes(), reason_class: 1, ts: now_micros() });
+        });
+
+        // A appends non-UTF-8 entries in three batches, starting at seq 1.
+        let batches: [(u64, Vec<Vec<u8>>); 3] = [
+            (1, vec![vec![0xff, 0x00, 0xfe], vec![0x80]]),
+            (3, vec![vec![0x00], vec![0xc3, 0x28, 0xff]]),
+            (5, vec![vec![0xfe, 0xfe, 0x00, 0x01]]),
+        ];
+        let mut a_entries: Vec<Vec<u8>> = Vec::new();
+        for (corr, (seq, entries)) in (100..).zip(batches.iter()) {
+            let reply = rpc(&mut a_streams, a_streams_route, corr, "stream.append", json!({"seq": seq, "entries": entries.iter().map(|e| hex(e)).collect::<Vec<_>>()})).await;
+            a_entries.extend(entries.iter().cloned());
+            assert_eq!(reply["result"], json!({"seq_end": a_entries.len()}), "batch at seq {seq}");
+        }
+        let read = stream_read(&mut b_streams, b_streams_route, 110, a_device, 0).await;
+        assert_eq!(read["entries"][0]["bytes"], "ff00fe");
+        assert_eq!(read, stream_page_reply(1, &a_entries, 5, None), "B reads A's bytes in seq order with A's head");
+        let b_entry = vec![0x00, 0xb0, 0xff, 0xfe];
+        let reply = rpc(&mut b_streams, b_streams_route, 111, "stream.append", json!({"seq": 1, "entries": [hex(&b_entry)]})).await;
+        assert_eq!(reply["result"], json!({"seq_end": 1}));
+        assert_eq!(stream_read(&mut a_streams, a_streams_route, 112, b_device, 0).await, stream_page_reply(1, &[b_entry.clone()], 1, None), "A reads B's bytes back");
+        let heads = [(a_device, 5), (b_device, 1), (c_device, 0), (d_device, 1)];
+        assert_eq!(rpc(&mut a_streams, a_streams_route, 113, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, a_device), "heads list every pseudonym the roster ever held, self only for A");
+        assert_eq!(rpc(&mut b_streams, b_streams_route, 114, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, b_device), "heads list every pseudonym the roster ever held, self only for B");
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 115, d_device, 0).await, stream_page_reply(1, &[d_entry.clone()], 1, None), "a removed device's entry still verifies");
+
+        // A canonical pseudonym the roster never held is refused before any
+        // stream route is called, so no head row can appear for it.
+        let stranger = [0x99; 16];
+        b_proxy.take_requests();
+        let refused = rpc_error(&mut b_streams, b_streams_route, 120, "stream.read", json!({"device": hex(&stranger), "after": 0, "limit": 1})).await;
+        assert_eq!(refused["code"], "unknown_device", "{refused}");
+        assert_eq!(refused["detail"]["device"], hex(&stranger), "{refused}");
+        let calls = b_proxy.take_requests();
+        assert!(calls.iter().all(|r| !r.path.contains("/stream")), "unknown_device must not reach a stream route: {calls:?}");
+
+        // Positions that are not exact integers are refused with no cloud call.
+        a_proxy.take_requests();
+        for (corr, (method, params, field)) in (130..).zip([
+            ("stream.append", json!({"seq": 0, "entries": ["aa"]}), "seq"),
+            ("stream.append", json!({"seq": 1.5, "entries": ["aa"]}), "seq"),
+            ("stream.read", json!({"device": hex(&a_device), "after": 0.5, "limit": 1}), "after"),
+        ]) {
+            let refused = rpc_error(&mut a_streams, a_streams_route, corr, method, params.clone()).await;
+            assert_eq!((refused["code"].clone(), refused["detail"]["field"].clone()), (json!("invalid"), json!(field)), "{params}: {refused}");
+        }
+        let calls = a_proxy.take_requests();
+        assert!(calls.is_empty(), "locally invalid positions must make no cloud call: {calls:?}");
+        // One changed byte at a stored position is seq_reused. A gap, or an
+        // identical overlap that runs past the head, is seq_moved at the head.
+        let refused = rpc_error(&mut a_streams, a_streams_route, 140, "stream.append", json!({"seq": 1, "entries": ["ff00ff", "80"]})).await;
+        assert_eq!(refused["code"], "seq_reused", "{refused}");
+        for (corr, params) in (141..).zip([
+            json!({"seq": 7, "entries": ["01"]}),
+            json!({"seq": 5, "entries": ["fefe0001", "01"]}),
+        ]) {
+            let refused = rpc_error(&mut a_streams, a_streams_route, corr, "stream.append", params.clone()).await;
+            assert_eq!((refused["code"].clone(), refused["detail"]["head"].clone()), (json!("seq_moved"), json!(5)), "{params}: {refused}");
+        }
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 143, a_device, 0).await, stream_page_reply(1, &a_entries, 5, None), "refused appends leave A's stream unchanged");
+
+        // The reply to a committed append is lost, and A's module restarts
+        // with nothing retained. The identical resend returns the original
+        // seq_end without a new row or a second debit.
+        let lost_entry = vec![0xaa, 0x00, 0xbb];
+        let used_before = tokio::task::block_in_place(|| cloud_used_bytes(&worker, account));
+        a_proxy.set_fault(Some(Box::new(|request: &ProxiedRequest| request.path.ends_with("/stream/append").then_some(ProxyFault::DropResponse))));
+        let lost = rpc_error(&mut a_streams, a_streams_route, 150, "stream.append", json!({"seq": 6, "entries": [hex(&lost_entry)]})).await;
+        a_proxy.set_fault(None);
+        assert_eq!(lost["code"], "unavailable", "{lost}");
+        assert!(a_proxy.take_requests().iter().any(|r| r.path.ends_with("/stream/append") && r.fault == Some(ProxyFault::DropResponse)), "the append must have reached the Worker with its reply dropped");
+        a_entries.push(lost_entry.clone());
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 151, a_device, 5).await, stream_page_reply(6, &[lost_entry.clone()], 6, None), "the append committed although its reply was lost");
+        let used_committed = tokio::task::block_in_place(|| cloud_used_bytes(&worker, account));
+        assert!(used_committed > used_before, "the committed append debited used_bytes");
+        drop((a_streams, a_operator));
+        stop_supervised_door(&a, &a_module).await;
+        a_module.restart(Some(0)).await.unwrap();
+        support::wait_for_registration(&a.registry, MODULE_ID, std::time::Duration::from_secs(60)).await;
+        let (mut a_streams, a_streams_route) = device_streams_route(&a, Some(a_identity.clone()), DEVICE_STREAMS, None).await;
+        let resent = rpc(&mut a_streams, a_streams_route, 152, "stream.append", json!({"seq": 6, "entries": [hex(&lost_entry)]})).await;
+        assert_eq!(resent["result"], json!({"seq_end": 6}), "the resend after restart returns the original seq_end");
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 153, a_device, 0).await, stream_page_reply(1, &a_entries, 6, None), "the resend stored no new entry");
+        assert_eq!(tokio::task::block_in_place(|| cloud_used_bytes(&worker, account)), used_committed, "the resend debited nothing");
+
+        // A rekeys its device key under the same pseudonym and appends again.
+        // The stream keeps its cloud tag, and entries signed with either key
+        // verify.
+        let new_seed = [0x5F; 32];
+        let new_key = SigningKey::from_bytes(&new_seed);
+        tokio::task::block_in_place(|| {
+            let rekey = land_roster_record(&worker, account, &a_key, RecordBody::RosterRekey { old_pubkey: a_key.verifying_key().to_bytes(), new_pubkey: new_key.verifying_key().to_bytes(), device_pseudonym: a_device, ts: now_micros() });
+            let (_, chain) = worker_chain(&worker.client_for_account(account).unwrap(), account);
+            let roster: Vec<(Vec<u8>, Vec<u8>)> = verify_chain(&chain).unwrap().devices.iter().map(|(key, device)| (key.to_vec(), device.to_vec())).collect();
+            // Leave A's keystore exactly as a completed rekey would: the new
+            // seed, at the head the ROSTER_REKEY created.
+            let mut keystore = read_keystore(&a.temp_dir);
+            keystore["device_seed"] = json!(new_seed.to_vec());
+            keystore["control_head"] = json!(record_hash(&rekey).to_vec());
+            keystore["control_seq"] = json!(rekey.seq);
+            keystore["roster_devices"] = json!(roster);
+            std::fs::write(a.temp_dir.join("data/cortexkit/engram/keystore.json"), serde_json::to_vec(&keystore).unwrap()).unwrap();
+        });
+        let rekeyed_entry = vec![0x7e, 0x00, 0xff, 0x80];
+        let reply = rpc(&mut a_streams, a_streams_route, 160, "stream.append", json!({"seq": 7, "entries": [hex(&rekeyed_entry)]})).await;
+        assert_eq!(reply["result"], json!({"seq_end": 7}));
+        a_entries.push(rekeyed_entry);
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 161, a_device, 0).await, stream_page_reply(1, &a_entries, 7, None), "entries signed before and after the rekey both verify");
+        let b_key = SigningKey::from_bytes(&bytes::<32>(&read_keystore(&b.temp_dir), "device_seed"));
+        let stored = tokio::task::block_in_place(|| cloud_stream_page(&worker, account, &b_key, a_device, tag, 0, 256));
+        let signers: Vec<[u8; 32]> = stored.entries.iter().map(|row| StreamEnvelope::decode(&row.wire).unwrap().header.common.signer).collect();
+        let old_signer = a_key.verifying_key().to_bytes();
+        assert_eq!(signers, [vec![old_signer; 6], vec![new_key.verifying_key().to_bytes()]].concat(), "six entries carry the pre-rekey key and the last the new key, under one cloud tag");
+
+        // B revokes A. Every entry A wrote still verifies, and A keeps its head.
+        let revoked = rpc(&mut b_operator, b_route, 170, "engram.revoke", json!({"devicePseudonym": hex(&a_device), "confirm": true, "workerUrl": b_url, "accountJwt": jwt})).await;
+        assert!(revoked["result"].is_object(), "{revoked}");
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 171, a_device, 0).await, stream_page_reply(1, &a_entries, 7, None), "B reads all of the revoked device's entries with no invalid");
+        let heads = [(a_device, 7), (b_device, 1), (c_device, 0), (d_device, 1)];
+        assert_eq!(rpc(&mut b_streams, b_streams_route, 172, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, b_device), "heads still list the revoked device at its head");
+
+        // The stored rows: a head row only for each device that appended (none
+        // for the stranger or C), each with exactly as many entries as its
+        // head, so the resend added no row.
+        let stored = tokio::task::block_in_place(|| {
+            worker.account_rows(account, "SELECT h.writer, h.head, (SELECT count(*) FROM v2_stream_entries e WHERE e.writer = h.writer AND e.module_tag = h.module_tag) FROM v2_stream_heads h ORDER BY h.writer").unwrap()
+        });
+        let mut expected: Vec<Vec<Option<String>>> = [(a_device, 7), (b_device, 1), (d_device, 1)].iter().map(|(device, head)| vec![Some(hex(device)), Some(head.to_string()), Some(head.to_string())]).collect();
+        expected.sort();
+        assert_eq!(stored, expected, "one head row per device that appended, each with one entry per seq");
+        drop((a_mc, b_mc, a_module, b_module));
+    });
+}
+
+/// Bad stored entries, refused callers and offline behaviour, through the
+/// module and a real Worker. Rows of A's stream are rewritten through the
+/// Worker's `/test-stream-row` seam; each read returns the valid entries
+/// before the bad one, names it in `invalid` with its pinned reason, and a
+/// read after it resumes. An entry under an epoch key the device lacks ends
+/// the page without an `invalid`, and starting a read at it is
+/// `key_unavailable`. Direct, scoped and other reserved callers are refused on
+/// every stream op, and another service's methods get that service's
+/// unknown-method refusal. With the cloud or only the chain unreachable every
+/// op is `unavailable`, and an append never reaches the Worker or the local
+/// store.
+#[test]
+fn device_streams_bad_entries_callers_and_offline_real_worker() {
+    use engram_core::control::RecordBody;
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let account = [0x5E; 16];
+    let jwt = worker
+        .client_for_account(account)
+        .unwrap()
+        .account_jwt()
+        .to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    const SCOPE_REF: &str = "device-streams-scope";
+    tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap().block_on(async {
+        let (a, a_module, mut a_operator, a_route, a_handle) = open_supervised_engram_for_door().await;
+        let _diagnostics = CutModuleDiagnostics(vec![a_module.clone()]);
+        let (_, a_keys) = enroll_and_publish_for_recovery(&mut a_operator, a_route, &a.temp_dir, &url, &jwt).await;
+        configure_door_cloud(&a, &url, &jwt);
+        let (mc, mc_identity) = spawn_participant(&a, &a_handle, STREAM_MODULE, Some(SCOPE_REF)).await;
+        let (ent, ent_identity) = spawn_participant(&a, &a_handle, "entorhinal", None).await;
+        let (mut streams, streams_route) = device_streams_route(&a, Some(mc_identity.clone()), DEVICE_STREAMS, None).await;
+        let a_device = bytes::<16>(&a_keys, "device_pseudonym");
+        let a_key = SigningKey::from_bytes(&bytes::<32>(&a_keys, "device_seed"));
+        let bmk0 = keystore_bmk(&a_keys, 0);
+        let tag = magic_context_tag(&bmk0);
+
+        // Callers the service does not admit are refused on every op, and a
+        // method outside a service's own list gets that service's
+        // unknown-method refusal. None of these reaches the cloud.
+        proxy.take_requests();
+        let ops = [
+            ("stream.append", json!({"seq": 1, "entries": ["ff"]})),
+            ("stream.read", json!({"device": hex(&a_device), "after": 0, "limit": 1})),
+            ("stream.heads", json!({})),
+        ];
+        let scope = json!({"owner": {"kind": "reserved", "module_id": STREAM_MODULE}, "ref": SCOPE_REF, "scope_epoch": 1});
+        for (label, consumer, scope) in [
+            ("a direct caller", None, None),
+            ("a scoped magic-context bind", Some(mc_identity.clone()), Some(scope)),
+            ("reserved:entorhinal", Some(ent_identity.clone()), None),
+        ] {
+            let (mut caller, route) = device_streams_route(&a, consumer, DEVICE_STREAMS, scope).await;
+            for (corr, (method, params)) in (10..).zip(ops.iter()) {
+                let refused = rpc_error(&mut caller, route, corr, method, params.clone()).await;
+                assert_eq!(refused["code"], "caller_forbidden", "{label} must be refused {method}: {refused}");
+            }
+        }
+        let (mut agent_sync, agent_sync_route) = device_streams_route(&a, Some(mc_identity.clone()), "agent-sync", None).await;
+        for (corr, (method, params)) in (20..).zip(ops.iter()) {
+            let refused = rpc_error(&mut agent_sync, agent_sync_route, corr, method, params.clone()).await;
+            assert_eq!(refused["code"], "invalid_request", "{method} on an agent-sync bind: {refused}");
+        }
+        for (corr, method) in (30..).zip(["record.read", "identity_log.read", "session.admit"]) {
+            let refused = rpc_error(&mut streams, streams_route, corr, method, json!({})).await;
+            assert_eq!(refused["code"], "invalid_request", "{method} on a device-streams bind: {refused}");
+        }
+        let calls = proxy.take_requests();
+        assert!(calls.is_empty(), "refused callers and methods must not reach the cloud: {calls:?}");
+
+        // C joins the roster; it signs the forged entry below, and its token
+        // reads the stored rows.
+        let c_key = SigningKey::from_bytes(&[0xC8; 32]);
+        let c_device = engram_core::cloud::sync::device_pseudonym(&c_key.verifying_key().to_bytes());
+        tokio::task::block_in_place(|| {
+            land_roster_record(&worker, account, &a_key, RecordBody::RosterAdd { new_pubkey: c_key.verifying_key().to_bytes(), device_pseudonym: c_device, ts: now_micros() });
+        });
+        let entries: Vec<Vec<u8>> = (1..=6u8).map(|n| vec![0xff, n, 0x00, 0xfe]).collect();
+        for (corr, seq) in (40..).zip([1u64, 4]) {
+            let batch: Vec<String> = entries[seq as usize - 1..seq as usize + 2].iter().map(|e| hex(e)).collect();
+            let reply = rpc(&mut streams, streams_route, corr, "stream.append", json!({"seq": seq, "entries": batch})).await;
+            assert_eq!(reply["result"], json!({"seq_end": seq + 2}));
+        }
+        assert_eq!(stream_read(&mut streams, streams_route, 42, a_device, 0).await, stream_page_reply(1, &entries, 6, None));
+        let stored = tokio::task::block_in_place(|| cloud_stream_page(&worker, account, &c_key, a_device, tag, 0, 6));
+        let original = stored.entries[2].wire.clone();
+        let (head, head_seq) = tokio::task::block_in_place(|| worker_root(&worker.client_for_account(account).unwrap(), account));
+
+        // Each replacement of seq 3 must leave 1..2 readable, name seq 3, and
+        // leave 4..6 readable after it. Every one is undone before the next.
+        let mut tampered = original.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        let wrong_epoch_key = [0x3C; 32];
+        let replacements: [(&str, Option<Vec<u8>>, Option<&str>); 5] = [
+            ("a tampered stored wire", Some(tampered), Some("signature_invalid")),
+            ("seq 5's wire moved to seq 3", None, Some("metadata_mismatch")),
+            ("an entry another member signed for A", Some(craft_stream_entry(&bmk0, account, a_device, &c_key, (head, head_seq), 0, &bmk0, 3, &entries[2])), Some("signature_invalid")),
+            ("an entry under a control head off the chain", Some(craft_stream_entry(&bmk0, account, a_device, &a_key, ([0x5A; 32], head_seq), 0, &bmk0, 3, &entries[2])), Some("signature_invalid")),
+            ("an entry under an epoch key the device lacks", Some(craft_stream_entry(&bmk0, account, a_device, &a_key, (head, head_seq), 9, &wrong_epoch_key, 3, &entries[2])), None),
+        ];
+        for (corr, (label, wire, reason)) in (50..).step_by(4).zip(replacements) {
+            tokio::task::block_in_place(|| match &wire {
+                Some(wire) => stream_row_seam(&worker, account, a_device, tag, json!({"op": "overwrite", "seq": 3, "wire": hex(wire)})),
+                None => stream_row_seam(&worker, account, a_device, tag, json!({"op": "move", "from": 5, "to": 3, "keep_source": true})),
+            });
+            let from_start = stream_read(&mut streams, streams_route, corr, a_device, 0).await;
+            assert_eq!(from_start, stream_page_reply(1, &entries[..2], 6, reason.map(|reason| (3, reason))), "{label}: reading from 0");
+            match reason {
+                Some(_) => assert_eq!(stream_read(&mut streams, streams_route, corr + 1, a_device, 3).await, stream_page_reply(4, &entries[3..], 6, None), "{label}: reading after it resumes"),
+                None => {
+                    let refused = rpc_error(&mut streams, streams_route, corr + 1, "stream.read", json!({"device": hex(&a_device), "after": 2, "limit": 256})).await;
+                    assert_eq!(refused["code"], "key_unavailable", "{label}: reading from it: {refused}");
+                }
+            }
+            tokio::task::block_in_place(|| stream_row_seam(&worker, account, a_device, tag, json!({"op": "overwrite", "seq": 3, "wire": hex(&original)})));
+            assert_eq!(stream_read(&mut streams, streams_route, corr + 2, a_device, 0).await, stream_page_reply(1, &entries, 6, None), "{label}: restored");
+        }
+
+        // Offline. With every cloud call refused, all three ops are
+        // unavailable.
+        let store_before = store_row_counts(&a.temp_dir);
+        proxy.set_refusal(Some(Box::new(|_: &ProxiedRequest| true)));
+        for (corr, (method, params)) in (80..).zip(ops.iter()) {
+            let mut params = params.clone();
+            if *method == "stream.append" {
+                params["seq"] = json!(7);
+            }
+            let refused = rpc_error(&mut streams, streams_route, corr, method, params).await;
+            assert_eq!(refused["code"], "unavailable", "{method} with the cloud unreachable: {refused}");
+        }
+        // With only the control chain unreachable, all three ops are
+        // unavailable too, and the append is never sent: it is sealed against
+        // the chain, so nothing reaches a stream route.
+        proxy.take_requests();
+        proxy.set_refusal(Some(Box::new(|request: &ProxiedRequest| request.path.contains("/chain"))));
+        for (corr, (method, params)) in (90..).zip(ops.iter()) {
+            let mut params = params.clone();
+            if *method == "stream.append" {
+                params["seq"] = json!(7);
+            }
+            let refused = rpc_error(&mut streams, streams_route, corr, method, params).await;
+            assert_eq!(refused["code"], "unavailable", "{method} with the chain unreachable: {refused}");
+        }
+        proxy.set_refusal(None);
+        let calls = proxy.take_requests();
+        assert!(calls.iter().any(|r| r.refused && r.path.contains("/chain")), "the chain read must be what failed: {calls:?}");
+        assert!(calls.iter().all(|r| !r.path.contains("/stream")), "no stream call may follow a failed chain read: {calls:?}");
+        assert_eq!(tokio::task::block_in_place(|| cloud_stream_page(&worker, account, &c_key, a_device, tag, 0, 1)).head, 6, "the cloud head is unchanged");
+        assert_eq!(store_row_counts(&a.temp_dir), store_before, "a failed stream op writes nothing to engram-store");
+
+        // Missing rows. Deleting seq 3 is a gap there; deleting the head is a
+        // gap at the head after the entry before it; deleting every row is a
+        // gap at seq 1. None of these moves the head.
+        tokio::task::block_in_place(|| stream_row_seam(&worker, account, a_device, tag, json!({"op": "delete", "seq": 3})));
+        assert_eq!(stream_read(&mut streams, streams_route, 100, a_device, 0).await, stream_page_reply(1, &entries[..2], 6, Some((3, "gap"))), "a deleted seq 3, reading from 0");
+        assert_eq!(stream_read(&mut streams, streams_route, 101, a_device, 3).await, stream_page_reply(4, &entries[3..], 6, None), "a deleted seq 3, reading after it");
+        tokio::task::block_in_place(|| stream_row_seam(&worker, account, a_device, tag, json!({"op": "delete", "seq": 6})));
+        assert_eq!(stream_read(&mut streams, streams_route, 102, a_device, 5).await, stream_page_reply(6, &[], 6, Some((6, "gap"))), "a deleted head, reading after the entry before it");
+        tokio::task::block_in_place(|| {
+            for seq in [1, 2, 4, 5] {
+                stream_row_seam(&worker, account, a_device, tag, json!({"op": "delete", "seq": seq}));
+            }
+        });
+        assert_eq!(stream_read(&mut streams, streams_route, 103, a_device, 0).await, stream_page_reply(1, &[], 6, Some((1, "gap"))), "every row deleted, reading from 0");
+        drop((mc, ent, a_module));
+    });
 }
