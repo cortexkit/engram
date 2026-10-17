@@ -1227,6 +1227,10 @@ struct HealthSnapshot {
     last_verify: Option<engram_store::ScheduledVerifyRow>,
     /// The newest scheduled check that actually ran (not skipped).
     last_verify_run: Option<engram_store::ScheduledVerifyRow>,
+    /// Modules (id, rejection reason) whose descriptor was rejected and that
+    /// are being carried forward instead of captured. Empty unless the durable
+    /// descriptor rejection is active; any entry degrades health.
+    descriptor_rejections: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -1240,6 +1244,27 @@ struct LastJournal {
 fn journal_size_warning(sizes: Option<engram_core::staging::JournalSizes>) -> bool {
     sizes.is_some_and(|sizes| {
         sizes.plaintext_bytes > engram_core::envelope::STAGING_JOURNAL_PLAINTEXT_CAP / 2
+    })
+}
+
+/// `backup.status.descriptorRejection`: the durable record of captures that
+/// met a rejected module descriptor. `active` while the newest generation was
+/// captured with those modules carried forward (or none has been captured
+/// since the rejection); `resolved` once a capture ran with every descriptor
+/// valid. The record is kept after resolution so the history stays readable.
+fn descriptor_rejection_json(
+    rejection: &engram_store::DescriptorRejectionStatus,
+) -> serde_json::Value {
+    json!({
+        "state": if rejection.active() { "active" } else { "resolved" },
+        "count": rejection.count,
+        "lastRejectedUnix": rejection.last_rejected_at,
+        "lastRejectedGeneration": rejection.rejected_generation,
+        "newestGeneration": rejection.newest_generation,
+        "modules": rejection.modules.iter().map(|module| json!({
+            "module": module.module_id,
+            "reason": module.reason,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -1593,6 +1618,95 @@ fn published_manifest_coverage(
     }
     coverage.sort_by(|left, right| left["entryId"].as_str().cmp(&right["entryId"].as_str()));
     Ok(coverage)
+}
+
+/// The last good entries of modules whose descriptor was rejected, taken from
+/// the generation the new one builds on.
+#[derive(Default)]
+struct CarriedModules {
+    /// The generation the entries were read from; `None` when there was none.
+    from_generation: Option<u64>,
+    /// Entry id -> (module id, the entry's staged items, unchanged).
+    entries: std::collections::BTreeMap<String, (String, Vec<engram_core::staging::StagedItem>)>,
+}
+
+impl CarriedModules {
+    fn entry_ids_of(&self, module_id: &str) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|(_, (owner, _))| owner == module_id)
+            .map(|(entry_id, _)| entry_id.as_str())
+            .collect()
+    }
+
+    /// One generation skip row per rejected module, so the generation ledger
+    /// says which modules were not captured, why, and what stands in for them.
+    /// The row is keyed by module id: a rejected descriptor names no entries.
+    fn skips(&self, rejected: &[(String, String)]) -> Vec<engram_store::GenerationCaptureSkip> {
+        rejected
+            .iter()
+            .map(|(module_id, error)| {
+                let entry_ids = self.entry_ids_of(module_id);
+                let carried = match (self.from_generation, entry_ids.is_empty()) {
+                    (Some(generation), false) => format!(
+                        "carried {} entries unchanged from generation {generation}: {}",
+                        entry_ids.len(),
+                        entry_ids.join(", ")
+                    ),
+                    (Some(generation), true) => format!(
+                        "generation {generation} holds no entries named '{module_id}/...', so \
+                         this generation has none for the module"
+                    ),
+                    (None, _) => "no earlier generation to carry entries from, so this \
+                                  generation has none for the module"
+                        .to_string(),
+                };
+                engram_store::GenerationCaptureSkip {
+                    entry_id: module_id.clone(),
+                    cause: engram_store::GenerationCaptureSkipCause::DescriptorRejected,
+                    reason: format!("{error}; {carried}"),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The entries of `module_id` in `base`, ready to be published again by a
+/// generation that did not capture the module.
+///
+/// Ownership is read from the entry id: the descriptor convention prefixes
+/// every entry id with its module id and a slash, and the staged journal
+/// records no other owner. An entry that breaks the convention cannot be
+/// attributed and is not carried.
+///
+/// The items keep every object they named, including a database's whole
+/// page-map chain and slabs in `closure_only`, so publication declares the
+/// same closure as before. Objects the base capture sealed itself are marked as
+/// already stored rather than staged by this capture, under the epoch they were
+/// sealed with: they live in the base generation's staging directory and, once
+/// published, in the cloud, never in the new generation's staging directory.
+fn carried_module_entries(
+    base: &engram_core::staging::Journal,
+    base_key_epoch: u32,
+    module_id: &str,
+) -> std::collections::BTreeMap<String, Vec<engram_core::staging::StagedItem>> {
+    let prefix = format!("{module_id}/");
+    base.entries
+        .iter()
+        .filter(|(entry_id, _)| entry_id.starts_with(&prefix))
+        .map(|(entry_id, items)| {
+            let mut items = items.clone();
+            for item in &mut items {
+                for reference in item.chunks.iter_mut().chain(item.closure_only.iter_mut()) {
+                    if reference.staged_locally {
+                        reference.staged_locally = false;
+                        reference.key_epoch = base_key_epoch;
+                    }
+                }
+            }
+            (entry_id.clone(), items)
+        })
+        .collect()
 }
 
 fn validate_capture_entry_ids<'a>(
@@ -3277,6 +3391,22 @@ impl EngramState {
             Some(_) => " journal=UNKNOWN".into(),
             None => String::new(),
         };
+        // A rejected descriptor no longer stops the capture, which is exactly
+        // why it must degrade health: the module's data is carried forward
+        // unchanged, so new writes to it are not being backed up, and nothing
+        // else on this line would say so.
+        let descriptor_detail = if snap.descriptor_rejections.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " descriptors=REJECTED ({}; carried forward from the last good generation, not captured)",
+                snap.descriptor_rejections
+                    .iter()
+                    .map(|(module_id, reason)| format!("{module_id}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         let status = if halt_reasons.is_empty()
             && !gate_unknown
             && !publish_loud
@@ -3284,6 +3414,7 @@ impl EngramState {
             && !keystore_unreadable
             && !journal_large
             && snap.session_history_errors.is_empty()
+            && snap.descriptor_rejections.is_empty()
         {
             HealthStatus::Ok
         } else {
@@ -3336,7 +3467,7 @@ impl EngramState {
             )
         };
         let detail = format!(
-            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}",
+            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3353,6 +3484,7 @@ impl EngramState {
             // this device is enrolled is then unknown.
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "keystoreError": snap.keystore_error,
+            "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
@@ -3691,6 +3823,28 @@ impl EngramState {
             }
             _ => None,
         };
+        // A read failure keeps the previous value: an empty list would read as
+        // "every descriptor is valid".
+        let descriptor_rejections = match self
+            .store
+            .as_ref()
+            .map(engram_store::EngramStore::descriptor_rejection_status)
+        {
+            None | Some(Ok(None)) => Vec::new(),
+            Some(Ok(Some(rejection))) if rejection.active() => rejection
+                .modules
+                .into_iter()
+                .map(|module| (module.module_id, module.reason))
+                .collect(),
+            Some(Ok(Some(_))) => Vec::new(),
+            Some(Err(error)) => {
+                eprintln!("engram: health refresh kept prior descriptor rejection: {error}");
+                self.health_cache
+                    .read()
+                    .map(|previous| previous.descriptor_rejections.clone())
+                    .unwrap_or_default()
+            }
+        };
         let snapshot = HealthSnapshot {
             last_journal,
             session_history_errors: self.session_history_errors(),
@@ -3711,6 +3865,7 @@ impl EngramState {
             publish,
             last_verify,
             last_verify_run,
+            descriptor_rejections,
         };
         install_health_refresh(&self.health_cache, prior_publish, snapshot);
     }
@@ -3745,6 +3900,73 @@ impl EngramState {
         staging
             .resume_with_sizes()
             .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))
+    }
+
+    /// Collect the last good entries of every rejected module from the
+    /// generation this capture builds on.
+    ///
+    /// That generation is the one whose objects the new generation may
+    /// reference: on a cloud device the newest PUBLISHED generation (its
+    /// objects are live in the cloud, so the new publication pins them), on a
+    /// local-only device the newest local generation (its objects are in local
+    /// staging). A cloud device that has never published carries nothing: the
+    /// objects of an unpublished generation exist only in its own staging
+    /// directory, which a later publication would not upload.
+    ///
+    /// A base generation whose journal cannot be read refuses the capture.
+    /// Proceeding would publish a generation without the module's data, and
+    /// retention would then age out the generations that still hold it while
+    /// every surface reported the module as carried.
+    fn carry_forward_rejected_modules(
+        &self,
+        store: &engram_store::EngramStore,
+        ks: &keystore::Keystore,
+        rejected: &[(String, String)],
+    ) -> Result<CarriedModules, (String, String)> {
+        let unreadable = |what: &str, error: String| {
+            (
+                "store_unreadable".to_string(),
+                format!("cannot read {what} to carry rejected modules forward: {error}"),
+            )
+        };
+        let published = store
+            .newest_published_generation()
+            .map_err(|error| unreadable("the published head", format!("{error:?}")))?;
+        let base = match published {
+            Some(row) => Some(row),
+            None if ks.cloud_quota_bytes.is_none() => store
+                .generation(None)
+                .map_err(|error| unreadable("the newest local generation", format!("{error:?}")))?,
+            None => None,
+        };
+        let Some(base) = base else {
+            return Ok(CarriedModules::default());
+        };
+        let (journal, _) = self.resume_generation_journal(&base, ks).map_err(|error| {
+            (
+                "carry_forward_unavailable".to_string(),
+                format!(
+                    "descriptors were rejected for {} and generation {}'s staged journal, \
+                     which holds their last good entries, cannot be read: {error}",
+                    rejected
+                        .iter()
+                        .map(|(module_id, _)| module_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    base.device_seq
+                ),
+            )
+        })?;
+        let mut carried = CarriedModules {
+            from_generation: Some(base.device_seq),
+            ..Default::default()
+        };
+        for (module_id, _) in rejected {
+            for (entry_id, items) in carried_module_entries(&journal, base.key_epoch, module_id) {
+                carried.entries.insert(entry_id, (module_id.clone(), items));
+            }
+        }
+        Ok(carried)
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -3855,36 +4077,16 @@ impl EngramState {
             },
             _ => json!({"state": "none", "entries": []}),
         };
-        let capture_refusal = match self
+        let descriptor_rejection = match self
             .store
             .as_ref()
-            .map(engram_store::EngramStore::capture_refusal_status)
+            .map(engram_store::EngramStore::descriptor_rejection_status)
         {
             None | Some(Ok(None)) => serde_json::Value::Null,
-            Some(Ok(Some(refusal))) => {
-                let resolved = match (
-                    refusal.generation_before_refusal,
-                    refusal.last_successful_generation,
-                ) {
-                    (None, Some(_)) => true,
-                    (Some(before), Some(last)) => last > before,
-                    _ => false,
-                };
-                json!({
-                    "state": if resolved { "resolved" } else { "unresolved" },
-                    "count": refusal.count,
-                    "lastRefusedUnix": refusal.last_refused_at,
-                    "lastRefusalAfterGeneration": refusal.generation_before_refusal,
-                    "lastSuccessfulGeneration": refusal.last_successful_generation,
-                    "modules": refusal.modules.into_iter().map(|module| json!({
-                        "module": module.module_id,
-                        "reason": module.reason,
-                    })).collect::<Vec<_>>(),
-                })
-            }
+            Some(Ok(Some(rejection))) => descriptor_rejection_json(&rejection),
             Some(Err(error)) => json!({
                 "state": "unknown",
-                "error": format!("reading durable capture refusal: {error}"),
+                "error": format!("reading durable descriptor rejection: {error}"),
             }),
         };
         // This marker is derived rather than stored so it appears only while
@@ -4159,11 +4361,12 @@ impl EngramState {
                         } => {
                             // Deliberately NOT counted in `invalidDescriptors`:
                             // that count is what a reader checks to learn
-                            // whether capture is refusing, and a skipped copy
-                            // does not refuse anything. It gets its own named
+                            // whether a module is going uncaptured (carried
+                            // forward from an earlier generation), and a skipped
+                            // copy leaves nothing uncaptured. It gets its own named
                             // list instead, so "a copy was passed over" cannot
-                            // read as either "capture is blocked" or "nothing
-                            // was wrong".
+                            // read as either "a module is not being captured" or
+                            // "nothing was wrong".
                             skipped_descriptor_copies.push(json!({
                                 "directory": directory.clone(),
                                 "claimedModule": claimed_module_id.clone(),
@@ -4557,7 +4760,10 @@ impl EngramState {
             "publishAgeSeconds": publish_age_secs,
             "publishing": publish_status,
             "publishStaleness": publish_staleness,
-            "captureRefusal": capture_refusal,
+            // Modules whose descriptor was rejected and are being carried
+            // forward from their last good generation instead of captured.
+            // `active` until a capture runs with every descriptor valid.
+            "descriptorRejection": descriptor_rejection,
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
             "captureAttempt": capture_attempt,
@@ -12732,10 +12938,11 @@ impl EngramState {
         };
         // Every capture that acquired the guard is latched HERE, at the one line
         // all `_inner` exits return through, rather than at the sites that happen
-        // to be about failure. The predecessor alarm had a single writer (invalid
-        // descriptors) and a name covering the whole category, so a dedup refusal
+        // to be about failure. The predecessor alarm (a "capture refusal" latch,
+        // now the descriptor rejection record) had a single writer, invalid
+        // descriptors, and a name covering the whole category, so a dedup refusal
         // that halted this box for eleven hours returned straight past it while
-        // backup.status reported captureRefusal: null. Latching at the funnel
+        // backup.status reported no refusal. Latching at the funnel
         // makes a future early return in `_inner` structurally unable to skip the
         // record without letting a caller that never ran clobber the owner.
         //
@@ -12949,6 +13156,10 @@ impl EngramState {
             std::path::PathBuf,
         )> = Vec::new();
         let mut fleet_status: Vec<serde_json::Value> = Vec::new();
+        // Modules whose descriptor was rejected. They do not stop the capture:
+        // each one's last good entries are carried forward below, and the
+        // rejection is recorded durably so status and health stay loud.
+        let mut invalid_descriptors: Vec<(String, String)> = Vec::new();
         match (
             params["descriptorPath"].as_str(),
             params["sourceRoot"].as_str(),
@@ -12986,7 +13197,6 @@ impl EngramState {
                 if let Some(error) = discovery.error {
                     return Err(("capture_failed".to_string(), error));
                 }
-                let mut invalid_descriptors = Vec::new();
                 for found in discovery.modules {
                     match found {
                         fleet::ModuleCatalog::Enrolled {
@@ -13038,26 +13248,27 @@ impl EngramState {
                     }
                 }
                 if !invalid_descriptors.is_empty() {
-                    let details = invalid_descriptors
-                        .iter()
-                        .map(|(module_id, error)| format!("{module_id}: {error}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Err(error) = store.record_capture_refusal(&invalid_descriptors) {
-                        return Err((
-                            "capture_failed".to_string(),
-                            format!(
-                                "fleet capture refused because descriptor discovery failed: \
-                                 {details}; durable refusal alarm failed: {error}"
-                            ),
-                        ));
-                    }
-                    return Err((
-                        "capture_failed".to_string(),
-                        format!(
-                            "fleet capture refused because descriptor discovery failed: {details}"
-                        ),
-                    ));
+                    // Recorded before anything else can fail, so a capture that
+                    // later stops for another reason still leaves the rejection
+                    // on record. A generation produced below moves the record's
+                    // position to itself; only a later capture with every
+                    // descriptor valid resolves it.
+                    store
+                        .record_descriptor_rejection(&invalid_descriptors)
+                        .map_err(|error| {
+                            let details = invalid_descriptors
+                                .iter()
+                                .map(|(module_id, error)| format!("{module_id}: {error}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            (
+                                "capture_failed".to_string(),
+                                format!(
+                                    "descriptors were rejected ({details}) and recording the \
+                                     rejection failed: {error}"
+                                ),
+                            )
+                        })?;
                 }
             }
             _ => {
@@ -13078,18 +13289,42 @@ impl EngramState {
                 kf.data_dir().to_path_buf(),
             ));
         }
-        if capture_set.is_empty() {
+        let carried = if invalid_descriptors.is_empty() {
+            CarriedModules::default()
+        } else {
+            self.carry_forward_rejected_modules(store, &ks, &invalid_descriptors)?
+        };
+        for status in &mut fleet_status {
+            if status["status"] == "invalid" {
+                let module_id = status["module"].as_str().unwrap_or_default().to_string();
+                status["carriedFromGeneration"] = json!(carried.from_generation);
+                status["carriedEntries"] = json!(carried.entry_ids_of(&module_id));
+            }
+        }
+        if capture_set.is_empty() && carried.entries.is_empty() {
             return Err(("nothing_to_capture".into(), format!("no enrolled module descriptors or declared repo paths found: {fleet_status:?}; repo skips: {:?}", repo_discovery.skips)));
         }
 
         // Per-catalog planning cannot see cross-module collisions. Discovery has
         // now assembled every planned entry ID, making this the earliest point
         // where the complete capture set can be checked before staging exists.
-        validate_capture_entry_ids(capture_set.iter().flat_map(|(module_id, plan, _)| {
-            plan.include
+        // Carried entries take part: a valid module may not claim an entry ID
+        // that a rejected module's carried data still occupies.
+        validate_capture_entry_ids(
+            capture_set
                 .iter()
-                .map(move |entry| (entry.entry_id.as_str(), module_id.as_str()))
-        }))?;
+                .flat_map(|(module_id, plan, _)| {
+                    plan.include
+                        .iter()
+                        .map(move |entry| (entry.entry_id.as_str(), module_id.as_str()))
+                })
+                .chain(
+                    carried
+                        .entries
+                        .iter()
+                        .map(|(entry_id, (module_id, _))| (entry_id.as_str(), module_id.as_str())),
+                ),
+        )?;
 
         // This legacy generation column records the stream-chunk boundary policy:
         // Filetree and WholeDb remain CDC, while PageDb's page/slab layout is
@@ -13363,6 +13598,12 @@ impl EngramState {
             module_id: "fleet".to_string(),
             ..Default::default()
         };
+        // A rejected module's last good entries join the journal before any
+        // capture pass, so the closure budget and the closure gate below count
+        // their objects exactly as publication will declare them.
+        for (entry_id, (_, items)) in &carried.entries {
+            journal.entries.insert(entry_id.clone(), items.clone());
+        }
         // The rebuild preamble is behind us; what follows is the capture walk.
         note_capture_phase(store, "capturing");
         // Quiesce-required entries are read only under an owner-granted hold,
@@ -13590,6 +13831,7 @@ impl EngramState {
             })
             .collect::<Result<Vec<_>, (String, String)>>()?;
         capture_skips.extend(repo_discovery.skips);
+        capture_skips.extend(carried.skips(&invalid_descriptors));
         note_capture_phase(store, "sealing_manifest");
         // Refuse a generation with too many referenced objects before consuming
         // a sequence number, as before. If manifest size later forces repo entries
@@ -13865,6 +14107,21 @@ impl EngramState {
             cost.local_bytes_written = cost.local_bytes_written.saturating_add(journal_bytes);
         }
         staging_cleanup.disarm();
+        if !invalid_descriptors.is_empty() {
+            // This generation carried rejected modules forward, so it must not
+            // read as the clean capture that resolves the rejection.
+            store
+                .mark_descriptor_rejection_generation(seq)
+                .map_err(|error| {
+                    (
+                        "store_failed".to_string(),
+                        format!(
+                            "generation {seq} carried rejected modules forward but recording \
+                             that on the descriptor rejection failed: {error}"
+                        ),
+                    )
+                })?;
+        }
 
         // Warm the dedup map with this generation's entries and seal it
         // back (best-effort: a failed save costs future duplicate
@@ -25399,12 +25656,15 @@ mod tests {
 
     fn wire_contract_failure(errors: &mut Vec<String>, path: &str, consequence: &str) {
         errors.push(format!(
-            "backup.status wire field `{path}` changed: ALF's agent-registry activation ceremony {consequence}"
+            "backup.status wire field `{path}` changed: a status reader {consequence}"
         ));
     }
 
+    /// Pins the backup.status fields an operator or dashboard reads to judge
+    /// whether backups are healthy, including the descriptor rejection record
+    /// that replaced the old whole-capture refusal alarm.
     #[tokio::test]
-    async fn backup_status_wire_pins_agent_registry_activation_fields() {
+    async fn backup_status_wire_pins_health_fields_and_descriptor_rejection() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         let module_dir = data_home.join("prefrontal-core");
@@ -25534,11 +25794,18 @@ mod tests {
                 "cannot distinguish a clean attempt from a failure streak",
             );
         }
-        if healthy.pointer("/result/captureRefusal") != Some(&serde_json::Value::Null) {
+        if healthy.pointer("/result/descriptorRejection") != Some(&serde_json::Value::Null) {
             wire_contract_failure(
                 &mut errors,
-                "captureRefusal (null when healthy)",
-                "would block a healthy module as though capture had been refused",
+                "descriptorRejection (null when no descriptor was ever rejected)",
+                "would report a module as uncaptured on a fleet whose descriptors all parse",
+            );
+        }
+        if healthy.pointer("/result/captureRefusal").is_some() {
+            wire_contract_failure(
+                &mut errors,
+                "captureRefusal (removed)",
+                "would read a field no capture path writes any more",
             );
         }
         if healthy
@@ -25617,26 +25884,54 @@ mod tests {
             );
         }
 
-        write_fleet_descriptor(&data_home, "refusing-module", "{");
-        let refusal = state
-            .backup_run_management(&json!({"captureOnly": true}))
-            .expect_err("an invalid live descriptor must refuse capture");
-        assert_eq!(refusal.0, "capture_failed");
-        let refused = backup_status_wire_reply(&state, 2).await;
-        if !refused
-            .pointer("/result/captureRefusal")
-            .is_some_and(serde_json::Value::is_object)
+        // The record a capture writes when it meets a rejected descriptor.
+        // The capture path itself is exercised end to end by the real-daemon
+        // carry-forward test; this pins the status shape it produces.
+        let store = state.store.as_ref().expect("fixture store");
+        store
+            .record_descriptor_rejection(&[(
+                "rejected-module".into(),
+                "descriptor rejected: Malformed(\"EOF\")".into(),
+            )])
+            .unwrap();
+        store
+            .mark_descriptor_rejection_generation(generation)
+            .unwrap();
+        let rejected = backup_status_wire_reply(&state, 2).await;
+        let rejection = rejected.pointer("/result/descriptorRejection");
+        if rejection.and_then(|value| value.get("state")) != Some(&json!("active")) {
+            wire_contract_failure(
+                &mut errors,
+                "descriptorRejection.state (\"active\" while carried)",
+                "would read a module that is not being captured as healthy",
+            );
+        }
+        if rejection.and_then(|value| value.pointer("/modules/0/module"))
+            != Some(&json!("rejected-module"))
+            || rejection
+                .and_then(|value| value.pointer("/modules/0/reason"))
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|reason| !reason.contains("Malformed"))
         {
             wire_contract_failure(
                 &mut errors,
-                "captureRefusal (object after refusal)",
-                "would treat a real capture refusal as healthy or unreadable",
+                "descriptorRejection.modules[].{module,reason}",
+                "cannot name the rejected module or why it was rejected",
+            );
+        }
+        if rejection.and_then(|value| value.get("lastRejectedGeneration"))
+            != Some(&json!(generation))
+        {
+            wire_contract_failure(
+                &mut errors,
+                "descriptorRejection.lastRejectedGeneration",
+                "cannot tell which generation carried the rejected module",
             );
         }
 
         assert!(
             errors.is_empty(),
-            "external backup.status contract violations:\n{}",
+            "backup.status contract violations:\n{}",
             errors.join("\n")
         );
 
@@ -26584,7 +26879,7 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_healthy_fleet_keeps_the_capture_refusal_field_present_and_null() {
+    fn a_successful_healthy_fleet_reports_a_null_descriptor_rejection() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
@@ -26593,13 +26888,16 @@ mod tests {
             .backup_run_management(&json!({"captureOnly": true}))
             .expect("healthy fleet capture");
         let status = state.status(&json!({}));
+        let status_object = status.as_object().unwrap();
         assert_eq!(
-            status
-                .as_object()
-                .unwrap()
-                .get("captureRefusal")
-                .expect("captureRefusal must remain present when it is null"),
+            status_object
+                .get("descriptorRejection")
+                .expect("descriptorRejection must remain present when it is null"),
             &serde_json::Value::Null
+        );
+        assert!(
+            !status_object.contains_key("captureRefusal"),
+            "no capture path refuses on descriptors any more"
         );
 
         drop(state);
@@ -26666,21 +26964,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    /// A rejected descriptor no longer stops the fleet: the valid module is
+    /// captured, the generation lands, and the rejection is recorded durably,
+    /// positioned at that generation so it reads active (not resolved) and
+    /// survives a store reopen with its diagnosis. Health degrades naming the
+    /// module.
     #[test]
-    fn an_unresolved_capture_refusal_survives_a_store_reopen_with_its_diagnosis() {
+    fn an_active_descriptor_rejection_survives_a_store_reopen_with_its_diagnosis() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_descriptor(&data_home, "beta", "{");
 
+        let mut generation = None;
         for expected_count in 1..=2 {
-            let error = state
+            let run = state
                 .backup_run_management(&json!({"captureOnly": true}))
-                .unwrap_err();
-            assert_eq!(error.0, "capture_failed");
-            assert!(error.1.contains("beta"), "{}", error.1);
+                .expect("a rejected descriptor must not stop the fleet capture");
+            assert_eq!(run["entries"], json!(1), "alpha is captured: {run}");
+            let beta = run["fleet"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|module| module["module"] == "beta")
+                .unwrap();
+            assert_eq!(beta["status"], json!("invalid"));
             assert_eq!(
-                state.status(&json!({}))["captureRefusal"]["count"],
+                beta["carriedEntries"],
+                json!([]),
+                "beta never had a good generation"
+            );
+            generation = run["generation"].as_u64();
+            assert_eq!(
+                state.status(&json!({}))["descriptorRejection"]["count"],
                 json!(expected_count)
             );
         }
@@ -26688,18 +27004,36 @@ mod tests {
             .status(&json!({}))
             .as_object()
             .unwrap()
-            .get("captureRefusal")
-            .expect("captureRefusal status field")
+            .get("descriptorRejection")
+            .expect("descriptorRejection status field")
             .clone();
-        assert_eq!(before_reopen["state"], json!("unresolved"));
-        assert_eq!(before_reopen["lastRefusalAfterGeneration"], json!(null));
-        assert_eq!(before_reopen["lastSuccessfulGeneration"], json!(null));
-        assert!(before_reopen["lastRefusedUnix"].as_i64().unwrap() > 0);
+        assert_eq!(before_reopen["state"], json!("active"));
+        assert_eq!(before_reopen["lastRejectedGeneration"], json!(generation));
+        assert_eq!(before_reopen["newestGeneration"], json!(generation));
+        assert!(before_reopen["lastRejectedUnix"].as_i64().unwrap() > 0);
         assert_eq!(before_reopen["modules"][0]["module"], json!("beta"));
         assert!(before_reopen["modules"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("descriptor rejected"));
+        let skips = state.status(&json!({}))["lastGeneration"]["skips"].clone();
+        assert!(
+            skips
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|skip| skip["entryId"] == "beta" && skip["cause"] == "descriptor_rejected"),
+            "the generation names the module it did not capture: {skips}"
+        );
+
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert!(
+            detail.contains("descriptors=REJECTED (beta: descriptor rejected"),
+            "{detail}"
+        );
+        assert_eq!(metrics["descriptorRejections"][0]["module"], json!("beta"));
 
         drop(state);
         let (_, reopened) = ceremony_test_state_at(data_home.join("engram"));
@@ -26708,8 +27042,8 @@ mod tests {
                 .status(&json!({}))
                 .as_object()
                 .unwrap()
-                .get("captureRefusal")
-                .expect("reopened captureRefusal status field"),
+                .get("descriptorRejection")
+                .expect("reopened descriptorRejection status field"),
             &before_reopen
         );
 
@@ -26717,25 +27051,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_home);
     }
 
+    /// Fixing the descriptor resolves the rejection on the next capture, and
+    /// the record stays readable. Also proves the carried entries are declared
+    /// for publication with the objects they held, so cloud reclamation, which
+    /// deletes only objects no retained entry supports, keeps them live.
     #[test]
-    fn a_successful_generation_resolves_but_does_not_clear_the_capture_refusal_latch() {
+    fn a_clean_generation_resolves_but_does_not_clear_the_descriptor_rejection() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
-        let before = state
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+        let first = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .expect("initial healthy capture")["generation"]
-            .as_u64()
-            .unwrap();
+            .expect("initial healthy capture");
+        let before = first["generation"].as_u64().unwrap();
+        assert_eq!(
+            state.status(&json!({}))["descriptorRejection"],
+            serde_json::Value::Null
+        );
         write_fleet_descriptor(&data_home, "beta", "{");
 
-        state
+        let carried_run = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .expect_err("malformed beta descriptor must refuse the fleet");
-        let unresolved = &state.status(&json!({}))["captureRefusal"];
-        assert_eq!(unresolved["state"], json!("unresolved"));
-        assert_eq!(unresolved["lastRefusalAfterGeneration"], json!(before));
-        assert_eq!(unresolved["lastSuccessfulGeneration"], json!(before));
+            .expect("a malformed beta descriptor must not stop the fleet");
+        let carried = carried_run["generation"].as_u64().unwrap();
+        assert!(carried > before);
+        let active = &state.status(&json!({}))["descriptorRejection"];
+        assert_eq!(active["state"], json!("active"));
+        assert_eq!(active["lastRejectedGeneration"], json!(carried));
+        assert_eq!(active["newestGeneration"], json!(carried));
+
+        // The carried entry is the base generation's entry, object for object,
+        // and the publication declares every one of those objects with a
+        // support edge from that entry.
+        let base_journal = run_journal(&state, &first);
+        let carried_journal = run_journal(&state, &carried_run);
+        let base_items = &base_journal.entries["beta/state"];
+        let carried_items = &carried_journal.entries["beta/state"];
+        let object_ids = |items: &[engram_core::staging::StagedItem]| {
+            engram_core::staging::entry_closure(items)
+                .map(|reference| reference.object_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(object_ids(carried_items), object_ids(base_items));
+        assert!(!object_ids(base_items).is_empty());
+        assert!(engram_core::staging::entry_closure(carried_items)
+            .all(|reference| !reference.staged_locally));
+        let ks = state.enrollment().unwrap();
+        let pseudonym = engram_core::account::entry_pseudonym(
+            &engram_core::account::derive_entry_pseudonym_key(&ks.bmk_for_epoch(0).unwrap()),
+            "beta/state",
+        );
+        let declaration = &carried_journal.publication.as_ref().unwrap().declaration;
+        let declared_entry = declaration
+            .entries
+            .iter()
+            .find(|entry| entry.entry_pseudonym == pseudonym)
+            .expect("the carried entry is declared");
+        assert_eq!(
+            declared_entry.disposition,
+            engram_core::client_ops::PublicationDisposition::Captured
+        );
+        let supported = declaration
+            .support
+            .iter()
+            .filter(|edge| edge.entry_pseudonym == pseudonym)
+            .map(|edge| edge.object_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(supported, object_ids(base_items));
+        let claimed = declaration
+            .closure
+            .iter()
+            .map(|claim| claim.object_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(supported.is_subset(&claimed));
+        let pinned = carried_journal
+            .publication
+            .as_ref()
+            .unwrap()
+            .pin_ids
+            .clone();
+        assert!(
+            supported.iter().all(|object_id| pinned.contains(object_id)),
+            "carried objects are reused by reference, never uploaded again"
+        );
 
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
         let after = state
@@ -26743,22 +27142,27 @@ mod tests {
             .expect("fixed fleet capture")["generation"]
             .as_u64()
             .unwrap();
-        assert!(after > before);
+        assert!(after > carried);
         let status = state.status(&json!({}));
         let resolved = status
             .as_object()
             .unwrap()
-            .get("captureRefusal")
-            .expect("resolved captureRefusal remains present");
+            .get("descriptorRejection")
+            .expect("resolved descriptorRejection remains present");
         assert_eq!(resolved["state"], json!("resolved"));
         assert_eq!(resolved["count"], json!(1));
-        assert_eq!(resolved["lastRefusalAfterGeneration"], json!(before));
-        assert_eq!(resolved["lastSuccessfulGeneration"], json!(after));
+        assert_eq!(resolved["lastRejectedGeneration"], json!(carried));
+        assert_eq!(resolved["newestGeneration"], json!(after));
         assert_eq!(resolved["modules"][0]["module"], json!("beta"));
         assert!(resolved["modules"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("descriptor rejected"));
+        state.refresh_health_cache();
+        assert!(state.health_report().2["descriptorRejections"]
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
@@ -26822,33 +27226,16 @@ mod tests {
     }
 
     #[test]
-    fn malformed_descriptor_in_two_module_fleet_refuses_before_staging_or_generation() {
+    fn malformed_descriptor_in_two_module_fleet_captures_the_valid_module() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_descriptor(&data_home, "beta", "{");
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("beta"), "{}", error.1);
-        assert!(error.1.contains("descriptor rejected"), "{}", error.1);
-        assert!(state
-            .store
-            .as_ref()
-            .unwrap()
-            .generation(None)
-            .unwrap()
-            .is_none());
-        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
-        assert_eq!(
-            std::fs::read_dir(staging_root)
-                .map(|entries| entries.count())
-                .unwrap_or(0),
-            0,
-            "descriptor refusal must happen before staging plaintext exists"
-        );
+            .expect("a malformed descriptor no longer stops the fleet");
+        assert_rejected_module_not_captured(&state, &result, &["beta"], "descriptor rejected");
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
@@ -26856,7 +27243,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_descriptor_metadata_is_invalid_and_refuses_fleet_capture() {
+    fn unreadable_descriptor_metadata_is_invalid_and_not_captured() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
@@ -26876,27 +27263,10 @@ mod tests {
             discovery.modules
         );
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("beta"), "{}", error.1);
-        assert!(error.1.contains("descriptor metadata"), "{}", error.1);
-        assert!(state
-            .store
-            .as_ref()
-            .unwrap()
-            .generation(None)
-            .unwrap()
-            .is_none());
-        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
-        assert_eq!(
-            std::fs::read_dir(staging_root)
-                .map(|entries| entries.count())
-                .unwrap_or(0),
-            0,
-            "descriptor refusal must happen before staging plaintext exists"
-        );
+            .expect("an unreadable descriptor no longer stops the fleet");
+        assert_rejected_module_not_captured(&state, &result, &["beta"], "descriptor metadata");
 
         unreadable.restore();
         drop(state);
@@ -26934,7 +27304,7 @@ mod tests {
 
     /// The unblock. A directory copy of an enrolled module's data dir used to
     /// fail fleet capture for EVERY module on the box, because a rejected
-    /// descriptor refuses the whole run. The module the copy names is captured
+    /// descriptor then refused the whole run. The module the copy names is captured
     /// from its own directory, so the copy is passed over and every module
     /// (including the one it names) is still captured.
     #[test]
@@ -27029,11 +27399,12 @@ mod tests {
     }
 
     /// The control that matters. With no enrolled `claustrum`, this descriptor
-    /// may belong to a module that was RENAMED, and skipping it would stop
-    /// capturing that module with every surface still reading healthy. Capture
-    /// refuses, exactly as before.
+    /// may belong to a module that was RENAMED. Nothing is captured under the
+    /// name it claims: the directory is reported as a rejected module (carried
+    /// forward, here with nothing to carry) and stays loud on status, while the
+    /// rest of the fleet is captured.
     #[test]
-    fn descriptor_naming_an_unenrolled_module_still_refuses_fleet_capture() {
+    fn descriptor_naming_an_unenrolled_module_is_rejected_and_not_captured() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
@@ -27044,34 +27415,14 @@ mod tests {
             &[("claustrum/store", "store", 0x22)],
         );
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(error.0, "capture_failed");
-        assert!(
-            error.1.contains("claustrum-premigration-20260919-185240"),
-            "{}",
-            error.1
-        );
-        assert!(error.1.contains("does not match directory"), "{}", error.1);
-        assert!(error.1.contains("renamed module"), "{}", error.1);
-        assert!(
-            state
-                .store
-                .as_ref()
-                .unwrap()
-                .generation(None)
-                .unwrap()
-                .is_none(),
-            "a mismatch with no enrolled owner still fails the whole run closed"
-        );
-        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
-        assert_eq!(
-            std::fs::read_dir(staging_root)
-                .map(|entries| entries.count())
-                .unwrap_or(0),
-            0,
-            "descriptor refusal must happen before staging plaintext exists"
+            .expect("a rejected descriptor no longer stops the fleet");
+        assert_rejected_module_not_captured(
+            &state,
+            &result,
+            &["claustrum-premigration-20260919-185240"],
+            "renamed module",
         );
 
         drop(state);
@@ -27079,9 +27430,10 @@ mod tests {
     }
 
     /// Two directories naming the same module with no enrolled owner: nothing
-    /// says which one is the module, so capture refuses rather than guessing.
+    /// says which one is the module, so neither is captured under the claimed
+    /// name, both are reported, and the rest of the fleet is captured.
     #[test]
-    fn two_copies_of_an_unenrolled_module_refuse_fleet_capture() {
+    fn two_copies_of_an_unenrolled_module_are_both_rejected_and_not_captured() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
@@ -27098,55 +27450,99 @@ mod tests {
             &[("claustrum/store", "store", 0x33)],
         );
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("claustrum-copy-a"), "{}", error.1);
-        assert!(error.1.contains("claustrum-copy-b"), "{}", error.1);
-        assert!(state
-            .store
-            .as_ref()
-            .unwrap()
-            .generation(None)
-            .unwrap()
-            .is_none());
+            .expect("rejected descriptors no longer stop the fleet");
+        assert_rejected_module_not_captured(
+            &state,
+            &result,
+            &["claustrum-copy-a", "claustrum-copy-b"],
+            "does not match directory",
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
     }
 
     /// The skip covers exactly one rejection kind. A descriptor that cannot be
-    /// parsed names no module, so nothing can be shown to capture it — even
-    /// sitting in a directory that otherwise looks like a copy of an enrolled
-    /// module.
+    /// parsed names no module, so it is never treated as a skippable copy, even
+    /// sitting in a directory that looks like a copy of an enrolled module: it
+    /// is a rejected module, reported as one.
     #[test]
-    fn unparseable_descriptor_beside_its_module_still_refuses_fleet_capture() {
+    fn unparseable_descriptor_beside_its_module_is_rejected_not_skipped() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "claustrum", "claustrum/state", 0x11);
         write_fleet_descriptor(&data_home, "claustrum-premigration-20260919-185240", "{");
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
-            .unwrap_err();
-        assert_eq!(error.0, "capture_failed");
-        assert!(
-            error.1.contains("claustrum-premigration-20260919-185240"),
-            "{}",
-            error.1
+            .expect("a rejected descriptor no longer stops the fleet");
+        let copy = result["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == "claustrum-premigration-20260919-185240")
+            .unwrap();
+        assert_eq!(
+            copy["status"],
+            json!("invalid"),
+            "not skipped_copy: {result}"
         );
-        assert!(error.1.contains("descriptor rejected"), "{}", error.1);
-        assert!(state
-            .store
-            .as_ref()
+        assert!(copy["error"]
+            .as_str()
             .unwrap()
-            .generation(None)
-            .unwrap()
-            .is_none());
+            .contains("descriptor rejected"));
+        let journal = run_journal(&state, &result);
+        assert_eq!(
+            journal.entries.keys().collect::<Vec<_>>(),
+            ["claustrum/state"]
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// What a fleet capture that met rejected descriptors must show: the
+    /// generation landed with only the valid `alpha` module, each rejected
+    /// directory is reported with its reason and nothing carried (it never had
+    /// a good generation), and the durable rejection names every one of them.
+    fn assert_rejected_module_not_captured(
+        state: &EngramState,
+        result: &serde_json::Value,
+        rejected: &[&str],
+        reason_fragment: &str,
+    ) {
+        assert_eq!(result["entries"], json!(1), "only alpha: {result}");
+        for directory in rejected {
+            let row = result["fleet"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|module| module["module"] == *directory)
+                .unwrap_or_else(|| panic!("{directory} is reported: {result}"));
+            assert_eq!(row["status"], json!("invalid"), "{row}");
+            assert!(
+                row["error"].as_str().unwrap().contains(reason_fragment),
+                "{row}"
+            );
+            assert_eq!(row["carriedEntries"], json!([]), "{row}");
+        }
+        let journal = run_journal(state, result);
+        assert_eq!(
+            journal.entries.keys().collect::<Vec<_>>(),
+            ["alpha/state"],
+            "nothing is captured under a rejected descriptor's name"
+        );
+        let rejection = state.status(&json!({}))["descriptorRejection"].clone();
+        assert_eq!(rejection["state"], json!("active"), "{rejection}");
+        let named = rejection["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|module| module["module"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(named, rejected);
     }
 
     #[test]

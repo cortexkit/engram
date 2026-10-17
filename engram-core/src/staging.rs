@@ -1232,7 +1232,7 @@ impl Staging<'_> {
         // Excluded filetrees are never walked, but a symlink at their declared
         // root is still an observable skip rather than an unexplained omission.
         for entry in &plan.excluded_filetrees {
-            if entry.mechanism != crate::catalog::CaptureMechanism::Filetree {
+            if entry.mechanism != Some(crate::catalog::CaptureMechanism::Filetree) {
                 continue;
             }
             let Ok(base) = roots.resolve(entry.root) else {

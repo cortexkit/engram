@@ -133,7 +133,14 @@ pub struct EntryDecl {
     /// Why the owner assigned this class; mandatory for deliberate exclusions.
     #[serde(default)]
     pub reason: Option<String>,
-    pub mechanism: CaptureMechanism,
+    /// How a portable entry is captured. Required for `portable` (planning
+    /// refuses a portable entry without one, by entry id); optional for the
+    /// classes that are never captured (`device-local`, `rebuild`,
+    /// `excluded`), where it is documentation only. Owners declaring a
+    /// secrets folder as excluded should not have to invent a capture method
+    /// for data that is never read.
+    #[serde(default)]
+    pub mechanism: Option<CaptureMechanism>,
     /// Root-relative path of the entry's data (file or directory).
     /// OPTIONAL for owner-export entries (capture calls the op; no
     /// path exists) and for device-local/rebuild entries (their path
@@ -165,6 +172,8 @@ pub enum CatalogError {
     PathEscape(String),
     /// OwnerExport entry without an export contract version.
     MissingExportContract(String),
+    /// A PORTABLE entry that declares no capture mechanism.
+    MissingMechanism(String),
     MissingExclusionReason(String),
     /// A PORTABLE entry ID cannot derive a canonical restore filesystem key.
     InvalidPortableEntryId(String),
@@ -198,7 +207,8 @@ pub struct Exclusion {
 pub struct ExcludedFiletree {
     pub entry_id: String,
     pub class: Class,
-    pub mechanism: CaptureMechanism,
+    /// `None` when the non-captured entry declared no mechanism.
+    pub mechanism: Option<CaptureMechanism>,
     pub rel_path: PathBuf,
     pub root: EntryRoot,
 }
@@ -239,7 +249,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
             )));
         }
         if e.class == Class::Portable
-            && e.mechanism == CaptureMechanism::PageDb
+            && e.mechanism == Some(CaptureMechanism::PageDb)
             && e.writer_interaction != WriterInteraction::ReadTransactionLive
         {
             return Err(CatalogError::Malformed(format!(
@@ -249,12 +259,15 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         }
         match e.class {
             Class::Portable => {
-                if e.mechanism == CaptureMechanism::OwnerExport && e.export_contract.is_none() {
+                let Some(mechanism) = e.mechanism else {
+                    return Err(CatalogError::MissingMechanism(e.entry_id));
+                };
+                if mechanism == CaptureMechanism::OwnerExport && e.export_contract.is_none() {
                     return Err(CatalogError::MissingExportContract(e.entry_id));
                 }
                 // Owner-export entries need no path (capture calls the
                 // op); every other portable mechanism does.
-                let rel = match (&e.path, e.mechanism) {
+                let rel = match (&e.path, mechanism) {
                     (None, CaptureMechanism::OwnerExport) => PathBuf::new(),
                     (None, _) => {
                         return Err(CatalogError::Malformed(format!(
@@ -268,7 +281,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                 };
                 include.push(PlannedEntry {
                     entry_id: e.entry_id,
-                    mechanism: e.mechanism,
+                    mechanism,
                     reason: e.reason,
                     rel_path: rel,
                     root: e.root,
@@ -288,7 +301,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                         e.entry_id
                     )));
                 }
-                if e.mechanism == CaptureMechanism::Filetree || c == Class::Excluded {
+                if e.mechanism == Some(CaptureMechanism::Filetree) || c == Class::Excluded {
                     if let Some(path) = e.path.as_deref() {
                         // Only an excluded entry is refused for a path it
                         // cannot resolve: its path exists to detect drift.
@@ -719,6 +732,62 @@ mod tests {
             Some("derived index")
         );
         assert_eq!(plan.excluded_filetrees.len(), 1);
+    }
+
+    /// Non-captured classes parse without `mechanism`: nothing is ever read
+    /// for them, so a capture method would be invented documentation.
+    #[test]
+    fn non_captured_classes_parse_without_mechanism() {
+        let json = base(
+            r#"{"entry_id":"vault","class":"excluded","path":"secrets","reason":"credentials never leave the device"},
+               {"entry_id":"lease","class":"device-local","path":"lease.db"},
+               {"entry_id":"index","class":"rebuild"}"#,
+        );
+        let plan = plan(&json).expect("non-captured entries need no mechanism");
+        assert!(plan.include.is_empty());
+        assert_eq!(plan.excluded["vault"].class, Class::Excluded);
+        assert_eq!(plan.excluded["lease"].class, Class::DeviceLocal);
+        assert_eq!(plan.excluded["index"].class, Class::Rebuild);
+        // The excluded path still feeds the absence preflight, with no
+        // mechanism recorded; the device-local path is not a filetree.
+        assert_eq!(plan.excluded_filetrees.len(), 1);
+        assert_eq!(plan.excluded_filetrees[0].entry_id, "vault");
+        assert_eq!(plan.excluded_filetrees[0].mechanism, None);
+    }
+
+    /// Declaring a mechanism on a non-captured entry keeps parsing exactly as
+    /// before, so existing descriptors need no edit.
+    #[test]
+    fn non_captured_classes_still_accept_a_declared_mechanism() {
+        let json = base(
+            r#"{"entry_id":"vault","class":"excluded","mechanism":"filetree","path":"secrets","reason":"credentials"},
+               {"entry_id":"lease","class":"device-local","mechanism":"filetree","path":"leases"}"#,
+        );
+        let plan = plan(&json).unwrap();
+        assert_eq!(plan.excluded.len(), 2);
+        let mechanisms = plan
+            .excluded_filetrees
+            .iter()
+            .map(|entry| (entry.entry_id.as_str(), entry.mechanism))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            mechanisms,
+            [
+                ("vault", Some(CaptureMechanism::Filetree)),
+                ("lease", Some(CaptureMechanism::Filetree))
+            ]
+        );
+    }
+
+    /// A portable entry is a capture promise: without a mechanism there is no
+    /// way to keep it, so planning refuses it and names the entry.
+    #[test]
+    fn portable_entry_without_mechanism_is_rejected_by_name() {
+        let json = base(r#"{"entry_id":"docs","class":"portable","path":"docs"}"#);
+        assert_eq!(
+            plan(&json).unwrap_err(),
+            CatalogError::MissingMechanism("docs".into())
+        );
     }
 
     #[test]

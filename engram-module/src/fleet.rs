@@ -71,7 +71,9 @@ pub enum ModuleCatalog {
     /// later a credential vault both went unbacked while every surface reported
     /// healthy backups.
     NotEnrolled { module_id: String, stores: usize },
-    /// Descriptor present or expected but unreadable/rejected — fleet capture must refuse.
+    /// Descriptor present or expected but unreadable/rejected. The module is
+    /// not captured; fleet capture carries its last good entries forward from
+    /// the generation it builds on and records the rejection loudly.
     Invalid { module_id: String, error: String },
     /// A descriptor naming a module that is enrolled from its OWN directory:
     /// a copy of that module's directory, not a module. Capture passes over it.

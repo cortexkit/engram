@@ -5,8 +5,11 @@
 //! if the module it names is separately ENROLLED from its own directory, this
 //! directory is a copy of that module and capture passes over it; if nothing
 //! enrolled that name, the directory may be the module RENAMED in place, and
-//! skipping it would silently stop backing that module up, so it refuses the
-//! whole fleet capture.
+//! silently skipping it would stop backing that module up. Capture then treats
+//! the directory as a rejected module: it is not captured under either name,
+//! its last good entries are carried forward unchanged, and backup.status and
+//! health report it until the descriptor is fixed. (Before carry-forward this
+//! case refused the whole fleet capture.)
 //!
 //! That rule has two callers and they must answer identically:
 //!
@@ -110,9 +113,10 @@ pub enum FleetPlacement {
     /// A copy of a module that is enrolled elsewhere. Capture passes over this
     /// directory and every other module is captured.
     SkippedCopy { reason: String },
-    /// Possibly a renamed module. Capture refuses — for the whole fleet, which
-    /// is severe on purpose: the alternative silently stops backing up whatever
-    /// module this directory actually holds.
+    /// Possibly a renamed module. Capture does not capture this directory: it
+    /// is reported as a rejected descriptor, its last good entries are carried
+    /// forward, and health stays degraded until it is fixed. Skipping it
+    /// quietly would stop backing up whatever module this directory holds.
     Fatal { reason: String },
 }
 
@@ -145,12 +149,13 @@ impl ScanPlacement {
     /// The short label the report prints in front of [`Self::reason`].
     ///
     /// Three distinct words for three distinct outcomes: an operator reading a
-    /// failed pre-flight needs to tell "this refuses your fleet" from "this is
-    /// a copy and is skipped" from "I cannot tell from what you pointed me at".
+    /// failed pre-flight needs to tell "this module stops being captured" from
+    /// "this is a copy and is skipped" from "I cannot tell from what you pointed
+    /// me at".
     pub fn label(&self) -> &'static str {
         match self {
             Self::SkippedCopy { .. } => "SKIPPED COPY",
-            Self::Fatal { .. } => "FLEET-FATAL",
+            Self::Fatal { .. } => "NOT CAPTURED",
             Self::Unresolved { .. } => "UNRESOLVED",
         }
     }
@@ -214,8 +219,9 @@ pub fn settle_over_scan(
                      no enrolled '{claimed}' directory was found in what this scan covered, \
                      but this scan is not the fleet data home, so '{claimed}' may be enrolled \
                      and captured somewhere this scan cannot see. Unresolved: this is either a \
-                     copy the daemon skips or a renamed module that refuses every module's \
-                     capture. Re-run against the fleet data home to find out which",
+                     copy the daemon skips or a renamed module the daemon stops capturing \
+                     (carrying its last good entries forward). Re-run against the fleet data \
+                     home to find out which",
                     claimed = misplaced.claimed_module_id,
                     directory = misplaced.directory,
                 ),
@@ -234,8 +240,9 @@ pub enum Finding {
         claimed_module_id: String,
         placement: ScanPlacement,
     },
-    /// `catalog::plan` refused the descriptor. Fatal for the fleet capture: a
-    /// rejected descriptor fails every module, not only its own entry.
+    /// `catalog::plan` refused the descriptor. The module is not captured:
+    /// the daemon carries its last good entries forward unchanged and reports
+    /// the rejection until the descriptor is fixed.
     Rejected(CatalogError),
     /// The descriptor is there and could not be read. Reported rather than
     /// treated as absent; an absent descriptor is a non-event, an unreadable
@@ -585,7 +592,7 @@ impl Preflight {
             "misplaced, skipped as copy : {}",
             counts.skipped_copies
         );
-        let _ = writeln!(out, "misplaced, fleet-fatal     : {}", counts.fleet_fatal);
+        let _ = writeln!(out, "misplaced, not captured    : {}", counts.fleet_fatal);
         let _ = writeln!(out, "misplaced, unresolved      : {}", counts.unresolved);
         let _ = writeln!(
             out,
@@ -604,13 +611,16 @@ impl Preflight {
         );
         let _ = writeln!(out);
 
-        // A rejected descriptor and a fleet-fatal mismatch both stop every module,
-        // so neither is advisory; each needs its own cause and repair.
+        // A rejected descriptor and an unowned mismatch both stop their module
+        // being captured, so neither is advisory; each needs its own cause and
+        // repair.
         if counts.rejected > 0 {
             let _ = writeln!(
                 out,
-                "FLEET CAPTURE WOULD FAIL: a rejected or unreadable descriptor fails every\n  \
-                 module's capture, not only its own entry."
+                "MODULE NOT CAPTURED: a rejected or unreadable descriptor stops its module\n  \
+                 being captured. The rest of the fleet is captured; the module's last good\n  \
+                 entries are carried forward unchanged, so new writes to it are not backed up\n  \
+                 and backup.status and health report it until the descriptor is fixed."
             );
         }
         if counts.missing_portable_entries > 0 {
@@ -622,9 +632,10 @@ impl Preflight {
         if counts.fleet_fatal > 0 {
             let _ = writeln!(
                 out,
-                "FLEET CAPTURE WOULD FAIL: each FLEET-FATAL directory above declares a module no\n  \
+                "MODULE NOT CAPTURED: each NOT CAPTURED directory above declares a module no\n  \
                  other directory enrolled. That cannot be told apart from a module renamed in\n  \
-                 place, so capture refuses everything rather than quietly stop backing it up.\n  \
+                 place, so the directory is reported as rejected and its last good entries are\n  \
+                 carried forward rather than quietly dropped.\n  \
                  If it is a copy, the module it names must be enrolled in its own directory --\n  \
                  or delete the copy."
             );
@@ -634,7 +645,7 @@ impl Preflight {
                 out,
                 "CANNOT TELL FROM THIS ROOT: the UNRESOLVED directories above name modules this\n  \
                  scan did not cover. Each is either a copy the daemon skips or a rename that\n  \
-                 refuses every module's capture. Re-run against the fleet data home -- this scan\n  \
+                 the daemon stops capturing. Re-run against the fleet data home -- this scan\n  \
                  was not it -- and this check will say which."
             );
         }
@@ -671,7 +682,7 @@ impl Preflight {
                 let _ = writeln!(
                     out,
                     "fleet coverage : this IS the fleet data home, so a mismatch with no enrolled\n  \
-                     owner here is the refusal capture will produce"
+                     owner here is a module capture will not capture"
                 );
             }
             ScanCoverage::PartOfTheFleet => {
@@ -1039,7 +1050,7 @@ mod tests {
             "the report must say a copy is survivable: {report}"
         );
         assert!(
-            !report.contains("FLEET CAPTURE WOULD FAIL"),
+            !report.contains("MODULE NOT CAPTURED"),
             "a copy is not a fleet failure: {report}"
         );
 
@@ -1047,9 +1058,9 @@ mod tests {
     }
 
     /// The control. With no enrolled owner in a scan that covered the fleet,
-    /// the same descriptor may be a module RENAMED in place, which refuses
-    /// every module's capture. A fix that makes every mismatch benign passes
-    /// the test above and fails here.
+    /// the same descriptor may be a module RENAMED in place, which the daemon
+    /// stops capturing (carrying its last good entries forward). A fix that
+    /// makes every mismatch benign passes the test above and fails here.
     #[test]
     fn a_misplaced_descriptor_with_no_owner_is_fatal_over_the_whole_fleet() {
         let root = tempdir();
@@ -1070,8 +1081,8 @@ mod tests {
         );
 
         let report = preflight.report();
-        assert!(report.contains("FLEET-FATAL claustrum-copy-x"), "{report}");
-        assert!(report.contains("FLEET CAPTURE WOULD FAIL"), "{report}");
+        assert!(report.contains("NOT CAPTURED claustrum-copy-x"), "{report}");
+        assert!(report.contains("MODULE NOT CAPTURED"), "{report}");
         assert!(
             !report.contains("CANNOT TELL FROM THIS ROOT"),
             "a proven refusal must not read as an unknown: {report}"
@@ -1105,7 +1116,7 @@ mod tests {
         assert!(report.contains("UNRESOLVED claustrum-copy-x"), "{report}");
         assert!(report.contains("CANNOT TELL FROM THIS ROOT"), "{report}");
         assert!(
-            !report.contains("FLEET CAPTURE WOULD FAIL"),
+            !report.contains("MODULE NOT CAPTURED"),
             "unknown must not be reported as the proven refusal: {report}"
         );
         assert!(
@@ -1137,6 +1148,7 @@ mod tests {
         assert_eq!(preflight.counts().rejected, 1);
         assert_ne!(preflight.exit_code(), 0);
         assert!(preflight.report().contains("REJECTED broken"));
+        assert!(preflight.report().contains("MODULE NOT CAPTURED"));
 
         let _ = std::fs::remove_dir_all(root);
     }

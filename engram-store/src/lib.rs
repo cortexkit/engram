@@ -23,9 +23,11 @@
 //!   KEY_ROTATE intent; BMKs and recovery codes are never stored here.
 //! - `generation_seq_watermark` — the durable high-water mark reserved before
 //!   signing a generation, independent of generation-ledger row retention.
-//! - `capture_refusal_latch` — the durable count of rejected fleet captures and
-//!   the generation position of the latest rejection;
-//!   `capture_refusal_modules` keeps the latest module-level reasons.
+//! - `descriptor_rejection_latch` — the durable count of fleet captures that
+//!   met a rejected module descriptor and the newest generation that carried
+//!   such a module forward; `descriptor_rejection_modules` keeps the latest
+//!   module-level reasons. (Created as `capture_refusal_*` by migration 22,
+//!   when a rejected descriptor refused the whole capture; renamed by 52.)
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
@@ -1196,6 +1198,20 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE generation_seq_watermark ADD COLUMN enrollment_generation INTEGER NOT NULL DEFAULT 0 CHECK(enrollment_generation >= 0);
         "#,
     },
+    Migration {
+        version: 52,
+        // A rejected module descriptor no longer refuses the fleet capture:
+        // the module's last good entries are carried forward instead. The
+        // latch keeps its rows (an old refusal was a rejection too) under
+        // names that say what it now records.
+        statements: r#"
+        ALTER TABLE capture_refusal_latch RENAME TO descriptor_rejection_latch;
+        ALTER TABLE descriptor_rejection_latch RENAME COLUMN refusal_count TO rejection_count;
+        ALTER TABLE descriptor_rejection_latch RENAME COLUMN last_refused_at TO last_rejected_at;
+        ALTER TABLE descriptor_rejection_latch RENAME COLUMN generation_before_refusal TO rejected_generation;
+        ALTER TABLE capture_refusal_modules RENAME TO descriptor_rejection_modules;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1677,6 +1693,10 @@ pub enum GenerationCaptureSkipCause {
     WorkspaceUnavailable,
     WorkspaceUnreadable,
     WorkspaceInvalidName,
+    /// The entry's module descriptor was rejected, so the module was not
+    /// captured; the skip row names the module and the entries carried forward
+    /// unchanged from an earlier generation in its place.
+    DescriptorRejected,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -1706,6 +1726,7 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceUnavailable => "workspace_unavailable",
             Self::WorkspaceUnreadable => "workspace_unreadable",
             Self::WorkspaceInvalidName => "workspace_invalid_name",
+            Self::DescriptorRejected => "descriptor_rejected",
             Self::Unrecognized => "unrecognized",
         }
     }
@@ -1839,18 +1860,39 @@ pub struct GenerationStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaptureRefusalModule {
+pub struct DescriptorRejectionModule {
     pub module_id: String,
     pub reason: String,
 }
 
+/// The durable record of fleet captures that met a rejected module
+/// descriptor. A rejected module does not stop the capture; its last good
+/// entries are carried forward, and this record is what keeps that loud
+/// until a capture runs with every descriptor valid.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaptureRefusalStatus {
+pub struct DescriptorRejectionStatus {
+    /// Captures that met at least one rejected descriptor.
     pub count: u64,
-    pub last_refused_at: i64,
-    pub generation_before_refusal: Option<u64>,
-    pub last_successful_generation: Option<u64>,
-    pub modules: Vec<CaptureRefusalModule>,
+    pub last_rejected_at: i64,
+    /// The newest generation captured while a descriptor was rejected; `None`
+    /// when no generation existed yet at the latest rejection.
+    pub rejected_generation: Option<u64>,
+    /// The newest generation captured at all.
+    pub newest_generation: Option<u64>,
+    pub modules: Vec<DescriptorRejectionModule>,
+}
+
+impl DescriptorRejectionStatus {
+    /// True until a generation newer than the latest rejected one exists.
+    /// Such a generation was captured without recording a rejection, which
+    /// only happens when every descriptor parsed.
+    pub fn active(&self) -> bool {
+        match (self.rejected_generation, self.newest_generation) {
+            (Some(rejected), Some(newest)) => newest <= rejected,
+            (None, Some(_)) => false,
+            (_, None) => true,
+        }
+    }
 }
 
 /// A restore-journal row (§9).
@@ -3243,34 +3285,40 @@ impl EngramStore {
         Ok(row)
     }
 
-    pub fn record_capture_refusal(
+    /// Record one capture that met rejected module descriptors: count it,
+    /// stamp the time, and replace the module list with `modules`. The
+    /// rejection is positioned at the newest generation captured so far; the
+    /// capture then moves it to the generation it produces with
+    /// [`Self::mark_descriptor_rejection_generation`].
+    pub fn record_descriptor_rejection(
         &self,
         modules: &[(String, String)],
     ) -> Result<(), EngramStoreError> {
         if modules.is_empty() {
             return Err(EngramStoreError::InvalidData(
-                "capture refusal must name at least one module".into(),
+                "descriptor rejection must name at least one module".into(),
             ));
         }
         self.with_conn_fenced(|conn| {
-            let generation_before_refusal = conn.query_row(
+            let rejected_generation = conn.query_row(
                 "SELECT NULLIF(captured_through,0) FROM generation_seq_watermark WHERE id=1",
                 [],
                 |row| row.get::<_, Option<i64>>(0),
             )?;
             conn.execute(
-                "INSERT INTO capture_refusal_latch
-                     (id, refusal_count, last_refused_at, generation_before_refusal)
+                "INSERT INTO descriptor_rejection_latch
+                     (id, rejection_count, last_rejected_at, rejected_generation)
                  VALUES (1, 1, unixepoch(), ?1)
                  ON CONFLICT(id) DO UPDATE SET
-                     refusal_count = capture_refusal_latch.refusal_count + 1,
-                     last_refused_at = excluded.last_refused_at,
-                     generation_before_refusal = excluded.generation_before_refusal",
-                params![generation_before_refusal],
+                     rejection_count = descriptor_rejection_latch.rejection_count + 1,
+                     last_rejected_at = excluded.last_rejected_at,
+                     rejected_generation = excluded.rejected_generation",
+                params![rejected_generation],
             )?;
-            conn.execute("DELETE FROM capture_refusal_modules", [])?;
-            let mut insert = conn
-                .prepare("INSERT INTO capture_refusal_modules(module_id,reason) VALUES (?1,?2)")?;
+            conn.execute("DELETE FROM descriptor_rejection_modules", [])?;
+            let mut insert = conn.prepare(
+                "INSERT INTO descriptor_rejection_modules(module_id,reason) VALUES (?1,?2)",
+            )?;
             for (module_id, reason) in modules {
                 insert.execute(params![module_id, reason])?;
             }
@@ -3279,16 +3327,41 @@ impl EngramStore {
         Ok(())
     }
 
-    /// The durable refusal latch plus the newest completed generation. Keeping
-    /// both positions in this result lets callers render resolved vs unresolved
+    /// Position the latest rejection at `generation`, the generation that was
+    /// just captured with rejected modules carried forward. Without this the
+    /// new generation would read as a clean capture made after the rejection.
+    pub fn mark_descriptor_rejection_generation(
+        &self,
+        generation: u64,
+    ) -> Result<(), EngramStoreError> {
+        let updated = self.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE descriptor_rejection_latch
+                 SET rejected_generation = MAX(COALESCE(rejected_generation, 0), ?1)
+                 WHERE id = 1",
+                params![sql_u64(generation)?],
+            )
+        })?;
+        if updated != 1 {
+            return Err(EngramStoreError::InvalidData(
+                "no descriptor rejection is recorded to position".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The durable rejection latch plus the newest completed generation. Keeping
+    /// both positions in this result lets callers render active vs resolved
     /// without consulting a separate status surface.
-    pub fn capture_refusal_status(&self) -> Result<Option<CaptureRefusalStatus>, EngramStoreError> {
+    pub fn descriptor_rejection_status(
+        &self,
+    ) -> Result<Option<DescriptorRejectionStatus>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 let latch = conn
                     .query_row(
-                        "SELECT refusal_count, last_refused_at, generation_before_refusal
-                         FROM capture_refusal_latch WHERE id = 1",
+                        "SELECT rejection_count, last_rejected_at, rejected_generation
+                         FROM descriptor_rejection_latch WHERE id = 1",
                         [],
                         |row| {
                             Ok((
@@ -3299,10 +3372,10 @@ impl EngramStore {
                         },
                     )
                     .optional()?;
-                let Some((count, last_refused_at, generation_before_refusal)) = latch else {
+                let Some((count, last_rejected_at, rejected_generation)) = latch else {
                     return Ok(None);
                 };
-                let last_successful_generation = conn.query_row(
+                let newest_generation = conn.query_row(
                     "SELECT NULLIF(captured_through,0) FROM generation_seq_watermark WHERE id=1",
                     [],
                     |row| {
@@ -3311,21 +3384,21 @@ impl EngramStore {
                     },
                 )?;
                 let mut statement = conn.prepare(
-                    "SELECT module_id, reason FROM capture_refusal_modules ORDER BY module_id",
+                    "SELECT module_id, reason FROM descriptor_rejection_modules ORDER BY module_id",
                 )?;
                 let modules = statement
                     .query_map([], |row| {
-                        Ok(CaptureRefusalModule {
+                        Ok(DescriptorRejectionModule {
                             module_id: row.get(0)?,
                             reason: row.get(1)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Some(CaptureRefusalStatus {
+                Ok(Some(DescriptorRejectionStatus {
                     count,
-                    last_refused_at,
-                    generation_before_refusal,
-                    last_successful_generation,
+                    last_rejected_at,
+                    rejected_generation,
+                    newest_generation,
                     modules,
                 }))
             })
@@ -7037,26 +7110,52 @@ mod tests {
     }
 
     #[test]
-    fn capture_refusal_resolution_survives_generation_retirement() {
+    fn descriptor_rejection_resolution_survives_generation_retirement() {
         let (_dir, s) = store();
         let first = seed_generation(&s, 1);
-        s.record_capture_refusal(&[("m".into(), "refused".into())])
+        s.record_descriptor_rejection(&[("m".into(), "rejected".into())])
             .unwrap();
         let second = seed_generation(&s, 2);
         s.delete_generation(second, "superseded").unwrap();
         s.delete_generation(first, "superseded").unwrap();
-        let status = s.capture_refusal_status().unwrap().unwrap();
-        assert_eq!(status.generation_before_refusal, Some(first));
-        assert_eq!(status.last_successful_generation, Some(second));
-        s.record_capture_refusal(&[("m".into(), "again".into())])
+        let status = s.descriptor_rejection_status().unwrap().unwrap();
+        assert_eq!(status.rejected_generation, Some(first));
+        assert_eq!(status.newest_generation, Some(second));
+        assert!(!status.active());
+        s.record_descriptor_rejection(&[("m".into(), "again".into())])
             .unwrap();
         assert_eq!(
-            s.capture_refusal_status()
+            s.descriptor_rejection_status()
                 .unwrap()
                 .unwrap()
-                .generation_before_refusal,
+                .rejected_generation,
             Some(second)
         );
+    }
+
+    /// A generation captured WITH a rejected module carried forward must not
+    /// read as the clean capture that resolves the rejection.
+    #[test]
+    fn a_generation_that_carried_a_rejected_module_keeps_the_rejection_active() {
+        let (_dir, s) = store();
+        assert!(s.mark_descriptor_rejection_generation(1).is_err());
+        let before = seed_generation(&s, 1);
+        s.record_descriptor_rejection(&[("models".into(), "descriptor rejected".into())])
+            .unwrap();
+        let carried = seed_generation(&s, 2);
+        let unmarked = s.descriptor_rejection_status().unwrap().unwrap();
+        assert_eq!(unmarked.rejected_generation, Some(before));
+        assert!(
+            !unmarked.active(),
+            "control: an unmarked newer generation resolves"
+        );
+        s.mark_descriptor_rejection_generation(carried).unwrap();
+        let marked = s.descriptor_rejection_status().unwrap().unwrap();
+        assert_eq!(marked.rejected_generation, Some(carried));
+        assert_eq!(marked.count, 1, "positioning is not another rejection");
+        assert!(marked.active());
+        seed_generation(&s, 3);
+        assert!(!s.descriptor_rejection_status().unwrap().unwrap().active());
     }
 
     #[test]
@@ -7991,27 +8090,28 @@ mod tests {
     }
 
     #[test]
-    fn capture_refusal_latch_counts_attempts_and_keeps_generation_position() {
+    fn descriptor_rejection_latch_counts_attempts_and_keeps_generation_position() {
         let (_dir, s) = store();
-        assert_eq!(s.capture_refusal_status().unwrap(), None);
+        assert_eq!(s.descriptor_rejection_status().unwrap(), None);
 
-        s.record_capture_refusal(&[
+        s.record_descriptor_rejection(&[
             ("beta".into(), "descriptor rejected: eof".into()),
             ("gamma".into(), "descriptor metadata unreadable".into()),
         ])
         .unwrap();
-        let first = s.capture_refusal_status().unwrap().unwrap();
+        let first = s.descriptor_rejection_status().unwrap().unwrap();
         assert_eq!(first.count, 1);
-        assert_eq!(first.generation_before_refusal, None);
-        assert_eq!(first.last_successful_generation, None);
+        assert_eq!(first.rejected_generation, None);
+        assert_eq!(first.newest_generation, None);
+        assert!(first.active());
         assert_eq!(
             first.modules,
             vec![
-                CaptureRefusalModule {
+                DescriptorRejectionModule {
                     module_id: "beta".into(),
                     reason: "descriptor rejected: eof".into(),
                 },
-                CaptureRefusalModule {
+                DescriptorRejectionModule {
                     module_id: "gamma".into(),
                     reason: "descriptor metadata unreadable".into(),
                 },
@@ -8032,15 +8132,15 @@ mod tests {
                 None,
             )
             .unwrap();
-        s.record_capture_refusal(&[("delta".into(), "descriptor rejected: shape".into())])
+        s.record_descriptor_rejection(&[("delta".into(), "descriptor rejected: shape".into())])
             .unwrap();
-        let second = s.capture_refusal_status().unwrap().unwrap();
+        let second = s.descriptor_rejection_status().unwrap().unwrap();
         assert_eq!(second.count, 2);
-        assert_eq!(second.generation_before_refusal, Some(generation));
-        assert_eq!(second.last_successful_generation, Some(generation));
+        assert_eq!(second.rejected_generation, Some(generation));
+        assert_eq!(second.newest_generation, Some(generation));
         assert_eq!(
             second.modules,
-            vec![CaptureRefusalModule {
+            vec![DescriptorRejectionModule {
                 module_id: "delta".into(),
                 reason: "descriptor rejected: shape".into(),
             }]
@@ -8048,24 +8148,71 @@ mod tests {
     }
 
     #[test]
-    fn migration_22_leaves_a_legacy_store_without_a_refusal_latch() {
+    fn migration_22_leaves_a_legacy_store_without_a_rejection_latch() {
         let (_dir, s) = store();
         s.inner
             .with_conn_fenced(|conn| {
                 conn.execute_batch(
-                    "DROP TABLE capture_refusal_modules;
-                     DROP TABLE capture_refusal_latch;",
+                    "DROP TABLE descriptor_rejection_modules;
+                     DROP TABLE descriptor_rejection_latch;",
                 )?;
-                let migration = MIGRATIONS
-                    .iter()
-                    .find(|migration| migration.version == 22)
-                    .expect("capture refusal migration");
-                conn.execute_batch(migration.statements)?;
+                for version in [22, 52] {
+                    let migration = MIGRATIONS
+                        .iter()
+                        .find(|migration| migration.version == version)
+                        .expect("descriptor rejection migration");
+                    conn.execute_batch(migration.statements)?;
+                }
                 Ok(())
             })
             .unwrap();
 
-        assert_eq!(s.capture_refusal_status().unwrap(), None);
+        assert_eq!(s.descriptor_rejection_status().unwrap(), None);
+    }
+
+    /// A refusal latched by an older build reads back, after the rename, as
+    /// the same rejection with the same count, time and position.
+    #[test]
+    fn migration_52_keeps_a_legacy_refusal_as_a_rejection() {
+        let (_dir, s) = store();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE descriptor_rejection_modules;
+                     DROP TABLE descriptor_rejection_latch;",
+                )?;
+                let legacy = MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 22)
+                    .unwrap();
+                conn.execute_batch(legacy.statements)?;
+                conn.execute_batch(
+                    "INSERT INTO capture_refusal_latch
+                         (id, refusal_count, last_refused_at, generation_before_refusal)
+                     VALUES (1, 3, 1700000000, NULL);
+                     INSERT INTO capture_refusal_modules(module_id, reason)
+                     VALUES ('models', 'descriptor rejected: Malformed');",
+                )?;
+                let rename = MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 52)
+                    .unwrap();
+                conn.execute_batch(rename.statements)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let status = s.descriptor_rejection_status().unwrap().unwrap();
+        assert_eq!(status.count, 3);
+        assert_eq!(status.last_rejected_at, 1_700_000_000);
+        assert_eq!(status.rejected_generation, None);
+        assert_eq!(
+            status.modules,
+            vec![DescriptorRejectionModule {
+                module_id: "models".into(),
+                reason: "descriptor rejected: Malformed".into(),
+            }]
+        );
     }
 
     #[test]
