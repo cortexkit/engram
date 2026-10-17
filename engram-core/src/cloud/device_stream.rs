@@ -163,16 +163,22 @@ pub fn append<S: AccountRows>(
         }
     }
     let control_head = rows.control_head()?;
+    // Every admitted envelope names the current head, so a valid batch shares one
+    // control seq; read the chain tip once per distinct seq, not once per entry.
+    let mut confirmed_tips = BTreeSet::new();
     for envelope in &envelopes {
         let common = &envelope.header.common;
-        let tip = rows.chain_page(common.control_seq, None)?;
-        if common.control_head != control_head
-            || tip.rows.len() != 1
-            || tip.next.is_some()
-            || tip.rows[0].seq != common.control_seq
-        {
+        if common.control_head != control_head {
             return Ok(StreamDecision::refuse(StreamRefusal::ControlHeadStale));
         }
+        if confirmed_tips.contains(&common.control_seq) {
+            continue;
+        }
+        let tip = rows.chain_page(common.control_seq, None)?;
+        if tip.rows.len() != 1 || tip.next.is_some() || tip.rows[0].seq != common.control_seq {
+            return Ok(StreamDecision::refuse(StreamRefusal::ControlHeadStale));
+        }
+        confirmed_tips.insert(common.control_seq);
     }
     if let Some(fence) = &request.fence {
         let current = rows.agent_record(&fence.row_key)?;

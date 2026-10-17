@@ -4692,10 +4692,8 @@ expect_red = ["cloud::device_stream::tests::current_control_head_and_sequence_ar
 id = "stream-core-current-control-sequence"
 guards = "A matching control hash with a non-tip control sequence is stale"
 file = "engram-core/src/cloud/device_stream.rs"
-old = '''            || tip.rows.len() != 1
-            || tip.next.is_some()
-            || tip.rows[0].seq != common.control_seq'''
-new = '''            || false // NON-VACUITY BREAK'''
+old = "if tip.rows.len() != 1 || tip.next.is_some() || tip.rows[0].seq != common.control_seq {"
+new = "if false { // NON-VACUITY BREAK"
 test_file = "engram-core/src/cloud/device_stream.rs"
 runner = "cargo"
 package = "engram-core"
