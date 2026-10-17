@@ -2026,6 +2026,11 @@ pub struct RotationWalRow {
 /// attempt. The latch retains this diagnosis without counting a capture strike.
 pub const TRANSIENT_PUBLISH_UPLOAD_CODE: &str = "publish_upload_transient";
 
+/// The capture loop ran and found no module catalog or declared repository
+/// to capture. Nothing failed, so the latch records the attempt (its time is
+/// the proof that the loop is running) without counting a capture strike.
+pub const NOTHING_TO_CAPTURE_CODE: &str = "nothing_to_capture";
+
 /// Logical capture I/O measured without adding reads to the capture path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureAttemptCost {
@@ -2921,6 +2926,11 @@ impl EngramStore {
     /// witness the automatic scheduler uses to admit a recovery probe after the
     /// ceiling without falling back to timer-based retries forever.
     ///
+    /// [`NOTHING_TO_CAPTURE_CODE`] is neither a failure nor a success: the row
+    /// takes its outcome and time, and the streak, its start and its totals stay
+    /// as they were. A machine with no module catalog therefore never builds a
+    /// streak, and an idle tick between real failures does not hide them.
+    ///
     /// `caller` is recorded for every outcome, success included: it is metadata
     /// on the record, never a condition on making one. It comes from the entry
     /// point that began the attempt, so this function neither infers it nor
@@ -2969,12 +2979,22 @@ impl EngramStore {
             // generation. A storage outage delays publication but is not a
             // failed capture, so it must not close the capture failure gate.
             let failed = outcome_code.is_some_and(|code| code != TRANSIENT_PUBLISH_UPLOAD_CODE);
+            // An idle attempt found nothing to capture. It is not a failure, so
+            // it adds no strike; it is not a success either, so it does not
+            // clear the strikes real failures already earned. The streak and
+            // its accumulated cost pass through it unchanged, and only the
+            // outcome, detail and time move.
+            let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE);
+            let failed = failed && !idle;
+            let carry_streak = idle && previous_streak > 0;
             let streak = if failed {
                 previous_streak.max(0).saturating_add(1)
+            } else if carry_streak {
+                previous_streak
             } else {
                 0
             };
-            let streak_started_at = failed.then(|| {
+            let streak_started_at = (failed || carry_streak).then(|| {
                 if previous_streak > 0 {
                     previous_started_at.unwrap_or(previous_attempted_at.max(0))
                 } else {
@@ -2985,6 +3005,8 @@ impl EngramStore {
                 previous_measured
                     .max(0)
                     .saturating_add(i64::from(cost.is_some()))
+            } else if carry_streak {
+                previous_measured.max(0)
             } else {
                 0
             };
@@ -2998,6 +3020,8 @@ impl EngramStore {
                     ),
                     None => previous_bytes_read,
                 }
+            } else if carry_streak {
+                previous_bytes_read
             } else {
                 None
             };
@@ -3011,6 +3035,8 @@ impl EngramStore {
                     ),
                     None => previous_bytes_written,
                 }
+            } else if carry_streak {
+                previous_bytes_written
             } else {
                 None
             };
@@ -7928,6 +7954,102 @@ mod tests {
             "a success carries its caller too, or the row can only attribute failures"
         );
         assert_eq!(succeeded.consecutive_failures, 0);
+    }
+
+    /// An idle attempt is not a strike and not a success. Two real failures
+    /// followed by an idle tick must still read as two failures, so a run of
+    /// genuine faults cannot be hidden by the loop having nothing to do
+    /// between them, and the next real failure continues the same streak.
+    #[test]
+    fn an_idle_capture_neither_adds_nor_clears_a_failure_streak() {
+        let (_dir, store) = store();
+        for _ in 0..3 {
+            store
+                .record_capture_attempt_with_cost(
+                    Some(NOTHING_TO_CAPTURE_CODE),
+                    Some("no catalog"),
+                    None,
+                    Some([0x61; 32]),
+                    CaptureCaller::Scheduler,
+                )
+                .unwrap();
+        }
+        let idle_only = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            idle_only.consecutive_failures, 0,
+            "idle ticks on a machine with nothing to capture must not build a streak"
+        );
+        assert_eq!(idle_only.streak_started_at, None);
+        assert_eq!(idle_only.attempt_environment, None);
+
+        let environment = [0x62; 32];
+        for detail in ["first", "second"] {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(detail),
+                    Some(CaptureAttemptCost {
+                        bytes_read: 10,
+                        bytes_written: 20,
+                    }),
+                    Some(environment),
+                    CaptureCaller::Scheduler,
+                )
+                .unwrap();
+        }
+        let failing = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(failing.consecutive_failures, 2);
+
+        store
+            .record_capture_attempt_with_cost(
+                Some(NOTHING_TO_CAPTURE_CODE),
+                Some("no catalog"),
+                Some(CaptureAttemptCost {
+                    bytes_read: 0,
+                    bytes_written: 0,
+                }),
+                Some(environment),
+                CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        let after_idle = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            after_idle.outcome_code.as_deref(),
+            Some(NOTHING_TO_CAPTURE_CODE),
+            "the idle attempt is still recorded: its time proves the loop is running"
+        );
+        assert_eq!(
+            after_idle.consecutive_failures, 2,
+            "an idle tick must neither add a strike nor clear the real ones"
+        );
+        assert_eq!(after_idle.streak_started_at, failing.streak_started_at);
+        assert_eq!(after_idle.measured_attempts, failing.measured_attempts);
+        assert_eq!(after_idle.streak_bytes_read, failing.streak_bytes_read);
+        assert_eq!(
+            after_idle.streak_bytes_written,
+            failing.streak_bytes_written
+        );
+        assert_eq!(
+            after_idle.attempt_environment, None,
+            "an idle attempt is not evidence that an environment is failing"
+        );
+
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                Some("third"),
+                None,
+                Some(environment),
+                CaptureCaller::Scheduler,
+            )
+            .unwrap();
+        let resumed = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(
+            resumed.consecutive_failures, 3,
+            "the next real failure continues the streak the idle tick passed through"
+        );
+        assert_eq!(resumed.streak_started_at, failing.streak_started_at);
+        assert_eq!(resumed.attempt_environment, Some(environment));
     }
 
     #[test]

@@ -6318,3 +6318,31 @@ command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker"]
 expect_message = "heads list every pseudonym the roster ever held, self only for A"
+
+[[control]]
+id = "capture-idle-adds-no-failure-strike"
+guards = "A nothing_to_capture outcome on a machine with no module catalog adds no capture failure strike"
+file = "engram-store/src/lib.rs"
+old = "let idle = outcome_code == Some(NOTHING_TO_CAPTURE_CODE);"
+new = "let idle = false; // NON-VACUITY BREAK"
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::idle_capture_ticks_leave_the_gate_open_and_health_routine"]
+expect_message = "nothing_to_capture must not count toward the capture failure streak"
+
+[[control]]
+id = "capture-gate-ignores-latched-idle-row"
+guards = "A latched nothing_to_capture row left past the ceiling by an older binary does not keep the capture gate closed"
+file = "engram-module/src/main.rs"
+old = 'outcome_code.is_some_and(|code| capture_outcome_class(code) == "halted")'
+new = 'outcome_code.is_some_and(|code| capture_outcome_class(code) == "halted" || code == engram_store::NOTHING_TO_CAPTURE_CODE) // NON-VACUITY BREAK'
+test_file = "engram-module/src/main.rs"
+runner = "cargo"
+package = "engram-module"
+target = "--bin ck-engram"
+select = "expected"
+expect_red = ["tests::a_legacy_idle_row_past_the_ceiling_leaves_the_gate_open"]
+expect_message = "a latched nothing_to_capture row must not keep the capture gate closed"
