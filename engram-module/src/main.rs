@@ -1231,6 +1231,9 @@ struct HealthSnapshot {
     /// are being carried forward instead of captured. Empty unless the durable
     /// descriptor rejection is active; any entry degrades health.
     descriptor_rejections: Vec<(String, String)>,
+    /// Portable entries (id, reason) the newest generation did not capture
+    /// because their source was absent. Any entry degrades health.
+    absent_sources: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -1266,6 +1269,27 @@ fn descriptor_rejection_json(
             "reason": module.reason,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// The newest generation's `portable_source_absent` skips as
+/// `[{entryId, reason}]`, or null when the generation records no skips.
+fn absent_portable_sources_json(row: Option<&engram_store::GenerationRow>) -> serde_json::Value {
+    match row.and_then(|row| row.capture_skips.as_ref()) {
+        None => serde_json::Value::Null,
+        Some(skips) => json!(absent_portable_sources(skips)
+            .into_iter()
+            .map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason}))
+            .collect::<Vec<_>>()),
+    }
+}
+
+/// (entry id, reason) for every skip that records an absent portable source.
+fn absent_portable_sources(skips: &[engram_store::GenerationCaptureSkip]) -> Vec<(String, String)> {
+    skips
+        .iter()
+        .filter(|skip| skip.cause == engram_store::GenerationCaptureSkipCause::PortableSourceAbsent)
+        .map(|skip| (skip.entry_id.clone(), skip.reason.clone()))
+        .collect()
 }
 
 fn last_journal_json(observation: Option<&LastJournal>) -> serde_json::Value {
@@ -1620,8 +1644,9 @@ fn published_manifest_coverage(
     Ok(coverage)
 }
 
-/// The last good entries of modules whose descriptor was rejected, taken from
-/// the generation the new one builds on.
+/// The last good entries of modules whose descriptor was rejected, and of
+/// portable entries whose source is absent, taken from the generation the new
+/// one builds on.
 #[derive(Default)]
 struct CarriedModules {
     /// The generation the entries were read from; `None` when there was none.
@@ -1669,6 +1694,51 @@ impl CarriedModules {
             })
             .collect()
     }
+
+    /// One generation skip row per portable entry whose source was absent, so
+    /// the ledger says which entry was not captured, where its source was
+    /// expected, and whether its last good copy stands in for it.
+    fn absent_skips(
+        &self,
+        absent: &[AbsentPortableSource],
+    ) -> Vec<engram_store::GenerationCaptureSkip> {
+        absent
+            .iter()
+            .map(|source| {
+                let carried = match (
+                    self.from_generation,
+                    self.entries.contains_key(&source.entry_id),
+                ) {
+                    (Some(generation), true) => {
+                        format!("carried unchanged from generation {generation}")
+                    }
+                    (Some(generation), false) => format!(
+                        "generation {generation} holds no copy of it, so this generation has none"
+                    ),
+                    (None, _) => "no earlier generation holds a copy of it, so this generation \
+                                  has none"
+                        .to_string(),
+                };
+                engram_store::GenerationCaptureSkip {
+                    entry_id: source.entry_id.clone(),
+                    cause: engram_store::GenerationCaptureSkipCause::PortableSourceAbsent,
+                    reason: format!(
+                        "portable source of module {} is absent at {}; {carried}",
+                        source.module_id,
+                        source.path.display()
+                    ),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A portable entry of a valid module whose declared source does not exist
+/// at capture time (for example a folder the module has not created yet).
+struct AbsentPortableSource {
+    module_id: String,
+    entry_id: String,
+    path: std::path::PathBuf,
 }
 
 /// The entries of `module_id` in `base`, ready to be published again by a
@@ -1694,19 +1764,27 @@ fn carried_module_entries(
     base.entries
         .iter()
         .filter(|(entry_id, _)| entry_id.starts_with(&prefix))
-        .map(|(entry_id, items)| {
-            let mut items = items.clone();
-            for item in &mut items {
-                for reference in item.chunks.iter_mut().chain(item.closure_only.iter_mut()) {
-                    if reference.staged_locally {
-                        reference.staged_locally = false;
-                        reference.key_epoch = base_key_epoch;
-                    }
-                }
-            }
-            (entry_id.clone(), items)
-        })
+        .map(|(entry_id, items)| (entry_id.clone(), carried_items(items, base_key_epoch)))
         .collect()
+}
+
+/// One entry's staged items, re-published unchanged by a later generation:
+/// every object the base capture sealed itself is marked as already stored,
+/// under the epoch it was sealed with (see `carried_module_entries`).
+fn carried_items(
+    items: &[engram_core::staging::StagedItem],
+    base_key_epoch: u32,
+) -> Vec<engram_core::staging::StagedItem> {
+    let mut items = items.to_vec();
+    for item in &mut items {
+        for reference in item.chunks.iter_mut().chain(item.closure_only.iter_mut()) {
+            if reference.staged_locally {
+                reference.staged_locally = false;
+                reference.key_epoch = base_key_epoch;
+            }
+        }
+    }
+    items
 }
 
 fn validate_capture_entry_ids<'a>(
@@ -3407,6 +3485,18 @@ impl EngramState {
                     .join("; ")
             )
         };
+        let absent_detail = if snap.absent_sources.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " sources=ABSENT ({})",
+                snap.absent_sources
+                    .iter()
+                    .map(|(entry_id, reason)| format!("{entry_id}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         let status = if halt_reasons.is_empty()
             && !gate_unknown
             && !publish_loud
@@ -3415,6 +3505,7 @@ impl EngramState {
             && !journal_large
             && snap.session_history_errors.is_empty()
             && snap.descriptor_rejections.is_empty()
+            && snap.absent_sources.is_empty()
         {
             HealthStatus::Ok
         } else {
@@ -3467,7 +3558,7 @@ impl EngramState {
             )
         };
         let detail = format!(
-            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}",
+            "enrolled={enrolled_detail} staged={} lastPublished={} cloudConfigured={}{publish_progress_detail}{publish_detail}{verify_detail}{halt_detail}{gate_detail}{tick_detail}{session_detail}{journal_detail}{descriptor_detail}{absent_detail}",
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
@@ -3485,6 +3576,7 @@ impl EngramState {
             "enrolled": if keystore_unreadable { serde_json::Value::Null } else { json!(snap.enrolled) },
             "keystoreError": snap.keystore_error,
             "descriptorRejections": snap.descriptor_rejections.iter().map(|(module_id, reason)| json!({"module": module_id, "reason": reason})).collect::<Vec<_>>(),
+            "absentPortableSources": snap.absent_sources.iter().map(|(entry_id, reason)| json!({"entryId": entry_id, "reason": reason})).collect::<Vec<_>>(),
             "sessionHistoryErrors": snap.session_history_errors.iter().map(|(session, message)| json!({"sessionRef":hex16(session),"code":session_writer_stop_code(message),"message":message})).collect::<Vec<_>>(),
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
@@ -3845,6 +3937,22 @@ impl EngramState {
                     .unwrap_or_default()
             }
         };
+        // Same rule as above: a failed read keeps the previous list.
+        let absent_sources = match self.store.as_ref().map(|store| store.generation(None)) {
+            None | Some(Ok(None)) => Vec::new(),
+            Some(Ok(Some(row))) => row
+                .capture_skips
+                .as_deref()
+                .map(absent_portable_sources)
+                .unwrap_or_default(),
+            Some(Err(error)) => {
+                eprintln!("engram: health refresh kept prior absent sources: {error}");
+                self.health_cache
+                    .read()
+                    .map(|previous| previous.absent_sources.clone())
+                    .unwrap_or_default()
+            }
+        };
         let snapshot = HealthSnapshot {
             last_journal,
             session_history_errors: self.session_history_errors(),
@@ -3866,6 +3974,7 @@ impl EngramState {
             last_verify,
             last_verify_run,
             descriptor_rejections,
+            absent_sources,
         };
         install_health_refresh(&self.health_cache, prior_publish, snapshot);
     }
@@ -3902,7 +4011,8 @@ impl EngramState {
             .map_err(|error| format!("latest staging journal is unavailable: {error:?}"))
     }
 
-    /// Collect the last good entries of every rejected module from the
+    /// Collect the last good entries of every rejected module, and the last
+    /// good copy of every portable entry whose source is absent, from the
     /// generation this capture builds on.
     ///
     /// That generation is the one whose objects the new generation may
@@ -3922,6 +4032,7 @@ impl EngramState {
         store: &engram_store::EngramStore,
         ks: &keystore::Keystore,
         rejected: &[(String, String)],
+        absent: &[AbsentPortableSource],
     ) -> Result<CarriedModules, (String, String)> {
         let unreadable = |what: &str, error: String| {
             (
@@ -3946,11 +4057,13 @@ impl EngramState {
             (
                 "carry_forward_unavailable".to_string(),
                 format!(
-                    "descriptors were rejected for {} and generation {}'s staged journal, \
+                    "modules or entries {} are not being captured and generation {}'s staged \
+                     journal, \
                      which holds their last good entries, cannot be read: {error}",
                     rejected
                         .iter()
                         .map(|(module_id, _)| module_id.as_str())
+                        .chain(absent.iter().map(|source| source.entry_id.as_str()))
                         .collect::<Vec<_>>()
                         .join(", "),
                     base.device_seq
@@ -3964,6 +4077,19 @@ impl EngramState {
         for (module_id, _) in rejected {
             for (entry_id, items) in carried_module_entries(&journal, base.key_epoch, module_id) {
                 carried.entries.insert(entry_id, (module_id.clone(), items));
+            }
+        }
+        // An absent source's entry is named exactly by its (valid) module's
+        // plan, so it is looked up by id rather than by prefix.
+        for source in absent {
+            if let Some(items) = journal.entries.get(&source.entry_id) {
+                carried.entries.insert(
+                    source.entry_id.clone(),
+                    (
+                        source.module_id.clone(),
+                        carried_items(items, base.key_epoch),
+                    ),
+                );
             }
         }
         Ok(carried)
@@ -4764,6 +4890,12 @@ impl EngramState {
             // forward from their last good generation instead of captured.
             // `active` until a capture runs with every descriptor valid.
             "descriptorRejection": descriptor_rejection,
+            // Portable entries the newest generation did not capture because
+            // their declared source was absent, each with the reason and
+            // whether its last good copy was carried forward. Empty once a
+            // generation captures them; null when the newest generation
+            // predates skip recording or none exists.
+            "absentPortableSources": absent_portable_sources_json(latest_row.as_ref()),
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
             "captureAttempt": capture_attempt,
@@ -13247,12 +13379,16 @@ impl EngramState {
                         }
                     }
                 }
-                if !invalid_descriptors.is_empty() {
+                if !invalid_descriptors.is_empty()
+                    && params["staleDedupRetry"].as_bool() != Some(true)
+                {
                     // Recorded before anything else can fail, so a capture that
                     // later stops for another reason still leaves the rejection
                     // on record. A generation produced below moves the record's
                     // position to itself; only a later capture with every
-                    // descriptor valid resolves it.
+                    // descriptor valid resolves it. A stale-dedup recapture is
+                    // the same backup.run again, which recorded already, so
+                    // `count` stays one per backup.run.
                     store
                         .record_descriptor_rejection(&invalid_descriptors)
                         .map_err(|error| {
@@ -13289,10 +13425,57 @@ impl EngramState {
                 kf.data_dir().to_path_buf(),
             ));
         }
-        let carried = if invalid_descriptors.is_empty() {
+        // A portable entry whose source is absent is checked here, before any
+        // staging exists, with one stat per entry. In fleet mode it no longer
+        // refuses the generation: one module's missing folder (often one the
+        // module has not created yet) must not stop every other module's
+        // backup. The entry is set aside, its last good copy is carried forward
+        // below, and the generation records why it was not captured. Explicit
+        // single-descriptor runs still refuse, since they asked for exactly
+        // that module.
+        let config_home = config::config_home();
+        let fleet_mode = params["descriptorPath"].is_null();
+        let mut absent_sources: Vec<AbsentPortableSource> = Vec::new();
+        for (module_id, plan, source_root) in &mut capture_set {
+            let roots =
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
+                    .with_workspaces(&repo_discovery.roots);
+            let absent = roots.absent_portable_sources(plan).map_err(|error| {
+                (
+                    "capture_failed".to_string(),
+                    format!("preflight for {module_id}: {error:?}"),
+                )
+            })?;
+            if !fleet_mode {
+                if let Some((entry_id, path)) = absent.first() {
+                    return Err((
+                        "capture_failed".to_string(),
+                        format!(
+                            "preflight refused before staging: portable entry {entry_id} of \
+                             {module_id} has no source at {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            for (entry_id, path) in absent {
+                eprintln!(
+                    "engram: portable entry {entry_id} of {module_id} has no source at {}; \
+                     not captured this generation",
+                    path.display()
+                );
+                plan.include.retain(|entry| entry.entry_id != entry_id);
+                absent_sources.push(AbsentPortableSource {
+                    module_id: module_id.clone(),
+                    entry_id,
+                    path,
+                });
+            }
+        }
+        let carried = if invalid_descriptors.is_empty() && absent_sources.is_empty() {
             CarriedModules::default()
         } else {
-            self.carry_forward_rejected_modules(store, &ks, &invalid_descriptors)?
+            self.carry_forward_rejected_modules(store, &ks, &invalid_descriptors, &absent_sources)?
         };
         for status in &mut fleet_status {
             if status["status"] == "invalid" {
@@ -13477,38 +13660,10 @@ impl EngramState {
             );
         }
 
-        // Fleet discovery has assembled the complete generation. The page-map
-        // format removed the manifest reference budget that used to be
-        // apportioned here; what remains before staging is the cheap
-        // preflight that made the old planner worth its walk: refuse a
-        // generation whose portable source is absent BEFORE creating a staging
-        // directory, so a missing store cannot cost a multi-gigabyte capture
-        // of every other entry first. The generation closure bound
-        // (`GENERATION_CLOSURE_LIMIT`) is checked over the captured journal
-        // before sealing.
+        // The generation closure bound (`GENERATION_CLOSURE_LIMIT`) is checked
+        // over the captured journal before sealing; absent portable sources
+        // were set aside above, before the carry.
         note_capture_phase(store, "planning_manifest");
-        let config_home = config::config_home();
-        for (module_id, plan, source_root) in &capture_set {
-            let roots =
-                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref())
-                    .with_workspaces(&repo_discovery.roots);
-            let absent = roots.absent_portable_sources(plan).map_err(|error| {
-                (
-                    "capture_failed".to_string(),
-                    format!("preflight for {module_id}: {error:?}"),
-                )
-            })?;
-            if let Some((entry_id, path)) = absent.first() {
-                return Err((
-                    "capture_failed".to_string(),
-                    format!(
-                        "preflight refused before staging: portable entry {entry_id} of \
-                         {module_id} has no source at {}",
-                        path.display()
-                    ),
-                ));
-            }
-        }
         // Every budgeted entry's smallest possible closure: a PageDb entry
         // fully consolidated (two pragmas per database), a filetree entry's
         // packs fully consolidated (a stat walk, `FILETREE_PACKING.md`). If
@@ -13832,6 +13987,7 @@ impl EngramState {
             .collect::<Result<Vec<_>, (String, String)>>()?;
         capture_skips.extend(repo_discovery.skips);
         capture_skips.extend(carried.skips(&invalid_descriptors));
+        capture_skips.extend(carried.absent_skips(&absent_sources));
         note_capture_phase(store, "sealing_manifest");
         // Refuse a generation with too many referenced objects before consuming
         // a sequence number, as before. If manifest size later forces repo entries
@@ -27545,20 +27701,133 @@ mod tests {
         assert_eq!(named, rejected);
     }
 
+    /// One module's missing folder (often one it has not created yet) no
+    /// longer stops the fleet. With no earlier generation the entry is simply
+    /// absent from this one, and the ledger, status and health say why.
     #[test]
-    fn missing_second_fleet_source_refuses_in_preflight_without_staging() {
+    fn missing_fleet_source_with_no_earlier_copy_is_skipped_and_reported() {
         let _kdf_slot = crate::test_support::kdf();
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
         std::fs::remove_dir_all(data_home.join("beta/tree")).unwrap();
 
-        let error = state
+        let result = state
             .backup_run_management(&json!({"captureOnly": true}))
+            .expect("a missing portable source no longer stops the fleet");
+        assert_eq!(result["entries"], json!(1), "only alpha: {result}");
+        let journal = run_journal(&state, &result);
+        assert_eq!(journal.entries.keys().collect::<Vec<_>>(), ["alpha/state"]);
+        let status = state.status(&json!({}));
+        let absent = status["absentPortableSources"].as_array().unwrap();
+        assert_eq!(absent.len(), 1, "{status}");
+        assert_eq!(absent[0]["entryId"], json!("beta/state"));
+        let reason = absent[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("portable source of module beta is absent")
+                && reason.contains("no earlier generation holds a copy"),
+            "{reason}"
+        );
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded, "{detail}");
+        assert!(detail.contains("sources=ABSENT (beta/state: "), "{detail}");
+        assert_eq!(
+            metrics["absentPortableSources"][0]["entryId"],
+            json!("beta/state")
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// A source that goes missing after a good capture keeps its last good
+    /// copy: the next generation carries the entry's objects unchanged, and
+    /// the record clears once the source is back and captured again.
+    #[test]
+    fn missing_fleet_source_carries_its_last_good_copy_forward() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+        let first = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("healthy capture");
+        std::fs::remove_dir_all(data_home.join("beta/tree")).unwrap();
+
+        let second = state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("a missing portable source no longer stops the fleet");
+        assert_eq!(
+            second["entries"],
+            json!(2),
+            "alpha plus carried beta: {second}"
+        );
+        let base = run_journal(&state, &first);
+        let carried = run_journal(&state, &second);
+        let object_ids = |items: &[engram_core::staging::StagedItem]| {
+            engram_core::staging::entry_closure(items)
+                .map(|reference| reference.object_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            object_ids(&carried.entries["beta/state"]),
+            object_ids(&base.entries["beta/state"])
+        );
+        assert!(
+            engram_core::staging::entry_closure(&carried.entries["beta/state"])
+                .all(|reference| !reference.staged_locally)
+        );
+        let status = state.status(&json!({}));
+        let reason = status["absentPortableSources"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            reason.contains(&format!(
+                "carried unchanged from generation {}",
+                first["generation"]
+            )),
+            "{reason}"
+        );
+        assert_eq!(
+            status["descriptorRejection"],
+            serde_json::Value::Null,
+            "a valid descriptor with a missing folder is not a rejected descriptor"
+        );
+
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+        state
+            .backup_run_management(&json!({"captureOnly": true}))
+            .expect("restored source captures again");
+        assert_eq!(state.status(&json!({}))["absentPortableSources"], json!([]));
+        state.refresh_health_cache();
+        assert!(state.health_report().2["absentPortableSources"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    /// An explicit single-descriptor run asked for exactly that module, so a
+    /// missing source still refuses it before any staging exists.
+    #[test]
+    fn missing_source_in_an_explicit_descriptor_run_still_refuses_before_staging() {
+        let _kdf_slot = crate::test_support::kdf();
+        let (path, state, source, descriptor) = backup_test_fixture();
+        std::fs::remove_dir_all(source.join("tree")).unwrap();
+
+        let error = state
+            .backup_run_management(&json!({
+                "descriptorPath": descriptor, "sourceRoot": source, "captureOnly": true,
+            }))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
         assert!(
-            error.1.contains("preflight refused before staging") && error.1.contains("beta/state"),
+            error.1.contains("preflight refused before staging")
+                && error.1.contains("configs/tree"),
             "{}",
             error.1
         );
@@ -27567,19 +27836,11 @@ mod tests {
             std::fs::read_dir(&staging_root)
                 .map(|entries| entries.count())
                 .unwrap_or(0),
-            0,
-            "fleet source preflight must fail before the first module creates provisional staging"
+            0
         );
-        assert!(state
-            .store
-            .as_ref()
-            .unwrap()
-            .list_unpublished_generations()
-            .unwrap()
-            .is_empty());
 
         drop(state);
-        let _ = std::fs::remove_dir_all(data_home);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]

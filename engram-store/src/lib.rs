@@ -1697,6 +1697,10 @@ pub enum GenerationCaptureSkipCause {
     /// captured; the skip row names the module and the entries carried forward
     /// unchanged from an earlier generation in its place.
     DescriptorRejected,
+    /// A portable entry's declared source did not exist at capture time. The
+    /// entry was not captured; the row says whether its last good copy from
+    /// an earlier generation was carried forward in its place.
+    PortableSourceAbsent,
     /// A cause written by a newer build. Skips are stored inside each
     /// generation row, so without this an older build (after a rollback)
     /// would fail to read the whole generation over one unknown word.
@@ -1727,6 +1731,7 @@ impl GenerationCaptureSkipCause {
             Self::WorkspaceUnreadable => "workspace_unreadable",
             Self::WorkspaceInvalidName => "workspace_invalid_name",
             Self::DescriptorRejected => "descriptor_rejected",
+            Self::PortableSourceAbsent => "portable_source_absent",
             Self::Unrecognized => "unrecognized",
         }
     }
@@ -1871,7 +1876,8 @@ pub struct DescriptorRejectionModule {
 /// until a capture runs with every descriptor valid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorRejectionStatus {
-    /// Captures that met at least one rejected descriptor.
+    /// `backup.run` calls that met at least one rejected descriptor (a
+    /// stale-dedup recapture inside one call is not counted again).
     pub count: u64,
     pub last_rejected_at: i64,
     /// Where the latest rejection sits: the newest generation that existed

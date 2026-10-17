@@ -12,9 +12,10 @@
 //! stop this check with a non-zero status.
 //!
 //! The preflight also resolves every portable path with capture's typed-root
-//! resolver. A portable entry promises that its source exists; capture refuses
-//! the generation if it does not, so this report names the absent path before the
-//! next fleet backup begins.
+//! resolver. A portable entry promises that its source exists. If it does not,
+//! fleet capture skips that entry and carries its last good copy forward (and
+//! an explicit single-descriptor run refuses), so this report names the absent
+//! path before the next fleet backup begins.
 //!
 //! Scan and report logic lives in `engram_core::catalog_placement`, not in this
 //! example, so daemon tests can compare the check with `fleet::discover` over the

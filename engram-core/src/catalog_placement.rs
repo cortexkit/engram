@@ -533,7 +533,10 @@ impl Preflight {
                             .iter()
                             .find(|(entry_id, _)| entry_id == &entry.entry_id)
                         {
-                            format!("missing: capture would fail ({})", path.display())
+                            format!(
+                                "missing: not captured; last good copy carried forward ({})",
+                                path.display()
+                            )
                         } else if implemented {
                             "capturable".to_string()
                         } else {
@@ -629,7 +632,11 @@ impl Preflight {
         if counts.missing_portable_entries > 0 {
             let _ = writeln!(
                 out,
-                "FLEET CAPTURE WOULD FAIL: a declared portable source is missing. Create the listed path or remove/correct its descriptor entry."
+                "ENTRY NOT CAPTURED: a declared portable source is missing. The daemon captures\n  \
+                 the rest of the fleet, skips each listed entry, carries its last good copy forward\n  \
+                 unchanged (none if it was never captured), and reports it on backup.status\n  \
+                 (absentPortableSources) and health until the path exists. Create the listed path\n  \
+                 or remove/correct its descriptor entry."
             );
         }
         if counts.fleet_fatal > 0 {
@@ -901,7 +908,7 @@ mod tests {
             .expect("the missing portable entry is listed");
         assert!(
             absent_line.contains(&format!(
-                "missing: capture would fail ({})",
+                "missing: not captured; last good copy carried forward ({})",
                 absent_path.display()
             )),
             "{absent_line}"
@@ -918,7 +925,7 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("missing portable entries  : 1"), "{report}");
-        assert!(report.contains("FLEET CAPTURE WOULD FAIL"), "{report}");
+        assert!(report.contains("ENTRY NOT CAPTURED"), "{report}");
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1018,8 +1025,9 @@ mod tests {
         );
     }
 
-    /// The scan the failure night needed: a copy beside its enrolled owner is
-    /// named as skippable and does not fail the check.
+    /// A copy beside its enrolled owner is named as skippable and does not
+    /// fail the check (the case behind the 2026-09-19 incident in the module
+    /// docs, when such a copy stopped every module's capture).
     ///
     /// Both orderings of copy and owner are present because the walk is sorted:
     /// a rule applied while walking would answer differently depending on which
