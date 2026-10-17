@@ -7352,11 +7352,11 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
         let b_entry = vec![0x00, 0xb0, 0xff, 0xfe];
         let reply = rpc(&mut b_streams, b_streams_route, 111, "stream.append", json!({"seq": 1, "entries": [hex(&b_entry)]})).await;
         assert_eq!(reply["result"], json!({"seq_end": 1}));
-        assert_eq!(stream_read(&mut a_streams, a_streams_route, 112, b_device, 0).await, stream_page_reply(1, &[b_entry.clone()], 1, None), "A reads B's bytes back");
+        assert_eq!(stream_read(&mut a_streams, a_streams_route, 112, b_device, 0).await, stream_page_reply(1, std::slice::from_ref(&b_entry), 1, None), "A reads B's bytes back");
         let heads = [(a_device, 5), (b_device, 1), (c_device, 0), (d_device, 1)];
         assert_eq!(rpc(&mut a_streams, a_streams_route, 113, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, a_device), "heads list every pseudonym the roster ever held, self only for A");
         assert_eq!(rpc(&mut b_streams, b_streams_route, 114, "stream.heads", json!({})).await["result"], stream_heads_reply(&heads, b_device), "heads list every pseudonym the roster ever held, self only for B");
-        assert_eq!(stream_read(&mut b_streams, b_streams_route, 115, d_device, 0).await, stream_page_reply(1, &[d_entry.clone()], 1, None), "a removed device's entry still verifies");
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 115, d_device, 0).await, stream_page_reply(1, std::slice::from_ref(&d_entry), 1, None), "a removed device's entry still verifies");
 
         // A canonical pseudonym the roster never held is refused before any
         // stream route is called, so no head row can appear for it.
@@ -7404,7 +7404,7 @@ fn device_streams_two_devices_round_trip_resend_rekey_and_revocation_real_worker
         assert_eq!(lost["code"], "unavailable", "{lost}");
         assert!(a_proxy.take_requests().iter().any(|r| r.path.ends_with("/stream/append") && r.fault == Some(ProxyFault::DropResponse)), "the append must have reached the Worker with its reply dropped");
         a_entries.push(lost_entry.clone());
-        assert_eq!(stream_read(&mut b_streams, b_streams_route, 151, a_device, 5).await, stream_page_reply(6, &[lost_entry.clone()], 6, None), "the append committed although its reply was lost");
+        assert_eq!(stream_read(&mut b_streams, b_streams_route, 151, a_device, 5).await, stream_page_reply(6, std::slice::from_ref(&lost_entry), 6, None), "the append committed although its reply was lost");
         let used_committed = tokio::task::block_in_place(|| cloud_used_bytes(&worker, account));
         assert!(used_committed > used_before, "the committed append debited used_bytes");
         drop((a_streams, a_operator));
