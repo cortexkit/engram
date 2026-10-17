@@ -11139,16 +11139,21 @@ struct FencedAttempt {
 /// its commit, never an older one.
 ///
 /// The commit order is not visible in any single reply, so the trial bounds
-/// it from what was observed outside:
-/// - a version reply received before an append was sent committed first, so
-///   that append saw that version or a later one;
-/// - a version not yet sent when an append's reply arrived committed later;
+/// it from what was observed outside. A request commits after it is sent and
+/// before its reply arrives, and the account object runs one request's
+/// transaction at a time, so:
+/// - a record CAS whose reply arrived before an append was sent committed
+///   first, so that append committed at that version or a later one;
+/// - a record CAS not yet sent when an append's reply arrived committed after
+///   it, so the append committed at an earlier version;
 /// - appends are sent one at a time, so their commit order is their send order
 ///   and the version each committed under never decreases;
-/// - an observer alternately reads the record version and the stream head.
-///   Reading version x and then head h means every entry above h committed
-///   at version x or later. Reading head h and then version x means every
-///   entry up to h committed at version x or earlier.
+/// - an observer alternately reads the record version and the stream head,
+///   each read answered from committed state. Reading version x and then
+///   head h means every entry above h was not yet committed when version x
+///   already was, so it committed at version x or later. Reading head h and
+///   then version x means every entry up to h was committed before version x
+///   was read, so it committed at version x or earlier.
 fn stream_fence_versions_follow_do_commit_order(
     harness: &ScenarioMutex<WorkerHarness>,
 ) -> Result<(), String> {

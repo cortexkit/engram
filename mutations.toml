@@ -6074,7 +6074,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_same_seq_race_stores_one_row"]
-expect_message = "round 0"
+expect_message = "round 0 (equal digests: false)"
 
 [[control]]
 id = "stream-worker-unfenced-append-skips-record-schema"
@@ -6100,7 +6100,7 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_routes_refuse_account_jwt_and_create_tables_lazily"]
-expect_message = "stream append under an account JWT"
+expect_message = "stream append JWT denial"
 
 [[control]]
 id = "stream-worker-fence-exact-version"
@@ -6165,4 +6165,4 @@ runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_pages_are_byte_bounded_and_resume_without_gaps"]
-expect_message = "stream/"
+expect_message = "expected HTTP 200, got 503"
