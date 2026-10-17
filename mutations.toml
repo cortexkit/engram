@@ -6166,3 +6166,39 @@ command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "re
 test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["stream_pages_are_byte_bounded_and_resume_without_gaps"]
 expect_message = "expected HTTP 200, got 503"
+
+[[control]]
+id = "stream-worker-fence-decided-in-the-append-transaction"
+guards = "A fenced append's decision and its writes share one account-object transaction, so a record CAS cannot commit between the fence check and the insert"
+file = "engram-worker/src/stream_routes.rs"
+old = '''                let reply = account_do
+                    .in_row_transaction(rows, move |rows| append(rows, &request, account, writer))
+                    .await
+                    .map_err(storage_error)?;'''
+new = '''                // NON-VACUITY BREAK: the append is decided in one transaction and applied in a
+                // later one; the delay stands in for any await between the two.
+                let decision = account_do
+                    .in_row_transaction(rows, move |rows| {
+                        decisions::append(rows, account, writer, &request, |key| {
+                            agent_sync_routes::authorized_signer(rows, key, Some(writer))
+                        })
+                    })
+                    .await
+                    .map_err(storage_error)?;
+                worker::Delay::from(std::time::Duration::from_millis(100)).await;
+                let reply = account_do
+                    .in_row_transaction(rows, move |rows| {
+                        rows.apply(&decision.effects)?;
+                        Ok(match decision.result {
+                            Ok(success) => Reply::Json(200, json!({"seq_end":success.seq_end})),
+                            Err(refusal) => Reply::Json(refusal.status(), refusal.body()),
+                        })
+                    })
+                    .await
+                    .map_err(storage_error)?;'''
+test_file = "engram-worker/tests/real_worker_e2e.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-worker", "--test", "real_worker_e2e", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
+expect_red = ["stream_fence_versions_follow_do_commit_order"]
+expect_message = "admitted on fence"
