@@ -1246,7 +1246,7 @@ mod tests {
         maximum.entries = vec![wire; 256];
         let encoded = maximum.encode().unwrap();
         assert_eq!(encoded.len(), STREAM_APPEND_BODY_CAP);
-        assert!(STREAM_APPEND_BODY_CAP <= 1_310_720);
+        const { assert!(STREAM_APPEND_BODY_CAP <= 1_310_720) };
         assert_eq!(StreamAppendRequest::decode(&encoded).unwrap(), maximum);
         let mut too_many = encoded.clone();
         too_many[82..86].copy_from_slice(&257u32.to_le_bytes());
