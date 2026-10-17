@@ -42,7 +42,8 @@ pub(crate) fn invalid_field(field: &str) -> Value {
 }
 /// `invalid_request` for a method `service` does not serve. Callers that send a
 /// method to the wrong service (for example `cut.seal` to `agent-sync`, which
-/// `session-door` serves) see both names in the reply's `detail`.
+/// `session-door` serves) see both names: `error_body` moves the `method` and
+/// `service` fields below into the wire reply's `detail`.
 pub(crate) fn unknown_method(service: &str, method: &str) -> Value {
     json!({"error":"invalid_request","message":format!("service {service} does not serve method {method}"),"method":method,"service":service})
 }
