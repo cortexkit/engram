@@ -4959,3 +4959,160 @@ package = "engram-core"
 target = "--lib"
 select = "expected"
 expect_red = ["cloud::device_stream::tests::last_bad_signature_has_no_effects"]
+
+
+[[control]]
+id = "stream-sql-genesis-stays-lazy"
+guards = "Account creation never creates stream tables or pays their schema cost"
+file = "engram-worker/src/rows_sql.rs"
+old = "    pub fn finish_genesis_schema(&self) -> R<()> {"
+new = "    pub fn finish_genesis_schema(&self) -> R<()> { self.prepare_stream_schema()?; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_schema_is_lazy_for_account_creation_and_non_stream_routes"]
+
+[[control]]
+id = "stream-sql-agent-sync-stays-lazy"
+guards = "Agent-sync routes never create stream tables"
+file = "engram-worker/src/rows_sql.rs"
+old = "    pub fn prepare_agent_sync_schema(&self) -> R<()> {"
+new = "    pub fn prepare_agent_sync_schema(&self) -> R<()> { self.prepare_stream_schema()?; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_schema_is_lazy_for_account_creation_and_non_stream_routes"]
+
+[[control]]
+id = "stream-sql-unfenced-needs-no-records"
+guards = "Preparing streams does not create agent record tables"
+file = "engram-worker/src/rows_sql.rs"
+old = "    pub fn prepare_stream_schema(&self) -> R<()> {"
+new = "    pub fn prepare_stream_schema(&self) -> R<()> { self.prepare_agent_sync_schema()?; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_prepare_is_separate_idempotent_and_recovers_after_rollback"]
+
+[[control]]
+id = "stream-sql-writer-key-isolation"
+guards = "Stored resend digests belong only to the requested writer"
+file = "engram-worker/src/rows_sql.rs"
+old = "SELECT seq,digest FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq"
+new = "SELECT seq,digest FROM v2_stream_entries WHERE writer>=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_keyed_reads_isolate_writer_tag_and_preserve_sparse_order"]
+
+[[control]]
+id = "stream-sql-module-key-isolation"
+guards = "Stored resend digests belong only to the requested module tag"
+file = "engram-worker/src/rows_sql.rs"
+old = "SELECT seq,digest FROM v2_stream_entries WHERE writer=? AND module_tag=? AND seq>=? AND seq<=? ORDER BY seq"
+new = "SELECT seq,digest FROM v2_stream_entries WHERE writer=? AND module_tag>=? AND seq>=? AND seq<=? ORDER BY seq /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_keyed_reads_isolate_writer_tag_and_preserve_sparse_order"]
+
+[[control]]
+id = "stream-sql-range-starts-at-one"
+guards = "SQL stream ranges reject sequence zero before querying"
+file = "engram-worker/src/rows_sql.rs"
+old = "    if from == 0"
+new = "    if false // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_read_bounds_reject_unbounded_or_unsafe_ranges"]
+
+[[control]]
+id = "stream-sql-page-byte-cap"
+guards = "A SQL read page stops before cumulative wire bytes exceed the page cap"
+file = "engram-worker/src/rows_sql.rs"
+old = "            if projected > engram_core::agent_sync::limits::PAGE_DATA_CAP as u64 {"
+new = "            if false { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_page_caps_wire_before_materialization"]
+
+[[control]]
+id = "stream-sql-head-writer-bind-cap"
+guards = "A 64-writer head lookup chunks keyed pairs under the 90-bind cap"
+file = "engram-worker/src/rows_sql.rs"
+old = "        for chunk in writers.chunks(SQL_BIND_PARAM_CAP / 2) {"
+new = "        for chunk in writers.chunks(writers.len()) { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_heads_chunk_under_bind_cap_in_request_order"]
+
+[[control]]
+id = "stream-sql-effect-batch-rollback"
+guards = "A failed debit rolls back stream entries, heads and storage usage in the same effect batch"
+file = "engram-worker/src/rows_sql.rs"
+old = 'self.execute("ROLLBACK TO sql_rows", &[])'
+new = 'self.execute("SELECT 1 /* NON-VACUITY BREAK */", &[])'
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_effect_batch_rolls_back_entries_heads_registers_and_usage"]
+
+[[control]]
+id = "stream-sql-immutable-sequence"
+guards = "An existing stream position cannot be replaced by another insert"
+file = "engram-worker/src/rows_sql.rs"
+old = "INSERT INTO v2_stream_entries(writer,module_tag,seq,digest,wire) VALUES(?,?,?,?,?)"
+new = "INSERT OR REPLACE INTO v2_stream_entries(writer,module_tag,seq,digest,wire) VALUES(?,?,?,?,?) /* NON-VACUITY BREAK */"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_sequences_are_immutable_and_sql_integers_are_checked"]
+
+[[control]]
+id = "stream-sql-quota-counts-every-page"
+guards = "Quota observation counts stored wire bytes beyond the first SQL page and across stream keys"
+file = "engram-worker/src/rows_sql.rs"
+old = "            if page.len() < PAGE_CAP {"
+new = "            if true { // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_wire_bytes_are_paged_and_existing_wipe_clears_both_tables"]
+
+[[control]]
+id = "stream-sql-storage-byte-hours"
+guards = "A stream debit still feeds the existing storage byte-hours gauge"
+file = "engram-worker/src/rows_sql.rs"
+old = "            usage_rows::observe_gauge(self, row.used_bytes, self.request_now)?;"
+new = "            let _ = row; // NON-VACUITY BREAK"
+test_file = "engram-worker/src/rows_sql.rs"
+runner = "cargo"
+package = "engram-worker"
+target = "--lib"
+select = "expected"
+expect_red = ["account_do::rows_sql::index_membership_tests::stream_debit_feeds_storage_byte_hours_not_object_totals"]
