@@ -54,6 +54,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::{self, CapturePlan, CatalogError};
+use crate::staging::CaptureRoots;
 
 /// The filename every enrolled module places at its data-dir root.
 pub const DESCRIPTOR_FILENAME: &str = "engram-catalog.json";
@@ -250,6 +251,8 @@ pub struct DirectoryFinding {
     /// The descriptor path, for messages an operator has to act on.
     pub descriptor_path: PathBuf,
     pub finding: Finding,
+    /// Portable sources capture would refuse because their resolved path is absent.
+    pub missing_portable_sources: Vec<(String, PathBuf)>,
 }
 
 /// Everything one pre-flight scan established.
@@ -311,10 +314,23 @@ pub struct ModuleDirectories {
     pub unreadable_links: Vec<(PathBuf, String)>,
 }
 
-/// Read every descriptor and settle misplaced ones without opening databases.
-/// Directory-walk errors abort discovery; descriptor failures are findings so
-/// the scan can report all of them. Coverage is supplied, never inferred.
+/// Read every descriptor, settle misplaced ones, and check enrolled portable sources
+/// without opening databases. Directory-walk errors abort discovery; descriptor
+/// failures are findings so the scan can report all of them. Coverage is supplied,
+/// never inferred.
 pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, String> {
+    let config_home = conventional_fleet_config_home();
+    preflight_with_config_home(root, coverage, config_home.as_deref())
+}
+
+/// Run the catalog scan and check portable sources against the same roots as capture.
+/// A caller can provide the daemon-resolved config home when it differs from this
+/// process's conventional environment.
+pub fn preflight_with_config_home(
+    root: &Path,
+    coverage: ScanCoverage,
+    config_home: Option<&Path>,
+) -> Result<Preflight, String> {
     let ModuleDirectories {
         dirs,
         unreadable_links,
@@ -394,13 +410,29 @@ pub fn preflight(root: &Path, coverage: ScanCoverage) -> Result<Preflight, Strin
                     }
                 }
             };
-            DirectoryFinding {
+            let missing_portable_sources = match &finding {
+                Finding::Enrolled(plan) => {
+                    let data_dir = root.join(&directory);
+                    // Reuse capture's resolver so typed roots and relative paths
+                    // cannot drift between this report and the next generation.
+                    CaptureRoots::new(&data_dir, config_home)
+                        .absent_portable_sources(plan)
+                        .map_err(|error| {
+                            format!("checking portable sources for {directory}: {error:?}")
+                        })?
+                }
+                Finding::Misplaced { .. } | Finding::Rejected(_) | Finding::Unreadable(_) => {
+                    Vec::new()
+                }
+            };
+            Ok(DirectoryFinding {
                 directory,
                 descriptor_path,
                 finding,
-            }
+                missing_portable_sources,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
 
     Ok(Preflight {
         root: root.to_path_buf(),
@@ -420,6 +452,8 @@ pub struct Counts {
     pub unresolved: usize,
     pub planned_entries: usize,
     pub uncapturable_entries: usize,
+    /// Planned portable entries whose resolved source paths are absent.
+    pub missing_portable_entries: usize,
 }
 
 impl Preflight {
@@ -438,6 +472,7 @@ impl Preflight {
                         .iter()
                         .filter(|entry| !entry.mechanism.is_implemented())
                         .count();
+                    counts.missing_portable_entries += directory.missing_portable_sources.len();
                 }
                 Finding::Misplaced { placement, .. } => match placement {
                     ScanPlacement::SkippedCopy { .. } => counts.skipped_copies += 1,
@@ -450,27 +485,21 @@ impl Preflight {
         counts
     }
 
-    /// The process exit status. Checks outside this repository gate on it, so
-    /// it is a contract, not a convenience.
+    /// The process status callers can use to stop an unsafe fleet backup.
+    /// Zero means at least one descriptor was checked and the scan found none of
+    /// the failures listed below. One means it found a rejected or unreadable
+    /// descriptor, a fleet-fatal or unresolved placement, a missing portable
+    /// source, or no descriptors at all.
     ///
-    /// 0 only when the scan cleared everything it saw. Non-zero for a rejected
-    /// or unreadable descriptor, for a proven fleet-fatal placement, for an
-    /// UNRESOLVED placement, and for a scan that validated nothing at all.
-    ///
-    /// Unresolved exits non-zero because the tool's one job is to never answer
-    /// OK to something that can refuse a fleet capture, and an unresolved
-    /// mismatch is either the benign case or exactly that refusal. It shares
-    /// code 1 with the proven cases rather than taking a code of its own: every
-    /// mismatch exits 1 today, so keeping 1 cannot loosen a check anyone has
-    /// already written, while a fresh code would turn a failing `[ $? -eq 1 ]`
-    /// into a pass for the case that most deserves a human. The difference an
-    /// operator acts on is in the report, which is where an operator looks; an
-    /// automated check only needs to stop.
+    /// A partial scan cannot tell whether a misplaced descriptor is a harmless
+    /// copy or a renamed module, so it returns the same non-zero status as a
+    /// proven refusal instead of allowing the caller to proceed on uncertainty.
     pub fn exit_code(&self) -> i32 {
         let counts = self.counts();
         let clear = counts.rejected == 0
             && counts.fleet_fatal == 0
             && counts.unresolved == 0
+            && counts.missing_portable_entries == 0
             && counts.with_descriptor > 0;
         i32::from(!clear)
     }
@@ -489,17 +518,24 @@ impl Preflight {
                 Finding::Enrolled(plan) => {
                     for entry in &plan.include {
                         let implemented = entry.mechanism.is_implemented();
+                        let status = if let Some((_, path)) = directory
+                            .missing_portable_sources
+                            .iter()
+                            .find(|(entry_id, _)| entry_id == &entry.entry_id)
+                        {
+                            format!("missing: capture would fail ({})", path.display())
+                        } else if implemented {
+                            "capturable".to_string()
+                        } else {
+                            "UNCAPTURABLE".to_string()
+                        };
                         let _ = writeln!(
                             out,
                             "  {:<34} {:<12} {:<22} {}",
                             entry.entry_id,
                             format!("{:?}", entry.mechanism),
                             format!("{:?}", entry.writer_interaction),
-                            if implemented {
-                                "capturable"
-                            } else {
-                                "UNCAPTURABLE"
-                            }
+                            status
                         );
                     }
                     for (entry_id, exclusion) in &plan.excluded {
@@ -561,16 +597,26 @@ impl Preflight {
             "uncapturable entries       : {}",
             counts.uncapturable_entries
         );
+        let _ = writeln!(
+            out,
+            "missing portable entries  : {}",
+            counts.missing_portable_entries
+        );
         let _ = writeln!(out);
 
-        // Both of these take the whole fleet capture down, so neither is an
-        // advisory, and each names its own cause: an operator fixes a rejected
-        // descriptor and a misplaced one in completely different ways.
+        // A rejected descriptor and a fleet-fatal mismatch both stop every module,
+        // so neither is advisory; each needs its own cause and repair.
         if counts.rejected > 0 {
             let _ = writeln!(
                 out,
                 "FLEET CAPTURE WOULD FAIL: a rejected or unreadable descriptor fails every\n  \
                  module's capture, not only its own entry."
+            );
+        }
+        if counts.missing_portable_entries > 0 {
+            let _ = writeln!(
+                out,
+                "FLEET CAPTURE WOULD FAIL: a declared portable source is missing. Create the listed path or remove/correct its descriptor entry."
             );
         }
         if counts.fleet_fatal > 0 {
@@ -682,6 +728,37 @@ pub fn conventional_fleet_data_home() -> Option<PathBuf> {
     )
 }
 
+/// The source root for ConfigHome entries, using the same home-directory ladder
+/// as the module's config loader. The staging resolver still joins entry paths.
+pub fn conventional_fleet_config_home() -> Option<PathBuf> {
+    fleet_config_home_from(
+        non_empty_env("XDG_CONFIG_HOME"),
+        non_empty_env("APPDATA"),
+        non_empty_env("USERPROFILE"),
+        non_empty_env("HOME"),
+    )
+}
+
+fn fleet_config_home_from(
+    xdg_config_home: Option<OsString>,
+    app_data: Option<OsString>,
+    user_profile: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(config_home) = xdg_config_home {
+        return Some(PathBuf::from(config_home));
+    }
+    if cfg!(windows) {
+        if let Some(app_data) = app_data {
+            return Some(PathBuf::from(app_data));
+        }
+        if let Some(user_profile) = user_profile {
+            return Some(PathBuf::from(user_profile).join("AppData").join("Roaming"));
+        }
+    }
+    home.map(|home| PathBuf::from(home).join(".config"))
+}
+
 /// The ladder itself, over explicit values so it can be tested without touching
 /// the process environment. Empty values count as unset, as the resolver does.
 fn fleet_data_home_from(
@@ -783,6 +860,53 @@ mod tests {
         assert!(matches!(unreadable.finding, Finding::Unreadable(_)));
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn missing_portable_source_is_reported_and_fails_the_preflight() {
+        let root = tempdir();
+        let module_dir = root.join("owner");
+        std::fs::create_dir_all(module_dir.join("present")).unwrap();
+        std::fs::write(module_dir.join(DESCRIPTOR_FILENAME), r#"{"schema_version":1,"module_id":"owner","entries":[
+            {"entry_id":"owner/present","class":"portable","mechanism":"filetree","path":"present"},
+            {"entry_id":"owner/absent","class":"portable","mechanism":"filetree","path":"m/absent"},
+            {"entry_id":"owner/local","class":"device-local","mechanism":"filetree","path":"local"},
+            {"entry_id":"owner/excluded","class":"excluded","mechanism":"filetree","path":"excluded","reason":"not backup data"}
+        ]}"#).unwrap();
+
+        let preflight = preflight_with_config_home(&root, ScanCoverage::WholeFleet, None)
+            .expect("source paths are readable");
+        let report = preflight.report();
+        let absent_path = module_dir.join("m/absent");
+
+        assert_eq!(preflight.counts().missing_portable_entries, 1, "{report}");
+        assert_eq!(preflight.exit_code(), 1, "{report}");
+        let absent_line = report
+            .lines()
+            .find(|line| line.contains("owner/absent"))
+            .expect("the missing portable entry is listed");
+        assert!(
+            absent_line.contains(&format!(
+                "missing: capture would fail ({})",
+                absent_path.display()
+            )),
+            "{absent_line}"
+        );
+        let present_line = report
+            .lines()
+            .find(|line| line.contains("owner/present"))
+            .expect("the present portable entry is listed");
+        assert!(present_line.contains("capturable"), "{present_line}");
+        assert!(report.contains("owner/local"), "{report}");
+        assert!(report.contains("excluded (DeviceLocal)"), "{report}");
+        assert!(
+            report.contains("excluded (Excluded): not backup data"),
+            "{report}"
+        );
+        assert!(report.contains("missing portable entries  : 1"), "{report}");
+        assert!(report.contains("FLEET CAPTURE WOULD FAIL"), "{report}");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

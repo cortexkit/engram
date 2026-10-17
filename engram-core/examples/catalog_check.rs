@@ -1,34 +1,32 @@
-//! Read-only pre-flight: validate every fleet descriptor through the SAME
-//! parser AND the SAME placement rule capture uses, before an operation that
-//! cannot be cheaply retried.
+//! Read-only preflight for the daemon's fleet backup capture. A capture generation
+//! is one backup published from the modules' declared data. Before that work
+//! starts, this command runs the same descriptor parser and placement check used
+//! by the daemon.
 //!
-//! The motivating failure: a descriptor edit is easy to eyeball as correct
-//! (valid JSON, plausible fields) while being rejected by `catalog::plan`, and
-//! a rejected descriptor fails the WHOLE fleet capture rather than its own
-//! entry. Eyeballing answers "is this JSON well-formed"; only the parser
-//! answers "will capture accept this", and those are different questions.
+//! A descriptor can parse correctly and still prevent a fleet backup. If its
+//! module ID differs from the directory name, a whole-fleet scan can tell a
+//! copied directory from a possible rename: a copy has an enrolled owner in its
+//! proper directory, while a renamed module has none. A scan of only part of the
+//! fleet cannot tell whether that owner is outside the scanned root, so it marks
+//! the mismatch unresolved. Both a proven fatal mismatch and an unresolved one
+//! stop this check with a non-zero status.
 //!
-//! The second motivating failure, which this tool was blind to for months: a
-//! descriptor can parse perfectly and still refuse every module's capture,
-//! because its `module_id` does not match the directory it sits in. Parsing a
-//! descriptor in isolation cannot see that, so this tool reported "OK: every
-//! descriptor parses" on a disk whose fleet capture had been refusing for
-//! hours. It now walks the root it is pointed at and applies
-//! `engram_core::catalog_placement` — the very rule the daemon applies — to
-//! every mismatch it finds.
+//! The preflight also resolves every portable path with capture's typed-root
+//! resolver. A portable entry promises that its source exists; capture refuses
+//! the generation if it does not, so this report names the absent path before the
+//! next fleet backup begins.
 //!
-//! Scanning and reporting live in `engram_core::catalog_placement` rather than
-//! in this file. An example cannot be imported, and the daemon's fleet tests
-//! have to run this scan beside `fleet::discover` over one fixture to prove the
-//! operator tool and the daemon still agree. What is left here is the operator
-//! interface: which root to read, and what this process exits with.
+//! Scan and report logic lives in `engram_core::catalog_placement`, not in this
+//! example, so daemon tests can compare the check with `fleet::discover` over the
+//! same fixture. This example only chooses the root, prints the report, and
+//! returns its status.
 //!
-//! Runs no network calls and opens no databases. Usage:
+//! The command makes no network calls and does not open databases. Usage:
 //!   cargo run -p engram-core --example catalog_check -- [fleet-data-home]
 //!
-//! Exits 0 only when nothing found can stop a capture. Non-zero for a rejected
-//! descriptor, for a mismatch proven fatal, for a mismatch this root cannot
-//! settle, and for a root holding no descriptors at all.
+//! Exit 0 means no issue found can stop a capture. Exit 1 is returned for a
+//! rejected descriptor, an absent portable source, a fatal or unresolved module
+//! mismatch, or a root with no descriptors.
 
 use std::path::PathBuf;
 
