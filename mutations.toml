@@ -4518,3 +4518,444 @@ target = "--lib"
 select = "expected"
 expect_red = ["device_stream::tests::golden_append_page_and_heads"]
 expect_message = "append literal changed"
+
+[[control]]
+id = "stream-core-replay-before-authority"
+guards = "An exact resend bypasses changed membership, control and fence state without effects"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if seq_end <= head && stored_count == envelopes.len() {"
+new = "if false && seq_end <= head && stored_count == envelopes.len() { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::resend_ignores_moved_fence_control_and_removed_member"]
+
+[[control]]
+id = "stream-core-different-digest-reused"
+guards = "A differing stored header digest refuses an overlap before sequence and authority checks"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if digest != envelopes[(seq - request.seq) as usize].header.entry_digest {"
+new = "if false && digest != envelopes[(seq - request.seq) as usize].header.entry_digest { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::seq_reused_precedes_moved_and_authorization"]
+
+[[control]]
+id = "stream-core-replay-requires-all-digests"
+guards = "A missing stored digest cannot fabricate successful replay"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if seq_end <= head && stored_count == envelopes.len() {"
+new = "if seq_end <= head { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::missing_digest_is_not_a_successful_resend"]
+
+[[control]]
+id = "stream-core-contiguous-insert"
+guards = "Gaps and identical partial overlaps extending past head cannot insert"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if head.checked_add(1) != Some(request.seq) {"
+new = "if false && head.checked_add(1) != Some(request.seq) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::gaps_and_partial_overlap_return_unchanged_head"]
+
+[[control]]
+id = "stream-core-current-token-member"
+guards = "A removed token pseudonym cannot insert even with a matching signer"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if !rows.roster()?.devices.contains(&writer) {"
+new = "if false && !rows.roster()?.devices.contains(&writer) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::token_writer_owns_namespace_and_must_be_current"]
+
+[[control]]
+id = "stream-core-all-signers-bound-to-token"
+guards = "Every insert signer maps to the token writer before verification"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if authorized_signer(&envelope.header.common.signer)? != Some(writer) {"
+new = "if false && authorized_signer(&envelope.header.common.signer)? != Some(writer) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::all_signers_checked_before_any_verification"]
+
+[[control]]
+id = "stream-core-envelope-account-bound"
+guards = "A signed insert envelope belongs to the request account"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if header.common.account_id != account"
+new = "if false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::every_header_binding_is_verified_before_control_and_fence"]
+
+[[control]]
+id = "stream-core-envelope-writer-bound"
+guards = "A signed envelope writer cannot differ from the token pseudonym"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| header.writer != writer"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::every_header_binding_is_verified_before_control_and_fence"]
+
+[[control]]
+id = "stream-core-envelope-module-bound"
+guards = "A signed envelope module tag must match the request namespace"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| header.module_tag != request.module_tag"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::every_header_binding_is_verified_before_control_and_fence"]
+
+[[control]]
+id = "stream-core-envelope-sequence-bound"
+guards = "Every signed envelope sequence must match its batch position"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| header.seq != request.seq + index as u64"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::every_header_binding_is_verified_before_control_and_fence"]
+
+[[control]]
+id = "stream-core-control-sequence-sql-bound"
+guards = "An envelope control sequence outside the SQL integer domain is verify_failed"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| header.common.control_seq > MAX_SQL_INTEGER"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::every_header_binding_is_verified_before_control_and_fence"]
+
+[[control]]
+id = "stream-core-verify-last-signature"
+guards = "A bad signature on the last envelope refuses the entire insert with zero effects"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| envelope.verify_signature().is_err()"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::last_bad_signature_has_no_effects"]
+
+[[control]]
+id = "stream-core-current-control-head"
+guards = "A fresh insert requires the current control head before checking its record fence"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if common.control_head != control_head"
+new = "if false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::current_control_head_and_sequence_are_both_required"]
+
+[[control]]
+id = "stream-core-current-control-sequence"
+guards = "A matching control hash with a non-tip control sequence is stale"
+file = "engram-core/src/cloud/device_stream.rs"
+old = '''            || tip.rows.len() != 1
+            || tip.next.is_some()
+            || tip.rows[0].seq != common.control_seq'''
+new = '''            || false // NON-VACUITY BREAK'''
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::current_control_head_and_sequence_are_both_required"]
+
+[[control]]
+id = "stream-core-fence-exact-existing-version"
+guards = "A fenced insert requires an existing record at exactly the expected version"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if current.is_none() || version != fence.version {"
+new = "if false && (current.is_none() || version != fence.version) { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::fence_uses_only_exact_existing_version"]
+
+[[control]]
+id = "stream-core-fence-does-not-parse-wire"
+guards = "A record fence depends only on version, even when its wire is not an envelope"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "let version = current.as_ref().map_or(0, |row| row.version);"
+new = "let version = current.as_ref().map_or(0, |row| if crate::agent_sync::RecordEnvelope::decode(&row.wire).is_ok() { row.version } else { 0 }); // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::fence_uses_only_exact_existing_version"]
+
+[[control]]
+id = "stream-core-quota-admits-equality"
+guards = "Projected wire bytes equal to the quota are admitted and exact replay at full quota is free"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "*bytes <= effective_quota(registers.quota_bytes) && *bytes <= MAX_SQL_INTEGER"
+new = "*bytes < effective_quota(registers.quota_bytes) && *bytes <= MAX_SQL_INTEGER // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::quota_equality_and_resend_at_full_quota"]
+
+[[control]]
+id = "stream-core-quota-refuses-one-over"
+guards = "One byte over the effective storage ceiling yields no effects"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "*bytes <= effective_quota(registers.quota_bytes) && *bytes <= MAX_SQL_INTEGER"
+new = "*bytes <= MAX_SQL_INTEGER // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::quota_counts_every_wire_in_batch"]
+
+[[control]]
+id = "stream-core-quota-checked-add"
+guards = "Wire accounting cannot wrap used_bytes into an admissible value"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "bytes.checked_add(wire.len() as u64)"
+new = "Some(bytes.wrapping_add(wire.len() as u64)) // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::quota_one_byte_over_and_integer_overflow_refuse"]
+
+[[control]]
+id = "stream-core-quota-sql-integer-bound"
+guards = "A quota projection must fit the Worker SQL integer domain"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "*bytes <= effective_quota(registers.quota_bytes) && *bytes <= MAX_SQL_INTEGER"
+new = "*bytes <= effective_quota(registers.quota_bytes) // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::quota_one_byte_over_and_integer_overflow_refuse"]
+
+[[control]]
+id = "stream-core-store-header-digest"
+guards = "Stream rows store the sole digest from their signed envelope header"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "digest: envelope.header.entry_digest,"
+new = "digest: [0; 32], // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::insert_stores_header_digest_and_quota"]
+
+[[control]]
+id = "stream-core-debit-wire-bytes"
+guards = "A committed insert debits all stored wire bytes through UpdateRegisters"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "registers.used_bytes = projected;"
+new = "registers.used_bytes = 0; // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::insert_stores_header_digest_and_quota"]
+
+[[control]]
+id = "stream-core-set-inserted-head"
+guards = "The persisted stream head ends at the last inserted sequence"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "head: seq_end,"
+new = "head: request.seq, // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::insert_stores_header_digest_and_quota"]
+
+[[control]]
+id = "stream-core-quota-invariant-includes-streams"
+guards = "Quota observation counts stored stream wire bytes alongside objects and reservations"
+file = "engram-core/src/cloud/reclamation.rs"
+old = "let stream_bytes = rows.stream_wire_bytes()?;"
+new = "let stream_bytes = 0; // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::insert_stores_header_digest_and_quota"]
+
+[[control]]
+id = "stream-core-page-sequence-window"
+guards = "Sparse pages never pull rows beyond after plus limit to fill a missing position"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "let through = after.saturating_add(limit as u64).min(head);"
+new = "let through = head; // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::page_returns_present_rows_only_in_ascending_window"]
+
+[[control]]
+id = "stream-core-page-wire-cap"
+guards = "Stream pages stop before cumulative stored wire exceeds PAGE_DATA_CAP"
+file = "engram-core/src/cloud/rows.rs"
+old = "if projected > crate::agent_sync::limits::PAGE_DATA_CAP {"
+new = "if false && projected > crate::agent_sync::limits::PAGE_DATA_CAP { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::page_stops_before_byte_cap_and_can_resume"]
+
+[[control]]
+id = "stream-core-page-after-bounded-by-head"
+guards = "Reading after head is invalid_request carrying the unchanged head"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "if after > head {"
+new = "if false && after > head { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::page_bounds_after_limit_and_empty_head"]
+
+[[control]]
+id = "stream-core-heads-duplicate-refused"
+guards = "A duplicate writer is refused instead of producing duplicate head facts"
+file = "engram-core/src/cloud/device_stream.rs"
+old = "|| request.writers.iter().collect::<BTreeSet<_>>().len() != request.writers.len()"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::duplicate_heads_are_invalid"]
+
+[[control]]
+id = "stream-core-heads-request-order"
+guards = "Keyed head lookup preserves the caller's writer order"
+file = "engram-core/src/cloud/rows.rs"
+old = '''        writers
+            .iter()
+            .map(|writer|'''
+new = '''        writers
+            .iter().rev() // NON-VACUITY BREAK
+            .map(|writer|'''
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::heads_preserve_request_order_zero_and_namespace"]
+
+[[control]]
+id = "stream-core-heads-absent-is-zero"
+guards = "A writer with no head in the requested namespace has head zero without a write"
+file = "engram-core/src/cloud/rows.rs"
+old = '''            .get(&(*writer, *module_tag))
+            .copied()
+            .unwrap_or(0))'''
+new = '''            .get(&(*writer, *module_tag))
+            .copied()
+            .unwrap_or(1)) // NON-VACUITY BREAK'''
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::heads_preserve_request_order_zero_and_namespace"]
+
+[[control]]
+id = "stream-core-row-range-bound"
+guards = "Stream range reads cannot scan more than the bounded stream batch window"
+file = "engram-core/src/cloud/rows.rs"
+old = "|| through - from >= PAGE_CAP as u64"
+new = "|| false // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::stream_reads_are_bounded_and_apply_is_atomic"]
+
+[[control]]
+id = "stream-core-page-admits-cap-equality"
+guards = "A page whose cumulative wire equals PAGE_DATA_CAP includes the boundary row"
+file = "engram-core/src/cloud/rows.rs"
+old = "if projected > crate::agent_sync::limits::PAGE_DATA_CAP {"
+new = "if projected >= crate::agent_sync::limits::PAGE_DATA_CAP { // NON-VACUITY BREAK"
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::page_stops_before_byte_cap_and_can_resume"]
+
+[[control]]
+id = "stream-core-refusal-zero-effects"
+guards = "No stream refusal may carry a persistent effect"
+file = "engram-core/src/cloud/device_stream.rs"
+old = '''            result: Err(error),
+            effects: Vec::new(),'''
+new = '''            result: Err(error),
+            effects: vec![Effect::SetControlHead([0; 32])], // NON-VACUITY BREAK'''
+test_file = "engram-core/src/cloud/device_stream.rs"
+runner = "cargo"
+package = "engram-core"
+target = "--lib"
+select = "expected"
+expect_red = ["cloud::device_stream::tests::last_bad_signature_has_no_effects"]

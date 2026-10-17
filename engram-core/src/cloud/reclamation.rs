@@ -33,8 +33,10 @@ pub fn quota_observation<S: AccountRows>(
                 .ok_or_else(|| RowsError::InvalidInput("quota invariant overflow".into()))?;
         }
     }
+    let stream_bytes = rows.stream_wire_bytes()?;
     let invariant_bytes = object_bytes
         .checked_add(rows.open_reservation_unspent()?)
+        .and_then(|bytes| bytes.checked_add(stream_bytes))
         .ok_or_else(|| RowsError::InvalidInput("quota invariant overflow".into()))?;
     let registers = rows.registers()?;
     Ok(QuotaObservation {
@@ -50,7 +52,7 @@ pub fn assert_quota_invariant<S: AccountRows>(
     let observation = quota_observation(rows, admitted_ids)?;
     if observation.used_bytes != observation.invariant_bytes {
         return Err(RowsError::Conflict(format!(
-            "used_bytes {} does not equal counted object bytes {}",
+            "used_bytes {} does not equal counted storage bytes {}",
             observation.used_bytes, observation.invariant_bytes
         )));
     }

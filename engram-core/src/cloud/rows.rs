@@ -1011,6 +1011,12 @@ pub enum Effect {
         child: IndexChild,
     },
     InsertIdentityEntry(IdentityEntryRow),
+    InsertStreamEntry(StreamEntryRow),
+    SetStreamHead {
+        writer: Pseudonym,
+        module_tag: [u8; 32],
+        head: u64,
+    },
     SetIdentityHead(u64),
     InsertIdentityReceipt(IdentityReceiptRow),
     InsertCutReceipt(CutReceiptRow),
@@ -1190,6 +1196,15 @@ pub fn entry_state_is_protective(state: &EntryState) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityEntryRow {
     pub position: u64,
+    pub wire: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEntryRow {
+    pub writer: Pseudonym,
+    pub module_tag: [u8; 32],
+    pub seq: u64,
+    pub digest: [u8; 32],
     pub wire: Vec<u8>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1615,8 +1630,65 @@ fn read_index_children<S: AccountRows>(
     }
 }
 
+fn validate_stream_range(from: u64, through: u64) -> R<()> {
+    if from == 0 || through > MAX_SQL_INTEGER || through < from || through - from >= PAGE_CAP as u64
+    {
+        return Err(RowsError::InvalidInput("stream range out of bounds".into()));
+    }
+    Ok(())
+}
+
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn stream_head(&self, _writer: &Pseudonym, _module_tag: &[u8; 32]) -> R<u64> {
+        Err(RowsError::Unimplemented("stream_head"))
+    }
+    /// Stored digests only, in ascending sequence order over an inclusive bounded range.
+    fn stream_digests(
+        &self,
+        _writer: &Pseudonym,
+        _module_tag: &[u8; 32],
+        _from: u64,
+        _through: u64,
+    ) -> R<Vec<(u64, [u8; 32])>> {
+        Err(RowsError::Unimplemented("stream_digests"))
+    }
+    /// Present rows only, in ascending order over an inclusive sequence range.
+    /// Return at most `limit` rows and at most PAGE_DATA_CAP cumulative wire bytes.
+    fn stream_entries(
+        &self,
+        _writer: &Pseudonym,
+        _module_tag: &[u8; 32],
+        _from: u64,
+        _through: u64,
+        _limit: usize,
+    ) -> R<Vec<crate::device_stream::StreamPageEntry>> {
+        Err(RowsError::Unimplemented("stream_entries"))
+    }
+    fn stream_heads(
+        &self,
+        module_tag: &[u8; 32],
+        writers: &[Pseudonym],
+    ) -> R<Vec<crate::device_stream::StreamHead>> {
+        if writers.is_empty() || writers.len() > crate::device_stream::STREAM_HEADS_CAP {
+            return Err(RowsError::InvalidInput(
+                "stream writers out of range".into(),
+            ));
+        }
+        writers
+            .iter()
+            .map(|writer| {
+                Ok(crate::device_stream::StreamHead {
+                    writer: *writer,
+                    head: self.stream_head(writer, module_tag)?,
+                })
+            })
+            .collect()
+    }
+    /// Stored wire bytes across all streams, for the account's quota invariant.
+    fn stream_wire_bytes(&self) -> R<u64> {
+        Err(RowsError::Unimplemented("stream_wire_bytes"))
+    }
     fn session_claim_expiry_sweep(&self) -> R<Option<SessionClaimExpirySweep>>;
     fn session_claim_expiry_candidates(
         &self,
@@ -1830,6 +1902,8 @@ pub struct MemRows {
     pub fail_next_batch: bool,
     pub identity_head: u64,
     pub identity_entries: BTreeMap<u64, IdentityEntryRow>,
+    pub stream_entries: BTreeMap<(Pseudonym, [u8; 32], u64), StreamEntryRow>,
+    pub stream_heads: BTreeMap<(Pseudonym, [u8; 32]), u64>,
     pub identity_receipts: BTreeMap<[u8; 16], IdentityReceiptRow>,
     pub cut_receipts: BTreeMap<[u8; 16], CutReceiptRow>,
     pub agent_records: BTreeMap<[u8; 32], AgentRecordRow>,
@@ -1918,6 +1992,69 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn stream_head(&self, writer: &Pseudonym, module_tag: &[u8; 32]) -> R<u64> {
+        Ok(self
+            .stream_heads
+            .get(&(*writer, *module_tag))
+            .copied()
+            .unwrap_or(0))
+    }
+
+    fn stream_digests(
+        &self,
+        writer: &Pseudonym,
+        module_tag: &[u8; 32],
+        from: u64,
+        through: u64,
+    ) -> R<Vec<(u64, [u8; 32])>> {
+        validate_stream_range(from, through)?;
+        Ok(self
+            .stream_entries
+            .range((*writer, *module_tag, from)..=(*writer, *module_tag, through))
+            .map(|(_, row)| (row.seq, row.digest))
+            .collect())
+    }
+
+    fn stream_entries(
+        &self,
+        writer: &Pseudonym,
+        module_tag: &[u8; 32],
+        from: u64,
+        through: u64,
+        limit: usize,
+    ) -> R<Vec<crate::device_stream::StreamPageEntry>> {
+        validate_stream_range(from, through)?;
+        if !(1..=PAGE_CAP).contains(&limit) {
+            return Err(RowsError::InvalidInput("stream limit out of range".into()));
+        }
+        let mut bytes = 0usize;
+        let mut entries = Vec::new();
+        for (_, row) in self
+            .stream_entries
+            .range((*writer, *module_tag, from)..=(*writer, *module_tag, through))
+            .take(limit)
+        {
+            let Some(projected) = bytes.checked_add(row.wire.len()) else {
+                break;
+            };
+            if projected > crate::agent_sync::limits::PAGE_DATA_CAP {
+                break;
+            }
+            bytes = projected;
+            entries.push(crate::device_stream::StreamPageEntry {
+                seq: row.seq,
+                wire: row.wire.clone(),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn stream_wire_bytes(&self) -> R<u64> {
+        self.stream_entries.values().try_fold(0u64, |sum, row| {
+            sum.checked_add(row.wire.len() as u64)
+                .ok_or_else(|| RowsError::InvalidInput("stream wire bytes overflow".into()))
+        })
+    }
     fn session_claim_expiry_sweep(&self) -> R<Option<SessionClaimExpirySweep>> {
         Ok(self.session_claim_expiry_sweep.clone())
     }
@@ -2595,6 +2732,22 @@ impl MemRows {
 
                 Effect::InsertIdentityEntry(row) => {
                     self.identity_entries.insert(row.position, row.clone());
+                }
+                Effect::InsertStreamEntry(row) => {
+                    require_sql_integer("stream seq", row.seq)?;
+                    let key = (row.writer, row.module_tag, row.seq);
+                    if self.stream_entries.contains_key(&key) {
+                        return Err(RowsError::Conflict("stream seq already stored".into()));
+                    }
+                    self.stream_entries.insert(key, row.clone());
+                }
+                Effect::SetStreamHead {
+                    writer,
+                    module_tag,
+                    head,
+                } => {
+                    require_sql_integer("stream head", *head)?;
+                    self.stream_heads.insert((*writer, *module_tag), *head);
                 }
                 Effect::SetIdentityHead(head) => {
                     self.identity_head = *head;

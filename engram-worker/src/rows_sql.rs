@@ -3521,6 +3521,9 @@ impl<B: SqlBackend> SqlRows<B> {
             }
         }
         let (sql, params) = match effect {
+            // No stream tables or SQL writes exist here yet, so these effects cannot be applied.
+            Effect::InsertStreamEntry(_) => return Err(RowsError::Unimplemented("InsertStreamEntry")),
+            Effect::SetStreamHead { .. } => return Err(RowsError::Unimplemented("SetStreamHead")),
             Effect::InsertIdentityEntry(r) => ("INSERT INTO v2_identity_entries (position,wire) VALUES (?,?)", vec![SqlParam::Integer(sql_i64(r.position)?),SqlParam::Blob(r.wire.clone())]),
             Effect::SetIdentityHead(h) => ("INSERT OR REPLACE INTO v2_identity_head (id,head) VALUES (1,?)",vec![SqlParam::Integer(sql_i64(*h)?)]),
             Effect::InsertIdentityReceipt(r) => ("INSERT INTO v2_agent_receipts (claim,id,digest,outcome) VALUES (0,?,?,?)",vec![SqlParam::Blob(r.id.to_vec()),SqlParam::Blob(r.digest.to_vec()),SqlParam::Integer(sql_i64(r.position)?)]),
@@ -5264,6 +5267,11 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .apply_ms
             .fetch_add(wall_clock_ms().saturating_sub(started), Ordering::SeqCst);
         result
+    }
+
+    fn stream_wire_bytes(&self) -> R<u64> {
+        // No stream tables exist in this adapter yet, so no stream bytes are stored.
+        Ok(0)
     }
 }
 

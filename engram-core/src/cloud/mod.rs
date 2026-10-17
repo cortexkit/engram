@@ -5,6 +5,7 @@
 //! contains no I/O.
 
 pub mod account;
+pub mod device_stream;
 pub mod explore;
 pub mod gateway;
 pub mod reclamation;
