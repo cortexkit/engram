@@ -312,6 +312,46 @@ const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
         &["identity-log", "claim"],
     ),
     (
+        "stream_same_seq_race_stores_one_row",
+        stream_same_seq_race_stores_one_row,
+        &["stream"],
+    ),
+    (
+        "stream_fence_admits_only_the_current_record_version",
+        stream_fence_admits_only_the_current_record_version,
+        &["stream", "record"],
+    ),
+    (
+        "stream_fence_versions_follow_do_commit_order",
+        stream_fence_versions_follow_do_commit_order,
+        &["stream", "record"],
+    ),
+    (
+        "stream_insert_verification_writes_nothing",
+        stream_insert_verification_writes_nothing,
+        &["stream", "roster"],
+    ),
+    (
+        "stream_namespace_belongs_to_the_token",
+        stream_namespace_belongs_to_the_token,
+        &["stream"],
+    ),
+    (
+        "stream_storage_ceiling_admits_exact_quota",
+        stream_storage_ceiling_admits_exact_quota,
+        &["stream", "state"],
+    ),
+    (
+        "stream_pages_are_byte_bounded_and_resume_without_gaps",
+        stream_pages_are_byte_bounded_and_resume_without_gaps,
+        &["stream"],
+    ),
+    (
+        "stream_routes_refuse_account_jwt_and_create_tables_lazily",
+        stream_routes_refuse_account_jwt_and_create_tables_lazily,
+        &["stream", "state"],
+    ),
+    (
         "purge_wipe_resumes_after_restart_with_bounded_slices",
         purge_wipe_resumes_after_restart_with_bounded_slices,
         &["purge"],
@@ -752,7 +792,8 @@ fn runtime_access(name: &str) -> engram_worker_harness::RuntimeAccess {
         | "get_does_not_wait_for_a_failing_meter"
         | "session_and_reconstruction_usage_is_billed"
         | "purge_wipe_resumes_after_restart_with_bounded_slices"
-        | "agent_sync_lifecycle_and_retries" => Exclusive,
+        | "agent_sync_lifecycle_and_retries"
+        | "stream_routes_refuse_account_jwt_and_create_tables_lazily" => Exclusive,
         _ => Shared,
     }
 }
@@ -4038,6 +4079,7 @@ fn enumerated_op_coverage_check(_harness: &ScenarioMutex<WorkerHarness>) -> Resu
         "identity-log",
         "claim",
         "record",
+        "stream",
     ]);
     let covered = ROUTE_TRIALS
         .iter()
@@ -7471,8 +7513,11 @@ struct AgentClient {
 }
 impl AgentClient {
     fn new(harness: &WorkerHarness, marker: u8) -> Result<Self, String> {
+        Self::with_quota(harness, marker, 1_000_000)
+    }
+    fn with_quota(harness: &WorkerHarness, marker: u8, quota_bytes: u64) -> Result<Self, String> {
         Ok(Self {
-            account: V2Account::create(harness, marker, 1_000_000)?,
+            account: V2Account::create(harness, marker, quota_bytes)?,
             seq: 0,
             http: engram_worker_harness::local_http_client()
                 .no_proxy()
@@ -7536,11 +7581,23 @@ impl AgentClient {
         row_key: [u8; 32],
         body: &[u8],
     ) -> engram_core::agent_sync::RecordMutationRequest {
+        self.sealed_record([id; 16], expected_version, row_key, body, &[0x42; 32])
+    }
+    /// A record CAS sealed under `bmk`. The Worker never opens a record, so a
+    /// key other than the account's yields a record it stores but no device of
+    /// this account can open.
+    fn sealed_record(
+        &self,
+        request_id: [u8; 16],
+        expected_version: u64,
+        row_key: [u8; 32],
+        body: &[u8],
+        bmk: &[u8; 32],
+    ) -> engram_core::agent_sync::RecordMutationRequest {
         use engram_core::agent_sync::*;
-        let request_id = [id; 16];
         RecordMutationRequest {
             request_id,
-            digest: StableKeys::from_epoch_zero(Some(&[0x42; 32]))
+            digest: StableKeys::from_epoch_zero(Some(bmk))
                 .unwrap()
                 .request_digest(&DigestRequest::Record {
                     id: &request_id,
@@ -7557,7 +7614,7 @@ impl AgentClient {
                     version: expected_version + 1,
                 },
                 body,
-                &[0x42; 32],
+                bmk,
                 &self.account.device,
             )
             .unwrap(),
@@ -10682,4 +10739,1055 @@ fn agent_record_routes_and_retry_bound(
         serde_json::json!("too_large"),
     )?;
     Ok(())
+}
+
+// Device streams on the real Worker. Entries are sealed and signed the way the
+// module seals them; the Worker only ever receives the binary envelopes.
+const STREAM_BMK: [u8; 32] = [0x42; 32];
+
+fn stream_keys() -> engram_core::device_stream::StreamStableKeys {
+    engram_core::device_stream::StreamStableKeys::from_epoch_zero(Some(&STREAM_BMK)).unwrap()
+}
+
+fn stream_tag() -> [u8; 32] {
+    stream_keys().module_tag("magic-context")
+}
+
+fn stream_fence(
+    row_key: [u8; 32],
+    version: u64,
+) -> Option<engram_core::device_stream::StreamFence> {
+    Some(engram_core::device_stream::StreamFence { row_key, version })
+}
+
+impl AgentClient {
+    /// The header this device seals for `plaintext` at `seq` of its own stream,
+    /// at its current control head.
+    fn stream_header(
+        &self,
+        seq: u64,
+        plaintext: &[u8],
+    ) -> engram_core::device_stream::StreamHeader {
+        use engram_core::device_stream::*;
+        let tag = stream_tag();
+        StreamHeader {
+            common: CommonHeader {
+                envelope_version: STREAM_VERSION,
+                account_id: self.account.id,
+                signer: self.account.device.verifying_key().to_bytes(),
+                control_head: self.account.control_head,
+                control_seq: self.seq,
+                key_id: KeyId { epoch: 0 },
+                nonce: fresh_nonce().unwrap(),
+            },
+            writer: self.account.pseudonym,
+            module_tag: tag,
+            seq,
+            entry_digest: stream_keys()
+                .entry_digest(&self.account.pseudonym, &tag, seq, plaintext)
+                .unwrap(),
+        }
+    }
+
+    /// Seal and sign `header` with this device's key, returning the envelope wire.
+    fn stream_seal(
+        &self,
+        header: engram_core::device_stream::StreamHeader,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        engram_core::device_stream::seal_stream(
+            header,
+            plaintext,
+            &STREAM_BMK,
+            &self.account.device,
+        )
+        .unwrap()
+        .encode()
+    }
+
+    /// A valid append of `plaintexts` starting at `seq`. Every call seals with
+    /// fresh nonces, so two calls never produce the same envelope bytes even
+    /// when the plaintexts, and therefore the entry digests, are equal.
+    fn stream_request(
+        &self,
+        seq: u64,
+        plaintexts: &[Vec<u8>],
+        fence: Option<engram_core::device_stream::StreamFence>,
+    ) -> engram_core::device_stream::StreamAppendRequest {
+        engram_core::device_stream::StreamAppendRequest {
+            module_tag: stream_tag(),
+            seq,
+            fence,
+            entries: plaintexts
+                .iter()
+                .enumerate()
+                .map(|(index, plaintext)| {
+                    self.stream_seal(self.stream_header(seq + index as u64, plaintext), plaintext)
+                })
+                .collect(),
+        }
+    }
+
+    fn stream_append(
+        &self,
+        request: &engram_core::device_stream::StreamAppendRequest,
+    ) -> Result<(u16, serde_json::Value), String> {
+        self.send(
+            "stream/append",
+            request
+                .encode()
+                .map_err(|error| format!("encode stream append: {error:?}"))?,
+        )
+    }
+
+    fn stream_page(
+        &self,
+        writer: &[u8; 16],
+        after: u64,
+        limit: usize,
+    ) -> Result<engram_core::device_stream::StreamPage, String> {
+        let path = format!(
+            "stream/{}?tag={}&after={after}&limit={limit}",
+            hex(writer),
+            hex(&stream_tag())
+        );
+        let reply = send_http(
+            self.http
+                .get(self.url(&path))
+                .bearer_auth(self.account.client.worker_token().unwrap()),
+        )?;
+        assert_response(&reply, 200, &path)?;
+        engram_core::device_stream::StreamPage::decode(&reply.body)
+            .map_err(|error| format!("decode stream page: {error:?}"))
+    }
+
+    fn stream_head(&self, writer: &[u8; 16]) -> Result<u64, String> {
+        Ok(self.stream_page(writer, 0, 1)?.head)
+    }
+
+    fn stream_heads(
+        &self,
+        writers: &[[u8; 16]],
+    ) -> Result<Vec<engram_core::device_stream::StreamHead>, String> {
+        let request = engram_core::device_stream::StreamHeadsRequest {
+            module_tag: stream_tag(),
+            writers: writers.to_vec(),
+        };
+        let reply = send_http(
+            self.http
+                .post(self.url("stream-heads"))
+                .bearer_auth(self.account.client.worker_token().unwrap())
+                .body(request.encode().map_err(|error| format!("{error:?}"))?),
+        )?;
+        assert_response(&reply, 200, "stream-heads")?;
+        Ok(
+            engram_core::device_stream::StreamHeadsResponse::decode(&reply.body)
+                .map_err(|error| format!("decode stream heads: {error:?}"))?
+                .heads,
+        )
+    }
+
+    /// The stored state a refused append must leave alone: `writer`'s stream
+    /// head and the account's `used_bytes`.
+    fn stream_state(&self, writer: &[u8; 16]) -> Result<(u64, u64), String> {
+        Ok((self.stream_head(writer)?, self.account.used_bytes()?))
+    }
+
+    /// Remove `other` from the roster with a revocation this device signs.
+    fn revoke(&mut self, other: &AgentClient) -> Result<(), String> {
+        let record = engram_core::control::sign_record(
+            self.account.control_head,
+            self.seq + 1,
+            &self.account.device,
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey: other.account.device.verifying_key().to_bytes(),
+                reason_class: 1,
+                ts: 3,
+            },
+        );
+        let head = engram_core::control::record_hash(&record);
+        let reply = self.account.client.post_v2(
+            self.account.id,
+            "roster",
+            &serde_json::json!({"operation":"control_head_cas",
+                "expected_head":self.account.control_head,"new_head":head,"seq":self.seq+1,
+                "record":engram_core::control::record_to_bytes(&record),
+                "devices":[self.account.pseudonym]}),
+            V2Credential::WorkerToken,
+        )?;
+        assert_response(&reply, 200, "revoke the other device")?;
+        self.seq += 1;
+        self.account.control_head = head;
+        Ok(())
+    }
+}
+
+/// Send `wire` as `sender`'s stream append and require the refusal
+/// `(status, code)` with `writer`'s head and the account's `used_bytes`
+/// unchanged. `observer` reads that state, since a removed sender may not.
+fn stream_refused_without_writes(
+    sender: &AgentClient,
+    observer: &AgentClient,
+    writer: &[u8; 16],
+    wire: Vec<u8>,
+    status: u16,
+    code: &str,
+    label: &str,
+) -> Result<(), String> {
+    let before = observer.stream_state(writer)?;
+    let reply = sender.send("stream/append", wire)?;
+    assert_status(reply.0, status, &format!("{label}: {}", reply.1))?;
+    assert_equal(reply.1["error"].clone(), serde_json::json!(code), label)?;
+    assert_equal(
+        observer.stream_state(writer)?,
+        before,
+        &format!("{label} leaves head and used_bytes unchanged"),
+    )
+}
+
+/// Two appends at the same writer, module and seq race into the account
+/// object, which serializes them: one stored row and one debit result. With
+/// different digests the loser is `seq_reused`; with equal digests (the same
+/// plaintext sealed twice) both get the same `seq_end`.
+fn stream_same_seq_race_stores_one_row(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0x2d)?;
+    let writer = a.account.pseudonym;
+    for round in 0..8u64 {
+        let seq = round + 1;
+        let equal = round % 2 == 1;
+        let first = vec![0xa0, round as u8];
+        let second = if equal {
+            first.clone()
+        } else {
+            vec![0xb0, round as u8]
+        };
+        let requests = [
+            a.stream_request(seq, &[first], None),
+            a.stream_request(seq, &[second], None),
+        ];
+        if requests[0].entries == requests[1].entries {
+            return Err("raced envelopes must differ on the wire".into());
+        }
+        let used = a.account.used_bytes()?;
+        let barrier = std::sync::Barrier::new(2);
+        let replies = std::thread::scope(|scope| {
+            let handles = requests
+                .iter()
+                .map(|request| {
+                    let barrier = &barrier;
+                    let a = &a;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        a.stream_append(request)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let page = a.stream_page(&writer, seq - 1, 256)?;
+        assert_equal(page.head, seq, "the race advances the head once")?;
+        assert_equal(page.entries.len(), 1, "one stored row at the raced seq")?;
+        assert_equal(page.entries[0].seq, seq, "stored row seq")?;
+        let stored = &page.entries[0].wire;
+        let winner = requests
+            .iter()
+            .position(|request| &request.entries[0] == stored)
+            .ok_or("the stored wire is neither raced envelope")?;
+        assert_equal(
+            a.account.used_bytes()?,
+            used + stored.len() as u64,
+            "the race debits one row",
+        )?;
+        for (index, reply) in replies.into_iter().enumerate() {
+            let expected = if equal || index == winner {
+                (200, serde_json::json!({"seq_end": seq}))
+            } else {
+                (409, serde_json::json!({"error": "seq_reused"}))
+            };
+            assert_equal(
+                reply,
+                expected,
+                &format!("round {round} (equal digests: {equal}) reply {index}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// (a) After `record.cas` replaces version v with v+1, an append fenced on v
+/// is `fence_stale {version: v+1}` and writes no row and debits nothing.
+/// (b) An append fenced on the current version is admitted, also when that
+/// record's wire is one no device of the account can open.
+fn stream_fence_admits_only_the_current_record_version(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::agent_sync::{open_record, RecordEnvelope};
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0x2e)?;
+    let writer = a.account.pseudonym;
+    let key = [0x92; 32];
+    for version in 1..=2u64 {
+        agent_reply(
+            a.send(
+                "record/cas",
+                a.record(version as u8, version - 1, key, b"holder")
+                    .encode(),
+            )?,
+            200,
+            "version",
+            serde_json::json!(version),
+        )?;
+    }
+    stream_refused_without_writes(
+        &a,
+        &a,
+        &writer,
+        a.stream_request(1, &[b"stale holder".to_vec()], stream_fence(key, 1))
+            .encode()
+            .map_err(|error| format!("{error:?}"))?,
+        409,
+        "fence_stale",
+        "append fenced on the replaced version",
+    )?;
+    assert_equal(
+        a.stream_append(&a.stream_request(1, &[b"x".to_vec()], stream_fence(key, 1)))?
+            .1["version"]
+            .clone(),
+        serde_json::json!(2),
+        "fence_stale names the current version",
+    )?;
+    let used = a.account.used_bytes()?;
+    let admitted = a.stream_request(1, &[b"current holder".to_vec()], stream_fence(key, 2));
+    assert_equal(
+        a.stream_append(&admitted)?,
+        (200, serde_json::json!({"seq_end": 1})),
+        "append fenced on the current version",
+    )?;
+    assert_equal(
+        a.account.used_bytes()?,
+        used + admitted.entries[0].len() as u64,
+        "an admitted fenced append debits its wire",
+    )?;
+
+    // Version 3 is sealed under a key this account does not hold, so its
+    // stored wire is not a record any device of the account can open.
+    agent_reply(
+        a.send(
+            "record/cas",
+            a.sealed_record([0x93; 16], 2, key, &[0xff, 0x00, 0xfe], &[0x99; 32])
+                .encode(),
+        )?,
+        200,
+        "version",
+        serde_json::json!(3),
+    )?;
+    let stored = a.get(&format!("record/{}", hex(&key)))?;
+    let wire = decode_hex(stored["envelope"].as_str().ok_or("missing envelope")?)?;
+    let opened = RecordEnvelope::decode(&wire)
+        .map_err(|error| format!("{error:?}"))
+        .and_then(|envelope| {
+            open_record(&envelope, &key, 3, |_| Some(STREAM_BMK))
+                .map_err(|error| format!("{error:?}"))
+        });
+    if opened.is_ok() {
+        return Err("the version-3 record must not open under the account's key".into());
+    }
+    assert_equal(
+        a.stream_append(&a.stream_request(2, &[b"after".to_vec()], stream_fence(key, 3)))?,
+        (200, serde_json::json!({"seq_end": 2})),
+        "fence on a record whose wire the account cannot open",
+    )?;
+    stream_refused_without_writes(
+        &a,
+        &a,
+        &writer,
+        a.stream_request(3, &[b"stale again".to_vec()], stream_fence(key, 2))
+            .encode()
+            .map_err(|error| format!("{error:?}"))?,
+        409,
+        "fence_stale",
+        "append fenced on the version before the unreadable record",
+    )?;
+    assert_equal(a.stream_head(&writer)?, 2, "two fenced admissions")
+}
+
+enum StreamObservation {
+    Version(u64),
+    Head(u64),
+}
+
+struct FencedAttempt {
+    seq: u64,
+    fence: u64,
+    /// Highest record version whose CAS reply arrived before this append was sent.
+    confirmed_before: u64,
+    /// Highest record version whose CAS was sent before this append's reply arrived.
+    requested_after: u64,
+    wire: Vec<u8>,
+    reply: (u16, serde_json::Value),
+}
+
+/// Twenty fenced appends interleaved with record advances on the real
+/// Worker. The account object commits both in one order; in that order each
+/// admitted entry's fence version must equal the record version current at
+/// its commit, never an older one.
+///
+/// The commit order is not visible in any single reply, so the trial bounds
+/// it from what was observed outside:
+/// - a version reply received before an append was sent committed first, so
+///   that append saw that version or a later one;
+/// - a version not yet sent when an append's reply arrived committed later;
+/// - appends are sent one at a time, so their commit order is their send order
+///   and the version each committed under never decreases;
+/// - an observer alternately reads the record version and the stream head.
+///   Reading version x and then head h means every entry above h committed
+///   at version x or later. Reading head h and then version x means every
+///   entry up to h committed at version x or earlier.
+fn stream_fence_versions_follow_do_commit_order(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0x2f)?;
+    let writer = a.account.pseudonym;
+    let key = [0x94; 32];
+    let record_path = format!("record/{}", hex(&key));
+    // Start at version 2, so a fence one below the confirmed version is never 0.
+    for version in 1..=2u64 {
+        agent_reply(
+            a.send(
+                "record/cas",
+                a.record(version as u8, version - 1, key, b"").encode(),
+            )?,
+            200,
+            "version",
+            serde_json::json!(version),
+        )?;
+    }
+    let confirmed = AtomicU64::new(2);
+    let requested = AtomicU64::new(2);
+    let done = AtomicBool::new(false);
+    let (attempts, observations) = std::thread::scope(|scope| {
+        let advancer = scope.spawn(|| -> Result<(), String> {
+            let mut version = 2u64;
+            while !done.load(SeqCst) && version < 1_000 {
+                let mut request_id = [0x5a; 16];
+                request_id[..8].copy_from_slice(&version.to_le_bytes());
+                let request = a.sealed_record(request_id, version, key, b"", &STREAM_BMK);
+                requested.store(version + 1, SeqCst);
+                agent_reply(
+                    a.send("record/cas", request.encode())?,
+                    200,
+                    "version",
+                    serde_json::json!(version + 1),
+                )?;
+                version += 1;
+                confirmed.store(version, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(7));
+            }
+            Ok(())
+        });
+        let observer = scope.spawn(|| -> Result<Vec<StreamObservation>, String> {
+            let mut seen = Vec::new();
+            while !done.load(SeqCst) {
+                let version = a.get(&record_path)?["version"]
+                    .as_u64()
+                    .ok_or("record read carries no version")?;
+                seen.push(StreamObservation::Version(version));
+                seen.push(StreamObservation::Head(a.stream_head(&writer)?));
+            }
+            Ok(seen)
+        });
+        let appended = (|| -> Result<Vec<FencedAttempt>, String> {
+            let mut head = 0;
+            let mut attempts = Vec::new();
+            for index in 0..20u64 {
+                let confirmed_before = confirmed.load(SeqCst);
+                // Odd attempts fence on a version already replaced, so they
+                // must be refused; even ones fence on the newest version known.
+                let fence = confirmed_before - index % 2;
+                let request = a.stream_request(
+                    head + 1,
+                    &[vec![0xc0, index as u8]],
+                    stream_fence(key, fence),
+                );
+                let reply = a.stream_append(&request)?;
+                let requested_after = requested.load(SeqCst);
+                if reply.0 == 200 {
+                    head += 1;
+                }
+                attempts.push(FencedAttempt {
+                    seq: request.seq,
+                    fence,
+                    confirmed_before,
+                    requested_after,
+                    wire: request.entries[0].clone(),
+                    reply,
+                });
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            Ok(attempts)
+        })();
+        done.store(true, SeqCst);
+        let advanced = advancer
+            .join()
+            .map_err(|_| "record advancer panicked".to_string());
+        let observed = observer.join().map_err(|_| "observer panicked".to_string());
+        advanced??;
+        Ok::<_, String>((appended?, observed??))
+    })?;
+
+    let mut previous = 0;
+    let mut admitted = Vec::new();
+    for (index, attempt) in attempts.iter().enumerate() {
+        let (status, body) = &attempt.reply;
+        let at_commit = match status {
+            200 => {
+                assert_equal(
+                    body.clone(),
+                    serde_json::json!({"seq_end": attempt.seq}),
+                    &format!("admitted append {index}"),
+                )?;
+                admitted.push(attempt);
+                attempt.fence
+            }
+            409 if body["error"] == "fence_stale" => {
+                let version = body["version"]
+                    .as_u64()
+                    .ok_or_else(|| format!("fence_stale without a version: {body}"))?;
+                if version <= attempt.fence {
+                    return Err(format!(
+                        "append {index} fenced on {} was refused at version {version}",
+                        attempt.fence
+                    ));
+                }
+                version
+            }
+            _ => return Err(format!("append {index} got HTTP {status} {body}")),
+        };
+        if at_commit < attempt.confirmed_before {
+            return Err(format!(
+                "append {index} committed at version {at_commit}, but version {} was confirmed before it was sent",
+                attempt.confirmed_before
+            ));
+        }
+        if at_commit > attempt.requested_after {
+            return Err(format!(
+                "append {index} committed at version {at_commit}, which was not yet requested when it was answered"
+            ));
+        }
+        if at_commit < previous {
+            return Err(format!(
+                "append {index} committed at version {at_commit} after an append that committed at {previous}"
+            ));
+        }
+        previous = at_commit;
+    }
+    for pair in observations.windows(2) {
+        for attempt in &admitted {
+            match pair {
+                [StreamObservation::Version(version), StreamObservation::Head(head)]
+                    if attempt.seq > *head && attempt.fence < *version =>
+                {
+                    return Err(format!(
+                        "entry {} admitted on fence {} committed after version {version} was read",
+                        attempt.seq, attempt.fence
+                    ));
+                }
+                [StreamObservation::Head(head), StreamObservation::Version(version)]
+                    if attempt.seq <= *head && attempt.fence > *version =>
+                {
+                    return Err(format!(
+                        "entry {} admitted on fence {} committed before version {version} was read",
+                        attempt.seq, attempt.fence
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if admitted.is_empty() || admitted.len() == attempts.len() {
+        return Err(format!(
+            "expected both admitted and refused fenced appends, got {} of {} admitted",
+            admitted.len(),
+            attempts.len()
+        ));
+    }
+    if attempts[attempts.len() - 1].confirmed_before == attempts[0].confirmed_before {
+        return Err("the record never advanced while the appends ran".into());
+    }
+    if observations.len() < 2 {
+        return Err("the observer read nothing while the appends ran".into());
+    }
+    let page = a.stream_page(&writer, 0, 256)?;
+    assert_equal(page.head, admitted.len() as u64, "head counts admissions")?;
+    assert_equal(
+        page.entries
+            .iter()
+            .map(|entry| (entry.seq, entry.wire.clone()))
+            .collect::<Vec<_>>(),
+        admitted
+            .iter()
+            .map(|attempt| (attempt.seq, attempt.wire.clone()))
+            .collect::<Vec<_>>(),
+        "only admitted entries are stored",
+    )
+}
+
+/// Every refusal on the insert path writes nothing: the stream head and the
+/// account's `used_bytes` stay as they were, and the seq stays free for the
+/// valid append that follows.
+fn stream_insert_verification_writes_nothing(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut a = AgentClient::new(&harness, 0x30)?;
+    let (genesis_head, genesis_seq) = (a.account.control_head, a.seq);
+    let b = a.add_device(&harness)?;
+    let writer = a.account.pseudonym;
+    let plaintext = b"fresh entry".to_vec();
+    let encode = |request: &engram_core::device_stream::StreamAppendRequest| {
+        request.encode().map_err(|error| format!("{error:?}"))
+    };
+    // One entry at seq 1 whose header `edit` changes before A seals and signs it.
+    let edited = |edit: &dyn Fn(&mut engram_core::device_stream::StreamHeader)| {
+        let mut header = a.stream_header(1, &plaintext);
+        edit(&mut header);
+        let mut request = a.stream_request(1, std::slice::from_ref(&plaintext), None);
+        request.entries[0] = a.stream_seal(header, &plaintext);
+        encode(&request)
+    };
+
+    let mut bad_signature = a.stream_request(1, std::slice::from_ref(&plaintext), None);
+    *bad_signature.entries[0].last_mut().unwrap() ^= 1;
+    let mut bad_last = a.stream_request(
+        1,
+        &[b"one".to_vec(), b"two".to_vec(), b"three".to_vec()],
+        None,
+    );
+    *bad_last.entries[2].last_mut().unwrap() ^= 1;
+    let mut other_signer = a.stream_request(1, std::slice::from_ref(&plaintext), None);
+    let mut header = a.stream_header(1, &plaintext);
+    header.common.signer = b.account.device.verifying_key().to_bytes();
+    other_signer.entries[0] = b.stream_seal(header, &plaintext);
+    let valid = encode(&a.stream_request(1, std::slice::from_ref(&plaintext), None))?;
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    let cases = [
+        (
+            "bad signature",
+            encode(&bad_signature)?,
+            422,
+            "verify_failed",
+        ),
+        (
+            "bad signature on the last entry only",
+            encode(&bad_last)?,
+            422,
+            "verify_failed",
+        ),
+        (
+            "another device's signer",
+            encode(&other_signer)?,
+            403,
+            "not_member",
+        ),
+        (
+            "mismatched account",
+            edited(&|header| header.common.account_id = [0x77; 16])?,
+            422,
+            "verify_failed",
+        ),
+        (
+            "mismatched module_tag",
+            edited(&|header| header.module_tag = stream_keys().module_tag("entorhinal"))?,
+            422,
+            "verify_failed",
+        ),
+        (
+            "mismatched seq",
+            edited(&|header| header.seq = 2)?,
+            422,
+            "verify_failed",
+        ),
+        (
+            "stale control head",
+            edited(&|header| {
+                header.common.control_head = genesis_head;
+                header.common.control_seq = genesis_seq;
+            })?,
+            409,
+            "control_head_stale",
+        ),
+        (
+            "truncated body",
+            valid[..valid.len() - 1].to_vec(),
+            422,
+            "invalid_request",
+        ),
+        ("trailing byte", trailing, 422, "invalid_request"),
+    ];
+    for (label, wire, status, code) in cases {
+        stream_refused_without_writes(&a, &a, &writer, wire, status, code, label)?;
+    }
+
+    // A removed device's token cannot start its own stream either.
+    a.revoke(&b)?;
+    stream_refused_without_writes(
+        &b,
+        &a,
+        &b.account.pseudonym,
+        encode(&b.stream_request(1, std::slice::from_ref(&plaintext), None))?,
+        403,
+        "not_member",
+        "removed device's token",
+    )?;
+
+    // None of the refusals consumed seq 1.
+    assert_equal(
+        a.stream_append(&a.stream_request(1, &[plaintext], None))?,
+        (200, serde_json::json!({"seq_end": 1})),
+        "valid append after the refusals",
+    )
+}
+
+/// Rows are namespaced by the token's device. Before A's first append, B's
+/// token can create rows only under B's pseudonym: it can neither claim A as
+/// the writer nor submit A's signed envelopes. A's first append then succeeds.
+fn stream_namespace_belongs_to_the_token(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock()?;
+    let mut a = AgentClient::new(&harness, 0x3e)?;
+    let b = a.add_device(&harness)?;
+    let (a_id, b_id) = (a.account.pseudonym, b.account.pseudonym);
+    let plaintext = b"b's entry".to_vec();
+    let encode = |request: &engram_core::device_stream::StreamAppendRequest| {
+        request.encode().map_err(|error| format!("{error:?}"))
+    };
+
+    // B signs an entry whose header names A as the writer.
+    let mut header = b.stream_header(1, &plaintext);
+    header.writer = a_id;
+    header.entry_digest = stream_keys()
+        .entry_digest(&a_id, &stream_tag(), 1, &plaintext)
+        .unwrap();
+    let mut claims_a = b.stream_request(1, std::slice::from_ref(&plaintext), None);
+    claims_a.entries[0] = b.stream_seal(header, &plaintext);
+    stream_refused_without_writes(
+        &b,
+        &a,
+        &a_id,
+        encode(&claims_a)?,
+        422,
+        "verify_failed",
+        "B's token claiming A as writer",
+    )?;
+    // B's token forwarding an envelope A really signed.
+    stream_refused_without_writes(
+        &b,
+        &a,
+        &a_id,
+        encode(&a.stream_request(1, std::slice::from_ref(&plaintext), None))?,
+        403,
+        "not_member",
+        "B's token sending A's envelope",
+    )?;
+    let own = b.stream_request(1, std::slice::from_ref(&plaintext), None);
+    assert_equal(
+        b.stream_append(&own)?,
+        (200, serde_json::json!({"seq_end": 1})),
+        "B appends to its own stream",
+    )?;
+
+    let heads = a.stream_heads(&[a_id, b_id])?;
+    assert_equal(
+        heads
+            .iter()
+            .map(|head| (head.writer, head.head))
+            .collect::<Vec<_>>(),
+        vec![(a_id, 0), (b_id, 1)],
+        "only B's stream has a row",
+    )?;
+    let empty = a.stream_page(&a_id, 0, 256)?;
+    assert_equal(
+        (empty.head, empty.entries.len()),
+        (0, 0),
+        "A's stream still reads empty",
+    )?;
+    let page = a.stream_page(&b_id, 0, 256)?;
+    assert_equal(page.entries.len(), 1, "B's stream holds one row")?;
+    let stored = engram_core::device_stream::StreamEnvelope::decode(&page.entries[0].wire)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_equal(stored.header.writer, b_id, "the stored row's writer is B")?;
+    assert_equal(
+        page.entries[0].wire.clone(),
+        own.entries[0].clone(),
+        "the stored row is B's envelope",
+    )?;
+    assert_equal(
+        a.stream_append(&a.stream_request(1, &[b"a's first".to_vec()], None))?,
+        (200, serde_json::json!({"seq_end": 1})),
+        "A's first append",
+    )
+}
+
+/// An append whose projected `used_bytes` equals the quota is admitted; one
+/// byte more is `storage_ceiling_exceeded` with no row, no head move and no
+/// debit; and an exact resend at full quota still returns its `seq_end`.
+fn stream_storage_ceiling_admits_exact_quota(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::device_stream::{STREAM_ENTRY_CAP, STREAM_ENVELOPE_OVERHEAD};
+    const QUOTA: u64 = 300_000;
+    let harness = harness.lock()?;
+    let a = AgentClient::with_quota(&harness, 0x16, QUOTA)?;
+    let writer = a.account.pseudonym;
+    let room = usize::try_from(QUOTA - a.account.used_bytes()?).map_err(|e| e.to_string())?;
+    // Split the room into entries of at most STREAM_ENTRY_CAP - 1 plaintext
+    // bytes, so the one-byte-over batch still has legal entry sizes.
+    let count = room.div_ceil(STREAM_ENTRY_CAP - 1 + STREAM_ENVELOPE_OVERHEAD);
+    let plaintext = room - count * STREAM_ENVELOPE_OVERHEAD;
+    let batch = |extra: usize| {
+        (0..count)
+            .map(|index| {
+                let size = plaintext / count + usize::from(index < plaintext % count);
+                vec![index as u8; size + if index == count - 1 { extra } else { 0 }]
+            })
+            .collect::<Vec<_>>()
+    };
+    let over = a.stream_request(1, &batch(1), None);
+    let exact = a.stream_request(1, &batch(0), None);
+    let wire = |request: &engram_core::device_stream::StreamAppendRequest| {
+        request.entries.iter().map(Vec::len).sum::<usize>()
+    };
+    assert_equal(wire(&exact), room, "the exact batch fills the quota")?;
+    assert_equal(wire(&over), room + 1, "the over batch is one byte more")?;
+    stream_refused_without_writes(
+        &a,
+        &a,
+        &writer,
+        over.encode().map_err(|error| format!("{error:?}"))?,
+        409,
+        "storage_ceiling_exceeded",
+        "one byte over the quota",
+    )?;
+    let seq_end = serde_json::json!({"seq_end": count});
+    assert_equal(
+        a.stream_append(&exact)?,
+        (200, seq_end.clone()),
+        "projected used_bytes equal to the quota",
+    )?;
+    assert_equal(
+        a.stream_state(&writer)?,
+        (count as u64, QUOTA),
+        "the quota is exactly full",
+    )?;
+    assert_equal(
+        a.stream_append(&exact)?,
+        (200, seq_end),
+        "exact resend at full quota",
+    )?;
+    assert_equal(
+        a.stream_state(&writer)?,
+        (count as u64, QUOTA),
+        "the resend writes nothing",
+    )
+}
+
+/// 256 entries of 65536 bytes read with limit 256: every page holds at most
+/// 1048576 bytes of stored wire and at least one entry, and resuming from
+/// each page's last seq returns every entry once, in order.
+fn stream_pages_are_byte_bounded_and_resume_without_gaps(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::device_stream::{
+        open_stream, StreamEnvelope, STREAM_COUNT_CAP, STREAM_ENTRY_CAP, STREAM_PAGE_DATA_CAP,
+    };
+    let harness = harness.lock()?;
+    let a = AgentClient::with_quota(&harness, 0x17, 64 << 20)?;
+    let writer = a.account.pseudonym;
+    let entry = |index: usize| {
+        let mut bytes = vec![(index as u8) ^ 0x5a; STREAM_ENTRY_CAP];
+        bytes[..2].copy_from_slice(&(index as u16).to_le_bytes());
+        bytes
+    };
+    // Sixteen full entries are exactly the 1048576-byte batch cap.
+    for batch in 0..16 {
+        let first = batch * 16;
+        let request = a.stream_request(
+            first as u64 + 1,
+            &(first..first + 16).map(&entry).collect::<Vec<_>>(),
+            None,
+        );
+        assert_equal(
+            a.stream_append(&request)?,
+            (200, serde_json::json!({"seq_end": first + 16})),
+            &format!("append batch {batch}"),
+        )?;
+    }
+    let mut after = 0u64;
+    let mut pages = 0;
+    while after < STREAM_COUNT_CAP as u64 {
+        let page = a.stream_page(&writer, after, STREAM_COUNT_CAP)?;
+        assert_equal(page.head, STREAM_COUNT_CAP as u64, "page head")?;
+        if page.entries.is_empty() {
+            return Err(format!("the page after {after} returned no entry"));
+        }
+        let stored: usize = page.entries.iter().map(|row| row.wire.len()).sum();
+        if stored > STREAM_PAGE_DATA_CAP {
+            return Err(format!(
+                "the page after {after} holds {stored} bytes of wire"
+            ));
+        }
+        for row in &page.entries {
+            assert_equal(row.seq, after + 1, "pages skip no seq")?;
+            let envelope =
+                StreamEnvelope::decode(&row.wire).map_err(|error| format!("{error:?}"))?;
+            let opened = open_stream(&envelope, |_| Some(STREAM_BMK))
+                .map_err(|error| format!("{error:?}"))?;
+            if opened != entry(row.seq as usize - 1) {
+                return Err(format!("entry {} does not open to its bytes", row.seq));
+            }
+            after = row.seq;
+        }
+        pages += 1;
+    }
+    if pages < 2 {
+        return Err("the page byte cap was never reached".into());
+    }
+    Ok(())
+}
+
+fn stream_tables(account: &V2Account) -> Result<serde_json::Value, String> {
+    let reply = account.client.post_v2(
+        account.id,
+        "test-stream-row",
+        &serde_json::json!({"op": "tables"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_response(&reply, 200, "test-stream-row tables")?;
+    reply.json()
+}
+
+/// Stream routes refuse an account JWT, account creation and other routes
+/// never create the stream tables, and only a fenced append creates
+/// `v2_agent_records`.
+fn stream_routes_refuse_account_jwt_and_create_tables_lazily(
+    harness: &ScenarioMutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock()?;
+    let a = AgentClient::new(&harness, 0x1f)?;
+    let writer = a.account.pseudonym;
+    assert_response(
+        &a.account.client.state(a.account.id)?,
+        200,
+        "a non-stream route",
+    )?;
+    let absent = serde_json::json!({"v2_stream_entries": false, "v2_stream_heads": false});
+    assert_equal(
+        stream_tables(&a.account)?,
+        absent.clone(),
+        "no stream table after account creation and a non-stream route",
+    )?;
+
+    let append = a
+        .stream_request(1, &[b"first".to_vec()], None)
+        .encode()
+        .map_err(|error| format!("{error:?}"))?;
+    let heads = engram_core::device_stream::StreamHeadsRequest {
+        module_tag: stream_tag(),
+        writers: vec![writer],
+    }
+    .encode()
+    .map_err(|error| format!("{error:?}"))?;
+    let read = format!(
+        "stream/{}?tag={}&after=0&limit=1",
+        hex(&writer),
+        hex(&stream_tag())
+    );
+    for (label, builder) in [
+        (
+            "append",
+            a.http.post(a.url("stream/append")).body(append.clone()),
+        ),
+        ("read", a.http.get(a.url(&read))),
+        ("heads", a.http.post(a.url("stream-heads")).body(heads)),
+    ] {
+        let reply = send_http(builder.bearer_auth(a.account.client.account_jwt()))?;
+        assert_response(&reply, 403, &format!("stream {label} under an account JWT"))?;
+        assert_equal(
+            reply.json()?["code"].clone(),
+            serde_json::json!("device_token_required"),
+            &format!("stream {label} JWT denial"),
+        )?;
+    }
+    assert_equal(
+        stream_tables(&a.account)?,
+        absent,
+        "refused JWT requests create no stream table",
+    )?;
+
+    assert_equal(
+        a.send("stream/append", append)?,
+        (200, serde_json::json!({"seq_end": 1})),
+        "unfenced append",
+    )?;
+    assert_equal(
+        stream_tables(&a.account)?,
+        serde_json::json!({"v2_stream_entries": true, "v2_stream_heads": true}),
+        "the first append creates both stream tables",
+    )?;
+    let table = |rows: &[(String, i64)], name: &str| {
+        rows.iter()
+            .find(|(table, _)| table == name)
+            .map(|(_, count)| *count)
+    };
+    let rows = harness
+        .v2_row_residue(a.account.id)?
+        .ok_or("account database missing")?;
+    assert_equal(
+        table(&rows, "v2_agent_records"),
+        None,
+        "an unfenced append creates no v2_agent_records",
+    )?;
+    assert_equal(
+        (
+            table(&rows, "v2_stream_entries"),
+            table(&rows, "v2_stream_heads"),
+        ),
+        (Some(1), Some(1)),
+        "the unfenced append stored one row and one head",
+    )?;
+
+    // A fenced append prepares the record schema even when it is refused, so
+    // the same probe does see v2_agent_records once a fence was used.
+    let fenced = a.stream_request(2, &[b"second".to_vec()], stream_fence([0x95; 32], 1));
+    assert_equal(
+        a.stream_append(&fenced)?,
+        (
+            409,
+            serde_json::json!({"error": "fence_stale", "version": 0}),
+        ),
+        "fence on an absent record",
+    )?;
+    let rows = harness
+        .v2_row_residue(a.account.id)?
+        .ok_or("account database missing")?;
+    assert_equal(
+        table(&rows, "v2_agent_records"),
+        Some(0),
+        "a fenced append creates the record table",
+    )?;
+    assert_equal(
+        table(&rows, "v2_stream_entries"),
+        Some(1),
+        "the refused fenced append stored nothing",
+    )
 }
