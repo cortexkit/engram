@@ -53,7 +53,8 @@ use subc_protocol::{
         ProviderRole,
     },
     session::{
-        HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
+        HealthStatus, ModuleControlRequest, ModuleControlRequestFromModule, ModuleControlResponse,
+        MODULE_CONTROL_OP_HEALTH_CHECK,
     },
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
@@ -773,6 +774,9 @@ impl engram_core::restore::ChunkSource for VerifySource {
     }
 }
 const HELLO_CORR: u64 = 1;
+/// Correlation id of the `catalog.update` that declares this module ready,
+/// the only request engram itself sends on its registration connection.
+const READY_CORR: u64 = 2;
 const EGRESS_BUFFER: usize = 64;
 
 fn main() -> Result<(), ModuleError> {
@@ -16581,6 +16585,11 @@ where
     // A closed channel means the task failed before claiming; its error is
     // returned when the loop below awaits the task.
     let _ = claimed_rx.await;
+    // The frame loop below is the first thing that reads a route.bind, so only
+    // now can a bind be answered. Until this declaration the daemon refuses
+    // route.open as `module_warming` (retryable) instead of relaying binds
+    // that would sit unread through the store open and migrations above.
+    declare_ready(&writer, config).await?;
     let mut boot_finished = false;
     let mut schedulers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let boot_outcome = |joined: Result<Result<(), ModuleError>, tokio::task::JoinError>| {
@@ -17389,6 +17398,14 @@ where
 /// nonce itself. With no nonce, neither is declared.
 fn hello_body(config: &ModuleConfig) -> ModuleHelloBody {
     let mut manifest = manifest(&config.module_id);
+    // Registered but not yet routable. The daemon registers the module when it
+    // answers this HELLO, but the module can only open its store from the
+    // descriptor in the HELLO_ACK and does not read frames until that is done.
+    // A manifest that left readiness unset reads as ready, so a route.open in
+    // that window was relayed as a route.bind nobody read, and failed as
+    // `module_timeout` when opening and migrating the store outlasted the
+    // daemon's bind budget. `declare_ready` flips this once the frame loop runs.
+    manifest.ready = Some(false);
     if let (Some(provenance), Some(nonce)) =
         (manifest.provenance.as_mut(), config.launch_nonce.as_ref())
     {
@@ -17411,6 +17428,24 @@ async fn send_hello(
 ) -> Result<(), ModuleError> {
     let body = serde_json::to_vec(&hello_body(config)).map_err(ModuleError::Json)?;
     let frame = Frame::build(FrameType::Hello, control_flags(), 0, 0, HELLO_CORR, body)
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, frame).await
+}
+
+/// Tell the daemon this module now accepts new routes: a `catalog.update`
+/// that repeats the HELLO's roles unchanged and sets `ready`. The daemon's
+/// reply arrives in the frame loop; see `handle_frame`.
+async fn declare_ready(
+    writer: &mpsc::Sender<Frame>,
+    config: &ModuleConfig,
+) -> Result<(), ModuleError> {
+    let body = serde_json::to_vec(&ModuleControlRequestFromModule::CatalogUpdate {
+        provides: manifest(&config.module_id).provides,
+        capabilities: None,
+        ready: Some(true),
+    })
+    .map_err(ModuleError::Json)?;
+    let frame = Frame::build(FrameType::Request, control_flags(), 0, 0, READY_CORR, body)
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
 }
@@ -17469,6 +17504,20 @@ async fn handle_frame(
         }
         FrameType::Request if frame.header.channel == 0 => {
             handle_control_request(frame, writer, state).await?;
+            Ok(true)
+        }
+        // The daemon refused the readiness declaration sent by `declare_ready`.
+        // Retrying cannot help (the declaration repeats the roles the daemon
+        // already accepted in the HELLO), and exiting would only restart into
+        // the same refusal, so the module keeps running and says loudly why
+        // the daemon will refuse every route.open to it as warming.
+        FrameType::Error if frame.header.channel == 0 && frame.header.corr == READY_CORR => {
+            let refusal = serde_json::from_slice::<ErrorBody>(&frame.body)
+                .map(|error| format!("{}: {}", error.code, error.message))
+                .unwrap_or_else(|_| String::from_utf8_lossy(&frame.body).into_owned());
+            eprintln!(
+                "engram: subc refused the readiness declaration ({refusal}); new routes will be refused as warming"
+            );
             Ok(true)
         }
         FrameType::Request => {

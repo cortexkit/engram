@@ -82,9 +82,24 @@ async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
     start_daemon_with(with_storage, None).await
 }
 
+/// A daemon with managed storage whose route.bind relay budget is `budget`
+/// instead of the production 12s, so a test can make a bind that waits on
+/// module startup fail in seconds.
+pub(crate) async fn start_daemon_with_storage_and_bind_budget(budget: Duration) -> TestDaemon {
+    start_daemon_configured(true, None, Some(budget)).await
+}
+
 async fn start_daemon_with(
     with_storage: bool,
     supervisor: Option<subc_daemon::SupervisorHandle>,
+) -> TestDaemon {
+    start_daemon_configured(with_storage, supervisor, None).await
+}
+
+async fn start_daemon_configured(
+    with_storage: bool,
+    supervisor: Option<subc_daemon::SupervisorHandle>,
+    bind_budget: Option<Duration>,
 ) -> TestDaemon {
     let temp_dir = unique_temp_dir("engram-e2e-daemon");
     std::fs::create_dir_all(&temp_dir).unwrap();
@@ -115,6 +130,9 @@ async fn start_daemon_with(
     }
     if let Some(supervisor) = supervisor {
         control = control.with_supervisor(supervisor);
+    }
+    if let Some(budget) = bind_budget {
+        control = control.with_route_bind_relay_timeout(budget);
     }
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
     let forwarding = router.forwarding();
@@ -189,7 +207,7 @@ impl ModuleLog {
     }
 }
 
-fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
+pub(crate) fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
     spawn_engram_module_with(subc_connection_file, None)
 }
 
@@ -218,15 +236,33 @@ fn spawn_engram_module_with(subc_connection_file: &Path, log: Option<&ModuleLog>
     ModuleProcess { child }
 }
 
+/// Wait until `module_id` is registered AND has declared itself ready for new
+/// routes, which is the daemon's own admission signal for `route.open`.
+///
+/// Registration alone is not enough: the daemon registers engram when it
+/// answers engram's HELLO, but engram then opens and migrates its managed
+/// store before its frame loop reads anything. A route.open sent in that
+/// window was relayed as a route.bind nobody read and, when the store work
+/// outlasted the daemon's 12s bind budget on a loaded machine, failed as
+/// `module_timeout`. Engram now registers as not ready and declares itself
+/// ready once its frame loop runs; until then the daemon refuses route.open
+/// as `module_warming`. A module that never declares readiness (the stub
+/// modules some tests register) reads as ready from registration on.
 pub(crate) async fn wait_for_registration(registry: &Registry, module_id: &str, wait: Duration) {
     let deadline = Instant::now() + wait;
     loop {
-        if registry.get_module(module_id).unwrap().is_some() {
+        let registration = registry.get_module(module_id).unwrap();
+        if registration
+            .as_ref()
+            .is_some_and(|registration| registration.ready)
+        {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "module {module_id} did not register within {wait:?}"
+            "module {module_id} did not register and declare itself ready within {wait:?} \
+             (registered: {}, ready: false)",
+            registration.is_some()
         );
         sleep(Duration::from_millis(20)).await;
     }
@@ -346,7 +382,7 @@ fn store_migration_timeline(stream: &TcpStream, sent_unix: i64) -> String {
     if !path.exists() {
         return format!("store: none at {}", path.display());
     }
-    let read = || -> rusqlite::Result<(i64, i64, i64)> {
+    let read = || -> rusqlite::Result<(i64, Option<i64>, Option<i64>)> {
         let conn = rusqlite::Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -358,14 +394,17 @@ fn store_migration_timeline(stream: &TcpStream, sent_unix: i64) -> String {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
     };
+    let now = unix_now_secs() - sent_unix;
     match read() {
-        Ok((count, first, last)) => format!(
+        Ok((count, Some(first), Some(last))) => format!(
             "store: {count} migrations applied from {:+}s to {:+}s relative to the request \
-             (now {:+}s)",
+             (now {now:+}s)",
             first - sent_unix,
             last - sent_unix,
-            unix_now_secs() - sent_unix,
         ),
+        Ok(_) => format!("store: no migration applied yet (now {now:+}s after the request)"),
+        // A store whose first migration has not committed yet may not even
+        // have the version table.
         Err(error) => format!("store: unreadable at {}: {error}", path.display()),
     }
 }
