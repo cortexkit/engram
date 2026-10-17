@@ -7564,7 +7564,9 @@ fn device_streams_bad_entries_callers_and_offline_real_worker() {
         let mut tampered = original.clone();
         *tampered.last_mut().unwrap() ^= 0x01;
         let wrong_epoch_key = [0x3C; 32];
-        let replacements: [(&str, Option<Vec<u8>>, Option<&str>); 5] = [
+        // (what the case is, the replacement wire or None for a move, the expected invalid reason)
+        type Replacement<'a> = (&'a str, Option<Vec<u8>>, Option<&'a str>);
+        let replacements: [Replacement; 5] = [
             ("a tampered stored wire", Some(tampered), Some("signature_invalid")),
             ("seq 5's wire moved to seq 3", None, Some("metadata_mismatch")),
             ("an entry another member signed for A", Some(craft_stream_entry(&bmk0, account, a_device, &c_key, (head, head_seq), 0, &bmk0, 3, &entries[2])), Some("signature_invalid")),

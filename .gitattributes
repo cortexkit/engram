@@ -1,4 +1,0 @@
-# Slices and workers append rows to the deliberate-break catalogue in parallel.
-# Union keeps both sides' rows on merge; a row both sides edited shows up as a
-# duplicate id, which `ckdev-mutate check` refuses, so nothing merges silently wrong.
-mutations.toml merge=union

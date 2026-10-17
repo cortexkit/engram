@@ -2993,19 +2993,16 @@ expect_message = "a manifest for another cut must be refused verify_failed"
 
 [[control]]
 id = "cut-body-item-count-by-kind"
-guards = "A cut manifest names at least one item and an abort receipt names none"
+guards = "An abort receipt names no items (a manifest may name none, for a sessionless agent)"
 file = "engram-core/src/agent_sync.rs"
-old = '''        CutKind::Manifest if count == 0 => Err(Error::InvalidEncoding),
-        CutKind::Abort if count != 0 => Err(Error::InvalidEncoding),'''
-new = '''        // NON-VACUITY BREAK: any item count for either kind
-        CutKind::Manifest if false && count == 0 => Err(Error::InvalidEncoding),
-        CutKind::Abort if false && count != 0 => Err(Error::InvalidEncoding),'''
+old = '''        CutKind::Abort if count != 0 => Err(Error::InvalidEncoding),'''
+new = '''        CutKind::Abort if false && count != 0 => Err(Error::InvalidEncoding), // NON-VACUITY BREAK'''
 test_file = "engram-core/src/agent_sync.rs"
 runner = "cargo"
 package = "engram-core"
 target = "--lib"
 select = "expected"
-expect_red = ["agent_sync::tests::cut_abort_receipts_name_no_items_and_manifests_name_some"]
+expect_red = ["agent_sync::tests::cut_abort_receipts_name_no_items_and_manifests_may_name_none"]
 expect_message = "a manifest must name at least one item"
 
 [[control]]
@@ -6215,19 +6212,6 @@ new = '''    // NON-VACUITY BREAK: refuse an empty list again.
         return Err(refusal("invalid_request"));
     }
 '''
-# Device streams through the module and a real Worker. Each control below
-# breaks one rule in engram-module/src/device_streams.rs (caller admission,
-# writer signer binding, missing-key page cut, gap reporting, heads history)
-# and must redden the cloud_v2 device_streams_* test that drives that rule
-# through a real daemon route and a real Worker.
-[[control]]
-id = "module-stream-real-worker-scoped-bind"
-guards = "A scoped magic-context bind on a real daemon route is refused caller_forbidden before any stream op runs"
-file = "engram-module/src/device_streams.rs"
-old = '''!scoped
-        && matches!'''
-new = '''(!scoped || true) // NON-VACUITY BREAK
-        && matches!'''
 test_file = "engram-module/tests/it/cloud_v2.rs"
 runner = "command"
 command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
@@ -6248,6 +6232,25 @@ target = "--bin ck-engram"
 select = "expected"
 expect_red = ["agent_sync::tests::agent_sync_refusals_name_the_unknown_method_or_missing_field"]
 expect_message = "unknown-method refusal names the method and service"
+
+
+# Device streams through the module and a real Worker. Each control below
+# breaks one rule in engram-module/src/device_streams.rs (caller admission,
+# writer signer binding, missing-key page cut, gap reporting, heads history)
+# and must redden the cloud_v2 device_streams_* test that drives that rule
+# through a real daemon route and a real Worker.
+[[control]]
+id = "module-stream-real-worker-scoped-bind"
+guards = "A scoped magic-context bind on a real daemon route is refused caller_forbidden before any stream op runs"
+file = "engram-module/src/device_streams.rs"
+old = '''!scoped
+        && matches!'''
+new = '''(!scoped || true) // NON-VACUITY BREAK
+        && matches!'''
+test_file = "engram-module/tests/it/cloud_v2.rs"
+runner = "command"
+command = ["python3", "scripts/mutation-test.py", "engram-module", "--test", "it", "{test}"]
+test_count_pattern = "mutation-test: executed {count} test(s)"
 expect_red = ["cloud_v2::device_streams_bad_entries_callers_and_offline_real_worker"]
 expect_message = "stream.append unexpectedly succeeded"
 
