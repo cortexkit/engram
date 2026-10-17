@@ -182,27 +182,34 @@ impl Context<'_> {
     ) -> Result<Value> {
         let stable = self.stable()?;
         if method == "record.read_many" {
-            let subjects = params["subjects"].as_array().ok_or_else(invalid)?;
+            let subjects = params["subjects"]
+                .as_array()
+                .ok_or_else(|| invalid_field("subjects"))?;
             if !(1..=64).contains(&subjects.len()) {
-                return Err(invalid());
+                return Err(invalid_field("subjects"));
             }
             let rows = subjects
                 .iter()
                 .map(|subject| {
-                    let subject = record_subject(subject.as_str().ok_or_else(invalid)?)?;
+                    let subject = record_subject(
+                        subject.as_str().ok_or_else(|| invalid_field("subjects"))?,
+                        "subjects",
+                    )?;
                     Ok(stable.record_row_key(&subject))
                 })
                 .collect::<Result<Vec<_>>>()?;
             return self.record_reads(transport, &rows, true);
         }
-        let subject = record_subject(text(params, "subject")?)?;
+        let subject = record_subject(text(params, "subject")?, "subject")?;
         let row = stable.record_row_key(&subject);
         if method == "record.read" {
             return self.record_reads(transport, &[row], false);
         }
         let write_id = id(params, "write_id")?;
         let expected_version = number(params, "expected_version")?;
-        let version = expected_version.checked_add(1).ok_or_else(invalid)?;
+        let version = expected_version
+            .checked_add(1)
+            .ok_or_else(|| invalid_field("expected_version"))?;
         let body = capped(params, "body", limits::RECORD_DATA_CAP)?;
         let digest = stable
             .request_digest(&DigestRequest::Record {
@@ -281,9 +288,9 @@ impl Context<'_> {
     }
 }
 
-fn record_subject(subject: &str) -> Result<RecordSubject> {
+fn record_subject(subject: &str, field: &str) -> Result<RecordSubject> {
     RecordSubject::parse(subject).map_err(|e| match e {
-        wire::Error::InvalidSubject => invalid(),
+        wire::Error::InvalidSubject => invalid_field(field),
         e => crypto(e),
     })
 }
@@ -300,7 +307,7 @@ impl Context<'_> {
                 json!({"row_keys": row_keys.iter().map(|row| hex(row)).collect::<Vec<_>>()});
             transport.request(
                 "record/read_many",
-                Some(serde_json::to_vec(&payload).map_err(|_| invalid())?),
+                Some(serde_json::to_vec(&payload).map_err(|_| invalid_field("subjects"))?),
             )
         } else {
             transport.request(&format!("record/{}", hex(&row_keys[0])), None)

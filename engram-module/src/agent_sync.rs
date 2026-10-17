@@ -34,8 +34,43 @@ fn refusal(code: &str) -> Value {
     json!({"error":code})
 }
 use crate::hex_bytes as hex;
-fn invalid() -> Value {
-    refusal("invalid_request")
+/// `invalid_request` for a missing or malformed parameter; `field` names it
+/// (dotted for a nested field, such as `entry.kind`) and lands in the reply's
+/// `detail.field`.
+pub(crate) fn invalid_field(field: &str) -> Value {
+    json!({"error":"invalid_request","message":format!("parameter {field} is missing or malformed"),"field":field})
+}
+/// `invalid_request` for a method `service` does not serve. Callers that send a
+/// method to the wrong service (for example `cut.seal` to `agent-sync`, which
+/// `session-door` serves) see both names in the reply's `detail`.
+pub(crate) fn unknown_method(service: &str, method: &str) -> Value {
+    json!({"error":"invalid_request","message":format!("service {service} does not serve method {method}"),"method":method,"service":service})
+}
+/// The same refusal for a field of a cloud reply rather than of the caller's
+/// request; `detail.source` says so, so a caller does not hunt for the field
+/// in its own parameters.
+fn from_reply(mut error: Value) -> Value {
+    if error["error"] == "invalid_request" {
+        let field = error["field"].as_str().unwrap_or("reply").to_owned();
+        error["message"] = json!(format!("the cloud reply's {field} is missing or malformed"));
+        error["source"] = json!("cloud_reply");
+    }
+    error
+}
+/// Name the parent of a nested parameter: `kind` inside `entry` becomes
+/// `entry.kind`, both in `field` and in the message.
+fn nested(parent: &str) -> impl Fn(Value) -> Value + '_ {
+    move |mut error| {
+        if let Some(field) = error["field"].as_str().map(str::to_owned) {
+            let full = format!("{parent}.{field}");
+            if error["error"] == "invalid_request" {
+                error = invalid_field(&full);
+            } else {
+                error["field"] = json!(full);
+            }
+        }
+        error
+    }
 }
 fn crypto(error: wire::Error) -> Value {
     match error {
@@ -48,10 +83,10 @@ fn crypto(error: wire::Error) -> Value {
     }
 }
 fn number(v: &Value, field: &str) -> Result<u64> {
-    v[field].as_u64().ok_or_else(invalid)
+    v[field].as_u64().ok_or_else(|| invalid_field(field))
 }
 fn text<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
-    v[field].as_str().ok_or_else(invalid)
+    v[field].as_str().ok_or_else(|| invalid_field(field))
 }
 fn bytes(v: &Value, field: &str) -> Result<Vec<u8>> {
     let s = text(v, field)?;
@@ -59,12 +94,14 @@ fn bytes(v: &Value, field: &str) -> Result<Vec<u8>> {
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err(invalid());
+        return Err(invalid_field(field));
     }
-    crate::hex_decode(s).ok_or_else(invalid)
+    crate::hex_decode(s).ok_or_else(|| invalid_field(field))
 }
 fn id(v: &Value, field: &str) -> Result<[u8; 16]> {
-    bytes(v, field)?.try_into().map_err(|_| invalid())
+    bytes(v, field)?
+        .try_into()
+        .map_err(|_| invalid_field(field))
 }
 fn capped(v: &Value, field: &str, cap: usize) -> Result<Vec<u8>> {
     let b = bytes(v, field)?;
@@ -285,19 +322,13 @@ impl Context<'_> {
                 let expected_head = number(params, "expected_head")?;
                 let id = id(params, "entry_id")?;
                 let entry = Entry {
-                    kind: match text(&params["entry"], "kind")? {
+                    kind: match text(&params["entry"], "kind").map_err(nested("entry"))? {
                         "change" => EntryKind::Change,
                         "snapshot" => EntryKind::Snapshot,
-                        _ => return Err(invalid()),
+                        _ => return Err(invalid_field("entry.kind")),
                     },
-                    data: capped(&params["entry"], "data", limits::ENTRY_DATA_CAP).map_err(
-                        |mut e| {
-                            if e["error"] == "too_large" {
-                                e["field"] = json!("entry.data");
-                            }
-                            e
-                        },
-                    )?,
+                    data: capped(&params["entry"], "data", limits::ENTRY_DATA_CAP)
+                        .map_err(nested("entry"))?,
                 };
                 let digest = self
                     .stable()?
@@ -322,7 +353,9 @@ impl Context<'_> {
                     Header::Log {
                         common: self.common()?,
                         entry_id: id,
-                        position: expected_head.checked_add(1).ok_or_else(invalid)?,
+                        position: expected_head
+                            .checked_add(1)
+                            .ok_or_else(|| invalid_field("expected_head"))?,
                     },
                     &entry,
                     &self
@@ -344,20 +377,22 @@ impl Context<'_> {
                         .encode(),
                     ),
                 )?;
-                Ok(json!({"position":number(&reply,"position")?}))
+                Ok(json!({"position":number(&reply,"position").map_err(from_reply)?}))
             }
             "identity_log.read" => {
                 let after = number(params, "after")?;
                 let limit = number(params, "limit")?;
                 if !(1..=limits::PAGE_ENTRIES_CAP as u64).contains(&limit) {
-                    return Err(invalid());
+                    return Err(invalid_field("limit"));
                 }
                 let reply = transport
                     .request(&format!("identity-log?after={after}&limit={limit}"), None)?;
                 let chain = transport.chain()?;
                 let mut entries = Vec::new();
                 let mut previous = after;
-                let rows = reply["entries"].as_array().ok_or_else(invalid)?;
+                let rows = reply["entries"]
+                    .as_array()
+                    .ok_or_else(|| from_reply(invalid_field("entries")))?;
                 if rows.len() > limit as usize {
                     return Err(refusal("verify_failed"));
                 }
@@ -373,8 +408,9 @@ impl Context<'_> {
                 let decoded = rows
                     .iter()
                     .map(|row| {
-                        let position = number(row, "position")?;
+                        let position = number(row, "position").map_err(from_reply)?;
                         let envelope = bytes(row, "envelope")
+                            .map_err(from_reply)
                             .and_then(|wire| Envelope::decode_log(&wire).map_err(crypto))
                             .map_err(with_position(position));
                         Ok((position, envelope))
@@ -402,7 +438,10 @@ impl Context<'_> {
                             return Err(refusal("verify_failed"));
                         };
                         if *signed != position
-                            || position != previous.checked_add(1).ok_or_else(invalid)?
+                            || position
+                                != previous
+                                    .checked_add(1)
+                                    .ok_or_else(|| invalid_field("after"))?
                         {
                             return Err(refusal("verify_failed"));
                         }
@@ -420,7 +459,7 @@ impl Context<'_> {
                     entries.push(decode().map_err(with_position(position))?);
                     previous = position;
                 }
-                let head = number(&reply, "head")?;
+                let head = number(&reply, "head").map_err(from_reply)?;
                 if !entries.is_empty() && head < previous {
                     return Err(refusal("verify_failed"));
                 }
@@ -429,7 +468,7 @@ impl Context<'_> {
             "record.read" | "record.read_many" | "record.cas" => {
                 self.record(transport, method, params, prepared)
             }
-            _ => Err(invalid()),
+            _ => Err(unknown_method(SERVICE_ID, method)),
         }
     }
 }
@@ -459,6 +498,14 @@ fn cloud_error(error: crate::cloud::CloudError) -> Value {
             if value["error"].as_str().is_some_and(|code| {
                 REFUSALS.contains(&code) || matches!(code, "id_reused" | "not_found")
             }) {
+                // The cloud's own malformed-request refusal names no caller
+                // parameter; say where it came from instead of passing it on bare.
+                if value["error"] == "invalid_request" && value.get("field").is_none() {
+                    let mut value = value;
+                    value["message"] = json!("the cloud refused the request as malformed");
+                    value["source"] = json!("cloud");
+                    return value;
+                }
                 return value;
             }
         }
@@ -571,7 +618,7 @@ pub(crate) fn cut_write(
         let digest = if kind == wire::CutKind::Abort {
             [0; 32]
         } else {
-            engram_core::cut::items_digest(items).map_err(|_| invalid())?
+            engram_core::cut::items_digest(items).map_err(|_| invalid_field("items"))?
         };
         transport.request(
             &format!("cut/{}", hex(&cut_id)),
@@ -620,7 +667,7 @@ fn cut_cloud<T>(
 impl Context<'_> {
     fn read_cut(&self, transport: &dyn Transport, id: [u8; 16]) -> Result<wire::CutBody> {
         let reply = transport.request(&format!("cut/{}", hex(&id)), None)?;
-        let envelope = wire::Envelope::decode_cut(&bytes(&reply, "envelope")?)
+        let envelope = wire::Envelope::decode_cut(&bytes(&reply, "envelope").map_err(from_reply)?)
             .map_err(|_| refusal("verify_failed"))?;
         let chain = transport.chain()?;
         let heads = BTreeSet::from([self.ks.control_head, envelope.header.common().control_head]);
@@ -668,6 +715,8 @@ pub fn is_target(target: &subc_protocol::RouteTarget) -> bool {
 /// (`head` on `head_moved`, `field` and `cap` on `too_large`, ...) go under
 /// `detail`: `ErrorBody` has no catch-all, so a client decoding it would
 /// silently drop them at top level.
+/// A string `message` becomes the body's human-readable `message`; without
+/// one, the message repeats the code.
 pub(crate) fn error_body(error: Value) -> Value {
     let mut fields = match error {
         Value::Object(fields) => fields,
@@ -677,8 +726,16 @@ pub(crate) fn error_body(error: Value) -> Value {
         Some(Value::String(code)) => code,
         _ => "unavailable".to_owned(),
     };
+    let message = match fields.remove("message") {
+        Some(Value::String(message)) => message,
+        Some(other) => {
+            fields.insert("message".into(), other);
+            code.clone()
+        }
+        None => code.clone(),
+    };
     let body = subc_protocol::ErrorBody {
-        message: code.clone(),
+        message,
         code,
         detail: (!fields.is_empty()).then_some(Value::Object(fields)),
     };
@@ -701,7 +758,7 @@ pub async fn serve(
             if binding.epoch == frame.header.epoch
                 && !METHODS.contains(&request.method.as_str()) =>
         {
-            Err(invalid())
+            Err(unknown_method(SERVICE_ID, &request.method))
         }
         (Some(binding), Some(request))
             if binding.epoch == frame.header.epoch
@@ -1094,6 +1151,85 @@ mod tests {
             "refusal cannot also produce a result"
         );
     }
+    #[tokio::test]
+    async fn agent_sync_refusals_name_the_unknown_method_or_missing_field() {
+        let state = std::sync::Arc::new(crate::EngramState::default());
+        state.agent_routes.lock().unwrap().insert(
+            9,
+            Binding {
+                kind: BindingKind::AgentSync,
+                epoch: 1,
+                principal: Some(subc_protocol::Principal::Reserved {
+                    module_id: "entorhinal".into(),
+                }),
+                scoped: false,
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        // A cut call sent here instead of to session-door is the case this
+        // refusal exists for: the reply must name both the method and the
+        // service that does not serve it.
+        for method in ["cut.seal", "session.read", "stream.append"] {
+            let frame = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+                9,
+                1,
+                44,
+                serde_json::to_vec(
+                    &json!({"method":method,"params":{"cutId":hex(&[1;16]),"items":[]}}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            serve(frame, &tx, &state).await.unwrap();
+            let reply = rx.try_recv().expect("unknown method receives a refusal");
+            assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+            let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(
+                error.detail,
+                Some(json!({"method":method,"service":"agent-sync"})),
+                "unknown-method refusal names the method and service"
+            );
+            assert!(error.message.contains(method), "{}", error.message);
+        }
+        let f = Fixture::new();
+        let stub = Stub {
+            chain: &f.chain,
+            request: Box::new(|_, _| panic!("an invalid request reached the network")),
+        };
+        for (method, params, field) in [
+            ("record.read", json!({}), "subject"),
+            ("record.read_many", json!({"subjects":[]}), "subjects"),
+            ("identity_log.read", json!({"after":0}), "limit"),
+            ("identity_log.read", json!({"after":0,"limit":0}), "limit"),
+            (
+                "identity_log.append",
+                json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"other","data":"00"}}),
+                "entry.kind",
+            ),
+            (
+                "identity_log.append",
+                json!({"expected_head":0,"entry_id":hex(&[1;16]),"entry":{"kind":"change"}}),
+                "entry.data",
+            ),
+            (
+                "record.cas",
+                json!({"subject":"agent:a","expected_version":0,"body":"00"}),
+                "write_id",
+            ),
+        ] {
+            let error = error_body(f.context().execute(&stub, method, &params).unwrap_err());
+            assert_eq!(error["code"], "invalid_request", "{method} {params}");
+            assert_eq!(error["detail"], json!({"field":field}), "{method} {params}");
+            assert!(
+                error["message"].as_str().unwrap().contains(field),
+                "{method}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn decoded_caps_before_network_io() {
         let f = Fixture::new();

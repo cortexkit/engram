@@ -1264,6 +1264,13 @@ pub struct CutRow {
     pub failure: Option<String>,
     pub handoff: BTreeMap<String, String>,
     pub takeover: BTreeMap<String, String>,
+    /// Set by the first `cut.handoff`. `handoff` alone cannot say whether a
+    /// handoff ran for a cut that names no containers (its map stays empty),
+    /// so status and abort read this instead. Rows written before the field
+    /// existed always named at least one container, so `false` is correct
+    /// for them: their non-empty `handoff` map already records the start.
+    #[serde(default)]
+    pub handoff_started: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4319,7 +4326,7 @@ impl EngramStore {
                 let running = engram_core::session_index::RunningSha256::from_parts(chaining.try_into().map_err(|_| index_error("bad chaining"))?, &tail, item.end_offset).ok_or_else(|| index_error("bad running hash"))?;
                 if running.finish() != item.digest { return Ok(fail("cut_digest_mismatch")); }
             }
-            let row = CutRow { cut_id: id, items: encoded.clone(), digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new() };
+            let row = CutRow { cut_id: id, items: encoded.clone(), digest, author, local: true, state: CutState::Pending, publish_sent: false, fenced: true, abort_requested: false, failure: None, handoff: BTreeMap::new(), takeover: BTreeMap::new(), handoff_started: false };
             cut_save(conn, &row)?;
             for item in items { conn.execute("INSERT OR IGNORE INTO session_cut_containers(cut_id,session_ref) VALUES(?1,?2)", params![id,item.session_ref])?; }
             Ok(CutOutcome::Row(row))
@@ -4385,7 +4392,7 @@ impl EngramStore {
             if !row.local {
                 return Ok(CutOutcome::refused("not_found"));
             }
-            if !row.handoff.is_empty() {
+            if row.handoff_started || !row.handoff.is_empty() {
                 return Ok(CutOutcome::refused("cut_handoff_started"));
             }
             for item in cut_items(&row)? {
@@ -4436,7 +4443,7 @@ impl EngramStore {
                     conn.execute("INSERT INTO session_handed_off(session_ref,cut_id) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id",params![item.session_ref,id])?;
                 }
             }
-            row.fenced = false; cut_save(conn,&row)?;
+            row.handoff_started = true; row.fenced = false; cut_save(conn,&row)?;
             Ok(CutOutcome::Row(row))
         })
     }
@@ -4481,6 +4488,7 @@ impl EngramStore {
                 failure: None,
                 handoff: BTreeMap::new(),
                 takeover,
+                handoff_started: false,
             };
             cut_save(conn, &row)?;
             Ok(CutOutcome::Row(row))
@@ -6563,6 +6571,65 @@ mod tests {
             "an old completed handoff must not re-latch after accept"
         );
         assert_eq!(s.session_stream_offsets([1; 16]).unwrap()["reserved:mc"], 3);
+    }
+
+    #[test]
+    fn empty_cut_lifecycle_seals_hands_off_and_refuses_late_abort() {
+        let (dir, s) = store();
+        let empty = cut_row(s.seal_session_cut([5; 16], &[], [2; 16]).unwrap());
+        assert_eq!(empty.state, CutState::Pending);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.digest, engram_core::cut::items_digest(&[]).unwrap());
+        assert_eq!(
+            cut_row(s.seal_session_cut([5; 16], &[], [2; 16]).unwrap()),
+            empty,
+            "an empty reseal is idempotent"
+        );
+        let item = cut_fixture(&s, [1; 16]);
+        assert_eq!(
+            cut_code(
+                s.seal_session_cut([5; 16], std::slice::from_ref(&item), [2; 16])
+                    .unwrap()
+            ),
+            "id_reused",
+            "items for an empty cut's id must be id_reused"
+        );
+        assert_eq!(
+            s.session_cut_fence([1; 16]).unwrap(),
+            None,
+            "an empty cut fences no container"
+        );
+        assert!(cut_row(s.prepare_session_cut([5; 16], true).unwrap()).publish_sent);
+        s.resolve_session_cut([5; 16], CutState::Published, None)
+            .unwrap();
+        let handed = cut_row(s.start_cut_handoff([5; 16]).unwrap());
+        assert!(handed.handoff.is_empty() && handed.handoff_started && !handed.fenced);
+        assert_eq!(
+            cut_code(s.abort_session_cut([5; 16]).unwrap()),
+            "cut_handoff_started",
+            "abort after an empty cut's handoff must be refused like any other"
+        );
+        // Abort before handoff, on a separate empty cut that published.
+        s.seal_session_cut([6; 16], &[], [2; 16]).unwrap();
+        s.prepare_session_cut([6; 16], true).unwrap();
+        s.resolve_session_cut([6; 16], CutState::Published, None)
+            .unwrap();
+        let aborted = cut_row(s.abort_session_cut([6; 16]).unwrap());
+        assert_eq!(aborted.state, CutState::Published);
+        assert!(aborted.abort_requested && !aborted.handoff_started);
+        // A cut aborted before its manifest was reserved never publishes.
+        s.seal_session_cut([4; 16], &[], [2; 16]).unwrap();
+        assert_eq!(
+            cut_row(s.abort_session_cut([4; 16]).unwrap()).state,
+            CutState::Aborted
+        );
+        // The receiver records an empty incoming cut with no takeover jobs.
+        let incoming = cut_row(s.start_cut_takeover([3; 16], &[], [7; 16]).unwrap());
+        assert!(!incoming.local && incoming.takeover.is_empty());
+        assert!(s.accept_cut_containers(&[]).unwrap().is_empty());
+        drop(s);
+        let s = EngramStore::open(&descriptor_at(&dir)).unwrap();
+        assert_eq!(s.session_cut([5; 16]).unwrap(), Some(handed));
     }
 
     #[test]

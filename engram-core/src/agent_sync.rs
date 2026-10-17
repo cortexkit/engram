@@ -399,8 +399,12 @@ pub fn open_log(
     r.end()?;
     Ok(Entry { kind, data })
 }
-/// The plaintext of a cut envelope. A manifest names 1..=`cut::MAX_ITEMS`
-/// items; an abort receipt names none.
+/// The plaintext of a cut envelope. A manifest names 0..=`cut::MAX_ITEMS`
+/// items; an abort receipt names none. An empty manifest is a valid cut: an
+/// agent with no sessions still moves, and its manifest records that nothing
+/// had to travel. The header's kind, not the item count, tells the two apart,
+/// and the worker receipt digest differs too (SHA-256 of the empty encoding for
+/// an empty manifest, all zero for an abort).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutBody {
     /// Roster pseudonym of the device that sealed the cut.
@@ -410,7 +414,6 @@ pub struct CutBody {
 
 fn check_cut_items(kind: CutKind, count: usize) -> Result<(), Error> {
     match kind {
-        CutKind::Manifest if count == 0 => Err(Error::InvalidEncoding),
         CutKind::Abort if count != 0 => Err(Error::InvalidEncoding),
         _ => Ok(()),
     }
@@ -1475,7 +1478,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_abort_receipts_name_no_items_and_manifests_name_some() {
+    fn cut_abort_receipts_name_no_items_and_manifests_may_name_none() {
         let id = [0x41; 16];
         let abort = CutBody {
             author: [10; 16],
@@ -1484,15 +1487,38 @@ mod tests {
         let sealed =
             seal_cut(cut_header(id, CutKind::Abort), &abort, &[11; 32], &signer()).unwrap();
         assert_eq!(open_cut(&sealed, &id, |_| Some([11; 32])).unwrap(), abort);
+        // An agent with no sessions moves with an empty manifest. It round-trips
+        // and stays distinct from an abort receipt through the header's kind.
+        let empty = seal_cut(
+            cut_header(id, CutKind::Manifest),
+            &abort,
+            &[11; 32],
+            &signer(),
+        )
+        .expect("an empty manifest is a valid cut");
+        assert_eq!(open_cut(&empty, &id, |_| Some([11; 32])).unwrap(), abort);
+        assert!(matches!(
+            empty.header,
+            Header::Cut {
+                kind: CutKind::Manifest,
+                ..
+            }
+        ));
+        let wire = CutRequest {
+            digest: crate::cut::items_digest(&[]).unwrap(),
+            envelope: empty,
+        }
+        .encode();
+        let decoded = CutRequest::decode(&wire).unwrap();
+        assert_ne!(
+            decoded.digest, [0; 32],
+            "an empty manifest's receipt digest must differ from an abort's"
+        );
         assert_eq!(
-            seal_cut(
-                cut_header(id, CutKind::Manifest),
-                &abort,
-                &[11; 32],
-                &signer()
-            ),
-            Err(Error::InvalidEncoding),
-            "a manifest must name at least one item"
+            open_cut(&decoded.envelope, &id, |_| Some([11; 32]))
+                .unwrap()
+                .items,
+            vec![]
         );
         assert_eq!(
             seal_cut(

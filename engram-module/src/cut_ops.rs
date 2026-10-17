@@ -2,6 +2,7 @@
 //! session containers between devices using engram's session upload and lease
 //! machinery.
 
+use crate::agent_sync::{invalid_field, unknown_method};
 use crate::{agent_sync, session, EngramState};
 use engram_core::{
     agent_sync::{CutBody, CutKind},
@@ -27,6 +28,11 @@ fn store(state: &EngramState) -> Result<&EngramStore> {
 fn row(outcome: CutOutcome) -> Result<CutRow> {
     match outcome {
         CutOutcome::Row(row) => Ok(row),
+        CutOutcome::Refused { code, .. } if code == "invalid_request" => {
+            // The store refuses `invalid_request` only for a takeover of a cut
+            // this device sealed; name the parameter that pointed at it.
+            Err(sealed_here())
+        }
         CutOutcome::Refused {
             code,
             session_ref,
@@ -37,11 +43,25 @@ fn row(outcome: CutOutcome) -> Result<CutRow> {
         ),
     }
 }
+/// `cut.takeover` and `cut.accept` take a cut another device sealed.
+fn sealed_here() -> Value {
+    let mut error = invalid_field("cutId");
+    error["message"] =
+        json!("this device sealed the cut; cut.takeover and cut.accept take a cut sealed by another device");
+    error
+}
 fn id(params: &Value) -> Result<[u8; 16]> {
     params["cutId"]
         .as_str()
         .and_then(engram_core::wire_hex::decode)
-        .ok_or_else(|| refusal("invalid_request"))
+        .ok_or_else(|| invalid_field("cutId"))
+}
+/// `invalid_request` for one field of `items[index]`, in the same shape the
+/// device-streams service uses for a bad entry: `field` plus `index`.
+fn item_field(index: usize, field: &str) -> Value {
+    let mut error = invalid_field(&format!("items.{field}"));
+    error["index"] = json!(index);
+    error
 }
 fn items(row: &CutRow) -> Result<Vec<CutItem>> {
     cut::decode_items(&row.items).map_err(storage)
@@ -49,57 +69,68 @@ fn items(row: &CutRow) -> Result<Vec<CutItem>> {
 fn parse_items(params: &Value) -> Result<Vec<CutItem>> {
     let raw = params["items"]
         .as_array()
-        .ok_or_else(|| refusal("invalid_request"))?;
+        .ok_or_else(|| invalid_field("items"))?;
     if raw.len() > cut::MAX_ITEMS {
         return Err(refusal("too_large"));
     }
-    if raw.is_empty() {
-        return Err(refusal("invalid_request"));
-    }
+    // An empty list is a valid cut: an agent with no sessions still moves,
+    // and its manifest records that nothing had to travel.
     let parsed = raw
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(index, v)| {
             let stream = v["stream"]
                 .as_str()
-                .ok_or_else(|| refusal("invalid_request"))?;
+                .ok_or_else(|| item_field(index, "stream"))?;
             let module = stream
                 .strip_prefix("reserved:")
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| refusal("invalid_request"))?;
+                .ok_or_else(|| item_field(index, "stream"))?;
             // Cut items name reserved streams belonging to module identities, so
             // their labels must use module-ID syntax rather than arbitrary stream names.
             if !module
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             {
-                return Err(refusal("invalid_request"));
+                return Err(item_field(index, "stream"));
             }
             Ok(CutItem {
                 session_ref: v["sessionRef"]
                     .as_str()
                     .and_then(engram_core::wire_hex::decode)
-                    .ok_or_else(|| refusal("invalid_request"))?,
+                    .ok_or_else(|| item_field(index, "sessionRef"))?,
                 stream: stream.into(),
                 end_offset: v["endOffset"]
                     .as_u64()
-                    .ok_or_else(|| refusal("invalid_request"))?,
+                    .ok_or_else(|| item_field(index, "endOffset"))?,
                 digest: v["digest"]
                     .as_str()
                     .and_then(engram_core::wire_hex::decode)
-                    .ok_or_else(|| refusal("invalid_request"))?,
+                    .ok_or_else(|| item_field(index, "digest"))?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     cut::encode_items(&parsed).map_err(|e| match e {
         cut::CutItemError::Duplicate { .. } => refusal("cut_item_duplicate"),
         cut::CutItemError::TooLarge => refusal("too_large"),
-        _ => refusal("invalid_request"),
+        cut::CutItemError::InvalidStream { stream } => {
+            let index = parsed.iter().position(|i| i.stream == stream).unwrap_or(0);
+            item_field(index, "stream")
+        }
+        cut::CutItemError::InvalidEncoding => invalid_field("items"),
     })?;
     Ok(parsed)
 }
-fn progress(values: &BTreeMap<String, String>, takeover: bool) -> Value {
+/// `started` says whether the handoff or takeover has run. A cut naming no
+/// containers has no per-container rows, so once started it is already done:
+/// there is nothing to latch, fold, cover or take.
+fn progress(values: &BTreeMap<String, String>, takeover: bool, started: bool) -> Value {
     if values.is_empty() {
-        return json!({"state":"not_started"});
+        return json!({"state":match (started, takeover) {
+            (false, _) => "not_started",
+            (true, true) => "taken",
+            (true, false) => "released",
+        }});
     }
     if let Some((session, code)) = values.iter().find(|(_, v)| v.starts_with("failed:")) {
         return json!({"state":"failed","sessionRef":session,"code":code.trim_start_matches("failed:")});
@@ -119,10 +150,12 @@ fn status(row: &CutRow) -> Value {
         result["handoff"] = if row.abort_requested || row.state == CutState::Aborted {
             json!({"state":"aborted"})
         } else {
-            progress(&row.handoff, false)
+            progress(&row.handoff, false, row.handoff_started)
         };
     } else {
-        result["takeover"] = progress(&row.takeover, true);
+        // Only `cut.takeover` writes a row for a cut sealed elsewhere, so the
+        // row's existence means the takeover started.
+        result["takeover"] = progress(&row.takeover, true, true);
     }
     if let Some(failure) = &row.failure {
         result["failure"] =
@@ -152,18 +185,18 @@ fn incoming(state: &EngramState, id: [u8; 16]) -> Result<CutBody> {
         .map_err(storage)?
         .filter(|r| r.local)
     {
-        return Err(refusal(if row.state == CutState::Published {
-            "invalid_request"
+        return Err(if row.state == CutState::Published {
+            sealed_here()
         } else {
-            "cut_not_published"
-        }));
+            refusal("cut_not_published")
+        });
     }
     let body = agent_sync::cut_read(state, id)?;
     if state
         .enrollment()
         .is_some_and(|ks| ks.device_pseudonym == body.author)
     {
-        return Err(refusal("invalid_request"));
+        return Err(sealed_here());
     }
     Ok(body)
 }
@@ -207,7 +240,7 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             let row = row(store
                 .start_cut_takeover(id, &body.items, body.author)
                 .map_err(storage)?)?;
-            let result = progress(&row.takeover, true);
+            let result = progress(&row.takeover, true, true);
             Ok(
                 json!({"takeover":result["state"],"sessionRef":result["sessionRef"],"code":result["code"]}),
             )
@@ -217,7 +250,7 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             let lifted = store.accept_cut_containers(&body.items).map_err(storage)?;
             Ok(json!({"lifted":lifted.iter().map(crate::hex16).collect::<Vec<_>>()}))
         }
-        _ => Err(refusal("invalid_request")),
+        _ => Err(unknown_method(crate::session_door::SERVICE_ID, method)),
     }
 }
 
@@ -797,18 +830,28 @@ mod tests {
         );
         let mut bad = item.clone();
         bad["stream"] = json!("host");
+        let bad_item =
+            crate::agent_sync::error_body(parse_items(&json!({"items":[bad]})).unwrap_err());
+        assert_eq!(bad_item["code"], "invalid_request");
         assert_eq!(
-            parse_items(&json!({"items":[bad]})).unwrap_err()["error"],
-            "invalid_request"
+            bad_item["detail"],
+            json!({"field":"items.stream","index":0})
         );
         assert_eq!(parse_items(&json!({"items":[item]})).unwrap().len(), 1);
+        assert_eq!(
+            parse_items(&json!({"items":[]})).unwrap(),
+            vec![],
+            "an empty item list is a valid cut"
+        );
+        let missing = crate::agent_sync::error_body(parse_items(&json!({})).unwrap_err());
+        assert_eq!(missing["detail"], json!({"field":"items"}));
         let progress_rows = BTreeMap::from([
             ("a".into(), "released".into()),
             ("b".into(), "taken_over".into()),
         ]);
-        assert_eq!(progress(&progress_rows, false)["state"], "taken_over");
+        assert_eq!(progress(&progress_rows, false, true)["state"], "taken_over");
         assert_eq!(
-            progress(&BTreeMap::from([("a".into(), "taken".into())]), true)["state"],
+            progress(&BTreeMap::from([("a".into(), "taken".into())]), true, true)["state"],
             "taken"
         );
         state
@@ -829,6 +872,52 @@ mod tests {
                 "invalid_request"
             );
         }
+    }
+
+    #[test]
+    fn empty_cut_status_reaches_released_and_taken_without_containers() {
+        let (_dir, store, _) = fixture();
+        const EMPTY: [u8; 16] = [5; 16];
+        let sealed = row(store.seal_session_cut(EMPTY, &[], [2; 16]).unwrap()).unwrap();
+        assert_eq!(
+            status(&sealed),
+            json!({"state":"pending","handoff":{"state":"not_started"}})
+        );
+        store.prepare_session_cut(EMPTY, true).unwrap();
+        let published = row(store
+            .resolve_session_cut(EMPTY, CutState::Published, None)
+            .unwrap())
+        .unwrap();
+        assert_eq!(
+            status(&published)["handoff"]["state"],
+            "not_started",
+            "publication alone does not start the handoff"
+        );
+        let state = EngramState {
+            store: Some(store),
+            ..Default::default()
+        };
+        let cut = json!({"cutId":crate::hex16(&EMPTY)});
+        assert_eq!(
+            execute(&state, "reserved:entorhinal", "cut.handoff", &cut).unwrap(),
+            json!({"state":"released"}),
+            "a cut naming no containers is released as soon as handoff runs"
+        );
+        assert_eq!(
+            execute(&state, "reserved:entorhinal", "cut.status", &cut).unwrap(),
+            json!({"state":"published","handoff":{"state":"released"}})
+        );
+        assert_eq!(
+            execute(&state, "reserved:entorhinal", "cut.abort", &cut).unwrap_err()["error"],
+            "cut_handoff_started"
+        );
+        let store = state.store.as_ref().unwrap();
+        let incoming = row(store.start_cut_takeover([6; 16], &[], [7; 16]).unwrap()).unwrap();
+        assert_eq!(
+            status(&incoming),
+            json!({"state":"published","takeover":{"state":"taken"}}),
+            "an incoming cut naming no containers has nothing left to take"
+        );
     }
 
     #[test]

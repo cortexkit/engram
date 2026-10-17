@@ -187,6 +187,56 @@ fn abort_fences_delayed_manifest_mem_sql() {
 }
 
 #[test]
+fn empty_manifest_is_a_receipt_like_any_other_mem_sql() {
+    // A cut naming no items (an agent with no sessions) stores, replays and
+    // reads back like a non-empty one; its digest is SHA-256 of the empty
+    // encoding, so it never collides with an abort's all-zero digest.
+    both(|rows| {
+        let (key, head) = seed(rows);
+        let mut empty = request(&key, head, 9, CutKind::Manifest);
+        empty.digest = items_digest(&[]).unwrap();
+        empty.envelope = agent_sync::seal_cut(
+            empty.envelope.header.clone(),
+            &CutBody {
+                author: [1; 16],
+                items: vec![],
+            },
+            &[5; 32],
+            &key,
+        )
+        .unwrap();
+        assert_ne!(empty.digest, [0; 32]);
+        for replayed in [false, true] {
+            assert_eq!(
+                write(rows, 9, &empty),
+                (
+                    200,
+                    json!({"kind":"manifest", "digest":super::hex(&empty.digest), "replayed":replayed})
+                )
+            );
+        }
+        let nonempty = request(&key, head, 9, CutKind::Manifest);
+        assert_eq!(
+            write(rows, 9, &nonempty),
+            (
+                409,
+                json!({"error":"id_reused", "kind":"manifest", "digest":super::hex(&empty.digest)})
+            ),
+            "different items for an empty cut's id must be id_reused"
+        );
+        assert_eq!(
+            write(rows, 9, &request(&key, head, 9, CutKind::Abort)).0,
+            409,
+            "an abort cannot overwrite an empty manifest"
+        );
+        let (status, value) = read(rows, &[9; 16], Some([2; 16])).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(value["digest"], super::hex(&empty.digest));
+        assert_eq!(value["envelope"], super::hex(&empty.envelope.encode()));
+    });
+}
+
+#[test]
 fn cut_header_route_binding_mem_sql() {
     both(|rows| {
         let (key, head) = seed(rows);

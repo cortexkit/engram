@@ -329,6 +329,14 @@ from the principal the daemon set on the route bind, never from the request,
 so each caller reads and writes only its own stream in a container. A label
 longer than 64 bytes is refused `stream_label_too_long` (`cap: 64`) before any
 row is written. Door refusals carry their extra fields in the error's `detail`.
+Every `invalid_request` says why: a missing or malformed parameter names it as
+`detail.field` (for example `{"field":"cutId"}`; a bad cut item adds its
+`index`, as in `{"field":"items.stream","index":0}`), and a method the door does
+not serve is named with the service as `{"method":"<name>","service":"session-door"}`,
+before any parameter is read. The error's `message` repeats the reason in prose.
+The `agent-sync` and `device-streams` services name an unknown method the same
+way, with their own service id, so a call sent to the wrong service (such as
+`cut.seal` to `agent-sync`) says so.
 
 Door `session.admit {sessionRef, fromOffset, bytes}` appends one record of
 opaque hexadecimal `bytes` and returns `{durableOffset, cloudOffset}`. Each

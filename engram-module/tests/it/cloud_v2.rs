@@ -6023,7 +6023,16 @@ async fn open_door_route(
     root: &std::path::Path,
     consumer: Option<Value>,
 ) -> (u16, u32) {
-    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":"session-door"},"identity":subc_protocol::BindIdentity::new(root,"door-test","session-1")});
+    open_service_route(stream, root, consumer, "session-door").await
+}
+
+async fn open_service_route(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    consumer: Option<Value>,
+    service: &str,
+) -> (u16, u32) {
+    let mut request = json!({"op":"route.open","target":{"kind":"internal_service","module_id":MODULE_ID,"service_id":service},"identity":subc_protocol::BindIdentity::new(root,"door-test","session-1")});
     if let Some(consumer) = consumer {
         request["consumer_identity"] = consumer;
     }
@@ -6363,6 +6372,168 @@ fn cut_two_device_publish_takeover_move_back_and_stale_end_real_worker() {
         assert_eq!(rpc(&mut b_cut,b_cut_route,71,"cut.read",json!({"cutId":hex(&cut_id)})).await["result"]["author"],hex(&bytes::<16>(&a_keys,"device_pseudonym")));
         drop((a_module,b_module,a_mc,a_ent,b_mc,b_ent));
     });
+}
+
+/// An agent with no sessions moves with a cut naming no items. Every step of
+/// the move must work for it against the real Worker: seal and publish on A,
+/// read and status on B, handoff on A, takeover and accept on B, plus retry,
+/// id reuse and abort. The refusals Entorhinal met before empty cuts were
+/// valid (a cut call sent to agent-sync, a missing cutId) must name their
+/// cause on the wire.
+#[test]
+fn cut_zero_item_move_two_device_real_worker() {
+    let _kdf_slot = support::kdf();
+    let _serial = serial();
+    let Some(wrangler) = required_runtime() else {
+        return;
+    };
+    let worker = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account = [0xE5; 16];
+    let client = worker.client_for_account(account).unwrap();
+    let jwt = client.account_jwt().to_owned();
+    let proxy = RecordingProxy::start(worker.base_url()).unwrap();
+    let url = proxy.url();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (a, a_module, mut operator, a_route, a_handle) =
+                open_supervised_engram_for_door().await;
+            let (code, a_keys) =
+                enroll_and_publish_for_recovery(&mut operator, a_route, &a.temp_dir, &url, &jwt)
+                    .await;
+            configure_door_cloud(&a, &url, &jwt);
+            let (a_ent, mut a_cut, a_cut_route) =
+                open_door_participant(&a, &a_handle, "entorhinal").await;
+            let cut_id = [0x91; 16];
+            let cut = json!({"cutId":hex(&cut_id)});
+            let seal = json!({"cutId":hex(&cut_id),"items":[]});
+            // agent-sync serves no cut methods; the refusal says so by name.
+            let identity: Value = serde_json::from_slice(
+                &std::fs::read(a.connection_file_path.with_extension("entorhinal.identity"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut a_sync = support::connect_consumer(&a.connection_file_path).await;
+            let a_sync_route =
+                open_service_route(&mut a_sync, &a.temp_dir, Some(identity), "agent-sync").await;
+            let wrong = rpc_error(&mut a_sync, a_sync_route, 10, "cut.seal", seal.clone()).await;
+            assert_eq!(wrong["code"], "invalid_request");
+            assert_eq!(
+                wrong["detail"],
+                json!({"method":"cut.seal","service":"agent-sync"}),
+                "wrong-service refusal: {wrong}"
+            );
+            let missing =
+                rpc_error(&mut a_cut, a_cut_route, 11, "cut.seal", json!({"items":[]})).await;
+            assert_eq!(missing["code"], "invalid_request");
+            assert_eq!(
+                missing["detail"]["field"], "cutId",
+                "missing cutId refusal: {missing}"
+            );
+            let sealed = rpc(&mut a_cut, a_cut_route, 20, "cut.seal", seal.clone()).await;
+            assert!(
+                matches!(
+                    sealed["result"]["state"].as_str(),
+                    Some("pending" | "published")
+                ),
+                "empty seal: {sealed}"
+            );
+            await_cut(&mut a_cut, a_cut_route, cut_id, "state", "published").await;
+            assert_eq!(
+                rpc(&mut a_cut, a_cut_route, 21, "cut.seal", seal.clone()).await["result"]["state"],
+                "published",
+                "an empty reseal returns the current state"
+            );
+            let changed =
+                json!({"cutId":hex(&cut_id),"items":[cut_item([0x92;16],"reserved:mc",b"")]});
+            assert_eq!(
+                rpc_error(&mut a_cut, a_cut_route, 22, "cut.seal", changed).await["code"],
+                "id_reused"
+            );
+            assert_eq!(
+                rpc(&mut a_cut, a_cut_route, 23, "cut.status", cut.clone()).await["result"],
+                json!({"state":"published","handoff":{"state":"not_started"}})
+            );
+            let (b, b_module, mut b_operator, b_route, b_handle) =
+                open_supervised_engram_for_door().await;
+            let _diagnostics = CutModuleDiagnostics(vec![a_module.clone(), b_module.clone()]);
+            recover_on_fresh_machine(&mut b_operator, b_route, &url, &jwt, account, &code).await;
+            configure_door_cloud(&b, &url, &jwt);
+            let (b_ent, mut b_cut, b_cut_route) =
+                open_door_participant(&b, &b_handle, "entorhinal").await;
+            // Zero items, and no digest anywhere: a cut-bound session.read carries
+            // a digest only for an item the cut names, and this cut names none.
+            assert_eq!(
+                rpc(&mut b_cut, b_cut_route, 30, "cut.read", cut.clone()).await["result"],
+                json!({"author":hex(&bytes::<16>(&a_keys,"device_pseudonym")),"items":[]})
+            );
+            assert_eq!(
+                rpc(&mut b_cut, b_cut_route, 31, "cut.status", cut.clone()).await["result"],
+                json!({"state":"published"})
+            );
+            let handoff = rpc(&mut a_cut, a_cut_route, 40, "cut.handoff", cut.clone()).await;
+            assert_eq!(
+                handoff["result"]["state"], "released",
+                "no container to hand off: {handoff}"
+            );
+            await_cut(&mut a_cut, a_cut_route, cut_id, "handoff", "released").await;
+            assert_eq!(
+                rpc_error(&mut a_cut, a_cut_route, 41, "cut.abort", cut.clone()).await["code"],
+                "cut_handoff_started"
+            );
+            let own = rpc_error(&mut a_cut, a_cut_route, 42, "cut.takeover", cut.clone()).await;
+            assert_eq!(own["code"], "invalid_request");
+            assert_eq!(own["detail"]["field"], "cutId");
+            assert_eq!(
+                rpc(&mut b_cut, b_cut_route, 50, "cut.takeover", cut.clone()).await["result"]
+                    ["takeover"],
+                "taken",
+                "no container to take"
+            );
+            await_cut(&mut b_cut, b_cut_route, cut_id, "takeover", "taken").await;
+            assert_eq!(
+                rpc(&mut b_cut, b_cut_route, 51, "cut.accept", cut.clone()).await["result"]
+                    ["lifted"],
+                json!([])
+            );
+            // Abort after publication keeps the manifest and ends the move.
+            let second = [0x93; 16];
+            rpc(
+                &mut a_cut,
+                a_cut_route,
+                60,
+                "cut.seal",
+                json!({"cutId":hex(&second),"items":[]}),
+            )
+            .await;
+            await_cut(&mut a_cut, a_cut_route, second, "state", "published").await;
+            assert_eq!(
+                rpc(
+                    &mut a_cut,
+                    a_cut_route,
+                    61,
+                    "cut.abort",
+                    json!({"cutId":hex(&second)})
+                )
+                .await["result"],
+                json!({"handoff":"aborted","state":"published"})
+            );
+            assert_eq!(
+                rpc(
+                    &mut a_cut,
+                    a_cut_route,
+                    62,
+                    "cut.status",
+                    json!({"cutId":hex(&second)})
+                )
+                .await["result"]["handoff"]["state"],
+                "aborted"
+            );
+            drop((a_module, b_module, a_ent, b_ent, a_sync));
+        });
 }
 
 const ABORT_WIRE_LEN: u64 = (engram_core::agent_sync::limits::CUT_MANIFEST_BODY_CAP

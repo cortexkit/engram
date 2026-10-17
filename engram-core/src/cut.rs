@@ -199,6 +199,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_items_encode_to_nothing_and_digest_to_the_empty_hash() {
+        // A cut for an agent with no sessions names no items. Its canonical
+        // encoding is zero bytes, so its digest is SHA-256 of the empty string
+        // (the well-known constant below, not computed by this encoder).
+        assert_eq!(encode_items(&[]).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            items_digest_hex(&[]).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(decode_items(&[]).unwrap(), Vec::<CutItem>::new());
+    }
+
+    #[test]
     fn encoder_refuses_duplicates_bad_labels_and_more_than_the_item_cap() {
         let mut items = golden_items();
         items.push(CutItem {

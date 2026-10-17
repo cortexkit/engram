@@ -146,7 +146,7 @@ impl Request {
                 })
             }
             "stream.heads" => Ok(Self::Heads),
-            _ => Err(refusal("invalid_request")),
+            _ => Err(crate::agent_sync::unknown_method(SERVICE_ID, method)),
         }
     }
 }
@@ -521,7 +521,7 @@ fn authorize(binding: Option<&crate::agent_sync::Binding>, epoch: u32, method: &
         .filter(|b| b.epoch == epoch)
         .ok_or_else(|| refusal("caller_forbidden"))?;
     if !METHODS.contains(&method) {
-        return Err(refusal("invalid_request"));
+        return Err(crate::agent_sync::unknown_method(SERVICE_ID, method));
     }
     if !admit(binding.principal.as_ref(), binding.scoped) {
         return Err(refusal("caller_forbidden"));
@@ -843,7 +843,11 @@ mod tests {
             cases.push(("stream.append", p, invalid("version")));
         }
         for method in ["record.read", "identity_log.read", "door.read", "unknown"] {
-            cases.push((method, json!({}), refusal("invalid_request")));
+            cases.push((
+                method,
+                json!({}),
+                crate::agent_sync::unknown_method(SERVICE_ID, method),
+            ));
         }
         for (method, params, expected) in &cases {
             assert_eq!(
@@ -1726,6 +1730,12 @@ mod tests {
                 error.code, "invalid_request",
                 "device streams unknown method"
             );
+            assert_eq!(
+                error.detail,
+                Some(json!({"method":method,"service":"device-streams"})),
+                "device streams unknown method names the method and service"
+            );
+            assert!(error.message.contains(method), "{}", error.message);
         }
         state
             .agent_routes

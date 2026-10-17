@@ -3,6 +3,7 @@
 //! module ID names it (`reserved:<module_id>`), so a request cannot choose
 //! another module's stream.
 
+use crate::agent_sync::{invalid_field, unknown_method};
 use crate::{session, EngramState};
 use engram_store::{DoorAppend, LeaseState, SessionRecordAppend};
 use serde_json::{json, Value};
@@ -41,9 +42,7 @@ fn route_error((code, message): (String, String)) -> Value {
     json!({"error":code,"message":message})
 }
 fn number(params: &Value, name: &str) -> Result<u64> {
-    params[name]
-        .as_u64()
-        .ok_or_else(|| refusal("invalid_request"))
+    params[name].as_u64().ok_or_else(|| invalid_field(name))
 }
 
 pub fn stream(principal: Option<&Principal>, scoped: bool) -> Result<String> {
@@ -200,23 +199,29 @@ pub(crate) fn writable(state: &EngramState, session_ref: [u8; 16]) -> Result<()>
 }
 
 pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) -> Result<Value> {
+    // An unknown method is refused before any parameter is read, so a call
+    // sent to the wrong service is named as such rather than as a missing
+    // parameter of a method this service never had.
+    if !METHODS.contains(&method) {
+        return Err(unknown_method(SERVICE_ID, method));
+    }
     if method.starts_with("cut.") {
         return crate::cut_ops::execute(state, stream, method, params);
     }
-    let session_ref = EngramState::session_ref(params).map_err(route_error)?;
+    let session_ref = EngramState::session_ref(params).map_err(|_| invalid_field("sessionRef"))?;
     match method {
         "session.admit" => {
             let from = number(params, "fromOffset")?;
             let encoded = params["bytes"]
                 .as_str()
-                .ok_or_else(|| refusal("invalid_request"))?;
+                .ok_or_else(|| invalid_field("bytes"))?;
             if encoded.len() > MAX_CALL_BYTES * 2 {
                 return Err(json!({"error":"record_too_large","cap":MAX_CALL_BYTES}));
             }
             if encoded.len() > stored_payload_cap(stream) * 2 {
                 return Err(json!({"error":"record_too_large","cap":stored_payload_cap(stream)}));
             }
-            let bytes = crate::hex_decode(encoded).ok_or_else(|| refusal("invalid_request"))?;
+            let bytes = crate::hex_decode(encoded).ok_or_else(|| invalid_field("bytes"))?;
             let lane = state.session_lane_for(session_ref);
             let _lane = lane.lock().map_err(storage)?;
             let store = state.store.as_ref().ok_or_else(|| refusal("unavailable"))?;
@@ -276,7 +281,7 @@ pub fn execute(state: &EngramState, stream: &str, method: &str, params: &Value) 
             offsets(state, session_ref, stream)
         }
         "session.read" => read(state, session_ref, stream, params),
-        _ => Err(refusal("invalid_request")),
+        _ => Err(unknown_method(SERVICE_ID, method)),
     }
 }
 
@@ -301,8 +306,7 @@ fn copy_range(
 
 fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value) -> Result<Value> {
     let from = number(params, "fromOffset")?;
-    let limit =
-        usize::try_from(number(params, "limit")?).map_err(|_| refusal("invalid_request"))?;
+    let limit = usize::try_from(number(params, "limit")?).map_err(|_| invalid_field("limit"))?;
     if limit > MAX_CALL_BYTES {
         return Err(json!({"error":"record_too_large","cap":MAX_CALL_BYTES}));
     }
@@ -310,7 +314,7 @@ fn read(state: &EngramState, session_ref: [u8; 16], stream: &str, params: &Value
         let id = id
             .as_str()
             .and_then(engram_core::wire_hex::decode)
-            .ok_or_else(|| refusal("invalid_request"))?;
+            .ok_or_else(|| invalid_field("cutId"))?;
         // `cut_ops::read` returns only a published manifest that verified
         // against its signature, the roster at its own control head and the
         // cutId binding, so the digest returned below is one the participant
@@ -723,6 +727,65 @@ mod tests {
             .is_empty());
         let own = state.session_admit(&json!({"sessionRef":crate::hex16(&id),"stream":"host","fromOffset":0,"walBytes":"ff"})).unwrap();
         assert_eq!(own["durableOffset"], 1);
+    }
+
+    /// Send one request through the service's real dispatch as
+    /// `reserved:entorhinal` and decode the refusal it returns.
+    async fn entorhinal_refusal(method: &str, params: Value) -> subc_protocol::ErrorBody {
+        let state = std::sync::Arc::new(EngramState::default());
+        state.agent_routes.lock().unwrap().insert(
+            1,
+            crate::agent_sync::Binding {
+                epoch: 1,
+                principal: Some(Principal::Reserved {
+                    module_id: "entorhinal".into(),
+                }),
+                scoped: false,
+                kind: crate::agent_sync::BindingKind::SessionDoor,
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            crate::control_flags(),
+            1,
+            1,
+            1,
+            serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+        )
+        .unwrap();
+        serve(frame, &tx, &state).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+        serde_json::from_slice(&reply.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_door_refusals_name_the_unknown_method_or_missing_field() {
+        for method in ["record.read", "cut.unknown", "identity_log.append"] {
+            let error = entorhinal_refusal(method, json!({})).await;
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(
+                error.detail,
+                Some(json!({"method":method,"service":"session-door"})),
+                "an unknown method names itself and the service"
+            );
+            assert!(error.message.contains(method), "{}", error.message);
+        }
+        for method in ["cut.seal", "cut.status", "cut.read", "cut.handoff"] {
+            let error = entorhinal_refusal(method, json!({"items":[]})).await;
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(error.detail, Some(json!({"field":"cutId"})), "{method}");
+            assert!(error.message.contains("cutId"), "{}", error.message);
+        }
+        let error = entorhinal_refusal("session.read", json!({"fromOffset":0,"limit":1})).await;
+        assert_eq!(error.detail, Some(json!({"field":"sessionRef"})));
+        let error = entorhinal_refusal(
+            "session.read",
+            json!({"sessionRef":"00".repeat(16),"limit":1}),
+        )
+        .await;
+        assert_eq!(error.detail, Some(json!({"field":"fromOffset"})));
     }
 
     #[tokio::test]
